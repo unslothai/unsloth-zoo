@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""NVIDIA ModelOpt FP8 / NVFP4 checkpoints on CPU: each weight is decoded while transformers reads it, one tensor at a time.
-
-transformers has no ModelOpt quantizer, so it copied the stored codes into plain layers without their scales. Decoding under
-the checkpoint's own tensor names keeps every rename and expert fusion transformers does afterwards."""
+"""Decodes ModelOpt weights under their checkpoint names as transformers reads them, since transformers has no ModelOpt quantizer."""
 
 import contextlib
 import json
@@ -31,7 +28,6 @@ __all__ = ["modelopt_format", "decode_modelopt_weights", "drop_modelopt_quantiza
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _COMPANIONS = (".weight_scale_2", ".weight_scale", ".input_scale", ".output_scale")
-# KV cache scales sit on the projection or on the attention module; no 16-bit model has them.
 _KV_CACHE_SCALE = re.compile(r"\.[qkv]_scale$")
 _LOCK = threading.RLock()
 _ACTIVE = {"loads": 0, "restore": None}
@@ -49,8 +45,7 @@ def _algo(quant):
 
 
 def modelopt_format(model_name, config = None, **hub_kwargs):
-    """"FP8", "NVFP4", ... of a ModelOpt checkpoint, else None. Older exports (nvidia/Llama-3.1-8B-Instruct-FP8) name it only
-    in hf_quant_config.json. `config`: the one the load uses."""
+    """quant_algo ("FP8", "NVFP4", ...) of a ModelOpt checkpoint, else None; older exports name it only in hf_quant_config.json."""
     try:
         if config is None or isinstance(config, (str, os.PathLike)):
             from transformers import PretrainedConfig
@@ -63,7 +58,6 @@ def modelopt_format(model_name, config = None, **hub_kwargs):
             if quant:
                 return _algo(quant) if str(quant.get("quant_method", "")).lower() == "modelopt" else None
         from transformers.utils import cached_file
-        # With the commit known, a repo without this file is asked only once: the cache remembers it.
         path = cached_file(
             model_name, "hf_quant_config.json", _commit_hash = commit, _raise_exceptions_for_missing_entries = False,
             _raise_exceptions_for_connection_errors = False, _raise_exceptions_for_gated_repo = False, **hub_kwargs,
@@ -87,7 +81,6 @@ def drop_modelopt_quantization_config(model):
 
 
 def _decode_fp8(codes, scale):
-    """float32 weight from float8_e4m3fn codes and one scale per tensor, per row or per block."""
     out, scale = codes.to(torch.float32), scale.to(torch.float32)
     if scale.numel() == 1:
         return out.mul_(scale.reshape(()))
@@ -102,7 +95,6 @@ def _decode_fp8(codes, scale):
 
 
 def _decode_nvfp4(codes, scale, scale_2):
-    """float32 weight from two E2M1 codes per byte (low one first) and one FP8 scale per 16 columns."""
     if tuple(scale.shape) != (*codes.shape[:-1], codes.shape[-1] // 8) or scale_2.numel() != 1:
         return None
     lut = torch.tensor([*_E2M1, *(-v for v in _E2M1)], dtype = torch.float32)
@@ -112,7 +104,6 @@ def _decode_nvfp4(codes, scale, scale_2):
 
 
 class _Folder:
-    """Headers of all shards: a scale is often in another shard than its weight."""
 
     def __init__(self, path, opener):
         self.opener, self.files, self.tensors = opener, {}, {}
@@ -141,7 +132,6 @@ class _Folder:
         return handle.get_tensor(key)
 
     def is_stored(self, key):
-        """Whether `key` is a weight stored as codes."""
         return key.endswith(".weight") and (
             str(self.dtype(key)).startswith("F8_")
             or key + "_scale" in self.tensors and self.dtype(key) not in ("BF16", "F16", "F32", "F64")
@@ -187,7 +177,6 @@ class _DecodedSlice:
 
 
 class _DecodedFile:
-    """A safetensors file whose stored weights read as float32 and whose scales are not listed."""
 
     def __init__(self, handle, folder):
         self._handle, self._folder = handle, folder
@@ -222,7 +211,6 @@ def _install():
     original_shards = modeling_utils.get_checkpoint_shard_files
 
     def folder_of(filename):
-        """None for a checkpoint of another format, which another thread may load at the same time."""
         path = os.path.dirname(os.path.abspath(os.fspath(filename)))
         with _LOCK:
             if path not in folders:
@@ -254,8 +242,7 @@ def _install():
 
 @contextlib.contextmanager
 def decode_modelopt_weights():
-    """While active, transformers reads the stored weights of ModelOpt safetensors checkpoints as float32.
-    Process wide, since transformers opens shards in worker threads; the last of several overlapping loads restores."""
+    """Patches transformers process-wide, since it opens shards in worker threads; overlapping loads share one patch."""
     with _LOCK:
         if not _ACTIVE["loads"]:
             _ACTIVE["restore"] = _install()

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""NVIDIA ModelOpt FP8 / NVFP4 checkpoints on the CPU route, and the guard against FP8 codes loaded without their scales.
-Layout of nvidia/Llama-3.1-8B-Instruct-FP8 and -FP4: scales in another shard, KV cache scales, two places for the format."""
 from __future__ import annotations
 
 import glob
@@ -38,7 +36,6 @@ _E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 _SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
 
 
-# What `import unsloth` runs on a machine without a GPU, then a load that does not go through Unsloth.
 _PLAIN_LOAD = """
 import sys, torch
 from unsloth_zoo.cpu import install_cpu_training_defaults
@@ -89,7 +86,6 @@ def _model(moe):
 
 
 def _checkpoint(folder, algo = "FP8", scheme = "tensor", standalone = True, moe = False):
-    """Writes the checkpoint and returns {key: decoded float32 weight}."""
     folder = str(folder)
     _model(moe).to(torch.bfloat16).save_pretrained(folder)
     dense = {}
@@ -128,7 +124,6 @@ def _checkpoint(folder, algo = "FP8", scheme = "tensor", standalone = True, moe 
 
 @pytest.fixture
 def load(monkeypatch):
-    """The model part of FastCPUModel.from_pretrained; these checkpoints have no tokenizer."""
     import transformers
 
     class _Tokenizer:
@@ -146,7 +141,6 @@ def load(monkeypatch):
 
 
 def _saved(model, folder):
-    """The model's weights under their checkpoint names (transformers 5 fuses the experts in memory)."""
     model.save_pretrained(str(folder))
     out = {}
     for path in glob.glob(str(folder) + "/*.safetensors"):
@@ -244,7 +238,6 @@ def test_overlapping_loads_decode_until_the_last_one_ends(tmp_path):
     first.__exit__(None, None, None)
     with modeling_utils.safe_open(shard, framework = "pt") as f:
         torch.testing.assert_close(f.get_tensor(key), decoded[key], rtol = 1e-6, atol = 0)
-    # A checkpoint of another format, loaded by another thread meanwhile, gets the real file.
     with modeling_utils.safe_open(str(tmp_path / "plain" / "model.safetensors"), framework = "pt") as f:
         assert not isinstance(f, _DecodedFile)
     second.__exit__(None, None, None)

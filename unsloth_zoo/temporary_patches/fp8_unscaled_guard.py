@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stops a load that copied FP8 codes into plain layers and left their scales unused: such a model is silently wrong."""
-
 import functools
 import json
 
@@ -39,7 +37,6 @@ def _all_ones(file, key):
 
 
 def _unscaled_fp8_weight(unexpected, checkpoint_files):
-    """A stored FP8 weight that was loaded while its scale was not, or None."""
     unexpected = set(unexpected or ())
     bases = {key[: -len(s)] for key in unexpected for s in _SCALES if key.endswith(s)}
     # A weight the model does not use either (an MTP layer) is no error.
