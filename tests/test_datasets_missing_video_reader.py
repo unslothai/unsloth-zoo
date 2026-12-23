@@ -20,7 +20,8 @@ import pytest
 import torch
 
 datasets = pytest.importorskip("datasets")
-from unsloth_zoo import dataset_utils
+from unsloth_zoo import dataset_utils  # noqa: F401  (clears the flag at import)
+from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 
 
 @pytest.mark.parametrize("fmt", ["numpy", "torch"])
@@ -43,5 +44,14 @@ def test_only_the_pair_that_fails_is_touched(monkeypatch, datasets_version, torc
         return found
     monkeypatch.setattr(importlib.metadata, "version", version)
     monkeypatch.setattr(datasets.config, "TORCHVISION_AVAILABLE", True)
-    assert dataset_utils._skip_missing_torchvision_video_reader() is cleared
+    assert patch_datasets_missing_video_reader() is cleared
     assert datasets.config.TORCHVISION_AVAILABLE is not cleared
+
+
+def test_the_cpu_backend_clears_it_too(monkeypatch):
+    pytest.importorskip("trl")
+    from unsloth_zoo.cpu import trainer
+    called = []
+    monkeypatch.setattr("unsloth_zoo.datasets_video_reader.patch_datasets_missing_video_reader", lambda: called.append(1))
+    trainer.install_cpu_training_defaults()
+    assert called == [1]

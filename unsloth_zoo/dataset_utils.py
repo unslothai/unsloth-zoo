@@ -3847,24 +3847,8 @@ pass
 
 from datasets import (Dataset, Features, IterableDataset, Value,)
 from datasets.formatting.formatting import LazyBatch
-
-
-def _skip_missing_torchvision_video_reader():
-    """datasets before 4.8.4 imports torchvision.io.VideoReader for every value it formats as numpy / torch, and
-    torchvision 0.26 (torch 2.11) removed that class: with_format("torch") rows then raise ImportError. The flag
-    guards only that import, so clear it for this pair. True if it was cleared."""
-    from importlib.metadata import PackageNotFoundError, version
-    from packaging.version import Version
-    from datasets import config
-    try:
-        if Version(version("datasets")) >= Version("4.8.4") or Version(version("torchvision")) < Version("0.26.0"):
-            return False
-    except PackageNotFoundError:
-        return False
-    config.TORCHVISION_AVAILABLE = False
-    return True
-_skip_missing_torchvision_video_reader()
-
+from .datasets_video_reader import patch_datasets_missing_video_reader
+patch_datasets_missing_video_reader()
 try:
     from trl.trainer.utils import ConstantLengthDataset
 except:

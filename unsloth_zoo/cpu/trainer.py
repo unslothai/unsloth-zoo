@@ -2805,6 +2805,8 @@ def install_cpu_training_defaults():
         from trl.trainer import sft_trainer
     except Exception:
         return
+    from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
+    patch_datasets_missing_video_reader()
     for name in ("SFTConfig", "DPOConfig", "GRPOConfig", "ORPOConfig", "KTOConfig", "RewardConfig"):
         cls = getattr(trl, name, None)
         if cls is not None and "__post_init__" in vars(cls):
