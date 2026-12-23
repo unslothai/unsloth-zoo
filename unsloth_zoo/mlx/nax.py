@@ -143,6 +143,14 @@ def stock_qmm_mirrored():
     return mx.__version__ == "0.32.5" or not mlx_setting("MLX_ENABLE_INT8_QMM", 0)   # 0.32.5 has no int8 qmm
 
 
+def stock_few_rows(N, K, group_size, bits):
+    """The fewest half-precision rows, up to 16, where stock's affine `qmv_nax` measured faster than the lane kernel, or None."""
+    if (not _nax_gpu() or not _stock_nax_kernels() or not stock_qmm_mirrored() or bits not in (4, 5, 6, 8)
+            or group_size not in (32, 64) or N < 512 or N % 32 or K < 1024 or K % 128):
+        return None
+    return 4 if bits == 4 else 6
+
+
 # A gap stays open only while MLX main has not closed it; releases absent from `open_in`, including the first fixed one
 # and older unmeasured ones, turn the route off.
 _GAPS = {
