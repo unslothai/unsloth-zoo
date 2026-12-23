@@ -2181,7 +2181,7 @@ class BlockSwap:
             sigs = [tuple((tuple(s[0]), s[1]) for s in b.sig) for b in mine]
             pool, gained, left = _pool_bytes(sizes, self.depth, sigs), 0, dict(on_card.get(device, {}))
             while free + gained < reserve_bytes and len(left) > 1:
-                # Spread: the layer farthest from every swapped one, so each copy still hides behind compute.
+                # Farthest from every swapped layer, so each copy still hides behind compute.
                 i = max(left, key = lambda c: (min((abs(c - j) for j in swapped), default = len(layers)), c))
                 size, sig = left.pop(i)
                 sizes.append(size)
@@ -2237,7 +2237,6 @@ class BlockSwap:
             if register:
                 self._pin_blocks(bufs)
         except BaseException:
-            # As it was: the layers packed so far go back to the card they just left.
             for b in packed:
                 _restore_raw_weights(b)
                 b.resident = True
@@ -4273,13 +4272,11 @@ _ACTIVATION_BYTES_PER_TOKEN_HIDDEN = 48
 _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL = 16
 
 
-# Room kept above the smaller logits charge below, plus a quarter of the activations. It covers what the allocator reserves
-# beyond a step's use (0.10 to 0.47 GiB on Gemma-3 and Qwen3 QLoRA) and the 16-bit vision tower of the Gemma-3 4-bit
-# uploads, which the size table counts as 4-bit (0.57 GiB too low, part of it hidden by the quantizer's 10%).
+# Allocator slack, and the 16-bit vision tower of the Gemma-3 4-bit uploads, which the size table counts as 4-bit.
 _SMALL_LOGITS_MARGIN_BYTES = 512 << 20
 
 
-# Models (_plan_key) whose load fit only with the smaller logits charge: their later estimates use it too.
+# Models whose load fit only with the smaller logits charge: their later estimates use it too.
 _SMALL_LOGITS_LOADS = set()
 
 
@@ -4302,7 +4299,7 @@ def _fused_loss_rows(tokens, hidden, vocab):
     try:
         from unsloth_zoo.fused_losses.chunked_logprob import _FUSED_LINEAR
         from unsloth_zoo.fused_losses.fused_linear import fused_linear_rows
-        # 0 bytes per logit: the chunk before its free memory cap, which only shrinks it.
+        # bytes_per_logit = 0 skips the free memory cap, which only shrinks the chunk.
         return fused_linear_rows(tokens, hidden, vocab, bytes_per_logit = 0) if _FUSED_LINEAR else 0
     except Exception:  # this file loaded on its own
         return 0
@@ -4322,8 +4319,7 @@ def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wid
         return wide
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
         activations = activations * 2  # measured in 16-bit; the loader sets this where the model trains in float32
-    # The load plans batch 1 before the trainer's batch is known, and swapped layers that no longer fit back on the card
-    # keep that plan: always leave room for the notebooks' 2 rows.
+    # The load plans batch 1 before the trainer's batch is known: leave room for the notebooks' 2 rows.
     activations = activations * max(2, batch_size) // batch_size
     return min(wide, max(activations, chunk) + _SMALL_LOGITS_MARGIN_BYTES + activations // 4)
 
@@ -4336,15 +4332,12 @@ def _flash_backward_bytes_per_token(text, hidden):
     return int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
 
 
-# A decoder layer's checkpointed backward holds about 10 bytes per token and MLP width plus 18 per token and hidden width
-# (8 more with norms after each block, as Gemma): 48 per hidden for Qwen3 and Llama, 66 for Gemma-3, before the flash
-# attention workspace. Measured with 2 to 24 rows of 2048 tokens on T4, L4 and RTX 4090.
+# What a decoder layer's checkpointed backward holds, measured on Gemma-3 and Qwen3 with 2 to 24 rows of 2048 tokens.
 _MLP_BYTES_PER_TOKEN = 10
 _HIDDEN_BYTES_PER_TOKEN = 18
 _POST_NORM_BYTES_PER_TOKEN = 8
 _KNOWN_BATCH_FRAGMENTATION = 1 / 16
 _KNOWN_BATCH_SAFETY_BYTES = 128 << 20
-# Kept free besides, for what the allocator holds beyond a step's use.
 _KNOWN_BATCH_MARGIN_BYTES = 256 << 20
 
 
@@ -4383,7 +4376,6 @@ def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_
 
 
 def _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device):
-    # A MoE keeps the 2048 rows of logits: they also cover a layer's decoded 4-bit expert stacks.
     rows = 2048 if _has_experts(_text_config(config)) else None
     return _KNOWN_BATCH_MARGIN_BYTES + training_step_bytes(
         config, seq_len, batch_size, extra_bytes, flash_attention, device, logit_rows = rows)

@@ -3039,7 +3039,7 @@ def plan_block_swap(
         # MoE fallback when LoRA on every expert stack fits no count: dense-linear adapters (low-VRAM MoE recipe).
         dense_params = lora_param_count(layers, lora_rank, expert_stacks = False)
         if dense_params < lora_params:
-            small_reserve = None   # expert stacks: the full logits charge is also the room they are decoded in
+            small_reserve = None   # the full logits charge is also the room expert stacks are decoded in
             dense_reserve = estimate_training_reserve_bytes(
                 config, seq_len, batch_size, extra_bytes = _lora_training_bytes(dense_params), device = devices[0]
             )
@@ -3202,7 +3202,7 @@ def plan_block_swap(
 
     n, plan, full_error = attempt()
     if (full_error is not None or over_host(n)) and small_reserve is not None and small_reserve < reserve_bytes:
-        # Only a load that would be refused: every other one keeps the room larger batches have been using.
+        # Any other load keeps the full charge: larger batches rely on that room.
         reserve_bytes, small_logits = small_reserve, True
         reserve_basis += f", batches of {max(2, batch_size)} x {seq_len} tokens"
         n, plan, full_error = attempt()

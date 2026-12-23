@@ -58,10 +58,9 @@ def test_logits_are_charged_at_the_chunk_the_fused_loss_builds():
     rows = fused_linear.fused_linear_rows(2048, 2560, 262208)
     assert rows <= 512
     got = estimate_training_reserve_bytes(GEMMA3_4B, 2048, **BARE)
-    acts = 2 * 2048 * 2560 * 48  # the load plans batch 1 but leaves room for the notebooks' 2 rows
+    acts = 2 * 2048 * 2560 * 48
     assert got == max(rows * 262208 * 4, acts) + MARGIN + acts // 4
     assert got == estimate_training_reserve_bytes(GEMMA3_4B, 2048, 2, **BARE)
-    # 2048 rows were 2.00 GiB, more than a third of a 6 GB card.
     assert got < 1.2 * GiB
 
 
@@ -110,7 +109,6 @@ def _plan(free, layer = None, max_host_bytes = None):
 
 
 def test_auto_plans_a_large_vocabulary_model_that_fits():
-    """A 262K vocabulary on a small card: the plan used to refuse although one training step fits."""
     config, plan = _plan(2 * GiB)
     assert plan.layers == 0 and "batches of 2 x 2048 tokens" in plan.describe()
     # The trainer's estimates follow the load, else it would refuse the batch the load made room for.
@@ -143,7 +141,6 @@ def test_fused_expert_stacks_keep_the_full_charge():
 
 
 def test_a_moe_keeps_the_old_charge():
-    # Its decoded 4-bit expert stacks are not counted anywhere else, so the wider logit charge is their room.
     for experts in (dict(num_local_experts = 32), dict(moe_num_experts = [64, 64])):
         moe = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, **experts)
         assert estimate_training_reserve_bytes(moe, 2048, **BARE) == 2048 * 262208 * 4
@@ -181,11 +178,9 @@ def test_a_known_batch_is_charged_what_its_step_took(config, batch, lora, flash,
 
 def test_a_known_batch_follows_the_step_not_the_loader_margins(monkeypatch):
     kw = dict(flash_attention = False, known_batch = True)
-    # More rows, more memory: the loader's charge stops at 2048 rows of logits, below what 8 rows need.
     assert estimate_training_reserve_bytes(GEMMA3["4B"], 2048, 8, **kw) > 1.7 * estimate_training_reserve_bytes(
         GEMMA3["4B"], 2048, 4, **kw)
     moe = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, num_local_experts = 32, model_type = "gpt_oss")
-    # A MoE plans with 2048 rows of logits (room for decoded expert stacks) but is refused only on what a step needs.
     assert estimate_training_reserve_bytes(moe, 2048, 1, **kw) > training_step_bytes(
         moe, 2048, 1, flash_attention = False) + GiB
     half = training_step_bytes(QWEN3_8B, 2048, 8, flash_attention = True)

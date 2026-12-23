@@ -105,7 +105,6 @@ def test_a_grown_swap_trains_like_one_built_that_size(device, depth, wide):
     host = [b.host_buf[device].data_ptr() for b in swap.blocks]
     assert swap.extend(layers, [5, 1, 3, 0]) == [0, 1, 5]
     assert swap.indices == [0, 1, 3, 5, 7] and swap.start == 0
-    # The layers that were in host RAM never moved.
     assert [b.host_buf[device].data_ptr() for li, b in zip(swap.indices, swap.blocks) if li in (3, 7)] == host
     for _ in range(2):
         assert _same(want, _step(layers, device))
@@ -125,7 +124,7 @@ def test_nothing_happens_without_a_new_layer(device):
     swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
     before, handles = list(swap.blocks), list(swap.handles)
     assert swap.extend(layers, [3]) == [] and swap.blocks == before and swap.handles == handles
-    swap._disk_tier = object()   # a swap with a disk tier keeps its layers
+    swap._disk_tier = object()
     assert swap.extend(layers, [1]) == [] and swap.more_layers(layers, 1 << 40, {device: 0}) == ([], {device: 0})
     swap._disk_tier = None
     swap.remove()
@@ -186,7 +185,6 @@ def test_more_layers_takes_only_the_shortfall():
     # One swapped layer has one slot: the next one adds a second, so it frees nothing.
     picks, room = _plan([11], {card: 500}, 600)
     assert len(picks) == 2 and room == {card: 600}
-    # One layer stays on the card, and the caller sees how much is still missing.
     picks, room = _plan([3, 7, 11], {card: 0}, 10_000)
     assert len(picks) == 8 and room == {card: 800}
 
