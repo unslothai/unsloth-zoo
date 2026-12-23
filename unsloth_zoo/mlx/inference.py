@@ -16231,7 +16231,14 @@ def _build_exact_verify_class(base, name, *cache_key):
                 at = (mx.full((1, 1), cache.offset, mx.int32) + tree.depth if position_ids is None
                       else _tree_position_ids(tree.depth, cache.offset, position_ids))
                 selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, at, tree)
-                selection.split = _QSA_TREE_SPLIT.get((_qsa_tree_geometry(attention, cache.keys.dtype), length), False)
+                geometry = _qsa_tree_geometry(attention, cache.keys.dtype)
+                want_nax = _QSA_ATTN_MODULE._split_attention_uses_nax(attention.head_dim, cache.keys.dtype, nax_ok = _verify_nax_available())
+                if want_nax and _QSA_TREE_SPLIT.get((geometry, length, True), False):
+                    selection.split, selection.split_nax = True, True
+                elif _QSA_TREE_SPLIT.get((geometry, length, False), False):
+                    selection.split, selection.split_nax = True, False
+                else:
+                    selection.split, selection.split_nax = False, False
                 _VERIFY_STATE.tree_selection = selection
                 try:
                     output = self._attention(attention, x, None, cache, position_ids, None)
@@ -19814,7 +19821,8 @@ def _qsa_tree_kernel(source):
 
 _QSA_KERNELS = "mlx_vlm.models.qwen4_exp.qsa_kernel"
 _QSA_TREE_VERDICTS = {}   # (geometry, rows, kernel picks) -> whether sparse tree rows select and attend as their paths' chains
-_QSA_TREE_SPLIT = {}   # (geometry, rows) -> whether they attend on `attention.split_attention`
+_QSA_ATTN_MODULE = attention
+_QSA_TREE_SPLIT = {}   # (geometry, rows, use_nax) -> whether they attend on `attention.split_attention`
 
 
 @functools.cache
@@ -20230,7 +20238,8 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
     topk = selection.selected_blocks.shape[-1]
     if getattr(selection, "split", False):
         return attention.split_attention(queries, keys, values, selection.selected_blocks, selection.query_ends, scale,
-                                         selection.rows, selection.past, ascending = True)
+                                         selection.rows, selection.past, ascending = True,
+                                         use_nax = getattr(selection, "split_nax", None))
     return _qsa_tree_kernel(kernels._QSA_SPARSE_ATTENTION_SOURCE)(
         inputs = [mx.contiguous(queries), keys, values, mx.contiguous(selection.selected_blocks),
                   mx.contiguous(selection.query_ends.astype(mx.int32)),
@@ -20242,7 +20251,7 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
         output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
 
-def _qsa_tree_checked(attention, dtype, rows, routes):
+def _qsa_tree_checked(attention, dtype, rows, routes, *, check_nax = False):
     # A forked tree on synthetic keys past the sparse start, its prefix ending inside a block so path blocks mix both:
     # each row's picks on each pick route, and its output, must be its path's chain row's, bit for bit, through mlx-vlm's
     # own select and kernel (not the routes, whose first-use verdicts belong to live inputs). The split kernel's rows must
@@ -20258,7 +20267,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
     tree = TreeBlock(mx.array(depths, mx.int32), mx.array([p + [0] * (rows - len(p)) for p in paths], mx.int32), zeros, zeros)
     rng, key = np.random.default_rng(rows), mx.random.key(rows)
     same = lambda x, y: x.shape == y.shape and mx.array_equal(x.view(mx.uint16), y.view(mx.uint16)).item()
-    start, passed, native, split_ok = (topk + 1) * ratio, dict.fromkeys(routes, True), True, None
+    start, passed, native, split_simd, split_nax = (topk + 1) * ratio, dict.fromkeys(routes, True), True, None, (None if check_nax else False)
     # Just past the start a missing path block changes the picks; at twice it about half the blocks lose.
     for past in (start + 2, 2 * start + 1):
         key, *parts = mx.random.split(key, 5)
@@ -20269,15 +20278,16 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
             cache = language.QSAKVCache()
             cache.index_keys, cache.index_position_ids, cache.offset = prefix, mx.arange(past, dtype = mx.int32)[None], past
             return cache
-        chains = [select(indexer, qk[:, path], scratch(), (past + mx.arange(len(path), dtype = mx.int32))[None]) for path in paths]
-        for route in routes:
-            try:
-                picked = _qsa_tree_select(indexer, qk, scratch(), past + tree.depth[None], tree, route).selected_blocks
-                passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), picked[0, row]).item()
-                                                      for row, chain in enumerate(chains))
-            except (RuntimeError, ValueError) as error:
-                _unless_failed_buffer(error)
-                passed[route] = False
+        if routes:
+            chains = [select(indexer, qk[:, path], scratch(), (past + mx.arange(len(path), dtype = mx.int32))[None]) for path in paths]
+            for route in routes:
+                try:
+                    picked = _qsa_tree_select(indexer, qk, scratch(), past + tree.depth[None], tree, route).selected_blocks
+                    passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), picked[0, row]).item()
+                                                          for row, chain in enumerate(chains))
+                except (RuntimeError, ValueError) as error:
+                    _unless_failed_buffer(error)
+                    passed[route] = False
         heads, kv, dim = attention.num_attention_heads, attention.num_key_value_heads, attention.head_dim
         # The second prefix's scores are peaked, so few keys carry each row.
         queries = mx.random.normal((1, heads, rows, dim), key = parts[2]).astype(dtype) * (1 if past == start + 2 else 8)
@@ -20290,43 +20300,58 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
         ends = (past + depths + 1)[None].astype(np.int32)
         selection = SimpleNamespace(selected_blocks = mx.array(picks[None]), query_ends = mx.array(ends), rows = tree.path,
                                     past = mx.array([past], mx.int32), block_size = ratio)
-        out, chains = _qsa_tree_attention(queries, keys, values, attention.scale, selection), []
+        out = _qsa_tree_attention(queries, keys, values, attention.scale, selection) if routes else None
+        chains = []
         for row, path in enumerate(paths):
             chain = [mx.concatenate([x[:, :, :past], mx.take(x, past + mx.array(path), axis = 2)], axis = 2) for x in (keys, values)]
             chains.append((queries[:, :, path], *chain, mx.array(picks[path][None]), mx.array(ends[:, path])))
-            reference = attend(*chains[-1], scale = attention.scale, block_size = ratio, allow_sparse_decode = True)
-            native = native and same(reference[:, :, -1], out[:, :, row])
-        split_ok = split_ok is not False and split_attention_supported(queries, keys, values, ratio)
-        if split_ok:
-            selection.split = True
+            if routes:
+                reference = attend(*chains[-1], scale = attention.scale, block_size = ratio, allow_sparse_decode = True)
+                native = native and same(reference[:, :, -1], out[:, :, row])
+        def _check_split(use_nax):
+            selection.split, selection.split_nax = True, use_nax
             try:
                 fast = _qsa_tree_attention(queries, keys, values, attention.scale, selection)
-                split_ok = all(same(split_attention(*inputs, attention.scale)[:, :, -1], fast[:, :, row])
-                               and rounding_close(fast[:, :, row], _fp32_prefill(*inputs, attention.scale)[:, :, -1])
-                               for row, inputs in enumerate(chains))
+                return all(same(split_attention(*inputs, attention.scale, use_nax = use_nax)[:, :, -1], fast[:, :, row])
+                           and rounding_close(fast[:, :, row], _fp32_prefill(*inputs, attention.scale)[:, :, -1])
+                           for row, inputs in enumerate(chains))
             except (RuntimeError, ValueError) as error:   # a failing split kernel refuses that kernel only
                 _unless_failed_buffer(error)
-                split_ok = False
-    return passed, native, split_ok
+                return False
+
+        supported = split_attention_supported(queries, keys, values, ratio)
+        if routes:
+            split_simd = split_simd is not False and supported and _check_split(False)
+        if check_nax:
+            split_nax = split_nax is not False and supported and _check_split(True)
+    return passed, native, (bool(split_simd) if routes else None), (bool(split_nax) if check_nax else None)
 
 
 def _qsa_tree_admit(language_model, cache, rows):
     """Take the verdict on `rows`-row draft trees past the QSA indexer's sparse start, once per geometry."""
     layers = getattr(getattr(language_model, "model", None), "layers", ())
     for layer, entry in zip(layers, cache):
-        attention = getattr(layer, "self_attn", None)
-        if getattr(attention, "indexer", None) is None or getattr(entry, "keys", None) is None:
+        layer_attn = getattr(layer, "self_attn", None)
+        if getattr(layer_attn, "indexer", None) is None or getattr(entry, "keys", None) is None:
             continue
-        geometry = _qsa_tree_geometry(attention, entry.keys.dtype)
-        routes = [route for route in _qsa_tree_pick_routes(attention.indexer.n_heads) if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
-        if not routes or _qsa_tree_routes() is None:
+        geometry = _qsa_tree_geometry(layer_attn, entry.keys.dtype)
+        routes = [route for route in _qsa_tree_pick_routes(layer_attn.indexer.n_heads) if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
+        need_nax = (layer_attn.indexer.compress_ratio == 4
+                    and layer_attn.num_attention_heads % layer_attn.num_key_value_heads == 0
+                    and layer_attn.num_attention_heads // layer_attn.num_key_value_heads <= 8
+                    and attention._split_attention_uses_nax(layer_attn.head_dim, entry.keys.dtype)
+                    and (geometry, rows, True) not in _QSA_TREE_SPLIT)
+        if (not routes and not need_nax) or _qsa_tree_routes() is None:
             continue
         _staged_ready()
         try:
-            picks, native, split = _qsa_tree_checked(attention, entry.keys.dtype, rows, routes)
+            picks, native, split_simd, split_nax = _qsa_tree_checked(layer_attn, entry.keys.dtype, rows, routes, check_nax = need_nax)
             # Settled once, so a route admitted on the split kernel never serves on a native kernel that failed.
-            split = _QSA_TREE_SPLIT.setdefault((geometry, rows), _settled(split))
-            verdicts = {route: _settled(verdict and (native or split)) for route, verdict in picks.items()}
+            if split_simd is not None:
+                split_simd = _QSA_TREE_SPLIT.setdefault((geometry, rows, False), _settled(split_simd))
+            if split_nax is not None:
+                _QSA_TREE_SPLIT.setdefault((geometry, rows, True), _settled(split_nax))
+            verdicts = {route: _settled(verdict and (native or split_simd)) for route, verdict in picks.items()}
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
             verdicts = dict.fromkeys(routes, False)
