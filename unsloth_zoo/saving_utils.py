@@ -6188,6 +6188,7 @@ def merge_and_overwrite_lora(
     low_disk_space_usage = False,
     use_temp_file        = False,
     cleanup_temp_file    = True,
+    without_adapter      = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Directly downloads 16bit original weights and merges LoRA
@@ -6221,14 +6222,16 @@ def merge_and_overwrite_lora(
     total_size_in_bytes = 0
     config = model.config
 
+    without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
+
     for loop_iteration in range(2):
-        if not isinstance(model, PeftModel):
+        if not isinstance(model, PeftModel) and not without_adapter:
             warnings.warn("Model is not a PeftModel (no Lora adapters detected). Skipping Merge. Please use save_pretrained() or push_to_hub() instead!")
             return None
         if loop_iteration == 0:
             # Only do on the first iteration since MXFP4 gpt-oss might already have executed this
             try:
-                model_name = get_model_name(model.config._name_or_path, load_in_4bit = False)
+                model_name = model.config._name_or_path if without_adapter else get_model_name(model.config._name_or_path, load_in_4bit = False)
             except:
                 model_name = model.config._name_or_path
             pass
@@ -6241,7 +6244,7 @@ def merge_and_overwrite_lora(
         # For a 16bit merge of an FP8 base, prefer an existing 16bit sibling (e.g.
         # unsloth/GLM-5.2-FP8 -> unsloth/GLM-5.2) and merge LoRA onto full-precision
         # weights, mirroring the 4bit flow. Only dequantize the FP8 if no sibling exists.
-        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit":
+        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" and not without_adapter:
             _sibling = _resolve_fp8_16bit_sibling(model_name, token)
             if _sibling is not None:
                 if UNSLOTH_ENABLE_LOGGING:
@@ -7191,7 +7194,7 @@ def merge_and_overwrite_lora(
     peft_config = getattr(model, "peft_config", {})
     bias_modes = {
         getattr(peft_config.get(adapter), "bias", "none")
-        for adapter in getattr(model, "active_adapters", ["default"])
+        for adapter in ([] if without_adapter else getattr(model, "active_adapters", ["default"]))
     }
     bias_modules = {
         key for key, stats in lora_weights.items()
