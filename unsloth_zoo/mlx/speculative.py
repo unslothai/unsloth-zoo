@@ -1922,6 +1922,8 @@ class EngineRow:
     # The prefill's position ids on the model (text: 2D, image / video: 3D); a lone row's step puts them back.
     rope_positions: Any = None
     logprobs: bool = True
+    # Positions the prefill ran where it kept only the last rows of ``hidden``: media can fill more than their tokens.
+    prompt_rows: int = 0
 
 
 @dataclass(frozen = True)
@@ -2375,7 +2377,7 @@ class SpeculativeEngine:
                 scan = head_scan(row.prompt) if row.hidden is not None and head_scan is not None else None
                 if scan is not None and (budget := self._scan_miss_budget(scan)) is not None:
                     scan.miss_budget = budget
-                kwargs = {k: v for k, v in (("tree_rows", initial_tree_rows), ("scan", scan)) if v}
+                kwargs = {k: v for k, v in (("tree_rows", initial_tree_rows), ("scan", scan), ("rows", row.prompt_rows)) if v}
                 with mx.stream(self._stream) if initial_tree_rows else nullcontext():
                     state.draft, draft_cache = self.drafter.start(row.prompt, row.hidden, state.pending, **kwargs)
             else:
@@ -3270,13 +3272,14 @@ class SpeculativeDraft:
         lm = getattr(model, "language_model", model)
         deltas = getattr(lm, "_rope_deltas", None)
         hidden = _features(self.drafter, last_outputs) if self.drafter is not None and last_outputs.hidden_states else None
-        if hidden is not None:
+        rows = getattr(last_outputs, "prompt_rows", 0)
+        if hidden is not None and rows <= len(row.prompt):
             hidden = self._contexts.complete(self.context_scope, row.prompt, hidden, self.context_window)
         if hidden is not None and self.prompt_tail:
             hidden = hidden[:, -self.prompt_tail :]
         return replace(
             row, rope_delta = 0 if deltas is None else int(mx.array(deltas).reshape(-1)[0].item()), hidden = hidden,
-            rope_positions = getattr(lm, "_position_ids", None),
+            rope_positions = getattr(lm, "_position_ids", None), prompt_rows = rows,
         )
 
 
@@ -3317,37 +3320,20 @@ def _engine_rounds(upstream: Callable) -> Callable:
     return run_speculative_rounds
 
 
-def _sliding_prompt_chunks(chunks, final, window, positions):
-    if not final or final[0].ndim != 3:
-        return chunks
-    remaining = window - final[0].shape[1]
-    if remaining <= 0:
-        return chunks
-    lengths = []
-    for group in (*chunks, final):
-        if len(group) != len(final) or group[0].ndim != 3:
-            return chunks
-        rows = group[0].shape[1]
-        if any(
-            x.ndim != 3 or x.shape[:2] != (1, rows)
-            or x.dtype != last.dtype or x.shape[2] != last.shape[2]
-            for x, last in zip(group, final)
-        ):
-            return chunks
-        lengths.append(rows)
-    # Expanded prompts can't recover skipped rotary positions from the token count.
-    total = sum(lengths)
-    if not window < total <= positions:
-        return chunks
-    i = len(chunks) - 1
-    while remaining > lengths[i]:
-        remaining -= lengths[i]
-        i -= 1
-    return [[x[:, -remaining:] for x in chunks[i]], *chunks[i + 1:]]
+def _last_rows(chunks, rows):
+    kept = []
+    for chunk in reversed(chunks):
+        if rows <= 0:
+            break
+        kept.insert(0, [x[:, -rows:] for x in chunk])
+        rows -= chunk[0].shape[1]
+    return kept
 
 
 def _prompt_tail_prefill(upstream: type) -> type:
     # Chunked prefill keeps hidden states only for dflash/eagle3; MTP keeps a prompt tail.
+    crops = hasattr(upstream, "_retain")   # mlx-vlm >= 0.8.6 crops to `context_limit`
+
     class SpeculativePrefill(upstream):
         unsloth_upstream = upstream
 
@@ -3357,11 +3343,11 @@ def _prompt_tail_prefill(upstream: type) -> type:
             if self.tail:
                 self.kwargs = {"return_hidden": True}
             context = getattr(drafter, "drafter", None) if isinstance(drafter, SpeculativeDraft) else None
-            self.sliding = None
+            self.window = self.rows = 0
             if (isinstance(context, ContextDrafter) and context.context_rows and isinstance(drafter._request, EngineRow)
                     and context.context_rows >= context.max_lag):
-                # Keeping a whole window preserves both the cache offset and the initial prefetch trigger.
-                self.sliding = context.context_rows, len(drafter._request.prompt)
+                # Keeping a whole window preserves the initial prefetch trigger.
+                self.window = context.context_rows
             if isinstance(context, ContextDrafter) and context.target_language() is not None:
                 from .inference import request_layer_taps
 
@@ -3376,7 +3362,16 @@ def _prompt_tail_prefill(upstream: type) -> type:
         def append(self, output):
             if not self.tail:
                 self._recorded(output)
-                return super().append(output)
+                if self.window:
+                    if self.rows is None or not output.hidden_states:
+                        self.chunks, self.rows = [], None   # a gap in the context: the row does not draft
+                        return
+                    self.context_limit = self.window
+                    self.rows += output.hidden_states[0].shape[1]
+                super().append(output)
+                if self.window and not crops:
+                    self.chunks = _last_rows(self.chunks, self.window)
+                return
             self.chunks = [mx.concatenate([*self.chunks, output.hidden_states[-1]], axis = 1)[:, -self.tail :]]
             mx.async_eval(self.chunks)
 
@@ -3385,8 +3380,13 @@ def _prompt_tail_prefill(upstream: type) -> type:
 
             self._recorded(output)
             release_layer_taps(self)
-            if self.sliding and self.chunks:
-                self.chunks = _sliding_prompt_chunks(self.chunks, output.hidden_states, *self.sliding)
+            if self.window and (self.rows is None or not output.hidden_states):
+                self.chunks, self.context_limit, output.hidden_states = [], None, []
+            elif self.window:
+                final = output.hidden_states[0].shape[1]
+                output.prompt_rows = self.rows + final
+                if not crops:
+                    self.chunks = _last_rows(self.chunks, self.window - final)
             if not self.tail or not self.chunks:
                 return super().finish(output)
             output.hidden_states = [*output.hidden_states[:-1], mx.concatenate([*self.chunks, output.hidden_states[-1]], axis = 1)]
@@ -4200,15 +4200,17 @@ class ContextDrafter:
         return []
 
     def start(self, prompt: Sequence[int], hidden: mx.array | None, pending: int, *, tree_rows: int = 0,
-              scan = None) -> tuple[ContextRow | None, list]:
-        """``hidden`` holds the features of every prefilled position; without them the row does not draft."""
+              scan = None, rows: int = 0) -> tuple[ContextRow | None, list]:
+        """``hidden`` holds the features of every prefilled position or, of ``rows``, at least the last window's;
+        without them the row does not draft."""
         if hidden is None:
             return None, []
         row = ContextRow(self.model.make_cache())
-        if self.context_rows is not None and len(prompt) > hidden.shape[1] >= self.context_rows:
+        rows = max(len(prompt), rows)
+        if self.context_rows is not None and rows > hidden.shape[1] >= self.context_rows:
             # A hit's window sits where a whole prompt's trim leaves it; a shorter context fills its caches from position 0.
             for entry in row.cache:
-                entry.offset += len(prompt) - int(hidden.shape[1])
+                entry.offset += rows - int(hidden.shape[1])
         row.tree_rows = tree_rows
         if scan is not None:
             row.scan = scan
