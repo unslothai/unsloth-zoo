@@ -8793,7 +8793,7 @@ def _mlx_generate(self, *args, **kwargs):
             # As transformers: the whole prompt and reply, not mlx-lm's last 20 tokens.
             from .grpo import hf_logits_warper
             logits_processors.append(hf_logits_warper(
-                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, suppressed=()),
                 prompt_ids,
             ))
         logits_processors += make_logits_processors(

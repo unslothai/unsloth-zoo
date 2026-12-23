@@ -941,6 +941,7 @@ class GRPOSampling:
     min_p: float | None = None
     repetition_penalty: float = 1.0
     min_p_first: bool = False  # vLLM's order: min-p before top-k and top-p
+    suppressed: tuple = ()  # token ids the sampler never draws
 
     def __post_init__(self):
         valid = {
@@ -962,7 +963,7 @@ class GRPOSampling:
     def warps(self):
         return (
             self.temperature != 1.0 or self.top_p < 1.0 or bool(self.top_k)
-            or bool(self.min_p) or self.repetition_penalty != 1.0
+            or bool(self.min_p) or self.repetition_penalty != 1.0 or bool(self.suppressed)
         )
 
 
@@ -999,6 +1000,9 @@ def hf_logits_filter(sampling, logits):
         probs = mx.softmax(logits, axis=-1)
         floor = sampling.min_p * mx.max(probs, axis=-1, keepdims=True)
         return mx.where(probs < floor, removed, logits)
+    if sampling.suppressed:
+        never = (mx.arange(vocab)[:, None] == mx.array(sampling.suppressed)).any(-1)
+        logits = mx.where(never, removed, logits)
     if sampling.min_p and sampling.min_p_first:
         logits = min_p(logits)
     if sampling.top_k:
@@ -1217,7 +1221,7 @@ class GRPOBatchPlan:
         skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None, media_signatures=None,
         prefix_grouping=False,
         first_pass_slots=0, sampler_logps=False, sampler_head=0, untruncated_logps=False, truncated_support=None,
-        retained_rs=None,
+        retained_rs=None, vllm_placeholders=None,
     ):
         self._dataset = dataset
         self._first_pass_slots = first_pass_slots
@@ -1243,8 +1247,12 @@ class GRPOBatchPlan:
         self.sampler_logps = sampler_logps
         self.sampler_head = sampler_head
         self.untruncated_logps = untruncated_logps
+        if vllm_placeholders:  # whichever engine samples and whatever the split holds: a run has one loss
+            self.sampling = dataclasses.replace(sampling, suppressed=vllm_placeholders)
+            truncated_support = truncated_support and dataclasses.replace(truncated_support, suppressed=vllm_placeholders)
         self.truncated_support = truncated_support
         self.retained_rs = retained_rs
+        self._vllm_placeholders = vllm_placeholders  # None: vLLM takes no image prompts
         self._mismatch_warned = self._all_masked_warned = False
         self._truncation_warned = None
         self.with_reference = with_reference
@@ -1602,8 +1610,17 @@ class GRPOBatchPlan:
         # Read again each generation and held only for it: the plan keeps no pixels.
         encoded = {prompt: self._reencode(prompt, row) for prompt, row in read.items()} if self.vision else {}
         images = any(inputs is not None for *_, inputs in encoded.values())
-        if self._vllm_params is not None and not images:
-            return self._finish_generation(visit, prompts, read, encoded, self._generate_vllm(visit, prompts))
+        if self._vllm_params is not None and (not images or self._vllm_takes(encoded)):
+            results = self._generate_vllm(visit, prompts, encoded if images else {})
+            if results is not None:
+                return self._finish_generation(visit, prompts, read, encoded, results)
+        asked = {**(self._vllm_params or {})}
+        if asked.get("stop_token_ids") == [self.eos_id]:
+            del asked["stop_token_ids"]
+        lost = [name for name in ("stop", "stop_token_ids", *_VLLM_UNREPLAYED) if asked.get(name)]
+        if lost:
+            warnings.warn(
+                f"Unsloth MLX GRPO: image prompts that sample on MLX ignore vllm_sampling_params' {', '.join(lost)}.", stacklevel=2)
         engine = None if images else generate_module.text_engine_model(self._model)
         text = engine is not None
         recorded, draw = _rollout_draw(self.sampling, self.untruncated_logps and self.captures)
@@ -1643,8 +1660,25 @@ class GRPOBatchPlan:
             )
         return self._finish_generation(visit, prompts, read, encoded, results)
 
-    def _generate_vllm(self, visit, prompts):
-        """Rollouts from the model's vLLM engine with a snapshot of the live adapter."""
+    def _vllm_takes(self, encoded):
+        """Whether the engine samples these image prompts; clips stay on MLX, since vLLM would sample their frames again."""
+        from PIL import Image
+
+        return self._vllm_placeholders is not None and all(
+            isinstance(item, Image.Image) for _, _, media, _ in encoded.values() for item in media
+        )
+
+    def _vllm_prompt(self, prompt, encoded):
+        media = encoded[prompt][2] if encoded else ()
+        if not media:
+            return {"prompt_token_ids": list(self._prompt_ids[prompt])}
+        # vLLM's own processor expands each image's placeholder.
+        ids = encode_mlx_text(self._tokenizer, encoded[prompt][1], add_special_tokens=False)
+        return {"prompt_token_ids": [int(token) for token in ids], "multi_modal_data": {"image": list(media)}}
+
+    def _generate_vllm(self, visit, prompts, encoded):
+        """Rollouts from the model's vLLM engine with a snapshot of the live adapter; None once vLLM refuses an image
+        prompt or expands it to other tokens than the trainer scores."""
         from vllm import SamplingParams as VLLMSamplingParams
 
         from ..score_centering import _lift_engine_max_logprobs
@@ -1654,23 +1688,38 @@ class GRPOBatchPlan:
         captured = {} if head is None else {"logprobs": head, "flat_logprobs": True}
         _lift_engine_max_logprobs(self._model.vllm_engine, head or 0)
         request = load_lora(self._model, load_tensors=True)
-        params = [
-            VLLMSamplingParams(
-                **self._vllm_params, max_tokens=self._max_tokens[prompt],
-                seed=_derived_seed(self.seed, visit, 0, row), **captured,
-            )
-            for row, prompt in enumerate(prompts)
-        ]
         untruncated = bool(captured) and self.untruncated_logps and _filtered(self.sampling)
+        if self.sampling.suppressed:  # the trainer's forward would pair a sampled placeholder with an image
+            captured["logit_bias"] = {
+                **(self._vllm_params.get("logit_bias") or {}), **dict.fromkeys(self.sampling.suppressed, -math.inf)}
+        problem = "expands these image prompts to other tokens than the trainer's"
         try:
+            params = [
+                VLLMSamplingParams(
+                    **{**self._vllm_params, **captured}, max_tokens=self._max_tokens[prompt],
+                    seed=_derived_seed(self.seed, visit, 0, row),
+                )
+                for row, prompt in enumerate(prompts)
+            ]
             # An in-process engine runs its MLX layers on this thread.
             with self._rollout_context(), untruncated_logprobs() if untruncated else nullcontext():
                 outputs = self._model.vllm_engine.generate(
-                    [{"prompt_token_ids": list(self._prompt_ids[prompt])} for prompt in prompts],
+                    [self._vllm_prompt(prompt, encoded) for prompt in prompts],
                     params, lora_request=request, use_tqdm=False,
                 )
+        except Exception as error:  # vLLM's image processing raises its own, ValueError and RuntimeError
+            # A failed step, unlike a refusal, leaves requests in the engine that the next generation would run into.
+            if not encoded or self._model.vllm_engine.llm_engine.has_unfinished_requests():
+                raise
+            outputs, problem = None, f"refuses these image prompts ({error})"
         finally:
             release_lora(self._model, request)
+        if outputs is None or encoded and any(
+            tuple(output.prompt_token_ids) != self._prompt_ids[prompt] for output, prompt in zip(outputs, prompts)
+        ):
+            self._vllm_placeholders = None
+            warnings.warn(f"Unsloth MLX GRPO: vLLM {problem}, so image prompts sample on MLX.", stacklevel=2)
+            return None
         return [_VLLMRollout(output.outputs[0], self.eos_id, self._max_tokens[prompt], head)
                 for output, prompt in zip(outputs, prompts)]
 
@@ -2102,7 +2151,7 @@ def create_grpo_batch_plan(
     prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
-    untruncated_logprobs=False, truncated_support=None, retained_rs=None,
+    untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -2165,7 +2214,7 @@ def create_grpo_batch_plan(
         sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
         sampler_logps=sampler_logps, sampler_head=sampler_head, untruncated_logps=untruncated_logprobs,
-        truncated_support=truncated_support, retained_rs=retained_rs,
+        truncated_support=truncated_support, retained_rs=retained_rs, vllm_placeholders=vllm_placeholders,
     )
 
 
@@ -2175,7 +2224,7 @@ def create_grpo_eval_plan(
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None,
     rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0, untruncated_logprobs=False,
-    truncated_support=None,
+    truncated_support=None, vllm_placeholders=None,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; no ScaleRL sample weights, as CUDA Unsloth weights training only."""
@@ -2202,7 +2251,7 @@ def create_grpo_eval_plan(
         processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
         sampler_logps=bool(sampler_logprobs) and not rollout_old, sampler_head=sampler_head,
         untruncated_logps=untruncated_logprobs,
-        truncated_support=truncated_support,
+        truncated_support=truncated_support, vllm_placeholders=vllm_placeholders,
     )
 
 _GENERATION_KWARGS = (

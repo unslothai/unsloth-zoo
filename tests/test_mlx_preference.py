@@ -5369,9 +5369,10 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     import numpy as np
     import mlx.core as mx
     from PIL import Image
-    from unsloth_zoo.mlx import generate as generate_module
+    from unsloth_zoo.mlx import generate as generate_module, vllm_utils
     from unsloth_zoo.mlx.grpo import (
-        GRPOObjective, GRPOSampling, _grpo_vision_batch, completion_logps, create_grpo_batch_plan, make_grpo_loss_fn)
+        GRPOObjective, GRPOSampling, _grpo_vision_batch, completion_logps, create_grpo_batch_plan,
+        hf_logits_filter, kept_set_logps, make_grpo_loss_fn)
 
     calls, seen, reads = [], {}, []
     monkeypatch.setattr(generate_module, "generate_batch", lambda model, processor, requests, defaults=None: calls.append(
@@ -5382,9 +5383,10 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     data = Rows([{"prompt": user("hi"), "image": image(4)}, {"prompt": user("yo"), "image": None},
                  {"prompt": user("ok"), "image": [image(6), image(8)]}])
     processor, encode = _grpo_vision_processor(), Tokenizer().encode
-    build = lambda rows: create_grpo_batch_plan(
+    build = lambda rows, **options: create_grpo_batch_plan(
         rows, None, num_generations=2, batch_size=2, steps_per_generation=3, num_iterations=1, grad_accum=1,
-        sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=3, processor=processor, model_config={})
+        sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=9, processor=processor, model_config={},
+        **options)
     plan, model = build(data), _VisionLanguageModel()
     model.language_model, model.config = types.SimpleNamespace(named_modules=lambda: []), {"model_type": "gemma4"}
     assert plan._prompt_ids[:2] == [tuple(encode("<user>") + [60, 61] + encode("hi<assistant>")), tuple(encode("<user>yo<assistant>"))]
@@ -5421,6 +5423,56 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
         kept, defaults, shaped = [[-np.inf, -np.inf, 4.0, 6.0]], calls[-1][3], calls[-1][1][1].logits_processors[0](mx.array([1]), mx.array([[0.0, 1.0, 2.0, 3.0]]))  # noqa: E501
         assert sorted(slots) == sorted((list(capture._prompt_ids[row // 2]), [-row - 0.5 * t for t in range(2 + row % 3)]) for row in range(6 * defaults.logprob_arrays)) and defaults.logprob_arrays == ("sampler_logprobs" in options) and defaults.logits_warp is None  # noqa: E501
         assert (shaped.tolist(), defaults.draw_filter(shaped).tolist()) == ([[0.0, 2.0, 4.0, 6.0]], kept) if untruncated else (shaped.tolist(), defaults.draw_filter) == (kept, None)  # noqa: E501
+    # A vLLM engine that runs the whole vision model takes the images, its own processor expanding their placeholders.
+    sent, expand = [], lambda ids: [token for i in ids for token in ([60, 61] if i == 60 else [i])]
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(SamplingParams=lambda **kwargs: types.SimpleNamespace(**kwargs)))
+    monkeypatch.setattr(vllm_utils, "load_lora", lambda model, load_tensors: None)
+    monkeypatch.setattr(vllm_utils, "release_lora", lambda model, used: None)
+    monkeypatch.setattr(processor.tokenizer, "encode", lambda text, **_: [
+        i for n, piece in enumerate(text.split("<img>")) for i in [60] * bool(n) + encode(piece)])
+    model.vllm_engine = types.SimpleNamespace(generate=lambda prompts, params, **_: sent.append((prompts, params)) or [types.SimpleNamespace(
+        prompt_token_ids=expand(p["prompt_token_ids"]), outputs=[types.SimpleNamespace(token_ids=[1])]) for p in prompts])
+    (served := build(data, truncated_support=GRPOSampling(top_k=2), vllm_placeholders=(60, 61))).bind(
+        model, [lambda completions, **_: [0.0] * 6], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0), vllm_params={"logit_bias": {5: 1.0}, "stop_token_ids": [9]})
+    calls.clear()
+    served.materialize(0)
+    (prompts, params), = sent
+    assert not calls and [len(p.get("multi_modal_data", {"image": ()})["image"]) for p in prompts[::2]] == [1, 0, 2]
+    assert [p["prompt_token_ids"].count(60) for p in prompts[::2]] == [1, 0, 2]
+    assert all(p.logit_bias == {5: 1.0, 60: -math.inf, 61: -math.inf} for p in params)
+    # The kept set never holds a placeholder: here the top two logits.
+    logits = mx.array([[[0.0, 1.0, *[-9.0] * 58, 5.0, 5.0]]])
+    assert kept_set_logps(logits, mx.array([[1]]), served.truncated_support).item() == pytest.approx(-math.log1p(math.exp(-1)))
+    served.materialize(1)  # held: the same generation
+    served._generate_vllm(0, [1], {})
+    assert sent.pop()[1][0].logit_bias[60] == -math.inf  # the kept set leaves it out for a text generation too
+    text_split = build([data[1]] * 3, vllm_placeholders=(60, 61))  # an evaluation of texts shares the training loss
+    assert not text_split.vision and text_split.sampling.suppressed == (60, 61) and GRPOSampling(suppressed=(3,)).warps
+    native = GRPOSampling(top_k=2, min_p=0.5, min_p_first=True, suppressed=(3,))  # and MLX draws from that same set
+    assert (hf_logits_filter(native, mx.array([[0.0, 1.0, 1.1, 5.0]])) > -mx.inf).tolist() == [[False, True, True, False]]
+    assert not served._vllm_takes({0: ((), "", (image(4), object()), {})})  # a clip
+    expand = lambda ids: ids  # noqa: E731
+    with pytest.warns(UserWarning, match="expands these image prompts to other tokens"):
+        served.materialize(3)
+    with pytest.warns(UserWarning, match="on MLX ignore vllm_sampling_params' stop_token_ids, logit_bias"):
+        served.materialize(6)
+    assert len(calls) == len(sent) == 2  # MLX samples from then on
+    served._vllm_placeholders, pending, released = (60, 61), [], []
+    monkeypatch.setattr(vllm_utils, "release_lora", lambda *_: released.append(True))
+    monkeypatch.setattr(sys.modules["vllm"], "SamplingParams", lambda **_: (_ for _ in ()).throw(RuntimeError("too long")))
+    model.vllm_engine.llm_engine = types.SimpleNamespace(has_unfinished_requests=lambda: bool(pending))
+    with pytest.warns(UserWarning, match=r"refuses these image prompts \(too long\)"):
+        served.materialize(0)
+    with pytest.raises(RuntimeError, match="too long"):  # a text prompt has no other way
+        served._generate_vllm(0, [1], {})
+    def fail(prompts, *_, **__):  # a step that fails after its requests were queued
+        pending.extend(prompts)
+        raise RuntimeError("too long")
+    monkeypatch.setattr(sys.modules["vllm"], "SamplingParams", lambda **_: None)
+    model.vllm_engine.generate = fail
+    with pytest.raises(RuntimeError, match="too long"):
+        served._generate_vllm(0, [0], {0: ((), "", (image(4),), {})})
+    assert len(released) == 3
     data[2]["prompt"] = user("changed")
     with pytest.raises(ValueError, match="row 2 encodes to a different prompt"):
         plan.materialize(3)
@@ -5705,8 +5757,8 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
             events.append(("generate", lora_request))
             self.prompts, self.params = prompts, params
             flat = lambda ids, k: types.SimpleNamespace(  # each token's own entry, then a head of k  # noqa: E731
-                token_ids=[token for i in ids for token in (i, *range(10, 10 + k))],
-                logprobs=[value for step, _ in enumerate(ids) for value in (-1.0 - sum(ids) - step, *(-0.5 - n for n in range(k)))])
+                token_ids=[token for step, i in enumerate(ids) for token in (i, *range(10 + sum(ids) + step, 10 + sum(ids) + step + k))],
+                logprobs=[value for step, _ in enumerate(ids) for value in (-1.0 - sum(ids) - step, *(-0.5 - n - sum(ids) - step for n in range(k)))])
             return [types.SimpleNamespace(outputs=[types.SimpleNamespace(
                 token_ids=ids, finish_reason=reason, stop_reason=stop, logprobs=flat(ids, param.kwargs.get("logprobs", 0)))])
                 for (reason, stop, ids), param in zip(finishes, params)]
@@ -5748,8 +5800,11 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
         for row, scored, (start, end) in zip(ids.tolist(), sampled.tolist(), lengths.tolist()):
             first = {(1, 2): -4.0, (1, 1): -3.0, (1,): -2.0, (2,): -12.0}[tuple(row[start:end])]  # each row its own
             assert scored[start - 1:end - 1] == [first - step for step in range(end - start)] and not any(scored[:start - 1])  # noqa: E501
-    (head_ids, head_logps), (start, end) = plan.materialize(0)[-1], lengths.tolist()[0]
-    assert head_ids[0].tolist()[start - 1:end - 1] == [[10, 11]] * (end - start) and head_logps[0].tolist()[end - 2] == [-0.5, -1.5]
+    head_ids, head_logps = plan.materialize(0)[-1]
+    for scored, ids, logps, (start, end) in zip(sampled.tolist(), head_ids.tolist(), head_logps.tolist(), lengths.tolist()):
+        first = 9 - int(scored[start - 1])  # 10 + sum(ids), the row's own
+        assert ids[start - 1:end - 1] == [[first + step, first + step + 1] for step in range(end - start)]
+        assert logps[start - 1:end - 1] == [[9.5 - first - step, 8.5 - first - step] for step in range(end - start)]
     assert model.vllm_engine.llm_engine.model_config.max_logprobs == 2 and [2] in seen["ids"]
 
 
@@ -5799,7 +5854,7 @@ def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch
 
     plans = []
 
-    def fake_vllm(self, visit, prompts):
+    def fake_vllm(self, visit, prompts, encoded):
         plans.append(id(self))
         return [grpo_module._VLLMRollout(types.SimpleNamespace(token_ids=[1, 2], logprobs=types.SimpleNamespace(
             token_ids=[1, 2], logprobs=[-1.0, -2.0])), head=0) for _ in prompts]

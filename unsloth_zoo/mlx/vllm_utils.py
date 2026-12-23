@@ -172,12 +172,12 @@ def _in_process_engine_loads(model):
     try:
         import vllm_metal.v1.model_lifecycle as lifecycle
     except ImportError:
-        yield
+        yield ()
         return
     from .utils import exempt_from_gradient_checkpointing
 
     original, original_vlm = lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model
-    outcomes = []
+    outcomes, whole = [], []
 
     def shared(load_engine, lazy):
         # Lazy so replaced checkpoint arrays are never read; inside the load, since the runner compiles over them next.
@@ -196,6 +196,7 @@ def _in_process_engine_loads(model):
         return shared(lambda lazy: original(model_path, lazy=lazy, **kwargs), lazy)
 
     def load_vlm(model_path, lazy=False, **kwargs):
+        whole.append(model_path)
         return shared(lambda lazy: (original_vlm(model_path, lazy=lazy, **kwargs),), lazy)[0]
 
     try:  # Gemma 4 serves vision from towers of an mlx-vlm composite it loads itself, next to the mlx-lm text model.
@@ -205,19 +206,34 @@ def _in_process_engine_loads(model):
     original_sidecar = Gemma4VisionSidecar and Gemma4VisionSidecar.__dict__["load"]
 
     def load_sidecar(cls, model_path, **kwargs):
-        return original_sidecar.__func__(cls, model_path, **{"load_composite": lambda path: load_vlm(path, lazy=True), **kwargs})
+        try:
+            return original_sidecar.__func__(cls, model_path, **{"load_composite": lambda path: load_vlm(path, lazy=True), **kwargs})
+        finally:
+            whole.clear()  # its text model is another one
 
     lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model = load, load_vlm
     if Gemma4VisionSidecar is not None:
         Gemma4VisionSidecar.load = classmethod(load_sidecar)
     try:
-        yield
+        yield whole
         # Only an engine holding the training arrays samples from the base being trained (see the GRPO trainer).
         model._unsloth_vllm_shared = bool(outcomes) and all(outcomes)
     finally:
         lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model = original, original_vlm
         if Gemma4VisionSidecar is not None:
             Gemma4VisionSidecar.load = original_sidecar
+
+
+def _image_placeholders(engine):
+    """The multimodal placeholder ids of an engine running the whole mlx-vlm model, None when it refuses images; as
+    unsloth_zoo.vllm_utils finds them, whose import patches vLLM."""
+    config = engine.llm_engine.vllm_config.model_config
+    if config.multimodal_config is None or not config.multimodal_config.get_limit_per_prompt("image"):
+        return None
+    text = config.hf_config.get_text_config()
+    found = {getattr(holder, f"{kind}_token_{end}", None) for holder in (config.hf_config, text)
+             for kind in ("image", "video", "audio") for end in ("id", "index")}
+    return tuple(sorted(i for i in found if type(i) is int and 0 <= i < text.vocab_size))
 
 
 def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_rank=64, enable_lora=True, seed=0):
@@ -261,10 +277,11 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
 
     token = _MLX_MODEL_FILE_TRUST.set(engine_kwargs["trust_remote_code"])
     try:
-        with _in_process_engine_loads(model):
+        with _in_process_engine_loads(model) as whole:
             engine = LLM(**engine_kwargs)
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
+    engine._unsloth_placeholder_ids = _image_placeholders(engine) if whole else None
     engine._unsloth_in_memory_lora = _serve_in_memory_loras(engine)
     return engine
 
@@ -347,6 +364,16 @@ def plain_lora(model):
     modules = list(iter_mlx_lora_modules(model))
     trainable = (name.rsplit(".", 1)[-1] for name, _ in tree_flatten(model.trainable_parameters()))
     return bool(modules) and all(type(m) is LoRALinear for _, m in modules) and all(n in ("lora_a", "lora_b") for n in trainable)
+
+
+def image_placeholders(model):
+    """The placeholder ids of a model whose engine sees images as it trains on them, else None: the engine applies LoRA to
+    the language model only, so one on the vision layers would leave it the base model's image features."""
+    from .utils import iter_mlx_lora_modules
+
+    if any("language_model" not in name.split(".") for name, _ in iter_mlx_lora_modules(model)):
+        return None
+    return getattr(model.vllm_engine, "_unsloth_placeholder_ids", None)
 
 
 def _live_adapter(model):

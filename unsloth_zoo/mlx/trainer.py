@@ -10343,11 +10343,14 @@ class MLXGRPOTrainer(MLXTrainer):
         return reads or (self._grpo_vllm or bool(centering)) and objective.off_policy_mask_threshold is not None
 
     def _grpo_rollout_options(self, args, centering, support):
+        from .vllm_utils import image_placeholders
+
         return dict(
             sampling=grpo_sampling(args, self._grpo_vllm), score_temperature=args.temperature,
             rollout_logprobs_as_old=args.rollout_logprobs_as_old,
             sampler_logprobs=self._grpo_reads_sampler(args, centering), sampler_head=centering,
             untruncated_logprobs=grpo_untruncated_logprobs(args), truncated_support=support,
+            vllm_placeholders=image_placeholders(self.model) if self._grpo_vllm else None,
         )
 
     def _create_grpo_plan(self, dataset, num_batches, num_epochs):
