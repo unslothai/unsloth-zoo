@@ -2365,11 +2365,13 @@ def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed
 
 # Fused MXFP4 GEMM auto cutoff, rows per expert, per capability: dequantize + grouped GEMM from here on. Whole
 # gpt-oss-20b LoRA steps: RTX 5090 (sm_120); RTX 4090 (sm_89: 17% faster at 320 rows, 5% at 384, 2% slower at 448).
-# Other cards keep the B200 kernel timing.
+# Other cards keep the B200 kernel timing, as do sm_89 cards other than GeForce RTX 40 (L4, L40, RTX Ada: unmeasured).
 _MXFP4_AUTO_MAX_ROWS = {(12, 0): 768, (8, 9): 384}
 
 
-def _mxfp4_default_max_rows(capability):
+def _mxfp4_default_max_rows(capability, name = ""):
+    if tuple(capability) == (8, 9) and not name.startswith("NVIDIA GeForce RTX 40"):
+        return 192
     return _MXFP4_AUTO_MAX_ROWS.get(tuple(capability), 192)
 
 
@@ -2378,7 +2380,9 @@ def _mxfp4_auto_max_rows(device):
     """Cutoff for an indexed CUDA device; constant under torch.compile, as the capability dict fills mid-trace."""
     if is_rocm_torch(torch):
         return 192
-    return _mxfp4_default_max_rows(_triton_grouped_mm_capability(device.index))
+    capability = _triton_grouped_mm_capability(device.index)
+    name = torch.cuda.get_device_name(device.index) if capability == (8, 9) else ""
+    return _mxfp4_default_max_rows(capability, name)
 
 
 def _mxfp4_fused_max_rows(device):

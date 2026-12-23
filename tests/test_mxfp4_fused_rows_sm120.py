@@ -2,7 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 384 on sm_89, 192 elsewhere (no GPU needed)."""
+"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 384 on GeForce RTX 40, 192 elsewhere (no GPU needed)."""
 
 import os
 import subprocess
@@ -20,7 +20,8 @@ E = 32
 
 @pytest.fixture
 def arch(monkeypatch):
-    def make(capability, rocm = False):
+    def make(capability, rocm = False, name = ""):
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda device = None: name)
         monkeypatch.setattr(mg, "mxfp4_grouped_mm_available", lambda device = None: True)
         monkeypatch.setattr(mu, "_triton_grouped_mm_capability", lambda index: tuple(capability))
         monkeypatch.setattr(mu, "is_rocm_torch", lambda torch_module = None: rocm)
@@ -53,8 +54,17 @@ def test_other_archs_keep_192(arch, capability):
 
 
 @pytest.mark.parametrize("rows, want", [(128, True), (192, True), (320, True), (383, True), (384, False), (1024, False)])
-def test_sm89_fuses_below_384(arch, rows, want):
-    assert fused(arch((8, 9)), rows) is want
+@pytest.mark.parametrize("name", ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU"])
+def test_rtx40_fuses_below_384(arch, rows, want, name):
+    assert fused(arch((8, 9), name = name), rows) is want
+
+
+@pytest.mark.parametrize("name", ["NVIDIA L4", "NVIDIA L40S", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX 6000 Ada Generation"])
+def test_other_sm89_cards_keep_192(arch, name):
+    param = arch((8, 9), name = name)
+    assert fused(param, 191)
+    assert not fused(param, 192)
+    assert not fused(param, 320)
 
 
 def test_rocm_keeps_192(arch):
