@@ -3847,6 +3847,8 @@ pass
 
 from datasets import (Dataset, Features, IterableDataset, Value,)
 from datasets.formatting.formatting import LazyBatch
+from .datasets_video_reader import patch_datasets_missing_video_reader
+patch_datasets_missing_video_reader()
 try:
     from trl.trainer.utils import ConstantLengthDataset
 except:

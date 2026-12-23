@@ -541,6 +541,7 @@ def _mlx_declared_iterable_length(dataset):
     return int(length)
 
 
+from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
     _config_get,
     is_mlx_norm_parameter_path,
@@ -2872,6 +2873,7 @@ class MLXTrainer:
     ):
         # A caller-built model skips from_pretrained, which installs zoo's gelu_approx; training traces it first.
         apply_gelu_approx_finite_grad()
+        patch_datasets_missing_video_reader()
         self.model = model
         self.tokenizer = tokenizer
         self.processor = processor
@@ -11001,6 +11003,7 @@ class MLXDecisionTrainer:
         compute_metrics = None,
         preprocess_logits_for_metrics = None,
     ):
+        patch_datasets_missing_video_reader()
         self.compute_metrics, self.preprocess_logits_for_metrics = compute_metrics, preprocess_logits_for_metrics
         self.model = model
         self._reference = None
