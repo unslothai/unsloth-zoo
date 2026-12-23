@@ -1103,6 +1103,200 @@ def _stub_gguf_export(monkeypatch, tmp_path):
     return loader, model, calls
 
 
+@pytest.mark.parametrize("method", ["gguf", "merged_16bit", "lora"])
+def test_cpu_sentencepiece_save_and_reload(monkeypatch, tmp_path, method):
+    import json
+    from pathlib import Path
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo import llama_cpp
+
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    model.save_pretrained = lambda path: None
+    cached = tmp_path / "tokenizer.model"
+    cached.write_bytes(b"sentencepiece")
+
+    def download(repo_id, filename, **kwargs):
+        assert (repo_id, filename) == ("org/tokenizer", "tokenizer.model")
+        return str(cached)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    tokenizer = _cpu_sft_tokenizer()
+    tokenizer.name_or_path = "org/tokenizer"
+    tokenizer.add_tokens(["<start_of_turn>"], special_tokens = True)
+    index = str(tokenizer.convert_tokens_to_ids("<start_of_turn>"))
+
+    def check(path):
+        assert (path / "tokenizer.model").read_bytes() == b"sentencepiece"
+        token = json.loads((path / "tokenizer_config.json").read_text())["added_tokens_decoder"][index]
+        assert token["content"] == "<start_of_turn>" and token["special"] is True
+
+    if method != "gguf":
+        local = tmp_path / "local"
+        loader.save_pretrained_merged(model, local, tokenizer, save_method = method)
+        check(local)
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(str(local))
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda *a, **kw: pytest.fail("local reload went online"))
+
+    def convert(output, merged, **kwargs):
+        check(Path(merged))
+        return [output + ".Q8_0.gguf"], None
+
+    monkeypatch.setattr(llama_cpp, "convert_to_gguf", convert)
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), tokenizer)
+
+
+def _byte_fallback_tokenizer(name_or_path, byte_fallback = True):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE(vocab = {"<unk>": 0, "a": 1}, merges = [], unk_token = "<unk>", byte_fallback = byte_fallback))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, unk_token = "<unk>")
+    tokenizer.name_or_path = str(name_or_path)
+    return tokenizer
+
+
+@pytest.mark.parametrize("name", ["adapter", ""])
+@pytest.mark.parametrize("byte_fallback", [True, False])
+def test_cpu_sentencepiece_falls_back_to_the_base_model(monkeypatch, tmp_path, name, byte_fallback):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    base, adapter, out = tmp_path / "base" / "sub", tmp_path / "adapter", tmp_path / "out"
+    base.mkdir(parents = True)
+    adapter.mkdir()
+    (base / "tokenizer.model").write_bytes(b"base")
+    model._unsloth_tokenizer_base_source = (str(base.parent), {"subfolder": "sub"})
+    loader.save_pretrained_merged(model, out, _byte_fallback_tokenizer(adapter if name else "", byte_fallback))
+    assert (out / "tokenizer.model").is_file() is byte_fallback
+
+
+def _sentencepiece_pair(folder, words):
+    """A real tokenizer.model in `folder` and the fast tokenizer holding the same vocabulary."""
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from transformers.convert_slow_tokenizer import import_protobuf
+
+    proto = import_protobuf().ModelProto()
+    vocab = {word: i for i, word in enumerate(["<unk>", *words])}
+    for word in vocab:
+        proto.pieces.add(piece = word, score = 0.0)
+    folder.mkdir()
+    (folder / "tokenizer.model").write_bytes(proto.SerializeToString())
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object = Tokenizer(models.BPE(vocab = vocab, merges = [], unk_token = "<unk>", byte_fallback = True)))
+    tokenizer.name_or_path = str(folder)
+    return proto.SerializeToString(), tokenizer
+
+
+def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    first, first_tokenizer = _sentencepiece_pair(tmp_path / "first", ["a", "b", "c"])
+    second, second_tokenizer = _sentencepiece_pair(tmp_path / "second", ["b", "a", "c"])
+    out = tmp_path / "out"
+    saved = lambda: (out / "tokenizer.model").read_bytes() if (out / "tokenizer.model").is_file() else None
+
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() == first
+    loader.save_pretrained_merged(model, out, second_tokenizer)
+    assert saved() == second
+    second_tokenizer.name_or_path = ""
+    loader.save_pretrained_merged(model, out, second_tokenizer)
+    assert saved() == second
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "second"), {})
+    first_tokenizer.name_or_path = ""
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+    first_tokenizer.name_or_path = str(tmp_path / "second")
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+
+    def offline(*args, **kwargs):
+        raise LocalEntryNotFoundError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    (out / "tokenizer.model").write_bytes(second)
+    first_tokenizer.name_or_path = "org/first"
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "first"), {})
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() == first
+
+
+def test_cpu_sentencepiece_base_must_cover_an_extended_vocabulary(monkeypatch, tmp_path):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    base, tokenizer = _sentencepiece_pair(tmp_path / "base", ["a", "b"])
+    _, extended = _sentencepiece_pair(tmp_path / "extended", ["a", "b", "c"])
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "base"), {})
+    tokenizer.name_or_path = extended.name_or_path = ""
+    tokenizer.add_tokens(["<added>"], special_tokens = True)
+    loader.save_pretrained_merged(model, tmp_path / "one", tokenizer)
+    assert (tmp_path / "one" / "tokenizer.model").read_bytes() == base
+    loader.save_pretrained_merged(model, tmp_path / "two", extended)
+    assert not (tmp_path / "two" / "tokenizer.model").exists()
+
+
+def test_cpu_sentencepiece_link_out_of_the_source_is_not_copied(monkeypatch, tmp_path):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    source, out = tmp_path / "source", tmp_path / "out"
+    source.mkdir()
+    (tmp_path / "secret").write_bytes(b"secret")
+    try:
+        (source / "tokenizer.model").symlink_to(tmp_path / "secret")
+    except OSError:
+        pytest.skip("symlinks need a privilege here")
+    loader.save_pretrained_merged(model, out, _byte_fallback_tokenizer(source))
+    assert not (out / "tokenizer.model").exists()
+
+
+@pytest.mark.parametrize("byte_fallback", [True, False])
+def test_cpu_sentencepiece_warns_when_the_lookup_is_offline(monkeypatch, tmp_path, caplog, byte_fallback):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from unsloth_zoo import llama_cpp
+
+    def offline(*args, **kwargs):
+        raise LocalEntryNotFoundError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    with caplog.at_level("WARNING", logger = llama_cpp.logger.name):
+        llama_cpp.preserve_sentencepiece_tokenizer_assets(_byte_fallback_tokenizer("org/model", byte_fallback), tmp_path)
+    assert ("Could not restore SentencePiece" in caplog.text) is byte_fallback
+
+
+@pytest.mark.parametrize("case", ["missing", "no_model", "correct", "stale", "write_error"])
+def test_cpu_sentencepiece_restore_is_selective(monkeypatch, tmp_path, case):
+    import json
+    from types import SimpleNamespace
+    from tokenizers import AddedToken
+    from unsloth_zoo import llama_cpp
+
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    src, out = tmp_path / "src", tmp_path / "out"
+    out.mkdir()
+    if case != "missing":
+        src.mkdir()
+    token = AddedToken("<end_of_turn>", special = True)
+    decoder = {"106": token.__getstate__()}
+    config = {"chat_template": "edited"}
+    if case in ("correct", "stale", "write_error"):
+        (out / "tokenizer.model").write_bytes(b"saved")
+        config["added_tokens_decoder"] = decoder if case == "correct" else {}
+    original = json.dumps(config)
+    path = out / "tokenizer_config.json"
+    tokenizer = SimpleNamespace(name_or_path = str(src), added_tokens_decoder = {106: token},
+                                save_pretrained = lambda directory: path.write_text(original))
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda *a, **kw: pytest.fail("local source went online"))
+    if case == "write_error":
+        def fail(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(llama_cpp, "_atomic_write_bytes", fail)
+    loader.save_pretrained_merged(model, out, tokenizer)
+    if case == "stale":
+        assert json.loads(path.read_text())["added_tokens_decoder"] == decoder
+    else:
+        assert path.read_text() == original
+
+
 @pytest.mark.parametrize("method", ["q4_k_m", "iq2_xxs"])
 def test_gguf_imatrix_file_reaches_llama_quantize(monkeypatch, tmp_path, method):
     loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
