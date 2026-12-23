@@ -86,7 +86,8 @@ def test_static_cache_step_reads_nothing_on_the_host_and_matches_the_full_forwar
     script.write_text(_STEP)
     env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", CUDA_VISIBLE_DEVICES = "",
                PYTHONPATH = _ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
-    for name in ("UNSLOTH_COMPILE_DISABLE", "UNSLOTH_ENABLE_FLEX_ATTENTION"):  # Either turns the patches off; CI sets the first.
+    # Either can turn the patches off, and CI sets the first.
+    for name in ("UNSLOTH_COMPILE_DISABLE", "UNSLOTH_ENABLE_FLEX_ATTENTION"):
         env.pop(name, None)
     proc = subprocess.run([sys.executable, str(script)], capture_output = True, text = True, env = env, timeout = 600)
     lines = [l for l in proc.stdout.splitlines() if l.startswith("RESULT ")]
