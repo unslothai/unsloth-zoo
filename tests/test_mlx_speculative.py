@@ -3035,23 +3035,34 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         assert tried[:4] == narrow[:4] and narrow[3] == S.TreeCalibration(7).alpha.tolist()
 
 
-def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch):
+@pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])
+def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, nax_passes):
     attention, asked = I.attention, []
     monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {})
+    monkeypatch.setattr(attention.nax, "nax_available", lambda: on_nax)
     monkeypatch.setattr(attention, "split_verify_attention_available", lambda: True)
     monkeypatch.setattr(attention, "split_verify_attention_ready", lambda: True)
-    monkeypatch.setattr(attention.nax, "kernel_probe_passed", lambda key, module, probe, _: asked.append((key.split(":")[-1], probe)) or "wide" not in probe)
+    monkeypatch.setattr(attention.nax, "kernel_probe_passed", lambda key, module, probe, available: asked.append((key.split(":")[-1], probe)) or available() and "wide" not in probe)
+    monkeypatch.setattr(attention, "_split_tree_nax_kernel", lambda: "built" if nax_passes else None)
     layer = SimpleNamespace(self_attn=SimpleNamespace(n_heads=32, n_kv_heads=2, head_dim=128))
-    keys = S.mx.zeros((1, 2, 16, 128), dtype=S.mx.bfloat16)
+    keys = S.mx.zeros((1, 2, 2048, 128), dtype=S.mx.bfloat16)
     args = SimpleNamespace(model=SimpleNamespace(layers=[layer])), [SimpleNamespace(keys=keys, values=keys)]
-    assert I.split_tree_widths(*args, (3, 8)) == (3, 8) and asked == [("tree", "probe_split_tree_attention")]
+    assert I.split_tree_widths(*args, (3, 8)) == (3, 8)
+    if on_nax:
+        assert asked.pop() == (attention.SPLIT_TREE_NAX_PROBE_KEY.split(":")[-1], "probe_split_tree_nax")
+    assert asked == [("tree", "probe_split_tree_attention")]
     for _ in range(2):
         assert I.split_tree_widths(*args, (3, 8, 16)) == (3, 8)
     assert asked[1:] == [("tree16", "probe_wide_split_tree_attention")]
     monkeypatch.setattr(attention, "split_verify_attention_supported", lambda *_: True)
     monkeypatch.setattr(attention, "split_verify_attention", lambda *_, mask: mask)
+    monkeypatch.setattr(attention, "_split_tree_nax", lambda *_: "nax")
     queries = S.mx.zeros((1, 32, 16, 128), dtype=S.mx.bfloat16)
-    assert [I._split_tree_attention(queries[:, :, :rows], keys, keys, 1.0, "split") for rows in (8, 16)] == ["split", None]
+    launched = lambda: [I._split_tree_attention(queries[:, :, :rows], keys, keys, 1.0, "split") for rows in (8, 16)]
+    served = "nax" if nax_passes else "split"
+    assert launched() == [served, None]
+    attention._SPLIT_TREE_PROBES[":tree16"] = True
+    assert launched() == [served, served]
 
 
 @pytest.mark.parametrize("width, last_depth, compare, causal", [
