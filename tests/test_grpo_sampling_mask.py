@@ -131,17 +131,16 @@ class _Model(torch.nn.Module):
         return self.head
 
     def forward(self, input_ids = None, logits_to_keep = None, **kwargs):
+        self.packed = getattr(self, "packed", 0) + ("packed_seq_lengths" in kwargs)
         hidden = self.emb(input_ids)
         return types.SimpleNamespace(logits = hidden[:, -logits_to_keep:] if logits_to_keep else hidden)
 
 
-@pytest.mark.parametrize("mini_batch", [1, 2])
-@pytest.mark.parametrize("entropy", [False, True])
-def test_grpo_loss_scores_the_candidates_of_left_padded_rows(monkeypatch, mini_batch, entropy):
-    """Server mode, a reference model and structured outputs all leave the rebuilt kept set refused: the mask is used."""
+def _new_logps(monkeypatch, ids, mask, advantages, mini_batch = 1, entropy = False, beta = 0.04):
+    """The log-probs grpo_accumulated_loss hands the loss. Server mode, a reference model and structured outputs all
+    leave the rebuilt kept set refused: the mask is used."""
     import inspect
 
-    monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", raising = False)
     real, seen = rr.UnslothEfficientGRPO.forward, {}
 
@@ -158,23 +157,41 @@ def test_grpo_loss_scores_the_candidates_of_left_padded_rows(monkeypatch, mini_b
         top_k = 7, top_p = 0.9, min_p = 0.0, generation_kwargs = None,
     )
     trainer = _trainer(
-        args = args, model = model, processing_class = types.SimpleNamespace(pad_token_id = 0), beta = 0.04,
+        args = args, model = model, processing_class = types.SimpleNamespace(pad_token_id = 0), beta = beta,
         accelerator = types.SimpleNamespace(unwrap_model = lambda m, keep_fp32_wrapper = False: m, scaler = None),
         vllm_importance_sampling_correction = False, _autocast_dtype = None, _unsloth_truncated_support_refused = True,
     )
     if entropy:
         args.top_entropy_quantile = 0.5
         trainer.get_high_entropy_mask = lambda ent, mask, q: torch.ones_like(mask, dtype = torch.bool)
-    mask, completion = _batch(rows = 2, steps = 3)
-    completion = completion.clamp_min(1)
-    prompts = torch.tensor([[5, 6, 7], [0, 0, 8]])
-    ids = torch.cat([prompts, completion], dim = 1)
     rr.grpo_accumulated_loss(
-        trainer, ids, (ids != 0).long(), 3, torch.ones(2, 3, dtype = torch.long), torch.ones(2), None, None,
-        loss_type = "grpo", num_items_in_batch = 6, sampling_mask = mask,
+        trainer, ids, (ids != 0).long(), 3, torch.ones(len(ids), 3, dtype = torch.long), advantages, None, None,
+        loss_type = "grpo", num_items_in_batch = 3 * len(ids), sampling_mask = mask,
     )
-    logits = model.head(model.emb(torch.cat([prompts[:, -1:], completion[:, :-1]], dim = 1)))
-    want = _reference(logits, completion, mask)
+    logits = model.head(model.emb(ids[:, 2:-1]))
+    return seen["new"], _reference(logits, ids[:, 3:], mask), model
+
+
+@pytest.mark.parametrize("mini_batch", [1, 2])
+@pytest.mark.parametrize("entropy", [False, True])
+def test_grpo_loss_scores_the_candidates_of_left_padded_rows(monkeypatch, mini_batch, entropy):
+    monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
+    mask, completion = _batch(rows = 2, steps = 3)
+    ids = torch.cat([torch.tensor([[5, 6, 7], [0, 0, 8]]), completion.clamp_min(1)], dim = 1)
+    new, want, _ = _new_logps(monkeypatch, ids, mask, torch.ones(2), mini_batch, entropy)
     # The window is 2 columns wider than the completion: row 0 (no padding) starts at column 2, row 1 at column 0.
-    torch.testing.assert_close(seen["new"][0, 2:], want[0], atol = 1e-5, rtol = 1e-5)
-    torch.testing.assert_close(seen["new"][1, :3], want[1], atol = 1e-5, rtol = 1e-5)
+    torch.testing.assert_close(new[0, 2:], want[0], atol = 1e-5, rtol = 1e-5)
+    torch.testing.assert_close(new[1, :3], want[1], atol = 1e-5, rtol = 1e-5)
+
+
+@pytest.mark.parametrize("packing", ["0", "1"])
+def test_packed_rows_and_dropped_zero_advantage_rows_keep_their_own_candidates(monkeypatch, packing):
+    monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", packing)
+    monkeypatch.delenv("UNSLOTH_GRPO_SEQ_PACKING_VERIFY", raising = False)
+    mask, completion = _batch(rows = 3, steps = 3)
+    ids = torch.cat([torch.tensor([[9, 4, 3], [5, 6, 7], [0, 0, 8]]), completion.clamp_min(1)], dim = 1)
+    new, want, model = _new_logps(monkeypatch, ids, mask, torch.tensor([0.0, 1.0, 1.0]), beta = 0.0)
+    assert new.shape[0] == 2  # row 0 has no advantage
+    assert (model.packed, getattr(model, "_unsloth_seq_packing_grad_ok", None)) == ((1, True) if packing == "1" else (0, None))
+    torch.testing.assert_close(new[0, 2:], want[1], atol = 1e-5, rtol = 1e-5)
+    torch.testing.assert_close(new[1, :3], want[2], atol = 1e-5, rtol = 1e-5)
