@@ -46,9 +46,9 @@ import json, pickle, sys
 import torch
 import unsloth_zoo.compiler as compiler
 
-def build(top, body):
+def build(top, body, name = "unsloth_probe_module"):
     source = f"{top}\nclass Mark: pass\ndef fwd(x):\n    return {body}\n"
-    return compiler.create_new_function("unsloth_probe_module", source, "torch.nn", [], overwrite = True)
+    return compiler.create_new_function(name, source, "torch.nn", [], overwrite = True)
 
 def run(module):
     def root(x): return module.fwd(x)
@@ -63,6 +63,9 @@ out["second"] = run(second)
 third = build("T = torch.ones(1) * 100", "x + T")
 out["third"] = run(third)
 out["first_again"] = run(first)
+early = build("ONLY = 3", "x + ONLY", "unsloth_probe_untraced")
+late = build("T = torch.ones(1) * 7", "x + T", "unsloth_probe_untraced")
+out["untraced_first"] = [run(early), run(late)]
 out["plain_name_is_newest"] = sys.modules["unsloth_probe_module"] is third
 out["module_attribute"] = [m.fwd.__module__ for m in (first, second, third)]
 out["pickle"] = type(pickle.loads(pickle.dumps(third.Mark()))) is third.Mark and b"__r" not in pickle.dumps(third.Mark())
@@ -73,6 +76,7 @@ print("RESULT " + json.dumps(out))
 def test_each_copy_is_traced_with_its_own_globals(tmp_path):
     out = _run(GLOBALS_SCRIPT, tmp_path / "cache")
     assert (out["first"], out["second"], out["third"], out["first_again"]) == (1.0, 15.0, 100.0, 1.0), out
+    assert out["untraced_first"] == [3.0, 7.0], out
     assert out["plain_name_is_newest"] and out["pickle"]
     assert out["module_attribute"] == ["unsloth_probe_module"] * 3
 
