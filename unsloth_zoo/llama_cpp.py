@@ -2219,7 +2219,7 @@ def _fork_release_tag_for(tag):
             ).json()
             if not isinstance(releases, list) or not releases:
                 break
-            # By date: GitHub does not list releases of one base build in the order they were published.
+            # GitHub does not list the releases of one build by date.
             last = None
             for release in releases:
                 if not isinstance(release, dict):
@@ -2236,7 +2236,7 @@ def _fork_release_tag_for(tag):
                 break
     except Exception as e:
         logger.warning("Unsloth: Could not list %s releases (%s).", LLAMA_CPP_FORK_REPO, e)
-        return _staged_fork_release_tag_for(tag)
+        return found or _staged_fork_release_tag_for(tag)
     if found:
         _FORK_RELEASE_TAGS[tag] = found
     return found

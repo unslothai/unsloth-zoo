@@ -346,8 +346,7 @@ def test_upstream_tag_mapping_scans_past_three_release_pages(mod, monkeypatch):
 
 
 def test_upstream_tag_mapping_takes_the_newest_release_by_date(mod, monkeypatch):
-    # The order GitHub returned on 2026-12-22: the newest release of b13171 was second. The
-    # page ends inside the releases of b13171, so the next page is read too.
+    # The order GitHub returned, split across two pages.
     def release(tag, published_at):
         return {**_release(tag), "published_at": published_at}
 
@@ -362,6 +361,18 @@ def test_upstream_tag_mapping_takes_the_newest_release_by_date(mod, monkeypatch)
     mod._FORK_RELEASE_TAGS.clear()
     assert mod._fork_release_tag_for("b13171") == "b13171-mix-036ab38"
     assert len(calls) == 2
+
+
+def test_upstream_tag_mapping_keeps_a_match_when_the_next_page_fails(mod, monkeypatch):
+    first = [_release(f"b{20000 - i}-mix-x") for i in range(99)] + [_release("b13171-mix-036ab38")]
+
+    def _get(url, **kwargs):
+        if not url.endswith("&page=1"):
+            raise OSError("rate limited")
+        return _Response(first)
+    monkeypatch.setattr(mod, "_requests_get_with_retries", _get)
+    mod._FORK_RELEASE_TAGS.clear()
+    assert mod._fork_release_tag_for("b13171") == "b13171-mix-036ab38"
 
 
 def test_offline_pin_skips_a_newer_unusable_stage(mod, monkeypatch):
