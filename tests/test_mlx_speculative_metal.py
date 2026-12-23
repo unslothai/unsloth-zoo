@@ -6655,19 +6655,94 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
         assert a.offset == b.offset == 40 and all(mx.allclose(x, y, rtol = 2e-2, atol = 2e-2).item() for x, y in zip(a.state, b.state))
 
 
-def test_sliding_draft_prompt_capture():
+class _KeepsEveryChunk:
+    """``SpeculativePrefill`` as mlx-vlm had it before 0.8.6."""
+
+    def __init__(self, draft_kind, drafter):
+        self.chunks = []
+
+    def append(self, output):
+        self.chunks.append(output.hidden_states)
+
+    def finish(self, output):
+        if self.chunks:
+            output.hidden_states = [mx.concatenate(parts, axis = 1) for parts in zip(*self.chunks, output.hidden_states)]
+        return output
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_sliding_draft_prompt_capture(installed):
     from mlx_vlm.speculative.utils import SpeculativePrefill
     from unsloth_zoo.mlx import speculative as S
     context = S.ContextDrafter.__new__(S.ContextDrafter)
     context.model, context.target_language = SimpleNamespace(config = SimpleNamespace(target_layer_ids = [0, 1])), lambda: None
     draft, x = S.SpeculativeDraft(None, context), mx.arange(40).reshape(1, 20, 2)
-    for context.context_rows, context.max_lag, length, kept in ((8, 8, 20, 8), (8, 9, 20, 20), (8, 8, 19, 20), (None, 8, 20, 20), (8, 4, 32, 8)):
-        draft._request = S.EngineRow([], 0, range(length))
-        prefill = S._prompt_tail_prefill(SpeculativePrefill)("dflash", draft)
-        for part in (x[:, :7], x[:, 7:14], x[:, 14:19]):
+    # The last chunk's start inside the window, on its border and past it; then no window, one the prefetch would miss, and prepare()'s path.
+    for context.context_rows, context.max_lag, served, last, kept in (
+            (8, 8, True, 19, [7, 8, 8, 8]), (6, 6, True, 14, [6, 6, 6]), (4, 4, True, 14, [4, 4, None]), (19, 4, True, 19, [7, 14, 19, 19]),
+            (8, 9, True, 19, [7, 14, 19, 20]), (None, 8, True, 19, [7, 14, 19, 20]), (8, 8, False, 19, [7, 14, 19, 20])):
+        draft._request = S.EngineRow([], 0, range(20)) if served else (range(20), None, [])
+        prefill = S._prompt_tail_prefill(SpeculativePrefill if installed else _KeepsEveryChunk)("dflash", draft)
+        held, borders = [], [n for n in (0, 7, 14, 19) if n <= last]
+        for part in (x[:, start:end] for start, end in zip(borders, borders[1:])):
             prefill.append(SimpleNamespace(hidden_states = [part, -part]))
-        out = prefill.finish(SimpleNamespace(hidden_states = [x[:, -1:], -x[:, -1:]]))
-        assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -kept:]).item()
+            held.append(sum(chunk[0].shape[1] for chunk in prefill.chunks))
+        out = prefill.finish(SimpleNamespace(hidden_states = [x[:, last:], -x[:, last:]]))
+        rows = out.hidden_states[0].shape[1]
+        assert [*held, rows if kept[-1] else None] == kept and rows >= min(context.context_rows or 20, 20)
+        assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -rows:]).item()
+        assert getattr(out, "prompt_rows", 0) == (20 if served and (context.context_rows or 0) >= context.max_lag else 0)
+    context.context_rows, context.max_lag, draft._request = 8, 8, S.EngineRow([], 0, range(20))
+    full = [x, -x]
+    # A prompt run whole, then last forwards and earlier chunks that captured nothing.
+    for chunks, last in (([], full), ([], None), ([full], None), ([full], []), ([[]], full), ([full, []], full), ([full, [], full], full)):
+        prefill = S._prompt_tail_prefill(SpeculativePrefill if installed else _KeepsEveryChunk)("dflash", draft)
+        for chunk in chunks:
+            prefill.append(SimpleNamespace(hidden_states = chunk))
+        out = prefill.finish(SimpleNamespace(hidden_states = last))
+        assert (out.hidden_states, getattr(out, "prompt_rows", 0)) == ((full, 20) if last and not chunks else ([], 0))
+
+
+def test_a_prefill_that_drops_unread_features_drafts_as_one_that_keeps_them(qwen, monkeypatch):
+    import importlib
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.speculative import ContextDrafter, EngineRow, SpeculativeDraft, SpeculativeEngine
+    (model, ids), ar = qwen, importlib.import_module("mlx_vlm.generate.ar")
+    drafter = speculative._built(ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2", sliding_window = 24), model.language_model, quantize = True)
+    [monkeypatch.setattr(ar, name, getattr(ar, name)) for name in ("run_speculative_rounds", "SpeculativePrefill", "_chunked_prefill_enabled")]
+    speculative.install_speculative_seam()
+
+    def drafted(max_lag):
+        """Each request's features, first draft and drafter cache, all rows in one engine; a prefill crops from a ``max_lag`` within the window."""
+        draft, engine, seen = SpeculativeDraft(_rounds_only(), drafter), SpeculativeEngine(model, _rounds_only(), drafter), []
+
+        def admit(uid, tokens, start = 0, dropped = 0, **options):
+            drafter.max_lag = max_lag
+            # Media: the forward runs more positions than the prompt has tokens.
+            row, _ = draft.admit(model, EngineRow(None, 0, tokens[dropped:], uid = uid), mx.array([tokens[start:]]), prefill_step_size = 16, **options)
+            drafter.max_lag = 16
+            engine.add(row)
+            state = engine._rows[-1].draft
+            seen.append((row.hidden.shape[1], [state.prefetched, *(x for entry in state.cache for x in entry.state)], [entry.offset for entry in state.cache]))
+            return row
+
+        text = ids[0][:80]
+        admit("text", text)
+        admit("short", text[:20])
+        admit("media", text, dropped = 5)
+        admit("mostly media", text, dropped = 70)
+        for uid, end in (("hit", 50), ("hit past the window", 70)):
+            first, _ = draft.admit(model, EngineRow(None, 0, text[:35], uid = "prefix"), mx.array([text[:35]]), prefill_step_size = 16)
+            admit(uid, text[:end], start = 35, prompt_cache = first.cache, position_ids = mx.broadcast_to(mx.arange(end), (3, 1, end)))
+        # Only prompts whose features sit at their tokens' positions serve later ones.
+        assert sorted(len(prompt) for _, prompt, *_ in draft._contexts._entries) == [20, 35, 50, 70, 80]
+        return seen
+
+    kept, cropped = drafted(1 << 20), drafted(16)
+    assert [rows for rows, *_ in kept] == [80, 20, 80, 80, 23, 35] and [rows for rows, *_ in cropped] == [23, 20, 23, 23, 23, 23]
+    assert [offsets for *_, offsets in cropped] == [offsets for *_, offsets in kept] == [[n] * 2 for n in (80, 20, 80, 80, 50, 70)]
+    for (_, want, _), (_, got, _) in zip(kept, cropped):
+        assert all(mx.array_equal(a, b).item() for a, b in zip(want, got, strict = True))
 
 
 def test_a_context_started_from_its_windows_last_rows_drafts_as_from_the_whole_prompt(qwen):
