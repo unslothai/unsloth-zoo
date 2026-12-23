@@ -30644,6 +30644,7 @@ def _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_
     scopes = dict(int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify)
     with inference_scopes(model, ("speculative",), **scopes) if speculates else nullcontext():
         model.generate(mx.arange(1, _WARM_PROMPT + 1)[None], max_tokens = 2, do_sample = False, **scopes)
+        _warm_sparse_prefill(model, **scopes)
     _warm_qmv_rows(model)
     _warm_verify_moe(model, **scopes)
     _warm_verify_gdn(model)
@@ -30656,6 +30657,28 @@ def _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_
 
         _warm_batched_verify(model, verify_batch_size, verify_max_width, fast_verify)
     gc.collect()
+
+
+def _warm_sparse_prefill(model, **scopes):
+    """Build the pipelines and settle the checks of a Qwen4-Exp prompt past one chunk, which `_WARM_PROMPT` misses:
+    a full chunk, a remainder in each range of rows with its own kernels and one token, through one layer more than
+    hold every kind."""
+    language = _loaded_module("mlx_vlm.models.qwen4_exp.language")
+    lm = getattr(model, "language_model", None)
+    inner = getattr(lm, "model", None)
+    if language is None or type(inner) is not language.Qwen4ExpModel or mx.default_device() != mx.gpu:
+        return
+    from .generate import generation_mode
+
+    kinds = {(layer.is_linear, "ple" in layer): index for index, layer in reversed(list(enumerate(inner.layers)))}
+    cache = _loaded_module("mlx_vlm.models.cache").make_prompt_cache(lm)[: max(kinds.values()) + 2]
+    positions = lm._position_ids, lm._rope_deltas
+    with generation_mode(model, call = ("batch",), **scopes):
+        # Without tensor units, the prompt that ends in 9 to 32 rows builds Fast Verify's kernels for them soon enough.
+        for rows in (2048, 299, 21, 11, 1) if _verify_nax_gpu() else (2048, 299, 1):
+            lm(mx.arange(rows)[None] % _WARM_PROMPT + 1, cache = cache)
+            mx.eval([entry.state for entry in cache])
+    lm._position_ids, lm._rope_deltas = positions   # a later call without positions would reuse these
 
 
 def _warm_verify_gdn(model):

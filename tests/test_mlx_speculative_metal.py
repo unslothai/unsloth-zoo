@@ -2703,6 +2703,7 @@ def test_warm_inference_settles_each_verify_width_moe_check_for_a_drafted_target
     # The cached verifier class pins its _VERIFY_VERDICTS, which earlier tests rebind.
     inference._exact_verify_class.cache_clear()
     monkeypatch.setattr(model, "generate", lambda *args, **kwargs: None, raising = False)
+    monkeypatch.setattr(inference, "_warm_sparse_prefill", lambda model, **scopes: None)
     if first_raises:
         run, raised = inference._PlainMoE.run, []
 
@@ -3824,6 +3825,31 @@ def test_qwen4_prefill_reads_each_gate_weight_once_for_several_rows_bit_for_bit(
     stock = (single := lambda: [*(read := layer.attn_hyper_connection(x)), layer.linear_attn(read[0]), layer.mlp(read[0])])()
     with inference.fused_moe_router(model), inference.fused_qwen4_prefill(model):
         assert all(map(_bits, single(), stock)) and widths.count(1) == len(lm.layers)
+
+
+def test_warm_inference_settles_the_checks_of_a_qwen4_prompt_past_one_chunk(monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference
+    from unsloth_zoo.mlx.generate import generation_mode
+    model, ids = _qwen4_model(head_dim = 256)
+    names = ("_QWEN4_PREFILL_VERDICTS", "_GATED_DELTA_VERDICTS", "_PREP_QK_VERDICTS")
+    [monkeypatch.setattr(inference, name, {}) for name in names]
+
+    def served(*prompt):
+        cache = make_prompt_cache(model.language_model)
+        with generation_mode(model, call = ("batch",)):
+            [mx.eval(model.language_model(chunk, cache = cache).logits) for chunk in prompt]
+
+    chunks, call = [], type(model.language_model).__call__
+    monkeypatch.setattr(type(model.language_model), "__call__", lambda self, x, *args, **kwargs: chunks.append(x.shape[1]) or call(self, x, *args, **kwargs))
+    monkeypatch.setattr(model, "generate", lambda ids, **kwargs: served(ids[:, :-1]), raising = False)   # the last token goes alone
+    inference.warm_inference(model)
+    assert model.language_model._position_ids.shape[-1] == chunks[0]
+    warmed = {name: dict(getattr(inference, name)) for name in names}
+    assert all(warmed.values()) and all(v is True for done in warmed.values() for v in done.values())
+    assert chunks[1:] == ([2048, 299, 21, 11, 1] if inference._verify_nax_gpu() else [2048, 299, 1])
+    served(*(mx.array([(ids[0] * 40)[:rows]]) for rows in (2048, 301, 22)))
+    assert {name: getattr(inference, name) for name in names} == warmed
 
 
 def _prefilled(lm, tokens, *ends, image = False):
