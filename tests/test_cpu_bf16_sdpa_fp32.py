@@ -27,11 +27,14 @@ import torch
 
 
 def _keep_torch_on_the_real_cpu(monkeypatch):
-    """torch.compile reads platform.machine() too: with "aarch64" on an x86 host it writes 4-wide NEON kernels that then
-    run with 8 or 16-wide registers and read out of bounds. Only our own gates may see the faked CPU."""
+    """torch.compile reads platform.machine() too: faking "aarch64" on x86 gives NEON-width kernels that read out of
+    bounds."""
     real = types.SimpleNamespace(**vars(platform))
     for name in ("cpu_vec_isa", "cpp_builder", "codecache"):
-        module = importlib.import_module(f"torch._inductor.{name}")
+        try:
+            module = importlib.import_module(f"torch._inductor.{name}")
+        except ModuleNotFoundError:  # torch 2.4 has no cpu_vec_isa
+            continue
         if hasattr(module, "platform"):
             monkeypatch.setattr(module, "platform", real)
 
