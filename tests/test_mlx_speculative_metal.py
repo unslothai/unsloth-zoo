@@ -1598,6 +1598,46 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
     assert all(sorted(nodes[rank - 1][1] for rank in ranks) == list(range(1, len(ranks) + 1)) for nodes, (_, ranks) in zip(seen, observed))
 
 
+@pytest.mark.parametrize("n, cut", [(3, True), (4, False), (6, True)])   # a round takes at most 3 tokens
+def test_sized_trees_verify_a_replys_last_tokens_and_stop_at_its_limit(qwen_4bit, monkeypatch, n, cut):
+    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+    model, ids, _ = qwen_4bit
+    with _tree_mode(model, monkeypatch):
+        _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0], SamplingParams())[0], ids[1][:6])
+        expected = _solo(model, ids[0], 24, SamplingParams())
+        engine, reference, commits = _tree_engine(model, monkeypatch, cycle = (("draft", 4),))
+        reference += expected   # the trees hold tokens past the reply's limit
+        budget, offered, agreed, priced, fits, planned, rows = S.SizedTreeBudget({6: 1.0}), [], [], [], [], [], []
+        size, observe, accept, record = budget.size, budget.observe, inference.draft_tree_accept, engine.controller.record_round
+        budget.size = lambda nodes: rows.append(engine._rows[0]) or offered.append(nodes) or size(nodes)
+        budget.observe = lambda width, ranks, *args: priced.append(len(ranks)) or observe(width, ranks, *args)
+        budget.yields_to_controller = lambda *args: False
+
+        def accepted(*args):
+            path, walked = accept(*args)
+            agreed.append(path.tolist()[: walked.tolist()[0] + 1])
+            return path, walked
+        monkeypatch.setattr(inference, "draft_tree_accept", accepted)
+        engine.controller.record_round = lambda plan, states, counts, **kwargs: planned.append((plan.rows[0].length, counts[0])) or record(plan, states, counts, **kwargs)
+        engine.drafter.tree_budget, engine.drafter.sized_trees = budget, True
+        engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args[-1]))
+        reply, scores = _scored_reply(model, ids, engine, n)
+    logits = model.language_model(mx.array([[*ids[0], *expected[: n - 1]]])).logits[0, len(ids[0]) :].astype(mx.float32)
+    logprobs = (logits - mx.logsumexp(logits, axis = -1, keepdims = True)).tolist()
+    assert reply == expected[:n] and scores == pytest.approx([row[token] for row, token in zip(logprobs, expected[1:n], strict = True)], abs = 0.02)
+    left = n - 1
+    for nodes, path, walked, (depth, _) in zip(offered, commits, agreed, planned, strict = True):
+        # Nodes the reply has no room for are worth nothing, and no path commits them.
+        assert all((probability > 0) == (at < left) for probability, at in nodes)
+        assert path == walked[:left] and depth == min(5, left - 1)
+        left -= len(path)
+    assert left == 0 and (commits != agreed) == cut
+    assert rows[0].draft_n_accepted == sum(len(path) - 1 for path in commits)
+    # The budget and the calibration hear the whole walk: a cut one rejected nothing.
+    assert fits == agreed and priced == [len(path) - 1 for path in agreed] == [count for _, count in planned]
+
+
 @pytest.mark.parametrize("context_rows, contexts", [(None, [1]), (12, [1, 12]), (8192, [1, 4096])])
 def test_load_warms_pending_and_empty_sliding_history(context_rows, contexts, monkeypatch):
     from mlx_vlm.models import cache
