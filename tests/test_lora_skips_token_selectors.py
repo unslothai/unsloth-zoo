@@ -35,6 +35,7 @@ def _model(name):
     model = build(name)
     if model is None:
         pytest.skip(f"this transformers has no {name}")
+    assert _indexers(_linears(model)), f"{name} was built without an indexer"
     return model
 
 
@@ -66,7 +67,6 @@ def _indexers(names):
 @pytest.mark.parametrize("name", MODELS)
 def test_regex_leaves_the_indexer_out(name, targets):
     model = _model(name)
-    assert _indexers(_linears(model))
     picked = _regex_picks(model, targets)
     assert picked and not _indexers(picked), sorted(picked)
 
