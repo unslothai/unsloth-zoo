@@ -445,6 +445,21 @@ def test_load_reads_weights_in_bounded_evals(tmp_path, monkeypatch):
     assert mx.get_active_memory() - before >= _BYTES
 
 
+@pytest.mark.parametrize("device", [mx.gpu, mx.cpu])  # only the GPU reports a working set
+@pytest.mark.parametrize("cast", [False, True])
+def test_load_reads_weights_wired(tmp_path, monkeypatch, cast, device):
+    model = _lazy_model(tmp_path)
+    limits, at_eval, real_eval, set_wired = [0], [], mx.eval, mx.set_wired_limit
+    monkeypatch.setattr(mx, "eval", lambda *args: at_eval.append(limits[-1]) or real_eval(*args))
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
+    with mx.stream(device):
+        if cast:  # reads the weights before the load's last step
+            _convert_mlx_dtype(model, mx.bfloat16)
+        else:
+            _finish_load(model, None)
+    assert set(at_eval) == {mx.device_info(mx.gpu)["max_recommended_working_set_size"]} and limits[-1] == 0
+
+
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
     model = _lazy_model(tmp_path)
 
@@ -662,6 +677,14 @@ def _ram_table(tmp_path, kind = "sharded_quantized", fraction = 1.0):
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
     offload_ple(model, str(tmp_path), fraction)
     return _site(model, name), module
+
+
+def test_table_rows_kept_in_memory_are_read_wired(tmp_path, monkeypatch):
+    limits, at_read, to_mx, set_wired = [0], [], zoo_offload._Field.to_mx, mx.set_wired_limit
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
+    monkeypatch.setattr(zoo_offload._Field, "to_mx", lambda field, buffer: at_read.append(limits[-1]) or to_mx(field, buffer))
+    _ram_table(tmp_path, fraction = 0.5)
+    assert set(at_read) == {mx.device_info(mx.gpu)["max_recommended_working_set_size"]} and limits[-1] == 0
 
 
 def _warm_chunk(cache):
@@ -2451,7 +2474,7 @@ def test_context_bytes(tmp_path):
 def test_auto_offload(tmp_path, monkeypatch):
     # The rule keeps 4 GiB of margin and reserve, so a small runner's own budget fits nothing.
     device_info = mx.device_info
-    monkeypatch.setattr(mx, "device_info", lambda: {**device_info(), "max_recommended_working_set_size": 64 << 30})
+    monkeypatch.setattr(mx, "device_info", lambda *args: {**device_info(*args), "max_recommended_working_set_size": 64 << 30})
     model = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4, "vocab_size": 16, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 8}))
     with warnings.catch_warnings():

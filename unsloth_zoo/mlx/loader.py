@@ -9780,14 +9780,18 @@ def _eval_in_chunks(tree):
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
-    chunk, size = [], 0
-    for _, value in tree_flatten(tree):
-        if chunk and size + value.nbytes > _EVAL_CHUNK_BYTES:
-            mx.eval(chunk)
-            chunk, size = [], 0
-        chunk.append(value)
-        size += value.nbytes
-    mx.eval(chunk)
+    from .inference import _wired_limit_of
+
+    # Unwired, weights the GPU has not used yet are compressed to make room for the file cache's copy of them.
+    with _wired_limit_of(0, None):
+        chunk, size = [], 0
+        for _, value in tree_flatten(tree):
+            if chunk and size + value.nbytes > _EVAL_CHUNK_BYTES:
+                mx.eval(chunk)
+                chunk, size = [], 0
+            chunk.append(value)
+            size += value.nbytes
+        mx.eval(chunk)
 
 
 def _materialize_weights(model):

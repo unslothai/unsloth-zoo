@@ -635,10 +635,13 @@ class _RowTable:
         self.resident = min(int(resident), rows)
         self.held = []
         if self.resident:
+            from .inference import _wired_limit_of
+
             # Copied from the map, a field at a time: a staging buffer would hold the prefix twice.
-            for field in self.fields:
-                self.held.append(field.to_mx(field.map[:self.resident]))
-                mx.eval(self.held[-1])
+            with _wired_limit_of(0, None):
+                for field in self.fields:
+                    self.held.append(field.to_mx(field.map[:self.resident]))
+                    mx.eval(self.held[-1])
 
     def uncache(self):
         """Read the first field (a quantized table's codes) uncached; scales and biases stay in the page cache."""

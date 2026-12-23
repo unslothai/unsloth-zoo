@@ -25075,7 +25075,7 @@ def _wired_limit_of(model_bytes, streams):
     if not mx.metal.is_available():
         yield
         return
-    max_rec_size = mx.device_info()["max_recommended_working_set_size"]
+    max_rec_size = mx.device_info(mx.gpu)["max_recommended_working_set_size"]
     if model_bytes > 0.9 * max_rec_size:
         print(f"[WARNING] Generating with a model that requires {model_bytes // 2**20} MB "
               f"which is close to the maximum recommended size of {max_rec_size // 2**20} "
