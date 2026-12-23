@@ -873,6 +873,12 @@ def requires_grad_for_gradient_checkpointing(model):
                     if cached is None:
                         try: source = inspect.getsource(module.forward)
                         except: source = None
+                        # Compiled classes keep the layer loop in `<Class>_forward`; accelerate wraps forward again.
+                        try:
+                            function = inspect.unwrap(module.forward)
+                            compiled = function.__globals__[function.__qualname__.replace(".", "_")]
+                            source = (source or "") + inspect.getsource(compiled)
+                        except: pass
                         cached = forward_sources[id(forward_function)] = (forward_function, source)
                     forward = cached[1]
                     if forward is None: continue
