@@ -1385,7 +1385,10 @@ def patch_cpu_grad_total_norm():
         return True
 
     @functools.wraps(original)
-    def _get_total_norm(tensors, norm_type = 2.0, error_if_nonfinite = False, foreach = None):
+    def _get_total_norm(tensors, norm_type = 2.0, error_if_nonfinite = False, foreach = None, *args, **kwargs):
+        # torch 2.16 adds dtype: any argument past these four is torch's own path.
+        if args or kwargs:
+            return original(tensors, norm_type, error_if_nonfinite, foreach, *args, **kwargs)
         if isinstance(tensors, torch.Tensor):
             tensors = [tensors]
         tensors = list(tensors)

@@ -210,3 +210,15 @@ def test_accelerator_clip_gets_the_accurate_norm(patched, fresh_accelerate_state
     assert torch.equal(total, patched(_grads()))
     assert abs(total.item() - _ref(_grads())) / _ref(_grads()) < 1e-6
     assert abs(_ref([p.grad for p in params]) - 0.5) / 0.5 < 1e-5
+
+@pytest.mark.parametrize("args, kwargs", [((None, torch.float64), {}), ((), {"dtype": torch.float64})], ids = ["positional", "keyword"])
+def test_a_dtype_request_is_torchs(monkeypatch, args, kwargs):
+    # torch 2.16 lets the caller pick the dtype of the norm.
+    seen = []
+    def total_norm(tensors, norm_type = 2.0, error_if_nonfinite = False, foreach = None, dtype = None):
+        seen.append(dtype)
+        return torch.zeros((), dtype = dtype)
+    monkeypatch.setattr(clip_grad, "_get_total_norm", total_norm)
+    assert ops.patch_cpu_grad_total_norm() is True
+    out = clip_grad._get_total_norm(_grads(), 2.0, False, *args, **kwargs)
+    assert out.dtype == torch.float64 and seen == [torch.float64]

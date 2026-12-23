@@ -136,7 +136,8 @@ def patch_flex_attention_bwd_configs():
         original_method = cls.get_flex_attn_bwd_configs
 
         def make_patched(orig):
-            def patched_get_flex_attn_bwd_configs(self, head_dim, dtype):
+            # torch 2.16 also passes v_head_dim: hand whatever else comes to torch's own method.
+            def patched_get_flex_attn_bwd_configs(self, head_dim, dtype, *args, **kwargs):
                 # Per-device limit so heterogeneous multi-GPU setups work.
                 try:
                     shmem_limit = _shmem_limit(torch.cuda.current_device())
@@ -144,7 +145,7 @@ def patch_flex_attention_bwd_configs():
                     shmem_limit = 0
 
                 try:
-                    configs = list(orig(self, head_dim, dtype))
+                    configs = list(orig(self, head_dim, dtype, *args, **kwargs))
                 except Exception:
                     configs = []
 
