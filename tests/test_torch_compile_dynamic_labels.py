@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch_compile = True with Trainer: a batch tensor of input_ids' length left static raises ConstraintViolationError.
-Fresh interpreter: the test patches transformers' Trainer process-wide."""
+"""Varying input_ids length under torch_compile must not raise ConstraintViolationError. Fresh interpreter: the test patches Trainer process-wide."""
 
 import json
 import os
