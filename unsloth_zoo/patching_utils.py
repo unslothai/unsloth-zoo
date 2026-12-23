@@ -514,8 +514,8 @@ def patch_to_dict():
         setattr(PretrainedConfig, "to_dict", wrapped_to_dict)
 pass
 
-# Casts above this avoid `.to()` holding two full copies (gemma-4 E4B's embed_tokens_per_layer is 5.25 GiB).
-_FORCED_FLOAT32_STAGE_BYTES = 1 * 1024 ** 3
+# From this size casts avoid `.to()` holding two copies: Qwen3.5 2B's 970 MiB embedding did not fit twice on a 6 GB card.
+_FORCED_FLOAT32_STAGE_BYTES = 256 * 1024 ** 2
 _FORCED_FLOAT32_CHUNK_BYTES = 64 * 1024 ** 2
 
 
