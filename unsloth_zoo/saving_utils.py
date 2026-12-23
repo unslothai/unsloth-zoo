@@ -4135,6 +4135,45 @@ def _remove_quantization_config(config_path: Path):
     pass
 pass
 
+def add_transformers_4_config_keys(config_path):
+    """transformers 5 saves RoPE only as `rope_parameters` and Qwen3-MoE's expert count only as `num_local_experts`.
+    transformers 4 (and what runs on it) ignores both: a Llama or Qwen merge then loads with rope_theta = 10000 and
+    no RoPE scaling, silently. Write the released spellings beside them; transformers 5 reads the same values."""
+    config_path = Path(config_path)
+    try:
+        config = json.loads(config_path.read_text(encoding = "utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict): return False
+    added = {}
+    for holder in (config, *(v for v in config.values() if isinstance(v, dict) and "model_type" in v)):
+        new = {}
+        model_type = str(holder.get("model_type"))
+        rope = holder.get("rope_parameters")
+        if isinstance(rope, dict) and model_type.startswith("gemma3"):
+            # One set per attention type; the sliding one never scales.
+            local, rope = rope.get("sliding_attention"), rope.get("full_attention", rope)
+            if isinstance(local, dict): new["rope_local_base_freq"] = local.get("rope_theta")
+        if isinstance(rope, dict) and "rope_theta" in rope:
+            new["rope_theta"] = rope["rope_theta"]
+            new["partial_rotary_factor"] = rope.get("partial_rotary_factor")
+            scaling = {k: v for k, v in rope.items() if k not in ("rope_theta", "partial_rotary_factor")}
+            if scaling.get("rope_type", "default") != "default" or len(scaling) > 1:
+                if model_type == "phi3":
+                    # Its transformers 4 config accepts these three keys only.
+                    scaling = {"type": scaling["rope_type"], **{k: scaling[k] for k in ("short_factor", "long_factor") if k in scaling}}
+                new["rope_scaling"] = scaling
+        if model_type in ("qwen3_moe", "qwen3_vl_moe_text"):
+            new["num_experts"] = holder.get("num_local_experts")
+        new = {k: v for k, v in new.items() if v is not None and k not in holder}
+        holder.update(new)
+        added.update(new)
+    if not added: return False
+    config_path.write_text(json.dumps(config, indent = 2, ensure_ascii = False) + "\n", encoding = "utf-8")
+    return True
+pass
+
+
 def _remove_transformers_version(config_path: Path):
     if not config_path.exists():
         return
@@ -6704,6 +6743,7 @@ def merge_and_overwrite_lora(
             )
         _remove_quantization_config(config_path = Path(save_directory) / "config.json")
         _remove_transformers_version(config_path = Path(save_directory) / "config.json")
+        add_transformers_4_config_keys(Path(save_directory) / "config.json")
         if upcast_to_float32:
             _mark_config_float32(Path(save_directory) / "config.json")
         _save_remote_code_files(model, save_directory)
