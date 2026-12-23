@@ -1832,7 +1832,8 @@ def _restore_image_padding(processor):
 
 def patch_medias_processor(processor):
     """Let Kimi K2.5 / K2.7 `medias=` processors take `processor(text=..., images=...)`;
-    remote `messages=` / `medias=` calls are unchanged. Also restores unset image padding, since the model loader calls this for every image processor."""
+    remote `messages=` / `medias=` calls are unchanged. Returns True if patched.
+    Also restores unset image padding: the model loader calls this for every image processor."""
     _restore_image_padding(processor)
     import inspect
     from transformers.feature_extraction_utils import BatchFeature
