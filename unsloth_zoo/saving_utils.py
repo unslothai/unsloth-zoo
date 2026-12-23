@@ -545,8 +545,9 @@ pass
 def _nearest_keeps_lora(W, base_rows, dtype):
     want = _sample_rows(W)
     change = want - base_rows
-    size = change.square().sum().item()
-    return size == 0 or ((want.to(dtype).float() - base_rows) * change).sum().item() / size >= _MERGE_KEEP
+    # Unchanged rows (tokens never seen, experts without a LoRA): the sample may miss the rows the LoRA is in.
+    if not change.ne(0).any(-1).all(): return False
+    return bool(((want.to(dtype).float() - base_rows) * change).sum() >= _MERGE_KEEP * change.square().sum())
 pass
 
 
@@ -2569,7 +2570,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             _num_experts_disk = _fused_W.shape[0]
             _device = _active_merge_device()
             _fused_dev = _fused_W.to(_device, dtype = torch.float32, non_blocking = _merge_non_blocking())
-            _base_rows = _sample_rows(_fused_dev)
+            # With use_dequant_base the LoRA lands on another base than this one: left unknown.
+            _base_rows = None if use_dequant_base else _sample_rows(_fused_dev)
             _merged_any = False
             for _idx, (_lk, _ls) in _experts.items():
                 if _idx >= _num_experts_disk or _ls.lora_A is None or _ls.lora_B is None:

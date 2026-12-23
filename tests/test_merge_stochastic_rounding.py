@@ -230,6 +230,47 @@ def test_a_weight_without_a_known_base_rounds_at_random(monkeypatch):
     assert torch.equal(S._store_merged(x, torch.bfloat16, "k"), S._stochastic_round(x, torch.bfloat16, "k"))
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_a_light_lora_in_a_few_rows_is_not_lost(dtype, monkeypatch):
+    """An embedding LoRA moves only the tokens it saw, which the sampled rows can miss or hit just once."""
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    base = torch.full((4096, 64), 1.0, dtype=dtype)
+    for hit in (False, True):
+        b = torch.zeros(4096, 1)
+        b[1:4096:512] = 2.0 ** -13
+        if hit: b[0] = 0.5
+        stats = S.LoraStats(module=None, lora_A=torch.ones(1, 64), lora_B=b, alpha=1.0)
+        merged = S._merge_lora(base, stats, "k")
+        want = S._stochastic_round(merged.clone(), dtype, "k")
+        got = S._store_merged(merged, dtype, "k")
+        assert torch.equal(_bits(got), _bits(want))
+        assert bool((got[1:4096:512] != 1.0).any())
+        untouched = b[:, 0] == 0
+        assert torch.equal(_bits(got[untouched]), _bits(base[untouched]))
+
+
+@pytest.mark.parametrize("dequant_base", [False, True])
+def test_a_stack_with_some_expert_loras_rounds_at_random(dequant_base, tmp_path, monkeypatch):
+    """Only expert 1 has a LoRA, or the LoRAs land on another base than the file's: the share is then unknown."""
+    from collections import defaultdict
+    from safetensors.torch import load_file, save_file
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    prefix = "model.layers.0.mlp.experts"
+    base = (torch.randn(2, 96, 128, generator=torch.Generator().manual_seed(0)) * 0.05).to(torch.bfloat16)
+    lora = defaultdict(lambda: None)
+    for i in ((0, 1) if dequant_base else (1,)):
+        a, b = torch.randn(4, 96), torch.randn(128, 4) * 0.02
+        lora[f"{prefix}.down_projs.{i}"] = S.LoraStats(module=None, lora_A=a, lora_B=b, alpha=1.0)
+    seen, real = [], S._stochastic_round
+    monkeypatch.setattr(S, "_stochastic_round", lambda W, dtype, key: seen.append(key) or real(W, dtype, key))
+    save_file({f"{prefix}.down_proj": base}, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    S._merge_and_overwrite_lora(str(tmp_path), "model.safetensors", lora, torch.bfloat16, "GptOssForCausalLM",
+                                use_dequant_base=dequant_base)
+    got = load_file(str(tmp_path / "model.safetensors"))[f"{prefix}.down_proj"]
+    assert seen == [f"{prefix}.down_proj"]
+    assert torch.equal(got[0], base[0]) is not dequant_base
+
+
 def test_sub_ulp_delta_vanishes_with_nearest_and_survives_by_default(tmp_path, monkeypatch):
     base, rtn, deltas = _merge_tiny_delta(tmp_path, "rtn", "nearest", monkeypatch)
     _, sr, _ = _merge_tiny_delta(tmp_path, "sr", None, monkeypatch)

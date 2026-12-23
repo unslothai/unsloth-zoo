@@ -19060,8 +19060,10 @@ def _mlx_round_merged_weight(w, dtype, key, base):
     old, want = (x.reshape(-1, x.shape[-1])[::step] for x in (base, w))
     change = want - old
     kept = mx.sum((want.astype(dtype).astype(mx.float32) - old) * change)
-    # Stays lazy: reading `kept` here would hold every layer's float32 merge until the save.
-    return mx.where(kept >= _MLX_MERGE_KEEP * mx.sum(change * change), w.astype(dtype), _mlx_stochastic_round(w, dtype, key))
+    # Unchanged rows (tokens never seen): the sample may miss the rows the LoRA is in.
+    keeps = mx.all(mx.any(change != 0, axis = -1)) & (kept >= _MLX_MERGE_KEEP * mx.sum(change * change))
+    # Stays lazy: reading `keeps` here would hold every layer's float32 merge until the save.
+    return mx.where(keeps, w.astype(dtype), _mlx_stochastic_round(w, dtype, key))
 
 
 def _merge_on_quantized_grid(base, delta, magnitude, key):
