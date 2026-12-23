@@ -16,6 +16,7 @@
 
 """An old unsloth beside a current unsloth_zoo, or a torch past the tested range, gets one clear line at import."""
 
+import json
 import os
 import subprocess
 import sys
@@ -27,7 +28,7 @@ import pytest
 import unsloth_zoo.version_check as vc
 
 _ROOT = Path(__file__).resolve().parents[1]
-_ZOO = ["torch<2.16.0,>=2.4.0; sys_platform != 'darwin'", "torchao>=0.13.0"]
+_ZOO = ["torch<2.16.0,>=2.4.0; python_version >= '3'", "torchao>=0.13.0"]
 
 
 def _install(monkeypatch, versions, requirements):
@@ -36,6 +37,7 @@ def _install(monkeypatch, versions, requirements):
         return versions[name]
     monkeypatch.setattr(vc, "version", version)
     monkeypatch.setattr(vc, "requires", lambda name: requirements.get(name))
+    monkeypatch.setattr(vc, "_is_editable", lambda name: False)
 
 
 @pytest.mark.parametrize("unsloth, zoo, months", [
@@ -66,6 +68,24 @@ def test_a_torch_past_the_tested_range_is_named(monkeypatch, capsys, torch, pack
     vc.warn_about_versions("2026.12.11")
     out = capsys.readouterr().out
     assert f"torch {torch} is newer than {package}" in out and out.count("To fix:") == 1
+
+
+def test_a_torch_limit_for_another_platform_prints_nothing(monkeypatch, capsys):
+    _install(monkeypatch, {"unsloth": "2026.12.14", "unsloth_zoo": "2026.12.11", "torch": "2.16.0"}, {"unsloth_zoo": ["torch<2.16.0; sys_platform == 'none'"]})
+    vc.warn_about_versions("2026.12.11")
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("editable", [True, False])
+def test_the_stale_metadata_of_an_editable_install_is_not_used(monkeypatch, capsys, tmp_path, editable):
+    info = tmp_path / "unsloth-2026.3.11.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: unsloth\nVersion: 2026.3.11\nRequires-Dist: torch<2.0\n")
+    (info / "direct_url.json").write_text(json.dumps({"url": "file:///src/unsloth", "dir_info": {"editable": editable}}))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(vc, "requires", lambda name: ["torch<2.0"] if name == "unsloth" else None)
+    vc.warn_about_versions("2026.12.11")
+    assert ("To fix:" in capsys.readouterr().out) is not editable
 
 
 def test_a_source_tree_or_a_broken_install_does_not_stop_the_import(monkeypatch, capsys):
