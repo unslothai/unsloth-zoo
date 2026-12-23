@@ -146,6 +146,43 @@ def test_packed_head_is_decoded_only_to_grow(tmp_path):
     _assert_reloads_equal(model, tmp_path)
 
 
+class _QuantizedWeight(torch.Tensor):
+    """Like torchao's quantized tensors: reports a floating dtype and refuses the operators that growing needs."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args = (), kwargs = None):
+        if func in (torch.Tensor.mean, torch.Tensor.__setitem__, torch.Tensor.copy_):
+            raise NotImplementedError(func.__name__)
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+def test_a_quantized_head_is_left_alone():
+    model = _llama()
+    weight = model.lm_head.weight.detach().clone().as_subclass(_QuantizedWeight)
+    model.lm_head.weight = nn.Parameter(weight, requires_grad = False)
+    _patch(model, GROWN)
+    assert model.get_input_embeddings().weight.shape[0] == GROWN
+    assert type(model.lm_head.weight.data) is _QuantizedWeight and model.lm_head.weight.shape[0] == ROWS
+    with torch.no_grad():
+        assert model(input_ids = IDS).logits.shape[-1] == ROWS
+
+
+@pytest.mark.parametrize("rows", [ROWS - 8, GROWN + 8], ids = ["shorter", "longer"])
+@pytest.mark.parametrize("packed", [False, True], ids = ["dense", "packed"])
+def test_a_head_with_its_own_row_count_is_left_alone(rows, packed):
+    # As in Mllama (8 rows fewer than its embedding) or GLM-Image (its head scores image tokens).
+    model = _llama()
+    dense = torch.randn(rows, SIZES["hidden_size"])
+    model.lm_head = nn.Linear(dense.shape[1], rows, bias = False)
+    model.lm_head.weight = nn.Parameter(dense.clone())
+    if packed:
+        model.lm_head = _PackedHead(dense)
+    _patch(model, GROWN)
+    assert model.get_input_embeddings().weight.shape[0] == GROWN
+    assert torch.equal(model.lm_head.weight, dense)
+    assert not packed or model.lm_head.densified == 0
+
+
 @pytest.mark.parametrize("tied", [False, True])
 @pytest.mark.parametrize("length", [ROWS - 8, ROWS])
 def test_a_tokenizer_that_fits_changes_nothing(tied, length, monkeypatch):
