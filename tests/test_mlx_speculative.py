@@ -2,6 +2,7 @@
 
 import itertools
 import random
+import sys
 from collections import Counter, deque
 from contextlib import nullcontext
 from math import prod
@@ -19,6 +20,19 @@ from unsloth_zoo.mlx.speculative import (
     TreeCalibration,
     DraftController, NgramProposer, RoundPlan, RowPlan, RowState, SpeculativeEngine, _Calibration, _CycleCosts, _Ema, _bucket, _upper,
 )
+
+
+@pytest.fixture(autouse = True)
+def _simulated_attention_tree_imports(request, monkeypatch):
+    from mlx_simulation import mlx_is_simulated
+
+    # The simulation hides this package so that nothing reports the engine as available; these tests build one anyway.
+    if mlx_is_simulated() and request.node.name.startswith("test_attention_"):
+        common = SimpleNamespace(DECODE_BLOCK_SIZE = 8, generation_stream = None, verify_forward = None)
+        monkeypatch.setitem(sys.modules, "mlx_vlm.speculative", SimpleNamespace(common = common))
+        monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.common", common)
+        monkeypatch.setattr(S.mx, "stream", nullcontext)
+        monkeypatch.setattr(SpeculativeEngine, "_tree_round", lambda *_: pytest.skip("a tree round needs real mlx arrays and Metal"))
 
 
 @pytest.mark.parametrize("entrypoint", ["engine", "batch"])
@@ -2988,6 +3002,10 @@ def test_attention_tree_prices_a_wide_copy_as_one_pass():
     ((8, 16), (2, 12), True, [8, 4]), ((4, 8), (1, 12), True, [8, 4]), ((8, 16), (1, 12), False, [8, 4]),
 ])
 def test_attention_chain_verifies_an_offered_width_in_one_pass(monkeypatch, widths, shape, compare, calls):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx-vlm caches")
     from mlx_vlm.models.cache import KVCache, RotatingKVCache
 
     mx, ran, window, kept = S.mx, [], 2048, shape[1] - 1
@@ -3067,6 +3085,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
 @pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])
 def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, nax_passes):
     attention, asked = I.attention, []
+    monkeypatch.setattr(attention, "mlx_setting", lambda name, default: default)
     monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {})
     monkeypatch.setattr(attention.nax, "nax_available", lambda: on_nax)
     monkeypatch.setattr(attention, "split_verify_attention_available", lambda: True)

@@ -205,6 +205,10 @@ jobs:
         # The random-weight cases and one small checkpoint: the rest load bf16 checkpoints this runner cannot hold.
         run: python -m pytest tests/test_mlx_speculative_metal.py -k "qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or top_candidates_chunks or sparse_drafter_engages or draft_mlp_shares or grouped_draft_head_rescore or sixteen_row_draft or attention_only_tree or attention_tree or glimmer_round or sliding_draft_prompt_capture or drops_unread_features or sized_trees_verify_a_replys" -v -rs
 
+      - name: tests/test_mlx_speculative.py
+        # Other CI runs this file under the MLX simulation, which skips the cases that need real arrays, caches or Metal.
+        run: python -m pytest tests/test_mlx_speculative.py -v -rs
+
       - name: tests/test_mlx_nax_metal.py
         run: python -m pytest tests/test_mlx_nax_metal.py -v -rs
 
