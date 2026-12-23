@@ -2279,6 +2279,9 @@ def _round_buffer_budget(fast_verify, rows):
     return _buffer_budget(MLX_MAX_OPS_PER_BUFFER = _NARROW_ROUND_BUFFER, MLX_MAX_MB_PER_BUFFER = _NARROW_ROUND_BUFFER)
 
 
+_BATCH_PASS_ROWS = 32   # bounds the buffers of a batch's one-pass verify
+
+
 def _verify_in_one_pass(model, inputs, cache, **kwargs):
     from mlx_vlm.speculative.cache_state import start_speculative_cache
 
@@ -2914,13 +2917,17 @@ class SpeculativeEngine:
                     raise
             return logits, self._hidden(out), _rows_trimmed(transaction)
         self._materialize_deferred()
-        from .inference import submitting_cache_writes, verify_block_attention
+        from .inference import split_tree_widths, submitting_cache_writes, verify_block_attention
         with verify_block_attention():
             if self._marked_rows and inputs.shape[1] <= self._marked_rows:
                 out = self.lm(inputs, cache = self._cache, speculative_verify = True, **self._kwargs())
                 return out.logits, self._hidden(out), out.gdn_states
-            budget = getattr(self.drafter, "tree_budget", None)
-            wide = inputs.shape[0] == 1 and isinstance(budget, SizedTreeBudget) and budget.one_pass(inputs.shape[1])
+            width, budget = inputs.shape[1], getattr(self.drafter, "tree_budget", None)
+            if inputs.shape[0] == 1:
+                wide = isinstance(budget, SizedTreeBudget) and budget.one_pass(width)
+            else:
+                wide = (self._ragged_batch_rounds and _NARROW_TREE_ROWS < width and inputs.size <= _BATCH_PASS_ROWS
+                        and bool(split_tree_widths(self.lm, self._cache, (width,))))
             forward = _verify_in_one_pass if wide else self._verify_forward
             out, transaction = forward(submitting_cache_writes(self.lm), inputs, self._cache, **self._kwargs())
         return out.logits, self._hidden(out), transaction

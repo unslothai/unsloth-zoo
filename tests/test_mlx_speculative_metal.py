@@ -4212,6 +4212,7 @@ def test_glimmer_round_commit_retains_each_rows_verified_kv(format, lengths, tic
 @pytest.mark.parametrize("dtype, lengths, pieces, route", [
     (mx.bfloat16, (23, 9), [8], "split"), (mx.float16, (9, 23, 14), [3], "split"),
     (mx.bfloat16, (9, 23), [5], "off"), (mx.bfloat16, (9, 23), [8], "slower"), (mx.float32, (23, 9), [8], "fp32"), (mx.bfloat16, (23,), [8], "stock"),
+    (mx.bfloat16, (23, 9), [13], "split"), (mx.float16, (9, 23, 14), [8, 3], "split"), (mx.bfloat16, (23, 9), [8, 5], "off"),
 ])
 def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, route, monkeypatch):
     from mlx_vlm.models import cache
@@ -4222,7 +4223,7 @@ def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, ro
         pytest.skip("Needs mlx-vlm's ragged full cache and grouped verify attention")
     monkeypatch.setenv("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", str(int(route != "off")))
     monkeypatch.setattr(inference.attention, "split_batch_pays", lambda *args: route != "slower")
-    if route == "split" and not inference.attention.split_tree_attention_ready():
+    if route == "split" and not inference.attention.split_tree_attention_ready(max(pieces)):
         pytest.skip("Needs the split kernel")
     lm, rows, width, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), len(lengths), sum(pieces), []
     engine, histories = S.SpeculativeEngine(lm, _rounds_only()), []
