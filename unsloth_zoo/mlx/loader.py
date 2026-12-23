@@ -976,6 +976,8 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         from mlx_lm.utils import _get_classes
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
             config = {**json.load(file), **model_config}
+        if grid := _missing_global_quantization(config):
+            config, model_config = {**config, **grid}, {**model_config, **grid}
         if config.get("model_file") is not None:
             return model_config
         _, args_class = _get_classes(config=config)
@@ -1655,6 +1657,8 @@ def _normalize_tokenizer_config_extra_special_tokens(
 
 
 def _mlx_vlm_config_override_data(config_data):
+    grid = _missing_global_quantization(config_data)
+    config_data = {**config_data, **grid}
     quantization = _omlx_deepseek_v41_quantization(config_data)
     if quantization is not None:
         return {**config_data, "quantization": quantization}
@@ -1666,7 +1670,7 @@ def _mlx_vlm_config_override_data(config_data):
         corrected_model_type is None
         or config_data.get("model_type") == corrected_model_type
     ):
-        return None
+        return config_data if grid else None
 
     patched_config = dict(config_data)
     patched_config["model_type"] = corrected_model_type
@@ -6605,6 +6609,21 @@ def _global_quant_params(quantization):
             "mode": quantization.get("mode", "affine"),
         }
     return None
+
+
+def _missing_global_quantization(config):
+    """``{"quantization": ...}`` with a top-level grid added, where quantize_model() recorded a selective quantization as
+    per-module entries only: mlx-lm and mlx-vlm cannot load it without one. {} when nothing is missing."""
+    defaults = {"group_size": 64, "bits": 4, "mode": "affine"}
+    entries = config.get("quantization")
+    if not isinstance(entries, dict) or not all(
+        isinstance(entry, dict) and (not entry or defaults.keys() & entry.keys()) for entry in entries.values()
+    ):
+        return {}
+    # An empty entry marks a module a predicate left dense; beside a grid it would read as that grid.
+    entries = {path: entry for path, entry in entries.items() if entry}
+    grids = [{key: entry.get(key, value) for key, value in defaults.items()} for entry in entries.values()]
+    return {"quantization": {**max(grids, key=grids.count), **entries}} if grids else {}
 
 
 def _ensure_quantization_compatible(config_data, spec: _MLXQuantizationSpec, model_name):

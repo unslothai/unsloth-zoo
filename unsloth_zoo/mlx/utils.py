@@ -16610,7 +16610,11 @@ def _get_src_path(model):
 
 def _save_mlx_config(config, config_path, *, is_vlm=False):
     """Save MLX config using the backend-aware upstream helper."""
+    from .loader import _missing_global_quantization
+
     config = copy.deepcopy(config)
+    # Only the file gets the grid: adapter metadata reads one in the live config as a fully quantized base.
+    config.update(_missing_global_quantization(config))
     if is_vlm:
         if "quantization" in config:
             config["quantization_config"] = config["quantization"]
