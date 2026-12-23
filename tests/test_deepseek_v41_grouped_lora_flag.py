@@ -6,7 +6,7 @@
 import pytest
 
 pytest.importorskip("peft")
-from unsloth_zoo.temporary_patches.deepseek_v41 import _grouped_lora_linear_cls  # noqa: E402
+from unsloth_zoo.grouped_linear_lora import _grouped_lora_linear_cls  # noqa: E402
 
 
 def test_grouped_lora_carries_the_tensor_parallel_layout_flag():
