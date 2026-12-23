@@ -2441,6 +2441,26 @@ def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
     assert plan.tree == 8 and draft.tree_rows == 8
 
 
+@pytest.mark.parametrize("sized", [True, False])
+def test_only_a_sized_tree_starts_or_continues_a_reply_with_fewer_tokens_left_than_rows(sized):
+    from unsloth_zoo.mlx.speculative import (
+        ContextDrafter, DraftController, RoundPlan, RowPlan, RowState, SizedTreeBudget, SpeculativeEngine, _initial_tree_rows,
+    )
+    controller, lm = DraftController(max_depth = 7), SimpleNamespace(_unsloth_tree_verify = True)
+    for ema in controller.draft_acceptance:
+        ema.value = 0.9
+    drafter = object.__new__(ContextDrafter)
+    drafter.tree_budget, drafter.trained_depth = SizedTreeBudget({3: 1.0, 8: 1.3}) if sized else SimpleNamespace(choose = lambda: 8), 7
+    draft = SimpleNamespace(tree_rows = None, prefetched_tree = None)
+    engine = _bare_engine(SpeculativeEngine, lm = lm, controller = controller, drafter = drafter, _cache = [], _rows = [SimpleNamespace(
+        draft = draft, history_only = True, sample = SimpleNamespace(temperature = 0), processors = [])])
+    first = lambda left: _initial_tree_rows(lm, controller, drafter, SimpleNamespace(
+        drafts = True, sampling = SimpleNamespace(temperature = 0), processors = [], cache = [], max_tokens = left + 1, emitted = 1))
+    later = lambda left: engine._tree_plan(RoundPlan("round", rows = (RowPlan("draft", 7),)), [RowState(controller.new_reply(), remaining = left)]).tree
+    for left, rows in ((1, 0), (2, 8 * sized), (7, 8 * sized), (8, 8)):
+        assert (first(left), later(left)) == (rows, rows), left
+
+
 @pytest.mark.parametrize("mode", ["prime", "long", "no_budget", "sampled", "custom", "short"])
 def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch, mode):
     from unsloth_zoo.mlx import speculative as s
@@ -2953,6 +2973,7 @@ def test_attention_tree_prices_a_wide_copy_as_one_pass():
     state.remaining, state.stats.copy = 64, _Ema(0.99)
     for _ in range(budget.RATE_ROUNDS):
         budget.observe(8, {1, 2, 3}, 0.070)
+        budget.observe_copyable(8, 4)
     budget._prices[16] = 0.080
     for available, copied in ((7, 7), (15, 15), (16, 15)):
         state.copy_available = available
@@ -3296,4 +3317,4 @@ def test_attention_tree_default_requires_a_split_kernel_for_every_width(monkeypa
     else:
         assert (budget.yields, budget.plain_window(remaining)) == (1, 3)
         row.state.stats.draft = [_Ema(0.95)] * 7
-        assert engine._tree_plan(RoundPlan("round", rows=(RowPlan("draft", 7),)), [row.state]).tree == 0
+        assert engine._tree_plan(RoundPlan("round", rows=(RowPlan("draft", 7),)), [row.state]).tree == 8
