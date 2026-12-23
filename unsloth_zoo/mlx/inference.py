@@ -5885,41 +5885,14 @@ _DENSE_SIMD_NORM = """
     }
 """
 
-_DENSE_SIMD_SWIGLU = """
-    #pragma clang fp contract(off) reassociate(off)
-    const uint group = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
-    if (group >= K / GS) return;
-    const uint lane = thread_index_in_simdgroup;
-    const uint inner = ((lane >> 2) & 4) | ((lane >> 1) & 3);
-    const uint row = ((lane >> 1) & 4) | ((lane & 1) << 1);
-    const uint col = group * GS + GS / 4 * (inner >> 1) + H * (inner & 1);
-    const uint2 rows = min(uint2(row, row + 1), uint(M - 1));
-    float2 sum = 0;
-    for (uint j = 0; j < GS / 8; ++j) {
-        const uint2 index = rows * K + col + 2 * H * (j / H) + j % H;
-        const bfloat a = silu[as_type<ushort>(gate[index.x])] * up[index.x];
-        const bfloat b = silu[as_type<ushort>(gate[index.y])] * up[index.y];
-        *(device bfloat2*)(table + (group * 32 + lane) * (GS / 4) + 2 * j) = bfloat2(a, b);
-        sum += float2(float(a), float(b));
-    }
-    sum += float2(simd_shuffle_xor(sum.x, 2), simd_shuffle_xor(sum.y, 2));
-    sum += float2(simd_shuffle_xor(sum.x, 4), simd_shuffle_xor(sum.y, 4));
-    sum += float2(simd_shuffle_xor(sum.x, 16), simd_shuffle_xor(sum.y, 16));
-    if (inner == 0) *(device float2*)(sums + group * 8 + row) = sum;
-"""
+_DENSE_SIMD_SWIGLU = ("vec<T, 2>(silu[as_type<ushort>(gate[index.x])] * up[index.x], "
+                      "silu[as_type<ushort>(gate[index.y])] * up[index.y])")
 
 
 def _dense_simd_half(group_size, bits):
     """A table layout: the codes in each half of a paired reader's words, 0 for generic runs; None for 2-bit codes off
     the paired reader."""
     return 16 // bits if matmul._lane_paired(group_size, bits) else None if bits == 2 else 0
-
-
-def _dense_simd_layout(source, half):
-    if half:
-        return source
-    return (source.replace("GS / 4 * (inner >> 1) + H * (inner & 1)", "inner * (GS / 8)")
-            .replace("2 * H * (j / H) + j % H", "j"))
 
 
 @functools.cache
@@ -6051,7 +6024,7 @@ def _lane_norm_operands(x, group_size = None):
 def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
     shape = (1, rows, width)
     source = _DENSE_SIMD_NORM.replace("MERGE", "bfloat(x[index] + residual[index])" if residual else "x[index]")
-    source = _dense_simd_layout(source.replace("STORE", "merged[index] = value;" if residual else ""), half)
+    source = matmul._lane_table_layout(source.replace("STORE", "merged[index] = value;" if residual else ""), half)
     call = mx.fast.metal_kernel(
         name = "unsloth_dense_simd_norm" + "_residual" * residual + ("" if half else "_generic"),
         input_names = ["x", "w", "eps", *(["residual"] if residual else [])],
@@ -6070,10 +6043,11 @@ def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
 def _dense_simd_swiglu_launch(rows, width, half = 4, group_size = 64):
     call = mx.fast.metal_kernel(name = "unsloth_dense_simd_swiglu" + ("" if half else "_generic"),
                                 input_names = ["gate", "up", "silu"], output_names = ["table", "sums"],
-                                source = _dense_simd_layout(_DENSE_SIMD_SWIGLU, half))
+                                source = matmul._lane_table_layout(
+                                    matmul._LANE_TABLE_SOURCE.replace("PAIR", _DENSE_SIMD_SWIGLU), half))
     groups = width // group_size
     return functools.partial(
-        call, template = [("M", rows), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
+        call, template = [("T", mx.bfloat16), ("M", rows), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
         grid = (128 * (-(-groups // 4)), 1, 1),
         threadgroup = (128, 1, 1), output_shapes = [(groups, 32, group_size // 4), (groups, 8)],
         output_dtypes = [mx.bfloat16, mx.float32],

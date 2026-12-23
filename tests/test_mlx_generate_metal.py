@@ -2287,6 +2287,59 @@ def test_non_nax_paired_half_2g32_preserves_rows_and_wide_columns(monkeypatch):
     assert _same_bits(paired, [launch(m) for m in (8, 17)])
 
 
+@pytest.mark.parametrize("bits,group_size,dtype", [(4, 64, mx.bfloat16), (2, 32, mx.float16), (3, 32, mx.bfloat16),
+                                                   (6, 128, mx.float16), (8, 64, mx.bfloat16), (5, 64, mx.bfloat16),
+                                                   (2, 128, mx.bfloat16)])
+@apple_gpu_only
+def test_non_nax_lanes_store_x_first_where_it_pays_with_the_same_bits(monkeypatch, bits, group_size, dtype, lane_metal_launches):
+    from unsloth_zoo.mlx import matmul
+
+    monkeypatch.setattr(matmul.nax, "nax_available", lambda: False)
+    paired = (bits, group_size) in ((4, 64), (2, 128))
+    k = 5120
+    weights = [_quantized(n, k, group_size, dtype, bits, seed=n) for n in (4096, 256)]
+    x = (mx.random.normal((32, k), key=mx.random.key(29)) * (1 + mx.arange(32)[:, None])).astype(dtype)
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_table_pays", lambda *a: False)
+        expected = [matmul.lane_qmm(x, *w, group_size, bits) for w in weights]
+        mx.eval(expected)
+    stored = set()
+    for rows in (4, 5, 8, 9, 13, 16, 17, 23, 24, 25, 32):
+        want = [y[-rows:] for y in expected]
+        lane_metal_launches.clear()
+        assert _same_bits(matmul.lane_qmms(x[-rows:], weights, group_size, bits), want), rows
+        (name, _, _), = lane_metal_launches
+        stored |= {rows} if "_table_" in name else set()
+        assert _same_bits([matmul.lane_qmm(x[-rows:], *w, group_size, bits) for w in weights], want), rows
+        assert ["_table_" in name for name, _, _ in lane_metal_launches[1:]] == [rows in stored, False]
+    assert stored == {13, 16, 17, 23, 24, 25, 32} | ({9} if bits != 8 else set()) | ({5, 8} if paired else set())
+    assert not matmul._lane_stored_layout(8, (8192,), 1024, group_size, bits, False).stored   # too shallow
+    wide = _quantized(8192, k, group_size, dtype, bits, seed=3)
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_table_pays", lambda *a: False)
+        want = matmul.lane_qmm(x[:16], *wide, group_size, bits)
+        mx.eval(want)
+    lane_metal_launches.clear()
+    assert _same_bits([matmul.lane_qmm(x[:16], *wide, group_size, bits)], [want])
+    assert lane_metal_launches[0][1][1] == 8192 // 16
+    kernel, taken, view = matmul._lane_simd_kernel, [], mx.concatenate([x[:16], x[:16]], axis=1)[:, :k]
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_simd_kernel", lambda *a: lambda inputs: taken.extend(inputs) or kernel(*a)(inputs=inputs))
+        assert _same_bits([matmul.lane_qmm(view, *wide, group_size, bits)], [want])
+    assert taken and not any(a is view for a in taken)   # each launch taking a strided x would copy it
+    odd = _quantized(1024, 65 * group_size, group_size, dtype, bits, seed=5)   # a table threadgroup makes four groups
+    y = mx.random.normal((17, 65 * group_size), key=mx.random.key(31)).astype(dtype)
+    got = matmul.lane_qmm(y, *odd, group_size, bits)
+    assert "_table_" in lane_metal_launches[-1][0]
+    with monkeypatch.context() as m:
+        m.setattr(matmul, "_lane_table_pays", lambda *a: False)
+        assert _same_bits([got], [matmul.lane_qmm(y, *odd, group_size, bits)])
+    if dtype == mx.bfloat16:
+        lane_metal_launches.clear()
+        assert _same_bits(matmul._lane_simd_dense(x[-6:], weights, bits=bits), [y[-6:] for y in expected])
+        assert ["_table_" in name for name, _, _ in lane_metal_launches] == [paired]
+
+
 @apple_gpu_only
 def test_non_nax_dense_simd_keeps_eight_column_tails_without_a_table(monkeypatch):
     from unsloth_zoo.mlx import matmul
