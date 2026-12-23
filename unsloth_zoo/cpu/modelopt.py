@@ -46,7 +46,7 @@ def _algo(quant):
 
 
 def modelopt_format(model_name, config = None, **hub_kwargs):
-    """quant_algo ("FP8", "NVFP4", ...) of a ModelOpt checkpoint, else None; older exports name it only in hf_quant_config.json."""
+    """quant_algo of a ModelOpt checkpoint, else None; older exports name it only in hf_quant_config.json."""
     try:
         if config is None or isinstance(config, (str, os.PathLike)):
             from transformers import PretrainedConfig
