@@ -31,7 +31,9 @@ def _assert_bf16_within_one_ulp(got, want, msg = None):
     assert got.shape == want.shape, msg
     # inf sits one ordered step past the largest finite bf16, and equal NaN patterns are distance 0.
     assert torch.isfinite(got).all() and torch.isfinite(want).all(), msg
-    assert (_bf16_order(got) - _bf16_order(want)).abs().max().item() <= 1, msg
+    # Where weight and LoRA cancel, one fp32 step of another backend's matmul (MPS) is many bf16 steps from 0.
+    cancelled = (got.detach().cpu().float() - want.detach().cpu().float()).abs() <= 2.0 ** -21
+    assert ((_bf16_order(got) - _bf16_order(want)).abs().le(1) | cancelled).all(), msg
 
 
 class _Situ(nn.Module):
