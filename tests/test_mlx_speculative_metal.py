@@ -7242,6 +7242,57 @@ def test_qwen4_verify_speculative_engine_keeps_invariant_and_batch_rounds_with_i
     assert (e_off._invariant, e_off._batch_rounds) == (e_on._invariant, e_on._batch_rounds) == (True, True)
 
 
+def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
+    from mlx_vlm.models.muse_glimmer import language
+    from mlx_vlm.speculative.drafters.dflash2 import dflash2 as D
+    from unsloth_zoo.mlx import inference as I, speculative as S
+
+    mx.random.seed(53)
+    lm = language.LanguageModel(language.TextConfig(
+        vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16, sliding_window=16,
+    )).eval()
+    lm.set_dtype(mx.bfloat16)
+    model = D.DFlash2DraftModel(D.DFlash2Config(hidden_size=64, intermediate_size=64, num_hidden_layers=1,
+        num_attention_heads=1, num_key_value_heads=1, head_dim=64, vocab_size=80, mask_token_id=0, block_size=8,
+        target_layer_ids=[0, 1], conv_kernel_size=2, conv_group_size=16, selector_rank=8, selector_top_k=4)).eval()
+    model.set_dtype(mx.bfloat16)
+    I.fused_drafter_ops(model)
+    drafter = S.ContextDrafter(model, lm)
+    drafter.attention_tree = drafter.sized_trees = True
+    budget = drafter.tree_budget = S.SizedTreeBudget({4: 0.070}, compare_chain=True)
+    budget._rates[0] = [S._Ema(2., budget.PROBE_SAMPLES), S._Ema(0.070, budget.PROBE_SAMPLES)]
+    sparse = drafter._draft = I._SparseDrafter(model, lm, model.draft_block, ())
+    monkeypatch.setattr(sparse, "head_shape", lambda *args: (80, 64, mx.bfloat16))
+
+    def shortlist(head, hidden, *args):
+        scores = head(hidden[0])
+        ids = mx.argpartition(scores, -8, axis=-1)[:, -8:]
+        return ids, mx.take_along_axis(scores, ids, axis=-1)
+
+    monkeypatch.setattr(I, "_sparse_head_candidates", shortlist)
+    features = mx.random.normal((9, 128)).astype(mx.bfloat16)
+    ahead, plain = [drafter.start([1, 2, 3], features[None, :3], 9)[0] for _ in range(2)]
+    mx.eval(drafter.draft([], [ahead, plain], drafter.max_depth, []))
+    ahead.tree_rows = 4
+    assert drafter.predraft(ahead, features[3:7], mx.array(1), mx.array(17), short=True)
+    assert drafter.predraft(plain, features[3:7], mx.array(1), mx.array(17))
+    assert ahead.lattice.hidden.shape[1] == 3 and ahead.prefetched_tree.tokens.size == 4
+    ahead.tree_rows = 0
+    for tokens, hidden, offset, calls in (([12, 17], features[3:5], 5, 1), ([19, 23, 29], features[5:8], 8, 2)):
+        for row in (ahead, plain):
+            drafter.push(row, tokens, hidden)
+        before = sparse.sparse_calls
+        got = drafter.draft([], [ahead, plain], drafter.max_depth, [])
+        left, right = drafter.confidence
+        assert sparse.sparse_calls == before + calls
+        assert mx.array_equal(got[0], got[1]) and mx.array_equal(left, right)
+        for a, b in zip(ahead.cache, plain.cache, strict=True):
+            assert a.offset == b.offset == offset
+            for x, y in zip(a.state, b.state, strict=True):
+                assert mx.array_equal(x, y)
+
+
 @pytest.mark.parametrize("prefix,window,split", [(3, 8, False), (13, 8, False), (7, 2, False), (13, 8, True)])
 def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, split):
     from mlx_vlm.models.muse_glimmer import language
