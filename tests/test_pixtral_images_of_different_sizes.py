@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Ministral 3 and Devstral Small 2 ship `"do_pad": null`. From transformers 5.18 on, that left images of different sizes
-in one batch as a list, and training stopped with "'list' object has no attribute 'to'"."""
-
 import inspect
 from types import SimpleNamespace
 
@@ -33,8 +30,6 @@ SHIPPED = dict(patch_size = 14, size = {"longest_edge": 1540}, do_pad = None)
 
 
 class _Processor:
-    """An image processor with just enough text around it for the collator."""
-
     def __init__(self, image_processor):
         self.image_processor = image_processor
         self.tokenizer = SimpleNamespace(convert_tokens_to_ids = lambda tokens: [0] * len(tokens))
@@ -96,7 +91,6 @@ def test_collated_images_of_different_sizes_reach_the_vision_tower(cls, rows):
 
 @pytest.mark.parametrize("cls", CLASSES)
 def test_loader_restores_the_padding(cls):
-    # GRPO, DPO and batched inference call the processor without our collator.
     processor = _Processor(cls(**SHIPPED))
     patch_medias_processor(processor)
     out = processor.image_processor(images = [_image(112, 56, 0), _image(84, 140, 1)], return_tensors = "pt")
@@ -113,7 +107,7 @@ def test_an_explicit_choice_is_kept(cls):
 
 
 def test_processors_that_do_not_pad_by_default_are_left_alone():
-    class NoPadding:  # Qwen-VL and InternVL also ship null, and their batches need no padding
+    class NoPadding:
         do_pad = None
 
     processor = _Processor(NoPadding())
