@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -863,7 +865,9 @@ def test_end_to_end_writes_the_original_when_every_patch_stage_is_broken(tmp_pat
     def _broken_first(content, *args, **kwargs):
         return content + b"\n  not python(\n"
     # Break the very first patch stage: everything after it inherits the breakage.
-    monkeypatch.setattr(llama_cpp.re, "sub", lambda *a, **k: _broken_first(a[2]))
+    # A copy: patching `re` itself also breaks pytest's own junit writer.
+    broken_re = types.SimpleNamespace(**{**vars(re), "sub": lambda *a, **k: _broken_first(a[2])})
+    monkeypatch.setattr(llama_cpp, "re", broken_re)
 
     written, _ = _drive_patcher(llama_cpp, tmp_path, monkeypatch, source)
     ast.parse(written)
