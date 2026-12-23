@@ -8595,6 +8595,13 @@ def _disk_module_shapes(save_directory, safetensors_list, sources = None):
 pass
 
 
+def _lora_adds_nothing(lora_stats):
+    """True if merging this adapter changes nothing: lora_B is all zeros, with no DoRA magnitude or lora_B bias (not no-ops even at zero)."""
+    if lora_stats.magnitude is not None or lora_stats.lora_B_bias is not None: return False
+    return lora_stats.lora_B.device.type != "meta" and not bool(lora_stats.lora_B.any())
+pass
+
+
 def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                              tie_word_embeddings = False, count_packed_mxfp4 = True):
     """LoRA-bearing modules the merge cannot place even though this export holds their weight
@@ -8625,6 +8632,7 @@ def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_
             if disk_shape is None or tuple(disk_shape) != shape: continue
             # Already a resolved module's target: a dimension coincidence, not a missed bridge.
             if candidate in backed: continue
+            if _lora_adds_nothing(lora_stats): break
             groups[(lora_prefix, disk_prefix)][key] = candidate
             break       # one vote per module, at its smallest deletion
     # A rewrite aliasing two modules onto one tensor is a coincidence, not a missed bridge.
@@ -8678,7 +8686,7 @@ def _renamed_lora_counterparts(lora_weights, disk_keys, disk_module_shapes, mode
                 if sh == shape and _tower_words(m.split(".")[: len(m.split(".")) - len(parts) + i]) == towers
             ), None)
             if match is not None:
-                found[key] = match
+                if not _lora_adds_nothing(lora_stats): found[key] = match
                 break
     return found
 pass
