@@ -163,12 +163,19 @@ def test_weights_are_decoded_with_their_scales(algo, scheme, moe, standalone, lo
         torch.testing.assert_close(got[key], weight, rtol = 1e-6, atol = 0)
 
 
-def test_the_default_4bit_request_loads_decoded_16bit_weights(load, tmp_path):
+@pytest.mark.parametrize("native_bf16", [True, False])
+def test_the_default_4bit_request_loads_decoded_dense_weights(native_bf16, load, tmp_path, monkeypatch):
+    from unsloth_zoo.cpu import loader
+
+    # Set here, as CI runners come with and without native bfloat16; without it, a model that fits loads in float32.
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: native_bf16)
+    dtype = torch.bfloat16 if native_bf16 else torch.float32
     decoded = _checkpoint(tmp_path / "in")
     model = load(tmp_path / "in", load_in_4bit = True, dtype = torch.bfloat16)
     assert model._unsloth_cpu_4bit_skipped == "prequantized_modelopt"
     for key, weight in decoded.items():
-        assert torch.equal(model.state_dict()[key], weight.to(torch.bfloat16)), key
+        assert torch.equal(model.state_dict()[key], weight.to(dtype)), key
+        assert model.state_dict()[key].dtype == dtype, key
 
 
 def test_one_training_step_starts_from_the_source_models_loss(load, tmp_path):
