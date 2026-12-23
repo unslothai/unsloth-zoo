@@ -185,7 +185,7 @@ def _lift(sw, budget, oom = False):
             sw.free, sw._slab_views, sw.pos = {}, {}, {0: 0}
             sw._new_pools()
         if oom:
-            with patch.object(mod.BlockSwap, "_new_pools"), patch.object(torch, "empty", full):
+            with patch.object(torch, "empty", full):
                 return sw.lift({"cuda:0": budget})
         return sw.lift({"cuda:0": budget})
 
@@ -232,3 +232,76 @@ def test_lift_is_all_or_nothing(monkeypatch, case):
         monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "0")
     assert _lift(sw, -1 if case == "no_room" else 1 << 20, oom = case == "oom") == (0, 0)
     assert not sw.lifted and not b.resident and layer.weight.numel() == 0
+
+
+def _two_layers(monkeypatch):
+    """A real two-layer swap whose card is emulated: (layers, swap)."""
+    parts = [_swap(False) for _ in range(2)]
+    sw = parts[0][1]
+    sw.blocks, sw.indices, sw.pos = [p[2] for p in parts], [0, 1], {0: 0, 1: 1}
+    sw._slab_views = {}
+    for name in ("synchronize", "empty_cache"):
+        monkeypatch.setattr(torch.cuda, name, lambda *args: None)
+    monkeypatch.setattr(mod.BlockSwap, "_arm", lambda self, forward: None)
+    with _card_on_cpu():
+        sw._refill_pool()
+    return [p[0] for p in parts], sw
+
+
+@pytest.mark.parametrize("error", [torch.cuda.OutOfMemoryError, KeyboardInterrupt])
+def test_a_lift_that_stops_half_way_changes_nothing(monkeypatch, error):
+    layers, sw = _two_layers(monkeypatch)
+    ram, pool = [(b.host_buf, b.host) for b in sw.blocks], sw.pool_bytes()
+    slots = [weakref.ref(slot[0][_CARD]) for slots in sw.free.values() for slot in slots]
+    empty, copies = torch.empty, []
+
+    def second_copy_fails(*args, **kwargs):
+        if torch.device(kwargs.get("device", "cpu")).type == "cuda":
+            kwargs["device"] = "cpu"
+            if len(copies) == 1:
+                # The slots are the room the copies were promised.
+                assert [ref() for ref in slots] == [None, None]
+                copies.append(None)
+                raise error("half way")
+            if not copies:
+                copies.append(weakref.ref(out := empty(*args, **kwargs)))
+                return out
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", second_copy_fails)
+    if error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            sw.lift({"cuda:0": 1 << 20})
+    else:
+        assert sw.lift({"cuda:0": 1 << 20}) == (0, 0)
+    assert len(copies) == 2 and copies[0]() is None
+    assert not sw.lifted and sw.pool_bytes() == pool == 1024
+    for layer, b, (buf, host) in zip(layers, sw.blocks, ram):
+        assert b.host_buf is buf and b.host is host and not b.resident and layer.weight.numel() == 0
+        assert torch.equal(layer.state_dict()["weight"], torch.ones(2, 2))
+
+
+def test_unlift_without_room_for_the_whole_pool_still_streams(monkeypatch):
+    _, sw = _two_layers(monkeypatch)
+    with _card_on_cpu():
+        assert sw.lift({"cuda:0": 1 << 20}) == (2, 1024)
+    new_slot, made = mod.BlockSwap._new_slot, []
+
+    def one_fits(self, key):
+        if made:
+            raise torch.cuda.OutOfMemoryError("card full")
+        made.append(key)
+        return new_slot(self, key)
+
+    monkeypatch.setattr(mod.BlockSwap, "_new_slot", one_fits)
+    with _card_on_cpu():
+        assert sw.unlift() == 2
+    assert not sw.lifted and sw.pool_bytes() == 512
+
+
+def test_a_lifted_layer_still_moves_inputs_to_its_card():
+    _, sw, b = _swap(False)
+    assert _lift(sw, 1 << 20) == (1, 512)
+    b.home = torch.device("meta")
+    args, kwargs = sw._enter(0, (torch.ones(1, 2),), {"mask": torch.ones(1)})
+    assert args[0].device.type == kwargs["mask"].device.type == "meta"
