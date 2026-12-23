@@ -39,6 +39,15 @@ _LORA_CLS = None
 _GROUPED_CLASSES = set()
 
 
+def _refuse_dora(base):
+    # Unsloth's DeepSeek V4.1 takes each group's own rows out of PEFT's DoRA output itself.
+    if type(base).__name__ != "DeepseekV41GroupedLinear":
+        raise NotImplementedError(
+            f"Unsloth: use_dora = True is not supported on {type(base).__name__} (block-diagonal o_a_proj). "
+            "Use plain LoRA, or leave o_a_proj out of target_modules."
+        )
+
+
 def _grouped_lora_linear_cls():
     global _LORA_CLS
     if _LORA_CLS is not None:
@@ -63,6 +72,10 @@ def _grouped_lora_linear_cls():
             result = self.base_layer(x, *args, **kwargs)
             for active_adapter in self.active_adapters:
                 if active_adapter not in self.lora_A:
+                    continue
+                if self.use_dora.get(active_adapter, False):
+                    # Added to an already wrapped layer, so _create_new_module never saw it.
+                    _refuse_dora(self.get_base_layer())
                     continue
                 lora_A = self.lora_A[active_adapter]
                 lora_B = self.lora_B[active_adapter]
@@ -105,13 +118,8 @@ def install_grouped_linear_lora(classes):
         if type(base) not in _GROUPED_CLASSES or any(isinstance(base, key) for key in custom):
             return original(lora_config, adapter_name, target, **kwargs)
         if getattr(lora_config, "use_dora", False):
-            if type(base).__name__ == "DeepseekV41GroupedLinear":
-                # Unsloth's DeepSeek V4.1 takes each group's own rows out of PEFT's output itself.
-                return original(lora_config, adapter_name, target, **kwargs)
-            raise NotImplementedError(
-                f"Unsloth: use_dora = True is not supported on {type(base).__name__} (block-diagonal o_a_proj). "
-                "Use plain LoRA, or leave o_a_proj out of target_modules."
-            )
+            _refuse_dora(base)
+            return original(lora_config, adapter_name, target, **kwargs)
         kwargs.pop("loaded_in_8bit", None)
         kwargs.pop("loaded_in_4bit", None)
         return _grouped_lora_linear_cls()(target, adapter_name, config = lora_config, **kwargs)

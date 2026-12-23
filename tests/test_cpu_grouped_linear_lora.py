@@ -68,7 +68,7 @@ def _llama():
 def _deepseek_v4():
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "DeepseekV4ForCausalLM"):
-        pytest.skip("this transformers has no DeepSeek V4")
+        pytest.skip(reason = "this transformers has no DeepSeek V4")
     config = transformers.DeepseekV4Config(
         vocab_size = 256, hidden_size = 32, num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 1,
         head_dim = 16, moe_intermediate_size = 32, n_routed_experts = 4, n_shared_experts = 1, num_experts_per_tok = 2,
@@ -157,3 +157,28 @@ def test_dora_is_refused_with_the_reason():
     with pytest.raises(NotImplementedError, match = "use_dora"):
         _lora(_llama(), ["o_a_proj"], use_dora = True)
     _lora(_llama(), ["q_proj"], use_dora = True)  # DoRA elsewhere in the same model still works
+
+
+def test_a_dora_adapter_added_later_is_not_trained_as_plain_lora():
+    from peft import LoraConfig
+    model = _lora(_llama(), ["o_a_proj"])
+    model.add_adapter("dora", LoraConfig(r = 4, target_modules = ["o_a_proj"], use_dora = True))
+    model.set_adapter("dora")
+    with pytest.raises(NotImplementedError, match = "use_dora"):
+        _logits(model)
+
+
+def test_a_registered_custom_module_wins():
+    """unsloth's GPU get_peft_model registers its own grouped LoRA this way."""
+    from peft import LoraConfig, get_peft_model
+    from peft.tuners.lora.layer import Linear as LoraLinear
+    from unsloth_zoo.grouped_linear_lora import install_grouped_linear_lora
+
+    class Registered(LoraLinear):
+        pass
+
+    install_grouped_linear_lora([GroupedLinear])
+    config = LoraConfig(r = 4, target_modules = ["o_a_proj"])
+    config._register_custom_module({GroupedLinear: Registered})
+    model = get_peft_model(_llama(), config)
+    assert all(type(layer.self_attn.o_proj.o_a_proj) is Registered for layer in model.get_base_model().model.layers)
