@@ -224,7 +224,7 @@ def test_expert_lora_merges_into_the_nvfp4_experts(tmp_path, monkeypatch):
 
 
 def test_tied_embeddings_and_kv_cache_scales(tmp_path):
-    # RedHatAI/Laguna-XS.2-NVFP4 stores self_attn.k_scale / v_scale; the GGUF converter fails on them without a quantization config.
+    # kv_cache_scheme checkpoints store self_attn.k_scale / v_scale; the GGUF converter fails on them.
     spec = H.make_spec("qwen3")
     spec.config.tie_word_embeddings = True
     quant = dict(_quant_config(), kv_cache_scheme = {"num_bits": 8, "type": "float", "strategy": "tensor"})
