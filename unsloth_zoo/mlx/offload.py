@@ -2433,8 +2433,12 @@ _TRANSIENT_RESERVE = 2 << 30
 
 def _text_config(model_dir):
     """The first config, breadth first through the nested text configs, that sizes the decoder."""
-    with open(os.path.join(model_dir, "config.json")) as stream:
-        config = json.load(stream)
+    from .loader import _mistral5_params_config
+
+    config = _mistral5_params_config(model_dir)
+    if not config:
+        with open(os.path.join(model_dir, "config.json")) as stream:
+            config = json.load(stream)
     queue = [config]
     while queue:
         current = queue.pop(0)
@@ -2544,6 +2548,9 @@ def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_byte
     config = _text_config(model_dir)
     layers = config.get("num_hidden_layers", 0)
     types = config.get("layer_types")
+    pattern = config.get("hybrid_layer_pattern")
+    if not types and isinstance(pattern, str):  # Mistral 5: M is linear, * is full; MiMo's pattern is a list.
+        types = ["linear_attention" if mixer == "M" else "full_attention" for mixer in re.findall(r"[M*]", pattern)]
     if not types:
         interval = config.get("full_attention_interval")
         types = ["full_attention" if not interval or (i + 1) % interval == 0 else "linear_attention" for i in range(layers)]
@@ -2553,7 +2560,10 @@ def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_byte
         raise ValueError("Unsloth: this model's config does not size its attention, so its context cannot be priced.")
     window = config.get("sliding_window") or tokens
     held = sum(tokens if kind == "full_attention" else min(tokens, window) for kind in types if "attention" in kind and kind != "linear_attention")
-    return 2 * 2 * heads * head_dim * dtype_bytes * held + 4 * prefill_step * config.get("vocab_size", 0) + _TRANSIENT_RESERVE
+    index_dim = 0
+    if isinstance(pattern, str):  # Mistral 5 also caches its sparse attention's index keys.
+        index_dim = config.get("index_head_dim") or config["dsa"]["head_dim"]
+    return 2 * (2 * heads * head_dim + index_dim) * dtype_bytes * held + 4 * prefill_step * config.get("vocab_size", 0) + _TRANSIENT_RESERVE
 
 
 def _largest_context(cost, limit, low, high):
