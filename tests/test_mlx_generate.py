@@ -553,7 +553,7 @@ def _vlm_stub(*, events):
         __dataclass_fields__ = dict.fromkeys(("uid", "token", "finish_reason", "token_logprob"))
         def __init__(self, uid, token, finish_reason):
             self.uid, self.token, self.finish_reason = uid, token, finish_reason
-            self.token_logprob = -0.5
+            self.token_logprob, self.top_logprobs = -token / 2, [(token, -token / 2)]
     class Generator:
         GenerationBatch = types.SimpleNamespace(Response=_Response)
         def __init__(self, model, processor, **kwargs):
@@ -862,6 +862,12 @@ def test_vlm_adapter_isolates_detokenizers_and_reads_scalar_logprobs():
     adapter.defaults = GenerationDefaults(token_ids_only=True)
     stub = _vlm_stub(events=[[(0, 1, None)], [(0, 3, "stop")]])(object(), object())
     assert [(r.token_ids, r.text, r.logprobs) for r in _results(adapter._drive(stub, [0], [0]))] == [([1], "", [])]
+    # Recorded log-probs and heads run through the stop token, which is scored but not emitted.
+    adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, logprob_top_k=2)
+    inf = float("inf")
+    stub = _vlm_stub(events=[[(0, 1, None), (1, 2, None)], [(0, 3, "length"), (1, 4, "stop")]])(None, None)
+    assert [(r.token_ids, r.logprob_array.tolist(), *(part.tolist() for part in r.logprob_head)) for r in _results(adapter._drive(stub, [0, 1], [0, 1]))] == [  # noqa: E501
+        ([1, 3], [-0.5, -1.5], [[1, -1], [3, -1]], [[-0.5, -inf], [-1.5, -inf]]), ([2], [-1.0, -2.0], [[2, -1], [4, -1]], [[-1.0, -inf], [-2.0, -inf]])]  # padded to k  # noqa: E501
 
 
 def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
@@ -871,15 +877,15 @@ def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
     monkeypatch.setattr(engine, "_batched_draws_match", lambda: True)
     adapter = engine._VLMBatchAdapter.__new__(engine._VLMBatchAdapter)
     adapter.defaults = GenerationDefaults(token_ids_only=True, batched_draws=True, share_prompt_prefill=True, logits_warp=warp)
-    adapter.constructor_params = {"sampler", "compute_logprobs"}
+    adapter.constructor_params = {"sampler", "compute_logprobs", "top_logprobs_k"}
     adapter.processor, adapter.sample_utils, adapter.make_sampler = types.SimpleNamespace(tokenizer=_CriteriaTokenizer()), None, lambda **k: None
     adapter._wired_limit, adapter._chunked_prefill_kwargs = contextlib.nullcontext, lambda **kw: {}
     adapter._split_prompt_kwargs = lambda kw, n: [{"row": row} for row in range(n)]
     adapter._drive = lambda generator, uids, indices, sampler, **k: seen.update(sampler=sampler, counts=k) or iter(())
     adapter.model = types.SimpleNamespace(config=None, language_model=None, get_input_embeddings=lambda ids, pixels, **k: (
         seen.update(embed=(ids.tolist(), pixels.tolist())), types.SimpleNamespace(to_dict=dict))[1])
-    adapter.generator_type = lambda *a, **k: types.SimpleNamespace(insert=lambda ids, max_tokens, prompt_kwargs: (
-        seen.update(ctor=k, insert=(ids, prompt_kwargs)), list(range(len(ids))))[1])
+    adapter.generator_type = lambda *a, **k: seen.update(ctor=k) or types.SimpleNamespace(insert=lambda ids, max_tokens, prompt_kwargs: (
+        seen.update(insert=(ids, prompt_kwargs)), list(range(len(ids))))[1])
     shared, other = {"pixel_values": np.full((1, 2), 7)}, {"pixel_values": np.full((1, 2), 8)}
     list(adapter._run_chunk([GenerationRequest(prompt_token_ids=(1, 2), vision_inputs=inputs, sampling=SamplingParams(
         temperature=1.0, seed=seed)) for seed, inputs in enumerate((shared, other, shared))], [0, 1, 2]))
@@ -889,6 +895,9 @@ def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
     seen["sampler"]._keys.draw = lambda uids, logprobs: (uids, logprobs)  # the keyed draw itself is covered on Metal
     uids, drawn = seen["sampler"](np.zeros((3, 4)))
     assert uids == [0, 1, 2] and (drawn == 1).all()
+    adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, logprob_top_k=2, draw_filter=warp)
+    with pytest.raises(ValueError, match="computes no log-probs"): list(adapter._run_chunk([GenerationRequest(prompt_token_ids=(1, 2), vision_inputs=other)], [0]))  # noqa: E501, E701
+    assert seen["ctor"]["compute_logprobs"] and seen["ctor"]["top_logprobs_k"] == 2 and seen["ctor"]["sampler"]._warp is warp
 
 
 def test_vlm_runs_a_whole_group_through_one_generator():
@@ -1370,6 +1379,9 @@ def test_audio_requests_reach_the_fallback_through_the_public_entry_point(monkey
     with pytest.raises(ValueError, match="audio with other media"):
         engine.generate_batch(model, object(),
                               [GenerationRequest(prompt="p", image=object(), audio="a.wav")])
+    for batch, options, match in ((False, {}, "not a BatchStream"), (True, {"logits_warp": abs}, "takes no logits_warp")):
+        with pytest.raises(ValueError, match=match): engine._validate_vlm_defaults(GenerationDefaults(logprob_arrays=True, **options), batch=batch)  # noqa: E501, E701
+    with pytest.raises(ValueError, match="or logprob_arrays"): engine.generate_batch(model, object(), request, defaults=GenerationDefaults(logprob_arrays=True))  # noqa: E501, E701
 
 
 def test_audio_requests_decode_alone_while_the_rest_of_the_batch_still_batches():

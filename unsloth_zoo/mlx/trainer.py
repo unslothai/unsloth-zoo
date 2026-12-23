@@ -10351,10 +10351,8 @@ class MLXGRPOTrainer(MLXTrainer):
                 "them; set shuffle_dataset=False for dataset order."
             )
         vision = self._grpo_vision_options()
-        support = grpo_truncated_support(args, vllm=self._grpo_vllm, processor=vision.get("processor"))
-        centering = grpo_score_centering_k(
-            args, vllm=self._grpo_vllm, processor=vision.get("processor"), kept_set=support is not None,
-        )
+        support = grpo_truncated_support(args, vllm=self._grpo_vllm)
+        centering = grpo_score_centering_k(args, vllm=self._grpo_vllm, kept_set=support is not None)
         self._grpo_rollout_settings = self._grpo_rollout_options(args, centering, support)
         plan = create_grpo_batch_plan(
             dataset, self.tokenizer, num_generations=args.num_generations,
