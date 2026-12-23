@@ -548,12 +548,13 @@ def sm75_worth(rows, E, K, N):
 def _self_check(device):
     """Forward, dX and dW against fp64 on a small ragged problem (an empty expert, tails, rows past
     the last end), once per GPU."""
-    g = torch.Generator().manual_seed(0)
+    g = torch.Generator("cpu").manual_seed(0)
     counts = [5, 0, 70, 3]
     E, M = len(counts), sum(counts) + 2
     offsets = torch.tensor(counts, dtype = torch.int32, device = device).cumsum(0).to(torch.int32)
     def rand(*shape):
-        return torch.randn(*shape, generator = g).to(device, torch.float16)
+        # device: the caller may have made CUDA the default device.
+        return torch.randn(*shape, generator = g, device = "cpu").to(device, torch.float16)
     def close(got, want, what):
         if got.shape != want.shape or not (got.double() - want).abs().max().item() <= 2e-3 * want.abs().max().item():
             raise RuntimeError(f"self-check of the {what} failed")

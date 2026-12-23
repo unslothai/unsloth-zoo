@@ -14,29 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import pytest
-import torch
-
-from unsloth_zoo.temporary_patches import moe_utils as M
-
-
-def _native_cpu_grouped_mm_works():
-    if not hasattr(torch, "_grouped_mm"):
-        return False
-    try:
-        x = torch.randn(8, 16, dtype = torch.bfloat16)
-        w = torch.randn(1, 16, 16, dtype = torch.bfloat16)
-        torch._grouped_mm(x, w, offs = torch.tensor([8], dtype = torch.int32))
-        return True
-    except (RuntimeError, NotImplementedError):
-        return False
-
-
-pytestmark = pytest.mark.skipif(not _native_cpu_grouped_mm_works(), reason = "torch._grouped_mm has no CPU kernel")
-
-
-def _dynamo_resolves_the_real_grouped_mm():
-    """torch._grouped_mm's backward rejects an expanded output gradient (what y.sum(1) sends back); ours must not."""
+"""torch._grouped_mm's backward rejects an expanded output gradient (what y.sum(1) sends back); ours must not."""
 
 import pytest
 import torch
@@ -61,7 +39,7 @@ def _native_route(monkeypatch):
     monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: True)   # the route a GPU takes
 
 
-def _grads(fn, dtype, reduce):
+def _grads(fn, dtype, reduce, N = N):
     g = torch.Generator().manual_seed(0)
     x = torch.randn(E * ROWS, K, generator = g).to(dtype).requires_grad_()
     w = torch.randn(E, N, K, generator = g).to(dtype).requires_grad_()
@@ -86,7 +64,7 @@ REDUCE = {
 @pytest.mark.parametrize("fn", [MU._grouped_mm_with_backward_fix, GM._grouped_mm_fix])
 def test_eager_backward_takes_an_expanded_gradient(fn, dtype, reduce):
     if not _native_works(dtype):
-        pytest.skip("torch._grouped_mm has no CPU kernel for this dtype")
+        pytest.skip("reason: torch._grouped_mm has no CPU kernel for this dtype in this torch")
     for got, want in zip(_grads(fn, dtype, REDUCE[reduce]), _grads(_loop, dtype, REDUCE[reduce])):
         assert torch.allclose(got, want, rtol = 3e-2, atol = 3e-2 * want.abs().max().item())
 
@@ -94,7 +72,7 @@ def test_eager_backward_takes_an_expanded_gradient(fn, dtype, reduce):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_compiled_backward_takes_an_expanded_gradient(dtype):
     if not _native_works(dtype):
-        pytest.skip("torch._grouped_mm has no CPU kernel for this dtype")
+        pytest.skip("reason: torch._grouped_mm has no CPU kernel for this dtype in this torch")
     fn = torch.compile(lambda x, w, ends: MU._grouped_mm_with_backward_fix(x, w, ends).sum(1), backend = "aot_eager",
                        fullgraph = True)
     reduce = lambda y: y.float().square().mean()
@@ -102,11 +80,35 @@ def test_compiled_backward_takes_an_expanded_gradient(dtype):
         assert torch.allclose(got, want, rtol = 3e-2, atol = 3e-2 * want.abs().max().item())
 
 
+IN_PLACE = {
+    "add_": lambda y: y.add_(1),
+    "silu": lambda y: torch.nn.functional.silu(y, inplace = True),
+    "slice_mul_": lambda y: (y[:3].mul_(2), y)[1],
+}
+
+
+@pytest.mark.parametrize("op", IN_PLACE)
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("out", [N, N - 1])   # N - 1: the padded route, a slice of the wider product
+def test_output_can_be_changed_in_place(op, compiled, out):
+    if not _native_works(torch.bfloat16):
+        pytest.skip("reason: torch._grouped_mm has no CPU kernel for bf16 in this torch")
+    fn = lambda x, w, ends: IN_PLACE[op](MU._grouped_mm_with_backward_fix(x, w, ends))
+    if compiled:
+        fn = torch.compile(fn, backend = "aot_eager", fullgraph = True)
+    reduce = lambda y: y.float().square().mean()
+    for got, want in zip(_grads(fn, torch.bfloat16, reduce, out),
+                         _grads(lambda *a: IN_PLACE[op](_loop(*a)), torch.bfloat16, reduce, out)):
+        assert torch.allclose(got, want, rtol = 3e-2, atol = 3e-2 * want.abs().max().item())
+
+
 def test_contiguous_gradient_is_not_copied():
-    x = torch.randn(4, 4, requires_grad = True)
+    if not _native_works(torch.bfloat16):
+        pytest.skip("reason: torch._grouped_mm has no CPU kernel for bf16 in this torch")
+    x, w = torch.randn(8, 16, dtype = torch.bfloat16, requires_grad = True), torch.randn(1, 16, 16, dtype = torch.bfloat16)
+    y = MU._torch_grouped_mm(x, w, torch.tensor([8], dtype = torch.int32))
     seen = []
-    y = x * 1
-    y.register_hook(lambda grad: seen.append(grad.data_ptr()))
-    g = torch.randn(4, 4)
-    MU._ContiguousGrad.apply(y).backward(g)
+    y.register_hook(lambda grad: seen.append(grad.data_ptr()))   # runs after the hook that hands on a contiguous gradient
+    g = torch.randn(8, 16, dtype = torch.bfloat16)
+    y.backward(g)
     assert seen == [g.data_ptr()]

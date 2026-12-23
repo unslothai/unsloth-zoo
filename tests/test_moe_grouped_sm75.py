@@ -188,6 +188,16 @@ def test_out_of_memory_is_not_a_reason_to_turn_off(monkeypatch):
     assert SG._OFF_REASON is None
 
 
+def test_self_check_ignores_the_default_device(monkeypatch):
+    monkeypatch.setattr(SG, "sm75_grouped_mm", lambda x, w, ends: _loop(x.double(), w.double(), ends))
+    def wgrad(x, g, ends):
+        starts = [0, *ends.tolist()]
+        return torch.stack([x[a:b].double().T @ g[a:b].double() for a, b in zip(starts, starts[1:])])
+    monkeypatch.setattr(SG, "sm75_grouped_wgrad", wgrad)
+    with torch.device("meta"):   # as torch.set_default_device("cuda") does, without a GPU
+        SG._self_check(torch.device("cpu"))
+
+
 def test_compile_needs_no_cuda_toolkit(monkeypatch):
     from torch.utils import cpp_extension
     monkeypatch.setattr(cpp_extension, "CUDA_HOME", None)
@@ -222,7 +232,7 @@ def test_sources_compile_for_sm75():
         from torch.cuda import _utils
         _utils._get_gpu_rtc_library()
     except (ImportError, AttributeError, OSError):
-        pytest.skip("no NVRTC in this torch")
+        pytest.skip("reason: this torch build ships no NVRTC (CPU wheel or torch < 2.8)")
     home = cpp_extension.CUDA_HOME
     cpp_extension.CUDA_HOME = home or "/"
     try:

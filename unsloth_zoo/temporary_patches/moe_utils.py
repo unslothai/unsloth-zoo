@@ -564,11 +564,16 @@ def _record_grouped_mm_sync(kind):
         )
 
 
+def _contiguous_grad(grad):
+    return grad.contiguous()
+
+
 class _ContiguousGrad(torch.autograd.Function):
-    """Identity whose backward hands on a contiguous gradient."""
+    """_contiguous_grad's hook for compiled code (torch < 2.11 cannot trace a hook). A copy, because a view made in a
+    Function rejects in-place ops; Inductor drops the copy."""
     @staticmethod
     def forward(ctx, x):
-        return x.view_as(x)
+        return x.clone()
 
     @staticmethod
     def backward(ctx, grad):
@@ -579,7 +584,11 @@ def _torch_grouped_mm(inputs, weight, offsets):
     """torch._grouped_mm whose backward takes any gradient: its own feeds the gradient back into itself, which raises
     "Invalid strides/sizes" for an expanded one, e.g. from y.sum(1)."""
     out = torch._grouped_mm(inputs, weight, offs=offsets)
-    return _ContiguousGrad.apply(out) if torch.is_grad_enabled() and out.requires_grad else out
+    if out.requires_grad:
+        if torch.compiler.is_compiling():
+            return _ContiguousGrad.apply(out)
+        out.register_hook(_contiguous_grad)
+    return out
 
 
 def _grouped_mm_native(inputs, weight, offsets):
