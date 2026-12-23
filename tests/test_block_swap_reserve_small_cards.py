@@ -130,6 +130,19 @@ def test_a_load_that_fits_neither_way_names_the_smaller_charge():
     assert not block_swap._SMALL_LOGITS_LOADS
 
 
+@pytest.mark.parametrize("quantizer, counted, missing", [
+    ("Bnb4BitHfQuantizer", 64 * 16 // 2, 64 * 16 * 3 // 2), ("Bnb4BitHfQuantizer", 64 * 16 * 2, 0),
+    ("FineGrainedFP8HfQuantizer", 64 * 16 // 2, 0),
+])
+def test_the_16_bit_token_table_is_counted_in_full(quantizer, counted, missing):
+    import torch
+    from unsloth_zoo.device_map_planner import _uncounted_embedding_bytes
+    model = torch.nn.Module()
+    model.embed = torch.nn.Embedding(64, 16, dtype = torch.bfloat16, device = "meta")
+    model.get_input_embeddings = lambda: model.embed
+    assert _uncounted_embedding_bytes(model, type(quantizer, (), {})(), {"embed": counted}) == missing
+
+
 def test_fused_expert_stacks_keep_the_full_charge():
     import torch
     from unsloth_zoo.device_map_planner import DeviceMapInfeasible

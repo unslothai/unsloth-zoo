@@ -2921,6 +2921,18 @@ class BlockSwapPlan:
         return "\n".join(lines)
 
 
+def _uncounted_embedding_bytes(model: nn.Module, hf_quantizer: Any, sizes: Mapping[str, int]) -> int:
+    """What ``sizes`` misses of the input embedding: transformers 4 charges it as quantised, bitsandbytes keeps it 16-bit."""
+    if not type(hf_quantizer).__name__.startswith("Bnb"):
+        return 0
+    try:
+        module = model.get_input_embeddings()
+        weight = module.weight
+        return max(0, weight.numel() * weight.element_size() - sizes[_name_of_module(model, module)])
+    except (AttributeError, KeyError, NotImplementedError):
+        return 0
+
+
 def plan_block_swap(
     model_name_or_path: str | None = None,
     *,
@@ -3204,6 +3216,9 @@ def plan_block_swap(
     if (full_error is not None or over_host(n)) and small_reserve is not None and small_reserve < reserve_bytes:
         # Any other load keeps the full charge: larger batches rely on that room.
         reserve_bytes, small_logits = small_reserve, True
+        uncounted = _uncounted_embedding_bytes(model, hf_quantizer, sizes)
+        total += uncounted
+        embedding += uncounted if embedding else 0
         reserve_basis += f", batches of {max(2, batch_size)} x {seq_len} tokens"
         n, plan, full_error = attempt()
     expert_lora_rank = fitting_rank = None
