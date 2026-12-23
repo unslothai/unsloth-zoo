@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Guards the published window (transformers<=5.5.0, torch<2.13.0) and CI mirrors; consolidated-tests-ci.yml CEILING
+"""Guards the published transformers / torch window and CI mirrors; consolidated-tests-ci.yml CEILING
 fails when pyproject moves past it; ceiling = newest tested release (CUDA: unsloth issues 9867 / 10010 / 10017 /
 10276, 5355); mlx-vlm 0.6.5+ needs transformers>=5.14.0 on darwin arm64."""
 
