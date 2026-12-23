@@ -67,9 +67,12 @@ def test_models_that_split_rows_per_document_skip_the_cap():
 
 def test_checked_models_skip_the_cap():
     model = _model(128)
-    model._unsloth_packed_rows_keep_window = True
-    assert _gate()(model, 300) is True
+    model.config._attn_implementation = "sdpa"
     model._unsloth_packed_rows_keep_window = False
+    assert _gate()(model, 300) is False
+    model._unsloth_packed_rows_keep_window = "sdpa"
+    assert _gate()(model, 300) is True
+    model.config._attn_implementation = "eager"  # switched after the check
     assert _gate()(model, 300) is False
 
 

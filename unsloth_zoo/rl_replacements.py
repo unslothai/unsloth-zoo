@@ -6056,7 +6056,8 @@ def grpo_accumulated_loss(
                 _pack_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
                 _pack_sw_ok = (
                     getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True
-                    or getattr(unwrapped_model, "_unsloth_packed_rows_keep_window", False) is True
+                    or getattr(unwrapped_model, "_unsloth_packed_rows_keep_window", False)
+                    == getattr(getattr(unwrapped_model, "config", None), "_attn_implementation", None)
                     or not (isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw)
                 )
                 _pack_unsafe = getattr(unwrapped_model, "_unsloth_seq_packing_grad_unsafe_T", None)
