@@ -4911,19 +4911,19 @@ def _ensure_mistral5_gradients(model_type) -> None:
         return -(transposed @ cotangent @ transposed)
 
     @mx.custom_function
-    def reduced(values, weights, order):
-        return stock_reduce(values, weights, order)
+    def reduced(values, weights, *order):
+        return stock_reduce(values, weights, *order)
 
     @reduced.vjp
     def reduced_vjp(primals, cotangent, _output):
-        values, weights, order = primals
+        values, weights, *order = primals
         # float32 takes mlx-vlm's differentiable path, not its bfloat16 kernel.
         _, (values_grad, weights_grad) = mx.vjp(
-            lambda v, w: stock_reduce(v, w, order), [values.astype(mx.float32), weights], [cotangent.astype(mx.float32)])
-        return values_grad.astype(values.dtype), weights_grad, mx.zeros_like(order)
+            lambda v, w: stock_reduce(v, w, *order), [values.astype(mx.float32), weights], [cotangent.astype(mx.float32)])
+        return (values_grad.astype(values.dtype), weights_grad, *(mx.zeros_like(o) for o in order))
 
     def reduce_experts(values, weights, order=None):
-        return reduced(values, weights, mx.arange(weights.size, dtype=mx.uint32) if order is None else order)
+        return reduced(values, weights, *(() if order is None else (order,)))
 
     @mx.custom_function
     def kernel(*inputs):
