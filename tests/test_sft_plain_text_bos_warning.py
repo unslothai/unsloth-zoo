@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma 4 instruct adds no BOS to plain text while GGUF runtimes always do: one warning, only for that case."""
-
 import types
 
 import pytest
@@ -48,7 +46,7 @@ def _gpu(data, tokenizer, func, name):
 
 def _cpu(data, tokenizer, func, name):
     from unsloth_zoo.cpu.trainer import _warn_first_text_without_bos
-    if func is not None: func = lambda row: row["x"]  # row by row there
+    if func is not None: func = lambda row: row["x"]
     _warn_first_text_without_bos(Dataset.from_dict(data), tokenizer, types.SimpleNamespace(dataset_text_field = "text"), func, name)
 
 
@@ -77,5 +75,5 @@ def test_cpu_sharegpt_rows_get_the_template_not_the_formatted_text(capsys):
     turns = [[{"from": "human", "value": "w1"}, {"from": "gpt", "value": "w2"}]] * 2
     _cpu({"conversations": turns, "x": TEXT}, _tokenizer(), lambda batch: batch["x"], "train")
     assert "plain-text rows have no" not in capsys.readouterr().out
-    _cpu({"conversations": turns, "text": TEXT}, _tokenizer(), None, "train")  # text wins without a formatting_func
+    _cpu({"conversations": turns, "text": TEXT}, _tokenizer(), None, "train")
     assert "plain-text rows have no" in capsys.readouterr().out

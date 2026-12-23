@@ -2221,7 +2221,6 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
 
 
 def _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name):
-    """The GPU route's warning, on the text TRL will tokenize."""
     from unsloth_zoo.dataset_utils import _response_tokenizer
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     first = next(iter(dataset), None) or {}
@@ -2229,7 +2228,6 @@ def _warn_first_text_without_bos(dataset, processing_class, args, formatting_fun
         return
     if formatting_func is not None:
         turns = first.get("conversations")
-        # TRL turns ShareGPT rows into messages and ignores the formatted text.
         if isinstance(turns, list) and turns and isinstance(turns[0], dict) and "from" in turns[0]: return
         text = formatting_func(first)
     elif "completion" in first: text = first.get("prompt")

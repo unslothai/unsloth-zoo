@@ -18,8 +18,7 @@
 
 
 def _warn_plain_text_without_bos(processing_class, tokenizer, text, dataset_name):
-    """Gemma 4 instruct: the chat template writes BOS, tokenizer("text") does not, and GGUF runtimes always add one.
-    A LoRA trained on plain rows without BOS reads worse there. Adding it here alone would hurt every prompt without BOS."""
+    """Warns only: adding BOS here alone would hurt every prompt without it."""
     bos, bos_id = getattr(tokenizer, "bos_token", None), getattr(tokenizer, "bos_token_id", None)
     template = getattr(processing_class, "chat_template", None) or getattr(tokenizer, "chat_template", None)
     if dataset_name != "train" or not isinstance(text, str) or not bos or text.startswith(bos): return False

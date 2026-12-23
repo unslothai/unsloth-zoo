@@ -8996,9 +8996,9 @@ def test_gemma4_plain_text_without_bos_warns_once(rows, func, warns, capsys, mon
     from test_sft_plain_text_bos_warning import _tokenizer
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
-    monkeypatch.setitem(sys.modules, "unsloth_zoo.dataset_utils", None)  # needs torch, absent on Apple Silicon
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.dataset_utils", None)
 
-    class Wrapper:  # mlx-lm's TokenizerWrapper forwards attributes but is not callable
+    class Wrapper:
         def __init__(self, inner): self._inner = inner
         def __getattr__(self, name): return getattr(self._inner, name)
 
