@@ -2662,20 +2662,22 @@ class SpeculativeEngine:
             if width in budget.tree_work:
                 rows = width
         remaining = states[0].remaining
-        fits = (rows and (remaining is None or rows <= remaining)
+        # The round's verify takes no more rows than the reply has left.
+        fits = (rows and (remaining is None or (min(budget.prior_work) if compare_chain else rows) <= remaining)
                 and tree_verify_fits(self.lm, self._cache, rows))
         if compare_chain:
             plain = self._attention_plain_seconds(budget)
             fallback = row.attention_tree_fallback
             length = 0
             if fallback is not None and plain is not None:
+                if fallback.plain_end is not None and remaining is not None and remaining < rows:
+                    draft.tree_rows = 0
+                    return RoundPlan("plain", remaining)
                 if fits:
                     length = fallback.plain_length(row.emitted, plain, budget,
                                                    self.controller.min_window, self.controller.max_window)
                     if fallback.plain_end is not None and not length:
                         return replace(plan, tree = rows)
-                elif fallback.plain_end is not None and remaining is not None and remaining < rows:
-                    length = remaining
             if fits and (copy := self._attention_copy_plan(states[0], budget, rows, plain if length else None)) is not None:
                 draft.tree_rows = 0
                 return copy
@@ -2722,7 +2724,7 @@ class SpeculativeEngine:
     def _short_tree_predraft(self, rows: int, verified: int, hidden: mx.array) -> bool:
         remaining = self._rows[0].remaining
         return (1 < rows <= self.drafter.trained_depth
-                and (remaining is None or rows <= remaining - verified)
+                and (remaining is None or min(self.drafter.tree_budget.prior_work) <= remaining - verified)
                 and self.drafter._draft.head_shape(1, rows - 1, None, hidden) is not None)
 
     def _observe_extension(self, plan: RoundPlan, states: list[RowState], accepted: Sequence[int]) -> None:
@@ -2953,7 +2955,8 @@ class SpeculativeEngine:
                 budget.reply_round(states[0].stats)
                 # The verify asks with its first layers submitted, which run while this waits for the lattice.
                 mx.eval(tree.score, tree.block.depth)
-                nodes = zip(tree.score.tolist()[1:], tree.block.depth.tolist()[1:])
+                room = None if states[0].remaining is None else states[0].remaining - 1
+                nodes = list(zip(tree.score.tolist()[1:], tree.block.depth.tolist()[1:]))[:room]
                 sized.append(budget.size([(math.exp(score), depth) for score, depth in nodes]))
                 return sized[-1]
             mx.async_eval(tree.tokens)
@@ -2998,7 +3001,9 @@ class SpeculativeEngine:
                 extras = {}
                 if compare_chain:
                     extras["short"] = self._short_tree_predraft(draft.tree_rows, tree.tokens.size, hidden)
-                self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]], **extras)
+                # A branch as long as the reply's rest may end it.
+                if not compare_chain or row.remaining is None or row.remaining > 1 + max(drafted.block.depth.tolist()[: tree.tokens.size]):
+                    self.drafter.predraft(draft, mx.take(tree_hidden, path, axis = 0), walked[0], target[walked[1]], **extras)
             if not self._exact and (index_rows := tree_index_rows(self._cache)):
                 mx.async_eval(index_rows)
             # Full rank, already submitted by the lattice: a prefix slice would queue behind predraft.
@@ -3022,7 +3027,8 @@ class SpeculativeEngine:
                                    else mx.take(tree_hidden, mx.array(rows[: len(taken)], mx.int32), axis = 0))
                     self.drafter.push(draft, taken, push_hidden)
             with mx.stream(self._stream), _defer_gdn_replay(deferred):
-                self.drafter.prefetch([None if row.finished else draft])
+                # The last token is a plain step.
+                self.drafter.prefetch([None if row.finished or compare_chain and row.remaining == 1 else draft])
                 tree_commit(transaction, self._cache, rows)
         except BaseException:
             if transaction is not None:

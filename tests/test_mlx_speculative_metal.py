@@ -6819,27 +6819,26 @@ def test_qwen4_verify_speculative_engine_keeps_invariant_and_batch_rounds_with_i
     assert (e_off._invariant, e_off._batch_rounds) == (e_on._invariant, e_on._batch_rounds) == (True, True)
 
 
-def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
+def _tiny_glimmer(monkeypatch, seed, dtype):
     from mlx_vlm.models.muse_glimmer import language
     from mlx_vlm.speculative.drafters.dflash2 import dflash2 as D
     from unsloth_zoo.mlx import inference as I, speculative as S
 
-    mx.random.seed(53)
+    mx.random.seed(seed)
     lm = language.LanguageModel(language.TextConfig(
         vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
         num_attention_heads=4, num_key_value_heads=2, head_dim=16, sliding_window=16,
     )).eval()
-    lm.set_dtype(mx.bfloat16)
+    lm.set_dtype(dtype)
     model = D.DFlash2DraftModel(D.DFlash2Config(hidden_size=64, intermediate_size=64, num_hidden_layers=1,
         num_attention_heads=1, num_key_value_heads=1, head_dim=64, vocab_size=80, mask_token_id=0, block_size=8,
         target_layer_ids=[0, 1], conv_kernel_size=2, conv_group_size=16, selector_rank=8, selector_top_k=4)).eval()
-    model.set_dtype(mx.bfloat16)
+    model.set_dtype(dtype)
     I.fused_drafter_ops(model)
     drafter = S.ContextDrafter(model, lm)
     drafter.attention_tree = drafter.sized_trees = True
-    drafter.tree_budget = S.SizedTreeBudget({4: 0.070}, compare_chain=True)
     sparse = drafter._draft = I._SparseDrafter(model, lm, model.draft_block, ())
-    monkeypatch.setattr(sparse, "head_shape", lambda *args: (80, 64, mx.bfloat16))
+    monkeypatch.setattr(sparse, "head_shape", lambda *args: (80, 64, dtype))
 
     def shortlist(head, hidden, *args):
         scores = head(hidden[0])
@@ -6847,6 +6846,14 @@ def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
         return ids, mx.take_along_axis(scores, ids, axis=-1)
 
     monkeypatch.setattr(I, "_sparse_head_candidates", shortlist)
+    return lm, drafter, sparse
+
+
+def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+
+    _, drafter, sparse = _tiny_glimmer(monkeypatch, 53, mx.bfloat16)
+    drafter.tree_budget = S.SizedTreeBudget({4: 0.070}, compare_chain=True)
     features = mx.random.normal((9, 128)).astype(mx.bfloat16)
     ahead, plain = [drafter.start([1, 2, 3], features[None, :3], 9)[0] for _ in range(2)]
     mx.eval(drafter.draft([], [ahead, plain], drafter.max_depth, []))
@@ -6867,6 +6874,49 @@ def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
             assert a.offset == b.offset == offset
             for x, y in zip(a.state, b.state, strict=True):
                 assert mx.array_equal(x, y)
+
+
+@pytest.mark.parametrize("stop, taken", [(None, 14), (11, 12)])
+@pytest.mark.parametrize("branched, left", [(False, [13, 5]), (True, [13, 6])])
+def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(monkeypatch, stop, taken, branched, left):
+    from unsloth_zoo.mlx import inference as I, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    lm, drafter, _ = _tiny_glimmer(monkeypatch, 2, mx.float32)
+    prompt, reply, cache = [3, 14, 15, 9, 26, 5], [], lm.make_cache()
+    tokens = prompt
+    for _ in range(14):
+        reply.append(lm(mx.array([tokens]), cache=cache).logits[0, -1].argmax().item())
+        tokens = reply[-1:]
+    assert stop is None or reply.index(reply[stop]) == stop
+    drafter.fast_verify = True
+    drafter.tree_budget = S.SizedTreeBudget(dict.fromkeys(range(3, 9), 0.07), frontier=True, compare_chain=True)
+    engine, rounds, drafted = S.SpeculativeEngine(lm, S.DraftController(max_depth=7), drafter), [], drafter.tree
+
+    def tree(draft, rows):   # one branch proposes the reply itself, a wrong token beside its first
+        drafted(draft, rows)
+        row, line = engine._rows[0], mx.arange(rows)
+        ahead = (reply[len(row.tokens) - len(prompt) - 1:] + [0] * rows)[:rows - branched]
+        parents, paths = [-1, *range(rows - 1)], [[0]]
+        if branched:
+            ahead.insert(1, (ahead[1] + 1) % 80)
+            parents[2] = 0
+        for at in range(1, rows):
+            paths.append([*paths[parents[at]], at])
+        rounds.append(row.remaining)
+        block = I.TreeBlock(mx.array([len(path) - 1 for path in paths]), mx.array([path + [0] * (rows - len(path)) for path in paths]), line * 0 - 1, line * 0 - 1)
+        return I.DraftTree(mx.array(ahead, mx.int32), mx.array(parents), block, line, line * -0.01, line * 0.0)
+
+    monkeypatch.setattr(drafter, "tree", tree)
+    cache = lm.make_cache()
+    hidden = mx.concatenate(lm(mx.array([prompt]), cache=cache, capture_layer_ids=[0, 1]).hidden_states, axis=-1)
+    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, sampling=SamplingParams(), max_tokens=14,
+                           stop_tokens=set() if stop is None else {reply[stop]}))
+    got = reply[:1]
+    with I.fused_centered_decoder(lm):
+        while engine.rows:
+            got += [token for step in engine.step() for token in step.tokens]
+    assert got == reply[:taken] and rounds == left
 
 
 @pytest.mark.parametrize("prefix,window,split", [(3, 8, False), (13, 8, False), (7, 2, False), (13, 8, True)])
