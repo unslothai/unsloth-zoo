@@ -1396,7 +1396,9 @@ def _offsets_read_is_traced():
 def _exporting():
     # The flag, not is_exporting(): Dynamo on torch < 2.12 folds is_exporting() to True inside torch.compile.
     flag = getattr(torch.compiler, "_is_exporting_flag", None)
-    return flag if isinstance(flag, bool) else False
+    if isinstance(flag, bool): return flag
+    # torch 2.16 has no flag and an exact is_exporting(); torch 2.6 has neither.
+    return torch.compiler.is_exporting() if hasattr(torch.compiler, "is_exporting") else False
 
 
 def _offsets_traced_here():

@@ -270,8 +270,8 @@ def test_deferred_support_check_is_traceable(flaky, monkeypatch, fullgraph):
 
 
 def test_strict_export_never_runs_the_view_probe(flaky, monkeypatch):
-    if not isinstance(getattr(torch.compiler, "_is_exporting_flag", None), bool):
-        pytest.skip(reason = "torch < 2.12 has no _is_exporting_flag, so the export guard is a no-op here")
+    if not hasattr(torch.compiler, "is_exporting"):
+        pytest.skip(reason = "torch cannot tell an export apart, so the export guard is a no-op here")
     monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
     flaky["arm"](1)
     assert M._probe_torch_grouped_mm_supported() is True and M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None
