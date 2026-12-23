@@ -1791,6 +1791,8 @@ class FastCPUModel:
                     model.resize_token_embeddings(rows)
             _fix_cpu_pad_token(model, tokenizer)
             _install_wrapped_linear_lora(model)
+            from unsloth_zoo.grouped_linear_lora import grouped_linear_classes, install_grouped_linear_lora
+            install_grouped_linear_lora(grouped_linear_classes(model))
             from unsloth_zoo.peft_utils import adapter_layout_kwargs, report_unplaced_adapter_tensors
             hub = dict(adapter_kwargs, token = token, revision = adapter_revision)
             with report_unplaced_adapter_tensors():
@@ -2080,6 +2082,8 @@ class FastCPUModel:
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
+        from unsloth_zoo.grouped_linear_lora import grouped_linear_classes, install_grouped_linear_lora
+        install_grouped_linear_lora(grouped_linear_classes(model))
         from unsloth_zoo.portable_expert_adapters import patch_portable_expert_adapters
         patch_portable_expert_adapters()
         peft_model = get_peft_model(model, config)

@@ -263,6 +263,21 @@ def test_grouped_lora_defers_to_a_registered_custom_module(impl):
     assert wrapped and all(type(m) is CallerGroupedLoRA for m in wrapped)
 
 
+def test_a_dora_adapter_added_to_a_grouped_lora_is_not_applied_as_plain_lora(impl):
+    _patches()
+    from peft import LoraConfig, get_peft_model
+
+    ids = torch.randint(0, 256, (1, 16), generator = torch.Generator().manual_seed(2))
+    model = get_peft_model(_tiny_model(impl), LoraConfig(r = 4, target_modules = ["o_a_proj"])).eval()
+    dora = LoraConfig(r = 4, target_modules = ["o_a_proj"], use_dora = True, init_lora_weights = False)
+    model.add_adapter("dora", dora)
+    with torch.no_grad(), model.disable_adapter():
+        base = model(input_ids = ids).logits
+    model.set_adapter("dora")
+    with torch.no_grad():
+        torch.testing.assert_close(model(input_ids = ids).logits, base)
+
+
 def test_no_placement_bare_names_are_relative_to_no_split_modules(impl):
     DeepseekV41TextConfig = impl.TextConfig
     DeepseekV41ForCausalLM = impl.modeling.DeepseekV41ForCausalLM
