@@ -6797,7 +6797,7 @@ def _join_projections(layer):
 
 
 def _joined_products(layer, x):
-    """`layer`'s projections of a short single-sequence block, by name: one stock launch per format costs less than one each."""
+    """`layer`'s projections of a short block, by name: one stock launch per format costs less than one each."""
     calls = [type(getattr(layer, name)).__call__ for name in _GATED_PROJECTIONS]
     # The small-row routes among these calls leave such a block to stock.
     if not all(call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS for call in calls):
@@ -6862,8 +6862,9 @@ def _gated_attention_class(base):
         # Every decision that can hand the call to stock comes before the projections and the cache read.
         if verify or not isinstance(x, mx.array) or x.ndim != 3 or not admits_positions(self, x.dtype):
             return _run_native(base, self, args, kwargs)
+        verifying = getattr(_VERIFY_STATE, "attention", False)
         # Both routes index a row of an array mask for every query, where stock's attention also broadcasts one.
-        batched = (getattr(_VERIFY_STATE, "attention", False) and x.shape[0] > 1 and x.shape[1] > 2
+        batched = (verifying and x.shape[0] > 1 and x.shape[1] > 2
                    and (not isinstance(mask, mx.array) or mask.ndim > 1 and mask.shape[-2] == x.shape[1]))
         split = batched and _splits_batch(self, x, mask)
         if batched and not split and "verify_block" in allowed:
@@ -6871,7 +6872,7 @@ def _gated_attention_class(base):
         rope = self.rope if self.use_rope else None
         head_dim, dtype = self.head_dim, x.dtype
         batch, length, _ = x.shape
-        joined = _joined_products(self, x) if isinstance(cache, _AttentionTreeCache) and length <= 16 else {}
+        joined = _joined_products(self, x) if length <= 16 and (verifying or isinstance(cache, _AttentionTreeCache)) else {}
         project = lambda name: joined[name] if name in joined else getattr(self, name)(x)
         queries = self.qk_norm(project("q_proj").reshape(batch, length, self.n_heads, head_dim))
         keys = self.qk_norm(project("k_proj").reshape(batch, length, self.n_kv_heads, head_dim))
@@ -6909,9 +6910,9 @@ def fused_centered_decoder(model, *, _modules = None):
 
     Layers match by the pinned bodies they run, and each chain must equal the native one bit for bit on first use per
     dtype and shape. Training, distributed models, `verify_block` forwards and any call after a reproduced method or
-    helper is rebound run natively. Draft-tree blocks also read an attention layer's projections of one format in one
-    stock launch, whose last bits can differ from separate ones, and a batch's verify blocks attend on the split kernel,
-    or as stock's `verify_block` does. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
+    helper is rebound run natively. A batch's verify blocks attend on the split kernel, or run as stock's `verify_block`
+    does. Verify blocks that don't run as stock's also read an attention layer's projections of one format in one stock
+    launch, whose last bits can differ from separate ones. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
     """
     changed = []
     try:

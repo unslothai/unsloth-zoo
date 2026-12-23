@@ -4941,29 +4941,33 @@ def test_projections_that_cannot_share_a_stock_launch_stay_apart(monkeypatch):
 
 
 @pytest.mark.parametrize("value_bits", [4, 6])
-def test_only_draft_tree_blocks_join_projections(value_bits, monkeypatch):
+def test_only_verify_blocks_join_projections(value_bits, monkeypatch):
     model, layer = _joinable_attention(value_bits)
-    tokens, calls, products = mx.random.randint(0, 64, (1, 30), key = mx.random.key(4)), [], decode._joined_products
+    tokens, calls, products = mx.random.randint(0, 64, (2, 30), key = mx.random.key(4)), [], decode._joined_products
 
-    def run(rows, tree = True):
+    def run(rows, kind = "tree", batch = 1):
         calls.clear()
-        cache = model.make_cache()
-        mx.eval(model(tokens[:, :12], cache = cache).logits)
+        cache, ids = model.make_cache(), tokens[:batch, :12 + rows]
+        mx.eval(model(ids[:, :12], cache = cache).logits)
         path = mx.arange(rows)
         block = decode.TreeBlock(path, mx.broadcast_to(path, (rows, rows)), None, None)
-        out = (decode.verify_attention_tree(model, tokens[:, 12:12 + rows], cache, block)[0] if tree else
-               model(tokens[:, 12:12 + rows], cache = cache)).logits
+        with decode.verify_block_attention() if kind == "chain" else contextlib.nullcontext():
+            out = (decode.verify_attention_tree(model, ids[:, 12:], cache, block)[0] if kind == "tree" else
+                   model(ids[:, 12:], cache = cache)).logits
         mx.eval(out)
         return out, len(calls)
 
-    monkeypatch.setattr(decode, "_joined_products", lambda layer, x: calls.append(x.shape) or products(layer, x))
+    monkeypatch.setattr(decode, "_joined_products", lambda layer, x: (made := products(layer, x)) and calls.append(x.shape) or made)
     with decode.inference_scopes(model):
         joined, launched = run(9)
-        assert launched == 3 and run(17)[1] == run(9, tree = False)[1] == run(1, tree = False)[1] == 0
+        assert launched == 3 and run(17)[1] == run(17, "chain")[1] == run(9, "plain")[1] == run(1, "plain")[1] == 0
+        for rows, batch in ((9, 1), (2, 2)):
+            verified, launched = run(rows, "chain", batch)
+            assert launched == 3 and mx.allclose(verified, run(rows, "plain", batch)[0], atol = 0.02, rtol = 0.02).item()
         for name in ("q_proj", "k_proj", "gate_proj", *["v_proj"] * (value_bits == 4)):
             monkeypatch.setattr(decode, "_joined_products", lambda layer, x: {
                 n: mx.roll(y, 1, axis = -1) if n == name else y for n, y in products(layer, x).items()})
-            assert not mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
+            assert not any(mx.allclose(joined, run(9, kind)[0], atol = 0.02, rtol = 0.02).item() for kind in ("tree", "chain"))
         monkeypatch.setattr(decode, "_joined_products", lambda *_: {})
         assert mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
         monkeypatch.setattr(decode, "_joined_products", products)
