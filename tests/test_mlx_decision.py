@@ -478,6 +478,44 @@ def test_records_without_encoded_clips_do_not_need_pyav(monkeypatch):
         decision._clips(["data:audio/wav;base64,AAAA"])
 
 
+def test_an_encoded_clip_cannot_open_other_files(monkeypatch):
+    import sys
+    # FFmpeg also reads playlists, which open the files they name: a request's clip may open none.
+    opened = []
+
+    def refuse(source, **kwargs):
+        opened.append((source.read(), kwargs.get("container_options")))
+        raise ValueError("not audio")
+
+    monkeypatch.setitem(sys.modules, "av", types.SimpleNamespace(open = refuse))
+    with pytest.raises(DecisionRequestError, match = "could not be decoded"):
+        decision._decode_audio(["data:audio/wav;base64,AAAA"])
+    assert opened == [(b"\0\0\0", {"protocol_whitelist": "none"})]
+
+
+def test_a_playlist_clip_does_not_read_a_host_file(tmp_path, monkeypatch):
+    pytest.importorskip("av")
+    import base64
+    import io
+    import wave
+
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(16000)
+        out.writeframes(b"\x10\x00" * 1600)
+    (tmp_path / "private.wav").write_bytes(wav.getvalue())
+    monkeypatch.chdir(tmp_path)
+
+    def url(data):
+        return "data:audio/wav;base64," + base64.b64encode(data).decode()
+
+    assert [clip.shape for clip in decision._decode_audio([url(wav.getvalue())])] == [(1600,)]
+    with pytest.raises(DecisionRequestError):
+        decision._decode_audio([url(b"ffconcat version 1.0\nfile 'private.wav'\n")])
+
+
 def test_an_adapter_on_two_towers_of_the_same_layer_numbers_is_refused(tmp_path):
     mx = pytest.importorskip("mlx.core")
     nn = pytest.importorskip("mlx.nn")
