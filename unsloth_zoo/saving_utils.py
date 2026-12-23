@@ -530,6 +530,12 @@ def _round_merged_weight(W, dtype, key):
 pass
 
 
+def _store_merged(W, dtype, key):
+    # `dtype` must be the one stored: a second cast (fp16 model, bf16 checkpoint) rounds the delta away.
+    return _round_merged_weight(W, dtype, key).to(dtype)
+pass
+
+
 def _swapped_resident(module):
     try:
         from .block_swap import swapped_weights_resident
@@ -1614,13 +1620,14 @@ def _merge_and_overwrite_lora(
 
                         if proj_type == "gate_proj":
                              merged_W = _merge_moe_gate_expert(
-                                W, lora_stats, expert_idx, num_experts, output_dtype or W.dtype
+                                W, lora_stats, expert_idx, num_experts, torch.float32
                             )
                         else:
                              merged_W = _merge_moe_up_expert(
-                                W, lora_stats, expert_idx, num_experts, output_dtype or W.dtype
+                                W, lora_stats, expert_idx, num_experts, torch.float32
                             )
 
+                        merged_W = _store_merged(merged_W, W.dtype, key)
                         _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_W, W.dtype)
                         processed_mxfp4_keys.add(key)
 
@@ -1647,8 +1654,9 @@ def _merge_and_overwrite_lora(
                             logger.info(f"[merge_debug] Applying down_proj LoRA for {fused_key} expert {expert_idx}")
                         down_W = file.get_tensor(key)
                         merged_down = _merge_moe_down_proj_expert(
-                            down_W, lora_stats, expert_idx, num_experts, output_dtype or down_W.dtype
+                            down_W, lora_stats, expert_idx, num_experts, torch.float32
                         )
+                        merged_down = _store_merged(merged_down, down_W.dtype, key)
                         _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_down, down_W.dtype)
                         processed_mxfp4_keys.add(key)
                         if fused_key not in counted_lora_modules:
@@ -1992,9 +2000,13 @@ def _merge_moe_expert_quant_aware(
             return False
         W, requant_fn = loaded
 
-    merged = merge_fn(W, lora_stats, expert_idx, num_experts, output_dtype or W.dtype)
+    merged = merge_fn(
+        W, lora_stats, expert_idx, num_experts,
+        torch.float32 if requant_fn is None else output_dtype or W.dtype,
+    )
 
     if requant_fn is None:
+        merged = _store_merged(merged, W.dtype, key)
         write_dtype = W.dtype
     else:
         merged, write_dtype, extra_writes = requant_fn(merged)
@@ -2546,7 +2558,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             if _merged_any:
                 _write_tensor_direct_torch(
                     mm, header_metadata, length_of_header,
-                    _fused_key, _fused_dev.to(_fused_W.dtype), _fused_W.dtype,
+                    _fused_key, _store_merged(_fused_dev, _fused_W.dtype, _fused_key), _fused_W.dtype,
                 )
                 processed_mxfp4_keys.add(_fused_key)
 
@@ -2607,8 +2619,9 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         )
                     # Merge LoRA into fused 3D tensor
                     merged_gate_up = _merge_moe_fused_gate_up_expert(
-                        gate_up_W, lora_stats, output_dtype or gate_up_W.dtype, is_transposed=_is_transposed_format
+                        gate_up_W, lora_stats, torch.float32, is_transposed=_is_transposed_format
                     )
+                    merged_gate_up = _store_merged(merged_gate_up, gate_up_W.dtype, gate_up_key)
                     _write_tensor_direct_torch(
                         mm,
                         header_metadata,
@@ -2641,8 +2654,9 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         )
                     # Merge LoRA into fused 3D tensor
                     merged_down = _merge_moe_fused_down_proj_expert(
-                        down_W, lora_stats, output_dtype or down_W.dtype, is_transposed=_is_transposed_format
+                        down_W, lora_stats, torch.float32, is_transposed=_is_transposed_format
                     )
+                    merged_down = _store_merged(merged_down, down_W.dtype, down_key)
                     _write_tensor_direct_torch(
                         mm,
                         header_metadata,
@@ -3015,7 +3029,7 @@ def _fold_perexpert_lora_into_fused(W, fused_base_name, converted_lora_weights):
         # W[idx] is (in, out); _merge_lora expects a Linear weight (out, in).
         _w_lin = W[_idx].transpose(0, 1).contiguous()
         _merged = _merge_lora(_w_lin, _ls, f"{fused_base_name}.{_idx}")
-        W[_idx] = _merged.transpose(0, 1).to(dtype = W.dtype, device = W.device)
+        W[_idx] = _store_merged(_merged.transpose(0, 1), W.dtype, f"{fused_base_name}.{_idx}").to(W.device)
         folded += 1
     return folded
 pass
@@ -3165,12 +3179,14 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                     _refuse_dora_on_moe(lora_stats)
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] DEQUANTIZING MXFP4 & MERGING LoRA into Key Group: {base_name}")
-                    count += 1; W = _merge_lora(W, lora_stats, output_key)
+                    count += 1; W = _store_merged(_merge_lora(W, lora_stats, output_key), output_dtype, output_key)
                 elif (_pw_stats := _paramwrapper_expert_lora(converted_lora_weights, base_name)) is not None:
                     # Dequantized W is GPT-OSS (E, in, out), hence is_transposed.
                     _merge_fused = (_merge_moe_fused_gate_up_expert if base_name.endswith(".gate_up_proj")
                                     else _merge_moe_fused_down_proj_expert)
-                    W = _merge_fused(W, _pw_stats, output_dtype or W.dtype, is_transposed = True)
+                    W = _store_merged(
+                        _merge_fused(W, _pw_stats, torch.float32, is_transposed = True), output_dtype or W.dtype, output_key,
+                    )
                     count += 1
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] DEQUANTIZING MXFP4 & MERGING expert LoRA into Key Group: {base_name}")
@@ -3205,7 +3221,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
             if W is not None and lora_stats is not None and hasattr(lora_stats, 'lora_A') and lora_stats.lora_A is not None:
                 if not action_logged:
                     count += 1
-                    W = _merge_lora(W, lora_stats, output_key)
+                    W = _store_merged(_merge_lora(W, lora_stats, output_key), output_dtype, output_key)
                     action_logged = True
             elif (W is not None and lora_stats is not None and not action_logged
                   and getattr(lora_stats, "lora_A", None) is None
@@ -3868,7 +3884,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                         merged = True
                         count += 1
                 elif getattr(lora_stats, "lora_A", None) is not None:
-                    W = _merge_lora(W, lora_stats, output_key)
+                    W = _store_merged(_merge_lora(W, lora_stats, output_key), output_dtype, output_key)
                     merged = True
                     count += 1
 
@@ -7889,7 +7905,7 @@ def merge_and_dequantize_lora(
                 W = dequantize_module_weight(x.module)
             if x.fan_in_fan_out and not isinstance(x.module, Conv1D): W = W.t()
             W = _merge_lora(W, x, name)
-            x = W.to(device = 'cpu', dtype = {str(output_dtype)})
+            x = _store_merged(W, {str(output_dtype)}, name).to('cpu')
         # Remove memory leak
         state_dict[name] = None
         return x
