@@ -514,8 +514,16 @@ def test_a_checkpointed_layer_repeats_its_dropout_masks_in_the_backward(compiled
             own = mx.random.bernoulli(0.9, x.shape, mx.random.key(7))  # a key of the layer's own is left alone
             return x + self.proj(x * own)
 
+    class Outer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first, self.second = Layer(), Layer()
+
+        def __call__(self, x):
+            return self.second(self.first(x))
+
     mx.random.seed(0)
-    model, x = nn.Sequential(Layer(), Layer()), mx.random.normal((4, 8))
+    model, x = nn.Sequential(Outer(), Layer()), mx.random.normal((4, 8))
 
     def run():
         step = nn.value_and_grad(model, lambda x: (model(x) ** 2).mean())
@@ -526,13 +534,16 @@ def test_a_checkpointed_layer_repeats_its_dropout_masks_in_the_backward(compiled
         return [step(x) for _ in range(2)]  # the second step sees where the first left the global key
 
     expected = run()
-    mlx_utils._patch_layer_class_for_gc(Layer)
-    try:
-        got = run()
-    finally:
-        mlx_utils._unpatch_layer_class_gc(Layer)
-    for (_, value), (key, ref) in zip(tree_flatten(got), tree_flatten(expected)):
-        assert mx.allclose(value, ref, atol=1e-5), key
+    for classes in ([Layer], [Layer, Outer]):
+        for cls in classes:
+            mlx_utils._patch_layer_class_for_gc(cls)
+        try:
+            got = run()
+        finally:
+            for cls in classes:
+                mlx_utils._unpatch_layer_class_gc(cls)
+        for (_, value), (key, ref) in zip(tree_flatten(got), tree_flatten(expected)):
+            assert mx.allclose(value, ref, atol=1e-5), key
 
 
 @metal_only

@@ -973,7 +973,8 @@ def _checkpoint(fn):
     gradient is not the gradient of the loss that was returned."""
     if callable(mx.random.state):  # the torch shim, whose checkpoint restores the RNG itself
         return mx.checkpoint(fn)
-    key, forward = mx.random.state[0], True
+    replay = _DROPOUT_REPLAY.get()  # set when an outer checkpoint is repeating this one
+    key, forward = mx.random.state[0] if replay is None else replay[0], True
 
     def call(*args, **kwargs):
         nonlocal forward
