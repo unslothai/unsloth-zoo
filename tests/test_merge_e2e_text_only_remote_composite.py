@@ -198,7 +198,7 @@ def test_trust_is_not_carried_to_a_different_repo(tmp_path, own_remote_code_cach
     pm = _text_only_peft(base, state, trusted = True)
     assert type(S._read_export_base_config(base, None, pm, source_is_loaded_repo = True)).__name__.startswith("TinyOmni")
     copied = os.path.join(own_remote_code_cache, "transformers_modules", "base")
-    assert os.path.isdir(copied)  # the trusted read copies the code here, so its absence below means something
+    assert os.path.isdir(copied)
     shutil.rmtree(copied)
     with pytest.raises(Exception):
         S._read_export_base_config(base, None, pm, source_is_loaded_repo = False)

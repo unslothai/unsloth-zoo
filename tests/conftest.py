@@ -270,14 +270,13 @@ def _remote_code_modules():
 
 @_pytest.fixture
 def own_remote_code_cache(tmp_path, monkeypatch):
-    """A repo-code cache for one test. Transformers reads HF_MODULES_CACHE once at import and appends it to sys.path;
-    `transformers_modules` then resolves to the first such folder, so a leaked one breaks every later relative import."""
+    """Transformers reads HF_MODULES_CACHE once at import, so patch the module attribute as well as the env var."""
     from transformers import dynamic_module_utils
     cache = tmp_path / "modules"
     cache.mkdir()
     monkeypatch.setenv("HF_MODULES_CACHE", str(cache))
     monkeypatch.setattr(dynamic_module_utils, "HF_MODULES_CACHE", str(cache))
-    monkeypatch.syspath_prepend(str(cache))  # ahead of any folder already there; undone with the test
+    monkeypatch.syspath_prepend(str(cache))
     before = _remote_code_modules()
     for name in before: del sys.modules[name]
     yield str(cache)
