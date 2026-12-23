@@ -108,7 +108,7 @@ def test_auto_targets_cover_every_linear_but_indexer_and_head(cls, capsys):
         if ".indexer." not in n and n != "lm_head" and not n.endswith(".shared_expert_gate")
     }
     assert got == expected, sorted(expected ^ got)
-    assert "1 QSA indexer projection" in capsys.readouterr().out
+    assert "1 sparse attention indexer projection" in capsys.readouterr().out
 
 
 def test_explicit_indexer_target_still_opts_in():
@@ -128,8 +128,8 @@ def test_mlp_off_keeps_ple_out():
 
 
 @pytest.mark.parametrize("cls,model_type", [(TextOnly, "qwen3_5_moe_text"), (Composite, "qwen3_5_moe")])
-def test_other_model_types_unchanged(cls, model_type):
-    # Same tree under another model_type: no indexer exclusion and no PLE / mixer branches.
+def test_other_model_types_get_no_ple_or_mixer(cls, model_type):
+    # Same tree under another model_type: the indexer stays out there too, and no PLE / mixer branches.
     got = selected(cls(model_type))
-    assert any(".indexer." in n for n in got)
+    assert not any(".indexer." in n for n in got)
     assert not any(".ple." in n for n in got)

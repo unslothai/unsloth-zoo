@@ -794,14 +794,19 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
     return attached
 
 
+def _in_token_selector(path):
+    """Whether path sits in a sparse attention indexer, which picks tokens with a top-k and so never gets a gradient."""
+    return "indexer" in str(path).split(".")
+
+
 def _collect_all_linear_target_names(model):
     """Leaf-suffix names of every dense or routed linear in model, as PEFT's all-linear target_modules; numeric list
-    indices are skipped, and both mlx-lm and mlx-vlm switch types count when loaded."""
+    indices and sparse attention indexers are skipped, and both mlx-lm and mlx-vlm switch types count when loaded."""
     names = set()
     try:
         specs = _mlx_lora_type_specs()
         for path, mod in model.named_modules():
-            if not _is_mlx_lora_base(mod, specs):
+            if not _is_mlx_lora_base(mod, specs) or _in_token_selector(path):
                 continue
             for token in reversed(str(path).split(".")):
                 if token and not token.isdigit():
@@ -9376,7 +9381,7 @@ def _role_selected_paths(module, attention, mlp, skip_subtrees=()):
     wanted = {"attention": attention, "mlp": mlp}
     paths = [path for path, linear in _subtree_linears(module)
              if not _under_any(path, skip_subtrees) and _projects(linear)
-             and _adaptable(module, path)]
+             and _adaptable(module, path) and not _in_token_selector(path)]
     roles = {path: _linear_role(path) for path in paths}
     # A projection naming no role takes the role of the linears beside it, where
     # those agree; a patch embedding sits alone, so nothing lends it one.
@@ -9611,6 +9616,11 @@ def _resolve_lora_keys(model, target_modules):
             if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
                 keys.add(name)
 
+    # MiniMax-M3 and DeepSeek V4 name indexer projections like learning ones (q_proj, gate_proj): keep an indexer's only
+    # for a target that names the indexer or a leaf nothing else has.
+    if not any("indexer" in str(target) for target in target_modules):
+        learning = {name.rsplit(".", 1)[-1] for name in keys if not _in_token_selector(name)}
+        keys = {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}
     return keys
 
 

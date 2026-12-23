@@ -1808,6 +1808,7 @@ class FastCPUModel:
             _print("this model already has LoRA adapters, keeping them.")
             return model
         # The caller's projection names, before any remap: they decide whether stacked experts are trained too.
+        caller_targets = target_modules
         requested_targets = _DEFAULT_TARGET_MODULES if target_modules is None else target_modules
         # PEFT iterates modules_to_save, so a bare name would be read character by character.
         if isinstance(modules_to_save, str):
@@ -1974,6 +1975,12 @@ class FastCPUModel:
                     kwargs.get("target_parameters"))
                 if "target_parameters" in kwargs:
                     kwargs["target_parameters"] = target_parameters
+        # Sparse attention indexers get no gradient, so an adapter there would not train.
+        from unsloth_zoo.peft_utils import exclude_token_selectors
+        exclude_modules = exclude_token_selectors(
+            model, caller_targets, target_modules, kwargs.get("exclude_modules"))
+        if exclude_modules is not None:
+            kwargs["exclude_modules"] = exclude_modules
         ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
         if getattr(model, "_need_to_train_embeddings", False) and kwargs.get("finetune_language_layers", True):
             # A layer filter keeps LoRA inside numbered layers, so it never adapts the vocabulary tables.
@@ -2471,19 +2478,6 @@ def _module_family(modules, name):
     return "mlp"
 
 
-def _scoped_regex(pattern):
-    """pattern as a group that keeps its meaning mid-expression: global flags must lead, and a verbose comment would
-    swallow the closing parenthesis."""
-    def lead_flags(lead_regex):
-        lead = re.match(lead_regex, pattern).group()
-        return lead, "".join(dict.fromkeys("".join(re.findall(r"\(\?([aiLmsux]+)\)", lead))))
-    lead, flags = lead_flags(r"(?:\(\?[aiLmsux]+\)|\s+|#[^\n]*\n?)*")
-    if "x" not in flags:
-        lead, flags = lead_flags(r"(?:\(\?[aiLmsux]+\))*")
-    body = pattern[len(lead):] + ("\n" if "x" in flags else "")
-    return f"(?{flags}:{body})" if flags else f"(?:{body})"
-
-
 def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules = None, target_parameters = None):
     """(exclude_modules, target_parameters) without the switched-off family. Bare leaf targets stay leaves (so
     layers_to_transform and layer_replication still apply) and lose that family through exclude_modules; dotted
@@ -2525,22 +2519,8 @@ def _apply_family_scope(model, target_modules, attention, mlp, exclude_modules =
         )
     if not dropped:
         return exclude_modules, target_parameters
-    # Layer indices generalised so layers added by layer_replication are excluded too.
-    regex = "|".join(sorted({re.sub(r"\\\.\d+(?=\\\.|$)", r"\\.\\d+", re.escape(n)) for n in dropped}))
-    if any(re.fullmatch(regex, n) for n in kept):
-        regex = "|".join(re.escape(n) for n in dropped)
-    if exclude_modules and not isinstance(exclude_modules, str):
-        # PEFT's list form: an exact path or a dotted suffix.
-        exclude_modules = "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)
-    if exclude_modules:
-        try:
-            merged = f"(?:{regex}|{_scoped_regex(exclude_modules)})"
-            re.compile(merged)
-            return merged, target_parameters
-        except re.error:
-            # A caller regex that cannot be embedded: exclude the modules it names today instead.
-            regex += "".join("|" + re.escape(n) for n in modules if n and re.fullmatch(exclude_modules, n))
-    return f"(?:{regex})", target_parameters
+    from unsloth_zoo.peft_utils import merge_excluded_modules
+    return merge_excluded_modules(model, dropped, kept, exclude_modules), target_parameters
 
 
 def _install_wrapped_linear_lora(model):

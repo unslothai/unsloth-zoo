@@ -19,6 +19,7 @@
 # AttributeError rather than import anything.
 __all__ = [
     "get_peft_regex",
+    "exclude_token_selectors",
     "SKIP_QUANTIZATION_MODULES",
     "MOE_ROUTER_MODULES",
     "get_lora_layer_modules",
@@ -48,9 +49,8 @@ SHARED_EXPERT_GATE_MODULES = frozenset((
 ))
 
 
-# Qwen4Exp (Qwen3.8-Flash-Next): the QSA indexer picks key blocks with an integer top-k, so the LM loss sends its
-# index_qk_proj no gradient (ms-swift also leaves it out of all-linear). Its PLE key_proj / value_proj and the
-# model-level hyper_connection_mixer carry no attention / mlp tag on a text-only load, so they get named branches.
+# Qwen4Exp (Qwen3.8-Flash-Next): its PLE key_proj / value_proj and the model-level hyper_connection_mixer carry no
+# attention / mlp tag on a text-only load, so they get named branches.
 # Qwen4-35B-A3B (qwen4_moe) is the same architecture under its own model_type.
 QWEN4_EXP_MODEL_TYPES = frozenset(("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"))
 
@@ -121,6 +121,124 @@ def _mamba_scope(model):
             if hasattr(value, "model_type") and not isinstance(value, (str, int, float, bool)):
                 stack.append(value)
     return None
+
+
+# Attribute and class name of the part of sparse attention (DSA, CSA, MSA, QSA) that picks tokens or key blocks.
+TOKEN_SELECTOR_NAME = "indexer"
+
+
+def token_selector_linears(model):
+    """Linears inside a sparse attention indexer. It returns integer top-k indices, so no gradient reaches them.
+    DeepSeek V4's outer compressor is not one: its output is attended to, so it learns."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    prefixes, linears = [], []
+    for name, module in model.named_modules():
+        if not name:
+            continue
+        if name.rpartition(".")[2] == TOKEN_SELECTOR_NAME or type(module).__name__.endswith("Indexer"):
+            prefixes.append(name + ".")
+        elif isinstance(module, torch.nn.Linear):
+            linears.append(name)
+    return [name for name in linears if name.startswith(tuple(prefixes))] if prefixes else []
+
+
+def _target_selects(target, name, is_regex):
+    if is_regex:
+        return re.fullmatch(target, name) is not None
+    return name == target or name.endswith("." + target)
+
+
+def _split_token_selectors(model, target_modules):
+    """(left out, asked for) indexer Linears. Asked for = a target names the indexer or a leaf only an indexer has
+    (index_qk_proj, wq_b); MiniMax-M3 and DeepSeek V4 reuse q_proj / k_proj / gate_proj, which mean the learning ones."""
+    selectors = token_selector_linears(model)
+    if not selectors or target_modules is None:
+        return selectors, []
+    is_regex = isinstance(target_modules, str)
+    if is_regex and target_modules.lower() == "all-linear":
+        return selectors, []
+    targets = [target_modules] if is_regex else [str(x) for x in target_modules]
+    inside = set(selectors)
+    learning_leaves = {
+        name.rpartition(".")[2] for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Linear) and name not in inside
+    }
+    left_out, asked_for = [], []
+    for name in selectors:
+        leaf = name.rpartition(".")[2]
+        asked = any(
+            (TOKEN_SELECTOR_NAME in target or (leaf in target and leaf not in learning_leaves))
+            and _target_selects(target, name, is_regex)
+            for target in targets
+        )
+        (asked_for if asked else left_out).append(name)
+    return left_out, asked_for
+
+
+def _report_token_selectors(left_out, asked_for):
+    if left_out:
+        print(
+            f"Unsloth: leaving {len(left_out)} sparse attention indexer projection(s) out of the LoRA targets "
+            f"(e.g. {left_out[0]}): the indexer only picks tokens and gets no gradient, so LoRA there would not train."
+        )
+    if asked_for:
+        logger.warning(
+            f"Unsloth: target_modules selects {len(asked_for)} sparse attention indexer projection(s) such as "
+            f"{asked_for[0]}; the indexer only picks tokens and gets no gradient, so these adapters will not train."
+        )
+
+
+def exclude_token_selectors(model, requested, target_modules, exclude_modules = None):
+    """PEFT exclude_modules that also leaves out the indexer Linears target_modules would reach, for callers that do
+    not go through get_peft_regex. requested = the caller's own targets, which decide what was asked for by name."""
+    left_out, asked_for = _split_token_selectors(model, requested)
+    if not left_out and not asked_for:
+        return exclude_modules
+    if target_modules is not None and target_modules != "all-linear":
+        is_regex = isinstance(target_modules, str)
+        targets = [target_modules] if is_regex else list(target_modules)
+        left_out, asked_for = (
+            [name for name in names if any(_target_selects(target, name, is_regex) for target in targets)]
+            for names in (left_out, asked_for)
+        )
+    _report_token_selectors(left_out, asked_for)
+    if not left_out:
+        return exclude_modules
+    return merge_excluded_modules(model, left_out, asked_for, exclude_modules)
+
+
+def _scoped_regex(pattern):
+    """pattern as a group that keeps its meaning mid-expression: global flags must lead, and a verbose comment would
+    swallow the closing parenthesis."""
+    def lead_flags(lead_regex):
+        lead = re.match(lead_regex, pattern).group()
+        return lead, "".join(dict.fromkeys("".join(re.findall(r"\(\?([aiLmsux]+)\)", lead))))
+    lead, flags = lead_flags(r"(?:\(\?[aiLmsux]+\)|\s+|#[^\n]*\n?)*")
+    if "x" not in flags:
+        lead, flags = lead_flags(r"(?:\(\?[aiLmsux]+\))*")
+    body = pattern[len(lead):] + ("\n" if "x" in flags else "")
+    return f"(?{flags}:{body})" if flags else f"(?:{body})"
+
+
+def merge_excluded_modules(model, dropped, kept, exclude_modules = None):
+    """The caller's PEFT exclude_modules plus the module names in dropped, as one regex that spares kept."""
+    # Layer indices generalised so layers added by layer_replication are excluded too.
+    regex = "|".join(sorted({re.sub(r"\\\.\d+(?=\\\.|$)", r"\\.\\d+", re.escape(n)) for n in dropped}))
+    if any(re.fullmatch(regex, n) for n in kept):
+        regex = "|".join(re.escape(n) for n in dropped)
+    if exclude_modules and not isinstance(exclude_modules, str):
+        # PEFT's list form: an exact path or a dotted suffix.
+        exclude_modules = "|".join(rf"(?:.*\.)?{re.escape(m)}" for m in exclude_modules)
+    if exclude_modules:
+        try:
+            merged = f"(?:{regex}|{_scoped_regex(exclude_modules)})"
+            re.compile(merged)
+            return merged
+        except re.error:
+            # A caller regex that cannot be embedded: exclude the modules it names today instead.
+            regex += "".join("|" + re.escape(n) for n, _ in model.named_modules()
+                             if n and re.fullmatch(exclude_modules, n))
+    return f"(?:{regex})"
 
 
 def _mamba_only_leaves(model):
@@ -436,39 +554,13 @@ def get_peft_regex(
             f"Unsloth: leaving {len(router_gates)} MoE router gate(s) out of the LoRA targets, "
             f"e.g. {router_gates[0]}. Add \"gate\" to target_modules to train them."
         )
-    # Qwen4Exp QSA indexer: integer top-k, no gradient from the LM loss. An explicit target_modules still opts in.
-    indexers = []
-    if _is_qwen4_exp:
-        indexers = [
-            name for name in linear_modules
-            if ".indexer." in name and re.fullmatch(regex_matcher, name, flags = re.DOTALL)
-        ]
-        if indexers and target_modules is None:
-            print(
-                f"Unsloth: leaving {len(indexers)} QSA indexer projection(s) out of the LoRA targets "
-                f"(e.g. {indexers[0]}): its integer top-k gets no gradient, so an adapter there would not train."
-            )
-        elif indexers:
-            logger.warning(
-                f"Unsloth: target_modules selects {len(indexers)} QSA indexer projection(s) such as "
-                f"{indexers[0]}; the integer top-k sends them no gradient, so these adapters will not train."
-            )
-            indexers = []
-    # DeepSeek-V4.1 indexer: integer top-k, no LM-loss gradient; only explicit target_modules.
-    indexer_prefixes = tuple(
-        name + "." for name, module in model.named_modules()
-        if type(module).__name__ == "DeepseekV41Indexer"
-    ) if target_modules is None else ()
-    indexer_linears = [
-        name for name in linear_modules
-        if indexer_prefixes and name.startswith(indexer_prefixes)
-        and re.fullmatch(regex_matcher, name, flags = re.DOTALL)
-    ]
-    if indexer_linears:
-        logger.info(
-            f"Unsloth: leaving {len(indexer_linears)} DeepSeek-V4.1 sparse indexer projection(s) out of the LoRA "
-            f"targets, e.g. {indexer_linears[0]}: its top-k selection gets no gradient from the LM loss."
-        )
+    # Sparse attention indexers pick tokens with an integer top-k, so the LM loss never trains them.
+    left_out, asked_for = _split_token_selectors(model, target_modules)
+    selectors, asked_for = (
+        [name for name in names if re.fullmatch(regex_matcher, name, flags = re.DOTALL)]
+        for names in (left_out, asked_for)
+    )
+    _report_token_selectors(selectors, asked_for)
     # Linear(H, 1) gate: a rank-r adapter would dwarf it, so only explicit target_modules trains it.
     shared_expert_gates = [] if target_modules is not None else [
         name for name in linear_modules
@@ -480,7 +572,7 @@ def get_peft_regex(
             f"Unsloth: leaving {len(shared_expert_gates)} MoE shared expert gate(s) out of the LoRA targets, "
             f"e.g. {shared_expert_gates[0]}. Add \"shared_expert_gate\" to target_modules to train them."
         )
-    excluded = placeholders + router_gates + shared_expert_gates + indexers + indexer_linears
+    excluded = placeholders + router_gates + shared_expert_gates + selectors
     if excluded:
         regex_matcher = (
             r"(?!(?:" + "|".join(re.escape(x) for x in excluded) + r")$)(?:" + regex_matcher + r")"
