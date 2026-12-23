@@ -955,9 +955,45 @@ def exempt_from_gradient_checkpointing(model):
     return model
 
 
+# The key dropout continues from while a VJP runs a checkpointed layer again; per context, as threads can train at once.
+_DROPOUT_REPLAY = contextvars.ContextVar("unsloth_mlx_dropout_replay", default=None)
+_bernoulli = mx.random.bernoulli
+
+
+def _replayable_bernoulli(p=0.5, shape=None, key=None, **kwargs):
+    """mx.random.bernoulli, which nn.Dropout draws from. MLX has no way to set its global key back to a traced one."""
+    replay = _DROPOUT_REPLAY.get()
+    if key is None and replay is not None:
+        replay[0], key = mx.random.split(replay[0])  # as the global key steps
+    return _bernoulli(p, shape, key, **kwargs)
+
+
+def _checkpoint(fn):
+    """`mx.checkpoint` whose second call of ``fn``, in the VJP, draws the dropout masks of the first: with new masks the
+    gradient is not the gradient of the loss that was returned."""
+    if callable(mx.random.state):  # the torch shim, whose checkpoint restores the RNG itself
+        return mx.checkpoint(fn)
+    replay = _DROPOUT_REPLAY.get()  # set when an outer checkpoint is repeating this one
+    key, forward = mx.random.state[0] if replay is None else replay[0], True
+
+    def call(*args, **kwargs):
+        nonlocal forward
+        if forward:
+            forward = False
+            return fn(*args, **kwargs)
+        token = _DROPOUT_REPLAY.set([key])
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _DROPOUT_REPLAY.reset(token)
+
+    return mx.checkpoint(call)
+
+
 def _patch_layer_class_for_gc(layer_cls):
     if getattr(layer_cls, '_orig_call', None) is not None:
         return  # already patched
+    mx.random.bernoulli = _replayable_bernoulli
     layer_cls._orig_call = layer_cls.__call__
     fn = layer_cls.__call__
 
@@ -997,7 +1033,7 @@ def _patch_layer_class_for_gc(layer_cls):
                 wrote = any(writes)
                 # Writes go first: mx.checkpoint misaligns cotangents after an output with no gradient (an index).
                 return (writes, out) if wrote else out
-            out = mx.checkpoint(inner_fn)(
+            out = _checkpoint(inner_fn)(
                 self.trainable_parameters(), *args, **kwargs)
             if not wrote:
                 return out
@@ -1029,7 +1065,7 @@ def _patch_layer_class_for_gc(layer_cls):
 
         repeated = []
         args, borrowed = _tie_to_hidden_state(args, slot.borrow())
-        out, recorded = mx.checkpoint(inner_fn)(
+        out, recorded = _checkpoint(inner_fn)(
             self.trainable_parameters(), borrowed, *args, **kwargs)
         leaves = [leaf for _, leaf in mlx.utils.tree_flatten(out)]
         slot.install(tuple(state if index is None else leaves[index] for state, index in zip(recorded, repeated)))
