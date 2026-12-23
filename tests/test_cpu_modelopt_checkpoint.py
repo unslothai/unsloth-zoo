@@ -1,0 +1,229 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""NVIDIA ModelOpt FP8 / NVFP4 checkpoints on the CPU route, and the guard against FP8 codes loaded without their scales.
+Layout of nvidia/Llama-3.1-8B-Instruct-FP8 and -FP4: scales in another shard, KV cache scales, two places for the format."""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+if not hasattr(torch, "float8_e4m3fn"):
+    pytest.skip("float8_e4m3fn unavailable", allow_module_level = True)
+
+from safetensors.torch import load_file, save_file
+
+from unsloth_zoo.cpu import FastCPUModel
+
+_E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+_SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+
+
+# What `import unsloth` runs on a machine without a GPU, then a load that does not go through Unsloth.
+_PLAIN_LOAD = """
+import sys, torch
+from unsloth_zoo.cpu import install_cpu_training_defaults
+install_cpu_training_defaults()
+from transformers import AutoModelForCausalLM
+AutoModelForCausalLM.from_pretrained(sys.argv[1], torch_dtype = torch.float32)
+print("LOADED")
+"""
+
+
+def _pack_fp8(weight, scheme):
+    weight = weight.float()
+    scale = {
+        "tensor": lambda: weight.abs().max() / 448,
+        "row": lambda: weight.abs().amax(1) / 448,
+        "block": lambda: weight.view(weight.shape[0] // 16, 16, -1, 16).abs().amax((1, 3)) / 448,
+    }[scheme]()
+    full = scale if scheme == "tensor" else scale[:, None] if scheme == "row" else \
+        scale.repeat_interleave(16, 0).repeat_interleave(16, 1)
+    codes = (weight / full).to(torch.float8_e4m3fn)
+    return {"weight": codes, "weight_scale": scale}, codes.float() * full
+
+
+def _pack_nvfp4(weight):
+    rows, cols = weight.shape
+    groups = weight.float().view(rows, -1, 16)
+    scale_2 = weight.float().abs().max() / (6 * 448)
+    scale = (groups.abs().amax(-1) / 6 / scale_2).clamp(2 ** -6, 448).to(torch.float8_e4m3fn)
+    step = (scale.float() * scale_2).unsqueeze(-1)
+    codes = ((groups / step).abs().unsqueeze(-1) - _E2M1).abs().argmin(-1)
+    decoded = (torch.where(groups < 0, -_E2M1[codes], _E2M1[codes]) * step).view(rows, cols)
+    codes = (codes + 8 * (groups < 0)).view(rows, cols).to(torch.uint8)
+    return {"weight": codes[:, ::2] | (codes[:, 1::2] << 4), "weight_scale": scale, "weight_scale_2": scale_2}, decoded
+
+
+def _model(moe):
+    from transformers import LlamaConfig, LlamaForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    torch.manual_seed(0)
+    common = dict(
+        vocab_size = 128, hidden_size = 64, intermediate_size = 96, num_hidden_layers = 2, num_attention_heads = 4,
+        num_key_value_heads = 2, max_position_embeddings = 64, tie_word_embeddings = False, initializer_range = 0.1,
+    )
+    if not moe:
+        return LlamaForCausalLM(LlamaConfig(**common))
+    return Qwen3MoeForCausalLM(Qwen3MoeConfig(
+        **common, head_dim = 16, moe_intermediate_size = 32, num_experts = 4, num_experts_per_tok = 2))
+
+
+def _checkpoint(folder, algo = "FP8", scheme = "tensor", standalone = True, moe = False):
+    """Writes the checkpoint and returns {key: decoded float32 weight}."""
+    folder = str(folder)
+    _model(moe).to(torch.bfloat16).save_pretrained(folder)
+    dense = {}
+    for path in glob.glob(folder + "/*.safetensors"):
+        dense.update(load_file(path))
+        os.remove(path)
+    tensors, decoded = {}, {}
+    for key, value in dense.items():
+        base = key[: -len(".weight")]
+        if not base.endswith("_proj"):
+            tensors[key], decoded[key] = value.contiguous(), value.float()
+            continue
+        packed, decoded[key] = _pack_nvfp4(value) if algo == "NVFP4" else _pack_fp8(value, scheme)
+        tensors.update({f"{base}.{name}": tensor.contiguous() for name, tensor in packed.items()})
+        tensors[base + ".input_scale"] = torch.tensor(0.05)
+        for name in "kv":
+            if base.endswith(f"self_attn.{name}_proj"):
+                tensors[f"{base}.{name}_scale"] = torch.tensor(0.0625)
+    weight_map = {k: _SHARDS[k.endswith("_scale") or "lm_head" in k] for k in tensors}
+    for shard in _SHARDS:
+        save_file({k: v for k, v in tensors.items() if weight_map[k] == shard}, os.path.join(folder, shard), metadata = {"format": "pt"})
+    with open(os.path.join(folder, "model.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": {}, "weight_map": weight_map}, f)
+    block = {"quant_algo": algo, "kv_cache_quant_algo": "FP8", "exclude_modules": ["lm_head"]}
+    with open(os.path.join(folder, "hf_quant_config.json"), "w") as f:
+        json.dump({"producer": {"name": "modelopt", "version": "0.27.0"}, "quantization": block}, f)
+    if not standalone:
+        path = os.path.join(folder, "config.json")
+        with open(path) as f:
+            config = json.load(f)
+        config["quantization_config"] = {"quant_method": "modelopt", "quant_algo": algo, "ignore": ["lm_head"]}
+        with open(path, "w") as f:
+            json.dump(config, f)
+    return decoded
+
+
+@pytest.fixture
+def load(monkeypatch):
+    """The model part of FastCPUModel.from_pretrained; these checkpoints have no tokenizer."""
+    import transformers
+
+    class _Tokenizer:
+        pad_token = eos_token = "</s>"
+        pad_token_id = eos_token_id = 2
+        padding_side = "right"
+        init_kwargs = {}
+
+        def __len__(self):
+            return 128
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tokenizer())
+    monkeypatch.setenv("UNSLOTH_CPU_FROZEN_BF16", "0")
+    return lambda folder, **kwargs: FastCPUModel.from_pretrained(str(folder), max_seq_length = 32, **kwargs)[0]
+
+
+def _saved(model, folder):
+    """The model's weights under their checkpoint names (transformers 5 fuses the experts in memory)."""
+    model.save_pretrained(str(folder))
+    out = {}
+    for path in glob.glob(str(folder) + "/*.safetensors"):
+        out.update(load_file(path))
+    return out
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+@pytest.mark.parametrize("algo, scheme, moe", [
+    ("FP8", "tensor", False), ("FP8", "row", False), ("FP8", "block", False), ("FP8", "tensor", True),
+    ("NVFP4", None, False), ("NVFP4", None, True),
+])
+def test_weights_are_decoded_with_their_scales(algo, scheme, moe, standalone, load, tmp_path):
+    decoded = _checkpoint(tmp_path / "in", algo, scheme, standalone, moe)
+    model = load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32)
+    assert getattr(model.config, "quantization_config", None) is None
+    got = _saved(model, tmp_path / "out")
+    assert set(got) == set(decoded)
+    for key, weight in decoded.items():
+        torch.testing.assert_close(got[key], weight, rtol = 1e-6, atol = 0)
+
+
+def test_the_default_4bit_request_loads_decoded_16bit_weights(load, tmp_path):
+    decoded = _checkpoint(tmp_path / "in")
+    model = load(tmp_path / "in", load_in_4bit = True, dtype = torch.bfloat16)
+    assert model._unsloth_cpu_4bit_skipped == "prequantized_modelopt"
+    for key, weight in decoded.items():
+        assert torch.equal(model.state_dict()[key], weight.to(torch.bfloat16)), key
+
+
+def test_one_training_step_starts_from_the_source_models_loss(load, tmp_path):
+    decoded = _checkpoint(tmp_path / "in", "NVFP4")
+    ids = torch.arange(3, 27)[None]
+    source = _model(False)
+    source.load_state_dict(decoded)
+    want = source(input_ids = ids, labels = ids).loss
+    model = load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32, full_finetuning = True)
+    loss = model(input_ids = ids, labels = ids).loss
+    torch.testing.assert_close(loss, want, rtol = 1e-4, atol = 0)
+    loss.backward()
+    torch.optim.SGD(model.parameters(), lr = 0.1).step()
+    assert model(input_ids = ids, labels = ids).loss < loss
+
+
+def test_a_format_without_a_decoder_stops_with_a_clear_message(load, tmp_path):
+    _checkpoint(tmp_path / "in", "INT8")
+    for path in glob.glob(str(tmp_path / "in") + "/*.safetensors"):
+        tensors = {k: v.view(torch.int8) if v.dtype == torch.float8_e4m3fn else v for k, v in load_file(path).items()}
+        save_file(tensors, path, metadata = {"format": "pt"})
+    with pytest.raises(RuntimeError, match = "cannot be decoded on CPU"):
+        load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32)
+
+
+def test_other_checkpoints_are_read_as_before(load, tmp_path, monkeypatch):
+    from unsloth_zoo.cpu import loader
+
+    _model(False).to(torch.bfloat16).save_pretrained(str(tmp_path / "in"))
+    monkeypatch.setattr(loader, "decode_modelopt_weights", lambda: pytest.fail("not a ModelOpt checkpoint"))
+    load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32)
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+def test_transformers_alone_no_longer_loads_unscaled_fp8(standalone, tmp_path):
+    _checkpoint(tmp_path, standalone = standalone)
+    out = subprocess.run([sys.executable, "-c", _PLAIN_LOAD, str(tmp_path)], capture_output = True, text = True)
+    assert "LOADED" not in out.stdout and "without their scales" in out.stderr, out.stdout + out.stderr[-3000:]
+
+
+def test_an_fp8_layer_the_model_does_not_use_is_no_error(tmp_path):
+    from transformers import AutoModelForCausalLM
+
+    from unsloth_zoo.cpu.runtime import apply_cpu_security_patches
+
+    model = _model(False)
+    assert "patch_unscaled_fp8_guard" in apply_cpu_security_patches()
+    model.save_pretrained(str(tmp_path))
+    path = str(tmp_path / "model.safetensors")
+    extra, _ = _pack_fp8(torch.randn(64, 64), "tensor")
+    save_file({**load_file(path), **{f"model.layers.9.mlp.up_proj.{k}": v for k, v in extra.items()}}, path, metadata = {"format": "pt"})
+    AutoModelForCausalLM.from_pretrained(str(tmp_path), torch_dtype = torch.float32)

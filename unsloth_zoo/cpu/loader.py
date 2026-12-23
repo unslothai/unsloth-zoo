@@ -41,6 +41,7 @@ from .runtime import (
     available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga,
@@ -1441,6 +1442,13 @@ class FastCPUModel:
         # The config the model load reads: an explicit config= decides, else the checkpoint's (in its subfolder).
         probe_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
         requested_dtype = None
+        modelopt = None if kwargs.get("gguf_file") else modelopt_format(
+            model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs)
+        if modelopt is not None:
+            _print(f"{model_name} is an NVIDIA ModelOpt {modelopt} checkpoint: its weights are decoded to 16-bit or "
+                   "float32 while they load.")
+            if use_4bit:
+                use_4bit, skipped_4bit = False, "prequantized_modelopt"
         if use_4bit:
             # A checkpoint quantized with another method (fp8, compressed-tensors, mxfp4) keeps its own config, as
             # on GPU: transformers refuses a BitsAndBytesConfig on top of it.
@@ -1614,7 +1622,8 @@ class FastCPUModel:
             revision = revision,
             trust_remote_code = trust_remote_code,
         )
-        with warnings.catch_warnings():
+        decoded_weights = decode_modelopt_weights() if modelopt is not None else contextlib.nullcontext()
+        with warnings.catch_warnings(), decoded_weights:
             warnings.simplefilter("ignore")
             model = None
             try:
@@ -1631,6 +1640,8 @@ class FastCPUModel:
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+        if modelopt is not None:
+            drop_modelopt_quantization_config(model)
         _drop_reverse_fp8_conversions(model)
         model._unsloth_cpu_checkpoint_dtype = _stored_checkpoint_dtype(model_name, token = token, revision = revision,
                                                                        **probe_kwargs)
