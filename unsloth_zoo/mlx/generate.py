@@ -122,8 +122,9 @@ class _GenerationModeLock:
 
 
 _GENERATION_MODE_LOCK = _GenerationModeLock()
-_GENERATION_MODE_DEPTH = 0
-_GENERATION_LIMIT_SNAPSHOT: dict[str, int] | None = None
+_LIMIT_LOCK = threading.Lock()
+_LIMIT_HOLDERS = 0
+_LIMIT_SNAPSHOT: dict[str, int] | None = None
 
 
 _KV_QUANT_CONTROLS = ("kv_bits", "kv_group_size", "kv_quant_scheme", "quantized_kv_start")
@@ -1378,6 +1379,41 @@ def _restore_metal_limits(snapshot: dict[str, int] | None):
         raise first_error
 
 
+def _hold_metal_limits():
+    """Generations and the loads that overlap them share one snapshot: the last to release restores it."""
+    global _LIMIT_HOLDERS, _LIMIT_SNAPSHOT
+    with _LIMIT_LOCK:
+        if not _LIMIT_HOLDERS:
+            _LIMIT_SNAPSHOT = _snapshot_metal_limits()
+        _LIMIT_HOLDERS += 1
+
+
+def _release_metal_limits():
+    global _LIMIT_HOLDERS, _LIMIT_SNAPSHOT
+    with _LIMIT_LOCK:
+        _LIMIT_HOLDERS -= 1
+        if not _LIMIT_HOLDERS:
+            snapshot, _LIMIT_SNAPSHOT = _LIMIT_SNAPSHOT, None
+            _restore_metal_limits(snapshot)
+
+
+@contextmanager
+def wired_load():
+    """Wire the weights read inside; unwired, those the GPU has not used yet are compressed to make room for the
+    file cache's copy of them."""
+    import mlx.core as mx
+
+    if not mx.metal.is_available():
+        yield
+        return
+    _hold_metal_limits()
+    try:
+        mx.set_wired_limit(mx.device_info(mx.gpu)["max_recommended_working_set_size"])
+        yield
+    finally:
+        _release_metal_limits()
+
+
 def _already_evaluating(model, modules, states) -> bool:
     """Whether `model.eval()` would change nothing: every walked module reports `training` off, and neither the model's
     walk and switches nor any module's mode setter is overridden."""
@@ -1407,15 +1443,13 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
     stay installed (class-level, may be in a live compiled training step); call selects inference
     scopes"""
 
-    global _GENERATION_MODE_DEPTH, _GENERATION_LIMIT_SNAPSHOT
-
     _GENERATION_MODE_LOCK.acquire()
     training_states: list[tuple[Any, bool]] = []
-    entered = False
+    held = False
     active_error = None
     try:
-        if _GENERATION_MODE_DEPTH == 0:
-            _GENERATION_LIMIT_SNAPSHOT = _snapshot_metal_limits()
+        _hold_metal_limits()
+        held = True
         from .inference import _RESIDENT_SCOPES, _fusion_modules, inference_scopes
         from .utils import gradient_checkpointing_bypassed
         switch = _require_evaluable(model)
@@ -1425,8 +1459,6 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
             training_states = _snapshot_training_flags([module for _, module in modules] or [model])
             if not _already_evaluating(model, modules, training_states):
                 switch()
-        _GENERATION_MODE_DEPTH += 1
-        entered = True
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,
                               _modules = modules), gradient_checkpointing_bypassed():
             yield model
@@ -1440,14 +1472,10 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
                 _restore_training_flags(training_states)
         except BaseException as exc:
             restoration_error = exc
-        if entered:
-            _GENERATION_MODE_DEPTH -= 1
         try:
-            if _GENERATION_MODE_DEPTH == 0:
-                snapshot = _GENERATION_LIMIT_SNAPSHOT
-                _GENERATION_LIMIT_SNAPSHOT = None
+            if held:
                 try:
-                    _restore_metal_limits(snapshot)
+                    _release_metal_limits()
                 except BaseException as exc:
                     if restoration_error is None:
                         restoration_error = exc
