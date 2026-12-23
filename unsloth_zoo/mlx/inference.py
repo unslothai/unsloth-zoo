@@ -6765,6 +6765,61 @@ def _gated_prologue(layer, queries, keys, rope, offset, positions = None):
     return _scaled_rope(queries, cos, sin, layer.qk_scale_factor), _scaled_rope(keys, cos, sin, None)
 
 
+_GATED_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "gate_proj")
+_JOINED_PROJECTIONS = "_unsloth_joined_projections"
+_QUANTIZED_ARRAYS = ("weight", "scales", "biases")
+
+
+def _projection_arrays(layer):
+    return [a for name in _GATED_PROJECTIONS for key in _QUANTIZED_ARRAYS if (a := layer[name].get(key)) is not None]
+
+
+def _join_projections(layer):
+    """Stack `layer`'s projections of one format, whose arrays become views of the stack: nothing is held twice."""
+    formats, joined = {}, []
+    for name in _GATED_PROJECTIONS:
+        p = layer[name]
+        if p.mode == "affine" and "bias" not in p:
+            formats.setdefault((p.bits, p.group_size, p.scales.dtype, p.biases.dtype), []).append(name)
+    for names in formats.values():
+        if len(names) == 1:
+            continue
+        stack = [mx.concatenate([layer[name][key] for name in names]) for key in _QUANTIZED_ARRAYS]
+        ends = list(itertools.accumulate(layer[name].weight.shape[0] for name in names))
+        views = [[a[start:end] for a in stack] for start, end in zip([0, *ends], ends)]
+        mx.eval(stack, views)
+        for name, arrays in zip(names, views):
+            layer[name].update(dict(zip(_QUANTIZED_ARRAYS, arrays)))
+        joined.append((names, stack, ends[:-1]))
+    if joined:
+        _FIRST_USE_WORK[0] += 1
+    return joined
+
+
+def _joined_products(layer, x):
+    """`layer`'s projections of a short single-sequence block, by name: one stock launch per format costs less than one each."""
+    calls = [type(getattr(layer, name)).__call__ for name in _GATED_PROJECTIONS]
+    # The small-row routes among these calls leave such a block to stock.
+    if not all(call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS for call in calls):
+        return {}
+    with _CENTERED_LOCK:
+        owners, joined = vars(layer).get(_JOINED_PROJECTIONS, (None, None))
+        arrays = _projection_arrays(layer)
+        settled = owners is None or len(owners) == len(arrays) and all(owner() is a for owner, a in zip(owners, arrays))
+        if joined is None or not settled:
+            # Replaced arrays wait for a second block to read them, so ones that keep changing are never copied.
+            joined = _join_projections(layer) if settled else None
+            # The first of the arrays to go takes the stacks along, whoever replaced it.
+            drop = lambda _, stacks = joined: stacks and stacks.clear()
+            vars(layer)[_JOINED_PROJECTIONS] = [ref(a, drop) for a in _projection_arrays(layer)], joined
+    products = {}
+    for names, stack, splits in joined or ():
+        p = layer[names[0]]
+        y = mx.quantized_matmul(x, *stack, transpose = True, group_size = p.group_size, bits = p.bits, mode = p.mode)
+        products.update(zip(names, mx.split(y, splits, axis = -1)))
+    return products
+
+
 @functools.cache
 def _gated_attention_class(base):
     """`base` with the query rescale, RoPE and output gate each in one launch, or None if its call is not pinned."""
@@ -6802,9 +6857,11 @@ def _gated_attention_class(base):
         rope = self.rope if self.use_rope else None
         head_dim, dtype = self.head_dim, x.dtype
         batch, length, _ = x.shape
-        queries = self.qk_norm(self.q_proj(x).reshape(batch, length, self.n_heads, head_dim))
-        keys = self.qk_norm(self.k_proj(x).reshape(batch, length, self.n_kv_heads, head_dim))
-        values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
+        joined = _joined_products(self, x) if isinstance(cache, _AttentionTreeCache) and length <= 16 else {}
+        project = lambda name: joined[name] if name in joined else getattr(self, name)(x)
+        queries = self.qk_norm(project("q_proj").reshape(batch, length, self.n_heads, head_dim))
+        keys = self.qk_norm(project("k_proj").reshape(batch, length, self.n_kv_heads, head_dim))
+        values = project("v_proj").reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
         if queries.dtype != dtype or keys.dtype != dtype:   # unverified dtype
             return _run_native(base, self, args, kwargs)
         # Read once, where stock reads it.
@@ -6821,7 +6878,7 @@ def _gated_attention_class(base):
                 raise _AttentionTreeUnavailable("tree attention requires split verification")
             output = attend(queries, keys, values, cache = cache, scale = self.scale, mask = mask)
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        gate = self.gate_proj(x)
+        gate = project("gate_proj")
         if output.dtype == gate.dtype == dtype:
             return self.o_proj(_attention_gate(output, gate))
         return self.o_proj(output * mx.sigmoid(gate))
@@ -6836,7 +6893,8 @@ def fused_centered_decoder(model, *, _modules = None):
 
     Layers match by the pinned bodies they run, and each chain must equal the native one bit for bit on first use per
     dtype and shape. Training, distributed models, `verify_block` forwards and any call after a reproduced method or
-    helper is rebound run natively. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
+    helper is rebound run natively. Draft-tree blocks also read an attention layer's projections of one format in one
+    stock launch, whose last bits can differ from separate ones. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
     """
     changed = []
     try:
