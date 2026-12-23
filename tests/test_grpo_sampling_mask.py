@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO scoring over vLLM's sampling_mask (TRL >= 1.18): log-probs normalised over the candidates of each token."""
-
 import types
 
 import pytest
@@ -72,7 +70,7 @@ def test_scores_and_gradients_equal_a_softmax_over_the_candidates(raw, chunks):
 def test_left_packed_windows_and_packed_streams_name_the_same_candidates():
     mask, ids = _batch(rows = 2, steps = 4)
     support = rr.grpo_sampling_mask_support(_trainer(), mask)
-    support.starts = torch.tensor([0, 2])  # row 1's completion starts two columns into the window
+    support.starts = torch.tensor([0, 2])
     support.grid(0, (2, 6))
     assert support.slots.tolist() == [0, 1, 2, 3, -1, -1, -1, -1, 4, 5, 6, 7]
     support.at(torch.tensor([0, 1, 1]), torch.tensor([3, 2, 5]))
@@ -81,7 +79,7 @@ def test_left_packed_windows_and_packed_streams_name_the_same_candidates():
     assert support.slots.tolist() == [-1, -1, 4]
     keep = support.keep(torch.tensor([0, 0, int(ids[1, 0])]), 0, VOCAB)
     assert keep[:2].all() and keep[2].nonzero()[:, 0].tolist() == sorted(mask[1, 0].tolist())
-    support.select(torch.tensor([1]))  # zero-advantage rows dropped
+    support.select(torch.tensor([1]))
     support.grid(0, (1, 6))
     assert support.slots.tolist() == [-1, -1, 4, 5, 6, 7]
 
@@ -113,7 +111,6 @@ def test_only_banned_tokens_with_a_returned_mask_need_vllms_own_logprobs(monkeyp
     plain = types.SimpleNamespace(top_k = 20, top_p = 0.9)
     assert rr.grpo_rollouts_need_sampling_mask(_trainer(args = regex, vllm_generation = generation))
     assert not rr.grpo_rollouts_need_sampling_mask(_trainer(args = plain, vllm_generation = generation))
-    # No sets from this engine (vLLM < 0.28, fast_inference), or the user wants the full vocabulary.
     assert not rr.grpo_rollouts_need_sampling_mask(_trainer(args = regex))
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "0")
     assert not rr.grpo_rollouts_need_sampling_mask(_trainer(args = regex, vllm_generation = generation))
@@ -137,8 +134,6 @@ class _Model(torch.nn.Module):
 
 
 def _new_logps(monkeypatch, ids, mask, advantages, mini_batch = 1, entropy = False, beta = 0.04):
-    """The log-probs grpo_accumulated_loss hands the loss. Server mode, a reference model and structured outputs all
-    leave the rebuilt kept set refused: the mask is used."""
     import inspect
 
     monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", raising = False)
@@ -191,7 +186,7 @@ def test_packed_rows_and_dropped_zero_advantage_rows_keep_their_own_candidates(m
     mask, completion = _batch(rows = 3, steps = 3)
     ids = torch.cat([torch.tensor([[9, 4, 3], [5, 6, 7], [0, 0, 8]]), completion.clamp_min(1)], dim = 1)
     new, want, model = _new_logps(monkeypatch, ids, mask, torch.tensor([0.0, 1.0, 1.0]), beta = 0.0)
-    assert new.shape[0] == 2  # row 0 has no advantage
+    assert new.shape[0] == 2
     assert (model.packed, getattr(model, "_unsloth_seq_packing_grad_ok", None)) == ((1, True) if packing == "1" else (0, None))
     torch.testing.assert_close(new[0, 2:], want[1], atol = 1e-5, rtol = 1e-5)
     torch.testing.assert_close(new[1, :3], want[2], atol = 1e-5, rtol = 1e-5)

@@ -817,14 +817,12 @@ def _kept_set_transform(logits, scale_multiply, scale_divide, softcapping, tempe
 
 
 class _SamplingMaskSupport:
-    """Scores completion tokens over the candidates vLLM sampled each of them from: TRL's sampling_mask, token ids
-    [B, T, K] padded with -1. at() / grid() name the (row, completion window column) of the tokens scored next."""
+    """Scores tokens over TRL's sampling_mask candidate sets [B, T, K], -1 padded; at() / grid() set keep()'s slots."""
 
     def __init__(self, sampling_mask):
         rows, self.length, width = sampling_mask.shape
         self.ids = sampling_mask.reshape(rows * self.length, width)
         self.rows = torch.arange(rows, device = sampling_mask.device)
-        # Window column where each row's completion starts (left packed rows start at different ones).
         self.starts = torch.zeros_like(self.rows)
         self.slots = None
 
@@ -843,7 +841,7 @@ class _SamplingMaskSupport:
         self.at(torch.arange(row, row + shape[0], device = device).unsqueeze(1), torch.arange(shape[1], device = device))
 
     def keep(self, chunk_index, start, vocab_size):
-        # [rows, V] bool, target included. A slot without candidates (prompt, padding) keeps every token.
+        # A slot without candidates (prompt, padding) keeps every token.
         slots = self.slots[start : start + chunk_index.shape[0]]
         ids = self.ids[slots.clamp_min(0)].masked_fill(slots.unsqueeze(-1) < 0, -1).to(chunk_index.device)
         inside = (ids >= 0) & (ids < vocab_size)
@@ -853,13 +851,12 @@ class _SamplingMaskSupport:
         return keep.scatter_(1, chunk_index.unsqueeze(-1), True)
 
     def hidden_logps(self, hidden_states, lm_head, index, chunks = 4, *transforms, **kwargs):
-        # The hidden state scorer's signature.
         return grpo_chunked_hidden_states_logprobs(
             hidden_states, lm_head, index, chunks, *transforms, support_sampling_mask = self, **kwargs,
         )
 
     def raw_logps(self, logits, index, temperature = 1.0, chunks = 4):
-        # chunked_selective_log_softmax's signature: the forward returned [B, T, V] logits already.
+        # Logits from the forward already have scale / softcap applied; only temperature is applied here.
         flat_logits, flat_index = logits.reshape(-1, logits.shape[-1]), index.reshape(-1)
         rows = max(1, -(-flat_index.shape[0] // max(1, chunks)))
         out = []
@@ -875,10 +872,7 @@ class _SamplingMaskSupport:
 
 
 def grpo_sampling_mask_support(trainer, sampling_mask):
-    """_SamplingMaskSupport for the candidate sets TRL >= 1.18 gets from vLLM >= 0.28 (return_sampling_mask), or None.
-    Only for rollout logprobs normalised over those sets: a vLLM server, structured outputs, or an engine without the
-    untruncated logprobs patch. A colocated engine with the patch returns full-vocabulary logprobs, scored as such.
-    UNSLOTH_GRPO_TRUNCATED_SUPPORT=0: full vocabulary."""
+    """Candidate-set support for TRL's sampling_mask (vLLM >= 0.28); None for full-vocabulary rollout logprobs."""
     if sampling_mask is None or not getattr(trainer, "use_vllm", False) or grpo_truncated_support_setting() == "off":
         return None
     if grpo_rollout_logprobs_untruncated(trainer):
@@ -889,9 +883,7 @@ RL_REPLACEMENTS["grpo_sampling_mask_support"] = grpo_sampling_mask_support
 
 
 def grpo_rollouts_need_sampling_mask(trainer):
-    """True when vLLM bans tokens before temperature / top_k / top_p (structured outputs, bad words, allowed ids). The
-    untruncated logprobs patch reads the logits after that ban, so they are not full-vocabulary logprobs either: keep
-    vLLM's own processed logprobs and score its candidate sets, if TRL asks for them."""
+    """Banned-token rollouts: the untruncated patch reads post-ban logits, so use vLLM's own logprobs and sets."""
     if grpo_truncated_support_setting() == "off" \
             or not getattr(getattr(trainer, "vllm_generation", None), "return_sampling_mask", False):
         return False
@@ -5348,7 +5340,6 @@ def grpo_accumulated_loss(
             lm_head_bias = getattr(output_embeddings, "bias", None)
 
         from unsloth_zoo.rl_replacements import grpo_sampling_mask_support, grpo_truncated_support_kwargs
-        # vLLM's own candidate sets when TRL has them, else the kept set rebuilt from top_k / top_p / min_p.
         _sampling_support = grpo_sampling_mask_support(trainer, kwargs.pop("sampling_mask", None))
         _support_kwargs = grpo_truncated_support_kwargs(trainer) if _sampling_support is None else {}
         # old / ref logps come from Unsloth's _get_per_token_logps, which marks the trainer when
