@@ -91,12 +91,14 @@ def test_other_model_types_untouched(monkeypatch, model_type):
 @pytest.mark.parametrize("model_type,vllm_class,hf_module,hf_experts", [
     ("deepseek_v2", "DeepseekV2ForCausalLM", "deepseek_v2.modeling_deepseek_v2", "DeepseekV2Experts"),
     ("deepseek_v3", "DeepseekV3ForCausalLM", "deepseek_v3.modeling_deepseek_v3", "DeepseekV3Experts"),
+    ("lfm2_moe", "Lfm2MoeForCausalLM", "lfm2_moe.modeling_lfm2_moe", "Lfm2MoeExperts"),
 ])
 @pytest.mark.parametrize("hf_stacked", [True, False])
-def test_deepseek_marked_3d_only_with_stacked_hf_experts(monkeypatch, model_type, vllm_class, hf_module, hf_experts, hf_stacked):
+def test_other_families_marked_3d_only_with_stacked_hf_experts(monkeypatch, model_type, vllm_class, hf_module, hf_experts, hf_stacked):
     # vLLM's deepseek_v2.py holds both classes; transformers >= 5 stacks DeepSeek experts like Qwen3-MoE.
     vllm_cls = type(vllm_class, (_FakeQwen3Moe,), {})
-    vllm_mod = types.ModuleType("vllm.model_executor.models.deepseek_v2")
+    vllm_name = f"vllm.model_executor.models.{'lfm2_moe' if model_type == 'lfm2_moe' else 'deepseek_v2'}"
+    vllm_mod = types.ModuleType(vllm_name)
     setattr(vllm_mod, vllm_class, vllm_cls)
     hf_mod = types.ModuleType(hf_module)
     if hf_stacked:
@@ -105,7 +107,7 @@ def test_deepseek_marked_3d_only_with_stacked_hf_experts(monkeypatch, model_type
     fused_moe.FusedMoE3DWithLoRA = type("FusedMoE3DWithLoRA", (), {})
     for name, mod in {
         "vllm.lora.layers.fused_moe": fused_moe,
-        "vllm.model_executor.models.deepseek_v2": vllm_mod,
+        vllm_name: vllm_mod,
         f"transformers.models.{hf_module}": hf_mod,
     }.items():
         monkeypatch.setitem(sys.modules, name, mod)

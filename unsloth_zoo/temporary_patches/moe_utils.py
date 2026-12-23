@@ -695,18 +695,18 @@ _GROUPED_MM_FP16_OP = _register_grouped_mm_fp16_op()
 
 # Max avg rows per expert for Triton grouped-MM, per arch; off sm90/sm100 torch._grouped_mm is a per-expert cuBLAS loop
 # that Triton beats for small experts; sm121 follows sm120 (unsloth-zoo issue 1661) except for dw. sm89 (L4, E 64-256,
-# rows 8-1024 per expert) wins on every base GEMM with its retuned tiles. sm86 is unmeasured: it shares sm89's tile
-# table (moe_grouped_fp16._generic_family) with 32-row limits until timed. sm75 has no Triton MMA, so only LoRA
+# rows 8-1024 per expert) wins on every base GEMM with its retuned tiles. sm86 (RTX 3060 / 3090) wins on many and mid
+# to 2048 rows; few ties or loses above 32 on the 3060. sm75 has no Triton MMA, so only LoRA
 # GEMMs go there (one launch instead of one per expert); a LoRA limit counts rows at rank 16, a wider rank r as r / 16.
 # sm75 LoRA up to 128 rows/expert: -17%/step on OLMoE-1B-7B QLoRA r16 (1024 tokens, T4); 256 a tie (+1.5%).
 # Mid: Triton vs the per-expert loop, timed on A100, L4 and sm120 (gpt-oss-20b, Qwen1.5-MoE, granite).
-# Few: Mixtral and Phi-3.5-MoE tie on A100 above 512 rows, lose on L4 and sm120. sm86/sm121 unmeasured (mid = few).
+# Few: Mixtral and Phi-3.5-MoE tie on A100 above 512 rows, lose on L4 and sm120. sm121 unmeasured (mid = few).
 _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 0):  {"lora": -1, "many": 2048, "mid": 4096, "few": 512, "dw": 128, "dw_few": 128},
     (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
     (12, 1): {"lora": -1, "many": 2048, "mid": 256,  "few": 256, "dw": 64,  "dw_few": 64},
     (8, 9):  {"lora": -1, "many": 1024, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
-    (8, 6):  {"lora": -1, "many": 32,   "mid": 32,   "few": 32,  "dw": 0,   "dw_few": 0},
+    (8, 6):  {"lora": -1, "many": 2048, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
     (7, 5):  {"lora": 128, "many": 0,   "mid": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
 }
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
@@ -2363,10 +2363,16 @@ def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed
     return None
 
 
-def _mxfp4_default_max_rows(capability):
-    """Fused MXFP4 GEMM auto cutoff, rows per expert: dequant + cuBLAS wins from 192 on B200, from 768 on sm_120
-    (measured on RTX 5090 only; sm_121 unmeasured)."""
-    return 768 if tuple(capability) == (12, 0) else 192
+# Fused MXFP4 GEMM auto cutoff, rows per expert, per capability: dequantize + grouped GEMM from here on. Whole
+# gpt-oss-20b LoRA steps: RTX 5090 (sm_120); RTX 4090 (sm_89: 17% faster at 320 rows, 5% at 384, 2% slower at 448).
+# Other cards keep the B200 kernel timing, as do sm_89 cards other than GeForce RTX 40 (L4, L40, RTX Ada: unmeasured).
+_MXFP4_AUTO_MAX_ROWS = {(12, 0): 768, (8, 9): 384}
+
+
+def _mxfp4_default_max_rows(capability, name = ""):
+    if tuple(capability) == (8, 9) and not name.startswith("NVIDIA GeForce RTX 40"):
+        return 192
+    return _MXFP4_AUTO_MAX_ROWS.get(tuple(capability), 192)
 
 
 @_assume_constant_result
@@ -2374,7 +2380,9 @@ def _mxfp4_auto_max_rows(device):
     """Cutoff for an indexed CUDA device; constant under torch.compile, as the capability dict fills mid-trace."""
     if is_rocm_torch(torch):
         return 192
-    return _mxfp4_default_max_rows(_triton_grouped_mm_capability(device.index))
+    capability = _triton_grouped_mm_capability(device.index)
+    name = torch.cuda.get_device_name(device.index) if capability == (8, 9) else ""
+    return _mxfp4_default_max_rows(capability, name)
 
 
 def _mxfp4_fused_max_rows(device):
@@ -2390,8 +2398,8 @@ def _mxfp4_fused_max_rows(device):
 
 
 def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
-    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS rows per expert (192, 768 on
-    sm_120: _mxfp4_default_max_rows); 1 always, dequant never, 0 never plus legacy decode path."""
+    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below UNSLOTH_MXFP4_FUSED_MAX_ROWS rows per expert (192 unless
+    _MXFP4_AUTO_MAX_ROWS has the card); 1 always, dequant never, 0 never plus legacy decode path."""
     if dtype != torch.bfloat16 or param.device.type != "cuda":
         return False
     mode = os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto")
@@ -5925,6 +5933,12 @@ def _portable_regex_target_modules(base_model, adapter_name, regex):
     issue 6930)."""
     import re
     wrapped, has_param_lora = _lora_wrapped_module_names(base_model, adapter_name)
+    # Unsloth's regex names Gemma 4 E2B / E4B's vision and audio wrappers, but the LoRA sits on their inner .linear.
+    try:
+        if any(re.fullmatch(regex, n[: -len(".linear")]) for n in wrapped if n.endswith(".linear")):
+            return _target_regex_for(wrapped, _all_target_names(base_model))
+    except re.error:
+        return None
     if not has_param_lora:
         return None
     containers = set()
@@ -6132,6 +6146,10 @@ def _patched_peft_model_save_pretrained(self, save_directory, *args, **kwargs):
                     f"adapter_config.json ({type(exception).__name__}: {exception}). The "
                     f"adapter itself saved correctly."
                 )
+        from unsloth_zoo.portable_expert_adapters import write_portable_expert_configs
+        write_portable_expert_configs(
+            self, save_directory, _save_pretrained_argument("selected_adapters", None, args, kwargs),
+        )
     return result
 
 
@@ -6156,6 +6174,8 @@ def _patch_peft_save_pretrained_for_moe_layout():
     )
     patched._unsloth_moe_layout_patched = True
     PeftModel.save_pretrained = patched
+    from unsloth_zoo.portable_expert_adapters import patch_portable_expert_adapters
+    patch_portable_expert_adapters(save = False)  # saved by the step above
     return True
 
 
@@ -6589,6 +6609,8 @@ def _moe_fp32_reference(module) -> bool:
 
 _INKLING2_SOFTCAP_EXPERTS = ("Inkling2Experts", "Inkling2LoopExperts")
 _INKLING2_STOCK_SOURCE = {}
+# transformers 5.28 builds the experts' activation from its shared activation classes.
+_SHARED_SOFTCAP_ACTIVATIONS = ("SiTUActivation", "SoftcapActivation")
 
 
 def _normalized_function_source(func):
@@ -6616,7 +6638,9 @@ def _normalized_function_source(func):
 
 def _transformers_inkling2_class(class_name):
     try:
-        if class_name.startswith("Inkling2Loop"):
+        if class_name in _SHARED_SOFTCAP_ACTIVATIONS:
+            from transformers import activations as module
+        elif class_name.startswith("Inkling2Loop"):
             from transformers.models.inkling2_loop import modeling_inkling2_loop as module
         else:
             from transformers.models.inkling2 import modeling_inkling2 as module
@@ -6706,6 +6730,28 @@ def _global_module_hooks() -> bool:
     )
 
 
+def _inkling2_gate_modules(module):
+    """(modules to check, gate cap module, up cap module, cap attribute): one softcapped SwiGLU module holding both caps,
+    or (transformers 5.28) a SiTU `act_fn` for the gate beside an `up_softcap`. None for any other layout."""
+    modules = module._modules
+    act_fn = modules.get("act_fn")
+    if act_fn is None:
+        return None
+    if type(act_fn).__name__ == "SiTUActivation":
+        up_cap = modules.get("up_softcap")
+        if type(up_cap).__name__ != "SoftcapActivation":
+            return None
+        return (act_fn, up_cap), act_fn, up_cap, "beta"
+    gate_cap, up_cap = act_fn._modules.get("gate_softcap"), act_fn._modules.get("up_softcap")
+    if (
+        not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
+        or not type(gate_cap).__name__.endswith("Softcap")
+        or not type(up_cap).__name__.endswith("Softcap")
+    ):
+        return None
+    return (act_fn, gate_cap, up_cap), gate_cap, up_cap, "softcap"
+
+
 def _inkling2_softcap_caps(module):
     """(gate cap, up cap) when module._apply_gate is transformers' Inkling 2 chunk + softcapped SwiGLU, untouched;
     else None. Hot path: the source checks are cached per class, the rest are plain dict reads."""
@@ -6714,25 +6760,16 @@ def _inkling2_softcap_caps(module):
         return None
     if not _matches_transformers_inkling2(klass, "_apply_gate"):
         return None
-    act_fn = module._modules.get("act_fn")
-    if (
-        act_fn is None
-        or not type(act_fn).__name__.endswith("SoftcappedSwiGLU")
-        or not _unhooked(act_fn)
-        or not _matches_transformers_inkling2(type(act_fn), "forward")
-    ):
+    gate = _inkling2_gate_modules(module)
+    if gate is None:
         return None
-    caps = []
-    for name in ("gate_softcap", "up_softcap"):
-        cap = act_fn._modules.get(name)
-        if (
-            cap is None
-            or not type(cap).__name__.endswith("Softcap")
-            or not _unhooked(cap)
-            or not _matches_transformers_inkling2(type(cap), "forward")
-        ):
+    checked, gate_cap, up_cap, cap_attr = gate
+    for part in checked:
+        if not _unhooked(part) or not _matches_transformers_inkling2(type(part), "forward"):
             return None
-        value = cap.__dict__.get("softcap")
+    caps = []
+    for cap in (gate_cap, up_cap):
+        value = cap.__dict__.get(cap_attr)
         if type(value) not in (int, float) or not value or not math.isfinite(value):
             return None
         caps.append(float(value))
@@ -6760,13 +6797,10 @@ def _autodiff_transform_active() -> bool:
 def _inkling2_gate_probe(module, gate_up, caps) -> bool:
     """module._apply_gate equals the fused kernel's eager reference bit for bit on this device / dtype, so a class
     level patch or a changed upstream formula keeps the eager path. Cached per class set and caps."""
-    act_fn = module._modules["act_fn"]
-    act_cls = type(act_fn)
-    gate_cap, up_cap = type(act_fn._modules["gate_softcap"]), type(act_fn._modules["up_softcap"])
+    classes = tuple([type(part) for part in _inkling2_gate_modules(module)[0]])
     key = (
-        type(module), act_cls, gate_cap, up_cap, caps, gate_up.dtype, str(gate_up.device),
-        type(module)._apply_gate, act_cls.forward, gate_cap.forward, up_cap.forward,
-        _cache_delegate(act_cls), _cache_delegate(gate_cap), _cache_delegate(up_cap),
+        type(module), classes, caps, gate_up.dtype, str(gate_up.device), type(module)._apply_gate,
+        tuple([cls.forward for cls in classes]), tuple([_cache_delegate(cls) for cls in classes]),
     )
     hit = _INKLING2_PROBE.get(key)
     if hit is not None:

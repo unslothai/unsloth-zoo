@@ -101,6 +101,34 @@ def test_gemma4_style_adapter_reloads_in_plain_peft(tmp_path):
         assert torch.allclose(model(x), out)
 
 
+def test_default_regex_target_reloads_in_plain_peft(tmp_path):
+    model, state = _unsloth_style_gemma4_adapter(tmp_path)
+    path = tmp_path / "adapter_config.json"
+    config = json.loads(path.read_text())
+    regex = r"(?:.*?(?:vision|text).*?\.(?:linear|q_proj))"
+    config["target_modules"] = regex
+    path.write_text(json.dumps(config))
+    code, err, _ = _reload_in_plain_peft(tmp_path, state, torch.randn(3, 6))
+    assert code != 0 and "is not supported" in err
+
+    assert MU.write_portable_target_modules(model, str(tmp_path)) == [str(path)]
+    saved = json.loads(path.read_text())["target_modules"]
+    wrapped, _ = MU._lora_wrapped_module_names(model.get_base_model(), "default")
+    assert {n for n in MU._all_target_names(model.get_base_model()) if re.fullmatch(saved, n)} == set(wrapped)
+    x = torch.randn(3, 6)
+    code, err, out = _reload_in_plain_peft(tmp_path, state, x)
+    assert code == 0, err[-2000:]
+    with torch.no_grad():
+        assert torch.allclose(model(x), out)
+
+
+def test_regex_that_names_only_inner_linears_is_left_alone():
+    model = get_peft_model(
+        TwoTowers(), LoraConfig(r = 2, target_modules = r".*(?:text\.\d+\.q_proj|vision\.\d+\.q_proj\.linear)")
+    )
+    assert MU.portable_lora_target_modules(model, "default", model.peft_config["default"].target_modules) is None
+
+
 def test_compact_regex_selects_nothing_extra():
     all_names = ["a.0.q_proj", "a.1.q_proj", "a.10.q_proj", "b.0.q_proj"]
     regex = MU._target_regex_for(["a.0.q_proj", "a.1.q_proj", "a.10.q_proj"], all_names)

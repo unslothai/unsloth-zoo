@@ -18,7 +18,7 @@ from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import torch
 import torch.nn as nn
 import weakref
-from .common import TEMPORARY_PATCHES, torch_compile
+from .common import TEMPORARY_PATCHES, gemma_rms_normalize, torch_compile
 from .utils import (
     patch_function,
     KWARGS_TYPE,
@@ -59,7 +59,7 @@ pass
 @torch_compile
 def Gemma3nRMSNorm_forward(self, x: torch.Tensor) -> torch.Tensor:
     # Llama does x.to(float16) * w but Gemma2 does (x * w).to(float16); see transformers PR 29402.
-    output = self._norm(x.float())
+    output = gemma_rms_normalize(self, x.float())
     # transformers 5.5 dropped the tensor(1.0) weight of with_scale=False norms.
     if getattr(self, "with_scale", True) and hasattr(self, "weight"):
         output = output * self.weight.float()

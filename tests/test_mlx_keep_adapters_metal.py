@@ -236,6 +236,22 @@ def test_kept_adapters_leave_frozen_full_modules_frozen():
     assert "model.embed_tokens.weight" not in trainable
 
 
+@pytest.mark.parametrize("reloaded", [False, True])
+@pytest.mark.parametrize("kwargs", [
+    dict(target_modules=["lm_head"]),
+    dict(target_modules=["q_proj", "lm_head"]),
+    dict(target_modules=["q_proj", "lm_head"], finetune_language_layers=False),
+])
+def test_kept_lm_head_adapter_trains_again(recwarn, kwargs, reloaded):
+    model = _peft(llama.Model(llama.ModelArgs(**ARGS)), **kwargs)
+    trainable = dict(tree_flatten(model.trainable_parameters())).keys()
+    assert "lm_head.lora_a" in trainable
+    model = _peft(_as_reloaded(model) if reloaded else model, **kwargs)
+
+    assert dict(tree_flatten(model.trainable_parameters())).keys() == trainable
+    assert not [w for w in recwarn if "lm_head" in str(w.message)]
+
+
 def test_kept_adapters_refuse_targets_they_do_not_cover():
     model = _as_reloaded(_peft(llama.Model(llama.ModelArgs(**ARGS)), target_modules=["q_proj"]))
     for targets in (["v_proj"], ["self_attn.v_proj"]):

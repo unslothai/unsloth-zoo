@@ -16,6 +16,8 @@
 
 """flex_attention backward shared-mem OOM: adds configs only when over limit; no-op on torch < 2.10."""
 
+import os
+
 import torch
 
 __all__ = ["patch_flex_attention_bwd_configs"]
@@ -42,12 +44,16 @@ def _staged_dtype_size(dtype):
     return 2 if dtype in (torch.bfloat16, torch.float16) else 4
 
 
+def _linear_shmem(block_size, head_dim, dtype):
+    """Lower bound: a config above the limit here cannot compile."""
+    return _SHMEM_TILE_FACTOR * block_size * head_dim * _dtype_size(dtype)
+
+
 def _estimate_shmem(block_size, num_stages, head_dim, dtype):
     """Max of staged/linear shmem formulas; biased high: an underestimate returns an uncompilable config."""
     tile = block_size * head_dim
     staged = num_stages * tile * _staged_dtype_size(dtype) * 2 + _SHMEM_OVERHEAD
-    linear = _SHMEM_TILE_FACTOR * tile * _dtype_size(dtype)
-    return int(max(staged, linear))
+    return int(max(staged, _linear_shmem(block_size, head_dim, dtype)))
 
 
 def _shmem_limit(device):
@@ -74,6 +80,33 @@ def _generate_safe_configs(FlexBwDConfig, shmem_limit, head_dim, dtype, worst_bl
     if fallback not in configs:
         configs.append(fallback)
     return configs
+
+
+def _full_search():
+    if os.environ.get("UNSLOTH_FLEX_BWD_FULL_SEARCH", "0").strip().lower() in ("1", "true"):
+        return True
+    import torch._inductor.config as inductor_config
+    return bool(getattr(inductor_config, "max_autotune", False))
+
+
+def _few_configs(FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_block):
+    """The configs that may compile plus the largest one-stage block that fits: each choice costs a Triton compile."""
+    keep = [
+        c for c in configs
+        if _linear_shmem(max(c.block_m1, c.block_n1, c.block_m2, c.block_n2), head_dim, dtype) <= shmem_limit
+    ]
+    block = worst_block
+    while block > 16 and _estimate_shmem(block, 1, head_dim, dtype) > shmem_limit:
+        block //= 2
+    if _estimate_shmem(block, 1, head_dim, dtype) > shmem_limit:
+        return None
+    # Timed against each other anyway once one is kept, and past head_dim 128 the smaller block can be the faster one.
+    blocks = [block, block // 2] if keep and block > 16 else [block]
+    for b in blocks:
+        safe = FlexBwDConfig(b, b, b, b, 1, 4)
+        if safe not in keep:
+            keep.append(safe)
+    return keep
 
 
 def patch_flex_attention_bwd_configs():
@@ -129,6 +162,13 @@ def patch_flex_attention_bwd_configs():
 
                 if not needs_patch and configs:
                     return configs
+
+                if configs and not _full_search():
+                    few = _few_configs(
+                        FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_block,
+                    )
+                    if few is not None:
+                        return few
 
                 safe = _generate_safe_configs(
                     FlexBwDConfig, shmem_limit, head_dim, dtype, worst_block,

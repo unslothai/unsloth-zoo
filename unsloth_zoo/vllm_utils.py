@@ -1801,11 +1801,15 @@ def _stacked_moe_lora_class(model_type):
         from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3Experts  # noqa: F401
         from vllm.model_executor.models.deepseek_v2 import DeepseekV3ForCausalLM
         return DeepseekV3ForCausalLM
+    if model_type == "lfm2_moe":
+        from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeExperts  # noqa: F401
+        from vllm.model_executor.models.lfm2_moe import Lfm2MoeForCausalLM
+        return Lfm2MoeForCausalLM
     return None
 pass
 
 
-_STACKED_MOE_LORA_MODEL_TYPES = ("qwen3_moe", "deepseek_v2", "deepseek_v3")
+_STACKED_MOE_LORA_MODEL_TYPES = ("qwen3_moe", "deepseek_v2", "deepseek_v3", "lfm2_moe")
 
 
 def _vllm_moe_lora_layout(config):
@@ -2000,6 +2004,7 @@ pass
 
 
 def patch_vllm_enable_sleep_mode():
+    create_cpu_backup = release_cpu_backup = None
     if DEVICE_TYPE == "xpu":
         # Probe the module, not the version: nightly XPU builds before 0.23.0 ship it.
         try:
@@ -2020,6 +2025,10 @@ def patch_vllm_enable_sleep_mode():
         # vLLM >= 0.35 moved the module level helpers onto CuMemAllocator as static methods.
         unmap_and_release = getattr(_cumem, "unmap_and_release", None) or MemAllocator._unmap_and_release
         create_and_map = getattr(_cumem, "create_and_map", None) or MemAllocator._create_and_map
+        # vLLM > 0.35 frees a backup with cudaFreeHost: never hand it memory torch owns.
+        if hasattr(libcudart, "cudaFreeHost"):
+            create_cpu_backup = getattr(MemAllocator, "_create_cpu_backup", None)
+            release_cpu_backup = getattr(MemAllocator, "_release_cpu_backup", None)
     try:
         from vllm.device_allocator import DEFERRABLE_TAGS
     except ImportError:
@@ -2030,6 +2039,8 @@ def patch_vllm_enable_sleep_mode():
         # in some newer versions, this is not available in vllm.utils
         from vllm.utils.platform_utils import is_pin_memory_available
     from typing import Optional, Union, Tuple, Any
+
+    vllm_backup = create_cpu_backup is not None and release_cpu_backup is not None
 
     logger.info(f"Unsloth: Enabling vLLM standby mode")
 
@@ -2097,15 +2108,24 @@ def patch_vllm_enable_sleep_mode():
                 continue
             if data.tag in offload_tags:
                 size_in_bytes = handle[1]
-                cpu_backup_tensor = torch.empty(
-                    size_in_bytes,
-                    dtype=torch.uint8,
-                    device='cpu',
-                    pin_memory=is_pin_memory_available())
+                if vllm_backup:
+                    # Kept after a wake, as vLLM does: allocating pinned memory is slow.
+                    cpu_backup_tensor = data.cpu_backup_tensor
+                    if cpu_backup_tensor is None: cpu_backup_tensor = create_cpu_backup(size_in_bytes)
+                else:
+                    cpu_backup_tensor = torch.empty(
+                        size_in_bytes,
+                        dtype=torch.uint8,
+                        device='cpu',
+                        pin_memory=is_pin_memory_available())
                 cpu_ptr = cpu_backup_tensor.data_ptr()
                 _memcpy(cpu_ptr, ptr, size_in_bytes, handle[0], to_device = False)
                 data.cpu_backup_tensor = cpu_backup_tensor
                 cpu_offloads += 1
+            elif vllm_backup and data.cpu_backup_tensor is not None:
+                # Kept from an earlier sleep, stale now: a wake must not restore it.
+                release_cpu_backup(data.cpu_backup_tensor)
+                data.cpu_backup_tensor = None
             logger.debug(f"data's tag is {data.tag} and is offloaded to cpu? {data.tag in offload_tags}")
 
             unmap_and_release(handle)
@@ -2143,7 +2163,7 @@ def patch_vllm_enable_sleep_mode():
                         ) * cpu_backup_tensor.element_size()
                         cpu_ptr = cpu_backup_tensor.data_ptr()
                         _memcpy(ptr, cpu_ptr, size_in_bytes, handle[0], to_device = True)
-                        data.cpu_backup_tensor = None
+                        if not vllm_backup: data.cpu_backup_tensor = None
             pass
     pass
 
@@ -8338,10 +8358,11 @@ def load_vllm(
 
                 # Flashinfer sampler maybe makes it somewhat faster on newer GPUs
                 # Tesla T4 is 280 tok/s vs 330 tok/s
-                if major_version >= 8:
+                if major_version >= 8 and Version(vllm_version) < Version("0.21.0"):
                     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "1"
                 elif Version(vllm_version) >= Version("0.21.0"):
-                    # vLLM 0.21+ defaults it on where supported; forcing it raises on sm_75 from 0.24.
+                    # vLLM 0.21+ defaults it on where supported. Forcing it raises where vLLM's own checks say no: sm_75,
+                    # GPUs with 16 or fewer SMs, or (0.35+) no nvcc under CUDA_HOME / ninja when vLLM was imported.
                     os.environ.pop("VLLM_USE_FLASHINFER_SAMPLER", None)
                 elif Version(vllm_version) >= Version("0.11.0"):
                     # On 0.11.0, Flashinfer also works!

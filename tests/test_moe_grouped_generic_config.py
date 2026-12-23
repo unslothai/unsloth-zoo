@@ -185,7 +185,7 @@ def test_generic_configs_end_to_end(rows, rank, dtype):
 
 def test_config_helpers(monkeypatch):
     for fam, cap, smem in (("sm80", (8, 0), 166912), ("sm89", (8, 9), 101376), ("sm120", (12, 0), 101376),
-                           ("sm89", (8, 6), 101376), ("sm80", (9, 0), 232448), ("sm89", (8, 7), 49152)):
+                           ("sm86", (8, 6), 101376), ("sm80", (9, 0), 232448), ("sm89", (8, 7), 49152)):
         monkeypatch.setitem(mg._SM, DEV.index, cap)
         monkeypatch.setitem(mg._SMEM, DEV.index, smem)
         assert mg._generic_family(DEV) == fam

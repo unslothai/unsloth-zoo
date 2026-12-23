@@ -8979,3 +8979,34 @@ def test_train_refuses_dft_when_the_cce_head_falls_back(monkeypatch):
     trainer.save_model = lambda *_a, **_kw: None
     with pytest.raises(ValueError, match="fused CCE"):
         trainer.train()
+
+
+@pytest.mark.parametrize("rows, func, warns", [
+    ([{"text": "w1 w2"}], None, True),
+    ([{"x": "w1 w2"}], lambda row: row["x"], True),
+    ([{"prompt": "w1", "completion": "w2"}], None, True),
+    ([{"text": "<bos> w1"}], None, False),
+    ([{"messages": [{"role": "user", "content": "w1"}, {"role": "assistant", "content": "w2"}]}], None, False),
+    ([{"input_ids": [1, 2], "text": "w1"}], None, False),
+    ([{"x": "w1"}], lambda row: row["missing"], False),
+    ([], None, False),
+])
+def test_gemma4_plain_text_without_bos_warns_once(rows, func, warns, capsys, monkeypatch):
+    import sys
+    from test_sft_plain_text_bos_warning import _tokenizer
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.dataset_utils", None)
+
+    class Wrapper:
+        def __init__(self, inner): self._inner = inner
+        def __getattr__(self, name): return getattr(self._inner, name)
+
+    class Model:
+        _config = {}
+
+        def trainable_parameters(self):
+            return {}
+
+    MLXTrainer(Model(), Wrapper(_tokenizer()), rows, args=MLXTrainingConfig(max_steps=1), formatting_func=func)
+    assert capsys.readouterr().out.count("plain-text rows have no <bos>") == int(warns)

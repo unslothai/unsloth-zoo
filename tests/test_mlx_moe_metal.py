@@ -1897,26 +1897,71 @@ def test_grouped_codes_preserve_finite_exponents(gate_exp, down_exp, x_exp, spik
     _identical(fusion._grouped_routed(*args, True), expected)
 
 
+@pytest.mark.parametrize("bits, down", [(2, None), (3, None), (4, None), (5, None), (3, (5, 64)), (4, (5, 64))])
+def test_grouped_fast_verify_blocks_through_32_rows_match_routed_kernels(bits, down, monkeypatch):
+    monkeypatch.setattr(fusion.nax, "_nax_gpu", lambda: True)
+    monkeypatch.setattr(fusion.nax, "nax_available", lambda: True)
+    monkeypatch.setattr(fusion._VERIFY_STATE, "lane", True, raising = False)
+    block = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down)
+    grouped, served = fusion._grouped_routed, []
+    monkeypatch.setattr(fusion, "_grouped_routed", lambda *a: served.append((a[-3:], out := grouped(*a))) or out)
+    monkeypatch.setattr(fusion, "_MOE_ROUTED_VERDICTS", {})
+    monkeypatch.setattr(fusion, "_MOE_GROUPED_CHOICES", {})
+    mlp = block.switch_mlp
+    tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
+    gate_quant, _, down_quant = fusion._projection_quants((mlp.gate_proj, mlp.up_proj, mlp.down_proj))
+    with _routed_speculative(block):
+        experts = block._unsloth_moe_routed
+        for rows in (17, 32):
+            x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
+            inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 32)), axis = -1)[..., :8].astype(mx.uint32)
+            scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
+            shared, s = mx.sigmoid(x[..., :1]), x * 0.5
+            activations = fusion._routed_gate_up(x, inds, *tensors[:2], *gate_quant)
+            routed = fusion._routed_down(activations, inds, scores, shared, s, tensors[2], *down_quant)
+            served.clear()
+            _identical(experts(block, x, inds, scores, shared, s), routed)
+            assert served and all(out is not None and any(options) for options, out in served)
+    assert fusion._MOE_GROUPED_CHOICES and all(fusion._MOE_GROUPED_CHOICES.values())
+
+
 @pytest.mark.parametrize("bits, down", [(4, (5, 64)), (8, None)])
 def test_wide_grouped_gate_up_serves_fast_verify_blocks_with_each_routes_bits(bits, down, monkeypatch):
     monkeypatch.setattr(fusion, "_verify_nax_available", lambda: True)
     options = fusion._grouped_verify_options
-    assert [options(rows, bits, (down or (bits,))[0], True)[2] for rows in (6, 7, 8, 16, 17)] == [False, True, True, True, False]
+    down_bits = down[0] if down else bits
+    assert [options(rows, bits, down_bits, True)[2] for rows in (6, 7, 8, 16, 17, 32, 33)] == [
+        False, True, True, True, bits != 8, bits != 8, False]
+    assert options(16, 6, 6, True)[0]
+    for rows in (17, 32):
+        assert options(rows, 6, 6, True) == (False, False, False)
     assert not options(8, bits, bits, False)[2] and not options(8, 3, 5, True)[2]
-    assert options(16, 3, 5, True)[0] and not options(17, 3, 5, True)[0]   # half codes through 16 rows
+    assert options(17, 4, 5, False) == (False, False, False)
+    with monkeypatch.context() as no_tensor_units:
+        no_tensor_units.setattr(fusion, "_verify_nax_available", lambda: False)
+        assert options(17, 4, 5, True) == (False, False, False)
+    assert options(32, 3, 5, True)[0] and not options(33, 3, 5, True)[0]
     mlp = _expert_block(vlm_qwen, (bits, "affine", 64), mx.bfloat16, down = down).switch_mlp
     tensors = tuple(map(fusion._projection_tensors, (mlp.gate_proj, mlp.up_proj, mlp.down_proj)))
     gate_up, launches = fusion._grouped_gate_up, []
     monkeypatch.setattr(fusion, "_grouped_gate_up", lambda *opts: lambda **kw: launches.append(opts) or gate_up(*opts)(**kw))
-    for rows in (5, 8, 12):   # twelve experts for eight routes a row: tiles of one and two routes
+    for rows in (5, 8, 12, 17, 32) if down else (5, 8, 12):
         x = mx.random.normal((rows, 1, 512)).astype(mx.bfloat16)
         inds = mx.argsort(mx.random.uniform(shape = (rows, 1, 12)), axis = -1)[..., :8].astype(mx.uint32)
         scores = mx.softmax(mx.random.normal(inds.shape), axis = -1).astype(mx.bfloat16)
         args = (x, inds, scores, mx.sigmoid(x[..., :1]), x * 0.5, tensors, 64, bits, down and down[::-1], bool(down), bool(down))
         expected = fusion._grouped_routed(*args[:-2])
-        _identical(fusion._grouped_routed(*args, True), expected)
-        _identical(fusion._grouped_routed(*args, False), expected)
-    assert launches == ([(True, True, True), (True, False, True)] if down else [(False, True, False)]) * 3
+        if rows <= 16:
+            _identical(fusion._grouped_routed(*args, True), expected)
+            _identical(fusion._grouped_routed(*args, False), expected)
+        else:
+            policy = options(rows, bits, down_bits, True)
+            _identical(fusion._grouped_routed(*args[:-2], *policy), expected)
+            _identical(fusion._grouped_routed(*(v[::-1] for v in args[:5]), *args[5:-2], *policy), expected[::-1])
+    if down:
+        assert launches == [(True, True, True), (True, False, True)] * 3 + [(True, True, True)] * 4
+    else:
+        assert launches == [(False, True, False)] * 3
 
 
 def test_verify_blocks_run_their_routed_experts_on_the_decode_kernels_bitwise(monkeypatch):

@@ -1058,6 +1058,12 @@ def apply_gradient_checkpointing(model):
         _patch_layer_class_for_gc(type(vt_layers[0]))
 
 
+def gradient_checkpointing_applied(model):
+    """True if the language layers of `model` run under `mx.checkpoint`."""
+    layers = _get_transformer_layers(model)
+    return bool(layers) and getattr(type(layers[0]), "_orig_call", None) is not None
+
+
 def remove_gradient_checkpointing(model):
     """Remove gradient checkpointing, restoring original layer __call__."""
     lm_layers = _get_transformer_layers(model)
@@ -11126,6 +11132,29 @@ def _restore_compile_state(snapshot):
             list.__setitem__(node, slice(None), contents)
 
 
+def recompute_in_backward(fn, captured):
+    """Run a compiled step whose captured state is `captured` with mlx 0.33's MLX_COMPILE_RECOMPUTE pass, dropping the
+    pass if it raises."""
+    enabled = True
+
+    def call(*args, **kwargs):
+        nonlocal enabled
+        # mlx reads the setting whenever a call (re)traces.
+        if enabled:
+            rng_before, captured_before = _mlx_rng_key(), _compile_state_snapshot(captured)
+            try:
+                with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+                    return fn(*args, **kwargs)
+            except IndexError as e:
+                # mlx 0.33.0 fails on an output that is a stop_gradient of a recomputed value (ml-explore/mlx#5186).
+                warnings.warn(f"Unsloth: MLX_COMPILE_RECOMPUTE failed ({e}); compiling without it.", RuntimeWarning)
+                _restore_mlx_rng_key(rng_before)
+                _restore_compile_state(captured_before)
+                enabled = False
+        return fn(*args, **kwargs)
+    return call
+
+
 @contextlib.contextmanager
 def _preserved_preprocessing_rng():
     """Restore process-global RNG state after the block, so the descriptor survey's augmenting processor does not shift
@@ -19776,6 +19805,12 @@ def _is_same_file(a, b):
         return norm(a) == norm(b)
 
 
+def _gguf_file_stem(model):
+    # A stem of "", "." or ".." would write files beside save_directory, or mangle the name for "..".
+    stem = str(getattr(model, "_hf_repo", None) or "").rstrip("/").split("/")[-1]
+    return "model" if stem in ("", ".", "..") else stem
+
+
 def _gguf_imatrix_repo_candidates(model):
     """unsloth/<base>-GGUF repo ids that may ship an upstream imatrix for this model."""
     repos = []
@@ -19972,7 +20007,7 @@ def save_pretrained_gguf(
     # export succeeds having eaten the caller's input. Refuse rather than relocate; where their
     # file belongs is their call. Checked even if the drop guard cleared imatrix_file: same loss.
     if imatrix_source is not None:
-        base = save_directory / (getattr(model, "_hf_repo", None) or "model").split("/")[-1]
+        base = save_directory / _gguf_file_stem(model)
         for out in (f"{base}.{t.upper()}.gguf" for t in dict.fromkeys([first_conversion, *quant_types])):
             if _is_same_file(imatrix_source, out):
                 raise RuntimeError(
@@ -20108,13 +20143,7 @@ def save_pretrained_gguf(
         elif isinstance(result, str):
             converter = result
 
-        hf_repo = getattr(model, "_hf_repo", None)
-        if hf_repo:
-            model_name = hf_repo.split("/")[-1]
-        else:
-            model_name = "model"
-
-        output_base = str(save_directory / model_name)
+        output_base = str(save_directory / _gguf_file_stem(model))
 
         print(f"Unsloth: Converting to GGUF format...")
         kwargs = dict(

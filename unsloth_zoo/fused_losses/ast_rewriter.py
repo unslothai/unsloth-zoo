@@ -1035,7 +1035,13 @@ def _init_assigned_class(cls, attr):
             except (TypeError, ValueError):
                 pass
             obj = None
-            for i, part in enumerate(ast.unparse(node.value.func).split(".")):
+            func = node.value.func
+            if isinstance(func, ast.Subscript):
+                # transformers 5.28: ACT2CLS["softcap"](beta = ...)
+                table = ns.get(func.value.id) if isinstance(func.value, ast.Name) else None
+                name = func.slice.value if isinstance(func.slice, ast.Constant) else None
+                return dict.get(table, name) if isinstance(table, dict) and name is not None else None
+            for i, part in enumerate(ast.unparse(func).split(".")):
                 obj = ns.get(part) if i == 0 else getattr(obj, part, None)
                 if obj is None:
                     return None

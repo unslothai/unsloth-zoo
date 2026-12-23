@@ -806,7 +806,7 @@ def _checkpoint_interval_supported():
     return False
 
 
-def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
+def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False, shape = None, chunked = None):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
     half of the RAM left free after gradients and AdamW states of the trainable weights, train without it.
@@ -828,15 +828,18 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
         return None
     length = getattr(training_args, "max_length", None) or getattr(model, "max_seq_length", None)
     batch = getattr(training_args, "per_device_train_batch_size", None) or 1
+    if shape is not None:
+        batch, length = shape
     if not isinstance(length, int) or length <= 0:
         return None
     # The chunked CE runs only for SFT's nll loss on a head it can read; label smoothing or a compute_loss_func pops
     # labels (full logits).
     from .ops import chunked_ce_head_ready
-    chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
-        str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
-        candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
-        for candidate in _chunked_ce_candidates(model))
+    if chunked is None:
+        chunked = not custom_loss and not (getattr(training_args, "label_smoothing_factor", 0) or 0) and \
+            str(_name(getattr(training_args, "loss_type", None) or "nll")) == "nll" and any(
+            candidate is not None and vars(candidate).get("_unsloth_cpu_chunked_ce", False) and chunked_ce_head_ready(candidate)
+            for candidate in _chunked_ce_candidates(model))
     # Flattened into one row, eager / math-path scores scale with (batch x length)^2, not batch x length^2.
     if _trl_flattens_batch(model, training_args):
         batch, length = 1, batch * length
@@ -868,7 +871,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
     for parameter in model.parameters():
         if parameter.requires_grad:
             states += parameter.numel() * (2 * parameter.element_size() + 8)
-    if chunked and ce_floor is None:
+    if chunked and ce_floor is None and shape is None:
         # Checkpointing cannot shrink the loss: when 1024-row fp32 chunks would not fit even with every layer
         # recomputed, keep the small (~64 MB) chunks.
         small = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True, ce_floor = False)
@@ -887,6 +890,8 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False):
                 return None
     needed = estimate[0]
     if needed * ranks > (available - states * ranks) // 2:
+        if shape is not None:
+            return False  # TRL's reference forward checkpoints every layer again afterwards: no partial choice survives
         return _partial_cpu_gradient_checkpointing(model, training_args, estimate, (available - states * ranks) // 2 // ranks)
     _args_checkpointing_off(training_args)
     if _is_activation_checkpointing(model) and hasattr(model, "gradient_checkpointing_disable"):
@@ -1125,6 +1130,7 @@ def _patch_cpu_heap_reuse(trainer_cls):
     @functools.wraps(original)
     def train(self, *args, **kwargs):
         from .runtime import cpu_heap_reuse, trim_heap_when_freed
+        _auto_preference_gradient_checkpointing(self)
         with cpu_heap_reuse() as (engaged, _):
             try:
                 return original(self, *args, **kwargs)
@@ -1843,6 +1849,54 @@ def _honour_cpu_gradient_checkpointing_off(trainer):
         model.gradient_checkpointing_disable()
 
 
+# TRL trainers whose policy forward is [rows per example x batch, longest row].
+_AUTO_GC_ROWS = {"dpo_trainer": 2, "orpo_trainer": 2, "cpo_trainer": 2, "reward_trainer": 2, "kto_trainer": 1}
+# Those that can keep a long prompt whole, so max_length does not bound their rows (KTO: only without a truncating collator).
+_AUTO_GC_ROW_COLUMNS = {
+    "orpo_trainer": ("chosen_input_ids", "rejected_input_ids"), "cpo_trainer": ("chosen_input_ids", "rejected_input_ids"),
+    "kto_trainer": ("completion_input_ids",),
+}
+
+
+def _longest_preference_row(trainer, name):
+    length = getattr(trainer.args, "max_length", None)
+    if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+        return None
+    columns = _AUTO_GC_ROW_COLUMNS.get(name)
+    if columns is None or getattr(getattr(trainer, "data_collator", None), "max_length", None):
+        return length
+    try:
+        import pyarrow.compute as pc
+        table = trainer.train_dataset.data
+        return max(length, *(pc.max(pc.list_value_length(table.column(column))).as_py() or 0 for column in columns))
+    except Exception:
+        return None  # streamed or custom dataset
+
+
+def _auto_preference_gradient_checkpointing(trainer):
+    """Runs at train(), once TRL 0.29+ has loaded the reference model after Trainer.__init__ and tokenized the rows."""
+    import sys
+    if os.environ.get("UNSLOTH_CPU_PREFERENCE_AUTO_GC", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    training_args, model = getattr(trainer, "args", None), getattr(trainer, "model", None)
+    owner = next((klass for klass in type(trainer).__mro__ if klass.__module__.startswith("trl.")), None)
+    name = owner.__module__.rsplit(".", 1)[-1] if owner is not None else ""
+    if name not in _AUTO_GC_ROWS or not isinstance(model, torch.nn.Module) or getattr(trainer, "is_encoder_decoder", False):
+        return None
+    length = _longest_preference_row(trainer, name)
+    if length is None:
+        return None
+    # No full logits: Unsloth's chunked forward, a reward head, or TRL 1.x's fused LM head.
+    method = _CHUNKED_PREFERENCE_FORWARDS.get(name, (None,))[0]
+    chunked = name == "reward_trainer" or hasattr(sys.modules.get(owner.__module__), "add_fused_lm_head") or \
+        (method is not None and getattr(getattr(trainer, method, None), "_unsloth_cpu", False)
+         and _chunked_head_target(trainer, model) is not None)  # else the chunked forward runs TRL's, with full logits
+    batch = getattr(training_args, "per_device_train_batch_size", None) or 1
+    return _auto_cpu_gradient_checkpointing(
+        model, training_args, shape = (_AUTO_GC_ROWS[name] * batch, length), chunked = bool(chunked),
+    )
+
+
 def _patch_cpu_preference_trainers(trainer_cls):
     """Trainer.__init__ builds the accelerator once per trainer: the hook that sees every TRL trainer instance without
     importing trl.experimental (which warns on import)."""
@@ -2178,6 +2232,14 @@ def _patch_note_unset_max_length(config_cls):
     config_cls.__setattr__ = __setattr__
 
 
+def _default_sft_output_dir(model):
+    """TRL's own default for SFTTrainer without args."""
+    config = getattr(model, "config", None)
+    names = (model, getattr(config, "_name_or_path", None), getattr(getattr(config, "text_config", None), "_name_or_path", None))
+    name = next((name.rstrip("/") for name in names if isinstance(name, str) and name.strip("/")), None)
+    return f"{name.split('/')[-1]}-SFT" if name else "outputs"
+
+
 def _default_max_length_to_model(model, training_args):
     """As on GPU: a max_length the caller did not set is the load's max_seq_length, not TRL's 1024."""
     length = getattr(model, "max_seq_length", None)
@@ -2218,6 +2280,21 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
     if eos and not (auto_eos and add_special_tokens) and not text.rstrip().endswith(ends):
         text = text + eos
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
+
+
+def _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name):
+    from unsloth_zoo.dataset_utils import _response_tokenizer
+    from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
+    first = next(iter(dataset), None) or {}
+    if "input_ids" in first or "messages" in first or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
+        return
+    if formatting_func is not None:
+        turns = first.get("conversations")
+        if isinstance(turns, list) and turns and isinstance(turns[0], dict) and "from" in turns[0]: return
+        text = formatting_func(first)
+    elif "completion" in first: text = first.get("prompt")
+    else: text = first.get(getattr(args, "dataset_text_field", None) or "text")
+    _warn_plain_text_without_bos(processing_class, _response_tokenizer(processing_class)[0], text, dataset_name)
 
 
 def _drop_prompt_without_completion(dataset, processing_class, args, formatting_func):
@@ -2494,13 +2571,18 @@ def _make_cpu_sft_trainer(base):
             if tokenizer is not None and kwargs.get("processing_class") is None:
                 kwargs["processing_class"] = tokenizer
             legacy = {k: kwargs.pop(k) for k in list(kwargs) if k in _LEGACY_SFT_KWARGS}
-            if legacy:
-                from trl import SFTConfig
+            from transformers import TrainingArguments
+            from trl import SFTConfig
+            model = kwargs.get("model", args[0] if args else None)
+            training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
+            if training_args is None or (
+                not isinstance(training_args, SFTConfig) and (legacy or isinstance(training_args, TrainingArguments))
+            ):
+                # Built here: else TRL makes its SFTConfig after the defaults below and cuts rows to 1024 tokens.
                 args = list(args)
-                training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
                 if training_args is None:
-                    training_args = SFTConfig(output_dir = "outputs")
-                elif not isinstance(training_args, SFTConfig):
+                    training_args = SFTConfig(output_dir = "outputs" if legacy else _default_sft_output_dir(model))
+                else:
                     # TRL rebuilds a plain TrainingArguments from to_dict(), which drops attributes set here.
                     values = training_args.to_dict()
                     values["hub_token"] = getattr(training_args, "hub_token", None)
@@ -2510,18 +2592,16 @@ def _make_cpu_sft_trainer(base):
                     kwargs["args"] = training_args
                 else:
                     args[1] = training_args
+            if legacy:
                 for key, value in legacy.items():
                     setattr(training_args, _LEGACY_SFT_KWARGS[key], value)
                 normalize_cpu_training_arguments(training_args)
             # Configs write in-process as dataset_num_proc = 1, but datasets >= 4.1 builds a Pool(1) for it
             # (under spawn its child re-imports an unguarded __main__): stock TRL must see None while it maps.
-            training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
-            if training_args is not None:
-                if "max_seq_length" not in legacy:
-                    _default_max_length_to_model(kwargs.get("model", args[0] if args else None), training_args)
-                _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
-                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
-                                                 kwargs.get("compute_loss_func") is not None)
+            if "max_seq_length" not in legacy:
+                _default_max_length_to_model(model, training_args)
+            _check_cpu_packing(model, training_args)
+            _auto_cpu_gradient_checkpointing(model, training_args, kwargs.get("compute_loss_func") is not None)
             num_proc = getattr(training_args, "dataset_num_proc", None)
             serial = isinstance(num_proc, int) and not isinstance(num_proc, bool) and 0 <= num_proc <= 1
             if serial:
@@ -2536,6 +2616,7 @@ def _make_cpu_sft_trainer(base):
 
         def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
             from unsloth_zoo.dataset_utils import rank_zero_first
+            _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name)
             with rank_zero_first(dataset):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
                 dataset = _tokenize_text_rows(dataset, processing_class, args, formatting_func, packing,

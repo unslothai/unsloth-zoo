@@ -104,6 +104,76 @@ def test_dequant_export_embedding_lora(tmp_path, monkeypatch, quant_type):
         assert loader._stream_merge_source(model) is None
 
 
+def _gemma_base(folder, monkeypatch, arch, tied):
+    import transformers
+
+    text = arch if arch in ("Gemma", "Gemma2") else arch + "Text"
+    if not hasattr(transformers, text + "Config"):
+        pytest.skip(reason = f"this transformers has no {arch}")
+    monkeypatch.setattr(transformers, arch + "Config", getattr(transformers, text + "Config"), raising = False)
+    _base(folder, arch, tied = tied, head_dim = 32)
+
+
+@pytest.mark.parametrize("arch", ["Gemma", "Gemma2", "Gemma3", "Gemma4"])
+@pytest.mark.parametrize("tied", [True, False], ids = ["tied", "untied"])
+def test_dequant_export_scaled_vocabulary(tmp_path, monkeypatch, arch, tied):
+    import transformers
+    from unsloth_zoo.cpu import loader
+
+    _gemma_base(tmp_path / "base", monkeypatch, arch, tied)
+    model, tokenizer = _qlora(tmp_path / "base", "nf4", add_tokens = True)
+    inputs = model.get_input_embeddings()
+    with torch.no_grad():
+        inputs.weight[256:].add_(1)
+    ids = torch.tensor([[4, 256, 257, 9]])
+    with torch.no_grad():
+        expected = model.eval()(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32, max_shard_size = "64KB")
+    dense = transformers.AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, dtype = torch.float32)
+    assert torch.equal(dense.get_input_embeddings().weight, inputs.weight)
+    assert torch.equal(dense.get_output_embeddings().weight, model.get_output_embeddings().weight)
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-4, rtol = 1e-4)
+    table = inputs.modules_to_save["default"]
+    if type(table) is not torch.nn.Embedding:
+        table.register_buffer("extra_state", torch.tensor(1.0))
+        assert loader._stream_merge_source(model) is None
+
+
+@pytest.mark.parametrize("load_in_4bit", [True, False], ids = ["4bit", "dense"])
+@pytest.mark.parametrize("trained", ["embed_tokens", "lm_head", "rows"])
+def test_export_scaled_vocabulary_trained_in_part(tmp_path, monkeypatch, trained, load_in_4bit):
+    from transformers import AutoModelForCausalLM
+    from unsloth_zoo.cpu.loader import FastCPUModel
+
+    _gemma_base(tmp_path / "base", monkeypatch, "Gemma3", True)
+    kwargs = {"trainable_token_indices": [7, 9]} if trained == "rows" else {"modules_to_save": [trained]}
+    if load_in_4bit:
+        model, tokenizer = _qlora(tmp_path / "base", "nf4", **kwargs)
+    else:
+        model, tokenizer = FastCPUModel.from_pretrained(
+            str(tmp_path / "base"), max_seq_length = 64, load_in_4bit = False, dtype = torch.float32,
+            local_files_only = True, use_gradient_checkpointing = False)
+        model = FastCPUModel.get_peft_model(model, r = 8, target_modules = ["q_proj", "v_proj"], **kwargs)
+    with torch.no_grad():
+        if trained == "rows":
+            model.get_input_embeddings().token_adapter.trainable_tokens_delta["default"].add_(1)
+        else:
+            table = model.get_input_embeddings() if trained == "embed_tokens" else model.get_output_embeddings()
+            table.weight[7].add_(1)
+        ids = torch.tensor([[4, 7, 9, 11]])
+        expected = model.eval()(input_ids = ids).logits
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    out = tmp_path / "merged"
+    model.save_pretrained_merged(str(out), tokenizer, dtype = torch.float32)
+    dense = AutoModelForCausalLM.from_pretrained(str(out), local_files_only = True, dtype = torch.float32)
+    assert dense.config.tie_word_embeddings == (trained == "rows")
+    with torch.no_grad():
+        torch.testing.assert_close(dense(input_ids = ids).logits, expected, atol = 1e-4, rtol = 1e-4)
+
+
 def test_dequant_export_checkpoint_rename(tmp_path, monkeypatch):
     from transformers import AutoModelForCausalLM
 

@@ -1663,7 +1663,7 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     S.warm_speculative_rounds(model)
     sized = drafter.tree_budget
     assert warmed == [(4, 4), (8, 8)] and not any(sized.samples.values())
-    assert (sized._prices is None) is inference._verify_nax_gpu()
+    assert sized._prices is not None
     with _tree_mode(model, monkeypatch):
         controller = _script(("draft", 7))
         S.DraftController.__init__(controller, max_depth = drafter.trained_depth)
@@ -2143,7 +2143,7 @@ def test_off_the_invariant_hold_warm_up_checks_each_tree_width(monkeypatch, held
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
     warm = Mock(lm = lm, _rows = [Mock()], _stream = mx.default_stream(mx.gpu))
-    S._warm_trees(warm, drafter, lambda _: 1.0, False)
+    S._warm_trees(warm, drafter, lambda _: 1.0)
     assert checked == ([4] if held else [3, 8, 16])
     transitions.assert_called_once_with(warm, (3, 8, 16) if held else (3, 8), False)
 
@@ -2176,7 +2176,7 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
     warm = Mock(lm = pathsum_engine.lm, _rows = [row], _stream = pathsum_engine._stream)
-    S._warm_trees(warm, drafter, lambda _: 1.0, I._verify_nax_gpu())
+    S._warm_trees(warm, drafter, lambda _: 1.0)
     transitions.assert_called_once_with(warm, (8,), sized)
     assert checked == ([4, 8, 16] if cutoff == 4 else [4, 16])
     assert {call.args[0].tree for call in warm._round.call_args_list} == {8}
@@ -3698,6 +3698,46 @@ def test_a_sized_qwen4_tree_narrowed_inside_its_verify_verifies_as_the_narrower_
             assert _qwen4_held_alike(run, chain, 0.0), rows
 
 
+def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch):
+    from contextlib import nullcontext
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import generate, inference as I, speculative as S
+
+    output = SimpleNamespace(logits=mx.zeros((1, 1, 2)), hidden_states=[None])
+    lm = Mock(return_value=output, _unsloth_tree_verify=True)
+    drafter = SimpleNamespace(max_depth=7, trained_depth=7, extended_depth=7,
+                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False)
+    lm._unsloth_warm_drafter = lambda: drafter
+    engine = Mock(lm=lm, _exact=False, _invariant=True, _rows=[Mock()], _stream=mx.default_stream(mx.gpu))
+    monkeypatch.setattr(S, "SpeculativeEngine", lambda *_: engine)
+    monkeypatch.setattr(S, "_warm_tree_transitions", lambda *_: None)
+    monkeypatch.setattr(I, "_tree_rows_exact", lambda _: False)
+    monkeypatch.setattr(I, "tree_verify_matches", lambda *_: True)
+    monkeypatch.setattr(I, "fast_verify_enabled", lambda _: True)
+    forbid = Mock(side_effect=AssertionError("sized tree policy queried the device"))
+    monkeypatch.setattr(I, "_verify_nax_gpu", forbid)
+    monkeypatch.setattr(I, "lane_tile_rows", forbid)
+    monkeypatch.setattr(I.nax, "_gpu_generation", forbid)
+    monkeypatch.setattr(I.nax, "_nax_gpu", forbid)
+    monkeypatch.setattr(I.nax, "nax_available", forbid)
+    monkeypatch.setattr(mx, "device_info", forbid)
+    monkeypatch.setattr(generate, "generation_mode", lambda *_args, **_kwargs: nullcontext())
+    monkeypatch.setattr(cache, "make_prompt_cache", lambda _: [])
+
+    S.warm_speculative_rounds(SimpleNamespace(language_model=lm))
+    budget = drafter.tree_budget
+    expected = {3: 1.0, 4: 1.06, 5: 1.12, 8: 1.30}
+    assert budget.prior_work == pytest.approx(expected)
+    assert budget._prices == pytest.approx(expected)
+    for priced in (1, 2):
+        budget.reply_round(object())
+        budget.observe(4, (), 0.025)
+        assert budget.samples[4] == priced - 1
+        budget.observe(4, (), 0.020)
+        assert budget.samples[4] == priced
+    forbid.assert_not_called()
+
+
 def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     from unsloth_zoo.mlx import inference, speculative as S
     model = qwen4[0]
@@ -3712,6 +3752,14 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         S.warm_speculative_rounds(model)
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
+        assert (budget._plain_prior is not None) == drafter.fast_verify
+
+    def fail_plain(*args):
+        raise RuntimeError("plain timing failed")
+
+    monkeypatch.setattr(S.SpeculativeEngine, "_plain", fail_plain)
+    S.warm_speculative_rounds(model)
+    assert isinstance(drafter.tree_budget, S.SizedTreeBudget) and drafter.tree_budget._plain_prior is None
 
 
 @pytest.mark.parametrize("prompt", [58, 2040])
@@ -4358,7 +4406,7 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     import mlx.nn as nn
     from mlx.utils import tree_flatten
     from mlx_vlm.speculative.drafters import qwen4_exp_mtp
-    from unsloth_zoo.mlx.speculative import native_mtp_drafter
+    from unsloth_zoo.mlx.speculative import DraftController, SpeculativeEngine, companion_drafter, native_mtp_drafter
     default = {"group_size": 64, "bits": 4, "mode": "affine"}
     wide = {"fc_hidden": {**default, "bits": 8}, "layers.0.self_attn.q_proj": {**default, "bits": 8},
             "layers.0.mlp.shared_expert.down_proj": {**default, "bits": 8, "group_size": 128}}
@@ -4375,6 +4423,12 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     assert [(module.bits, module.group_size) for module in modules] == [(4, 64), (8, 64), (8, 64), (4, 64), (8, 128), (4, 64)]
     assert built.keys() == {key.removeprefix("mtp.") for key in tensors}
     assert all(mx.array_equal(built[key.removeprefix("mtp.")], value) for key, value in tensors.items())
+    companion = companion_drafter(tmp_path, qwen4[0])
+    for head, builtin in ((drafter, True), (companion, False)):
+        controller = DraftController(max_depth = 2)
+        SpeculativeEngine(qwen4[0], controller, head)
+        assert controller.reply_local_doubt is builtin
+        assert (controller._mtp_costs is not None) is builtin
 
 
 
@@ -5625,6 +5679,309 @@ def test_sparse_draft_selection_preserves_canonical_ties_and_call_ownership():
         assert mx.array_equal(ascending(), first) and mx.array_equal(selector.__dict__.pop("_unsloth_confidence"), confidence)
         del selector.__dict__["_unsloth_wants_confidence"]
         assert confidence.shape == (2, 3) and bool(mx.all((confidence > 0) & (confidence <= 1)))
+
+
+def test_top_candidates_chunks_non_divisible_vocabularies_bit_for_bit(monkeypatch):
+    from unsloth_zoo.mlx import inference
+    widths, argpartition = [], mx.argpartition
+    monkeypatch.setattr(mx, "argpartition", lambda x, *a, **kw: widths.append(x.shape[-1]) or argpartition(x, *a, **kw))
+    for n, k in ((202048, 16), (1030, 16), (1040, 16)):
+        base = mx.random.normal((2, 3, n), key = mx.random.key(n)).astype(mx.bfloat16)
+        ties = (mx.round(base * 2) / 2).astype(mx.bfloat16)
+        tail_wins = mx.concatenate([mx.full((2, 3, n - 5), -1.0, mx.bfloat16), mx.full((2, 3, 5), 10.0, mx.bfloat16)], axis = -1)
+        signed = mx.where(mx.arange(n) % 2 == 0, mx.array(0.0, mx.bfloat16), mx.array(-0.0, mx.bfloat16))
+        neg_inf = mx.where(mx.arange(n) == n - 2, mx.array(5.0, mx.bfloat16), mx.array(-float("inf"), mx.bfloat16))
+        with_nan = mx.where(mx.arange(n) % 997 == 0, mx.array(float("nan"), mx.bfloat16), base)
+        for logits in (base, ties, tail_wins, mx.broadcast_to(signed, base.shape), mx.broadcast_to(neg_inf, base.shape), with_nan):
+            widths.clear()
+            got = inference._top_candidates(logits, k)
+            expected = argpartition(logits, -k, axis = -1)[..., -k:]
+            assert mx.array_equal(got, expected) and got.dtype == expected.dtype
+            assert widths and max(widths) < n
+
+
+def test_sparse_drafter_engages_and_matches_stock_draft_block(monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx import inference, matmul
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    N, K = 8224, 256
+    extra = {"layer_types": ["sliding_attention", "sliding_attention"], "sliding_window": 8} if hasattr(DFlash2DraftModel, "_window_context") else {}
+    config = DFlash2Config(hidden_size = K, intermediate_size = K, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = N,
+        block_size = 5, mask_token_id = 0, target_layer_ids = [0], num_target_layers = 1,
+        conv_kernel_size = 3, conv_group_size = 64, selector_rank = 16, selector_top_k = 16, **extra)
+    model = DFlash2DraftModel(config).eval()
+    model.set_dtype(mx.bfloat16)
+    w = mx.concatenate([mx.random.normal((N, K // 2), key = mx.random.key(1)) * 2.0,
+                        mx.random.normal((N, K // 2), key = mx.random.key(2)) * 0.05], axis = -1).astype(mx.bfloat16)
+    head = nn.QuantizedLinear(K, N, bias = False, group_size = 64, bits = 6).eval()
+    head.weight, head.scales, head.biases = mx.quantize(w, 64, 6)
+    model.embed_tokens, model.lm_head = nn.Embedding(N, K), head
+    model.embed_tokens.set_dtype(mx.bfloat16)
+    reference = copy.deepcopy(model)
+    target = nn.Module()
+    target.lm_head = head
+    assert inference.fused_drafter_ops(model) > 0 and inference.fused_drafter_ops(reference) > 0
+    sparse = inference.sparse_drafter(model, target, model.draft_block)
+    assert isinstance(sparse, inference._SparseDrafter)
+    model.candidate_selector.__dict__["_unsloth_wants_confidence"] = True
+    reference.candidate_selector.__dict__["_unsloth_wants_confidence"] = True
+    greedy = lambda logits: mx.argmax(logits, axis = -1)
+    for rows, batch in ((4, 2), (12, 1)):
+        hidden = mx.random.normal((batch, rows, K), key = mx.random.key(rows + batch)).astype(mx.bfloat16)
+        anchors = mx.array([3, 7][:batch], mx.int32)
+        c_sparse, c_ref = model.make_cache(), reference.make_cache()
+        calls_before = sparse.sparse_calls
+        got = sparse(anchors, hidden, c_sparse, 5, greedy, mx.int32)
+        got_conf = model.candidate_selector.__dict__.pop("_unsloth_confidence")
+        expected = reference.draft_block(anchors, hidden, c_ref, 5, greedy, mx.int32)
+        exp_conf = reference.candidate_selector.__dict__.pop("_unsloth_confidence")
+        assert sparse.sparse_calls == calls_before + 1
+        assert mx.array_equal(got, expected) and mx.allclose(got_conf, exp_conf, rtol = 2e-2, atol = 2e-2)
+        assert [c.offset for c in c_sparse] == [c.offset for c in c_ref]
+    if hasattr(DFlash2DraftModel, "_window_context"):
+        hidden = mx.random.normal((1, 12, K), key = mx.random.key(29)).astype(mx.bfloat16)
+        seen_ctx, native_hidden = [], model._hidden
+        monkeypatch.setattr(model, "_hidden", lambda x, h, c: seen_ctx.append(h.shape[1]) or native_hidden(x, h, c))
+        sparse.hidden = model._hidden
+        c_call, c_tree, c_fallback = model.make_cache(), model.make_cache(), model.make_cache()
+        sparse(3, hidden, c_call, 5, greedy, mx.int32)
+        tree = sparse.tree(3, hidden, c_tree, 5, 4)
+        assert seen_ctx == [7, 7] and [c.offset for c in c_call] == [12, 12] and [c.offset for c in c_tree] == [12, 12]
+        assert tree.tokens.size == 4
+        before_ineligible = sparse.sparse_calls
+        sampler = SimpleNamespace(sample_proposal = greedy)
+        sparse(3, hidden, c_fallback, 5, sampler, mx.int32)
+        assert sparse.sparse_calls == before_ineligible and [c.offset for c in c_fallback] == [12, 12]
+        override_calls = []
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_window_context", lambda h, c: override_calls.append(h.shape[1]) or DFlash2DraftModel._window_context(model, h, c))
+            before = sparse.sparse_calls
+            sparse(3, hidden, model.make_cache(), 5, greedy, mx.int32)
+            assert sparse.sparse_calls == before and override_calls == [12]
+    with monkeypatch.context() as patch:
+        patch.setattr(DFlash2DraftModel, "draft_block", lambda self, *args, **kwargs: mx.zeros((1, 4), mx.int32))
+        assert inference.sparse_drafter(model, target, model.draft_block) == model.draft_block
+
+
+def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeypatch):
+    import gc, math, weakref
+    from contextlib import ExitStack
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference, matmul, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams, _SpeculativeBatchSession
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 1024)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 2048)
+    N, K = 8224, 256
+    head = nn.QuantizedLinear(K, N, bias = False, group_size = 64, bits = 6).eval()
+    head.set_dtype(mx.bfloat16)
+    cold = inference._HeadScan(N, [1, 2, 3, 8200], miss_budget = 0.0)
+    assert cold.runs(head) is None and cold.packed_spans() is None
+    cold.miss_budget = 0.02
+    assert cold.runs(head) is not None and cold.packed_spans() is not None
+    scan = inference._HeadScan(N, [1] * 19 + [3100], miss_budget = 0.08)
+    assert scan.runs(head) is None and scan.packed_spans() is None
+    scan.note([-1, N, N + 500] * 10)
+    assert scan.runs(head) is None
+    scan.note([3105])
+    assert scan.runs(head) is not None and scan.packed_spans() is not None
+    draft = inference._SparseDrafter.__new__(inference._SparseDrafter)
+    draft.head = head
+    draft.model = SimpleNamespace(config = SimpleNamespace(block_size = 5))
+    draft._head_seconds = None
+    first = draft.head_seconds()
+    assert isinstance(first, float) and first > 0
+    with monkeypatch.context() as patch:
+        patch.setattr(inference, "_sparse_head_candidates", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("retimed")))
+        assert draft.head_seconds() == first
+    def expected_budget(eng, head_s):
+        lost, prob = 0.0, 1.0
+        for k, ema in enumerate(eng.controller.draft_acceptance, 1):
+            prob *= ema.value
+            lost += k * prob
+        return head_s / (lost * eng.token_wall_cost.value)
+    # Token-wall pricing and deferred calibration (when cold, >= 75% covered, or all rows finished).
+    calibrations = []
+    fake_draft = SimpleNamespace(head_seconds = lambda: calibrations.append(1) or first)
+    controller = S.DraftController(max_depth = 3)
+    for ema, p in zip(controller.draft_acceptance, (0.5, 0.5, 0.5)):
+        ema.value, ema.count = p, 5
+    engine = S.SpeculativeEngine.__new__(S.SpeculativeEngine)
+    engine.controller, engine.drafter, engine._rows, engine.token_wall_cost = controller, SimpleNamespace(_draft = fake_draft), [], S._Ema()
+    assert engine._scan_miss_budget(cold) == 0.0 and not calibrations
+    engine.token_wall_cost = S._Ema(0.02, 3)
+    full_scan = inference._HeadScan(N, [3100, 4100, 5100, 6100, 7100])
+    assert not full_scan.below_coverage_cap() and engine._scan_miss_budget(full_scan) is None and not calibrations
+    finished_row = SimpleNamespace(finished = True, draft = SimpleNamespace(scan = cold))
+    engine._rows = [finished_row]
+    engine._update_scan_budget()
+    assert not calibrations
+    assert math.isclose(engine._scan_miss_budget(cold), expected_budget(engine, first), rel_tol = 1e-9)
+    assert calibrations == [1]
+    engine.token_wall_cost = S._Ema(0.04, 3)
+    assert math.isclose(engine._scan_miss_budget(cold), expected_budget(engine, first), rel_tol = 1e-9)
+    # Real SpeculativeEngine wiring: add (cold 0.0), per-engine EMA, fake-clock sampling, leak-free close(), batched _round, and _tree_round.
+    model, ids, _ = qwen_4bit
+    def attach_scan(drafter, *, on_head = None, seed = None):
+        orig_draft = drafter._draft
+        def wrapped(*a, **kw):
+            return orig_draft(*a, **kw)
+        if hasattr(orig_draft, "tree"):
+            wrapped.tree = orig_draft.tree
+        base_tokens = [1, 2, 3, 8200] if seed is None else list(seed)
+        wrapped.head_scan = lambda tokens: inference._HeadScan(N, base_tokens)
+        wrapped.head_seconds = lambda: (on_head() if on_head is not None else first)
+        drafter._draft = wrapped
+        return drafter
+    def add_row(eng, drafter, prompt_idx = 0, uid = 0, **kw):
+        c, tok, h = _prefill(model.language_model, ids[prompt_idx][:16], SamplingParams(), (), drafter)
+        eng.add(S.EngineRow(cache = c, pending = tok, prompt = ids[prompt_idx][:16], sampling = SamplingParams(), max_tokens = 24, hidden = h, uid = uid, **kw))
+    def assert_close_collects(holder):
+        eng = holder.pop()
+        sess = _SpeculativeBatchSession.__new__(_SpeculativeBatchSession)
+        sess.engine, sess._held, sess._pending, sess._drawn, sess._stack = eng, None, {}, {}, ExitStack()
+        refs = weakref.ref(eng), weakref.ref(eng._cache[0])
+        del eng
+        sess.close()
+        gc.collect()
+        assert refs[0]() is None and refs[1]() is None
+    # 1) Cold add + single-row _round + fresh engine sharing controller starts cold + leak-free close().
+    drafter1 = attach_scan(S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), model.language_model))
+    seen_cold, orig_push = [], drafter1.push
+    with monkeypatch.context() as patch:
+        patch.setattr(drafter1, "push", lambda row, tokens, hidden: seen_cold.append((row.scan.miss_budget, row.scan.runs(head))) or orig_push(row, tokens, hidden))
+        shared_ctrl = _script(("draft", 3), ("draft", 3), ("draft", 3), ("draft", 3))
+        eng1 = S.SpeculativeEngine(model, shared_ctrl, drafter1)
+        add_row(eng1, drafter1)
+        assert seen_cold == [(0.0, None)] and eng1._rows[0].draft.scan.miss_budget == 0.0
+        first_step_tokens = []
+        for _ in range(4):
+            outs = list(eng1.step())
+            if not first_step_tokens and outs:
+                first_step_tokens = list(outs[0].tokens)
+            if eng1.token_wall_cost.value is not None:
+                break
+        assert eng1.token_wall_cost.value is not None and eng1.token_wall_cost.value > 0
+        assert math.isclose(eng1._rows[0].draft.scan.miss_budget, expected_budget(eng1, first), rel_tol = 1e-9)
+        assert eng1._rows[0].draft.scan.runs(head) is not None
+        eng1_before = eng1.token_wall_cost.value
+        eng_fresh = S.SpeculativeEngine(model, shared_ctrl, drafter1)
+        assert eng_fresh.token_wall_cost.value is None and eng_fresh._scan_miss_budget(cold) == 0.0
+        add_row(eng_fresh, drafter1)
+        assert eng_fresh.token_wall_cost.value is None and eng_fresh._rows[0].draft.scan.miss_budget == 0.0 and eng_fresh._rows[0].draft.scan.runs(head) is None
+        assert eng1.token_wall_cost.value == eng1_before
+        del eng_fresh
+        h1 = [eng1]; del eng1
+        assert_close_collects(h1)
+    # 1b) Finished step skips calibration even when token_wall_cost populates; non-sparse drafter leaks nothing on close.
+    finish_cals = []
+    with monkeypatch.context() as patch:
+        patch.setattr(drafter1._draft, "head_seconds", lambda: finish_cals.append(1) or first)
+        eng_fin = S.SpeculativeEngine(model, _script(("draft", 3), ("draft", 3)), drafter1)
+        add_row(eng_fin, drafter1, stop_tokens = frozenset(first_step_tokens))
+        gen_fin = eng_fin.step()
+        assert next(gen_fin).finished and eng_fin.token_wall_cost.value is not None and not finish_cals
+        list(gen_fin)
+        assert not eng_fin.rows and eng_fin.token_wall_cost.value is None
+    del drafter1, eng_fin
+    drafter_plain = S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), model.language_model)
+    eng_plain = S.SpeculativeEngine(model, S.DraftController(max_depth = 3), drafter_plain)
+    add_row(eng_plain, drafter_plain)
+    hp = [eng_plain]; del eng_plain
+    assert_close_collects(hp)
+    del drafter_plain
+    # 2) Controllable-clock B=2 _round + _plain pauses + add/remove/exception resets + first_use_work skip.
+    drafter2 = attach_scan(S._built(S.ContextDrafter, _tiny_companion(model, "incoai/Qwen3.8-27B-DFlash2"), model.language_model))
+    eng2 = S.SpeculativeEngine(model, _script(("draft", 3), ("draft", 3), ("draft", 3), ("draft", 3)), drafter2)
+    for uid in (0, 1):
+        add_row(eng2, drafter2, prompt_idx = uid, uid = uid)
+    assert all(r.draft.scan.miss_budget == 0.0 for r in eng2._rows)
+    clock, work_id = [100.0], [100]
+    round_events, orig_round = [(0.50, True), (0.24, False), (0.04, False)], eng2._round
+    def timed_round(plan, states):
+        dt, bump = round_events.pop(0)
+        res = orig_round(plan, states)
+        clock[0] += dt
+        if bump:
+            work_id[0] += 1
+        return res
+    with monkeypatch.context() as patch:
+        patch.setattr(S.time, "perf_counter", lambda: clock[0])
+        patch.setattr(inference, "first_use_work", lambda: work_id[0])
+        patch.setattr(eng2, "_round", timed_round)
+        list(eng2.step())
+        assert eng2.token_wall_cost.value is None and all(r.draft.scan.miss_budget == 0.0 for r in eng2._rows)
+        outs0 = list(eng2.step())
+        c0 = sum(len(o.tokens) for o in outs0)
+        assert c0 >= 2 and math.isclose(eng2.token_wall_cost.value, 0.24 / c0, rel_tol = 1e-9)
+        clock[0] += 5.0
+        outs1 = list(eng2.step())
+        c1 = sum(len(o.tokens) for o in outs1)
+        assert c1 >= 2 and math.isclose(eng2.token_wall_cost.value, 0.04 / c1, rel_tol = 1e-9)
+        want2 = expected_budget(eng2, first)
+        assert all(math.isclose(r.draft.scan.miss_budget, want2, rel_tol = 1e-9) and r.draft.scan.runs(head) is not None for r in eng2._rows)
+        eng2._step_started = 123.0
+        eng2.remove(1)
+        assert eng2._step_started is None and eng2.token_wall_cost.value is None and eng2._rows[0].draft.scan.miss_budget == 0.0
+        eng2.token_wall_cost, eng2._step_started = S._Ema(0.02, 2), 123.0
+        eng2._rows[0].draft.scan.miss_budget = 0.05
+        add_row(eng2, drafter2, prompt_idx = 1, uid = 2)
+        assert eng2._step_started is None and eng2.token_wall_cost.value is None and all(r.draft.scan.miss_budget == 0.0 for r in eng2._rows)
+        for target, attr, msg in ((eng2, "_round", "boom"), (eng2.controller, "plan", "plan-boom")):
+            eng2.token_wall_cost = S._Ema(0.02, 2)
+            for r in eng2._rows:
+                r.draft.scan.miss_budget = 0.05
+            with monkeypatch.context() as err_patch:
+                err_patch.setattr(target, attr, lambda *a, **kw: (_ for _ in ()).throw(RuntimeError(msg)))
+                with pytest.raises(RuntimeError, match = msg):
+                    list(eng2.step())
+            assert eng2._step_started is None and eng2.token_wall_cost.value is None and all(r.draft.scan.miss_budget == 0.0 for r in eng2._rows)
+        def run_plain_pause(history_only, dts, pause_s, expected_s, expected_count):
+            eng_p = S.SpeculativeEngine(model, _script(("plain", len(dts))), drafter2)
+            add_row(eng_p, drafter2)
+            eng_p._rows[0].history_only = history_only
+            if not history_only:
+                eng_p._rows[0].processors = [lambda h, l: l]
+            orig_p, rem = eng_p._plain, list(dts)
+            def timed_p(*a, **kw):
+                for taken in orig_p(*a, **kw):
+                    clock[0] += rem.pop(0)
+                    yield taken
+            with monkeypatch.context() as p_patch:
+                p_patch.setattr(eng_p, "_plain", timed_p)
+                g_p = eng_p.step()
+                for _ in range(len(dts) - 1):
+                    next(g_p)
+                assert eng_p._plain_pipelined is history_only and math.isclose(eng_p.token_wall_cost.value, dts[0], rel_tol = 1e-9)
+                clock[0] += pause_s
+                list(g_p)
+                assert eng_p.token_wall_cost.count == expected_count and math.isclose(eng_p.token_wall_cost.value, expected_s, rel_tol = 1e-9)
+        run_plain_pause(True, [0.10, 0.10, 0.0002], 0.50, 0.10, 2)
+        run_plain_pause(True, [0.10, 0.06], 0.02, 0.08, 2)
+        run_plain_pause(False, [0.10, 0.04], 5.0, 0.04, 2)
+    del timed_round, run_plain_pause, eng2
+    gc.collect()
+    # 3) Tree-only reply (_tree_round on fresh engine): proves tree_commit ran and live tree scan skips.
+    with _tree_mode(model, monkeypatch):
+        _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0][:16], SamplingParams())[0], ids[1][:6])
+        eng3, ref3, commits = _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("draft", 4), ("draft", 4), ("draft", 4)))
+        ref3 += _solo(model, ids[0][:16], 24, SamplingParams())
+        attach_scan(eng3.drafter, seed = [1, 2, 3, 8200] + [t for t in ref3 if 2048 <= t < N - 1024] * 2)
+        add_row(eng3, eng3.drafter)
+        assert eng3._rows[0].draft.scan.miss_budget == 0.0 and eng3._rows[0].draft.scan.runs(head) is None
+        for _ in range(4):
+            list(eng3.step())
+            if eng3.token_wall_cost.value is not None:
+                break
+        assert commits and eng3.token_wall_cost.value is not None and eng3.token_wall_cost.value > 0
+        scan3 = eng3._rows[0].draft.scan
+        assert math.isclose(scan3.miss_budget, expected_budget(eng3, first), rel_tol = 1e-9)
+        assert scan3.runs(head) is not None
 
 
 def test_a_drafter_head_built_inside_fast_verify_keeps_low_rows_on_the_lane_kernel():
