@@ -876,13 +876,31 @@ class _SamplingMaskSupport:
 
 def grpo_sampling_mask_support(trainer, sampling_mask):
     """_SamplingMaskSupport for the candidate sets TRL >= 1.18 gets from vLLM >= 0.28 (return_sampling_mask), or None.
-    They are the sampler's own sets, so they also cover what rebuilding from top_k / top_p / min_p cannot: a reference
-    model, reused rollouts, penalties, structured outputs and server mode. UNSLOTH_GRPO_TRUNCATED_SUPPORT=0: full vocabulary."""
+    Only for rollout logprobs normalised over those sets: a vLLM server, structured outputs, or an engine without the
+    untruncated logprobs patch. A colocated engine with the patch returns full-vocabulary logprobs, scored as such.
+    UNSLOTH_GRPO_TRUNCATED_SUPPORT=0: full vocabulary."""
     if sampling_mask is None or not getattr(trainer, "use_vllm", False) or grpo_truncated_support_setting() == "off":
+        return None
+    if grpo_rollout_logprobs_untruncated(trainer):
         return None
     return _SamplingMaskSupport(sampling_mask)
 pass
 RL_REPLACEMENTS["grpo_sampling_mask_support"] = grpo_sampling_mask_support
+
+
+def grpo_rollouts_need_sampling_mask(trainer):
+    """True when vLLM bans tokens before temperature / top_k / top_p (structured outputs, bad words, allowed ids). The
+    untruncated logprobs patch reads the logits after that ban, so they are not full-vocabulary logprobs either: keep
+    vLLM's own processed logprobs and score its candidate sets, if TRL asks for them."""
+    if grpo_truncated_support_setting() == "off" \
+            or not getattr(getattr(trainer, "vllm_generation", None), "return_sampling_mask", False):
+        return False
+    return any(_grpo_rollout_sampling_params(trainer, (
+        "structured_outputs", "guided_decoding", "vllm_structured_outputs_regex", "vllm_guided_decoding_regex",
+        "bad_words", "allowed_token_ids",
+    )).values())
+pass
+RL_REPLACEMENTS["grpo_rollouts_need_sampling_mask"] = grpo_rollouts_need_sampling_mask
 
 
 def _kept_set_chunk_forward(z, chunk_index, support, start = 0):

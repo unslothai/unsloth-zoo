@@ -94,6 +94,31 @@ def test_only_a_vllm_run_that_wants_it_scores_the_mask(monkeypatch):
     assert rr.grpo_sampling_mask_support(_trainer(), mask) is None
 
 
+def test_logprobs_from_before_the_truncation_are_not_scored_over_the_mask(monkeypatch):
+    from unsloth_zoo.vllm_utils import UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS as state
+    monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", raising = False)
+    mask = torch.zeros((1, 2, 3), dtype = torch.long)
+    trainer = _trainer(_unsloth_vllm_untruncated_logprobs = True)
+    monkeypatch.setitem(state, "on", True)
+    monkeypatch.setitem(state, "installed", True)
+    assert rr.grpo_sampling_mask_support(trainer, mask) is None
+    monkeypatch.setitem(state, "on", False)
+    assert rr.grpo_sampling_mask_support(trainer, mask) is not None
+
+
+def test_only_banned_tokens_with_a_returned_mask_need_vllms_own_logprobs(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", raising = False)
+    generation = types.SimpleNamespace(return_sampling_mask = True)
+    regex = types.SimpleNamespace(vllm_structured_outputs_regex = "a", top_k = 20)
+    plain = types.SimpleNamespace(top_k = 20, top_p = 0.9)
+    assert rr.grpo_rollouts_need_sampling_mask(_trainer(args = regex, vllm_generation = generation))
+    assert not rr.grpo_rollouts_need_sampling_mask(_trainer(args = plain, vllm_generation = generation))
+    # No sets from this engine (vLLM < 0.28, fast_inference), or the user wants the full vocabulary.
+    assert not rr.grpo_rollouts_need_sampling_mask(_trainer(args = regex))
+    monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "0")
+    assert not rr.grpo_rollouts_need_sampling_mask(_trainer(args = regex, vllm_generation = generation))
+
+
 class _Model(torch.nn.Module):
     def __init__(self):
         super().__init__()
