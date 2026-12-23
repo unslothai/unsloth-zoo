@@ -34,10 +34,18 @@ _STEP = textwrap.dedent('''
     import transformers.models.gpt_oss.modeling_gpt_oss as M
     from unsloth_zoo.temporary_patches import gpt_oss as G
     import unsloth_zoo.flex_attention as FA
+    # Without a GPU these are missing and the attention patch would not install; CPU eval never calls them.
+    def _unused(*a, **k):
+        raise AssertionError("flex attention is not used by CPU eval")
+    for name in ("flex_attention_with_sink", "flex_attention_with_sink_inference", "flex_attention_add_sinks"):
+        if getattr(FA, name, None) is None:
+            setattr(FA, name, _unused)
     for name in ("is_flex_attention_decoding", "flex_attention_with_sink_decoding"):
         if not hasattr(FA, name):
             setattr(FA, name, None)
     G.patch_GptOssAttention(); G.patch_GptOssModel()
+    for cls in (M.GptOssAttention, M.GptOssModel):
+        assert cls.forward.__module__ == G.__name__, f"{cls.__name__} is not patched"
     c = GptOssConfig(hidden_size = 64, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
                      num_key_value_heads = 2, head_dim = 16, num_local_experts = 4, num_experts_per_tok = 2,
                      vocab_size = 256, max_position_embeddings = 512, sliding_window = 6,
@@ -78,6 +86,9 @@ def test_static_cache_step_reads_nothing_on_the_host_and_matches_the_full_forwar
     script.write_text(_STEP)
     env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", CUDA_VISIBLE_DEVICES = "",
                PYTHONPATH = _ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    # Either can turn the patches off, and CI sets the first.
+    for name in ("UNSLOTH_COMPILE_DISABLE", "UNSLOTH_ENABLE_FLEX_ATTENTION"):
+        env.pop(name, None)
     proc = subprocess.run([sys.executable, str(script)], capture_output = True, text = True, env = env, timeout = 600)
     lines = [l for l in proc.stdout.splitlines() if l.startswith("RESULT ")]
     assert lines, proc.stdout[-3000:] + proc.stderr[-6000:]
