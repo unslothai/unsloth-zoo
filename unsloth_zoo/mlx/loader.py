@@ -8301,6 +8301,20 @@ def _mlx_token_to_int(token):
     return int(token)
 
 
+@contextmanager
+def _closed_reply(stream):
+    """Share the wired limit with loads. An interrupted stream would restore the raise it found once collected, so
+    close it before the raise is undone."""
+    from .generate import shared_wired_limit
+
+    with shared_wired_limit():
+        try:
+            yield stream
+        finally:
+            if hasattr(stream, "close"):
+                stream.close()
+
+
 def _mlx_generate_vlm(self, *args, **kwargs):
     """HF-style VLM generate() shim backed by mlx-vlm stream_generate."""
     from mlx_vlm import stream_generate
@@ -8413,14 +8427,9 @@ def _mlx_generate_vlm(self, *args, **kwargs):
 
     generated_ids = []
     last_generation_tokens = None
-    with inference_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify):
-        for response in stream_generate(
-            self,
-            processor,
-            "",
-            max_tokens=max_tokens,
-            **batch,
-        ):
+    with (inference_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+          _closed_reply(stream_generate(self, processor, "", max_tokens = max_tokens, **batch)) as responses):
+        for response in responses:
             token_id = _mlx_token_to_int(getattr(response, "token", None))
             if token_id is None:
                 continue
@@ -8560,17 +8569,12 @@ def _mlx_generate(self, *args, **kwargs):
     generated_ids = []
     eos_restore_state = _mlx_override_tokenizer_eos_ids(tokenizer, eos_token_id)
     try:
-        with inference_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify):
-            # mlx-lm 0.32 refuses max_tokens=0; the reply is then just the prompt.
-            for response in () if max_tokens == 0 else stream_generate(
-                self,
-                tokenizer,
-                prompt_ids,
-                max_tokens=max_tokens,
-                sampler=sampler,
-                logits_processors=logits_processors,
-                **stream_kwargs,
-            ):
+        # mlx-lm 0.32 refuses max_tokens=0; the reply is then just the prompt.
+        with (inference_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+              _closed_reply(() if max_tokens == 0 else stream_generate(
+                  self, tokenizer, prompt_ids, max_tokens = max_tokens, sampler = sampler,
+                  logits_processors = logits_processors, **stream_kwargs)) as responses):
+            for response in responses:
                 token = getattr(response, "token", None)
                 token_id = _mlx_token_to_int(token)
                 if token_id is None:
@@ -9780,9 +9784,9 @@ def _eval_in_chunks(tree):
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
-    from .generate import wired_load
+    from .generate import shared_wired_limit
 
-    with wired_load():
+    with shared_wired_limit():
         chunk, size = [], 0
         for _, value in tree_flatten(tree):
             if chunk and size + value.nbytes > _EVAL_CHUNK_BYTES:
