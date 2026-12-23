@@ -6336,7 +6336,7 @@ def test_a_prefill_that_drops_unread_features_drafts_as_one_that_keeps_them(qwen
         admit("mostly media", text, dropped = 70)
         for uid, end in (("hit", 50), ("hit past the window", 70)):
             first, _ = draft.admit(model, EngineRow(None, 0, text[:35], uid = "prefix"), mx.array([text[:35]]), prefill_step_size = 16)
-            admit(uid, text[:end], start = 35, prompt_cache = first.cache)
+            admit(uid, text[:end], start = 35, prompt_cache = first.cache, position_ids = mx.broadcast_to(mx.arange(end), (3, 1, end)))
         # Only prompts whose features sit at their tokens' positions serve later ones.
         assert sorted(len(prompt) for _, prompt, *_ in draft._contexts._entries) == [20, 35, 50, 70, 80]
         return seen
