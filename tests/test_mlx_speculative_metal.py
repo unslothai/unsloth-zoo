@@ -3807,6 +3807,25 @@ def test_qwen4_prefill_prepares_queries_and_keys_in_one_kernel_bit_for_bit(monke
     assert not any("_prepare_projected_qkv" in vars(type(layer.self_attn)) for layer in lm.layers if not layer.is_linear)
 
 
+def test_qwen4_prefill_reads_each_gate_weight_once_for_several_rows_bit_for_bit(monkeypatch):
+    from unsloth_zoo.mlx import inference, matmul
+    model, ids = _qwen4_model(linear_num_value_heads = 8)
+    lm, bulk, widths = model.language_model, matmul.bulk_qmv, []
+    monkeypatch.setattr(inference, "_QWEN4_PREFILL_VERDICTS", {})
+    monkeypatch.setattr(matmul, "bulk_qmv", lambda x, w, *a: widths.append(w.shape[0]) or bulk(x, w, *a))
+    stock = (prefilled := functools.partial(_prefilled, lm, ids[0], 40, 58))()
+    with inference.fused_moe_router(model), inference.fused_qwen4_prefill(model):
+        assert _same(stock, prefilled())
+    linear = sum(layer.is_linear for layer in lm.layers)
+    assert widths.count(8) == 2 * linear and widths.count(1) == len(lm.layers)   # not the 18-row chunk
+    assert all(v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "row projection")
+    # mlx-vlm projects a batch of single tokens with another kernel, which the prefill's checks say nothing about.
+    x, layer = mx.random.normal((40, 1, 2048), key = mx.random.key(3)).astype(mx.bfloat16), lm.layers[0]
+    stock = (single := lambda: [*(read := layer.attn_hyper_connection(x)), layer.linear_attn(read[0]), layer.mlp(read[0])])()
+    with inference.fused_moe_router(model), inference.fused_qwen4_prefill(model):
+        assert all(map(_bits, single(), stock)) and widths.count(1) == len(lm.layers)
+
+
 def _prefilled(lm, tokens, *ends, image = False):
     from mlx_vlm.models.cache import make_prompt_cache
     cache = make_prompt_cache(lm)

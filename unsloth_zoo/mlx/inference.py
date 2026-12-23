@@ -3416,6 +3416,35 @@ def _qwen4_verified(key, fused, native, what):
     return reference
 
 
+_QWEN4_ROW_PROJECTIONS = {"_project_gates": "a0071695cd2db47d", "_shared_expert_scale": "ebaed577eec4a7ae"}
+
+
+@functools.cache
+def _projects_rows(function):
+    """Whether `function` is the pinned Qwen4-Exp method that only calls mlx-vlm's `_row_invariant_quantized_projection`."""
+    try:
+        return (function.__globals__ is vars(_loaded_module("mlx_vlm.models.qwen4_exp.language"))
+                and _ast_fingerprint(function) == _QWEN4_ROW_PROJECTIONS.get(function.__name__))
+    except (AttributeError, OSError, TypeError, SyntaxError):
+        return False
+
+
+def _qwen4_row_projection(linear, x):
+    """mlx-vlm's `_row_invariant_quantized_projection` with each weight read once for several rows."""
+    language, bindings = _loaded_module("mlx_vlm.models.qwen4_exp.language"), _QWEN4_PREFILL_BINDINGS[0]
+    native = lambda: language._row_invariant_quantized_projection(linear, x)
+    if (bindings is None or not _bindings_intact(bindings) or x.ndim != 3 or x.shape[1] < 2   # native then calls `linear`
+            or _qwen4_rows(x) < _QWEN4_PREFILL_MIN_ROWS or not isinstance(linear, nn.QuantizedLinear) or "bias" in linear):
+        return native()
+    arrays, group_size, bits, mode, encoding = _read_unrepacked(lambda: _stock_source(linear), lambda: repack.capture_source(linear))[:5]
+    if encoding is not None or arrays[1].dtype != x.dtype or arrays[1].shape[-1] * group_size != x.shape[-1] or not matmul.bulk_qmv_supported(*arrays, group_size, bits, mode):
+        return native()
+    return _qwen4_verified(
+        ("row projection", arrays[0].shape, group_size, bits, x.dtype),
+        lambda: matmul.bulk_qmv(x.reshape(-1, x.shape[-1]), *arrays, group_size, bits).reshape(*x.shape[:-1], -1),
+        native, "row projection")
+
+
 def _qwen4_hc_eligible(language, module):
     norm, group, streams = module.hc_norm, module.hidden_size, module.hc_count
     return (not module.training and type(norm).__call__ is language.Qwen4ExpRMSNorm.__call__ and 1 < streams <= 8
@@ -3426,7 +3455,7 @@ def _qwen4_hc_eligible(language, module):
 def _qwen4_hc_read(module, x, native, pending = None):
     group, streams = module.hidden_size, module.hc_count
     rows = _qwen4_rows(x)
-    if (x.ndim != 3 or rows < _QWEN4_PREFILL_MIN_ROWS or x.dtype not in _HALF
+    if (x.ndim != 3 or x.shape[1] < 2 or rows < _QWEN4_PREFILL_MIN_ROWS or x.dtype not in _HALF
             or x.shape[-1] != group * streams):
         if pending is not None:
             x = _qwen4_hc_write(x, pending[0], pending[1])
@@ -3783,7 +3812,10 @@ def _gdn_prefill_call(module, inputs, mask, cache, native, spec):
         if mixed_qkv.dtype != inputs.dtype:
             return native(module, inputs, mask = mask, cache = cache)
         z = module.in_proj_z(inputs).reshape(B, S, -1, module.head_v_dim)
-        b, a = module._project_gates(inputs) if hasattr(module, "_project_gates") else (module.in_proj_b(inputs), module.in_proj_a(inputs))
+        if _projects_rows(getattr(type(module), "_project_gates", None)) and "_project_gates" not in vars(module):
+            b, a = _qwen4_row_projection(module.in_proj_b, inputs), _qwen4_row_projection(module.in_proj_a, inputs)
+        else:
+            b, a = module._project_gates(inputs) if hasattr(module, "_project_gates") else (module.in_proj_b(inputs), module.in_proj_a(inputs))
     if mixed_qkv.dtype != inputs.dtype:
         return native(module, inputs, mask = mask, cache = cache)
     hk, hv, dk, dv = module.num_k_heads, module.num_v_heads, module.head_k_dim, module.head_v_dim
@@ -11539,6 +11571,8 @@ def _qwen3_5_moe_call(native, base, scaled_shared, top_k_norm):
         shared_y = self.shared_expert(x)
         if gate is not None and shared_scale is None:
             shared_scale = mx.sigmoid(gate)
+        elif shared_scale is None and scaled_shared and _projects_rows(type(self)._shared_expert_scale) and "_shared_expert_scale" not in vars(self):
+            shared_scale = mx.sigmoid(_qwen4_row_projection(self.shared_expert_gate, x))
         elif shared_scale is None:
             shared_scale = self._shared_expert_scale(x) if scaled_shared else mx.sigmoid(self.shared_expert_gate(x))
         if experts is not None and _moe_unsorted_routes(inds.size, num_experts):

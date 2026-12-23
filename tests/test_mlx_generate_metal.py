@@ -4969,6 +4969,21 @@ def test_qmv_rows_prefetch_with_word_offset(monkeypatch, nax_gpu, groups):
     assert matmul.qmv_rows_matches(x, mx.pad(w.flatten(), (1, 0))[1:].reshape(w.shape), s, b, 64, 8, kinds = ("inline",))
 
 
+@metal_only
+@pytest.mark.parametrize("bits, group_size, N, K", [
+    (8, 64, 32, 2048), (4, 32, 12, 512), (4, 64, 3, 512), (2, 128, 1, 1024), (2, 128, 8, 1024), (2, 64, 16, 1536),
+])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_bulk_qmv_gives_each_row_its_gather_qmm_bits(bits, group_size, N, K, dtype):
+    from unsloth_zoo.mlx import matmul
+    x = mx.random.normal((37, K), key = mx.random.key(N)).astype(dtype)
+    w, scales, biases = mx.quantize(mx.random.normal((N, K), key = mx.random.key(K)).astype(dtype), group_size = group_size, bits = bits)
+    assert matmul.bulk_qmv_supported(w, scales, biases, group_size, bits, "affine")
+    stock = mx.gather_qmm(x[:, None, None], w[None], scales[None], biases[None], rhs_indices = mx.zeros((37, 1), mx.int32),
+                          transpose = True, group_size = group_size, bits = bits).reshape(37, N)
+    assert mx.array_equal(matmul.bulk_qmv(x, w, scales, biases, group_size, bits), stock).item()
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])

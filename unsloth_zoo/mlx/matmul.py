@@ -604,6 +604,59 @@ def _qmv_rows_launch(leading, N, dtype, group_size, bits, staged, inline = True)
 
 
 
+# Any number of rows, each with the bits `gather_qmm` gives it alone; a simdgroup reads its weights once for ROWS of them.
+_BULK_QMV_SOURCE = """
+    constexpr int VPT = (FAST && BITS != 2 ? 2 : 1) * get_pack_factor<BITS, 32>(), STRIDE = VPT * BITS / 8;
+    const int M = x_shape[0], K = x_shape[1], KG = K / GS, W = K / 8 * BITS;
+    const int lane = thread_index_in_simdgroup;
+    const int out = thread_position_in_grid.y * OUTS, first = threadgroup_position_in_grid.z * ROWS;
+    const device uint8_t* ws = (const device uint8_t*)w + out * W + lane * STRIDE;
+    float result[ROWS][OUTS] = {};
+    for (int k = 0; k < K; k += 32 * VPT, ws += 32 * STRIDE) {
+        float xs[ROWS][VPT], sum[ROWS];
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < ROWS; ++t)
+            sum[t] = load_vector<T, float, VPT, BITS>(x + min(first + t, M - 1) * K + k + lane * VPT, xs[t]);
+        const int g = out * KG + lane / (GS / VPT) + k / GS;
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < OUTS; ++r) {
+            const float s = scales[g + r * KG], b = biases[g + r * KG];
+            _Pragma("clang loop unroll(full)")
+            for (int t = 0; t < ROWS; ++t) result[t][r] += qdot<float, VPT, BITS>(ws + r * W, xs[t], s, b, sum[t]);
+        }
+    }
+    for (int t = 0; t < ROWS; ++t) for (int r = 0; r < OUTS; ++r) {
+        const float v = simd_sum(result[t][r]);
+        if (lane == 0 && first + t < M) y[(first + t) * w_shape[0] + out + r] = T(v);
+    }
+"""
+_BULK_QMV_ROWS = 4
+
+
+@functools.cache
+def _bulk_qmv_kernel():
+    header = nax._mlx_kernel_header("quantized.h", "qmv_fast_impl")
+    return header and mx.fast.metal_kernel(name = "unsloth_bulk_qmv", input_names = ["x", "w", "scales", "biases"],
+                                           output_names = ["y"], header = header, source = _BULK_QMV_SOURCE)
+
+
+def bulk_qmv_supported(w, scales, biases, group_size, bits, mode):
+    return (mode == "affine" and bits in (2, 4, 8) and group_size in _QMV_ROWS_GROUP_SIZES and biases is not None
+            and (w.shape[0] % 4 == 0 or w.shape[0] < 4) and scales.shape[1] * group_size % 512 == 0
+            and scales.dtype == biases.dtype and bool(_bulk_qmv_kernel()))
+
+
+def bulk_qmv(x, w, scales, biases, group_size, bits):
+    """`gather_qmm` of each row of x against w."""
+    M, N = x.shape[0], w.shape[0]
+    outs = 4 if N % 4 == 0 else N
+    return _bulk_qmv_kernel()(
+        inputs = [x, w, scales, biases],
+        template = [("T", x.dtype), ("GS", group_size), ("BITS", bits), ("ROWS", _BULK_QMV_ROWS), ("OUTS", outs), ("FAST", N % 8 == 0)],
+        grid = (32, N // outs, -(-M // _BULK_QMV_ROWS)), threadgroup = (32, min(8, N // outs), 1),
+        output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
+
+
 _FP_QMV_ROWS = """
 template <typename T, int GS, int BITS, int TILE, bool CONTIGUOUS>
 METAL_FUNC void fp_qmv_rows(
