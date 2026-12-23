@@ -3185,3 +3185,12 @@ def test_attention_copies_compete_with_plain_steps_once_trees_lose(monkeypatch):
     assert engine._tree_plan(plan, [row.state]).rows == (RowPlan("copy", 7),)
     row.state.copy_available = 0
     assert engine._tree_plan(plan, [row.state]).kind == "plain"
+
+
+def test_a_copyable_tree_rate_skips_rounds_before_the_first_price():
+    budget = SizedTreeBudget({3: 1.0, 8: 1.3}, plain_prior=0.048, compare_chain=True)
+    for first_use in (True, False, False, False, False):
+        budget.observe(8, set(range(1, 6)), 0.070, first_use)
+        budget.observe_copyable(8, 6)
+    assert budget._copyable[0].count == 4
+    assert budget._rate(copyable=True) == pytest.approx(6 / 0.070)

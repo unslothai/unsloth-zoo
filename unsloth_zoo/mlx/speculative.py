@@ -1735,6 +1735,8 @@ class SizedTreeBudget:
         return emitted.value / spent.value if emitted.count >= (self.PROBE_SAMPLES if copyable else self.RATE_ROUNDS) else None
 
     def observe_copyable(self, rows: int, emitted: int) -> None:
+        if not self._spent.count:   # until a round is priced, costs are relative work, not seconds
+            return
         for ema, sample in zip(self._copyable, (emitted, self._cost(rows))):
             ema.update(sample, self.RATE_ALPHA)
 
