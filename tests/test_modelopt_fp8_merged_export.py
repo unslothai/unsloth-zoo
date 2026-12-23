@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 
 import pytest
 import torch
@@ -77,24 +78,47 @@ def _checkpoint(root, spec, standalone, kv_on_parent):
     return packed, decoded, decoded_dir
 
 
-@pytest.mark.parametrize("in_place", [False, True])
-@pytest.mark.parametrize("standalone, kv_on_parent", [(True, False), (True, True), (False, False)])
-def test_only_16bit_weights_are_left(standalone, kv_on_parent, in_place, tmp_path, monkeypatch):
+def _lora_on(spec, packed, decoded_dir, monkeypatch):
     from transformers import AutoModelForCausalLM
 
-    spec = H.make_spec("llama")
-    packed, decoded, decoded_dir = _checkpoint(str(tmp_path), spec, standalone, kv_on_parent)
     model = AutoModelForCausalLM.from_pretrained(decoded_dir, torch_dtype = torch.bfloat16)
     model.config._name_or_path = packed
-    peft = H.attach_lora(model, spec, "attn_only")
-    adapted = H.extract_adapted(peft)
     # Unsloth teaches this check about ModelOpt when it loads such a checkpoint.
     status = saving_utils.check_model_quantization_status
     monkeypatch.setattr(
         saving_utils, "check_model_quantization_status",
         lambda name, *a, **k: (True, "fp8") if str(name) == packed else status(name, *a, **k),
     )
+    return H.attach_lora(model, spec, "attn_only")
+
+
+def test_refused_in_place_merge_keeps_the_format_marker(tmp_path, monkeypatch):
+    spec = H.make_spec("llama")
+    packed, _, decoded_dir = _checkpoint(str(tmp_path), spec, True, False)
+    peft = _lora_on(spec, packed, decoded_dir, monkeypatch)
+    before = H.read_safetensors_dir(packed)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("not enough disk")
+    monkeypatch.setattr(saving_utils, "_check_disk_for_dequantized_export", refuse)
+    with pytest.raises(RuntimeError, match = "not enough disk"):
+        H.run_merge(peft, packed, packed, save_dtype = torch.bfloat16)
+    after = H.read_safetensors_dir(packed)
+    assert {k: v.dtype for k, v in after.items()} == {k: v.dtype for k, v in before.items()}
+    assert os.path.exists(os.path.join(packed, "hf_quant_config.json"))
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize("standalone, kv_on_parent", [(True, False), (True, True), (False, False)])
+def test_only_16bit_weights_are_left(standalone, kv_on_parent, in_place, tmp_path, monkeypatch):
+    spec = H.make_spec("llama")
+    packed, decoded, decoded_dir = _checkpoint(str(tmp_path), spec, standalone, kv_on_parent)
+    peft = _lora_on(spec, packed, decoded_dir, monkeypatch)
+    adapted = H.extract_adapted(peft)
     out = packed if in_place else str(tmp_path / "out")
+    if not in_place:  # an earlier copy of the quantized checkpoint
+        os.makedirs(out)
+        shutil.copy(os.path.join(packed, "hf_quant_config.json"), out)
     H.run_merge(peft, packed, out, save_dtype = torch.bfloat16)
     assert set(H.read_safetensors_dir(out)) == set(decoded)
     with open(os.path.join(out, "model.safetensors.index.json")) as f:

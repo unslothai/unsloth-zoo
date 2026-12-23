@@ -4128,8 +4128,6 @@ def _remove_quantization_config(config_path: Path):
                 if _strip_quantization_config(value):
                     removed = True
         return removed
-    # NVIDIA ModelOpt's own file, left by a checkpoint in the same folder, would make the 16-bit weights load as FP8 / NVFP4.
-    (config_path.parent / "hf_quant_config.json").unlink(missing_ok = True)
     if not _strip_quantization_config(config):
         return
     with open(config_path, "w", encoding = "utf-8") as f:
@@ -7282,6 +7280,10 @@ def merge_and_overwrite_lora(
                 except FileNotFoundError:
                     pass
     pass
+
+    if save_method == "merged_16bit":
+        # ModelOpt's marker would make the 16-bit weights load as FP8 / NVFP4. Kept until they are written: a refused in-place merge still needs it.
+        (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok = True)
 
     # A copied index still carries the 16-bit base's total_size.
     if upcast_to_float32 and not regenerate_index:
