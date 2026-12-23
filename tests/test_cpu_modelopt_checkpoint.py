@@ -227,3 +227,59 @@ def test_an_fp8_layer_the_model_does_not_use_is_no_error(tmp_path):
     extra, _ = _pack_fp8(torch.randn(64, 64), "tensor")
     save_file({**load_file(path), **{f"model.layers.9.mlp.up_proj.{k}": v for k, v in extra.items()}}, path, metadata = {"format": "pt"})
     AutoModelForCausalLM.from_pretrained(str(tmp_path), torch_dtype = torch.float32)
+
+
+def test_overlapping_loads_decode_until_the_last_one_ends(tmp_path):
+    from transformers import modeling_utils
+
+    from unsloth_zoo.cpu.modelopt import _DecodedFile, decode_modelopt_weights
+
+    decoded = _checkpoint(tmp_path / "fp8")
+    _model(False).save_pretrained(str(tmp_path / "plain"))
+    shard, key = str(tmp_path / "fp8" / _SHARDS[0]), "model.layers.0.mlp.up_proj.weight"
+    original = modeling_utils.safe_open
+    first, second = decode_modelopt_weights(), decode_modelopt_weights()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    with modeling_utils.safe_open(shard, framework = "pt") as f:
+        torch.testing.assert_close(f.get_tensor(key), decoded[key], rtol = 1e-6, atol = 0)
+    # A checkpoint of another format, loaded by another thread meanwhile, gets the real file.
+    with modeling_utils.safe_open(str(tmp_path / "plain" / "model.safetensors"), framework = "pt") as f:
+        assert not isinstance(f, _DecodedFile)
+    second.__exit__(None, None, None)
+    assert modeling_utils.safe_open is original
+
+
+@pytest.mark.parametrize("case, stops", [
+    ("scale_of_one", False), ("scale_beside_a_dense_weight", False), ("unused_fp8_namesake", False), ("unscaled", True),
+])
+def test_the_guard_only_stops_wrong_weights(case, stops, tmp_path):
+    from transformers import AutoModelForCausalLM
+
+    from unsloth_zoo.cpu.runtime import apply_cpu_security_patches
+
+    model = _model(False)
+    apply_cpu_security_patches()
+    model.save_pretrained(str(tmp_path))
+    path, base = str(tmp_path / "model.safetensors"), "model.layers.0.mlp.up_proj"
+    tensors = load_file(path)
+    tensors[base + ".weight_scale"] = torch.tensor(1.0 if case == "scale_of_one" else 0.1)
+    if case in ("scale_of_one", "unscaled"):
+        tensors[base + ".weight"] = tensors[base + ".weight"].to(torch.float8_e4m3fn)
+    if case == "unused_fp8_namesake":
+        tensors.update({f"mtp.{base}.{k}": v for k, v in _pack_fp8(torch.randn(16, 16), "tensor")[0].items()})
+    save_file(tensors, path, metadata = {"format": "pt"})
+    if stops:
+        with pytest.raises(RuntimeError, match = "without their scales"):
+            AutoModelForCausalLM.from_pretrained(str(tmp_path), torch_dtype = torch.float32)
+    else:
+        AutoModelForCausalLM.from_pretrained(str(tmp_path), torch_dtype = torch.float32)
+
+
+def test_a_scale_beside_a_dense_weight_is_ignored(load, tmp_path):
+    decoded = _checkpoint(tmp_path / "in")
+    path = next(p for p in glob.glob(str(tmp_path / "in" / "*.safetensors")) if "model.norm.weight" in load_file(p))
+    save_file({**load_file(path), "model.norm.weight_scale": torch.tensor(2.0)}, path, metadata = {"format": "pt"})
+    model = load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32)
+    assert torch.equal(model.model.norm.weight, decoded["model.norm.weight"])

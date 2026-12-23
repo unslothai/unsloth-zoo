@@ -31,6 +31,13 @@ def _tails(name):
     return {".".join(parts[i:]) for i in range(len(parts) - 1)}
 
 
+def _all_ones(file, key):
+    from safetensors import safe_open
+
+    with safe_open(file, framework = "pt", device = "cpu") as f:
+        return bool((f.get_tensor(key).float() == 1).all())
+
+
 def _unscaled_fp8_weight(unexpected, checkpoint_files):
     """A stored FP8 weight that was loaded while its scale was not, or None."""
     unexpected = set(unexpected or ())
@@ -39,17 +46,22 @@ def _unscaled_fp8_weight(unexpected, checkpoint_files):
     bases = {base for base in bases if base + ".weight" not in unexpected}
     if not bases:
         return None
+    stored = {}
     for file in checkpoint_files or ():
-        if not str(file).endswith(".safetensors"):
+        if str(file).endswith(".safetensors"):
+            with open(file, "rb") as f:
+                header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
+            stored.update({key: (file, info.get("dtype")) for key, info in header.items()})
+    # The model may name a weight with another prefix than the checkpoint; a name the checkpoint has is taken as is.
+    renamed = {base for base in bases if base + ".weight" not in stored}
+    for key, (_, dtype) in stored.items():
+        if not key.endswith(".weight") or not str(dtype).startswith("F8_") or key in unexpected:
             continue
-        with open(file, "rb") as f:
-            header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
-        for key, info in header.items():
-            if key.endswith(".weight") and str(info.get("dtype", "")).startswith("F8_"):
-                base = key[: -len(".weight")]
-                # The model may name it with another prefix than the checkpoint.
-                if base in bases or any(base in _tails(b) or b in _tails(base) for b in bases):
-                    return key
+        base = key[: -len(".weight")]
+        if base in bases or any(base in _tails(b) or b in _tails(base) for b in renamed):
+            scale = next((base + s for s in _SCALES if base + s in stored), None)
+            if scale is None or not _all_ones(stored[scale][0], scale):
+                return key
     return None
 
 
@@ -94,7 +106,6 @@ def patch_unscaled_fp8_guard():
         patched = staticmethod(_load_pretrained_model)
     _load_pretrained_model._unsloth_fp8_guard = True
     PreTrainedModel._load_pretrained_model = patched
-pass
 
 
 TEMPORARY_PATCHES.append(patch_unscaled_fp8_guard)

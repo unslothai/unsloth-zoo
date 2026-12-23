@@ -34,6 +34,7 @@ _COMPANIONS = (".weight_scale_2", ".weight_scale", ".input_scale", ".output_scal
 # KV cache scales sit on the projection or on the attention module; no 16-bit model has them.
 _KV_CACHE_SCALE = re.compile(r"\.[qkv]_scale$")
 _LOCK = threading.RLock()
+_ACTIVE = {"loads": 0, "restore": None}
 
 
 def _as_dict(quant):
@@ -54,15 +55,17 @@ def modelopt_format(model_name, config = None, **hub_kwargs):
         if config is None or isinstance(config, (str, os.PathLike)):
             from transformers import PretrainedConfig
             config, _ = PretrainedConfig.get_config_dict(config or model_name, **hub_kwargs)
-        elif not isinstance(config, dict):
+        commit = config.get("_commit_hash") if isinstance(config, dict) else getattr(config, "_commit_hash", None)
+        if not isinstance(config, dict):
             config = config.to_dict()
         for holder in (config, _as_dict(config.get("text_config"))):
             quant = _as_dict(holder.get("quantization_config"))
             if quant:
                 return _algo(quant) if str(quant.get("quant_method", "")).lower() == "modelopt" else None
         from transformers.utils import cached_file
+        # With the commit known, a repo without this file is asked only once: the cache remembers it.
         path = cached_file(
-            model_name, "hf_quant_config.json", _raise_exceptions_for_missing_entries = False,
+            model_name, "hf_quant_config.json", _commit_hash = commit, _raise_exceptions_for_missing_entries = False,
             _raise_exceptions_for_connection_errors = False, _raise_exceptions_for_gated_repo = False, **hub_kwargs,
         )
         if path is None:
@@ -134,12 +137,14 @@ class _Folder:
         with _LOCK:
             if file not in self.files:
                 self.files[file] = self.opener(file, framework = "pt", device = "cpu")
-            return self.files[file].get_tensor(key)
+            handle = self.files[file]
+        return handle.get_tensor(key)
 
     def is_stored(self, key):
         """Whether `key` is a weight stored as codes."""
         return key.endswith(".weight") and (
-            str(self.dtype(key)).startswith("F8_") or key + "_scale" in self.tensors
+            str(self.dtype(key)).startswith("F8_")
+            or key + "_scale" in self.tensors and self.dtype(key) not in ("BF16", "F16", "F32", "F64")
         )
 
     def is_companion(self, key):
@@ -210,39 +215,55 @@ class _DecodedFile:
         return self._folder.decode(key) if self._folder.is_stored(key) else self._handle.get_tensor(key)
 
 
-@contextlib.contextmanager
-def decode_modelopt_weights():
-    """While active, transformers reads the stored weights of a safetensors checkpoint as float32."""
+def _install():
     from transformers import modeling_utils
 
     original, folders = modeling_utils.safe_open, {}
     original_shards = modeling_utils.get_checkpoint_shard_files
 
     def folder_of(filename):
+        """None for a checkpoint of another format, which another thread may load at the same time."""
         path = os.path.dirname(os.path.abspath(os.fspath(filename)))
         with _LOCK:
             if path not in folders:
-                folders[path] = _Folder(path, original)
+                folders[path] = _Folder(path, original) if modelopt_format(path) is not None else None
             return folders[path]
 
     def safe_open(filename, *args, **kwargs):
-        return _DecodedFile(original(filename, *args, **kwargs), folder_of(filename))
+        handle, folder = original(filename, *args, **kwargs), folder_of(filename)
+        return handle if folder is None else _DecodedFile(handle, folder)
 
     def get_checkpoint_shard_files(*args, **kwargs):
         # transformers 4 takes the key names of a sharded checkpoint from its index: hide the scales there too.
         files, metadata = original_shards(*args, **kwargs)
-        if files and str(files[0]).endswith(".safetensors"):
-            folder = folder_of(files[0])
+        folder = folder_of(files[0]) if files and str(files[0]).endswith(".safetensors") else None
+        if folder is not None:
             metadata["all_checkpoint_keys"] = [
                 key for key in metadata["all_checkpoint_keys"] if key not in folder.tensors or not folder.is_companion(key)
             ]
         return files, metadata
 
+    def restore():
+        modeling_utils.safe_open = original
+        modeling_utils.get_checkpoint_shard_files = original_shards
+
     modeling_utils.safe_open = safe_open
     modeling_utils.get_checkpoint_shard_files = get_checkpoint_shard_files
+    return restore
+
+
+@contextlib.contextmanager
+def decode_modelopt_weights():
+    """While active, transformers reads the stored weights of ModelOpt safetensors checkpoints as float32.
+    Process wide, since transformers opens shards in worker threads; the last of several overlapping loads restores."""
+    with _LOCK:
+        if not _ACTIVE["loads"]:
+            _ACTIVE["restore"] = _install()
+        _ACTIVE["loads"] += 1
     try:
         yield
     finally:
-        modeling_utils.safe_open = original
-        modeling_utils.get_checkpoint_shard_files = original_shards
-        folders.clear()
+        with _LOCK:
+            _ACTIVE["loads"] -= 1
+            if not _ACTIVE["loads"]:
+                _ACTIVE.pop("restore")()
