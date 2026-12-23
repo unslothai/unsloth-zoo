@@ -2593,8 +2593,17 @@ def split_verify_kernel():
 @pytest.mark.parametrize("D,H,HKV", [(64, 16, 4), (128, 32, 2), (256, 16, 2)])
 def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_kernel, dtype, D, H, HKV):
     if D == 128 and dtype == mx.bfloat16:
+        from unittest.mock import patch
+
         from unsloth_zoo.mlx import attention
-        attention.probe_split_tree_attention()
+        with patch.object(attention, "split_verify_attention", wraps=split_verify_kernel) as fused:
+            attention.probe_split_tree_attention()
+            attention.probe_wide_split_tree_attention()
+        assert [call.args[0].shape[2] for call in fused.call_args_list] == [8, 8, 16, 16]
+        for wrong in (mx.bfloat16, mx.float16):
+            off = lambda q, *args, **kwargs: split_verify_kernel(q, *args, **kwargs) + (q.dtype == wrong)
+            with patch.object(attention, "split_verify_attention", off), pytest.raises(AssertionError):
+                attention.probe_wide_split_tree_attention()
     split = split_verify_kernel
     scale = D ** -0.5
     cases = ((2, 65, 64, False, False), (4, 67, 64, True, True), (8, 71, 64, False, False),
@@ -2610,6 +2619,41 @@ def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_ker
         sinks = _split_rn((H,), seed + 3, dtype) if use_sinks else None
         got = split(q, k, v, scale, window_size=W, sinks=sinks)
         _assert_no_worse_than_stock(got, q, k, v, scale, window_size=W, sinks=sinks, rows=(0, T - 1))
+
+
+@pytest.mark.skipif(not nax.nax_available(), reason="needs NAX")
+@pytest.mark.parametrize("B,HKV,T,S", [(1, 2, 16, 2063), (1, 8, 13, 2077), (2, 4, 9, 2049)])
+def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
+    from unsloth_zoo.mlx import attention
+
+    monkeypatch.setitem(attention._SPLIT_TREE_PROBES, ":nax", True)
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
+    q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
+    k, v = k[:, :, :S], v[:, :, :S]
+    mask = mx.random.uniform(shape=(T, S), key=mx.random.key(T)) < 0.5
+    mask[3], mask[5] = False, mx.arange(S) >= S - 5
+    got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
+    with mx.stream(mx.cpu):
+        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask)
+    kept = mx.array([i for i in range(T) if i != 3])
+    assert mx.allclose(got[:, :, kept], want[:, :, kept], atol=0.002, rtol=0.012).item()
+    assert mx.all(got[:, :, 3] == 0).item()
+
+
+@pytest.mark.parametrize("cell, taken", [
+    ({}, True), ({"T": 7}, False), ({"S": 2047}, False), ({"D": 64}, False), ({"dtype": mx.float16}, False),
+    ({"probe": False}, False), ({"on": False}, False),
+])
+def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, cell, taken):
+    from unsloth_zoo.mlx import attention
+
+    c = {"T": 8, "S": 2048, "D": 128, "dtype": mx.bfloat16, "probe": True, "on": True, **cell}
+    monkeypatch.setattr(attention.nax, "nax_available", lambda: c["on"])
+    monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": c["probe"]})
+    monkeypatch.setattr(attention, "_split_tree_nax", lambda *args: "nax")
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
+    q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
+    assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
 
 
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):

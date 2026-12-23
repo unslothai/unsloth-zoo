@@ -3790,6 +3790,103 @@ _SPLIT_VERIFY_REDUCE_SOURCE = r"""
   }
 """
 
+# A simdgroup keeps 16 query rows in registers and its matmuls read keys and values from the cache. Probabilities are half:
+# rounding them to bfloat raises the output error by up to half.
+_SPLIT_TREE_NAX_SOURCE = r"""
+  using namespace mlx::steel;
+  using namespace mpp::tensor_ops;
+  constexpr int BK = 32, BQ = 16;
+  constexpr float NONE = -metal::numeric_limits<float>::max();
+  const int H = q_shape[1], qL = q_shape[2], kL = k_shape[2], gqa = H / k_shape[1];
+  const int n_rows = gqa * qL, row_blocks = (n_rows + BQ - 1) / BQ;
+  const int index = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
+  const int split = index / row_blocks, row0 = BQ * (index % row_blocks);
+  if (split >= blocks) return;
+  const int kv_head = threadgroup_position_in_grid.y, batch = threadgroup_position_in_grid.z;
+
+  constexpr auto score_desc = matmul2d_descriptor(BQ, BK, D, false, true, true, matmul2d_descriptor::mode::multiply);
+  constexpr auto value_desc = matmul2d_descriptor(BQ, D, BK, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<score_desc, execution_simdgroup> score_op;
+  matmul2d<value_desc, execution_simdgroup> value_op;
+  auto rows_of = [&](const device T* a, int64_t stride, int from) {
+    return tensor((device T*)a + from * stride, extents<int, D, BK>(), array<int, 2>{1, int(stride)});
+  };
+  const device T* K = k + batch * k_strides[0] + kv_head * k_strides[1];
+  const device T* V = v + batch * v_strides[0] + kv_head * v_strides[1];
+  auto keys = rows_of(K, k_strides[2], 0);
+  auto Q = score_op.template get_left_input_cooperative_tensor<T, T, float>();
+  auto S = score_op.template get_destination_cooperative_tensor<decltype(Q), decltype(keys), float>();
+  auto P = value_op.template get_left_input_cooperative_tensor<half, T, float>();
+  auto O = value_op.template get_destination_cooperative_tensor<decltype(P), decltype(keys), float>();
+
+  const device T* q_head = q + batch * q_strides[0] + kv_head * gqa * q_strides[1];
+  STEEL_PRAGMA_UNROLL
+  for (ushort e = 0; e < Q.get_capacity(); e++) {
+    const auto at = Q.get_multidimensional_index(e);
+    const int row = row0 + at[1];
+    Q[e] = row < n_rows ? q_head[(row / qL) * q_strides[1] + (row % qL) * q_strides[2] + at[0] * q_strides[3]] : T(0);
+  }
+  STEEL_PRAGMA_UNROLL
+  for (ushort e = 0; e < O.get_capacity(); e++) O[e] = 0;
+
+  const short2 coord = BaseNAXFrag::get_coord();
+  const int rows[2] = {row0 + coord.y, row0 + coord.y + 8};
+  const float scale2 = scale * M_LOG2E_F;
+  float2 max_score = NONE, sum_score = 0;
+  const int end = min((split + 1) * split_blocks * BK, kL);
+  for (int from = split * split_blocks * BK; from < end; from += BK) {
+    // The last block starts early and masks the columns the one before it took.
+    const int at = min(from, kL - BK);
+    auto ks = rows_of(K, k_strides[2], at);
+    score_op.run(Q, ks, S);
+    NAXTile<float, 1, BK / 16> s;
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < BK / 16; t++) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < 2; r++) {
+        const int column = at + 16 * t + coord.x;
+        const bool4 seen = rows[r] < n_rows
+            ? bool4(*(const device packed_uchar4*)(tree_mask + int64_t(rows[r] % qL) * kL + column)) : bool4(false);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++)
+          s.frag_at(0, t)[4 * r + j] = seen[j] && column + j >= from ? S[8 * t + 4 * r + j] * scale2 : NONE;
+      }
+    }
+    float2 new_max = max_score, part = 0;
+    s.template row_reduce<MaxOp>(new_max);
+    s.template row_bin_op<ExpSubOp>(new_max);
+    s.template row_reduce<SumOp>(part);
+    const float2 factor = fast::exp2(max_score - new_max);
+    sum_score = sum_score * factor + part;
+    max_score = new_max;
+    if (simd_any(any(factor != 1.0f))) {
+      STEEL_PRAGMA_UNROLL
+      for (ushort e = 0; e < O.get_capacity(); e++) O[e] *= factor[int(O.get_multidimensional_index(e)[1]) != coord.y];
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short e = 0; e < BK / 2; e++) P[e] = half(s.frag_at(0, e / 8)[e % 8]);
+    auto vs = rows_of(V, v_strides[2], at);
+    value_op.run(P, vs, O);
+  }
+
+  // Empty rows return zero.
+  const int64_t first = (int64_t(batch) * H + kv_head * gqa) * qL;
+  STEEL_PRAGMA_UNROLL
+  for (short r = 0; r < 2; r++) {
+    if (coord.x == 0 && rows[r] < n_rows) {
+      const int64_t idx = (first + rows[r]) * blocks + split;
+      sums[idx] = max_score[r] == NONE ? 0 : sum_score[r];
+      maxs[idx] = max_score[r] * M_LN2_F;
+    }
+  }
+  STEEL_PRAGMA_UNROLL
+  for (ushort e = 0; e < O.get_capacity(); e++) {
+    const auto at = O.get_multidimensional_index(e);
+    if (row0 + int(at[1]) < n_rows)
+      partials[((first + row0 + at[1]) * blocks + split) * D + at[0]] = max_score[int(at[1]) != coord.y] == NONE ? 0 : O[e];
+  }
+"""
+
 # Trust boundary: the tag holds only while writes go through bound methods; unbound mx.array calls and NumPy buffer writes are out of scope.
 class _VerifyWindowMask(mx.array):
     def __init__(self, arr, window, offset, rows):
@@ -3853,6 +3950,26 @@ def _split_verify_kernels(masked = False):
     )
 
 
+# Measured on NAX: fewer rows or keys, other head widths and FP16 (1.5 times the error) do better on the Steel kernel.
+_SPLIT_TREE_NAX_MIN_ROWS, _SPLIT_TREE_NAX_MIN_KEYS, _SPLIT_TREE_NAX_HEAD_DIM = 8, 2048, 128
+_SPLIT_TREE_NAX_BLOCKS, _SPLIT_TREE_NAX_SIMDGROUPS = 8, 8
+SPLIT_TREE_NAX_PROBE_KEY = "split_tree_nax:" + hashlib.sha256(
+    (_SPLIT_TREE_NAX_SOURCE + _SPLIT_VERIFY_REDUCE_SOURCE).encode()).hexdigest()[:12]
+
+
+@functools.cache
+def _split_tree_nax_kernel():
+    from .nax import _mlx_kernel_header
+
+    header = _mlx_kernel_header("steel/attn/kernels/steel_attention_nax.h", "attention_nax")
+    return header and mx.fast.metal_kernel(
+        name = "unsloth_split_tree_attention_nax",
+        input_names = ["q", "k", "v", "scale", "split_blocks", "blocks", "tree_mask"],
+        output_names = ["partials", "sums", "maxs"], header = header, source = _SPLIT_TREE_NAX_SOURCE,
+        ensure_row_contiguous = False,
+    )
+
+
 _SPLIT_VERIFY_PROBE = None
 _SPLIT_VERIFY_PROBE_LOCK = Lock()
 
@@ -3875,31 +3992,53 @@ def split_verify_attention_ready():
     return _SPLIT_VERIFY_PROBE
 
 
-_SPLIT_TREE_PROBE = None
+_SPLIT_TREE_PROBES = {}
 
 
-def split_tree_attention_ready():
-    global _SPLIT_TREE_PROBE
+def split_tree_attention_ready(rows = 8):
     if (os.environ.get("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", "1") == "0"
             or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1)
             or not split_verify_attention_available() or not split_verify_attention_ready()):
         return False
-    if _SPLIT_TREE_PROBE is None:
+    key, probe = (":tree", "probe_split_tree_attention") if rows <= 8 else (":tree16", "probe_wide_split_tree_attention")
+    if key not in _SPLIT_TREE_PROBES:
         with _SPLIT_VERIFY_PROBE_LOCK:
-            if _SPLIT_TREE_PROBE is None:
-                _SPLIT_TREE_PROBE = nax.kernel_probe_passed(
-                    SPLIT_VERIFY_PROBE_KEY + ":tree", __name__, "probe_split_tree_attention", lambda: True,
-                )
-    return _SPLIT_TREE_PROBE
+            if key not in _SPLIT_TREE_PROBES:
+                _SPLIT_TREE_PROBES[key] = nax.kernel_probe_passed(SPLIT_VERIFY_PROBE_KEY + key, __name__, probe, lambda: True)
+                if nax.nax_available() and ":nax" not in _SPLIT_TREE_PROBES:
+                    _SPLIT_TREE_PROBES[":nax"] = nax.kernel_probe_passed(
+                        SPLIT_TREE_NAX_PROBE_KEY, __name__, "probe_split_tree_nax", lambda: _split_tree_nax_kernel() is not None)
+    return _SPLIT_TREE_PROBES[key]
 
 
-def probe_split_tree_attention():
+def _split_tree_nax_serves(queries, keys):
+    return (queries.dtype == mx.bfloat16 and keys.shape[-1] == _SPLIT_TREE_NAX_HEAD_DIM
+            and queries.shape[2] >= _SPLIT_TREE_NAX_MIN_ROWS and keys.shape[2] >= _SPLIT_TREE_NAX_MIN_KEYS
+            and _SPLIT_TREE_PROBES.get(":nax", False) and nax.nax_available())
+
+
+def probe_wide_split_tree_attention():
+    probe_split_tree_attention(_SPLIT_VERIFY_MAX_ROWS)
+
+
+def probe_split_tree_nax():
+    for rows, length in ((8, 2055), (16, 2080)):
+        q, k, v = [mx.random.normal(shape, key = key).astype(mx.bfloat16)
+                   for shape, key in zip(((1, 32, rows, 128), *[(1, 2, length, 128)] * 2), mx.random.split(mx.random.key(rows), 3))]
+        mask = mx.arange(length)[None] <= mx.arange(rows)[:, None] + length - rows
+        got = _split_tree_nax(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
+        with mx.stream(mx.cpu):
+            ref = _NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale = 128 ** -0.5, mask = mask)
+        assert mx.allclose(got, ref, atol = 0.002, rtol = 0.012).item(), rows
+
+
+def probe_split_tree_attention(rows = 8):
     for dtype in (mx.bfloat16, mx.float16):
-        shapes = ((1, 32, 8, 128), (1, 2, 279, 128), (1, 2, 279, 128))
+        shapes = ((1, 32, rows, 128), (1, 2, 271 + rows, 128), (1, 2, 271 + rows, 128))
         q, k, v = [mx.random.normal(shape, key = key).astype(dtype)
                    for shape, key in zip(shapes, mx.random.split(mx.random.key(99), 3))]
-        prefix = mx.arange(271)[None] > mx.arange(8)[:, None] + 235
-        mask = mx.concatenate([prefix, mx.eye(8, dtype = mx.bool_) | (mx.arange(8)[None] == 0)], axis = -1)
+        prefix = mx.arange(271)[None] > mx.arange(rows)[:, None] + 235
+        mask = mx.concatenate([prefix, mx.eye(rows, dtype = mx.bool_) | (mx.arange(rows)[None] == 0)], axis = -1)
         scale = 128 ** -0.5
         got = split_verify_attention(q, k, v, scale, mask = mask)
         with mx.stream(mx.cpu):
@@ -3956,11 +4095,44 @@ def _split_verify_tiles(q_shape, k_shape, window_size):
     return min_k, bk, wm, row_blocks, split_blocks, blocks
 
 
+def _split_verify_reduce(outputs, queries, sinks, blocks):
+    B, H, qL, D = queries.shape
+    return _split_verify_kernels()[1](
+        inputs = [*outputs, outputs[0] if sinks is None else sinks.astype(mx.float32), blocks],
+        template = [("T", queries.dtype), ("D", D), ("HAS_SINKS", sinks is not None)],
+        grid = (qL * 32, H, B), threadgroup = (32, 1, 1),
+        output_shapes = [(B, H, qL, D)], output_dtypes = [queries.dtype],
+    )[0]
+
+
+def _split_tree_nax(queries, keys, values, scale, mask):
+    B, H, qL, D = queries.shape
+    HKV, kL = keys.shape[1:3]
+    row_blocks, key_blocks = -(-(H // HKV * qL) // 16), -(-kL // 32)
+    split_blocks = -(-key_blocks // min(_SPLIT_TREE_NAX_BLOCKS, key_blocks))
+    blocks = -(-key_blocks // split_blocks)
+    threads, cells = 32 * _SPLIT_TREE_NAX_SIMDGROUPS, B * H * qL * blocks
+    outputs = _split_tree_nax_kernel()(
+        inputs = [queries, keys, values, float(scale), split_blocks, blocks, mx.contiguous(mask)],
+        template = [("T", queries.dtype), ("D", D)],
+        grid = (-(-row_blocks * blocks // _SPLIT_TREE_NAX_SIMDGROUPS) * threads, HKV, B), threadgroup = (threads, 1, 1),
+        output_shapes = [(cells * D,), (cells,), (cells,)], output_dtypes = [mx.float32] * 3,
+    )
+    return _split_verify_reduce(outputs, queries, None, blocks)
+
+
+def split_tree_attention(queries, keys, values, scale, mask):
+    """`split_verify_attention` under a boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
+    if _split_tree_nax_serves(queries, keys):
+        return _split_tree_nax(queries, keys, values, scale, mask)
+    return split_verify_attention(queries, keys, values, scale, mask = mask)
+
+
 def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None, mask = None):
     """Fused split-K multi-row causal or causal-sliding-window attention."""
     if mask is not None:
         window_size = -1
-    first, reduce = _split_verify_kernels() if mask is None else _split_verify_kernels(True)
+    first = _split_verify_kernels(mask is not None)[0]
     B, H, qL, D = queries.shape
     HKV = keys.shape[1]
     min_k, bk, wm, row_blocks, split_blocks, blocks = _split_verify_tiles(queries.shape, keys.shape, window_size)
@@ -3972,7 +4144,7 @@ def split_verify_attention(queries, keys, values, scale, *, window_size = -1, si
     inputs = [queries, keys, values, float(scale), split_blocks, window_size if has_window else 0]
     if mask is not None:
         inputs.append(mx.contiguous(mask))
-    partials, sums, maxs = first(
+    outputs = first(
         inputs = inputs,
         template = [("T", queries.dtype), ("BQ", bq), ("BK", bk), ("BD", D), ("WM", wm), ("WN", wn),
                     ("ALIGNED_K", kL % bk == 0), ("HAS_WINDOW", has_window)],
@@ -3980,12 +4152,7 @@ def split_verify_attention(queries, keys, values, scale, *, window_size = -1, si
         output_shapes = [(B * H * qL * blocks * D,), (B * H * qL * blocks,), (B * H * qL * blocks,)],
         output_dtypes = [mx.float32, mx.float32, mx.float32],
     )
-    return reduce(
-        inputs = [partials, sums, maxs, partials if sinks is None else sinks.astype(mx.float32), blocks],
-        template = [("T", queries.dtype), ("D", D), ("HAS_SINKS", sinks is not None)],
-        grid = (qL * 32, H, B), threadgroup = (32, 1, 1),
-        output_shapes = [(B, H, qL, D)], output_dtypes = [queries.dtype],
-    )[0]
+    return _split_verify_reduce(outputs, queries, sinks, blocks)
 
 
 def _split_verify_sdpa(q, k, v, scale, mask, sinks):
