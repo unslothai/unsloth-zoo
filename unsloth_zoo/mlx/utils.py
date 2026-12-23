@@ -7505,7 +7505,7 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True, **factor_kwargs)
+            extracted = process_vision_info(messages, return_video_kwargs=True, keep_image_size=True, **factor_kwargs)
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7594,7 +7594,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
 
             raw_images = item["images"]
             vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
-            extracted = process_vision_info(vision_infos, return_video_kwargs=True)
+            extracted = process_vision_info(vision_infos, return_video_kwargs=True, keep_image_size=True)
             images = extracted[0] if isinstance(extracted, tuple) and extracted else None
             if images is None:
                 images = []
