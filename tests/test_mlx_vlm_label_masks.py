@@ -626,7 +626,7 @@ def test_vlm_prompt_completion_top_level_images_use_cuda_process_shape(monkeypat
     assert _extract_vlm_pc_images({"images": [Image.new("RGB", (8, 8), "red")]}, [], [], image_size=16) == [Image.new("RGB", (8, 8), "blue")]
     assert seen == {
         "conversations": [{"image": Image.new("RGB", (8, 8), "red")}],
-        "kwargs": {"return_video_kwargs": True},
+        "kwargs": {"return_video_kwargs": True, "keep_image_size": True},
     }
 
 
