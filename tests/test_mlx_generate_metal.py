@@ -1200,6 +1200,38 @@ def test_an_image_row_batched_through_mlx_lm_decodes_as_its_input_embeddings_do_
     assert batched[1].token_ids == alone and batched[1].prompt_token_count == len(ids)
 
 
+@metal_only
+def test_gemma3n_decodes_as_the_training_forward_scores():
+    """A prompt past the sliding window, then a token at a time, against one uncached pass over the whole rows."""
+    from mlx_vlm.models.gemma3n import config, gemma3n
+    from unsloth_zoo.mlx.loader import _VLM_MODEL_FIXUPS
+    from unsloth_zoo.mlx.utils import _vlm_forward_logits
+
+    text = config.TextConfig(
+        model_type="gemma3n_text", hidden_size=64, num_hidden_layers=9, intermediate_size=[128] * 9, head_dim=32,
+        num_attention_heads=2, num_key_value_heads=1, num_kv_shared_layers=3, sliding_window=8, laurel_rank=4,
+        layer_types=["sliding_attention", "sliding_attention", "full_attention"] * 3, vocab_size=256,
+        activation_sparsity_pattern=[0.0] * 9, vocab_size_per_layer_input=256, hidden_size_per_layer_input=8)
+    mx.random.seed(0)
+    model = gemma3n.Model(config.ModelConfig(
+        model_type="gemma3n", text_config=text, vision_config=config.VisionConfig(), audio_config=config.AudioConfig()))
+    model.vision_tower = model.audio_tower = nn.Identity()
+    for layer in model.language_model.layers:
+        # It starts at zero, which would silence the per-layer inputs.
+        layer.altup.correct_output_scale = mx.ones_like(layer.altup.correct_output_scale)
+    for fixup in _VLM_MODEL_FIXUPS:
+        fixup(model)
+    ids, prompt = mx.random.randint(0, 256, (2, 24)), 16
+
+    language, cache = model.language_model, model.language_model.make_cache()
+    features = model.get_input_embeddings(ids[:, :prompt])
+    decoded = [language(ids[:, :prompt], inputs_embeds=features.inputs_embeds,
+                        per_layer_inputs=features.per_layer_inputs, cache=cache).logits]
+    decoded += [language(ids[:, i:i + 1], cache=cache).logits for i in range(prompt, ids.shape[1])]
+    scored = _vlm_forward_logits(model, {"input_ids": ids, "attention_mask": mx.ones_like(ids)})
+    assert mx.allclose(mx.concatenate(decoded, axis=1), scored, rtol=0, atol=1e-3)
+
+
 def _residual_equal(actual, expected):
     assert bool(mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)))
 

@@ -3835,6 +3835,48 @@ def _paligemma_causal_mask_wrapper(original):
     return get_input_embeddings
 
 
+class _ForwardStartCache:
+    """The cache a KV-shared layer reads, with the offset it had when the forward started."""
+
+    # mlx-vlm picks its TurboQuant attention with isinstance.
+    __class__ = property(lambda self: type(self._cache))
+
+    def __init__(self, cache, offset):
+        self._cache, self.offset = cache, offset
+
+    def __getattr__(self, name):
+        return getattr(self._cache, name)
+
+
+def _fix_gemma3n_generation(model):
+    """Makes mlx-vlm's cached Gemma 3n forwards match the one training runs. A prompt's embeddings came back without the
+    sqrt(hidden_size) the ids path applies, and KV-shared layers read the cache offset after the layer that owns the
+    cache advanced it, so their queries rotated one forward too far."""
+    from .utils import _SharedKVSlot, _apply_vlm_embed_scale, _vlm_embed_scale
+    model_cls = type(model)
+    if _vlm_embed_scale(model) is None or getattr(model_cls, "_unsloth_generation_patched", False):
+        return
+    attention_cls = type(model.language_model.model.layers[0].self_attn)
+    attend, embed = attention_cls.__call__, model_cls.get_input_embeddings
+
+    @wraps(attend)
+    def attend_from_forward_start(self, x, mask=None, cache=None):
+        # The training slot never advances.
+        if self.is_kv_shared_layer and cache is not None and not isinstance(cache, _SharedKVSlot):
+            cache = _ForwardStartCache(cache, cache.offset - x.shape[1])
+        return attend(self, x, mask, cache)
+
+    @wraps(embed)
+    def get_scaled_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
+        features = embed(self, input_ids, pixel_values, **kwargs)
+        features.inputs_embeds = _apply_vlm_embed_scale(self, input_ids, features.inputs_embeds)
+        return features
+
+    attention_cls.__call__ = attend_from_forward_start
+    model_cls.get_input_embeddings = get_scaled_input_embeddings
+    model_cls._unsloth_generation_patched = True
+
+
 def _install_paligemma_causal_mask(model_cls):
     """Put both wrappers on a PaliGemma model class, or report why not."""
     original_embed = getattr(model_cls, "get_input_embeddings", None)
@@ -3880,6 +3922,7 @@ _VLM_MODEL_FIXUPS = (
     _fix_gemma3_vision_mlp_fp32_activation,
     _fix_gemma3_language_mlp_fp32_activation,
     _fix_gemma3_multimodal_image_feature_scale,
+    _fix_gemma3n_generation,
     _fix_paligemma_multimodal_causal_mask,
 )
 
