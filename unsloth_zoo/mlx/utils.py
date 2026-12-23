@@ -3794,6 +3794,7 @@ _VLM_STATIC_METADATA_MODEL_TYPES = {
     "mage_vl": ("image_grid_thw", "video_grid_thw"),
     # Pixtral's vision tower, which mistral3 and mistral4 checkpoints also load.
     "mistral3": ("image_sizes",),
+    "mistral5": ("image_sizes",),
     "pixtral": ("image_sizes",),
 }
 
@@ -7505,7 +7506,7 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True, **factor_kwargs)
+            extracted = process_vision_info(messages, return_video_kwargs=True, keep_image_size=True, **factor_kwargs)
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7594,7 +7595,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
 
             raw_images = item["images"]
             vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
-            extracted = process_vision_info(vision_infos, return_video_kwargs=True)
+            extracted = process_vision_info(vision_infos, return_video_kwargs=True, keep_image_size=True)
             images = extracted[0] if isinstance(extracted, tuple) and extracted else None
             if images is None:
                 images = []
@@ -15235,13 +15236,26 @@ def _scaled_quantized_weight_components(module):
     return base_weight, weight, scale_name, scale, pre
 
 
+def _packed_only_experts():
+    """mlx-vlm's Mistral 5 experts, which it can only build packed: a dense copy could not be loaded again."""
+    return getattr(sys.modules.get("mlx_vlm.models.mistral5.language"), "PackedExperts", ())
+
+
+def _packed_only_modules(model):
+    packed = _packed_only_experts()
+    return {id(experts[name]) for _, experts in model.named_modules() if isinstance(experts, packed) for name in ("fc1", "fc2")}
+
+
 def _dense_quantized_modules_mlx_lm_skips(model):
     """Dequantize what mlx-lm's dequantize_model skips and would save packed (global-scale NVFP4, mlx-vlm's
     QuantizedSwitchLinear), folding in the global scale and any AWQ pre_quant_scale."""
     vlm_switch = getattr(sys.modules.get("mlx_vlm.models.switch_layers"), "QuantizedSwitchLinear", None)
     vlm_switch = vlm_switch if isinstance(vlm_switch, type) else ()
+    kept = _packed_only_modules(model)
     dense = []
     for name, module in model.named_modules():
+        if id(module) in kept:
+            continue
         components = _scaled_quantized_weight_components(module)
         if components is not None:
             weight = components[1].astype(mx.bfloat16)
@@ -19346,8 +19360,9 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
     model.eval()
+    packed_only = _packed_only_modules(model)
     fused_linears = [
-        (n, _fuse_mlx_module(m, dequantize, key=n))
+        (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
         for n, m in model.named_modules()
         if hasattr(m, "fuse")
     ]

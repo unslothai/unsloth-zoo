@@ -67,6 +67,7 @@ import time
 import warnings
 import os
 import re
+import sys
 from functools import lru_cache
 from collections.abc import Mapping
 
@@ -720,8 +721,13 @@ def fetch_image(
         resized_height, resized_width = smart_resize(
             ele["resized_height"],
             ele["resized_width"],
-            factor=size_factor,
+            factor=size_factor or 1,
         )
+    elif size_factor is None and "min_pixels" not in ele and "max_pixels" not in ele:
+        width, height = image.size
+        if min(width, height) <= 3:  # slow processors mistake a side of 1 or 3 for the color channels
+            return image.resize((width * 4, height * 4), Image.Resampling.NEAREST)
+        return image
     else:
         width, height = image.size
         min_pixels = ele.get("min_pixels", MIN_PIXELS)
@@ -729,7 +735,7 @@ def fetch_image(
         resized_height, resized_width = smart_resize(
             height,
             width,
-            factor=size_factor,
+            factor=size_factor or 1,
             min_pixels=min_pixels,
             max_pixels=max_pixels,
         )
@@ -1353,6 +1359,20 @@ def _fixed_frame_count(video_processor):
     return int(num_frames)
 
 
+def _second_sampling_loses_frames(video_processor, rates):
+    """True when a processor that samples at its own rate (Qwen3-VL, GLM-4V: 2 fps) must take the clips as they are.
+
+    The clips are sampled already: at `FPS` or below, unless the message asks for more with `fps` or `nframes`.
+    """
+    own_rate = getattr(video_processor, "fps", None)
+    if not own_rate or not getattr(video_processor, "do_sample_frames", False):
+        return False
+    if any(float(rate) > max(float(own_rate), FPS) for rate in rates):
+        return True
+    # transformers 4.x hands `fps=` to the sampler, which cannot take one rate per clip.
+    return not _VIDEO_RATE_FROM_METADATA and isinstance(collapse_fps(rates), list)
+
+
 def video_processor_kwargs(processor, videos, fps):
     """(videos, processor kwargs) carrying each video's sampling rate.
 
@@ -1362,12 +1382,15 @@ def video_processor_kwargs(processor, videos, fps):
     makes Qwen3-VL drop most frames; a list `fps=` is rejected outright.
     Fixed-count samplers (Gemma 4, `num_frames=32`) cannot sample a shorter clip, so every clip
     is resampled to that count here instead and the processor told not to resample.
+    Rate samplers (Qwen3-VL, 2 fps) would thin a clip whose message asked for a higher `fps`, so
+    they are told the same (see `_second_sampling_loses_frames`).
     """
     flat = [v for per_example in videos for v in per_example]
     fps = list(fps) if isinstance(fps, (list, tuple)) else ([fps] * len(flat) if fps is not None else [])
     if not _PROCESSOR_TAKES_VIDEO_METADATA or len(fps) != len(flat):
         return videos, {"fps": collapse_fps(fps)}
-    cap = _fixed_frame_count(getattr(processor, "video_processor", None))
+    video_processor = getattr(processor, "video_processor", None)
+    cap = _fixed_frame_count(video_processor)
     metadata, new_videos, i = [], [], 0
     for per_example in videos:
         kept = []
@@ -1392,7 +1415,7 @@ def video_processor_kwargs(processor, videos, fps):
     if not _VIDEO_RATE_FROM_METADATA:
         # transformers 4.x Qwen2.5-VL still takes the rate from fps= and ignores the metadata
         kwargs["fps"] = collapse_fps(fps)
-    if cap:
+    if cap or _second_sampling_loses_frames(video_processor, fps):
         kwargs["do_sample_frames"] = False
     return new_videos, kwargs
 
@@ -1530,6 +1553,7 @@ def process_vision_info(
     conversations: Union[List[Dict], List[List[Dict]]],
     size_factor: int = IMAGE_FACTOR,
     return_video_kwargs: bool = False,
+    keep_image_size: bool = False,
 ) -> Tuple[Union[List[Image.Image], None], Union[List[Union[torch.Tensor, List[Image.Image]]], None]]:
     
     vision_infos = extract_vision_info(conversations)
@@ -1540,7 +1564,7 @@ def process_vision_info(
 
     for vision_info in vision_infos:
         if "image" in vision_info or "image_url" in vision_info:
-            image_inputs.append(fetch_image(vision_info, size_factor=size_factor))
+            image_inputs.append(fetch_image(vision_info, size_factor=None if keep_image_size else size_factor))
         elif "video" in vision_info:
             video_input, video_sample_fps = fetch_video(vision_info, image_factor=size_factor, return_video_sample_fps=True)
             video_sample_fps_list.append(video_sample_fps)
@@ -1554,6 +1578,21 @@ def process_vision_info(
     if return_video_kwargs:
         return image_inputs, video_inputs, {'fps': video_sample_fps_list}
     return image_inputs, video_inputs
+
+
+def _process_videos_only(messages, size_factor):
+    """(clips, {"fps": rates}) of the video parts, for rows whose images come from an `images` column."""
+    parts = [
+        part for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict) and part.get("type") == "video" and part.get("video") is not None
+    ]
+    if not parts:
+        return [], None
+    _, videos, video_kwargs = process_vision_info(
+        [{"content": parts}], size_factor=size_factor, return_video_kwargs=True,
+    )
+    return videos, video_kwargs
 
 
 def _declared_placeholder_tokens(defaults, tokenizer, processor, names):
@@ -1823,9 +1862,18 @@ def _flatten_images(images):
 pass
 
 
+def _restore_image_padding(processor):
+    """Restore padding that a shipped `"do_pad": null` turns off (since transformers 5.18, null means no padding)."""
+    image_processor = getattr(processor, "image_processor", None)
+    if getattr(type(image_processor), "do_pad", None) is True and getattr(image_processor, "do_pad", True) is None:
+        image_processor.do_pad = True
+
+
 def patch_medias_processor(processor):
     """Let Kimi K2.5 / K2.7 `medias=` processors take `processor(text=..., images=...)`;
-    remote `messages=` / `medias=` calls are unchanged. Returns True if patched."""
+    remote `messages=` / `medias=` calls are unchanged. Returns True if patched.
+    Also restores unset image padding: the model loader calls this for every image processor."""
+    _restore_image_padding(processor)
     import inspect
     from transformers.feature_extraction_utils import BatchFeature
     cls = type(processor)
@@ -2013,6 +2061,30 @@ class _ImageSide:
 pass
 
 
+# Token count is fixed for these models, so a 512 pixel limit would only blur.
+_FIXED_BUDGET_MODEL_TYPES = ("gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma")
+
+
+def _processor_image_size(image_processor, width, height):
+    if not getattr(image_processor, "do_resize", False): return None
+    module = sys.modules.get(type(image_processor).__module__)
+    preserving = getattr(module, "get_aspect_ratio_preserving_size", None)
+    tokens = getattr(image_processor, "max_soft_tokens", None)
+    if preserving is not None and tokens:
+        pooling = image_processor.pooling_kernel_size
+        try:
+            height, width = preserving(height, width, image_processor.patch_size, tokens * pooling ** 2, pooling)
+        except ValueError:
+            return None
+        return width, height
+    size = getattr(image_processor, "size", None)  # a dict, or transformers 5's SizeDict
+    height, width = (size.get(k) if isinstance(size, Mapping) else getattr(size, k, None) for k in ("height", "width"))
+    if height and width and not getattr(image_processor, "do_pan_and_scan", False):
+        return int(width), int(height)
+    return None
+pass
+
+
 def _array_to_pil(image):
     if torch.is_tensor(image):
         image = image.detach().cpu().numpy()
@@ -2056,7 +2128,7 @@ class UnslothVisionDataCollator:
         "resize_dimension", "snap_to_patch_size",
         "completion_only_loss", "pad_to_multiple_of", "size_func",
         "_seen_supervised", "_warned_unsupervised", "audio_call_kwarg",
-        "chat_template_kwargs", "split_generation_prompt", "_full_length_audio",
+        "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images",
     )
 
     def __init__(
@@ -2150,7 +2222,12 @@ class UnslothVisionDataCollator:
             self.patch_size = int(self.patch_size)
 
         # Auto resize images to save VRAM!
-        if resize == "min":
+        self._processor_sizes_images = resize == "min" and not snap_to_patch_size \
+            and getattr(model.config, "model_type", None) in _FIXED_BUDGET_MODEL_TYPES \
+            and _processor_image_size(getattr(processor, "image_processor", None), 1024, 768) is not None
+        if self._processor_sizes_images:
+            self.image_size = None
+        elif resize == "min":
             try:
                 image_size = model.config.vision_config.image_size
                 # Configs like InternVL3 store image_size as [height, width]; a tuple makes _resize_images_inplace do a fixed-size resize.
@@ -2541,13 +2618,13 @@ class UnslothVisionDataCollator:
         # images=None means no column value: fall back to images embedded in the messages, as the PC path does.
         if example.get("images") is not None:
             image = self._load_column_images(example["images"])
-            video = []
-            video_kwarg = None
+            video, video_kwarg = _process_videos_only(messages, self.patch_size*2)
         else:
             image, video, video_kwarg = process_vision_info(
                 messages,
                 size_factor=self.patch_size*2,
                 return_video_kwargs=True,
+                keep_image_size=True,
             )
             if image is None: image = []
             if video is None: video = []
@@ -2673,12 +2750,13 @@ class UnslothVisionDataCollator:
             # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
             if column is not None and len(column) > 0:
                 imgs = self._load_column_images(column)
-                vids = []
+                vids, vids_kwarg = _process_videos_only(msg_list, self.patch_size*2)
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
                     msg_list,
                     size_factor=self.patch_size*2,
                     return_video_kwargs=True,
+                    keep_image_size=True,
                 )
                 if imgs is None: imgs = []
                 if vids is None: vids = []
@@ -2696,6 +2774,8 @@ class UnslothVisionDataCollator:
                 math.ceil(x/factor) if x >= image_size - 1e-6 else math.floor(x/factor+0.5)
             )))
 
+        if image is not None and getattr(self, "_processor_sizes_images", False):
+            return self._shrink_to_processor_size(image)
         if image is None or self.image_size is None or (isinstance(self.image_size, (tuple, list)) and len(self.image_size) == 0):
             return image or []
         image_size = self.image_size
@@ -2736,6 +2816,26 @@ class UnslothVisionDataCollator:
                 image[i] = img.resize((new_w, new_h), LANCZOS)
 
         return image
+
+    def _shrink_to_processor_size(self, images):
+        """The processor's own resize, done here for larger images so a batch does not hold every photo at full size."""
+        image_processor = self.processor.image_processor
+        for i, img in enumerate(images):
+            if isinstance(img, (np.ndarray, torch.Tensor)):
+                img = images[i] = _array_to_pil(img)
+            if not hasattr(img, "resize"): continue
+            w, h = img.size
+            target = _processor_image_size(image_processor, w, h)
+            if target is None or target[0] * target[1] >= w * h: continue
+            if _processor_image_size(image_processor, *target) != target:
+                # Gemma 4 would stretch 1008x576 again to 1056x576; keep the aspect ratio at 2x the target.
+                scale = 2 * max(target[0] / w, target[1] / h)
+                smaller = (round(w * scale), round(h * scale))
+                if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: continue
+                target = smaller
+            if img.mode in ("1", "P"): img = img.convert("RGB")  # PIL resizes these with NEAREST
+            images[i] = img.resize(target, getattr(image_processor, "resample", None))
+        return images
 
     def _cast_pixel_values_dtype_inplace(self, batch, key='pixel_values'):
         # Pixtral accepts multiple images, so we have to cast it individually
