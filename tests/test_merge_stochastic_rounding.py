@@ -241,8 +241,8 @@ def test_a_light_lora_in_a_few_rows_is_not_lost(dtype, monkeypatch):
         if hit: b[0] = 0.5
         stats = S.LoraStats(module=None, lora_A=torch.ones(1, 64), lora_B=b, alpha=1.0)
         merged = S._merge_lora(base, stats, "k")
-        want = S._stochastic_round(merged.clone(), dtype, "k")
-        got = S._store_merged(merged, dtype, "k")
+        want = S._stochastic_round(merged.clone(), dtype, "k").cpu()
+        got = S._store_merged(merged, dtype, "k").cpu()
         assert torch.equal(_bits(got), _bits(want))
         assert bool((got[1:4096:512] != 1.0).any())
         untouched = b[:, 0] == 0
