@@ -441,6 +441,8 @@ def test_unfused_expert_parameters_keep_pefts_own_packing(moe_param_wrapper_patc
 
 @requires_target_parameters
 def test_the_patches_are_idempotent(moe_param_wrapper_patch):
+    import inspect
+
     from peft import PeftModel
     from peft.tuners.lora.layer import ParamWrapper
 
@@ -453,13 +455,12 @@ def test_the_patches_are_idempotent(moe_param_wrapper_patch):
     assert not getattr(
         _pristine_get_delta_weight(), "_unsloth_moe_layout_patched", False,
     ), "the patch wrapped itself, so the original is no longer reachable"
-    # Another patch may sit on top (portable_expert_adapters) with this one's marker copied by functools.wraps,
-    # so count this patch's own function in the chain, not the markers.
-    chain = [PeftModel.save_pretrained]
-    while hasattr(chain[-1], "__wrapped__"):
-        chain.append(chain[-1].__wrapped__)
-    own = MU._patched_peft_model_save_pretrained.__code__
-    assert sum(function.__code__ is own for function in chain) == 1, "save_pretrained wrapped itself"
+    # Another patch may sit on top (portable_expert_adapters) with this one's marker copied by functools.wraps, so count
+    # this patch's function, by name since it usually comes from the compiled cache copy of moe_utils.
+    names = []
+    inspect.unwrap(PeftModel.save_pretrained, stop=lambda function: names.append(function.__code__.co_name))
+    own = MU._patched_peft_model_save_pretrained.__code__.co_name
+    assert names.count(own) == 1, f"save_pretrained wrapped itself: {names}"
 
 
 # ---------------------------------------------------------------------------------------
