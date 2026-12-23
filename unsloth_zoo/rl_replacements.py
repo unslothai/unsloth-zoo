@@ -150,6 +150,84 @@ def _truncated_support_logps(chunk_logits, chunk_index, top_k, top_p, min_p, tri
     return -torch.nn.functional.softplus(torch.logsumexp(others, dim = -1))
 pass
 
+class _RawLogitsMargin(torch.autograd.Function):
+    """logsumexp(non-target logits) - target logit, without saving fp32 vocab tiles.
+
+    Eager autograd retains the masked logits and target masks from *every* chunk.
+    Keep the input and one normalizer per row instead. Leave softplus outside the
+    function so even confident tokens get the same small gradient as before.
+    """
+
+    @staticmethod
+    def forward(ctx, logits, index, temperature, step):
+        rows, vocab = logits.shape
+        columns = torch.arange(vocab, device = logits.device)
+        lse = logits.new_empty(rows, dtype = torch.float32)
+        margin = torch.empty_like(lse)
+        for lo in range(0, rows, step):
+            tile = slice(lo, lo + step)
+            # Always private, including when the model returns fp32 logits.
+            z = logits[tile].to(torch.float32, copy = True)
+            if temperature != 1.0:
+                z.div_(temperature)
+            target = columns == index[tile, None]
+            selected = torch.where(target, z, 0.0).sum(-1)
+            z.masked_fill_(target, torch.finfo(z.dtype).min)
+            lse[tile] = torch.logsumexp(z, dim = -1)
+            margin[tile] = lse[tile] - selected
+            del z, target
+        # Keep only the completion IDs, which may be a view or an inference tensor.
+        ctx.save_for_backward(logits, index.clone(), lse)
+        ctx.temperature = temperature
+        ctx.step = step
+        return margin
+
+    @staticmethod
+    def backward(ctx, grad_margin):
+        logits, index, lse = ctx.saved_tensors
+        columns = torch.arange(logits.shape[1], device = logits.device)
+        grad = torch.empty_like(logits)
+        for lo in range(0, logits.shape[0], ctx.step):
+            tile = slice(lo, lo + ctx.step)
+            target = columns == index[tile, None]
+            # d margin / dz is -1 at the target and softmax over the other columns.
+            if torch.is_grad_enabled():
+                # create_graph needs the dependence of the normalizer on the input.
+                z = logits[tile].float() / ctx.temperature
+                others = z.masked_fill(target, torch.finfo(z.dtype).min)
+                prob = (others - torch.logsumexp(others, dim = -1, keepdim = True)).exp()
+                grad[tile] = prob.masked_fill(target, -1.0) * grad_margin[tile, None] / ctx.temperature
+            else:
+                z = logits[tile].to(torch.float32, copy = True)
+                if ctx.temperature != 1.0:
+                    z.div_(ctx.temperature)
+                # The target can be arbitrarily far above the non-target normalizer.
+                z.sub_(lse[tile, None]).masked_fill_(target, 0.0).exp_()
+                z.masked_fill_(target, -1.0)
+                z.mul_(grad_margin[tile, None])
+                if ctx.temperature != 1.0:
+                    z.div_(ctx.temperature)
+                grad[tile] = z
+            del z, target
+        return grad, None, None, None
+
+
+def _raw_logits_logps(logits, index, temperature, chunks):
+    rows, vocab = logits.shape
+    # A single completion can be a contiguous view of the entire prompt + completion.
+    # Don't pin that larger allocation until backward. Clone outside the custom op so
+    # higher-order gradients still flow to the original view.
+    if logits.untyped_storage().nbytes() > logits.numel() * logits.element_size():
+        logits = logits.clone()
+    # Apply the same 64M-element tile ceiling as raw-logits entropy, even for chunks=1.
+    step = max(1, min((rows + chunks - 1) // chunks, (1 << 26) // vocab))
+    cap = _grpo_max_rows_per_chunk()
+    if cap > 0:
+        step = min(step, cap)
+    margin = _RawLogitsMargin.apply(logits, index, temperature, step)
+    return -torch.nn.functional.softplus(margin)
+
+
 # Memory-efficient chunked variant of the above on (bsz+qlen); exactly equivalent.
 @_maybe_compile(dynamic = True, fullgraph = True, options = torch_compile_options,)
 def chunked_selective_log_softmax(
@@ -168,6 +246,19 @@ def chunked_selective_log_softmax(
     flat_index = index.reshape(-1)
     # Fewer rows than chunks: one row per range, as torch.chunk did, never empty ranges.
     chunks = max(1, min(chunks, flat_logits.shape[0]))
+    # Inductor already rematerializes the masks. Only eager full-vocabulary training
+    # needs a bounded backward; leave sampling support and tensor temperatures alone.
+    if (
+        not torch.compiler.is_compiling() and torch.is_grad_enabled() and logits.requires_grad
+        and support_top_k <= 0 and support_top_p >= 1.0 and support_min_p <= 0.0
+        and support_excluded_ids is None and not torch.is_tensor(temperature)
+        and type(flat_logits) is torch.Tensor and flat_logits.shape[1] > 0
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad.unpack_dual(flat_logits).tangent is None
+    ):
+        # This function's source is also copied into generated trainers.
+        from unsloth_zoo.rl_replacements import _raw_logits_logps
+        return _raw_logits_logps(flat_logits, flat_index, temperature, chunks).reshape(logits.shape[:2])
     bounds = [(i * flat_logits.shape[0]) // chunks for i in range(chunks + 1)]
     chunked_logits = [flat_logits[a:b] for a, b in zip(bounds[:-1], bounds[1:])]
     chunked_index  = [flat_index[a:b] for a, b in zip(bounds[:-1], bounds[1:])]
