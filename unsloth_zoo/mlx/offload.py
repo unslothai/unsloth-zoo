@@ -558,7 +558,6 @@ def _advise_rows(tables, found, here, planes = False):
 
 
 def _prefers_advised(tables):
-    """Whether uncached rows read clearly faster advised than on the pool, each batch after a decode step's gap; False when madvise fails."""
     try:
         msync = ctypes.CDLL(None).msync
         msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -574,7 +573,7 @@ def _prefers_advised(tables):
         if page in pages or at + field.row_bytes > mmap.PAGESIZE:  # a row across two pages could share one with another sample
             continue
         if _in_core(field.map, row, field.row_bytes):
-            msync(page * mmap.PAGESIZE, mmap.PAGESIZE, _MS_INVALIDATE)  # drops the sampled page from the page cache
+            msync(page * mmap.PAGESIZE, mmap.PAGESIZE, _MS_INVALIDATE)  # evicts the page; unwritten data is flushed first
             if _in_core(field.map, row, field.row_bytes):
                 continue
         pages.add(page)
@@ -604,7 +603,7 @@ def _prefers_advised(tables):
         for repeat in range(_CALIBRATION_REPEATS):
             for count in _CALIBRATION_ROWS:
                 for advised in (repeat % 2 == 0, repeat % 2 == 1):
-                    # Asleep, an idle machine slows down and hides the difference a decoding one sees.
+                    # Spin, not sleep: idling slows the machine and hides the difference a decode step sees.
                     gap = time.perf_counter() + _CALIBRATION_GAP
                     while (start := time.perf_counter()) < gap:
                         pass

@@ -1123,7 +1123,7 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
         monkeypatch.setattr(zoo_offload, key, value)
     read, advise, in_core = zoo_offload.read_ranges, zoo_offload._advise, zoo_offload._in_core
     monkeypatch.setattr(np.random, "default_rng", lambda seed = None, rng = np.random.default_rng: rng(0))
-    # Reading this clock moves it 1 ms, as a slow path does; an advise after a gap of 5 ms or longer costs what a pool read does.
+    # Each clock read is 1 ms; an advise 5+ reads after the last costs as much as a pool read.
     clock, gap = [0.0], [0]
     tick = lambda: (gap.append(gap.pop() + 1), clock.append(clock.pop() + 0.001), clock[0])[-1]
     monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = tick))
@@ -1131,7 +1131,6 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
     slow_first = lambda *args: (clock.append(clock.pop() + 0.001 * (gap.pop() >= 5)), gap.append(0), advise(*args))[2]
     failing = lambda jobs: (_ for _ in ()).throw(OSError(5, "Input/output error"))
     chosen = []
-    # cold None asks the real page cache, which holds the file just written until its sampled pages are dropped.
     for pool, advising, cold, rows, fraction in ((slow_pool, advise, None, (1,), 1.0),
                                                  (slow_pool, advise, True, (1,), 1.0), (read, slow_first, True, (1,), 1.0),
                                                  (slow_pool, slow_first, True, (1,), 1.0), (slow_pool, advise, False, (1,), 1.0),
