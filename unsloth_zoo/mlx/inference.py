@@ -17241,7 +17241,7 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
             outputs = weights[0].shape[0]
             flat = x.reshape(rows, width)
             if draft[1] is None:
-                draft[1] = matmul._lane_sums_launch(rows, width, 64, x.dtype)(inputs = [flat])[0]
+                draft[1] = matmul._lane_sums_launch(rows, width, 64, x.dtype, paired = True)(inputs = [flat])[0]
             launch = matmul._lane_simd_launch(rows, (outputs,), width, 64, 4, x.dtype, x.dtype, width // 64, None,
                                               input_sums = True)
             return launch(inputs = [flat, *weights, draft[1]])[0].reshape(1, rows, outputs)

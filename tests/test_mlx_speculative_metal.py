@@ -5533,11 +5533,30 @@ def test_sparse_draft_head_refines_each_shortlisted_row(monkeypatch, bits, dtype
     assert inference._sparse_head_candidates(head, hidden[:, :1], shape) and readers[-1] == matmul.lane_shortlist_reader(2, bits)
 
 
+def test_draft_mlp_shares_sums_in_the_lane_kernels_order(monkeypatch):
+    from functools import partial
+    from unsloth_zoo.mlx import matmul, nax
+
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    N, K = 64, 512
+    weights = mx.quantize(mx.random.normal((N, K), key = mx.random.key(84)).astype(mx.bfloat16), group_size = 64, bits = 4)
+    # Magnitudes spread over 2^20 make a group's fp32 sum depend on the order it is added in.
+    spread = 2.0 ** mx.random.randint(-10, 11, (16, K), key = mx.random.key(83))
+    x = (mx.random.normal((16, K), key = mx.random.key(82)) * spread).astype(mx.bfloat16)
+    launch = partial(matmul._lane_simd_launch, 16, (N,), K, 64, 4, mx.bfloat16, mx.float32, K // 64, None)
+    own = launch()(inputs = [x, *weights])[0]
+    paired, in_order = (launch(input_sums = True)(inputs = [x, *weights, matmul._lane_sums_launch(
+        16, K, 64, mx.bfloat16, paired = order)(inputs = [x])[0]])[0] for order in (True, False))
+    assert mx.array_equal(paired, own) and not mx.array_equal(in_order, own)
+
+
 @pytest.mark.parametrize("bits", [None, 4, 5, 6, 8])
 def test_draft_mlp_shares_affine_input_sums(monkeypatch, bits):
     import mlx.nn as nn
     from unsloth_zoo.mlx import inference, matmul, nax
 
+    if bits == 4 and not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
     monkeypatch.setattr(nax, "nax_available", lambda: False)
     monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
     monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "1")

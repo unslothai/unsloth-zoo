@@ -1785,6 +1785,21 @@ _LANE_SUMS_SOURCE = """
     }
     sums[ulong(m) * G + g] = half_sums[0] + half_sums[1];
 """
+# The same sums added in the order `_LANE_PAIRED_LOOP` adds them over 4-bit codes, so sharing them changes no output bit.
+_LANE_PAIRED_SUMS_SOURCE = """
+    const uint g = thread_position_in_grid.x, m = thread_position_in_grid.y;
+    if (g >= G) return;
+    const device T* row = x + ulong(m) * K + g * GS;
+    float v[8];
+    _Pragma("unroll") for (int i = 0; i < 8; ++i) {
+        v[i] = 0.0f;
+        _Pragma("unroll") for (int wi = 0; wi < GS / 32; ++wi) {
+            const vec<T, 4> u = *(const device vec<T, 4>*)(row + (i >> 1) * (GS / 4) + (i & 1) * 4 + wi * 8);
+            v[i] += float(u[0]); v[i] += float(u[1]); v[i] += float(u[2]); v[i] += float(u[3]);
+        }
+    }
+    sums[ulong(m) * G + g] = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+"""
 _LANE_SUMS_SPLIT = """
     const float total = sums[ulong(m) * G + g];
     sums_hi[ulong(m) * G + g] = T(total);
@@ -2180,14 +2195,14 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
 
 
 @functools.cache
-def _lane_sums_launch(M, K, group_size, dtype, split = False):
+def _lane_sums_launch(M, K, group_size, dtype, split = False, paired = False):
     """Each row's fp32 sum over each group and, `split`, its high and low halves in `dtype`."""
     constants = dict(K = K, GS = group_size, G = K // group_size)
-    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_sums" + "_split" * split, _LANE_METAL_TYPES[dtype], *constants.values()))),
+    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_sums" + "_split" * split + "_paired" * paired, _LANE_METAL_TYPES[dtype], *constants.values()))),
                                   input_names = ["x"], output_names = ["sums", *(("sums_hi", "sums_lo") if split else ())],
                                   header = _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype]) + "".join(
                                       _LANE_CONSTANT.format(key, value, "constant int") for key, value in constants.items()),
-                                  source = _LANE_PREAMBLE + _LANE_SUMS_SOURCE + _LANE_SUMS_SPLIT * split)
+                                  source = _LANE_PREAMBLE + (_LANE_PAIRED_SUMS_SOURCE if paired else _LANE_SUMS_SOURCE) + _LANE_SUMS_SPLIT * split)
     return functools.partial(kernel, grid = (-(-(K // group_size) // 32) * 32, M, 1), threadgroup = (32, 1, 1),
                              # MLX binds an input under 8 elements as `constant`, which the bias reader's `device` cast rejects.
                              output_shapes = [(max(M, -(-8 // (K // group_size))), K // group_size)] * (3 if split else 1),
