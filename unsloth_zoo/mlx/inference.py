@@ -6918,6 +6918,127 @@ def _gated_prologue(layer, queries, keys, rope, offset, positions = None):
     return _scaled_rope(queries, cos, sin, layer.qk_scale_factor), _scaled_rope(keys, cos, sin, None)
 
 
+_HEADS_NORM_CALL = "32b8f290a79fb506"
+_PREPARED_HEADS = """
+  constexpr uint HALF = D / 2, TURN = D / 8;
+  const uint lane = thread_index_in_simdgroup;
+  const uint head = threadgroup_position_in_grid.x, row = threadgroup_position_in_grid.y, batch = threadgroup_position_in_grid.z;
+  const uint rows = threadgroups_per_grid.y;
+  const bool key = head >= HEADS, active = lane < D / 4;
+  const int64_t step = key ? k_strides[2] : q_strides[2];
+  const device T* in = key ? k + batch * k_strides[0] + row * k_strides[1] + (head - HEADS) * D * step
+                           : q + batch * q_strides[0] + row * q_strides[1] + head * D * step;
+  device T* out = key ? keys + ((batch * size_t(KV_HEADS) + head - HEADS) * rows + row) * D
+                      : queries + ((batch * size_t(HEADS) + head) * rows + row) * D;
+  // MLX's rms_norm of a row one simdgroup reads, and its weight of one.
+  float acc = 0;
+  float v[4];
+  for (uint i = 0; i < 4; i++) {
+    v[i] = active ? float(in[(4 * lane + i) * step]) : 0.0f;
+    acc += v[i] * v[i];
+  }
+  const float scale = metal::precise::rsqrt(simd_sum(acc) / D + eps[0]);
+  T y[4];
+  for (uint i = 0; i < 4; i++) {
+    y[i] = static_cast<T>(v[i] * scale);
+    if (!key) {
+      y[i] = T(float(y[i]) * factor[0]);
+    }
+  }
+  if (ROPE) {
+    const bool low = lane < TURN;
+    const float4 other = simd_shuffle(float4(y[0], y[1], y[2], y[3]), ushort((low ? lane + TURN : lane - TURN) & 31));
+    const float at = PLACED ? float(position[row * position_strides[0]])
+                            : float(row) + float(position[OFFSETS == 1 ? 0 : batch * position_strides[0]]);
+    for (uint i = 0; i < 4; i++) {
+      const float angle = at * rope_scale[0] * frequencies[(4 * lane + i) % HALF];
+      const T straight = y[i] * T(metal::precise::cos(angle));
+      const T turned = T(low ? -other[i] : other[i]) * T(metal::precise::sin(angle));
+      y[i] = straight + turned;
+    }
+  }
+  for (uint i = 0; active && i < 4; i++) {
+    out[4 * lane + i] = y[i];
+  }
+"""
+
+
+@functools.cache
+def _prepared_heads_kernel():
+    # A joined product's queries and keys are views of it, read in place.
+    return mx.fast.metal_kernel(
+        name = "unsloth_prepared_heads", input_names = ["q", "k", "eps", "factor", "position", "rope_scale", "frequencies"],
+        output_names = ["queries", "keys"], source = _PREPARED_HEADS, ensure_row_contiguous = False)
+
+
+@functools.lru_cache(maxsize = 64)
+def _prepared_heads_plan(batch, rows, heads, kv_heads, dim, dtype, eps, factor, rope, placed, offsets):
+    args = dict(
+        template = [("T", dtype), ("D", dim), ("HEADS", heads), ("KV_HEADS", kv_heads), ("ROPE", rope), ("PLACED", placed),
+                    ("OFFSETS", offsets)],
+        grid = (32 * (heads + kv_heads), rows, batch), threadgroup = (32, 1, 1),
+        output_shapes = [(batch, heads, rows, dim), (batch, kv_heads, rows, dim)], output_dtypes = [dtype, dtype])
+    kernel, constants = _prepared_heads_kernel(), [mx.array([eps], mx.float32), mx.array([factor], mx.float32)]
+
+    def separate(q, k, position, scale, frequencies):
+        normed = (mx.fast.rms_norm(a.reshape(batch, rows, -1, dim), None, eps) for a in (q, k))
+        turn = SimpleNamespace(_scale = scale, _frequencies = frequencies) if rope else None
+        return _gated_prologue(SimpleNamespace(qk_scale_factor = factor), *normed, turn, position, position if placed else None)
+
+    return mx.compile(_transformable(lambda q, k, *rotation: tuple(kernel(inputs = [q, k, *constants, *rotation], **args)), separate))
+
+
+def _prepared_heads(layer, queries, keys, rope, offset, positions = None):
+    """`_gated_prologue` of the normed heads of (batch, length, heads * dim) products, in one launch; the native chain's bits."""
+    batch, rows, _ = queries.shape
+    if rope is None:
+        rotation = [_epsilon(0.0).reshape(1)] * 3
+    else:
+        rotation = [offset.reshape(-1) if positions is None else positions, rope._scale.reshape(1), rope._frequencies]
+    return _prepared_heads_plan(
+        batch, rows, layer.n_heads, layer.n_kv_heads, layer.head_dim, queries.dtype, layer.qk_norm.eps, layer.qk_scale_factor,
+        rope is not None, positions is not None, rotation[0].size)(queries, keys, *rotation)
+
+
+@functools.cache
+def _heads_norm_pins(cls, call):
+    return _pinned(_pins_of(cls, call)) if _pinned_body(call, _HEADS_NORM_CALL) else None
+
+
+def _heads_prepare(layer, batch, rows, queries, keys, rope, offset, positions):
+    dtype, dim, norm = queries.dtype, layer.head_dim, type(layer.qk_norm)
+    if queries.shape != (batch, rows, layer.n_heads * dim) or keys.shape != (batch, rows, layer.n_kv_heads * dim):
+        return False   # a replaced projection may shape its product otherwise
+    pins = _heads_norm_pins(norm, vars(norm).get("__call__"))
+    if (pins is None or not _holds(pins) or dim % 8 or dim > 128 or keys.dtype != dtype   # a row one simdgroup reads
+            or rope is not None and (offset.ndim > 1 or offset.size not in (1, batch) if positions is None else positions.shape != (rows,))):
+        return False
+    key = ("heads", dtype, layer.n_heads, layer.n_kv_heads, dim, layer.qk_scale_factor, layer.qk_norm.eps,
+           None if rope is None else (type(rope), rope.base, rope.scale))
+    verdict = _CENTERED_VERDICTS.get(key)
+    if verdict is None:
+        with _CENTERED_LOCK:
+            _staged_ready()
+            pairs = []
+            widths = [layer.n_heads * dim, layer.n_kv_heads * dim]
+            for batch, length, offset, placed in ((1, 1, 70000, None), (2, 9, [2047, 70000], None), (3, 4, 5, None), (1, 5, 0, [7, 8, 8, 9, 70000])):
+                product = (mx.random.normal((batch, length, sum(widths)), key = mx.random.key(dim)) * 3).astype(dtype)
+                q, k = mx.split(product, widths[:1], axis = -1)
+                args = rope, mx.array(offset, mx.float32), None if placed is None else mx.array(placed)
+                normed = (layer.qk_norm(a.reshape(batch, length, -1, dim)) for a in (q, k))
+                pairs += zip(_prepared_heads(layer, q, k, *args), _gated_prologue(layer, *normed, *args))
+            try:
+                verdict = _settled(_same_bits(pairs))
+            except (RuntimeError, ValueError) as error:
+                _unless_failed_buffer(error)
+                return False   # inside a function transformation, which cannot evaluate; checked later
+            _CENTERED_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the attention heads prepared in one launch differ from the separate ones for %s; the separate "
+                           "launches stay in use", key)
+    return verdict
+
+
 _GATED_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "gate_proj")
 _JOINED_PROJECTIONS = "_unsloth_joined_projections"
 _QUANTIZED_ARRAYS = ("weight", "scales", "biases")
@@ -6983,7 +7104,7 @@ def _splits_batch(layer, x, mask):
 
 @functools.cache
 def _gated_attention_class(base):
-    """`base` with the query rescale, RoPE and output gate each in one launch, or None if its call is not pinned."""
+    """`base` with its heads' norm, rescale and RoPE in one launch and its output gate in one, or None if its call is not pinned."""
     call = vars(base).get("__call__")
     if not isinstance(call, FunctionType) or not _pinned_body(call, _GATED_ATTENTION_CALLS):
         return None
@@ -7027,15 +7148,20 @@ def _gated_attention_class(base):
         batch, length, _ = x.shape
         joined = _joined_products(self, x) if length <= 16 and (verifying or isinstance(cache, _AttentionTreeCache)) else {}
         project = lambda name: joined[name] if name in joined else getattr(self, name)(x)
-        queries = self.qk_norm(project("q_proj").reshape(batch, length, self.n_heads, head_dim))
-        keys = self.qk_norm(project("k_proj").reshape(batch, length, self.n_kv_heads, head_dim))
+        queries, keys = project("q_proj"), project("k_proj")
         values = project("v_proj").reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
         if queries.dtype != dtype or keys.dtype != dtype:   # unverified dtype
             return _run_native(base, self, args, kwargs)
         # Read once, where stock reads it.
         offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
         positions = cache.positions if isinstance(cache, _AttentionTreeCache) else None
-        queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
+        if _heads_prepare(self, batch, length, queries, keys, rope, offset, positions):
+            queries, keys = _prepared_heads(self, queries, keys, rope, offset, positions)
+        else:
+            queries, keys = (self.qk_norm(a.reshape(batch, length, -1, head_dim)) for a in (queries, keys))
+            if queries.dtype != dtype or keys.dtype != dtype:
+                return _run_native(base, self, args, kwargs)
+            queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
         if positions is not None:
             keys, values = cache.update_positioned(keys, values)
         elif cache is not None:
