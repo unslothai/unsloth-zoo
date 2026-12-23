@@ -19283,7 +19283,8 @@ def install_split_verify_masks():
                 continue
             for cls_name, wrap, entries in specs:
                 cls = getattr(module, cls_name, None)
-                original = vars(cls).get("make_mask") if cls is not None else None
+                # A placeholder standing in for the class has no methods to wrap.
+                original = vars(cls).get("make_mask") if isinstance(cls, type) else None
                 if original is None or getattr(original, "_unsloth_split_verify_mask", False):
                     continue
                 bindings = _resolved_bindings({path: entries}, report = False)
