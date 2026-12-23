@@ -63,6 +63,8 @@ def test_rtx_4090_routes_measured_shapes_only():
     assert [r(4096, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, D]
     assert [r(1024, 4096, m) for m in (1, 2, 4, 8, 16)] == [G, G, G, G, D]
     assert [r(14336, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, None]
+    narrow = [(2048, 2048), (256, 2048), (512, 3584), (2304, 2304), (1024, 2304), (1536, 1536), (256, 1536)]
+    assert [r(*shape, 16) for shape in narrow] == [W] * 7
     assert r(3072, 8192, 2) is None and r(6144, 16384, 2) is None
     assert r(3072, 3072, 2) is None and r(3072, 3072, 4) is None
     assert [r(4096, 4096, m) for m in (3, 5, 6, 7, 9, 32, 64)] == [None] * 7
@@ -75,7 +77,7 @@ def test_rtx_4090_kernels_fit_their_row_counts():
         for rows, kind in zip(vllm_nf4._ROWS, kernels):
             allowed = {vllm_nf4._GEMV} if rows <= 4 else {vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT}
             assert kind == 0 or kind in allowed, (shape, rows)
-            assert not (rows == 16 and kind != 0 and kind != vllm_nf4._DEQUANT), shape
+            assert not (rows == 16 and kind == vllm_nf4._GEMV), shape
 
 
 def test_kill_switch_and_force(monkeypatch):
