@@ -19017,23 +19017,27 @@ def _mlx_round_merged_weight(w, dtype, key):
     return w.astype(dtype)
 
 
-def _merge_on_quantized_grid(base, old, weight, key):
-    """``base``, whose weight is ``old``, holding the float32 ``weight``. A quantized base sits exactly on its grid, so
-    round to nearest takes an update below half a step back out. Keep the grid and round the update up or down at
-    random, by the fraction of a step left over: it then survives on average, except where a code is already at the
-    end of the grid. Groups that move by more than a third of a step, or are nan, are quantized again as mlx-lm does."""
+def _merge_on_quantized_grid(base, delta, magnitude, key):
+    """``base`` plus the float32 ``delta``, with DoRA's row norms ``magnitude`` or None. A quantized base sits exactly on
+    its grid, so round to nearest takes an update below half a step back out. Keep the grid and round the update up or
+    down at random, by the fraction of a step left over: it then survives on average, except where a code is already at
+    the end of the grid. Groups that move by more than a third of a step, or are nan, are quantized again as mlx-lm does."""
     import copy
     import zlib
     bits, size = base.bits, base.group_size
     seed = zlib.crc32(str(key).encode("utf-8")) ^ _MLX_SR_SEED
-    # About a million weights at a time, one block after the other, as each weight takes 40 bytes on the way.
-    block, parts = max(1, 2 ** 20 // weight.shape[-1]), []
-    for start in range(0, weight.size // weight.shape[-1], block):
-        packed, scales, biases, was, new = (
-            x.reshape(-1, x.shape[-1])[start:start + block] for x in (base.weight, base.scales, base.biases, old, weight))
+    # About a million weights at a time, one block after the other, as each weight takes 50 bytes on the way.
+    block, parts = max(1, 2 ** 20 // delta.shape[-1]), []
+    for start in range(0, delta.size // delta.shape[-1], block):
+        packed, scales, biases, change = (
+            x.reshape(-1, x.shape[-1])[start:start + block] for x in (base.weight, base.scales, base.biases, delta))
         if parts:
-            new = mx.depends(new, parts[-1])
-        steps = (new - was).reshape(*scales.shape, size) / scales[..., None].astype(mx.float32)
+            packed = mx.depends(packed, parts[-1])
+        old = mx.dequantize(packed, scales, biases, size, bits, dtype = mx.float32)
+        new = old + change
+        if magnitude is not None:
+            new = (magnitude[start:start + block] / mx.linalg.norm(new, axis = 1))[:, None] * new
+        steps = (new - old).reshape(*scales.shape, size) / scales[..., None].astype(mx.float32)
         keep = mx.mean(steps * steps, axis = -1) <= 1 / 9
         one = mx.ones(scales.shape, dtype = mx.float16)
         codes = mx.dequantize(packed, one, mx.zeros_like(one), size, bits).reshape(steps.shape)
@@ -19107,11 +19111,12 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
         delta = mx.matmul(scale * lora_b.T, lora_a.T, stream = stream)
         output_dims, input_dims = weight.shape
         fused = nn.Linear(input_dims, output_dims, bias = "bias" in base)
-    old, weight = weight, weight + delta
-    if kind in (DoRALinear, DoRAEmbedding):
-        weight = (module.m.astype(mx.float32) / mx.linalg.norm(weight, axis = 1))[:, None] * weight
+    magnitude = module.m.astype(mx.float32) if kind in (DoRALinear, DoRAEmbedding) else None
     if not dequantize and type(base) is not dense_types[kind]:
-        return _merge_on_quantized_grid(base, old, weight, key)
+        return _merge_on_quantized_grid(base, delta, magnitude, key)
+    weight = weight + delta
+    if magnitude is not None:
+        weight = (magnitude / mx.linalg.norm(weight, axis = 1))[:, None] * weight
     fused.weight = _mlx_round_merged_weight(weight, out_dtype, key) if out_dtype != mx.float32 else weight
     if "bias" in base and not isinstance(fused, nn.Embedding):
         fused.bias = base.bias
