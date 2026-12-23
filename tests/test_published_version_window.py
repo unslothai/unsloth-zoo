@@ -40,8 +40,8 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 TESTED_CEILING = Version("5.27.1")
 
 # Newest torch the matrix was run against, and the exclusive bound that admits it.
-TESTED_TORCH = Version("2.15.0")
-TORCH_BOUND = "<2.16.0"
+TESTED_TORCH = Version("2.16.0")
+TORCH_BOUND = "<2.17.0"
 
 # Floor since peft declares none: peft 0.18.0 needs transformers.modeling_layers (4.52.0+); 4.51.3
 # resolves but fails unsloth_zoo.saving_utils import; 4.52.4 floor, 4.52.0-4.52.3 rejected.
@@ -245,7 +245,7 @@ def test_no_workflow_mirror_of_the_torch_bound_drifted() -> None:
             f"{name} installs {drifted}, which excludes the {TESTED_TORCH} pyproject now "
             f"admits, so the lane tests a torch users do not get."
         )
-        # Mirrors must copy the published bound; a <2.16.0 widening installs untested 2.15.x.
+        # Mirrors must copy the published bound; a <2.18.0 widening installs untested 2.17.x.
         widened = sorted(
             raw
             for raw in mirrors[name]
@@ -469,8 +469,8 @@ def test_the_ceiling_helper_reports_the_tightest_upper_bound() -> None:
 
 
 def test_a_widened_torch_bound_is_rejected_even_though_it_admits_the_tested_release() -> None:
-    """Negative control: <2.17.0 admits 2.15.0 but would publish untested torch 2.16.x."""
-    widened = SpecifierSet(">=2.4.0,<2.17.0")
+    """Negative control: <2.18.0 admits 2.16.0 but would publish untested torch 2.17.x."""
+    widened = SpecifierSet(">=2.4.0,<2.18.0")
     assert TESTED_TORCH in widened, "the premise: an admission-only check cannot see this"
     assert _ceiling_bound(widened) != _ceiling_bound(SpecifierSet(TORCH_BOUND))
     assert _ceiling_bound(SpecifierSet(f">=2.4.0,{TORCH_BOUND}")) == _ceiling_bound(SpecifierSet(TORCH_BOUND))
