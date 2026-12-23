@@ -2,6 +2,7 @@
 """Fast Verify weight repacking on real MLX: packed tiles and records, their calibration and routes, and restore to stock."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy, deepcopy
 from types import SimpleNamespace
@@ -943,6 +944,41 @@ def test_native_checkpoints_restore_stock_layouts(monkeypatch, tmp_path):
     assert type(fresh_head) is nn.QuantizedLinear
     for name, data in zip(repack.STOCK_FIELDS, original, strict=True):
         assert np.array_equal(np.array(fresh_head[name].view(mx.uint8)), data)
+
+
+def _pack_from_another_thread(model):
+    """Pack `model` as a warm-up on another thread would, unless this thread holds the layouts."""
+    def warm_up():
+        if repack.conversion_lock.acquire(blocking=False):
+            try:
+                inference.pin_fast_verify(model, True)
+            finally:
+                repack.conversion_lock.release()
+
+    mx.eval(model.parameters())   # a lazy array belongs to the thread that built it
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(warm_up).result()
+
+
+@nax_only
+def test_a_projection_packed_on_another_thread_serves_this_one(monkeypatch):
+    x = mx.random.normal((1, 512), key=mx.random.key(3)).astype(mx.bfloat16)
+    for _ in range(2):   # the second pack of a shape skips checks that would evaluate it
+        model, head, _ = _setup_compact_head(monkeypatch, via="none")
+        _pack_from_another_thread(model)
+        assert repack.read_record(head) is not None
+        mx.eval(head(x))
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_tile_published_on_another_thread_is_evaluated(dtype):
+    p = nn.QuantizedLinear(512, 64, bias=False, bits=4)
+    p.set_dtype(dtype)
+    tile = repack.record_pack(tuple(p[name] for name in repack.STOCK_FIELDS), 4)
+    mx.eval(tile)
+    with ThreadPoolExecutor(1) as pool:
+        packed = pool.submit(repack.RepackedLinear, tile, dtype, _evaluated=True).result()
+    mx.eval(packed["repacked"])
 
 
 @pytest.mark.parametrize("bits", [3, 4])
