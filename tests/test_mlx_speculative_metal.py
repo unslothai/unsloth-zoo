@@ -6359,7 +6359,9 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         run_plain_pause(True, [0.10, 0.06], 0.02, 0.08, 2)
         run_plain_pause(False, [0.10, 0.04], 5.0, 0.04, 2)
     del timed_round, run_plain_pause, eng2
+    orig_push = orig_round = drafter2 = None   # a live drafter keeps Fast Verify, and so trees, off
     gc.collect()
+    assert inference._FAST_VERIFY_PIN not in inference._fast_verify_state(model)
     # 3) Tree-only reply (_tree_round on fresh engine): proves tree_commit ran and live tree scan skips.
     with _tree_mode(model, monkeypatch):
         _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0][:16], SamplingParams())[0], ids[1][:6])
@@ -6642,6 +6644,7 @@ def test_a_context_block_projects_only_the_rows_its_sliding_layers_keep(qwen, mo
     projected, fc = [], drafter.model.fc
     monkeypatch.setattr(drafter.model, "fc", lambda x: projected.append(x.shape[1]) or fc(x))
     rows = []
+    monkeypatch.setattr(drafter.model, "prefill_context_limit", None, raising = False)   # mlx-vlm 0.8.6 trims the context itself
     for context_rows in (23, None):
         drafter.context_rows, row = context_rows, ContextRow(drafter.model.make_cache())
         drafter.push(row, [5], hidden)

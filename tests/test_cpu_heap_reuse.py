@@ -266,11 +266,11 @@ print(json.dumps([base, loaded, rss()]))
 """
 
 
-def _run_probe(code, extra):
+def _run_probe(code, extra, timeout = 600):
     env = {k: v for k, v in os.environ.items() if k not in _MALLOC_ENV and k != "UNSLOTH_CPU_HEAP_TRIM"}
     env.update(extra)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(_ROOT), env.get("PYTHONPATH")]))
-    out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 600)
+    out = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = timeout)
     assert out.returncode == 0, out.stderr[-3000:]
     return json.loads(out.stdout.strip().splitlines()[-1])
 
@@ -301,6 +301,47 @@ def test_state_kept_after_train_is_returned_when_the_trainer_is_freed():
 def test_trim_after_free_opt_out():
     base, after_train, after_del = _run_freed_after({"UNSLOTH_CPU_HEAP_TRIM": "0"})
     assert after_del - base > 1000, (base, after_train, after_del)
+
+
+def test_no_trim_timer_starts_while_python_shuts_down(monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    started = []
+
+    class Timer:
+        def __init__(self, delay, function):
+            pass
+
+        def start(self):
+            started.append(1)
+
+    monkeypatch.setattr(runtime.threading, "Timer", Timer)
+    monkeypatch.setattr(runtime, "_TRIM_PENDING", False)
+    monkeypatch.setattr(runtime.sys, "is_finalizing", lambda: True)
+    runtime._schedule_heap_trim()
+    assert started == [] and runtime._TRIM_PENDING is False
+    monkeypatch.setattr(runtime.sys, "is_finalizing", lambda: False)
+    runtime._schedule_heap_trim()
+    assert started == [1]
+
+
+_EXIT_PROBE = """
+import gc, json, os, sys, threading
+from unsloth_zoo.cpu import runtime
+class Timer(threading.Timer):
+    def start(self, _write = os.write, _finalizing = sys.is_finalizing):
+        if _finalizing(): _write(1, b"TIMER AT EXIT")
+        super().start()
+runtime.threading.Timer = Timer
+with runtime.cpu_heap_reuse() as (engaged, _):
+    pass
+print(json.dumps([engaged, runtime._gc_trim in gc.callbacks]), flush = True)
+"""
+
+
+@_glibc_linux
+def test_process_ends_after_a_heap_reuse_scope():
+    # The last gc at shutdown started the timer: Python 3.10 / 3.11 then never ended, 3.12+ refuses the thread.
+    assert _run_probe(_EXIT_PROBE, {}, timeout = 120) == [True, True]
 
 
 def test_trim_waits_for_open_scopes_and_skips_permanent_reuse(monkeypatch):

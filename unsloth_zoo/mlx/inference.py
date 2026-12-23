@@ -25365,7 +25365,7 @@ def _wired_limit_of(model_bytes, streams):
     if not mx.metal.is_available():
         yield
         return
-    max_rec_size = mx.device_info()["max_recommended_working_set_size"]
+    max_rec_size = mx.device_info(mx.gpu)["max_recommended_working_set_size"]
     if model_bytes > 0.9 * max_rec_size:
         print(f"[WARNING] Generating with a model that requires {model_bytes // 2**20} MB "
               f"which is close to the maximum recommended size of {max_rec_size // 2**20} "
@@ -25476,7 +25476,8 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
         ane_prefill = resident.ane_prefill if ane_prefill is None else ane_prefill
         resident.invalidate()
     try:
-        _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width)
+        with offload.hold_ram_fills():
+            _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width)
     finally:
         if resident is not None:
             model.__dict__[_RESIDENT_SCOPES] = resident
