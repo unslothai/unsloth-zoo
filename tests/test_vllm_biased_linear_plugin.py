@@ -96,7 +96,7 @@ def test_the_bias_is_a_second_op_only_where_the_bug_is(monkeypatch, capfd, cuda,
 
     method = UnquantizedLinearMethod()
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
-        layer = types.SimpleNamespace(weight = torch.randn(8, 16, dtype = dtype))
+        layer = types.SimpleNamespace(weight = torch.randn(8, 16, dtype = dtype) / 4)
         bias = torch.randn(8, dtype = dtype)
         for shape in ((5, 16), (2, 5, 16), (1, 16)):
             x = torch.randn(shape, dtype = dtype)
