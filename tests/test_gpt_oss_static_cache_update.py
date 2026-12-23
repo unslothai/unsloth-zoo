@@ -32,7 +32,7 @@ from unsloth_zoo import gpt_oss_decode_fused as F  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-# transformers' ring buffer window: one update for a filling, full and wrapping window.
+# True when transformers' sliding window is a ring buffer, which takes the fast update on every step.
 RING = hasattr(cache_utils.StaticSlidingWindowLayer(12, 4), "slots")
 verified = pytest.mark.skipif(not F._static_classes(), reason = "transformers' static cache update is not a verified one")
 
@@ -92,7 +92,7 @@ def test_uncovered_calls_return_none(monkeypatch):
         k1, v1 = _kv(g, 1, "cpu", torch.float32)
         assert F.static_cache_update(cache, k, v, 0) is None  # more than one token
         if not RING:
-            assert F.static_cache_update(cache, k1, v1, 1) is None  # sliding layer not full yet
+            assert F.static_cache_update(cache, k1, v1, 1) is None
         assert F.static_cache_update(cache, k1, v1, 2) is None  # no such layer
         assert F.static_cache_update(cache, k1.double(), v1.double(), 0) is None  # dtype differs from the cache
         assert F.static_cache_update(cache, k1[:1], v1[:1], 0) is None  # batch differs

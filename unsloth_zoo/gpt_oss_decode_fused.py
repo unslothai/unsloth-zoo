@@ -302,7 +302,7 @@ def _static_classes():
 
 def static_cache_update(cache, key_states, value_states, layer_idx):
     """cache.update(key_states, value_states, layer_idx) for one new token on an initialized StaticLayer or a
-    StaticSlidingWindowLayer (full, when it rolls), with the same results and state; None when the call is not covered (callers
+    StaticSlidingWindowLayer (once full, or a ring buffer), with the same results and state; None when the call is not covered (callers
     then run cache.update)."""
     if (
         not _CACHE_ENABLED or key_states.shape[-2] != 1 or key_states.device.type not in ("cuda", "cpu")
@@ -350,7 +350,6 @@ def static_cache_update(cache, key_states, value_states, layer_idx):
         if window is not None:
             if window.device != keys.device:
                 return None
-            # transformers' ring buffer: the same copies at the position's slot.
             position = position % window
             layer.is_empty = False
         position = position.view(1)
