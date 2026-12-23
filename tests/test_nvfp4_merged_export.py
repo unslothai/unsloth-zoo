@@ -413,3 +413,19 @@ def test_low_disk_push_uploads_only_decoded_weights(tmp_path, monkeypatch):
     index = json.loads(uploaded["model.safetensors.index.json"])["weight_map"]
     assert index == {k: name for name, shard in shards.items() for k in shard}
     assert torch.equal(tensors["model.layers.0.mlp.up_proj.weight"], decoded["model.layers.0.mlp.up_proj.weight"])
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_a_quantized_base_without_an_adapter_is_written_as_16bit(fp8, tmp_path):
+    spec = H.make_spec("qwen3")
+    packed, decoded, decoded_dir = _nvfp4_checkpoint(str(tmp_path), spec, fp8 = fp8, shards = 2, scales_apart = True)
+    model = _loaded(decoded_dir, packed)
+    kwargs = dict(model = model, tokenizer = None, save_method = "merged_16bit", output_dtype = torch.bfloat16)
+    out = str(tmp_path / "out")
+    saving_utils.merge_and_overwrite_lora(lambda *a, **k: packed, save_directory = out, without_adapter = True, **kwargs)
+    merged = H.read_safetensors_dir(out)
+    assert set(merged) == set(decoded) and all(torch.equal(merged[k], decoded[k]) for k in decoded)
+    assert "quantization_config" not in json.load(open(os.path.join(out, "config.json")))
+    # Without the flag a model without an adapter is still skipped.
+    with pytest.warns(UserWarning, match = "not a PeftModel"):
+        assert saving_utils.merge_and_overwrite_lora(lambda *a, **k: packed, save_directory = str(tmp_path / "no"), **kwargs) is None

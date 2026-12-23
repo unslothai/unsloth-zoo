@@ -6180,6 +6180,7 @@ def merge_and_overwrite_lora(
     low_disk_space_usage = False,
     use_temp_file        = False,
     cleanup_temp_file    = True,
+    without_adapter      = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Directly downloads 16bit original weights and merges LoRA
@@ -6214,7 +6215,8 @@ def merge_and_overwrite_lora(
     config = model.config
 
     for loop_iteration in range(2):
-        if not isinstance(model, PeftModel):
+        # `without_adapter`: write the 16-bit weights of the model's own quantized checkpoint, with nothing to merge.
+        if not isinstance(model, PeftModel) and not (without_adapter and save_method == "merged_16bit"):
             warnings.warn("Model is not a PeftModel (no Lora adapters detected). Skipping Merge. Please use save_pretrained() or push_to_hub() instead!")
             return None
         if loop_iteration == 0:
@@ -7183,7 +7185,7 @@ def merge_and_overwrite_lora(
     peft_config = getattr(model, "peft_config", {})
     bias_modes = {
         getattr(peft_config.get(adapter), "bias", "none")
-        for adapter in getattr(model, "active_adapters", ["default"])
+        for adapter in ([] if without_adapter else getattr(model, "active_adapters", ["default"]))
     }
     bias_modules = {
         key for key, stats in lora_weights.items()
