@@ -635,10 +635,10 @@ class _RowTable:
         self.resident = min(int(resident), rows)
         self.held = []
         if self.resident:
-            from .inference import _wired_limit_of
+            from .generate import wired_load
 
             # Copied from the map, a field at a time: a staging buffer would hold the prefix twice.
-            with _wired_limit_of(0, None):
+            with wired_load():
                 for field in self.fields:
                     self.held.append(field.to_mx(field.map[:self.resident]))
                     mx.eval(self.held[-1])
