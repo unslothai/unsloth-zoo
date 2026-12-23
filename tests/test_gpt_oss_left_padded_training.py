@@ -24,7 +24,7 @@ M = pytest.importorskip("transformers.models.gpt_oss.modeling_gpt_oss")
 
 
 @pytest.fixture
-def backbone(monkeypatch):
+def backbone(monkeypatch, compile_enabled):  # CI sets UNSLOTH_COMPILE_DISABLE, which skips the flex patch
     import unsloth_zoo
     from unsloth_zoo.temporary_patches import gpt_oss
 
