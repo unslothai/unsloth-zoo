@@ -71,6 +71,7 @@ from .utils import (
     _vlm_token_aligned_sidecars,
     _vlm_width_survey,
     encode_mlx_text,
+    without_kept_positions,
 )
 
 
@@ -356,7 +357,8 @@ def _scored_as_step(logps, step_compiled):
                 if key not in compiled:
                     run = lambda batch, lengths, indices, prefix: mx.value_and_grad(
                         lambda anchor: (anchor, logps(model, batch, lengths, indices, prefix)))(mx.array(0.0))[0][1]
-                    compiled[key] = mx.compile(run, inputs=[model.state, mx.random.state], outputs=[mx.random.state])
+                    compiled[key] = without_kept_positions(model, mx.compile(
+                        without_kept_positions(model, run), inputs=[model.state, mx.random.state], outputs=[mx.random.state]))
                 return compiled[key](batch, lengths, indices, prefix)
             except Exception as error:
                 # Scoring runs while a batch is fetched, outside the step's compile fallback: score eagerly instead.

@@ -11192,6 +11192,25 @@ def recompute_in_backward(fn, captured):
     return call
 
 
+def without_kept_positions(model, fn):
+    """fn run without the MRoPE positions mlx-vlm keeps on its modules, before and after: a compiled fn captures them with
+    the model's state, and mx.compile reads past its outputs when a replay finds more arrays there than its trace left."""
+    kept = [
+        (module, name) for _, module in model.named_modules()
+        for name in ("_position_ids", "_rope_deltas") if hasattr(module, name)
+    ]
+
+    def call(*args, **kwargs):
+        for module, name in kept:
+            setattr(module, name, None)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for module, name in kept:
+                setattr(module, name, None)
+    return call if kept else fn
+
+
 @contextlib.contextmanager
 def _preserved_preprocessing_rng():
     """Restore process-global RNG state after the block, so the descriptor survey's augmenting processor does not shift
