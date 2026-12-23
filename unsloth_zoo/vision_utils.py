@@ -1830,9 +1830,18 @@ def _flatten_images(images):
 pass
 
 
+def _restore_image_padding(processor):
+    """Restore padding that a shipped `"do_pad": null` turns off (since transformers 5.18, null means no padding)."""
+    image_processor = getattr(processor, "image_processor", None)
+    if getattr(type(image_processor), "do_pad", None) is True and getattr(image_processor, "do_pad", True) is None:
+        image_processor.do_pad = True
+
+
 def patch_medias_processor(processor):
     """Let Kimi K2.5 / K2.7 `medias=` processors take `processor(text=..., images=...)`;
-    remote `messages=` / `medias=` calls are unchanged. Returns True if patched."""
+    remote `messages=` / `medias=` calls are unchanged. Returns True if patched.
+    Also restores unset image padding: the model loader calls this for every image processor."""
+    _restore_image_padding(processor)
     import inspect
     from transformers.feature_extraction_utils import BatchFeature
     cls = type(processor)
