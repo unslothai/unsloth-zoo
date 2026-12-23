@@ -51,8 +51,8 @@ def _a100_route(N, K, M):
 
 
 _ROWS = (1, 2, 4, 8, 16)
-# RTX 4090: every shard of a layer in the 4-bit notebook models (Llama 3, Mistral, Qwen2.5 / 3, Phi-4) and three widths
-# between them. Per shape, the kernel at 1, 2, 4, 8 and 16 rows that took at most 0.97x of bitsandbytes' time, else 0.
+# RTX 4090, (N, K): the kernel at each of _ROWS that took at most 0.97x of bitsandbytes' time, else 0.
+# Layer shards of Llama 3.1 8B, Mistral 7B, Qwen2.5 1.5B / 3B / 7B, Qwen3 4B / 8B, Phi-4, and some other widths.
 _RTX_4090_KERNELS = {
     (4096, 4096): (0, 1, 1, 2, 3),
     (1024, 4096): (1, 1, 1, 1, 3),
