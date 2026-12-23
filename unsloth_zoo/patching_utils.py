@@ -653,6 +653,24 @@ def _protect_muse_glimmer_vision(model):
     tower.ln_post.float().register_forward_hook(lambda module, args, output: output.half())
 
 
+def _grow_untied_embeddings(model, n_rows):
+    """Grow the embedding and its untied lm_head to n_rows. New rows start at the mean of the old ones, as in
+    add_new_tokens: transformers' mean_resizing samples them, so every load of the same base would differ."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    from .tokenizer_utils import _accepts_mean_resizing
+    head = model.get_output_embeddings()
+    if getattr(head, "_unsloth_packed_lm_head", False):
+        head.unsloth_densify(reason = "the tokenizer has more tokens than the lm_head has rows")
+    old = [(m.weight.shape[0], m.weight.mean(0, dtype = torch.float32)) for m in (model.get_input_embeddings(), head)]
+    # Also updates model.vocab_size and the text config, which some models' losses reshape by.
+    model.resize_token_embeddings(n_rows, **({"mean_resizing": False} if _accepts_mean_resizing(model) else {}))
+    grown = model.get_input_embeddings().weight, model.get_output_embeddings().weight
+    with torch.no_grad():
+        for weight, (rows, mean) in zip(grown, old): weight[rows:] = mean.to(weight.dtype)
+    return grown
+pass
+
+
 def patch_model_and_tokenizer(
     model,
     tokenizer,
@@ -942,7 +960,11 @@ def patch_model_and_tokenizer(
         # Workaround randomnly fixes it for torch versions < 2.
         requires_grad = old_input_embedding.requires_grad
         old_input_embedding.requires_grad_(False)
-        old_input_embedding.resize_(len(tokenizer), old_input_embedding.shape[1])
+        if not is_tied and (packed_output or (old_output_embedding.numel() != 0 and old_output_embedding.is_floating_point())):
+            # config.vocab_size covers the untied lm_head too: left short, a full save cannot be reloaded.
+            old_input_embedding, old_output_embedding = _grow_untied_embeddings(model, len(tokenizer))
+        else:
+            old_input_embedding.resize_(len(tokenizer), old_input_embedding.shape[1])
         old_input_embedding.requires_grad_(requires_grad)
 
         # Fix up all vocab sizes
