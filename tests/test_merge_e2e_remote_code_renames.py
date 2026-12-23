@@ -157,7 +157,7 @@ def _lora_weights(entries):
 
 def _lora(out_features, in_features):
     module = torch.nn.Linear(in_features, out_features, bias = False)
-    return SU.LoraStats(module, torch.zeros(2, in_features), torch.zeros(out_features, 2), 1.0)
+    return SU.LoraStats(module, torch.zeros(2, in_features), torch.ones(out_features, 2), 1.0)
 
 
 def test_adapters_only_on_an_omitted_tower_still_save(monkeypatch):
