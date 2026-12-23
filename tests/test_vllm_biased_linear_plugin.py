@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""unsloth_zoo's vLLM plugin: on compute capability 12.0 with cuBLASLt 13 before 13.11, a bf16 / fp16 linear layer adds its
-bias by a second op, because one GEMM with the bias inside loses precision there."""
-
 import importlib.util
 import json
 import os
@@ -63,8 +60,8 @@ def test_vllm_finds_the_plugin():
     [
         ("13.0", 130101, [(12, 0)], None, True),
         ("13.2", 130403, [(9, 0), (12, 0)], None, True),
-        ("13.0", None, [(12, 0)], None, True),  # version not readable
-        ("13.2", 131100, [(12, 0)], None, False),  # fixed library
+        ("13.0", None, [(12, 0)], None, True),
+        ("13.2", 131100, [(12, 0)], None, False),
         ("13.0", 130101, [(12, 0)], "0", False),
         ("13.0", 130101, [(9, 0), (10, 0), (10, 3), (12, 1)], None, False),
         ("13.0", 130101, [], None, False),
@@ -105,7 +102,6 @@ def test_the_bias_is_a_second_op_only_where_the_bug_is(monkeypatch, capfd, cuda,
             x = torch.randn(shape, dtype = dtype)
             with _Ops() as ops:
                 out = method.apply(layer, x, bias)
-            # float32 is not affected, and one row is right as it is.
             assert ("addmm" not in ops.names) is (split and dtype != torch.float32 and shape != (1, 16))
             want = F.linear(x, layer.weight, bias)
             assert out.shape == want.shape and out.dtype == dtype
@@ -163,7 +159,7 @@ print(json.dumps([UnquantizedLinearMethod.apply.__module__, len([f for f in sys.
 def test_cuda_may_start_while_vllm_is_importing(tmp_path, during):
     path = tmp_path / "vllm" / "model_executor" / "layers" / "linear.py"
     path.parent.mkdir(parents = True)
-    (tmp_path / "vllm" / "__init__.py").touch()  # before an installed vLLM
+    (tmp_path / "vllm" / "__init__.py").touch()  # a regular package, so it shadows an installed vLLM
     path.write_text(textwrap.dedent(_LINEAR.format(during = during)), encoding = "utf-8")
     env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_BIASED_LINEAR_FIX"}
     env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), str(ROOT)])
