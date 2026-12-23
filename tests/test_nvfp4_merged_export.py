@@ -426,7 +426,6 @@ def test_a_quantized_base_without_an_adapter_is_written_as_16bit(fp8, tmp_path):
     merged = H.read_safetensors_dir(out)
     assert set(merged) == set(decoded) and all(torch.equal(merged[k], decoded[k]) for k in decoded)
     assert "quantization_config" not in json.load(open(os.path.join(out, "config.json")))
-    # Without the flag a model without an adapter is still skipped.
     with pytest.warns(UserWarning, match = "not a PeftModel"):
         assert saving_utils.merge_and_overwrite_lora(lambda *a, **k: packed, save_directory = str(tmp_path / "no"), **kwargs) is None
 

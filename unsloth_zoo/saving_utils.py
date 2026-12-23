@@ -6214,7 +6214,6 @@ def merge_and_overwrite_lora(
     total_size_in_bytes = 0
     config = model.config
 
-    # `without_adapter`: write the 16-bit weights of the model's own quantized checkpoint. A PeftModel is still merged.
     without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
 
     for loop_iteration in range(2):
