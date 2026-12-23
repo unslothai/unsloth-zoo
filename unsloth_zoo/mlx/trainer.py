@@ -4138,9 +4138,13 @@ class MLXTrainer:
             "vision_tower", "vision_model", "vision_encoder",
         )
         adapter_keys = set(adapter_tensors)
+        # A reloaded PEFT adapter's modules_to_save norms are a choice, not an accident.
+        full_state = getattr(model, "_unsloth_full_state_modules", None) or {}
+        saved = tuple(f"{path}." for path, origin in full_state.items() if origin == "modules_to_save")
         suspect = [
             k for k in trainable
             if k not in adapter_keys
+            and not k.startswith(saved)
             and any(frag in k for frag in _NORM_FRAGMENTS)
             and not any(comp in k for comp in _INTENTIONAL_COMPONENTS)
         ]
