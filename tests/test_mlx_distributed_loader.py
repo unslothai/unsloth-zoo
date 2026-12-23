@@ -208,6 +208,7 @@ def test_qwen3_5_mtp_keys_do_not_shift_converted_norms(monkeypatch, raw_conv):
     module.TextModel = type("TextModel", (_Qwen35TextModel031,), {})
     monkeypatch.setitem(sys.modules, "mlx_lm.models.qwen3_5", module)
     monkeypatch.setattr(loader, "_install_mlx_model_file_guard", lambda: None)
+    monkeypatch.setattr(loader, "_mlx_download", lambda path: path)
 
     norm = "model.layers.0.input_layernorm.weight"
     conv = "model.layers.0.linear_attn.conv1d.weight"
@@ -218,7 +219,7 @@ def test_qwen3_5_mtp_keys_do_not_shift_converted_norms(monkeypatch, raw_conv):
     }
     loaded = {}
 
-    def load(_path):
+    def load(_path, model_config):
         loaded.update(module.TextModel().sanitize(weights))
         teacher = types.SimpleNamespace(trainable_parameters=dict)
         teacher.eval = teacher.freeze = lambda: None

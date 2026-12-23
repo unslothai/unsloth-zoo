@@ -142,12 +142,13 @@ def test_text_load_keeps_non_config_init_type_error(monkeypatch, tmp_path):
         loader._load_mlx_lm_with_strict_fallback("unsloth/Example", "lfm2", None, {})
 
 
-def _stub_model_args(monkeypatch, *required):
+def _stub_model_args(monkeypatch, *required, **defaulted):
     import dataclasses
     import mlx_lm.utils as lm_utils
 
     fields = [(name, object) for name in ("model_type", *required)]
     fields.append(("hidden_size", int, dataclasses.field(default=0)))
+    fields.extend((name, object, dataclasses.field(default=value)) for name, value in defaulted.items())
     args_class = dataclasses.make_dataclass("ModelArgs", fields)
     monkeypatch.setattr(
         lm_utils, "_get_classes", lambda config: (object, args_class), raising=False
@@ -182,6 +183,34 @@ def test_backfill_leaves_complete_and_underivable_configs(monkeypatch, tmp_path)
         tmp_path, {"model_type": "qwen3_next", "rope_parameters": {"rope_theta": 1}},
         {"rope_theta": 7},
     ) == {"rope_theta": 7}
+
+
+def test_backfill_reads_the_rope_settings_model_args_default(monkeypatch, tmp_path):
+    # mlx-lm's llama has these defaults, so it builds what transformers 5 saves with base 10000 and no scaling.
+    _stub_model_args(monkeypatch, rope_theta=10000, rope_scaling=None, rope_local_base_freq=10000)
+    scaling = {"rope_type": "llama3", "factor": 32.0, "original_max_position_embeddings": 8192}
+    llama = {"model_type": "llama", "rope_parameters": {"rope_theta": 500000.0, **scaling}}
+    assert _backfill(tmp_path, llama) == {"rope_theta": 500000.0, "rope_scaling": {**scaling, "type": "llama3"}}
+    assert _backfill(tmp_path, {**llama, "rope_scaling": scaling}, {"rope_theta": 7}) == {"rope_theta": 7}
+    assert _backfill(tmp_path, {
+        "model_type": "mistral", "rope_parameters": {"rope_theta": 1000000.0, "rope_type": "default"},
+    }) == {"rope_theta": 1000000.0}
+    linear = {"rope_type": "linear", "factor": 8.0}
+    assert _backfill(tmp_path, {"model_type": "gemma3_text", "rope_parameters": {
+        "full_attention": {"rope_theta": 1000000.0, **linear},
+        "sliding_attention": {"rope_theta": 20000.0, "rope_type": "default"},
+    }}) == {"rope_theta": 1000000.0, "rope_local_base_freq": 20000.0, "rope_scaling": {**linear, "type": "linear"}}
+    dynamic = {"rope_type": "dynamic", "factor": 2.0}
+    assert _backfill(tmp_path, {
+        "model_type": "llama", "rope_parameters": {"rope_theta": 500000.0, **dynamic},
+    }) == {"rope_theta": 500000.0}
+    assert _backfill(tmp_path, {
+        "model_type": "hunyuan_v1_dense", "rope_parameters": {"rope_theta": 10000.0, **dynamic, "alpha": 1000.0},
+    }) == {"rope_theta": 10000.0, "rope_scaling": {**dynamic, "alpha": 1000.0, "type": "dynamic"}}
+    _stub_model_args(monkeypatch, "rope_scaling", partial_rotary_factor=0.5)
+    assert _backfill(tmp_path, {"model_type": "exaone4", "rope_parameters": {
+        "rope_theta": 1000000.0, "rope_type": "default", "partial_rotary_factor": 0.25,
+    }}) == {"partial_rotary_factor": 0.25, "rope_scaling": {"rope_type": "default", "partial_rotary_factor": 0.25, "type": "default"}}
 
 
 def test_text_load_passes_backfilled_config(monkeypatch, tmp_path):

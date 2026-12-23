@@ -33,6 +33,7 @@ import math
 import os
 import traceback
 import re
+import reprlib
 import shutil
 import sys
 import tempfile
@@ -944,22 +945,37 @@ def _hf_config_default(model_type, key):
         return None
 
 
-# Transformers re-saves drop keys mlx-lm needs (unsloth issue 8126): v5 moves rope_theta into rope_parameters,
+# Transformers re-saves drop keys mlx-lm needs (unsloth issue 8126): v5 moves the RoPE keys into rope_parameters,
 # to_diff_dict drops class defaults, lfm2's block_ff_dim is intermediate_size; backfills match what transformers itself
 # loads, anything else keeps the incomplete-config error.
 _MLX_LM_CONFIG_BACKFILLS = {
-    "rope_theta": lambda config: (
-        config["rope_parameters"].get("rope_theta")
-        if isinstance(config.get("rope_parameters"), dict) else None
-    ),
     "block_ff_dim": lambda config: config.get("intermediate_size"),
     "tie_word_embeddings": lambda config: _hf_config_default(config.get("model_type"), "tie_word_embeddings"),
 }
 
 
+def _mlx_lm_rope_backfills(config, parameters):
+    """The top-level RoPE keys transformers 5 folds into rope_parameters. Most ModelArgs default them (llama: base 10000,
+    no scaling), so without them the model builds with the wrong rotations and no error."""
+    rope = config.get("rope_parameters")
+    if not isinstance(rope, dict) or "rope_parameters" in parameters:
+        return {}
+    local = rope.get("sliding_attention") or {}
+    rope = rope.get("full_attention") or rope  # Gemma 3: one dict per layer type
+    values = {key: rope.get(key) for key in ("rope_theta", "partial_rotary_factor", "original_max_position_embeddings")}
+    values["rope_local_base_freq"] = local.get("rope_theta")
+    rope_type = rope.get("rope_type", "default")
+    required = getattr(parameters.get("rope_scaling"), "default", None) is inspect.Parameter.empty
+    # Plain dynamic only scales past max_position_embeddings, and most mlx-lm models refuse it; Hunyuan's alpha always applies.
+    if required or rope_type != "default" and (rope_type != "dynamic" or rope.get("alpha")):
+        # mlx-lm's phi3 reads the older `type`.
+        values["rope_scaling"] = {**{k: v for k, v in rope.items() if k != "rope_theta"}, "type": rope_type}
+    return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = {}
+    filled = _mlx_lm_rope_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -971,7 +987,7 @@ def _mlx_lm_backfills(config, args_class):
 
 
 def _mlx_lm_config_backfill(model_name, model_path, model_config):
-    """model_config plus the required mlx-lm ModelArgs fields config.json lacks but implies."""
+    """model_config plus the mlx-lm ModelArgs fields config.json lacks but implies."""
     try:
         from mlx_lm.utils import _get_classes
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
@@ -984,7 +1000,7 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         return model_config
     if not filled:
         return model_config
-    listed = ", ".join(f"{key}={value!r}" for key, value in filled.items())
+    listed = ", ".join(f"{key}={reprlib.repr(value)}" for key, value in filled.items())
     print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
     return {**model_config, **filled}
 

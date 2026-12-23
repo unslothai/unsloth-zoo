@@ -68,6 +68,30 @@ def base_dir(tmp_path_factory):
     return str(path)
 
 
+@pytest.mark.parametrize("scaling", [None, {
+    "rope_type": "llama3", "factor": 32.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+    "original_max_position_embeddings": 32,
+}], ids=["default", "llama3"])
+def test_transformers_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, scaling):
+    """Transformers 5 saves the RoPE base and scaling under rope_parameters only, which mlx-lm's llama does not read."""
+    from unsloth_zoo.mlx.distill import load_teacher
+    from unsloth_zoo.mlx.loader import _mlx_lm_config_backfill
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=LAYERS, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=128, rope_theta=500000.0, rope_scaling=scaling,
+    )).to(torch.float32).eval()
+    model.save_pretrained(tmp_path)
+    ids = torch.randint(0, VOCAB, (1, 100))
+    with torch.no_grad():
+        expected = model(ids).logits.numpy()
+    student, _ = load_model(tmp_path, model_config=_mlx_lm_config_backfill("tiny", str(tmp_path), {}))
+    teacher, _ = load_teacher(str(tmp_path))
+    for ours in (student, teacher):
+        np.testing.assert_allclose(np.array(ours(mx.array(ids.numpy()))), expected, atol=1e-4)
+
+
 def _make_peft_adapter(base_dir, out, dtype=torch.float32,
                        save_embedding_layers=False, mutate=None, **lora_kwargs):
     model = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=dtype)
