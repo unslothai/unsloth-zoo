@@ -17081,7 +17081,7 @@ def _draft_layer_class(base):
         x = finish(self.attention_conv, self.self_attn(x, x_ctx, rope, cache, projected_context), dynamic, residual)
         residual = x
         x, dynamic = self.mlp_conv.prepare(self.post_attention_layernorm(x))
-        return finish(self.mlp_conv, self.mlp(x), dynamic, residual)
+        return finish(self.mlp_conv, _draft_mlp(self.mlp, x), dynamic, residual)
     return type(f"_FusedDraft{base.__name__}", (base,), {"__call__": call})
 
 
@@ -17207,6 +17207,18 @@ def _stock_call(p, rows):
     return native.__call__ if native is not None and _lane_low(p, rows) else type(p).__call__
 
 
+def _draft_mlp(mlp, x):
+    if (x.ndim != 3 or x.shape[:2] != (1, 16) or x.dtype != mx.bfloat16
+            or mx.default_device() != mx.gpu or nax.nax_available() or getattr(_LANE_STATE, "native", False)):
+        return mlp(x)
+    outer = getattr(_LANE_STATE, "draft_mlp_sums", None)
+    _LANE_STATE.draft_mlp_sums = [x, None]
+    try:
+        return mlp(x)
+    finally:
+        _LANE_STATE.draft_mlp_sums = outer
+
+
 def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_head = False):
     """`module`'s projection of x on the lane kernel where `row_invariant_lane_projections` covers it, or None."""
     if (packed and module.__dict__.get("_repack_small_rows") and isinstance(x, mx.array)
@@ -17220,6 +17232,19 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
             not module.__dict__.get("_unsloth_lane_qmm") or
             isinstance(x, mx.array) and x.ndim and x.shape[-1] and _lane_low(module, x.size // x.shape[-1]))):
         return None
+    draft = getattr(_LANE_STATE, "draft_mlp_sums", None)
+    if (draft is not None and x is draft[0] and not packed and not module.training and "bias" not in module
+            and module.group_size == 64 and module.bits == 4 and _verify_bindings_intact(bindings)):
+        rows, width = x.shape[1:]
+        weights = _lane_plain_ready(module, x.shape, rows, width, x.dtype, _packing_cache(_NAX_QMM_VERIFIED))
+        if weights is not None:
+            outputs = weights[0].shape[0]
+            flat = x.reshape(rows, width)
+            if draft[1] is None:
+                draft[1] = matmul._lane_sums_launch(rows, width, 64, x.dtype, paired = True)(inputs = [flat])[0]
+            launch = matmul._lane_simd_launch(rows, (outputs,), width, 64, 4, x.dtype, x.dtype, width // 64, None,
+                                              input_sums = True)
+            return launch(inputs = [flat, *weights, draft[1]])[0].reshape(1, rows, outputs)
     most = matmul.LANE_QMM_MAX_ROWS
     tile = module.repacked.reshape(module.repacked.shape[0], -1) if packed else None
 
@@ -18368,7 +18393,8 @@ def _sparse_head_candidates(head, hidden, shape, scan = None):
         ids = matmul.radix_shortlist(coarse(w, scales, biases))
     else:
         ids = mx.take(runs[0], matmul.radix_shortlist(mx.concatenate([coarse(*run) for run in runs[1]], axis = 1)))
-    values = matmul._lane_indexed(flat, w, scales, biases, ids, head.group_size, head.bits)
+    groups = 4 if 15 <= M <= 16 and head.group_size == 64 and head.bits == 6 and not nax.nax_available() else 1
+    values = matmul._lane_indexed(flat, w, scales, biases, ids, head.group_size, head.bits, simdgroups = groups)
     return ids, values
 
 
