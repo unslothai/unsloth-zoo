@@ -2258,6 +2258,7 @@ class SpeculativeEngine:
     _step_work: int = 0
     _plain_pipelined: bool = False
     _attention_tree_refused: bool = False
+    _ragged_batch_rounds: bool = False
 
     def __init__(self, model, controller: DraftController, drafter = None, logprobs: bool = False):
         from mlx_vlm.speculative.common import generation_stream, verify_forward
@@ -2428,6 +2429,7 @@ class SpeculativeEngine:
             self.draft_cache = _join(self.draft_cache, draft_cache, len(self._rows))
         self._cache = _join(self._cache, row.cache, len(self._rows))
         self._rows.append(state)
+        self._refresh_batch_rounds()
         self._prepared_plan = self._round_started = None
         self._interrupt_mtp_trial()
 
@@ -2443,6 +2445,7 @@ class SpeculativeEngine:
             retire(lambda: _row_cache(self._cache, self.rows.index(uid)))
         self._rows = [self._rows[i] for i in keep]
         self._cache = _split(self._cache, keep)
+        self._refresh_batch_rounds()
         if self.drafter is not None:
             self.draft_cache = _split(self.draft_cache, keep)
         self._reset_scan_timing()
@@ -2543,8 +2546,26 @@ class SpeculativeEngine:
         if emitted is not None and not finished:
             self._round_started = started
 
+    def _refresh_batch_rounds(self) -> None:
+        self._ragged_batch_rounds = False
+        if (len(self._rows) < 2 or self._batch_rounds
+                or not callable(getattr(self.lm, "requires_uniform_batch_acceptance", None))):
+            return
+        from mlx_vlm.models import cache
+        from mlx_vlm.speculative.common import _requires_uniform_batch_acceptance
+
+        from .inference import _fast_verify_decision
+
+        ragged = getattr(cache, "RaggedBatchKVCache", None)
+        self._ragged_batch_rounds = (
+            ragged is not None and bool(self._cache)
+            and all(type(entry) in (ragged, cache.BatchRotatingKVCache) for entry in self._cache)
+            and not _fast_verify_decision(self.lm)
+            and not _requires_uniform_batch_acceptance(getattr(self.drafter, "model", self.drafter), self.lm, self._cache)
+        )
+
     def _rounds_allowed(self) -> bool:
-        return self.round_refusal is None and (len(self._rows) == 1 or self._batch_rounds)
+        return self.round_refusal is None and (len(self._rows) == 1 or self._batch_rounds or self._ragged_batch_rounds)
 
     def _states(self, snapshot: bool = False, *, skip_copy: bool = False) -> list[RowState]:
         states = []
@@ -3138,7 +3159,7 @@ class SpeculativeEngine:
                     self.drafter.prefetch([None if row.finished else draft for row, draft in zip(rows, draft_rows)])
             # On the verify's stream: on another, the next verify would wait on a fence for the commit's writes.
             with mx.stream(self._stream), _defer_gdn_replay(deferred, retained):
-                prefix = [count + 1 for count in accepted]
+                prefix = list(map(len, emitted)) if self._ragged_batch_rounds else [count + 1 for count in accepted]
                 fast_commit = getattr(transaction, "_unsloth_commit_single", None) if device_chain else None
                 if fast_commit is None or not fast_commit(prefix[0]):
                     try:
@@ -3152,7 +3173,7 @@ class SpeculativeEngine:
                         self.lm(inputs[:, : prefix[0]], cache = self._cache, **self._position_kwargs())
                     else:
                         transaction.commit(prefix)
-                if len(set(accepted)) > 1:
+                if len(set(prefix)) > 1:
                     # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
                     for entry in self._cache:
                         padding = getattr(entry, "left_padding", None)
