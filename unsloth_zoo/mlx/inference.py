@@ -17239,12 +17239,11 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
         weights = _lane_plain_ready(module, x.shape, rows, width, x.dtype, _packing_cache(_NAX_QMM_VERIFIED))
         if weights is not None:
             outputs = weights[0].shape[0]
-            layout = matmul._lane_simd_layout(rows, outputs, width, 64, 4, False)
             flat = x.reshape(rows, width)
             if draft[1] is None:
                 draft[1] = matmul._lane_sums_launch(rows, width, 64, x.dtype)(inputs = [flat])[0]
             launch = matmul._lane_simd_launch(rows, (outputs,), width, 64, 4, x.dtype, x.dtype, width // 64, None,
-                                              layout = layout, input_sums = True)
+                                              input_sums = True)
             return launch(inputs = [flat, *weights, draft[1]])[0].reshape(1, rows, outputs)
     most = matmul.LANE_QMM_MAX_ROWS
     tile = module.repacked.reshape(module.repacked.shape[0], -1) if packed else None
