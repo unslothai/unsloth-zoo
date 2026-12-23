@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Sesame CSM: the usual LoRA target names also match its audio codec, which never trains, and newer Transformers names
-the codec's modules unlike the checkpoint. That must not refuse the merge; trained LoRA without a target still must."""
-
 import collections
 
 import pytest
@@ -95,7 +92,7 @@ def _stats(lora_B, **kwargs):
 @pytest.mark.parametrize("stats, reported", [
     (lambda: _stats(torch.zeros(16, 2)), False),
     (lambda: _stats(torch.ones(16, 2)), True),
-    (lambda: _stats(torch.zeros(16, 2), magnitude = torch.ones(16)), True),        # DoRA can still scale the base
+    (lambda: _stats(torch.zeros(16, 2), magnitude = torch.ones(16)), True),
     (lambda: _stats(torch.zeros(16, 2), lora_B_bias = torch.ones(16)), True),
     (lambda: _stats(torch.zeros(16, 2, device = "meta")), True),                    # unknown values are not zero
 ])

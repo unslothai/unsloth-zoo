@@ -8596,8 +8596,7 @@ pass
 
 
 def _lora_adds_nothing(lora_stats):
-    """An adapter at its initial value: merging it gives the base weight, so nothing is lost if it has no target.
-    CSM: LoRA on the audio codec, which `transformers` runs under `no_grad`. DoRA scales the base, so it never counts."""
+    """True if merging this adapter changes nothing: lora_B is all zeros, with no DoRA magnitude or lora_B bias (not no-ops even at zero)."""
     if lora_stats.magnitude is not None or lora_stats.lora_B_bias is not None: return False
     return lora_stats.lora_B.device.type != "meta" and not bool(lora_stats.lora_B.any())
 pass
@@ -8614,7 +8613,6 @@ def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_
     omit a tower. All four parts are required instead: a tensor at a pure prefix deletion of the
     LoRA path, of the shape the LoRA wraps, not already a resolved module's target, and the one
     rewrite must land every module it claims on a tensor of its own.
-    An adapter still at its initial value is not reported either: it has no training to lose.
     """
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, disk_keys, model_class_name = model_class_name,
