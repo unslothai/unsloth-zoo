@@ -37,6 +37,7 @@ _STEP = textwrap.dedent('''
     for name in ("is_flex_attention_decoding", "flex_attention_with_sink_decoding"):
         if not hasattr(FA, name):
             setattr(FA, name, None)
+    assert not G.UNSLOTH_COMPILE_DISABLE, "the patches under test are off"
     G.patch_GptOssAttention(); G.patch_GptOssModel()
     c = GptOssConfig(hidden_size = 64, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
                      num_key_value_heads = 2, head_dim = 16, num_local_experts = 4, num_experts_per_tok = 2,
@@ -78,6 +79,7 @@ def test_static_cache_step_reads_nothing_on_the_host_and_matches_the_full_forwar
     script.write_text(_STEP)
     env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", CUDA_VISIBLE_DEVICES = "",
                PYTHONPATH = _ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    env.pop("UNSLOTH_COMPILE_DISABLE", None)  # CI sets it, and it turns the patches under test off.
     proc = subprocess.run([sys.executable, str(script)], capture_output = True, text = True, env = env, timeout = 600)
     lines = [l for l in proc.stdout.splitlines() if l.startswith("RESULT ")]
     assert lines, proc.stdout[-3000:] + proc.stderr[-6000:]
