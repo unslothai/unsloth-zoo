@@ -47,6 +47,11 @@ GLM_LIKE = (
     "[gMASK]<sop>{%- for m in messages -%}{{- '<|' + m.role + '|>' + m.content -}}{%- endfor -%}"
     "{%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}"
 )
+# GLM-4-0414: newline after each role, but not in the generation prompt.
+GLM_0414_LIKE = (
+    "[gMASK]<sop>{%- for m in messages -%}{{- '<|' + m.role + '|>\\n' + m.content -}}{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}"
+)
 HUNYUAN_LIKE = (
     "{%- for m in messages -%}{%- if m.role == 'user' -%}{{- bos_token + m.content + '<|extra_0|>' -}}"
     "{%- else -%}{{- m.content + eos_token -}}{%- endif -%}{%- endfor -%}"
@@ -147,6 +152,27 @@ def test_autodetect_keeps_assistant_end_of_turn(family):
         seg = next(s for s in segments if a in s)
         tail = seg[seg.index(a) + len(a):].strip()
         assert tail in ends, f"{family}: turn {a!r} kept tail {tail!r}, want one of {ends}; kept {kept!r}"
+
+
+def test_autodetect_keeps_eos_that_opens_the_user_turn():
+    """GLM-4-0414: eos is "<|user|>". Stripping it left a bare "\\n" as the user marker, which masked
+    each answer from its first newline token."""
+    try:
+        from unsloth_zoo.dataset_utils import get_chat_template_parts, train_on_responses_only
+    except ImportError as e:
+        pytest.skip(f"unsloth_zoo unavailable: {e}")
+    import copy
+    tok = copy.deepcopy(_tokenizer("glm_like"))
+    tok.eos_token = "<|user|>"
+    tok.chat_template = GLM_0414_LIKE
+    assert get_chat_template_parts(tok) == ("<|user|>\n", "<|assistant|>\n")
+
+    answer = "- red\n- green\n- blue"
+    text = tok.apply_chat_template([{"role": "user", "content": "List colors"},
+                                    {"role": "assistant", "content": answer}], tokenize = False)
+    ids = tok(text, add_special_tokens = False)["input_ids"]
+    labels = train_on_responses_only(None, tokenizer = tok, return_function = True)({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([i for i, l in zip(ids, labels) if l != -100]).strip() == answer
 
 
 NEXT_SYS, NEXT_USER = "Ibex directive golf", "Ocelot question charlie"
