@@ -78,7 +78,7 @@ def test_deepseek_v4_outer_compressor_still_learns():
     assert {"model.layers.0.self_attn.compressor.kv_proj", "model.layers.0.self_attn.compressor.gate_proj"} <= picked
 
 
-@pytest.mark.parametrize("targets", [None, "all-linear", DEFAULT, r".*\.(q_proj|k_proj|v_proj|gate_proj|weights_proj)"],
+@pytest.mark.parametrize("targets", [None, "all-linear", DEFAULT, r".*\.(q_proj|k_proj|v_proj|gate_proj|up_proj|down_proj|weights_proj)"],
                          ids = ["auto", "all-linear", "default list", "regex"])
 @pytest.mark.parametrize("name", ["own", "glm_moe_dsa", "minimax_m3_vl"])
 def test_cpu_get_peft_model_trains_only_layers_that_learn(name, targets):
@@ -114,6 +114,12 @@ def test_naming_the_indexer_keeps_it_with_a_warning(route, targets, expected, mo
     assert {x.rsplit(".", 1)[1] for x in _indexers(picked)} == expected, sorted(picked)
     assert len(picked) == 4, sorted(picked)
     assert any("will not train" in message for message in warnings), warnings
+
+
+def test_all_linear_is_read_in_any_case():
+    # PEFT lowercases it too.
+    wrapped = _wrapped(_cpu_lora(_model("own"), "All-Linear"))
+    assert wrapped and not _indexers(wrapped), sorted(wrapped)
 
 
 def test_caller_exclude_modules_is_kept():

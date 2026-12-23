@@ -194,7 +194,7 @@ def exclude_token_selectors(model, requested, target_modules, exclude_modules = 
     left_out, asked_for = _split_token_selectors(model, requested)
     if not left_out and not asked_for:
         return exclude_modules
-    if target_modules is not None and target_modules != "all-linear":
+    if target_modules is not None and str(target_modules).lower() != "all-linear":
         is_regex = isinstance(target_modules, str)
         targets = [target_modules] if is_regex else list(target_modules)
         left_out, asked_for = (

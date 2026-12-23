@@ -9621,6 +9621,10 @@ def _resolve_lora_keys(model, target_modules):
     if not any("indexer" in str(target) for target in target_modules):
         learning = {name.rsplit(".", 1)[-1] for name in keys if not _in_token_selector(name)}
         keys = {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}
+    asked_for = sorted(name for name in keys if _in_token_selector(name))
+    if asked_for:
+        warnings.warn(f"Unsloth: target_modules selects sparse attention indexer projection(s) such as {asked_for[0]}; "
+                      "the indexer only picks tokens and gets no gradient, so these adapters will not train.", stacklevel=3)
     return keys
 
 
