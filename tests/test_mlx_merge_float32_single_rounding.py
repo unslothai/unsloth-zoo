@@ -115,6 +115,15 @@ def test_stochastic_default_keeps_a_delta_below_half_a_bf16_step(monkeypatch):
     assert not mx.array_equal(sr, _fuse_mlx_module(lora, True, key="other.q_proj").weight).item()
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_default_rounds_a_strong_lora_to_nearest(monkeypatch, dtype):
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    lora = _factors(LoRALinear.from_base(_linear(dtype), r=R, scale=2.0), rel=0.05)
+    assert mx.array_equal(_fuse_mlx_module(lora, True).weight, _exact(lora).astype(dtype)).item()
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "stochastic")
+    assert not mx.array_equal(_fuse_mlx_module(lora, True).weight, _exact(lora).astype(dtype)).item()
+
+
 def test_stochastic_float16_is_unbiased_and_stays_between_neighbours(monkeypatch):
     from unsloth_zoo.mlx.utils import _mlx_stochastic_round
     x = mx.array(np.float32(1.0) + np.arange(4096, dtype=np.float32) * np.float32(2.0 ** -14))

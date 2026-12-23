@@ -15,7 +15,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stochastic merge rounding keeps sub-ulp LoRA deltas in expectation."""
+"""Merged weights round to nearest, except in layers where that would drop part of the LoRA: those round at random."""
 
 from __future__ import annotations
 
@@ -101,6 +101,8 @@ def test_mode_switch(monkeypatch):
     out = S._round_merged_weight(x, torch.bfloat16, "k")
     assert out.dtype == torch.bfloat16 and bool((out.float() != 1.0).any())
     assert S._round_merged_weight(x, torch.float32, "k") is x
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "auto")
+    assert S._merge_rounding_mode() == "auto"
     monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "bogus")
     with pytest.warns(UserWarning):
         assert S._merge_rounding_mode() == "nearest"
@@ -133,9 +135,99 @@ def _merge_tiny_delta(tmp_path, tag, mode, monkeypatch):
     return H.read_safetensors_dir(base_dir), H.read_safetensors_dir(out_dir), deltas
 
 
-def test_default_mode_is_stochastic(monkeypatch):
+def _bits(x):
+    return x.contiguous().view(torch.int16)
+
+
+def _set_deltas(model, strong):
+    """`strong(i)`: layer i gets a LoRA of a few percent of its weight (nearest keeps it), else DELTA everywhere (lost)."""
+    names = {True: set(), False: set()}
+    gen = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for i, (name, mod) in enumerate(H._iter_lora_modules(model)):
+            a, b = mod.lora_A["default"].weight, mod.lora_B["default"].weight
+            per_expert = a.shape[0] // (H._EXPERTS if getattr(mod, "parameter_name", None) else 1)
+            if strong(i):
+                a.copy_(torch.randn(a.shape, generator=gen)); b.copy_(torch.randn(b.shape, generator=gen) * 0.02)
+            else:
+                a.fill_(DELTA / per_expert / mod.scaling["default"]); b.fill_(1.0)
+            names[bool(strong(i))].add(name)
+    return names
+
+
+def _save_in_every_mode(model, base_dir, tmp_path, dtype, monkeypatch):
+    saved = {}
+    for mode in ("default", "nearest", "stochastic"):
+        if mode == "default": monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+        else: monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", mode)
+        out = os.path.join(str(tmp_path), mode)
+        H.run_merge(model, base_dir, out, save_dtype=dtype)
+        saved[mode] = H.read_safetensors_dir(out)
+    return saved
+
+
+def test_each_layer_of_a_model_gets_its_own_rounding(tmp_path, monkeypatch):
+    H.set_offline_cpu_env()
+    spec = H.make_spec("llama")
+    base_dir = os.path.join(str(tmp_path), "base")
+    model = H.attach_lora(H.build_and_save_base(spec, base_dir, dtype=torch.bfloat16), spec, "full")
+    names = _set_deltas(model, lambda i: i % 2 == 0)
+    saved = _save_in_every_mode(model, base_dir, tmp_path, torch.bfloat16, monkeypatch)
+    assert names[True] and names[False]
+    for strong, want in ((True, "nearest"), (False, "stochastic")):
+        for key in (H._module_to_key(name, None) for name in names[strong]):
+            assert not torch.equal(_bits(saved["nearest"][key]), _bits(saved["stochastic"][key])), key
+            assert torch.equal(_bits(saved["default"][key]), _bits(saved[want][key])), key
+
+
+@pytest.mark.parametrize("strong", [True, False])
+@pytest.mark.parametrize("model_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("family", ["qwen3_moe", "gpt_oss", "gemma4", "qwen3_5_moe"])
+def test_expert_weights_round_by_the_strength_of_their_lora(family, model_dtype, strong, tmp_path, monkeypatch):
+    if not H.family_available(family):
+        pytest.skip(reason=f"the installed transformers has no {family} model type")
+    H.set_offline_cpu_env()
+    spec = H.make_spec(family)
+    base_dir = os.path.join(str(tmp_path), "base")
+    model = H.attach_lora(H.build_and_save_base(spec, base_dir, dtype=torch.bfloat16), spec, "expert_only", r=4, lora_alpha=4)
+    _set_deltas(model, lambda i: strong)
+    saved = _save_in_every_mode(model, base_dir, tmp_path, model_dtype, monkeypatch)
+    experts = [k for k, v in saved["default"].items() if "experts." in k and v.dim() >= 2 and "bias" not in k]
+    assert experts
+    for key in experts:
+        assert not torch.equal(_bits(saved["nearest"][key]), _bits(saved["stochastic"][key])), key
+        assert torch.equal(_bits(saved["default"][key]), _bits(saved["nearest" if strong else "stochastic"][key])), key
+
+
+@pytest.mark.parametrize("kind", ["linear", "conv1d", "dora", "more_rows"])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_the_share_is_taken_from_the_weight_the_lora_was_added_to(kind, dtype, monkeypatch):
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
-    assert S._merge_rounding_mode() == "stochastic"
+    gen = torch.Generator().manual_seed(1)
+    base = (torch.randn(600, 320, generator=gen) * 0.05).to(dtype)
+    for strong in (True, False):
+        a, b = torch.randn(4, 320, generator=gen), torch.randn(600, 4, generator=gen) * (0.02 if strong else 1e-6)
+        stats = S.LoraStats(module=None, lora_A=a, lora_B=b, alpha=1.0)
+        W = base
+        if kind == "conv1d":
+            stats.fan_in_fan_out, W = True, base.t()
+        elif kind == "dora":
+            stats.magnitude = torch.linalg.norm(base.float() + b @ a, dim=1)
+        elif kind == "more_rows":
+            W = base[:590]
+        merged = S._merge_lora(W, stats, "k")
+        exact = merged.clone()
+        got = S._store_merged(merged, dtype, "k")
+        assert got.dtype == dtype
+        assert torch.equal(_bits(got), _bits(exact.to(dtype))) is strong
+        if not strong:
+            assert torch.equal(_bits(got), _bits(S._stochastic_round(exact, dtype, "k")))
+
+
+def test_a_weight_without_a_known_base_rounds_at_random(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    x = torch.full((64, 64), 1.0) + 2.0 ** -10
+    assert torch.equal(S._store_merged(x, torch.bfloat16, "k"), S._stochastic_round(x, torch.bfloat16, "k"))
 
 
 def test_sub_ulp_delta_vanishes_with_nearest_and_survives_by_default(tmp_path, monkeypatch):

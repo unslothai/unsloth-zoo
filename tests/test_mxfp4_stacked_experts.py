@@ -462,6 +462,34 @@ def test_merged_16bit_rewrite_decodes_mxfp4_and_folds_in_the_expert_lora(tmp_pat
             torch.testing.assert_close(got.float(), merged, atol = 1e-2, rtol = 1e-2)
 
 
+@pytest.mark.parametrize("size", [1.0, 1e-3])
+def test_merged_16bit_rewrite_keeps_a_small_expert_lora(tmp_path, monkeypatch, size):
+    """The decoded weights sit on the bf16 grid: round to nearest puts a small LoRA's changes back out."""
+    from safetensors.torch import load_file
+    from unsloth_zoo.saving_utils import _dequantize_compressed_mxfp4_shards
+
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising = False)
+    packed_model, _ = _peft_pair()
+    with torch.no_grad():
+        for name, param in packed_model.named_parameters():
+            if "lora_B" in name: param.mul_(size)
+    ckpt = _checkpoint_bytes(0)
+    _write_expert_shard(str(tmp_path), ckpt)
+    _dequantize_compressed_mxfp4_shards(str(tmp_path), ["model.safetensors"], {}, packed_model)
+    state = load_file(str(tmp_path / "model.safetensors"))
+    holder = packed_model.base_model.model.experts
+    while holder.parameter_name != "down_proj": holder = holder.base_layer
+    deltas = holder.get_delta_weight("default").float().cpu()
+    kept = total = near = 0.0
+    for e in range(E):
+        base, delta = _ct_decompress(*ckpt["w2"][e]).float(), deltas[e].t()
+        kept += ((state[f"model.experts.{e}.w2.weight"].float() - base) * delta).sum().item()
+        near += (((base + delta).to(torch.bfloat16).float() - base) * delta).sum().item()
+        total += delta.square().sum().item()
+    assert abs(kept / total - 1) < 0.1
+    assert (near / total > 0.98) is (size == 1.0)
+
+
 def test_merged_16bit_rewrite_refuses_what_it_cannot_place(tmp_path):
     from safetensors.torch import save_file
     from unsloth_zoo.saving_utils import _dequantize_compressed_mxfp4_shards
