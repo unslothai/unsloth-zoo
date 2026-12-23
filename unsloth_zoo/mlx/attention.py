@@ -1324,7 +1324,10 @@ _PREFILL_SOURCE = """
 _PROBED_HEADS = (24, 16)
 _PROBED_GROUPS = repr(_PROBED_HEADS)
 PREFILL_PROBE_KEY = _source_probe_key("qsa_prefill", __file__)
+GROUPED_PREFILL_PROBE_KEY = _source_probe_key("qsa_prefill_grouped", __file__)
 PREFILL_MIN_ROWS = 64  # fewer rows run faster on the native kernel at long contexts
+GROUPED_PREFILL_MAX_KEYS = 12288  # past it, neighbouring rows share too few blocks
+GROUPED_PREFILL_MATCHING = 0.85  # its half-precision weights move more outputs by one bf16 step
 _PREFILL_BLOCK_SIZES = (4, 8, 16, 32)
 _SIMD_PREFILL_BLOCK_SIZES = (1, 2, 4, 8, 16, 32, 64)
 
@@ -1362,6 +1365,211 @@ def fast_prefill_attention(queries, keys, values, block_indices, query_ends, sca
         grid = (64 * L, KV, B), threadgroup = (64, 1, 1),
         output_shapes = [(B, H, L, D)], output_dtypes = [queries.dtype],
     )[0]
+
+
+# Indexed prefill attention for four prompt rows at once: neighbouring rows mostly select the same blocks, so eight
+# heads of four rows score the union of their blocks as one 32-row product, each row masked to its own.
+_GROUPED_PREFILL_ROWS = 4
+_GROUPED_LISTS_SOURCE = r"""
+    // lists: the union of a group's blocks, ascending, as block << 4 | a bit for each row that takes it.
+    const int WORDS = (params[0] + 31) / 32;   // eight blocks of four keys each
+    threadgroup atomic_uint marks[MAX_KEYS / 32];
+    threadgroup uint totals[8];
+    const int t = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
+    const int group = threadgroup_position_in_grid.x, batch = threadgroup_position_in_grid.y;
+    const int L = params[1], CAP = params[3];
+    for (int w = t; w < WORDS; w += 256) atomic_store_explicit(marks + w, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int r = 0; r < 4; ++r) {
+        const int row = group * 4 + r;
+        if (row >= L) break;
+        const int seen = clamp(query_ends[size_t(batch) * L + row], 0, params[0]), complete = seen >> 2;
+        const device int* picks = sel + (size_t(batch) * L + row) * TOPK;
+        if (complete > 0) for (int i = t; i < TOPK; i += 256)
+            if (uint(picks[i]) < uint(complete))
+                atomic_fetch_or_explicit(marks + picks[i] / 8, 1u << (picks[i] % 8 * 4 + r), memory_order_relaxed);
+        if (t == 0 && (seen & 3)) atomic_fetch_or_explicit(marks + complete / 8, 1u << (complete % 8 * 4 + r), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint* list = lists + (size_t(batch) * ((L + 3) / 4) + group) * CAP;
+    uint base = 0;
+    for (int w = 0; w < WORDS; w += 256) {
+        const uint word = w + t < WORDS ? atomic_load_explicit(marks + w + t, memory_order_relaxed) : 0u;
+        const uint any = (word | word >> 1 | word >> 2 | word >> 3) & 0x11111111u, n = popcount(any);
+        const uint sum = simd_sum(n);
+        uint at = base + simd_prefix_exclusive_sum(n);
+        if (thread_index_in_simdgroup == 0) totals[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < 8; ++i) { if (i < sg) at += totals[i]; base += totals[i]; }
+        for (int b = 0; b < 8; ++b) {
+            const uint rows = word >> (4 * b) & 15u;
+            if (rows) list[at++] = uint((w + t) * 8 + b) << 4 | rows;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (t == 0) counts[size_t(batch) * ((L + 3) / 4) + group] = base;
+"""
+_GROUPED_PREFILL_SOURCE = r"""
+    // Each simdgroup scores 16 tokens of the list and holds 32 output dimensions in cooperative tensors.
+    using namespace mpp::tensor_ops;
+    constexpr int SG = D / 32, STEP = 16 * SG;
+    constexpr auto add = matmul2d_descriptor::mode::multiply_accumulate;
+    matmul2d<matmul2d_descriptor(16, 32, 16, false, true, true, add), execution_simdgroup> score;
+    matmul2d<matmul2d_descriptor(16, 32, 16, true, false, true, add), execution_simdgroup> blend;
+    threadgroup half weights[STEP][32];
+    threadgroup float4 shared[SG][8];
+    const int sg = simdgroup_index_in_threadgroup;
+    const int group = threadgroup_position_in_grid.x, kv = threadgroup_position_in_grid.y, batch = threadgroup_position_in_grid.z;
+    const int keys = params[0], L = params[1], KV = params[2], CAP = params[3];
+    const short2 at = mlx::steel::BaseNAXFrag::get_coord();
+    const size_t cell = size_t(batch) * ((L + 3) / 4) + group;
+    const int entries = counts[cell];
+    const device uint* list = lists + cell * CAP;
+    const device T* kb = k + size_t(batch * KV + kv) * keys * D;
+    const device T* vb = v + size_t(batch * KV + kv) * keys * D;
+    const device T* queries = q + (size_t(batch * KV + kv) * ((L + 3) / 4) + group) * (32 * D);
+    const float to_log2 = scale[0] * 1.44269504089f;
+    // Columns x..x+3 of half f are heads of prompt row (x >> 3) + 2 f.
+    int ends[2];
+    for (int f = 0; f < 2; ++f) {
+        const int row = group * 4 + 2 * f + (at.x >> 3);
+        ends[f] = row < L ? clamp(query_ends[size_t(batch) * L + row], 0, keys) : 0;
+    }
+    const auto query_of = [&](int c) { return tensor((device T*)queries + c, extents<int, 16, 32>(), array<int, 2>{1, D}); };
+    const auto weight_of = [&](int p) { return tensor(weights[16 * p], extents<int, 32, 16>(), array<int, 2>{1, 32}); };
+    auto kf = score.template get_left_input_cooperative_tensor<T, T, float>();
+    auto vf = blend.template get_left_input_cooperative_tensor<T, half, float>();
+    #define OUT blend.template get_destination_cooperative_tensor<decltype(vf), decltype(weight_of(0)), float>()
+    auto o0 = OUT, o1 = OUT;
+    #undef OUT
+    for (int e = 0; e < 16; ++e) { o0[e] = 0.0f; o1[e] = 0.0f; }
+    float4 top[2] = {float4(-INFINITY), float4(-INFINITY)}, total[2] = {float4(0.0f), float4(0.0f)};
+    const auto down = [&](float4 x, bool most) __attribute__((always_inline)) {
+        for (int b = 2; b < 32; b = b == 4 ? 16 : 2 * b) { const float4 z = simd_shuffle_xor(x, ushort(b)); x = most ? metal::max(x, z) : x + z; }
+        return x;
+    };
+    for (int first = 0; first < entries; first += STEP / 4) {
+        uint entry[2];
+        int token[2];
+        for (int i = 0; i < 2; ++i) {
+            const int e = first + sg * 4 + (at.y >> 2) + 2 * i;
+            entry[i] = e < entries ? list[e] : 0u;
+            token[i] = min(int(entry[i] >> 4) * 4 + (at.y & 3), keys - 1);
+        }
+        auto s = score.template get_destination_cooperative_tensor<decltype(kf), decltype(query_of(0)), float>();
+        for (int e = 0; e < 16; ++e) s[e] = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (int c = 0; c < D; c += 16) {
+            for (int i = 0; i < 2; ++i) {
+                const vec<T, 4> x = *(const device vec<T, 4>*)(kb + size_t(token[i]) * D + c + at.x);
+                for (int j = 0; j < 4; ++j) kf[4 * i + j] = x[j];
+            }
+            auto right = query_of(c);
+            score.run(kf, right, s);
+        }
+        for (int f = 0; f < 2; ++f) {
+            const int bit = 2 * f + (at.x >> 3);
+            float4 m = float4(-INFINITY);
+            for (int i = 0; i < 2; ++i) {
+                const bool sees = (entry[i] >> bit & 1u) && int(entry[i] >> 4) * 4 + (at.y & 3) < ends[f];
+                float4 x;
+                for (int j = 0; j < 4; ++j) { x[j] = sees ? s[8 * f + 4 * i + j] * to_log2 : -INFINITY; s[8 * f + 4 * i + j] = x[j]; }
+                m = metal::max(m, x);
+            }
+            m = down(m, true);
+            if (at.y == 0) shared[sg][4 * f + (at.x >> 2)] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 high[2];
+        for (int f = 0; f < 2; ++f) {
+            high[f] = top[f];
+            for (int g = 0; g < SG; ++g) high[f] = metal::max(high[f], shared[g][4 * f + (at.x >> 2)]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int f = 0; f < 2; ++f) {
+            const float4 ref = select(high[f], float4(0.0f), high[f] == -INFINITY);
+            const float4 shrink = select(fast::exp2(top[f] - ref), float4(1.0f), top[f] == ref || top[f] == -INFINITY);
+            top[f] = high[f];
+            float4 sum = 0.0f;
+            for (int i = 0; i < 2; ++i) {
+                const half4 w = half4(fast::exp2(float4(s[8 * f + 4 * i], s[8 * f + 4 * i + 1], s[8 * f + 4 * i + 2], s[8 * f + 4 * i + 3]) - ref));
+                sum += float4(w);   // of the rounded weights, so rounding only reweights the average
+                *(threadgroup half4*)(weights[sg * 16 + at.y + 8 * i] + 16 * f + at.x) = w;
+            }
+            sum = down(sum, false);
+            if (at.y == 0) shared[sg][4 * f + (at.x >> 2)] = sum;
+            for (int i = 0; i < 2; ++i) for (int j = 0; j < 4; ++j) { o0[8 * f + 4 * i + j] *= shrink[j]; o1[8 * f + 4 * i + j] *= shrink[j]; }
+            total[f] *= shrink;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int f = 0; f < 2; ++f) for (int g = 0; g < SG; ++g) total[f] += shared[g][4 * f + (at.x >> 2)];
+        _Pragma("clang loop unroll(full)")
+        for (int p = 0; p < SG; ++p) {
+            auto right = weight_of(p);
+            int from[2];
+            for (int i = 0; i < 2; ++i) {
+                const int e = first + p * 4 + (at.y >> 2) + 2 * i;
+                from[i] = min(int((e < entries ? list[e] : 0u) >> 4) * 4 + (at.y & 3), keys - 1);
+            }
+            for (int d = 0; d < 2; ++d) {
+                for (int i = 0; i < 2; ++i) {
+                    const vec<T, 4> x = *(const device vec<T, 4>*)(vb + size_t(from[i]) * D + sg * 32 + 16 * d + at.x);
+                    for (int j = 0; j < 4; ++j) vf[4 * i + j] = x[j];
+                }
+                if (d == 0) blend.run(vf, right, o0); else blend.run(vf, right, o1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // o0 and o1 hold dimensions y, y + 8 of their sixteen by query rows 16 f + x..x+3.
+    for (int f = 0; f < 2; ++f) {
+        const int row = group * 4 + 2 * f + (at.x >> 3);
+        if (row >= L) continue;
+        const float4 r = select(1.0f / total[f], float4(0.0f), total[f] == 0.0f);
+        for (int j = 0; j < 4; ++j) {
+            device T* to = answer + (size_t((batch * KV + kv) * 8 + (at.x & 7) + j) * L + row) * D + sg * 32 + at.y;
+            for (int i = 0; i < 2; ++i) { to[8 * i] = T(o0[8 * f + 4 * i + j] * r[j]); to[16 + 8 * i] = T(o1[8 * f + 4 * i + j] * r[j]); }
+        }
+    }
+"""
+
+
+@functools.cache
+def _grouped_prefill_kernels():
+    return (mx.fast.metal_kernel(
+        name = "unsloth_qsa_prefill_lists", input_names = ["sel", "query_ends", "params"], output_names = ["lists", "counts"],
+        source = _GROUPED_LISTS_SOURCE), mx.fast.metal_kernel(
+        name = "unsloth_qsa_prefill_grouped",
+        input_names = ["q", "k", "v", "lists", "counts", "query_ends", "params", "scale"], output_names = ["answer"],
+        header = nax._mlx_kernel_header("steel/gemm/nax.h"), source = _GROUPED_PREFILL_SOURCE))
+
+
+def grouped_prefill_supported(queries, keys, block_indices, block_size, values = None):
+    """Whether `grouped_prefill_attention` covers this indexed prefill call and is the faster kernel for it."""
+    return (fast_prefill_supported(queries, keys, block_indices, block_size, values) and queries.shape[3] == 256
+            and queries.shape[1] == 8 * keys.shape[1] and block_size == 4 and keys.shape[2] <= GROUPED_PREFILL_MAX_KEYS
+            and nax._mlx_kernel_header("steel/gemm/nax.h") is not None)
+
+
+def grouped_prefill_attention(queries, keys, values, block_indices, query_ends, scale, block_size = 4):
+    """`fast_prefill_attention` over groups of prompt rows, for `grouped_prefill_supported` calls."""
+    B, H, L, D = queries.shape
+    KV, N, topk = keys.shape[1], keys.shape[2], block_indices.shape[-1]
+    groups, blocks = -(-L // _GROUPED_PREFILL_ROWS), -(-N // block_size)
+    cap = min(blocks, _GROUPED_PREFILL_ROWS * (topk + 1))
+    ends = query_ends.astype(mx.int32)
+    params = mx.array([N, L, KV, cap], dtype = mx.int32)
+    lists, counts = _grouped_prefill_kernels()[0](
+        inputs = [block_indices.astype(mx.int32), ends, params],
+        template = [("TOPK", topk), ("MAX_KEYS", GROUPED_PREFILL_MAX_KEYS)],
+        grid = (256 * groups, B, 1), threadgroup = (256, 1, 1),
+        output_shapes = [(B, groups, cap), (B, groups)], output_dtypes = [mx.uint32] * 2)
+    rows = queries.reshape(B, KV, H // KV, L, D).transpose(0, 1, 3, 2, 4)
+    rows = mx.pad(rows, [(0, 0), (0, 0), (0, -L % _GROUPED_PREFILL_ROWS), (0, 0), (0, 0)])
+    return _grouped_prefill_kernels()[1](
+        inputs = [rows, keys, values, lists, counts, ends, params, mx.array([scale], dtype = mx.float32)],
+        template = [("T", queries.dtype), ("D", D)], grid = (D * groups, KV, B), threadgroup = (D, 1, 1),
+        output_shapes = [(B, H, L, D)], output_dtypes = [queries.dtype])[0]
 
 
 # The same prefill on simdgroup matrices, for GPUs without tensor units: MLX's steel flash attention
@@ -2415,21 +2623,26 @@ def _probe_cases():
         yield q, k, v, mx.take_along_axis(picks, shuffle, axis = -1), ends
 
 
-def rounding_close(got, want):
+def rounding_close(got, want, matching = 0.99):
     """Allows for fp32 summation order and the tensor units' rounding of P's last bits."""
     error = mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item()
-    return error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item() and mx.mean(got == want).item() >= 0.99
+    return error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item() and mx.mean(got == want).item() >= matching
 
 
-def _assert_rounding_close(got, want, case):
-    assert rounding_close(got, want), (case, mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item())
+def _assert_rounding_close(got, want, case, matching = 0.99):
+    assert rounding_close(got, want, matching), (case, mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item())
 
 
-def _probe_prefill(attend):
+def probe_grouped_prefill():
+    """Check the grouped tensor-unit kernel against fp32 attention."""
+    _probe_prefill(grouped_prefill_attention, (16,), GROUPED_PREFILL_MATCHING)
+
+
+def _probe_prefill(attend, head_counts = _PROBED_HEADS, matching = 0.99):
     for q, k, v, picks, ends in _probe_cases():
-        for heads in (q[:, :h] for h in _PROBED_HEADS):
+        for heads in (q[:, :h] for h in head_counts):
             _assert_rounding_close(attend(heads, k, v, picks, ends, 256 ** -0.5),
-                                   _fp32_prefill(heads, k, v, picks, ends, 256 ** -0.5), heads.shape[1:3] + k.shape[2:3])
+                                   _fp32_prefill(heads, k, v, picks, ends, 256 ** -0.5), heads.shape[1:3] + k.shape[2:3], matching)
 
 
 # Each row's bits are independent of its block: keys are split from the first key and merged in order.

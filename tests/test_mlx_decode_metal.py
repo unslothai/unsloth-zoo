@@ -1352,18 +1352,20 @@ def _qsa_prefill_scope(monkeypatch, calls):
 
 
 def test_qsa_prefill_route_takes_indexed_prefill_and_restores(monkeypatch):
-    attention, native, calls = _qsa_layer(), qwen4.dispatch_qsa_attention, []
+    attention, native, calls, grouped = _qsa_layer(), qwen4.dispatch_qsa_attention, [], []
     expected = _qsa_run(attention)
     _qsa_prefill_scope(monkeypatch, calls)
-    q, kv = mx.zeros((1, 4, 20, 32), mx.bfloat16), mx.zeros((1, 2, 20, 32), mx.bfloat16)
-    picks, ends = mx.zeros((1, 20, 8), mx.int32), mx.arange(1, 21, dtype = mx.int32)[None]
+    monkeypatch.setattr(mlx_attention, "grouped_prefill_attention", lambda q, *a, **kw: grouped.append(q.shape[2]))
+    q, kv = mx.zeros((1, 8, 64, 256), mx.bfloat16), mx.zeros((1, 1, 128, 256), mx.bfloat16)
+    picks, ends = mx.zeros((1, 64, 1), mx.int32), mx.arange(65, 129, dtype = mx.int32)[None]
     with decode.inference_scopes(attention):
         assert qwen4.dispatch_qsa_attention is not native
         for actual, out in zip(_qsa_run(attention), expected):
             _equal(actual, out)
-        qwen4.dispatch_qsa_attention(q, kv, kv, picks, ends, cache = None, scale = 1.0, block_size = 4, causal = False,
-                                     mask = None, mask_factory = lambda: mx.ones((20, 20), mx.bool_))
-    assert calls == [20, 30, 41] and qwen4.dispatch_qsa_attention is native
+        for causal in (False, True):
+            qwen4.dispatch_qsa_attention(q, kv, kv, picks, ends, cache = None, scale = 1.0, block_size = 4,
+                                         causal = causal, mask = None, mask_factory = lambda: mx.ones((64, 128), mx.bool_))
+    assert grouped == [64] and calls == [20, 30, 41] and qwen4.dispatch_qsa_attention is native
 
 
 def test_qsa_prefill_route_takes_the_simdgroup_kernel_without_tensor_units(monkeypatch):

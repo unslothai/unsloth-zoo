@@ -23658,6 +23658,8 @@ def fast_qsa_prefill(model, *, _modules = None):
         # The tensor-unit kernel covers measured layouts only; other layouts take the simdgroup kernel.
         routes = []
         if nax.kernel_probe_passed(attention.PREFILL_PROBE_KEY, attention.__name__, "probe_fast_prefill"):
+            if nax.kernel_probe_passed(attention.GROUPED_PREFILL_PROBE_KEY, attention.__name__, "probe_grouped_prefill"):
+                routes.append((attention.grouped_prefill_supported, attention.grouped_prefill_attention))
             routes.append((attention.fast_prefill_supported, attention.fast_prefill_attention))
         if nax.kernel_probe_passed(attention.SIMD_PREFILL_PROBE_KEY, attention.__name__, "probe_simd_prefill",
                                    mx.metal.is_available):
