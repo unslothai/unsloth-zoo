@@ -1628,22 +1628,26 @@ class FastCPUModel:
             else tokenizer_kwargs
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, **adapter_kwargs, "revision": adapter_revision})
+                own_kwargs = {**own_kwargs, **adapter_kwargs, "revision": adapter_revision}
             elif adapter_name is not None and tokenizer_name != model_name:
                 # A separate tokenizer repo: the caller's revision, not the one the adapter recorded for its base.
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, "revision": adapter_revision})
-            else:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
+                own_kwargs = {**own_kwargs, "revision": adapter_revision}
+            tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
                 raise
             # An adapter saved without its tokenizer: the base model's, read from its GGUF when it has no tokenizer files.
-            base_tokenizer_kwargs = tokenizer_kwargs
+            own_kwargs = tokenizer_kwargs
             if kwargs.get("gguf_file") and "gguf_file" not in tokenizer_kwargs \
                     and not _has_tokenizer_files(model_name, revision, token, **probe_kwargs):
                 _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
-                base_tokenizer_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
-            tokenizer = AutoTokenizer.from_pretrained(model_name, **base_tokenizer_kwargs)
+                own_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
+            tokenizer = AutoTokenizer.from_pretrained(model_name, **own_kwargs)
+        # Transformers drops these, and the export looks tokenizer.model up again.
+        source_keys = ("revision", "cache_dir", "subfolder", "local_files_only")
+        tokenizer._unsloth_tokenizer_source_kwargs = {k: own_kwargs[k] for k in source_keys if k in own_kwargs}
+        model._unsloth_tokenizer_base_source = (
+            model_name, {k: tokenizer_kwargs[k] for k in source_keys if k in tokenizer_kwargs})
         # A saved pad past the base vocab gets its row from the resize below, so repair after it.
         if adapter_name is None and resize_model_vocab is None:
             _fix_cpu_pad_token(model, tokenizer)
@@ -4334,6 +4338,8 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     if tokenizer is not None:
         with _left_padding_side(tokenizer, self):
             tokenizer.save_pretrained(save_directory)
+        preserve_sentencepiece_tokenizer_assets(tokenizer, save_directory, token = kwargs.get("token"),
+                                                base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     return save_directory
 
 
@@ -4380,6 +4386,7 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
 # Shared with the MLX GGUF export (one guard for both converter paths).
 from unsloth_zoo.llama_cpp import loaded_remote_code as _loaded_remote_code  # noqa: E402
 from unsloth_zoo.llama_cpp import converter_remote_code_guard as _converter_remote_code  # noqa: E402
+from unsloth_zoo.llama_cpp import preserve_sentencepiece_tokenizer_assets  # noqa: E402
 
 
 def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", imatrix_file = None, **kwargs):
@@ -4417,13 +4424,13 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
     imatrix_dir = tempfile.mkdtemp(prefix = "unsloth_imatrix_") if imatrix_file else None
     try:
         imatrix = resolve_imatrix_file(imatrix_file, imatrix_dir, imatrix_repo_candidates(names), kwargs.get("token"))
-        return _save_gguf(self, save_directory, tokenizer, methods, imatrix)
+        return _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = kwargs.get("token"))
     finally:
         if imatrix_dir is not None:
             shutil.rmtree(imatrix_dir, ignore_errors = True)
 
 
-def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
+def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
@@ -4433,6 +4440,8 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
     if tokenizer is not None:
         with _left_padding_side(tokenizer, self):
             tokenizer.save_pretrained(merged_directory)
+        preserve_sentencepiece_tokenizer_assets(tokenizer, merged_directory, token = token,
+                                                base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     quantizer, converter = install_llama_cpp(print_output = False)
     base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
     direct = {"bf16", "f16", "q8_0", "f32"}

@@ -18778,23 +18778,8 @@ _PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json"}
 
 
 def _asset_link_stays_in_the_model(file, source):
-    """Refuse sidecar symlinks pointing outside the model, since a writable dir could aim generation_config.json at a
-    credential file; for snapshots/<sha> sources the root is the cache repo dir, so blobs/ links pass."""
-    try:
-        if not file.is_symlink():
-            return True
-        source = Path(source).resolve()
-        roots = [source]
-        for parent in (source, *source.parents):
-            if parent.name == "snapshots":
-                roots.append(parent.parent)
-                # huggingface_hub >= 1.32 shares Xet blobs cache-wide in <cache>/blobs.
-                roots.append(parent.parent.parent / "blobs")
-                break
-        target = file.resolve()
-        return any(target.is_relative_to(root) for root in roots)
-    except OSError:
-        return False
+    from unsloth_zoo.llama_cpp import asset_link_stays_in_the_model
+    return asset_link_stays_in_the_model(file, source)
 
 
 @contextlib.contextmanager
@@ -19358,6 +19343,9 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     src_path = _get_src_path(model)
     if src_path is not None:
         _copy_source_sidecars(src_path, path)
+    # copy_model: never retry a local link the sidecar copy refused.
+    from unsloth_zoo.llama_cpp import preserve_sentencepiece_tokenizer_assets
+    preserve_sentencepiece_tokenizer_assets(tokenizer, path, copy_model=not (src_path and os.path.isdir(src_path)))
 
     hf_repo = getattr(model, "_hf_repo", None)
     try:

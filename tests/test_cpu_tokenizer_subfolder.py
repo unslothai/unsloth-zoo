@@ -60,10 +60,14 @@ def test_same_repo_tokenizer_keeps_the_subfolder(tmp_path):
     # Different words in the subfolder than at the root: the subfolder's tokenizer must win, as before.
     _save_tokenizer(tmp_path / "repo" / "checkpoint-200", words = "c b a d e f")
     _save_tokenizer(tmp_path / "repo")
-    _, tokenizer = FastCPUModel.from_pretrained(str(tmp_path / "repo"), subfolder = "checkpoint-200",
-                                                load_in_4bit = False, max_seq_length = 64)
+    model, tokenizer = FastCPUModel.from_pretrained(str(tmp_path / "repo"), subfolder = "checkpoint-200",
+                                                    load_in_4bit = False, max_seq_length = 64)
     ids = tokenizer("a b c")["input_ids"]
     assert ids[:3] == [5, 4, 3], ids
+    (tmp_path / "repo" / "tokenizer.model").write_bytes(b"root")
+    (tmp_path / "repo" / "checkpoint-200" / "tokenizer.model").write_bytes(b"checkpoint")
+    model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer)
+    assert (tmp_path / "merged" / "tokenizer.model").read_bytes() == b"checkpoint"
 
 
 def test_prequantized_redirect_keeps_the_subfolder(tmp_path):

@@ -907,6 +907,36 @@ class _Tokenizer:
         Path(path).mkdir(parents=True, exist_ok=True)
 
 
+@pytest.mark.parametrize("processor", [False, True])
+def test_merged_sentencepiece_keeps_live_tokens_for_gguf(monkeypatch, tmp_path, processor):
+    import unsloth_zoo.mlx.utils as mutils
+    from tokenizers import AddedToken
+
+    _install_fake_lm_save(monkeypatch)
+    src, out = tmp_path / "src", tmp_path / "merged"
+    src.mkdir()
+    (src / "tokenizer.model").write_bytes(b"sentencepiece")
+    (src / "tokenizer_config.json").write_text('{"chat_template":"old","added_tokens_decoder":{}}')
+    model = types.SimpleNamespace(_src_path=src, _is_vlm_model=processor, eval=lambda: None,
+                                  named_modules=lambda: [], _config={"model_type": "gemma3"})
+    if processor:
+        _capture_save_config(monkeypatch, "mlx_vlm.utils")
+
+    def save(path):
+        (Path(path) / "tokenizer_config.json").write_text('{"chat_template":"edited"}')
+
+    tokens = {105: AddedToken("<start_of_turn>", special=True), 106: AddedToken("<end_of_turn>", special=True),
+              111: AddedToken("new", single_word=True, lstrip=True)}
+    tokenizer = types.SimpleNamespace(save_pretrained=save, added_tokens_decoder=tokens)
+    target = types.SimpleNamespace(tokenizer=tokenizer, save_pretrained=save) if processor else tokenizer
+    mutils.save_merged_model(model, target, out, dequantize=True)
+
+    assert (out / "tokenizer.model").read_bytes() == b"sentencepiece"
+    config = json.loads((out / "tokenizer_config.json").read_text())
+    assert config["chat_template"] == "edited"
+    assert config["added_tokens_decoder"] == {str(i): t.__getstate__() for i, t in tokens.items()}
+
+
 def test_merged_save_tied_embeddings_dequantizes_and_strips(monkeypatch, tmp_path):
     import unsloth_zoo.mlx.utils as mutils
 
