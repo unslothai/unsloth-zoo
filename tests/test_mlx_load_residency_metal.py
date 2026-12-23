@@ -478,9 +478,12 @@ def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monk
     def overlap(*args):
         monkeypatch.setattr(mx, "eval", real_eval)
         other.submit(reply.__enter__ if load_first else finish).result()
+        assert limit() == wired
+        mx.set_cache_limit(3 << 30)   # as an offloaded model's cap would be installed meanwhile
         real_eval(*args)
 
     before, real_eval, reply = limit(), mx.eval, generation()
+    wired, cache_before = mx.device_info(mx.gpu)["max_recommended_working_set_size"], mx.set_cache_limit(2 << 30)
     finish = lambda: reply.__exit__(None, None, None)
     model = _lazy_model(tmp_path)
     with concurrent.futures.ThreadPoolExecutor(1) as other:
@@ -488,10 +491,12 @@ def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monk
             other.submit(reply.__enter__).result()
         monkeypatch.setattr(mx, "eval", overlap)
         _eval_in_chunks(model.parameters())
+        cap = mx.set_cache_limit(cache_before)
         if load_first:
-            assert limit() == mx.device_info(mx.gpu)["max_recommended_working_set_size"]
+            assert limit() == wired
             other.submit(finish).result()
-    assert limit() == before
+            mx.set_cache_limit(cache_before)
+    assert limit() == before and cap == 3 << 30
 
 
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
@@ -791,6 +796,18 @@ def test_ple_ram_yields_to_compression(tmp_path, monkeypatch):
     assert until(squeeze_some)
     assert cache.retry > time.monotonic() + 20 and cache.watermark == 10 << 30
     np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
+
+
+def test_a_pending_ple_ram_fill_is_dropped_on_compression(tmp_path, monkeypatch):
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 9 << 30)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *a, **kw: 1 << 30)
+    cache = _ram_table(tmp_path, "quantized")[0]._ram
+    cache.last = time.monotonic() - 1
+    fill = cache.next_chunk(0)
+    fill.run()
+    assert fill.fields is not None
+    zoo_offload._yield_ram([cache], True)
+    assert not fill.publish(0) and not cache.chunks
 
 
 def test_warm_inference_holds_ple_ram_fills(monkeypatch):

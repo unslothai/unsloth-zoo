@@ -834,13 +834,14 @@ class _RamFill(threading.Thread):
                 _pread_into(field.fd, view, field.offset + row * field.row_bytes, len(view))
             done += n
             cache = self.owner()
-            if cache is None or cache.last != self.last or _ram_room(self.used + done * width, (cache,), cache.watermark) < 0:
+            if cache is None or cache.last != self.last or monotonic() < cache.retry or _ram_room(self.used + done * width, (cache,), cache.watermark) < 0:
                 return
         return fields
 
     def publish(self, used):
         cache = self.owner()
-        if (self.fields is not None and cache is not None and self.last == cache.last
+        # A fill starts only once `retry` has passed, so a later one means the rows were given back meanwhile.
+        if (self.fields is not None and cache is not None and self.last == cache.last and monotonic() >= cache.retry
                 and cache.size == self.start_row * cache.width and _ram_room(used + self.nbytes, (cache,), cache.watermark) >= 0):
             cache.chunks += (self.fields,)
             if self.start_row + self.count == cache.total:
