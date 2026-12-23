@@ -372,7 +372,7 @@ def _forget_dynamo_modules():
 
 @pytest.fixture
 def fresh_dynamo_modules():
-    """Clear Dynamo's cached modules before and after a test; request before monkeypatch so the second clear follows its undo."""
+    """Request before monkeypatch so the second clear runs after its undo."""
     _forget_dynamo_modules()
     yield
     _forget_dynamo_modules()

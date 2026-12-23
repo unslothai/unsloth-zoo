@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch 2.16's C++ fake tensors (CPP_FAKETENSOR=1): plain torch.Tensor type, and a mode that is not on the dispatch stack."""
+"""torch 2.16's C++ fake tensors are plain torch.Tensor, and their mode is off the dispatch stack."""
 import torch
 
 _stack_len = getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)

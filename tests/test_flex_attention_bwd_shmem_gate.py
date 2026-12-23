@@ -235,13 +235,13 @@ class TestFewConfigsInsteadOfTheLadder:
 
         triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
         if importlib.util.find_spec("torch._inductor.heuristics") is not None:
-            monkeypatch.setitem(sys.modules, "torch._inductor.template_heuristics.triton", None)  # alias torch will drop
+            monkeypatch.setitem(sys.modules, "torch._inductor.template_heuristics.triton", None)
         choices = pytest.importorskip("torch._inductor.choices").InductorChoices()
         if not hasattr(choices, "get_flex_attention_bwd_configs"):
             pytest.skip(reason = "no flex backward configs on this torch")
         for cls in {c for c in vars(triton).values() if isinstance(c, type) and hasattr(c, "get_flex_attn_bwd_configs")}:
             original = cls.get_flex_attn_bwd_configs
-            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # restored at teardown
+            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # no-op set: monkeypatch restores the original at teardown
         monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
