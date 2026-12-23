@@ -3578,7 +3578,7 @@ def grpo_vision_chunks(vision, total_samples, batch_size):
             if second_per_grid_ts is not None:
                 chunk["second_per_grid_ts"] = second_per_grid_ts[vid_start:vid_end]
 
-        # Text rows only (a mixed dataset): vision towers fail on empty image tensors, so pass none.
+        # Vision towers fail on empty image tensors, so text-only chunks pass none.
         if (img_start is not None and img_start == img_end) or _first_dim_len(pixel_values) == 0:
             chunks.append(chunk)
             continue

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO chunks that hold only the text rows of a mixed image / text batch: no empty image tensors reach the model."""
-
 import pytest
 import torch
 
@@ -25,7 +23,6 @@ IMAGE_KEYS = {
     "pixel_values", "image_grid_thw", "image_position_ids", "pixel_position_ids",
     "spatial_shapes", "pixel_attention_mask", "image_sizes",
 }
-# Rows 0 and 1 hold an image, rows 2 and 3 are text: one entry per tensor layout.
 LAYOUTS = {
     "grid": dict(pixel_values = torch.randn(8, 12), image_grid_thw = torch.tensor([[1, 2, 2]] * 2)),
     "image_position_ids": dict(pixel_values = torch.randn(2, 16), image_position_ids = torch.ones(2, 4)),
