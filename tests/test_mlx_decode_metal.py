@@ -4900,6 +4900,27 @@ def test_joined_stacks_go_with_the_arrays_they_were_built_from(replace):
     assert held - mx.get_active_memory() > (0.9 if replace == "arrays" else 1.9) * stack
 
 
+@pytest.mark.parametrize("axis", ["queries", "keys"])
+def test_a_batchs_broadcast_mask_stays_with_the_stock_attention(axis, monkeypatch):
+    from mlx_vlm.models.cache import KVCache
+
+    _, model = _glimmer(heads = 16, kv_heads = 1, head_dim = 128)
+    x = mx.random.normal((2, 12, 320), key = mx.random.key(3)).astype(mx.bfloat16)
+    mask = (mx.arange(12) >= mx.array([1, 4])[:, None])[:, None, None] if axis == "queries" else mx.ones((2, 1, 5, 1), mx.bool_)
+    monkeypatch.setattr(decode.attention, "split_tree_attention_ready", lambda *_: True)
+    monkeypatch.setattr(decode.attention, "split_batch_pays", lambda *_: True)
+    monkeypatch.setattr(decode.attention, "split_tree_attention", lambda *_: pytest.fail("read past the mask"))
+    with decode.fused_centered_decoder(model):
+        outputs = []
+        for scope in (contextlib.nullcontext, decode.verify_block_attention):
+            layer, cache = model.model.layers[0].self_attn, KVCache()
+            layer(x[:, :7], cache = cache)
+            with scope():
+                outputs.append(layer(x[:, 7:], mask = mask, cache = cache))
+            assert cache.offset == 12
+        _equal(*outputs)
+
+
 def test_projections_that_cannot_share_a_stock_launch_stay_apart(monkeypatch):
     from mlx_lm.tuner.lora import LoRALinear
 

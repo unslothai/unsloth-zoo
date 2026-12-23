@@ -6820,6 +6820,14 @@ def _joined_products(layer, x):
     return products
 
 
+def _splits_batch(layer, x, mask):
+    batch, length, _ = x.shape
+    return (isinstance(mask, mx.array) and mask.dtype == mx.bool_ and mask.ndim == 4 and mask.shape[:2] == (batch, 1)
+            and _split_tree_cell(length, layer.n_heads, layer.n_kv_heads, layer.head_dim, x.dtype)
+            and attention.split_tree_attention_ready(length)
+            and attention.split_batch_pays(batch, x.dtype, layer.head_dim, length, mask.shape[-1]))
+
+
 @functools.cache
 def _gated_attention_class(base):
     """`base` with the query rescale, RoPE and output gate each in one launch, or None if its call is not pinned."""
@@ -6854,6 +6862,12 @@ def _gated_attention_class(base):
         # Every decision that can hand the call to stock comes before the projections and the cache read.
         if verify or not isinstance(x, mx.array) or x.ndim != 3 or not admits_positions(self, x.dtype):
             return _run_native(base, self, args, kwargs)
+        # Both routes index a row of an array mask for every query, where stock's attention also broadcasts one.
+        batched = (getattr(_VERIFY_STATE, "attention", False) and x.shape[0] > 1 and x.shape[1] > 2
+                   and (not isinstance(mask, mx.array) or mask.ndim > 1 and mask.shape[-2] == x.shape[1]))
+        split = batched and _splits_batch(self, x, mask)
+        if batched and not split and "verify_block" in allowed:
+            return _run_native(base, self, (x,), {"mask": mask, "cache": cache, "verify_block": True})
         rope = self.rope if self.use_rope else None
         head_dim, dtype = self.head_dim, x.dtype
         batch, length, _ = x.shape
@@ -6872,7 +6886,9 @@ def _gated_attention_class(base):
             keys, values = cache.update_positioned(keys, values)
         elif cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
-        output = None if positions is None else _split_tree_attention(queries, keys, values, self.scale, mask)
+        output = None
+        if positions is not None or split and mask.shape[-1] == keys.shape[2]:
+            output = _split_tree_attention(queries, keys, values, self.scale, mask.squeeze(1) if split else mask)
         if output is None:
             if positions is not None and cache.require_split:
                 raise _AttentionTreeUnavailable("tree attention requires split verification")
@@ -6894,7 +6910,8 @@ def fused_centered_decoder(model, *, _modules = None):
     Layers match by the pinned bodies they run, and each chain must equal the native one bit for bit on first use per
     dtype and shape. Training, distributed models, `verify_block` forwards and any call after a reproduced method or
     helper is rebound run natively. Draft-tree blocks also read an attention layer's projections of one format in one
-    stock launch, whose last bits can differ from separate ones. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
+    stock launch, whose last bits can differ from separate ones, and a batch's verify blocks attend on the split kernel,
+    or as stock's `verify_block` does. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
     """
     changed = []
     try:

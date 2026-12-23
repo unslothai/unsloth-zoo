@@ -3608,7 +3608,7 @@ static void _unsloth_sv_steel_run(
         STEEL_PRAGMA_UNROLL
         for (short jj = 0; jj < stile_t::MMAFrag_t::kElemCols; jj++) {
           const int column = col_pos + jj;
-          const bool masked = HAS_MASK ? (column >= kL || !tree_mask[r * kL + column]) : q_pos < column;
+          const bool masked = HAS_MASK ? (column >= kL || !tree_mask[(int64_t(batch) * qL + r) * kL + column]) : q_pos < column;
           if (masked) {
             Stile.frag_at(0, j)[jj] = neg_inf;
           }
@@ -3846,7 +3846,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
       for (short r = 0; r < 2; r++) {
         const int column = at + 16 * t + coord.x;
         const bool4 seen = rows[r] < n_rows
-            ? bool4(*(const device packed_uchar4*)(tree_mask + int64_t(rows[r] % qL) * kL + column)) : bool4(false);
+            ? bool4(*(const device packed_uchar4*)(tree_mask + (int64_t(batch) * qL + rows[r] % qL) * kL + column)) : bool4(false);
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++)
           s.frag_at(0, t)[4 * r + j] = seen[j] && column + j >= from ? S[8 * t + 4 * r + j] * scale2 : NONE;
@@ -4011,10 +4011,16 @@ def split_tree_attention_ready(rows = 8):
     return _SPLIT_TREE_PROBES[key]
 
 
-def _split_tree_nax_serves(queries, keys):
-    return (queries.dtype == mx.bfloat16 and keys.shape[-1] == _SPLIT_TREE_NAX_HEAD_DIM
-            and queries.shape[2] >= _SPLIT_TREE_NAX_MIN_ROWS and keys.shape[2] >= _SPLIT_TREE_NAX_MIN_KEYS
+def _split_tree_nax_serves(dtype, dim, rows, keys):
+    return (dtype == mx.bfloat16 and dim == _SPLIT_TREE_NAX_HEAD_DIM
+            and rows >= _SPLIT_TREE_NAX_MIN_ROWS and keys >= _SPLIT_TREE_NAX_MIN_KEYS
             and _SPLIT_TREE_PROBES.get(":nax", False) and nax.nax_available())
+
+
+def split_batch_pays(batch, dtype, dim, rows, keys):
+    """Whether split-K beats the vector attention mlx-vlm regroups a batch's blocks for, 8 rows a request at a time. On GPUs
+    with neural accelerators only the NAX kernel does beyond 16 rows."""
+    return (rows > 8 or batch * rows <= 16 or not nax.nax_available() or _split_tree_nax_serves(dtype, dim, rows, keys))
 
 
 def probe_wide_split_tree_attention():
@@ -4024,25 +4030,27 @@ def probe_wide_split_tree_attention():
 def probe_split_tree_nax():
     for rows, length in ((8, 2055), (16, 2080)):
         q, k, v = [mx.random.normal(shape, key = key).astype(mx.bfloat16)
-                   for shape, key in zip(((1, 32, rows, 128), *[(1, 2, length, 128)] * 2), mx.random.split(mx.random.key(rows), 3))]
+                   for shape, key in zip(((2, 32, rows, 128), *[(2, 2, length, 128)] * 2), mx.random.split(mx.random.key(rows), 3))]
         mask = mx.arange(length)[None] <= mx.arange(rows)[:, None] + length - rows
+        mask = mx.stack([mask, mask[::-1]])   # each request has its own
         got = _split_tree_nax(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
         with mx.stream(mx.cpu):
-            ref = _NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale = 128 ** -0.5, mask = mask)
+            ref = _NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale = 128 ** -0.5, mask = mask[:, None])
         assert mx.allclose(got, ref, atol = 0.002, rtol = 0.012).item(), rows
 
 
 def probe_split_tree_attention(rows = 8):
     for dtype in (mx.bfloat16, mx.float16):
-        shapes = ((1, 32, rows, 128), (1, 2, 271 + rows, 128), (1, 2, 271 + rows, 128))
+        shapes = ((2, 32, rows, 128), (2, 2, 271 + rows, 128), (2, 2, 271 + rows, 128))
         q, k, v = [mx.random.normal(shape, key = key).astype(dtype)
                    for shape, key in zip(shapes, mx.random.split(mx.random.key(99), 3))]
         prefix = mx.arange(271)[None] > mx.arange(rows)[:, None] + 235
         mask = mx.concatenate([prefix, mx.eye(rows, dtype = mx.bool_) | (mx.arange(rows)[None] == 0)], axis = -1)
+        mask = mx.stack([mask, mask[::-1]])   # each request has its own
         scale = 128 ** -0.5
         got = split_verify_attention(q, k, v, scale, mask = mask)
         with mx.stream(mx.cpu):
-            ref = _NATIVE_SDPA(q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32), scale = scale, mask = mask)
+            ref = _NATIVE_SDPA(q.astype(mx.float32), k.astype(mx.float32), v.astype(mx.float32), scale = scale, mask = mask[:, None])
         assert mx.allclose(got.astype(mx.float32), ref, atol = 0.008, rtol = 0.012).item(), dtype
 
 
@@ -4122,8 +4130,8 @@ def _split_tree_nax(queries, keys, values, scale, mask):
 
 
 def split_tree_attention(queries, keys, values, scale, mask):
-    """`split_verify_attention` under a boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
-    if _split_tree_nax_serves(queries, keys):
+    """`split_verify_attention` under each request's boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
+    if _split_tree_nax_serves(queries.dtype, keys.shape[3], queries.shape[2], keys.shape[2]):
         return _split_tree_nax(queries, keys, values, scale, mask)
     return split_verify_attention(queries, keys, values, scale, mask = mask)
 

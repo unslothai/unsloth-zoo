@@ -2630,11 +2630,11 @@ def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
     monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
     q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
     k, v = k[:, :, :S], v[:, :, :S]
-    mask = mx.random.uniform(shape=(T, S), key=mx.random.key(T)) < 0.5
-    mask[3], mask[5] = False, mx.arange(S) >= S - 5
+    mask = mx.random.uniform(shape=(B, T, S), key=mx.random.key(T)) < 0.5
+    mask[:, 3], mask[:, 5] = False, mx.arange(S) >= S - 5
     got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
     with mx.stream(mx.cpu):
-        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask)
+        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask[:, None])
     kept = mx.array([i for i in range(T) if i != 3])
     assert mx.allclose(got[:, :, kept], want[:, :, kept], atol=0.002, rtol=0.012).item()
     assert mx.all(got[:, :, 3] == 0).item()
@@ -2654,6 +2654,17 @@ def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, ce
     monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
     q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
     assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
+
+
+@pytest.mark.parametrize("batch, rows, keys, on, pays", [
+    (2, 8, 300, True, True), (4, 5, 2063, True, False), (4, 8, 300, True, False), (4, 8, 2063, True, True), (3, 10, 300, True, True), (4, 8, 300, False, True),
+])
+def test_split_batch_pays_where_it_beat_regrouped_heads(monkeypatch, batch, rows, keys, on, pays):
+    from unsloth_zoo.mlx import attention
+
+    monkeypatch.setattr(attention.nax, "nax_available", lambda: on)
+    monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": True})
+    assert attention.split_batch_pays(batch, mx.bfloat16, 128, rows, keys) == pays
 
 
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):
