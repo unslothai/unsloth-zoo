@@ -207,7 +207,6 @@ class TestFewConfigsInsteadOfTheLadder:
 
     @pytest.mark.parametrize("extra", [{}, {"v_head_dim": 256}], ids = ["positional", "keyword"])
     def test_extra_arguments_reach_torch(self, monkeypatch, extra):
-        # torch 2.16 calls it with a third argument, v_head_dim: a two-argument patch broke every flex backward.
         triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
         if not hasattr(triton, "FlexBwDConfig"):
             pytest.skip(reason = "FlexBwDConfig only exists on torch >= 2.10")
@@ -242,7 +241,7 @@ class TestFewConfigsInsteadOfTheLadder:
             pytest.skip(reason = "no flex backward configs on this torch")
         for cls in {c for c in vars(triton).values() if isinstance(c, type) and hasattr(c, "get_flex_attn_bwd_configs")}:
             original = cls.get_flex_attn_bwd_configs
-            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # put back afterwards
+            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # no-op: monkeypatch restores it at teardown
         monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)

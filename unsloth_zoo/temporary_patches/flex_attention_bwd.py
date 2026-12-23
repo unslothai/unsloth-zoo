@@ -121,7 +121,7 @@ def patch_flex_attention_bwd_configs():
             return False
     FlexBwDConfig = getattr(triton_heuristics, "FlexBwDConfig", None)
     if FlexBwDConfig is None or not torch.cuda.is_available():
-        return False  # torch < 2.10 has no FlexBwDConfig
+        return False
 
     # Find all non-ROCm heuristic classes with get_flex_attn_bwd_configs
     classes_to_patch = []
@@ -138,7 +138,6 @@ def patch_flex_attention_bwd_configs():
         original_method = cls.get_flex_attn_bwd_configs
 
         def make_patched(orig):
-            # torch 2.16 also passes v_head_dim.
             def patched_get_flex_attn_bwd_configs(self, head_dim, dtype, *args, **kwargs):
                 # Per-device limit so heterogeneous multi-GPU setups work.
                 try:

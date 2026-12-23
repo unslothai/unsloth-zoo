@@ -303,7 +303,7 @@ def _flex_modules_on_cpu(monkeypatch):
         importlib.import_module("torch.nn.attention.flex_attention")
     except Exception:
         pytest.skip("FlexAttention needs torch 2.5+")
-    # A new name per probe: Dynamo caches modules by name, so torch 2.16 would trace an earlier probe's copy.
+    # Fresh name per probe: Dynamo caches modules by name and would trace an earlier probe's copy.
     package = f"unsloth_zoo.flex_attention._cpu_probe_{next(_PROBE_IDS)}"
     pkg = types.ModuleType(package)
     pkg.__path__ = [os.path.dirname(FA.__file__)]

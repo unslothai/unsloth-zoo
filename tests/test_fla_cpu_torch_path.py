@@ -372,8 +372,7 @@ def _forget_dynamo_modules():
 
 @pytest.fixture
 def fresh_dynamo_modules():
-    """Dynamo caches the modules it imported and guards on them. A test that drops a module from sys.modules must
-    clear that on both sides; request this before monkeypatch, so the second clear follows its undo."""
+    """Clear Dynamo's cached modules before and after a test; request before monkeypatch so the second clear follows its undo."""
     _forget_dynamo_modules()
     yield
     _forget_dynamo_modules()

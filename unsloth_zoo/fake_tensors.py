@@ -14,11 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch 2.16's opt-in C++ fake tensors (CPP_FAKETENSOR=1): their type is torch.Tensor and their mode is not on the
-dispatch stack, so type(), isinstance() and _len_torch_dispatch_stack() all miss them."""
+"""torch 2.16's C++ fake tensors (CPP_FAKETENSOR=1) are plain torch.Tensor and their mode is off the dispatch stack, so type(), isinstance() and _len_torch_dispatch_stack() miss them."""
 import torch
 
-# Not hasattr(torch._C, "_is_fake_tensor"): torch 2.14 and 2.15 have that too, but Dynamo breaks the graph on it.
+# Not hasattr(torch._C, "_is_fake_tensor"): 2.14 and 2.15 have it too, but Dynamo breaks the graph on it.
 if hasattr(torch._dynamo.config, "use_cpp_fake_tensor"):
     cpp_is_fake = torch._C._is_fake_tensor
     _FAKE = torch._C._TorchDispatchModeKey.FAKE

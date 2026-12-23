@@ -213,7 +213,6 @@ def test_accelerator_clip_gets_the_accurate_norm(patched, fresh_accelerate_state
 
 @pytest.mark.parametrize("args, kwargs", [((None, torch.float64), {}), ((), {"dtype": torch.float64})], ids = ["positional", "keyword"])
 def test_a_dtype_request_is_torchs(monkeypatch, args, kwargs):
-    # torch 2.16 lets the caller pick the dtype of the norm.
     seen = []
     def total_norm(tensors, norm_type = 2.0, error_if_nonfinite = False, foreach = None, dtype = None):
         seen.append(dtype)

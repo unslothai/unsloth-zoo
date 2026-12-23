@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch 2.16's C++ fake tensors (CPP_FAKETENSOR=1) are plain torch.Tensor objects: a compiled layer_norm segfaults on
-one outside its mode, and a raw Triton launch reads its null pointer."""
 import pytest
 import torch
 

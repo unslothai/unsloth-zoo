@@ -29,7 +29,6 @@ ATTN = textwrap.dedent('''
 ''')
 
 
-# torch 2.16 accepts a symbolic is_causal without a graph break; the rewrite must stay harmless there.
 _STOCK_BREAKS = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 16)
 
 
@@ -71,5 +70,5 @@ def _breaks(source):
 
 def test_rewritten_attention_compiles_without_a_break():
     if _STOCK_BREAKS:
-        assert _breaks(ATTN) > 0  # the stock form breaks under dynamic shapes (else this test proves nothing)
+        assert _breaks(ATTN) > 0
     assert _breaks(sdpa_is_causal_as_bool(ATTN)) == 0
