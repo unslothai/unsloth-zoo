@@ -2439,13 +2439,11 @@ def _resolve_moe_num_experts_with_header(prefix, resolution_stats, moe_num_exper
     return num_experts
 
 
-# GraniteMoe (granite-4.0-h-tiny / h-small) keeps its stacks on disk as `block_sparse_moe.input_linear.weight`
-# [E, 2I, H] and `.output_linear.weight` [E, H, I]; newer transformers 5 loads them as block_sparse_moe.experts.
+# On-disk GraniteMoe names; transformers 5 loads them under block_sparse_moe.experts.
 _GRANITEMOE_STACKS = {"gate_up_proj": "input_linear.weight", "down_proj": "output_linear.weight"}
 
 
 def _fused_stack_key(prefix, name, keys):
-    """On-disk key of the fused stack `name` ("gate_up_proj" / "down_proj") of experts module `prefix`, or None."""
     key = f"{prefix}.{name}"
     if key in keys:
         return key
@@ -8013,7 +8011,7 @@ def _lora_key_has_backing(key, keys_set, count_packed_mxfp4 = True, valid_prefix
                     cands.add(b[: -len(suf)])
         for cand in cands:
             if _fused_stack_key(cand, "gate_up_proj", keys_set) or _fused_stack_key(cand, "down_proj", keys_set):
-                return True                                  # fused 3D (GPT-OSS / Gemma4 / GraniteMoe)
+                return True
             if valid_prefixes is not None:
                 # O(1): cand is a parent prefix of some per-expert .weight (or packed) tensor.
                 if cand in valid_prefixes:

@@ -13,8 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""merged_16bit of an expert LoRA on GraniteMoe (granite-4.0-h-tiny): the stacks sit on disk as
-block_sparse_moe.input_linear.weight / output_linear.weight, not under the experts module that trains."""
+"""Expert-LoRA merge on GraniteMoe: on disk the stacks are block_sparse_moe.input_linear/output_linear, not under the experts module."""
 
 import glob
 import os
