@@ -4889,6 +4889,13 @@ def grpo_packing_bins(lengths, cap, padded = False):
 pass
 
 
+def grpo_packing_reference_forward(model, **inputs):
+    """One row alone, the reference a packed batch is checked against. Unsloth runs it uncompiled: it runs once."""
+    forward = getattr(sys.modules.get("unsloth.utils.packing"), "packing_reference_forward", None)
+    return model(**inputs) if forward is None else forward(model, **inputs)
+pass
+
+
 def grpo_packing_forward_tokens(lengths, bins, padded = False):
     """Tokens of the largest packed forward over `bins`: the size the trusted envelope, the unsafe mark and an OOM
     refer to. padded=True: documents times the longest one (the model re-pads per document)."""
@@ -6008,6 +6015,7 @@ def grpo_accumulated_loss(
                 # Imported here: this body is copied into the generated trainer.
                 from unsloth_zoo.rl_replacements import (
                     grpo_nonzero_static, grpo_host_lengths_to_device, grpo_packing_verify_rows, grpo_packing_trusted_bound,
+                    grpo_packing_reference_forward,
                 )
                 _pack_pad_id = trainer.processing_class.pad_token_id
                 _pack_keep = input_ids != _pack_pad_id
@@ -6043,11 +6051,13 @@ def grpo_accumulated_loss(
                 _pack_T = sum(_pack_nz_cpu)
                 _pack_W = logits_to_keep + max_left_pad
                 _pack_maxseg = max(_pack_nz_cpu) if _pack_nz_cpu else 0
-                # sliding-window models lose the per-sequence local window in a packed stream, unless the model
-                # splits packed rows into one row per document itself (Unsloth's DeepSeek-V4.1)
+                # Rows longer than a sliding window pack only where unsloth checked that the packed row keeps it, or
+                # the model splits packed rows into one row per document itself (Unsloth's DeepSeek-V4.1).
                 _pack_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
-                _pack_sw_ok = getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True or not (
-                    isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw
+                _pack_sw_ok = (
+                    getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True
+                    or getattr(unwrapped_model, "_unsloth_packed_rows_keep_window", False) is True
+                    or not (isinstance(_pack_sw, int) and _pack_sw > 0 and _pack_maxseg > _pack_sw)
                 )
                 _pack_unsafe = getattr(unwrapped_model, "_unsloth_seq_packing_grad_unsafe_T", None)
                 # One packed forward per bin of whole rows, each within one padded [batch_size, L] mini-batch's
@@ -6242,7 +6252,9 @@ def grpo_accumulated_loss(
                                 _pack_rmask = _pack_keep[_pack_i]
                                 _pack_real = input_ids[_pack_i][_pack_rmask].unsqueeze(0)
                                 _pack_rpos = torch.arange(_pack_ni, device = input_ids.device).unsqueeze(0)
-                                _pack_rh = unwrapped_model(input_ids = _pack_real, position_ids = _pack_rpos, use_cache = False).logits
+                                _pack_rh = grpo_packing_reference_forward(
+                                    unwrapped_model, input_ids = _pack_real, position_ids = _pack_rpos, use_cache = False,
+                                ).logits
                                 _refresh_lm_head()
                                 _pack_rcols = _pack_rmask.nonzero(as_tuple = False).squeeze(1)[1:] - (_pack_L - _pack_W)
                                 if _sampling_support is not None:
