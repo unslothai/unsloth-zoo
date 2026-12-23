@@ -14,16 +14,12 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma 3 with vision: train on text rows on Transformers 5.0.0 to 5.5.4.
-
-Those versions refuse every training step without `token_type_ids`, which only mark image tokens. SFT adds zeros, but the
-RL trainers and a custom loop call the model without them. 4.57.6 and 5.6.0+ build the plain causal mask instead,
-so do that. A step with `pixel_values` still needs the ids: without them the image tokens would get a causal mask.
-"""
+"""Gemma 3 with vision: Transformers 5.0.0 to 5.5.4 refuse a training step without `token_type_ids`, even on text rows.
+Build the plain causal mask there, as other versions do. A step with `pixel_values` still needs the ids to mark images."""
 
 import inspect
 
-# Only TEMPORARY_PATCHES from .common: the CPU runtime loads this file on its own (cpu/runtime.py).
+# Only TEMPORARY_PATCHES: cpu/runtime.py loads this file with a stand-in .common.
 from .common import TEMPORARY_PATCHES
 
 __all__ = ["patch_gemma3_text_rows"]

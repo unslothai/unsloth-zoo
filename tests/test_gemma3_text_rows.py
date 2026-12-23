@@ -77,7 +77,7 @@ def test_a_text_step_trains_and_equals_zero_token_type_ids(patched):
         with pytest.raises(ValueError, match = "token_type_ids"):
             model(**batch)
     assert patched() is _REFUSES
-    assert patched() is False  # idempotent
+    assert patched() is False
     logits, grads = _grads(model, batch)
     zero_logits, zero_grads = _grads(model, dict(batch, token_type_ids = torch.zeros_like(batch["input_ids"])))
     seen = batch["attention_mask"].bool()
@@ -91,7 +91,7 @@ def test_a_text_step_equals_the_plain_causal_mask_written_by_hand(patched):
     model.set_attn_implementation("eager")
     seen = batch["attention_mask"].bool()
     width = seen.shape[1]
-    back = torch.arange(width)[:, None] - torch.arange(width)[None]  # how far back each token looks
+    back = torch.arange(width)[:, None] - torch.arange(width)[None]
     masks = {}
     for name, reach in (("full_attention", width), ("sliding_attention", 8)):  # 8 = sliding_window
         sees = ((back >= 0) & (back < reach))[None, None] & seen[:, None, None]
@@ -119,7 +119,7 @@ def test_the_cpu_backend_patches_gemma3_once_its_module_is_loaded(patched, monke
     name = modeling_gemma3.__name__
     monkeypatch.delitem(sys.modules, name)
     assert "patch_gemma3_text_rows" not in apply_cpu_security_patches()
-    assert name not in sys.modules  # a CPU import of Unsloth stays free of it
+    assert name not in sys.modules
     monkeypatch.setitem(sys.modules, name, modeling_gemma3)
     assert "patch_gemma3_text_rows" in apply_cpu_security_patches()
     fn = getattr(modeling_gemma3, "create_causal_mask_mapping", None)
