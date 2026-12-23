@@ -601,9 +601,9 @@ def test_eager_dw_fallback_with_broadcast_grad(dtype, transposed):
         before = _calls()
         fn(xx, _weight(p, transposed), offs).sum().backward()
         assert _calls()["wgrad"] == before["wgrad"]            # dW took the torch fallback, not the Triton kernel
-        # An RTX 4090 rounds each 8-row partial sum to bf16 (torch, a per-expert loop and our kernel alike), so an element
-        # whose terms cancel is off by more than half its own ulp: bound the error by the sum of |terms|, two roundings each.
-        rtol = 2 ** -8 if dtype == torch.bfloat16 else 2 ** -10
+        # torch may round each 8-row partial sum to the output dtype (RTX 4090 bf16), so bound by the sum of |terms|, not
+        # |ref|, which can cancel: eps is two roundings.
+        rtol = torch.finfo(dtype).eps
         for got, ref, size in ((p.grad, ref_dw, size_dw), (xx.grad, ref_dx, size_dx)):
             bad = (got.double() - ref).abs() > rtol * size + 1e-4 * ref.abs().max()
             assert not bad.any(), (fn, bad.nonzero()[:4].tolist(), (got.double() - ref).abs().max().item())
