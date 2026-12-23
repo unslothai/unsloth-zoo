@@ -112,14 +112,16 @@ def _few_configs(FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_blo
 def patch_flex_attention_bwd_configs():
     """Patch flex_attention bwd config selection against shared memory OOM; returns True if applied."""
     try:
-        from torch._inductor.template_heuristics.triton import FlexBwDConfig
+        # torch 2.16 moved the module; the old path is an alias it will drop.
+        import torch._inductor.heuristics.template.triton as triton_heuristics
     except ImportError:
-        return False  # torch < 2.10 -- FlexBwDConfig does not exist
-
-    if not torch.cuda.is_available():
+        try:
+            import torch._inductor.template_heuristics.triton as triton_heuristics
+        except ImportError:
+            return False
+    FlexBwDConfig = getattr(triton_heuristics, "FlexBwDConfig", None)
+    if FlexBwDConfig is None or not torch.cuda.is_available():
         return False
-
-    import torch._inductor.template_heuristics.triton as triton_heuristics
 
     # Find all non-ROCm heuristic classes with get_flex_attn_bwd_configs
     classes_to_patch = []
@@ -136,7 +138,7 @@ def patch_flex_attention_bwd_configs():
         original_method = cls.get_flex_attn_bwd_configs
 
         def make_patched(orig):
-            def patched_get_flex_attn_bwd_configs(self, head_dim, dtype):
+            def patched_get_flex_attn_bwd_configs(self, head_dim, dtype, *args, **kwargs):
                 # Per-device limit so heterogeneous multi-GPU setups work.
                 try:
                     shmem_limit = _shmem_limit(torch.cuda.current_device())
@@ -144,7 +146,7 @@ def patch_flex_attention_bwd_configs():
                     shmem_limit = 0
 
                 try:
-                    configs = list(orig(self, head_dim, dtype))
+                    configs = list(orig(self, head_dim, dtype, *args, **kwargs))
                 except Exception:
                     configs = []
 
