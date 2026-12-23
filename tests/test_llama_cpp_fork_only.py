@@ -346,7 +346,6 @@ def test_upstream_tag_mapping_scans_past_three_release_pages(mod, monkeypatch):
 
 
 def test_upstream_tag_mapping_takes_the_newest_release_by_date(mod, monkeypatch):
-    # The order GitHub returned, split across two pages.
     def release(tag, published_at):
         return {**_release(tag), "published_at": published_at}
 

@@ -2231,7 +2231,7 @@ def _fork_release_tag_for(tag):
                 published = str(release.get("published_at") or "")
                 if found is None or published > newest:
                     found, newest = name, published
-            # Releases of one build sit together, so only a page that ends inside them can continue.
+            # A build's releases sit together: once one is found, stop after a page ending on another build.
             if (found and last != tag) or len(releases) < 100:
                 break
     except Exception as e:
