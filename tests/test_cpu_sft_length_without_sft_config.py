@@ -72,3 +72,13 @@ def test_rows_keep_the_loads_max_seq_length(tmp_path):
     assert widths == {f"{k}-{p}": 64 if k == "short" else 1501
                       for k in ("none", "plain", "sft", "short") for p in (False, True)}, out
     assert all(os.path.basename(out[f"none-{p}"][2]) == "tiny-llama-SFT" for p in (False, True)), out
+
+
+def test_default_output_dir_matches_trl():
+    from types import SimpleNamespace as NS
+    from unsloth_zoo.cpu.trainer import _default_sft_output_dir
+    assert _default_sft_output_dir("org/name") == "name-SFT"
+    assert _default_sft_output_dir(NS(config = NS(_name_or_path = "/models/name/"))) == "name-SFT"
+    # Vision configs may keep the name on text_config only.
+    assert _default_sft_output_dir(NS(config = NS(_name_or_path = "", text_config = NS(_name_or_path = "org/vlm")))) == "vlm-SFT"
+    assert _default_sft_output_dir(NS(config = NS(_name_or_path = ""))) == "outputs"

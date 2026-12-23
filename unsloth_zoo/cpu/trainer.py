@@ -2234,8 +2234,10 @@ def _patch_note_unset_max_length(config_cls):
 
 def _default_sft_output_dir(model):
     """TRL's own default for SFTTrainer without args."""
-    name = model if isinstance(model, str) else getattr(getattr(model, "config", None), "_name_or_path", None)
-    return f"{name.rstrip('/').split('/')[-1]}-SFT" if isinstance(name, str) and name.strip("/") else "outputs"
+    config = getattr(model, "config", None)
+    names = (model, getattr(config, "_name_or_path", None), getattr(getattr(config, "text_config", None), "_name_or_path", None))
+    name = next((name.rstrip("/") for name in names if isinstance(name, str) and name.strip("/")), None)
+    return f"{name.split('/')[-1]}-SFT" if name else "outputs"
 
 
 def _default_max_length_to_model(model, training_args):
@@ -2571,6 +2573,7 @@ def _make_cpu_sft_trainer(base):
             legacy = {k: kwargs.pop(k) for k in list(kwargs) if k in _LEGACY_SFT_KWARGS}
             from transformers import TrainingArguments
             from trl import SFTConfig
+            model = kwargs.get("model", args[0] if args else None)
             training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
             if training_args is None or (
                 not isinstance(training_args, SFTConfig) and (legacy or isinstance(training_args, TrainingArguments))
@@ -2579,8 +2582,7 @@ def _make_cpu_sft_trainer(base):
                 # 1024 tokens instead of the load's max_seq_length. Build it here, as the GPU trainer does.
                 args = list(args)
                 if training_args is None:
-                    training_args = SFTConfig(output_dir = _default_sft_output_dir(kwargs.get("model", args[0] if args else None))
-                                              if not legacy else "outputs")
+                    training_args = SFTConfig(output_dir = "outputs" if legacy else _default_sft_output_dir(model))
                 else:
                     # TRL rebuilds a plain TrainingArguments from to_dict(), which drops attributes set here.
                     values = training_args.to_dict()
@@ -2597,12 +2599,10 @@ def _make_cpu_sft_trainer(base):
                 normalize_cpu_training_arguments(training_args)
             # Configs write in-process as dataset_num_proc = 1, but datasets >= 4.1 builds a Pool(1) for it
             # (under spawn its child re-imports an unguarded __main__): stock TRL must see None while it maps.
-            if training_args is not None:
-                if "max_seq_length" not in legacy:
-                    _default_max_length_to_model(kwargs.get("model", args[0] if args else None), training_args)
-                _check_cpu_packing(kwargs.get("model", args[0] if args else None), training_args)
-                _auto_cpu_gradient_checkpointing(kwargs.get("model", args[0] if args else None), training_args,
-                                                 kwargs.get("compute_loss_func") is not None)
+            if "max_seq_length" not in legacy:
+                _default_max_length_to_model(model, training_args)
+            _check_cpu_packing(model, training_args)
+            _auto_cpu_gradient_checkpointing(model, training_args, kwargs.get("compute_loss_func") is not None)
             num_proc = getattr(training_args, "dataset_num_proc", None)
             serial = isinstance(num_proc, int) and not isinstance(num_proc, bool) and 0 <= num_proc <= 1
             if serial:
