@@ -1139,8 +1139,9 @@ def _trim_if_idle():
 
 def _schedule_heap_trim():
     # Weakref callback, run mid-dealloc, maybe from gc under _HEAP_REUSE_LOCK: take no lock, trim later on a timer.
+    # Never at interpreter shutdown (its last gc runs _gc_trim): Python 3.10 / 3.11 wait forever for the thread to start.
     global _TRIM_PENDING
-    if _TRIM_PENDING:
+    if _TRIM_PENDING or sys.is_finalizing():
         return
     _TRIM_PENDING = True
     try:
