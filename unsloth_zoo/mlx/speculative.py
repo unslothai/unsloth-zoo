@@ -4810,7 +4810,7 @@ def _verify_work(rows: int, tile: int, sparse: bool) -> float:
 
 
 def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], sized: bool) -> None:
-    from .inference import TreeBlock, _VERIFY_GDN_MAX_ROWS, _defer_gdn_replay, tree_commit, tree_verify, tree_verify_fits
+    from .inference import TreeBlock, _VERIFY_GDN_MAX_ROWS, _defer_gdn_replay, tree_commit, tree_verify, tree_verify_fits, warm_tree_select
 
     widest = max(widths)
     last_chain = min(engine.controller.max_width, _VERIFY_GDN_MAX_ROWS)
@@ -4823,6 +4823,7 @@ def _warm_tree_transitions(engine: SpeculativeEngine, widths: tuple[int, ...], s
                           mx.where(rows == 0, 0, none), mx.where(rows == 2, 0, none))
         tokens = mx.full((1, max(widest, last_chain)), engine._rows[0].pending, mx.int32)
         mx.eval(tokens, *block)
+        warm_tree_select(engine._cache, getattr(getattr(engine.lm, "model", None), "layers", ()), widths)
 
     def verify(width, tree, retain):
         # Sized rounds always submit the widest tree's first layers before narrowing it.
@@ -4998,7 +4999,7 @@ def warm_speculative_rounds(model) -> None:
     work = lambda width: _verify_work(width, tile, drafter.sized_trees)
     with generation_mode(model, call = ("batch", "speculative")):
         if not engine._exact:   # the invariant forward serves a drafter's layer taps only inside the verify scope
-            engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter)
+            engine = SpeculativeEngine(model, DraftController(max_depth = drafter.max_depth), drafter, logprobs = True)
             if not (engine._invariant or getattr(drafter, "attention_tree", False)):
                 return
         prompt, cache = list(range(1, _WARM_ROUNDS_PROMPT + 1)), make_prompt_cache(lm)
@@ -5008,7 +5009,7 @@ def warm_speculative_rounds(model) -> None:
         if widest > trained and not drafter.extension_serves(SimpleNamespace(empty_context = hidden[:, :0]), widest):
             widest = trained
         pending = int(mx.argmax(out.logits[0, -1]).item())
-        engine.add(EngineRow(cache, pending, prompt, hidden = hidden))
+        engine.add(EngineRow(cache, pending, prompt, hidden = hidden, logprobs = False))
         if not engine._exact:   # its chain rounds settle their checks as they serve; a tree's need settling first
             _warm_trees(engine, drafter, work)
             return
