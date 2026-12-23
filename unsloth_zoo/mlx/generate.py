@@ -5105,7 +5105,7 @@ class _SpeculativeBatchSession:
         progress = _PromptProgress.of(request)
         heard = _null_context() if progress is None else vlm_prefill_progress(lambda done, total: progress(done, total, prefix))
         # The engine row keeps the whole prompt, for copies and the drafter; only the forward starts past the prefix.
-        with self._embedded(len(pending.prompt) - prefix) as fed, heard:
+        with self._embedded(len(pending.prompt) - prefix, prefix) as fed, heard:
             admitted, logprob = self.speculative.admit(adapter.model, pending, input_ids[:, prefix:], None if prefix else inputs.get("pixel_values"), mask, **extra, **_prefill_step_option(adapter.defaults, model=adapter.model))
         state.prompt_token_count = prefix + fed[0]
         finished = admitted.pending in self.stop_tokens or admitted.max_tokens == 1
@@ -5173,7 +5173,7 @@ class _SpeculativeBatchSession:
         return prefix
 
     @contextmanager
-    def _embedded(self, tokens: int):
+    def _embedded(self, tokens: int, prefix: int):
         """Yield ``[columns]`` the prompt ``generate_step`` embeds fills; note if one per token."""
         model = self.adapter.model
         embed, own = model.get_input_embeddings, vars(model).get("get_input_embeddings")
@@ -5183,6 +5183,10 @@ class _SpeculativeBatchSession:
             out = embed(*args, **kwargs)
             fed[0] = _embedded_columns(out.inputs_embeds, tokens)
             self._addressed = fed[0] == tokens
+            if prefix:
+                # Gemma 4 and 3n slice these at the cache offset, which counts the prefix too. Past it a row is
+                # text only, so each chunk can look up its own ids instead.
+                out.per_layer_inputs = None
             return out
 
         model.get_input_embeddings = counted

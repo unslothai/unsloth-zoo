@@ -592,6 +592,41 @@ def test_batched_generation_rows_hear_their_prompt_chunks_and_decode_unchanged()
 
 
 @metal_only
+@pytest.mark.parametrize("step", [2048, 8])
+def test_a_resumed_speculative_row_reads_its_own_per_layer_inputs(step):
+    """Gemma 4 E2B and E4B add an embedding of the token itself at every layer."""
+    from mlx_vlm.models.cache import make_prompt_cache
+    from mlx_vlm.models.gemma4 import config, gemma4
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.mlx.generate import BatchStream, GenerationDefaults, GenerationRequest
+    from unsloth_zoo.mlx.speculative import DraftController, SpeculativeDraft
+    text = config.TextConfig(
+        hidden_size=64, num_hidden_layers=4, intermediate_size=128, num_attention_heads=2, num_key_value_heads=1,
+        head_dim=32, vocab_size=256, vocab_size_per_layer_input=256, hidden_size_per_layer_input=16,
+        num_kv_shared_layers=2, layer_types=["sliding_attention", "full_attention"] * 2)
+    mx.random.seed(0)
+    model = gemma4.Model(config.ModelConfig(
+        model_type="gemma4", text_config=text, vision_config=config.VisionConfig(num_hidden_layers=1)))
+    model._is_vlm_model = True
+    words = Tokenizer(models.WordLevel({str(i): i for i in range(256)}, unk_token="0"))
+    processor = types.SimpleNamespace(tokenizer=PreTrainedTokenizerFast(tokenizer_object=words, eos_token="255"))
+    prompt = mx.random.randint(1, 250, (40,)).tolist()
+
+    def run(cache):
+        state = _RowCacheState(cache, [16])
+        with BatchStream(model, processor, defaults=GenerationDefaults(max_tokens=8, prefill_step_size=step),
+                         speculative=SpeculativeDraft(DraftController(max_depth=0))) as stream:
+            stream.add(GenerationRequest(prompt_token_ids=prompt, prompt_cache_state=state))
+            return state.kept, next(event.result for _ in range(16) for event in stream.step() if event.result)
+
+    kept, cold = run(make_prompt_cache(model.language_model))
+    _, warm = run(kept[16])
+    assert (cold.cached_token_count, warm.cached_token_count) == (0, 16)
+    assert warm.token_ids == cold.token_ids and warm.logprobs == pytest.approx(cold.logprobs, abs=1e-3)
+
+
+@metal_only
 def test_vlm_stream_rows_resume_from_their_own_cache_bitwise():
     from mlx_vlm import load
     from mlx_vlm.models.cache import make_prompt_cache
