@@ -656,6 +656,7 @@ from .grpo import (
     format_completions,
     grpo_layout_options,
     grpo_objective,
+    grpo_retained_rs,
     grpo_prefix_grouping,
     grpo_reward_funcs,
     grpo_sample_weighting,
@@ -10354,6 +10355,12 @@ class MLXGRPOTrainer(MLXTrainer):
         support = grpo_truncated_support(args, vllm=self._grpo_vllm)
         centering = grpo_score_centering_k(args, vllm=self._grpo_vllm, kept_set=support is not None)
         self._grpo_rollout_settings = self._grpo_rollout_options(args, centering, support)
+        settings = self._grpo_rollout_settings
+        bypass = bool(settings["rollout_logprobs_as_old"])
+        objective = grpo_objective(
+            args, rollout_logps_as_old=bypass,
+            importance_sampling=bool(args.vllm_importance_sampling_correction) and settings["sampler_logprobs"] and not bypass,
+        )
         plan = create_grpo_batch_plan(
             dataset, self.tokenizer, num_generations=args.num_generations,
             batch_size=args.per_device_train_batch_size,
@@ -10364,13 +10371,14 @@ class MLXGRPOTrainer(MLXTrainer):
             mask_truncated_completions=args.mask_truncated_completions,
             with_reference=self._uses_reference(args),
             max_prompt_length=args.max_prompt_length, shuffle=args.shuffle_dataset,
-            seed=args.seed, num_batches=num_batches, num_epochs=num_epochs, **self._grpo_rollout_settings,
+            seed=args.seed, num_batches=num_batches, num_epochs=num_epochs, **settings,
+            retained_rs=grpo_retained_rs(args, objective),
             # A noisy training forward would score pi_old with the step's own noise draw.
             score_old_logps=bool(args.vllm_importance_sampling_correction) and (
                 grpo_stochastic_forward(self.model, args) or grpo_scores_old_apart()
             ),
             **vision, **grpo_layout_options(
-                grpo_objective(args), distributed=getattr(self, "distributed_world_size", 1) > 1,
+                objective, distributed=getattr(self, "distributed_world_size", 1) > 1,
             ),
             sample_weighting=grpo_sample_weighting(args),
             prefix_grouping=grpo_prefix_grouping(

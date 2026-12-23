@@ -3925,7 +3925,7 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_entropy_bonus_weights
     from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, entropy_terms, grpo_metric_names, grpo_stats, grpo_terms
 
-    gamma_weights, mlx_trl1 = None, dict(use_bias_correction_kl=True, off_policy_mask_threshold=trl1) if trl1 is not None else {}  # noqa: E501
+    gamma_weights, mlx_trl1 = None, dict(use_bias_correction_kl=True, off_policy_mask_threshold=trl1, kl_cap="linear" if trl1 else "none") if trl1 is not None else {}  # noqa: E501
     helper = getattr(pytest.importorskip("trl.trainer.grpo_trainer").GRPOTrainer, "get_off_policy_mask", None) if trl1 is not None else None  # noqa: E501
     if trl1 is not None and (helper is None or "nan_to_num" not in inspect.getsource(helper)):
         pytest.skip("this TRL's get_off_policy_mask is missing or counts NaN tokens")
@@ -4002,11 +4002,11 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     ("luspo", "sequence", "token_mask", (0.5, 2.0), "scored"), ("vespo", "token", "token_mask", (0.5, 2.0), "scored"),
     ("reinforce", "token", "geometric_truncate", (0.5, 2.0), "aligned"), ("dapo", "token", "token_mask", (0.5, 2.0), "aligned"),  # noqa: E501
 ])
-@pytest.mark.parametrize("rs", [None, ("token_k3,seq_mean_k1", "0.3,0.75_1.45")])  # verl rollout rejection, rows rejected in part and whole
-def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, old, rs):
-    import numpy as np, torch, mlx.core as mx  # noqa: E401
-    from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_parse_rollout_rs, grpo_rollout_old_fill_unscored
-    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_rollout_rs_keep, grpo_stats, grpo_terms
+@pytest.mark.parametrize("rs,retained,cap", [(None, False, "linear"), (rs := ("token_k3,seq_mean_k1", "0.3,0.75_1.45"), False, "clamp"), (rs, True, "none")])  # verl rollout rejection, rows rejected in part and whole  # noqa: E501
+def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, old, rs, retained, cap):
+    import dataclasses, numpy as np, torch, mlx.core as mx  # noqa: E401
+    from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_entropy_bonus_weights, grpo_parse_rollout_rs, grpo_rollout_old_fill_unscored
+    from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, entropy_terms, grpo_rollout_rs_keep, grpo_stats, grpo_terms
     from unsloth_zoo.mlx.grpo_objectives import parse_rollout_rs
     gamma = pytest.importorskip("trl", minversion="1.0") and pytest.importorskip("trl.trainer.grpo_trainer").GRPOTrainer.get_gamma_weights if loss_type == "vespo" else None  # noqa: E501
     g = torch.Generator().manual_seed(1)
@@ -4016,6 +4016,7 @@ def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, o
     rollout[1, 1], rollout[1, 3], rollout[2, 2] = new[1, 1] - 100, new[1, 3] + 30, new[2, 2] - 0.9  # past exp's range, below -20, a row over the cap  # noqa: E501
     mask, adv, leaf = (torch.rand(rows, width, generator=g) > 0.3).float(), torch.randn(rows, generator=g), new.clone().requires_grad_()  # noqa: E501
     mask[:, 0] = mask[1, 1] = mask[1, 3] = mask[2, 2] = mask[0, 2] = mask[3, 1] = 1
+    ref[0, 0] = new[0, 0] + 3.0  # past the reference KL's cap
     pi_old = {"bypass": rollout.clone(), "scored": new + 0.2 * torch.randn(rows, width, generator=g), "aligned": new}[old]
     pi_old[0, 2], pi_old[3, 1] = (math.nan, -math.inf) if old == "bypass" else (pi_old[0, 2], pi_old[3, 1])  # unscored: ratio 1, no sampler KL  # noqa: E501
     filled, unscored = grpo_rollout_old_fill_unscored(pi_old, new) if old == "bypass" else (pi_old, None)
@@ -4024,27 +4025,33 @@ def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, o
     loss, _, cuda_kl, *_ = grpo_compute_loss(
         ref, leaf, filled, filled.masked_fill(unscored, math.nan) if old == "bypass" else rollout, torch.zeros(rows, width, dtype=torch.long), mask, 0.04, adv,  # noqa: E501
         loss_type=loss_type, epsilon_low=0.2, epsilon_high=eps_high, delta=3.0, importance_sampling_level=level, max_completion_length=8,  # noqa: E501
-        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma, sampler_kl_coef=0.3 * (old == "bypass"), rollout_rs=rs and grpo_parse_rollout_rs(*rs), **weights, **cuda)  # noqa: E501
+        num_items_in_batch=items, current_gradient_accumulation_steps=k, steps_per_generation=spg, get_gamma_weights=gamma, sampler_kl_coef=0.3 * (old == "bypass"), rollout_rs=rs and grpo_parse_rollout_rs(*rs), rollout_rs_retained=retained, kl_cap=cap, **weights, **cuda)  # noqa: E501
     loss.backward()
-    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, max_completion_length=8, rollout_logps_as_old=old == "bypass", importance_sampling_correction=True, rollout_metrics=True, sampler_kl_coef=0.3 * (old == "bypass"), rollout_rs=rs and parse_rollout_rs(*rs), **weights)  # noqa: E501
+    objective = GRPOObjective(loss_type, 0.04, 0.2, eps_high, 3.0, level, rollout_rs_retained=retained, kl_cap=cap, max_completion_length=8, rollout_logps_as_old=old == "bypass", importance_sampling_correction=True, rollout_metrics=True, sampler_kl_coef=0.3 * (old == "bypass"), rollout_rs=rs and parse_rollout_rs(*rs), **weights)  # noqa: E501
     A, M, O, R, S = (mx.array(t.detach().numpy()) for t in (adv, mask, pi_old, ref, rollout))
     keep = lambda values: grpo_rollout_rs_keep(objective, values, M, None if old == "aligned" else O, S + float(old == "bypass"))  # noqa: E731
     terms = lambda values: grpo_terms(objective, values, A, M, old=None if old == "aligned" else O, ref=R, sampling=S + float(old == "bypass"), rs_keep=keep(values))[0]  # bypass batches ignore it  # noqa: E501, E731
-    scaled = lambda values: _reduce(objective, terms(values), M, mx.array([float(spg), items]))  # noqa: E731
+    scaled = lambda values: _reduce(objective, terms(values), M, mx.array([float(spg), items]), keep=keep(values))  # noqa: E731
     assert np.isfinite(loss.item()) and scaled(mx.array(new.numpy())).item() == pytest.approx(k * loss.item(), rel=1e-5, abs=1e-7)  # noqa: E501
     assert np.allclose(np.array(mx.grad(scaled)(mx.array(new.numpy()))), k * leaf.grad.numpy(), rtol=1e-4, atol=1e-7)
-    assert rs is None or 0 < np.array(keep(mx.array(new.numpy()))).mean() < 1
+    assert rs is None or 0 < np.array(kept := keep(mx.array(new.numpy()))).mean() < 1
+    if rs:  # the entropy bonus' count
+        bonus = lambda e: entropy_terms(dataclasses.replace(objective, entropy_coef=0.1), e, M, keep=kept)[1]  # noqa: E731
+        counted, dropped = torch.from_numpy(np.array(kept)) if retained else torch.ones(rows, width), ~torch.from_numpy(np.array(kept))
+        want = grpo_entropy_bonus_weights(mask * counted, None, 0.1, dict(loss_type=loss_type, current_gradient_accumulation_steps=k), trl_version="1.18.2").masked_fill(dropped, 0)  # noqa: E501
+        assert np.allclose(np.array(mx.grad(bonus)(M)), k * want.numpy(), rtol=1e-5, atol=1e-8)
     run = lambda kept: grpo_terms(objective, mx.array(new.numpy()), A, M, old=None if old == "aligned" else O, ref=R, sampling=S + float(old == "bypass"), rs_keep=kept)  # noqa: E501, E731
     (_, kl, coef_1, rollout), full = run(keep(mx.array(new.numpy()))), run(None)[3]
     assert grpo_stats(objective, kl, coef_1, A, M)[0].item() == pytest.approx(cuda_kl.item(), rel=1e-5)
     assert (rollout is None) == (full is None) and (rs is None or full is None or np.array_equal(np.array(rollout[2]), np.where(np.array(keep(mx.array(new.numpy()))), np.array(full[2]), 0)))  # rejected tokens weigh 0 in the metrics  # noqa: E501
 
 
-def test_grpo_rollout_rejection_parses_and_warns_as_unsloth_cuda(monkeypatch):
+def test_grpo_rollout_rejection_parses_and_warns_as_unsloth_cuda(monkeypatch, tmp_path):
     from unsloth_zoo.rl_replacements import grpo_parse_rollout_rs
-    from unsloth_zoo.mlx.grpo import GRPOObjective, grpo_objective, make_grpo_loss_fn
+    from unsloth_zoo.mlx.grpo import GRPOObjective, grpo_objective, grpo_retained_rs, make_grpo_loss_fn
     from unsloth_zoo.mlx.grpo_objectives import parse_rollout_rs
-    from unsloth_zoo.mlx.trainer import MLXGRPOConfig
+    from unsloth_zoo.mlx.trainer import MLXGRPOConfig, MLXGRPOTrainer
+    config = MLXGRPOConfig(loss_type="dapo")
     for spec in (("", ""), ("token_k3, seq_mean_k1,token_k3", "2.0, 0.5_1.5"), ("seq_max_k2", "3"), ("seq_sum_k1", "4")):
         assert parse_rollout_rs(*spec) == grpo_parse_rollout_rs(*spec)
     for spec in (("token_k4", "1"), ("token_k3", ""), ("token_k3,seq_mean_k1", "1,2,3"), ("seq_mean_k1", "2_1"), ("token_k2", "0.5_1"), ("token_k3", "-1")):  # noqa: E501
@@ -4057,6 +4064,38 @@ def test_grpo_rollout_rejection_parses_and_warns_as_unsloth_cuda(monkeypatch):
         warnings.simplefilter("always")
         make_grpo_loss_fn(GRPOObjective("grpo", rollout_rs=rs, rollout_logps_as_old=True))
     assert not [w for w in caught if "ROLLOUT_RS" in str(w.message)]
+    objective = lambda loss_type="dapo", correct=True, **kw: grpo_objective(MLXGRPOConfig(loss_type=loss_type), importance_sampling=correct, **kw)  # noqa: E501, E731
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", "kept"), pytest.raises(ValueError, objective)
+    assert (objective(correct=False).rollout_rs_retained, objective(correct=False).kl_cap) == (False, "clamp")  # unread, as CUDA
+    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", " Retained "), monkeypatch.setenv("UNSLOTH_GRPO_KL_CAP", "Linear")
+    assert objective().kl_cap == "linear" and [grpo_retained_rs(config, objective(kind)) for kind in ("dapo", "grpo")] == [rs, None]
+    with pytest.raises(ValueError, match="not rollout_logprobs_as_old"): grpo_retained_rs(config, objective("cispo", False, rollout_logps_as_old=True))  # noqa: E501, E701
+    with pytest.raises(ValueError, match="sample weights"): grpo_retained_rs(MLXGRPOConfig(zero_variance_exclude=True, loss_type="bnpo"), objective("bnpo"))  # noqa: E501, E701
+    trainer = MLXGRPOTrainer(_tiny_model(), DecodingTokenizer(), _grpo_rows(), args=_grpo_config(tmp_path, loss_type="dapo", vllm_importance_sampling_correction=True), reward_funcs=len)  # noqa: E501
+    assert (plan := trainer._create_grpo_plan(trainer.train_dataset, None, 1)).retained_rs == rs and plan.with_old_logps and not plan._first_pass_slots  # noqa: E501
+    monkeypatch.setenv("UNSLOTH_GRPO_KL_CAP", "tight"), pytest.raises(ValueError, objective)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_grpo_retained_count_is_the_tokens_the_loss_keeps(monkeypatch, masked):
+    import numpy as np, torch  # noqa: E401
+    from unsloth_zoo.mlx import generate as generate_module, grpo
+    from unsloth_zoo.rl_replacements import grpo_parse_rollout_rs, grpo_rollout_rs_keep
+    monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: [types.SimpleNamespace(
+        token_ids=[1] * (1 + row % 3), finish_reason="stop" if row % 2 else "length", logprob_array=grpo.mx.arange(1 + row % 3 + row % 2) * -1.0 - row) for row in range(len(requests))])  # noqa: E501
+    spec = ("token_k1,seq_mean_k2", "0.05_20,4")
+    plan = grpo.create_grpo_batch_plan(
+        [{"prompt": "a" * (index + 1)} for index in range(2)], DecodingTokenizer(), num_generations=3, batch_size=2, steps_per_generation=3,
+        num_iterations=1, grad_accum=3, sampling=grpo.GRPOSampling(max_tokens=3), max_seq_length=12, shuffle=False, num_batches=3, skip_zero_advantage=True,  # noqa: E501
+        mask_truncated_completions=masked, sampler_logprobs=True, retained_rs=grpo.parse_rollout_rs(*spec))
+    plan.bind(TinyModel(), [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))  # noqa: E501
+    kept = total = 0
+    for micro in [plan.materialize(index) for index in range(3)]:
+        old, sampling = (torch.from_numpy(np.array(micro[slot])) for slot in (5, -1))
+        mask = torch.from_numpy(np.array(grpo._response_mask(micro[0][:, 1:], micro[1]) * micro[4][:, None])).float()
+        kept, total = kept + (grpo_rollout_rs_keep(old - sampling, mask, grpo_parse_rollout_rs(*spec)) & (mask > 0)).sum().item(), total + mask.sum().item()  # noqa: E501
+        assert old[mask > 0].all()  # scored, though no row has an advantage
+    assert micro[2][1].item() == kept and 0 < kept < total
 
 
 @pytest.mark.parametrize("old,mode,clip,level", [

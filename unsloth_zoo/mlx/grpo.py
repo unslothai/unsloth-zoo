@@ -36,9 +36,9 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .grpo_objectives import (
-    CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, ROLLOUT_MISMATCH_SUMS, SCORE_CENTERING_SUMS,
+    CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, KL_CAPS, ROLLOUT_MISMATCH_SUMS, SCORE_CENTERING_SUMS,
     TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms, importance_weights, loss_metric_names, loss_metric_values,
-    parse_rollout_rs, policy_term, reduce_policy_loss, rollout_mismatch_metrics, rollout_mismatch_sums, rollout_rs_keep,
+    parse_rollout_rs, policy_term, reduce_policy_loss, reference_kl, rollout_mismatch_metrics, rollout_mismatch_sums, rollout_rs_keep,
     sampler_kl,
     score_centering_correction, score_centering_metrics, score_centering_sums, token_entropies,
 )
@@ -119,6 +119,8 @@ class GRPOObjective:
     use_bias_correction_kl: bool = False
     off_policy_mask_threshold: float | None = None
     rollout_rs: tuple | None = None
+    rollout_rs_retained: bool = False  # token means divide by the tokens rollout_rs keeps
+    kl_cap: str = "clamp"
     truncated_support: "GRPOSampling | None" = None  # None scores the full vocabulary
 
     @property
@@ -147,6 +149,8 @@ class GRPOObjective:
             raise ValueError(
                 f"Unsloth MLX GRPO: unsloth_sampler_kl_coef must be a finite float >= 0, not {self.sampler_kl_coef!r}."
             )
+        if self.kl_cap not in KL_CAPS:
+            raise ValueError(f"Unsloth MLX GRPO: UNSLOTH_GRPO_KL_CAP must be 'clamp', 'linear' or 'none', not {self.kl_cap!r}.")
         if not 0.0 <= self.top_entropy_quantile <= 1.0:
             raise ValueError(
                 f"Unsloth MLX GRPO: top_entropy_quantile must be in [0, 1], not {self.top_entropy_quantile!r}."
@@ -542,11 +546,11 @@ def grpo_terms(
         per_token = per_token * ((advantages >= 0) | (gap <= objective.off_policy_mask_threshold))
     if objective.beta != 0.0:
         log_ratio = clamp(ref - new, -20.0, 20.0)
-        kl = mx.expm1(log_ratio) - log_ratio
+        ratio = None
         if objective.use_bias_correction_kl:
             sequence = objective.importance_sampling_level == "sequence"
-            kl = kl * (mx.exp(clamp(token_log_ratio, -20.0, 20.0)) if sequence else coef_1)
-        kl = clamp(kl, -10.0, 10.0)
+            ratio = mx.exp(clamp(token_log_ratio, -20.0, 20.0)) if sequence else coef_1
+        kl = reference_kl(objective, log_ratio, ratio)
         per_token = per_token + objective.beta * kl
     else:
         kl = mx.zeros((new.shape[0], 1) if coef_1.shape[1] == 1 else new.shape, mx.float32)
@@ -555,19 +559,19 @@ def grpo_terms(
         per_token = per_token + objective.sampler_kl_coef * sampler_kl(
             objective, new, marked if bypass else old if sampling is None else sampling, mask,
         )
-    if rs_keep is not None:  # every loss term and the KL metric; their normalizers keep the token
+    if rs_keep is not None:  # every loss term and the KL metric
         per_token = mx.where(rs_keep, per_token, zero)
         kl = mx.where(rs_keep, kl, zero) if objective.beta != 0.0 else kl
     return per_token, kl, coef_1, rollout
 
 
-def _reduce(objective, per_token, mask, normalizers, weights=None):
+def _reduce(objective, per_token, mask, normalizers, weights=None, keep=None):
     """k times Unsloth's micro-step loss, k the window's micro-step count (it cancels); the trainer averages micro-step
     gradients while TRL sums them; sample weights replace every loss type's normalizer, as Unsloth's do."""
     masked = per_token * mask
     if weights is not None:
         return normalizers[0] * (masked * weights[:, None]).sum()
-    return reduce_policy_loss(objective, masked, mask, normalizers)
+    return reduce_policy_loss(objective, masked, mask * keep if keep is not None and objective.rollout_rs_retained else mask, normalizers)
 
 
 def grpo_score_centering(objective, train_head, head, mask, bypass):
@@ -657,7 +661,7 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
             objective, new, advantages, mask, old=old, ref=ref, sampling=sampling, entropy_mask=entropy_mask,
             correction=correction, rs_keep=keep,
         )
-        loss = _reduce(objective, per_token, mask, normalizers, weights) + bonus
+        loss = _reduce(objective, per_token, mask, normalizers, weights, keep) + bonus
         stats = grpo_stats(objective, kl, coef_1, advantages, mask, entropies)
         if objective.rollout_metrics:  # summed sufficient statistics after the means' count, pooled before dividing
             stats = mx.concatenate([stats, grpo_rollout_stats(rollout, mask, entropies)])
@@ -1158,6 +1162,7 @@ class GRPOBatchPlan:
         skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None, media_signatures=None,
         prefix_grouping=False,
         first_pass_slots=0, sampler_logps=False, sampler_head=0, untruncated_logps=False, truncated_support=None,
+        retained_rs=None,
     ):
         self._dataset = dataset
         self._first_pass_slots = first_pass_slots
@@ -1184,6 +1189,7 @@ class GRPOBatchPlan:
         self.sampler_head = sampler_head
         self.untruncated_logps = untruncated_logps
         self.truncated_support = truncated_support
+        self.retained_rs = retained_rs
         self.with_reference = with_reference
         self.max_seq_length = max_seq_length
         self.seed = seed
@@ -1715,7 +1721,8 @@ class GRPOBatchPlan:
                     lambda batch, lengths, indices, prefix: mx.stop_gradient(
                         self._logps(self._model, batch, lengths, indices, prefix)
                     ),
-                    visit, sequences, prompt_lengths, media, skipped, self._first_pass_slots, held,
+                    # The retained count reads every row's.
+                    visit, sequences, prompt_lengths, media, skipped if self.retained_rs is None else (), self._first_pass_slots, held,
                 )
             if self.with_reference:
                 ref = self._score(
@@ -1727,14 +1734,24 @@ class GRPOBatchPlan:
                 )
         finally:
             self._eager_generation = False
+        sampling = [rollout[row] for row in order] if self.sampler_logps else None
         return _Generation(
             visit=visit, sequences=sequences, prompt_lengths=prompt_lengths,
             advantages=advantages[order], kept=kept[order].astype(np.int32), old=old, ref=ref,
-            generation_tokens=int((lengths * kept).sum()), media=media, skipped=skipped,
+            generation_tokens=int((lengths * kept).sum()) if self.retained_rs is None
+            else self._retained_tokens(old, sampling, prompt_lengths, kept[order]),
+            media=media, skipped=skipped,
             weights=None if weights is None else weights[order], eager=eager, features=self._features, vision_inputs=held,
-            sampling=[rollout[row] for row in order] if self.sampler_logps else None,
+            sampling=sampling,
             heads=None if heads is None else [heads[row] for row in order],
         )
+
+    def _retained_tokens(self, old, sampling, prompt_lengths, kept):
+        """The generation's completion tokens rollout rejection keeps, by the loss's own rule on the same log-probs."""
+        width = max(map(len, old))
+        table = lambda rows: mx.array(np.stack([np.pad(row, (0, width - len(row))) for row in rows]))  # noqa: E731
+        mask = table([(np.arange(len(row)) >= prompt - 1) * np.float32(keep) for row, prompt, keep in zip(old, prompt_lengths, kept)])
+        return int((rollout_rs_keep(table(old) - table(sampling), mask, self.retained_rs) & (mask > 0)).sum().item())
 
     def _skipped_stats(self, completion_length):
         stats = np.zeros(len(self._loss_metrics) + 1, dtype=np.float32)
@@ -1981,7 +1998,7 @@ def create_grpo_batch_plan(
     prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
-    untruncated_logprobs=False, truncated_support=None,
+    untruncated_logprobs=False, truncated_support=None, retained_rs=None,
 ):
     """Encode prompts once; TRL RepeatSampler schedule; batch_size counts completions;
     group_by_length sorts rows by length within each optimizer step; skip_zero_advantage puts
@@ -2001,7 +2018,8 @@ def create_grpo_batch_plan(
     score_temperature = sampling.temperature if score_temperature is None else score_temperature
     rollout_old = bool(rollout_logprobs_as_old)
     sampler_logps = bool(sampler_logprobs) and not rollout_old  # the sampler's own log-probs apart from pi_old
-    score_old_logps = score_old_logps and sampler_logps  # only where the correction it serves is on
+    # Only where the correction it serves is on; the retained count needs pi_old before the generation's first step.
+    score_old_logps = (score_old_logps or retained_rs is not None) and sampler_logps
     # Score centering's metrics are taken over every micro-step, as CUDA Unsloth's.
     forward_zero_advantage = forward_zero_advantage or bool(sampler_head)
     # Bypass batches take pi_old from the rollout whatever the schedule, as CUDA Unsloth; score_old_logps scores it apart.
@@ -2043,7 +2061,7 @@ def create_grpo_batch_plan(
         sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
         sampler_logps=sampler_logps, sampler_head=sampler_head, untruncated_logps=untruncated_logprobs,
-        truncated_support=truncated_support,
+        truncated_support=truncated_support, retained_rs=retained_rs,
     )
 
 
@@ -2111,6 +2129,9 @@ def grpo_sampling(config):
 
 def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=False, score_centering=0, truncated_support=None):
     """rollout_logps_as_old and importance_sampling are the batch plan's decisions, not the config's requests."""
+    rollout_rs = parse_rollout_rs(
+        os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS", ""), os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", ""),
+    )
     # TRL scores at the configured temperature whatever generation_kwargs sample at.
     objective = GRPOObjective(
         loss_type=config.loss_type, beta=float(config.beta), epsilon=config.epsilon,
@@ -2124,9 +2145,10 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
         entropy_coef=0.0 if getattr(config, "use_adaptive_entropy", False) else float(config.entropy_coef or 0.0),
         use_bias_correction_kl=bool(getattr(config, "use_bias_correction_kl", False)),
         off_policy_mask_threshold=_optional_float(getattr(config, "off_policy_mask_threshold", None)),
-        rollout_rs=parse_rollout_rs(
-            os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS", ""), os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", ""),
+        rollout_rs=rollout_rs, rollout_rs_retained=bool(
+            rollout_rs is not None and (rollout_logps_as_old or importance_sampling) and _rollout_rs_retained()
         ),
+        kl_cap=os.environ.get("UNSLOTH_GRPO_KL_CAP", "clamp").strip().lower() or "clamp",
         rollout_logps_as_old=rollout_logps_as_old, importance_sampling_correction=importance_sampling,
         score_centering=score_centering, truncated_support=truncated_support,
         # Requested only where they could be reported: a token-level bypass, or IS correction (never under the bypass).
@@ -2140,6 +2162,32 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
     if rollout_logps_as_old and objective.delta is None:  # verl's dual clip (clip_ratio_c = 3.0), as CUDA Unsloth
         objective = dataclasses.replace(objective, delta=3.0)
     return objective
+
+
+def _rollout_rs_retained():
+    value = (os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE", "") or "original").strip().lower()
+    if value not in ("original", "retained"):
+        raise ValueError(f"Unsloth MLX GRPO: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE must be 'original' or 'retained', got {value!r}.")
+    return value == "retained"
+
+
+def grpo_retained_rs(config, objective):
+    """rollout_rs where the loss divides by the whole generation's retained tokens, else None; CUDA Unsloth's refusals."""
+    if not objective.rollout_rs_retained:
+        return None
+    if grpo_sample_weighting(config) is not None:
+        raise ValueError(
+            "Unsloth MLX GRPO: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained cannot combine with GRPO sample weights, which "
+            "fix the normaliser at generation."
+        )
+    if objective.loss_type not in TOKEN_NORMALIZED_LOSS_TYPES:  # counted per row or micro-batch in the loss
+        return None
+    if objective.rollout_logps_as_old:
+        raise ValueError(
+            "Unsloth MLX GRPO: UNSLOTH_GRPO_ROLLOUT_RS_NORMALIZE=retained with cispo / dapo / vespo needs old-policy "
+            "log-probs scored at generation, not rollout_logprobs_as_old."
+        )
+    return objective.rollout_rs
 
 
 def grpo_importance_sampling(config):

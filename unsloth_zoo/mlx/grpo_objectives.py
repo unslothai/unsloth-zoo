@@ -276,7 +276,7 @@ def high_entropy_mask(entropies, mask, quantile):
 def entropy_terms(objective, entropies, mask, weights=None, keep=None):
     """(policy-term mask or None, bonus) over rows of nonzero sample weight; the bonus is TRL >= 1.10's -entropy_coef
     times the mean entropy of the tokens the policy term acts on, k times CUDA Unsloth's micro-step bonus; tokens
-    rollout rejection drops (not keep) leave the bonus but not its count."""
+    rollout rejection drops (not keep) leave the bonus, and its count only where the normaliser retains tokens."""
     if weights is not None:
         mask = mask * (weights > 0)[:, None]
     entropy_mask = None
@@ -286,9 +286,12 @@ def entropy_terms(objective, entropies, mask, weights=None, keep=None):
     if objective.entropy_coef == 0.0:
         return entropy_mask, _scalar(0.0)
     kept = mask if keep is None else mask * keep
-    return entropy_mask, -objective.entropy_coef * (entropies * kept).sum() / mx.maximum(mask.sum(), _scalar(1.0))
+    return entropy_mask, -objective.entropy_coef * (entropies * kept).sum() / mx.maximum(
+        (kept if objective.rollout_rs_retained else mask).sum(), _scalar(1.0))
 
 
+_KL_CAP_LOG_RATIO = 2.6108686381498756  # expm1(x) - x == 10
+KL_CAPS = ("clamp", "linear", "none")
 ROLLOUT_RS_OPTIONS = (
     "token_k1", "token_k2", "token_k3", "seq_sum_k1", "seq_sum_k2", "seq_sum_k3",
     "seq_mean_k1", "seq_mean_k2", "seq_mean_k3", "seq_max_k2", "seq_max_k3",
@@ -350,6 +353,18 @@ def rollout_rs_keep(log_ratio, mask, rollout_rs):
             stat = stat.max(-1, keepdims=True)
         keep = keep & ((stat <= upper) if lower is None else (stat >= lower) & (stat <= upper))
     return keep
+
+
+def reference_kl(objective, log_ratio, ratio=None):
+    """k3 of the clamped reference log ratio, times the policy's token ratio under use_bias_correction_kl, capped at 10
+    as UNSLOTH_GRPO_KL_CAP asks: clamp, linear (its tangent past the cap) or none, as CUDA Unsloth."""
+    tangent = objective.kl_cap == "linear" and ratio is None  # with bias correction, linear is clamp
+    capped = mx.minimum(log_ratio, _scalar(_KL_CAP_LOG_RATIO)) if tangent else log_ratio
+    kl = mx.expm1(capped) - capped
+    if tangent:
+        return kl + math.expm1(_KL_CAP_LOG_RATIO) * (log_ratio - capped)
+    kl = kl if ratio is None else kl * ratio
+    return kl if objective.kl_cap == "none" else clamp(kl, -10.0, 10.0)
 
 
 def reduce_policy_loss(objective, masked, mask, normalizers):
