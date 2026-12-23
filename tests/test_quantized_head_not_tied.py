@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""patch_model_and_tokenizer keeps an untied lm_head whose weight and embedding are torchao tensors, which is what an
-int8-int4 QAT export loads as. Every such tensor reports address 0, so the head was taken for a tied one and replaced by
-the embedding, without an error."""
+"""An untied torchao lm_head survives patch_model_and_tokenizer: every torchao tensor reports address 0."""
 
 import pytest
 import torch
@@ -27,11 +25,23 @@ def _patched(model):
     return patch_model_and_tokenizer(model, None)[0]
 
 
-def test_untied_quantized_head_is_kept():
+class _NoTieFlag(transformers.LlamaConfig):
+    """Some composite configs have no top level tie_word_embeddings on transformers 5."""
+
+    def __getattribute__(self, name):
+        if name == "tie_word_embeddings":
+            raise AttributeError(name)
+        return super().__getattribute__(name)
+
+
+@pytest.mark.parametrize("has_flag", [True, False])
+def test_untied_quantized_head_is_kept(has_flag):
     from torchao.quantization import IntxWeightOnlyConfig, quantize_
     from torchao.quantization.granularity import PerAxis
 
     model = _model(tied = False)
+    if not has_flag:
+        model.config.__class__ = _NoTieFlag
     quantize_(
         model,
         IntxWeightOnlyConfig(weight_dtype = torch.int8, granularity = PerAxis(0)),
