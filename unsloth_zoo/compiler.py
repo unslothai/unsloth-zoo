@@ -2218,6 +2218,10 @@ def _verified_cache_source(function_location, expected_digest):
     return source
 
 
+# How often this process ran a generated module of each name.
+_GENERATED_MODULE_RUNS = {}
+
+
 def _exec_verified_source(source, file_location, module_name):
     """Build and run a module from `source`, never reopening `file_location`.
 
@@ -2237,6 +2241,13 @@ def _exec_verified_source(source, file_location, module_name):
     except Exception:
         sys.modules.pop(module_name, None)
         raise
+    # Dynamo keeps the first module it sees under a __name__, so a second copy (another
+    # UNSLOTH_FORCE_FLOAT32) was traced with the first copy's globals. Give each later copy its own name;
+    # its classes and functions keep the plain __module__, so pickling is unchanged.
+    runs = _GENERATED_MODULE_RUNS[module_name] = _GENERATED_MODULE_RUNS.get(module_name, 0) + 1
+    if runs > 1:
+        new_module.__name__ = f"{module_name}__r{runs}"
+        sys.modules[new_module.__name__] = new_module
     return new_module
 pass
 
