@@ -27,6 +27,7 @@ __all__ = [
 import os
 
 import torch
+from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
@@ -96,7 +97,7 @@ def _env_choice():
 
 
 def _triton_transpose_applies(w) -> bool:
-    if triton is None or type(w) not in (torch.Tensor, torch.nn.Parameter):
+    if triton is None or type(w) not in (torch.Tensor, torch.nn.Parameter) or is_cpp_fake_tensor(w):
         return False
     if w.device.type != "cuda" or w.dim() != 3 or w.dtype not in _DTYPES or w.numel() == 0:
         return False

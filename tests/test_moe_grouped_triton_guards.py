@@ -134,6 +134,7 @@ def test_make_fx_records_the_computation(sim):
     assert calls == ["eager"]
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_trace_keeps_the_dispatched_op(sim):
     make, calls = sim
     torch.jit.trace(_route, _problem(make), check_trace = False)
@@ -362,6 +363,7 @@ def test_make_fx_replays_new_offsets_without_grouped_mm(no_native, grad):
         torch.testing.assert_close(gm(x, w, offsets), _reference(x, w, offsets))
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_trace_replays_new_offsets_without_grouped_mm(no_native):
     make, _ = no_native
     x, w, offsets = _small(make)

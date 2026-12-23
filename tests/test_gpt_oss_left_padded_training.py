@@ -24,7 +24,7 @@ M = pytest.importorskip("transformers.models.gpt_oss.modeling_gpt_oss")
 
 
 @pytest.fixture
-def backbone(monkeypatch):
+def backbone(monkeypatch, compile_enabled):  # CI sets UNSLOTH_COMPILE_DISABLE, which skips the flex patch
     import unsloth_zoo
     from unsloth_zoo.temporary_patches import gpt_oss
 
@@ -44,6 +44,15 @@ def backbone(monkeypatch):
         if hasattr(M, name):
             monkeypatch.setattr(M, name, getattr(M, name))
     monkeypatch.setattr(gpt_oss, "_GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED", False)
+    # patch_GptOssModel wraps transformers' mask builders for the whole process: later test files need the originals.
+    import transformers.generation.utils as generation_utils
+    import transformers.masking_utils as masking_utils
+    for name in ("create_causal_mask", "create_sliding_window_causal_mask", "create_masks_for_generate"):
+        monkeypatch.setattr(masking_utils, name, getattr(masking_utils, name))
+    monkeypatch.setattr(generation_utils, "create_masks_for_generate", generation_utils.create_masks_for_generate)
+    for name in ("_old_create_causal_mask", "_old_create_sliding_window_causal_mask", "__patched_causal_mask__"):
+        monkeypatch.setattr(masking_utils, name, None, raising = False)    # so undo removes what the patch adds
+        monkeypatch.delattr(masking_utils, name)
     gpt_oss.patch_GptOssAttention()
     gpt_oss.patch_GptOssModel()
     assert gpt_oss._GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED
