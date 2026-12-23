@@ -873,6 +873,11 @@ def requires_grad_for_gradient_checkpointing(model):
                     if cached is None:
                         try: source = inspect.getsource(module.forward)
                         except: source = None
+                        # Our compiled classes only call `<Class>_forward`: the layer loop is there (Gemma 4's vision
+                        # encoder), and a tower missed here trains no LoRA under gradient checkpointing.
+                        compiled = getattr(forward_function, "__globals__", {}).get(f"{type(module).__name__}_forward")
+                        try: source = (source or "") + inspect.getsource(compiled)
+                        except: pass
                         cached = forward_sources[id(forward_function)] = (forward_function, source)
                     forward = cached[1]
                     if forward is None: continue
