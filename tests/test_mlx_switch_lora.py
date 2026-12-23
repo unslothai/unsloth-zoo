@@ -73,6 +73,18 @@ def test_mlx_lm_switch_targets_are_discovered():
     }
 
 
+def test_sparse_attention_indexers_are_left_out_unless_named():
+    import mlx.nn as nn
+    from unsloth_zoo.mlx.loader import _collect_all_linear_target_names, _resolve_lora_keys
+
+    names = ("self_attn.q_proj", "self_attn.indexer.q_proj", "self_attn.indexer.wk")
+    model = _Model([(name, nn.Linear(8, 8, bias=False)) for name in names])
+    assert _collect_all_linear_target_names(model) == ["q_proj"]
+    assert _resolve_lora_keys(model, ["q_proj"]) == {"self_attn.q_proj"}
+    with pytest.warns(UserWarning, match="will not train"):
+        assert _resolve_lora_keys(model, ["wk"]) == {"self_attn.indexer.wk"}
+
+
 def _install_vlm_types(monkeypatch):
     import mlx.core as mx
     import mlx.nn as nn

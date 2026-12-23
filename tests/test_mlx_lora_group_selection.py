@@ -131,6 +131,9 @@ _LOAN_CASES = {
         {"mlp": {"up": (HIDDEN, HIDDEN), "gate": (HIDDEN, 4),
                  "shared_expert_gate": (HIDDEN, 1)},
          "mlp_res_proj": (HIDDEN, 1)}, True, True, ["mlp.up"]),
+    "and a sparse attention indexer picks tokens, so it gets no gradient": (
+        {"self_attn": {"q_proj": (HIDDEN, HIDDEN), "indexer": {"q_proj": (HIDDEN, HIDDEN), "wk": (HIDDEN, HIDDEN)}}},
+        True, True, ["self_attn.q_proj"]),
 }
 
 
