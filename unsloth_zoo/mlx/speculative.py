@@ -2213,6 +2213,11 @@ def _committed_eval_state(cache, deferred = None):
     return [] if state is deferred else state
 
 
+def _tree_outgrows(budget, rows: int, remaining: int | None) -> bool:
+    """Whether a reply is too near its limit for a tree of ``rows``; a sized one is cut to the nodes it has room for."""
+    return remaining is not None and (remaining <= 1 or rows > remaining and not isinstance(budget, SizedTreeBudget))
+
+
 def _initial_tree_rows(model, controller, drafter, row):
     from .inference import tree_verify_fits
 
@@ -2229,7 +2234,7 @@ def _initial_tree_rows(model, controller, drafter, row):
         return 0
     rows = getattr(budget, "peek", budget.choose)()
     remaining = None if row.max_tokens is None else row.max_tokens - row.emitted
-    if (not rows or remaining is not None and (remaining <= 1 or rows > remaining)
+    if (not rows or _tree_outgrows(budget, rows, remaining)
             or not tree_verify_fits(getattr(model, "language_model", model), row.cache, rows)):
         return 0
     if (yields := getattr(budget, "yields_to_controller", None)) is not None:
@@ -2712,9 +2717,9 @@ class SpeculativeEngine:
             if width in budget.tree_work:
                 rows = width
         remaining = states[0].remaining
-        # The round's verify takes no more rows than the reply has left.
-        fits = (rows and (remaining is None or (min(budget.prior_work) if compare_chain else rows) <= remaining)
-                and tree_verify_fits(self.lm, self._cache, rows))
+        outgrown = (remaining is not None and min(budget.prior_work) > remaining if compare_chain
+                    else _tree_outgrows(budget, rows, remaining))
+        fits = rows and not outgrown and tree_verify_fits(self.lm, self._cache, rows)
         if compare_chain:
             plain = self._attention_plain_seconds(budget)
             fallback = row.attention_tree_fallback
@@ -3004,14 +3009,17 @@ class SpeculativeEngine:
             tree = drafted = self.drafter.tree(draft, plan.tree)
             budget, calibration = self.drafter.tree_budget, self.drafter.tree_calibration
             sizes, sized = isinstance(budget, SizedTreeBudget), []
+            # The drafted tokens the reply has room for.
+            room = plan.tree if states[0].remaining is None else states[0].remaining - 1
 
             def size():
                 budget.reply_round(states[0].stats)
                 # The verify asks with its first layers submitted, which run while this waits for the lattice.
                 mx.eval(tree.score, tree.block.depth)
-                room = None if states[0].remaining is None else states[0].remaining - 1
-                nodes = list(zip(tree.score.tolist()[1:], tree.block.depth.tolist()[1:]))[:room]
-                sized.append(budget.size([(math.exp(score), depth) for score, depth in nodes]))
+                nodes = list(zip(tree.score.tolist()[1:], tree.block.depth.tolist()[1:]))
+                if compare_chain:   # its verify takes no more rows than the reply has left
+                    nodes = nodes[:room]
+                sized.append(budget.size([(math.exp(score) if depth <= room else 0.0, depth) for score, depth in nodes]))
                 return sized[-1]
             mx.async_eval(tree.tokens)
         def verify():
@@ -3063,17 +3071,18 @@ class SpeculativeEngine:
             # Full rank, already submitted by the lattice: a prefix slice would queue behind predraft.
             mx.eval(target, path, walked, drafted.rank, tree.tokens, *([] if scores is None else [scores]))
             # Read off the evaluated arrays: indexing one first would be a new op the host then waits on the GPU for.
-            tokens, (count, last) = tree.tokens.tolist(), walked.tolist()
+            tokens, (count, _) = tree.tokens.tolist(), walked.tolist()
             if tokens[0] != row.pending:
                 raise RuntimeError("a draft tree must start from its row's pending token")
             rows = path.tolist()[: count + 1]
+            kept = rows[: room + 1]   # the budget and calibration outlive the reply, so they hear every row
             target = target.tolist()
             row.draft_n += plan.tree - 1
-            row.draft_n_accepted += count
+            row.draft_n_accepted += len(kept) - 1
             if scores is not None:
                 scores = scores.tolist()
-                scores = [scores[r] for r in rows]
-            taken = row.take([tokens[r] for r in rows[1:]] + [target[last]], scores)
+                scores = [scores[r] for r in kept]
+            taken = row.take([tokens[r] for r in kept[1:]] + [target[kept[-1]]], scores)
             if taken:
                 with mx.stream(self._stream):
                     push_hidden = (None if getattr(draft, "predrafted", None) is not None
@@ -3083,7 +3092,7 @@ class SpeculativeEngine:
             with mx.stream(self._stream), _defer_gdn_replay(deferred):
                 # The last token is a plain step.
                 self.drafter.prefetch([None if row.finished or compare_chain and row.remaining == 1 else draft])
-                tree_commit(transaction, self._cache, rows)
+                tree_commit(transaction, self._cache, kept)
         except BaseException:
             if transaction is not None:
                 transaction.abort()
@@ -3123,7 +3132,7 @@ class SpeculativeEngine:
                 break
         self.controller.record_round(
             replace(plan, tree = plan.tree if attention_only else 0,
-                    trim = False, split = False, rows = (RowPlan("draft", plan.tree - 1),),
+                    trim = False, split = False, rows = (RowPlan("draft", min(plan.tree - 1, room)),),
                     controller_depth = self.drafter.trained_depth),
             states, [count], seconds = seconds, first_use = first_use)
         if type(self.controller).plan is not DraftController.plan or "plan" in self.controller.__dict__:
