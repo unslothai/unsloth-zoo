@@ -13,7 +13,7 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Older `datasets` beside torchvision 0.26+. Its own small module: the CPU backend does not import dataset_utils."""
+"""Older `datasets` beside torchvision 0.26+. Its own small module: the CPU and MLX backends do not import dataset_utils."""
 
 __all__ = ["patch_datasets_missing_video_reader"]
 
@@ -25,9 +25,9 @@ def patch_datasets_missing_video_reader():
     from importlib.metadata import PackageNotFoundError, version
     from packaging.version import Version
     try:
-        from datasets import config
         if Version(version("datasets")) >= Version("4.8.4") or Version(version("torchvision")) < Version("0.26.0"):
             return False
+        from datasets import config
     except (ImportError, PackageNotFoundError):
         return False
     config.TORCHVISION_AVAILABLE = False

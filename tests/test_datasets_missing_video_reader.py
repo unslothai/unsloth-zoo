@@ -15,6 +15,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """datasets before 4.8.4 beside torchvision 0.26+ (no torchvision.io.VideoReader): formatted rows stay readable."""
 import importlib.metadata
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -55,3 +58,30 @@ def test_the_cpu_backend_clears_it_too(monkeypatch):
     monkeypatch.setattr("unsloth_zoo.datasets_video_reader.patch_datasets_missing_video_reader", lambda: called.append(1))
     trainer.install_cpu_training_defaults()
     assert called == [1]
+
+
+MLX_SCRIPT = """
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[1] + "/tests"]
+from mlx_simulation import simulate_mlx_on_torch
+simulate_mlx_on_torch()
+import datasets, torchvision
+import unsloth_zoo.mlx.trainer as mlx_trainer
+import mlx.nn as nn
+rows = datasets.Dataset.from_dict({"input_ids": [[1, 2, 3], [4, 5, 6]]}).with_format("torch")
+if sys.argv[2] == "MLXTrainer":
+    class Tokenizer: eos_token_id = pad_token_id = 0; bos_token_id = None
+    trainer = mlx_trainer.MLXTrainer(nn.Linear(2, 2), Tokenizer(), rows)
+else:
+    trainer = mlx_trainer.MLXDecisionTrainer(nn.Linear(2, 2), train_dataset = rows)
+assert "unsloth_zoo.dataset_utils" not in sys.modules
+assert [int(x) for x in trainer.train_dataset[0]["input_ids"]] == [1, 2, 3]
+"""
+
+
+@pytest.mark.parametrize("trainer", ["MLXTrainer", "MLXDecisionTrainer"])
+def test_the_mlx_trainers_read_formatted_rows(trainer):
+    pytest.importorskip("torchvision")
+    root = str(Path(__file__).resolve().parents[1])
+    out = subprocess.run([sys.executable, "-c", MLX_SCRIPT, root, trainer], capture_output = True, text = True, timeout = 300)
+    assert out.returncode == 0, out.stderr[-2000:]
