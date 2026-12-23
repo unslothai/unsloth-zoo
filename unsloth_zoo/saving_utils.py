@@ -3441,6 +3441,13 @@ _FP8_TABLE_SHARD = re.compile(r"^(.*)\.shard_\d+$")
 # compressed-tensors kv_cache_scheme buffers of an attention module: unused once the quantization config is gone, and unknown to the GGUF converter.
 _KV_CACHE_SCALE = re.compile(r"\.[qkv]_(?:scale|zero_point)$")
 
+def _declares_kv_cache_scales(quant):
+    # `kv_cache_scheme` in config.json, `kv_cache_quant_algo` in ModelOpt's hf_quant_config.json.
+    nested = quant.get("quantization")
+    blocks = (quant, nested) if isinstance(nested, dict) else (quant,)
+    return any(block.get("kv_cache_scheme") or block.get("kv_cache_quant_algo") for block in blocks)
+pass
+
 def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = None):
     """`<table>.weight_scale` shared by `<table>.shard_<i>.weight` (Qwen3.8-Flash-Next-FP8 n-gram table); only a single value is broadcast."""
     m = _FP8_TABLE_SHARD.match(base)
@@ -4121,6 +4128,8 @@ def _remove_quantization_config(config_path: Path):
                 if _strip_quantization_config(value):
                     removed = True
         return removed
+    # NVIDIA ModelOpt's own file, left by a checkpoint in the same folder, would make the 16-bit weights load as FP8 / NVFP4.
+    (config_path.parent / "hf_quant_config.json").unlink(missing_ok = True)
     if not _strip_quantization_config(config):
         return
     with open(config_path, "w", encoding = "utf-8") as f:
@@ -5276,12 +5285,13 @@ def _remove_previous_export_weights(save_directory, filenames):
 pass
 
 
-_REMOTE_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+_REMOTE_STALE_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin", "hf_quant_config.json")
 
 
 def _remove_previous_remote_weights(hf_api, repo_id, filenames):
     """Hub side of _remove_previous_export_weights: uploads only add files. An earlier adapter goes too, since
-    transformers would load its base model plus the adapter instead of the merged weights."""
+    transformers would load its base model plus the adapter instead of the merged weights, and ModelOpt's
+    hf_quant_config.json, since it would make them load as FP8 / NVFP4."""
     keep = set(filenames)
     if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
         keep.add("model.safetensors.index.json")
@@ -5293,7 +5303,7 @@ def _remove_previous_remote_weights(hf_api, repo_id, filenames):
     stale = sorted(
         name for name in remote
         if name not in keep
-        and (name in _EXPORT_WEIGHT_FILES or name in _REMOTE_ADAPTER_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name))
+        and (name in _EXPORT_WEIGHT_FILES or name in _REMOTE_STALE_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name))
     )
     if not stale:
         return []
@@ -7030,7 +7040,7 @@ def merge_and_overwrite_lora(
     _merge_weight_block_size = None
     # DeepSeek-V4.1: expert_dtype "fp4" (int8-packed e2m1 experts), from the base config on disk or in memory.
     _merge_fp4_experts = str(_fp8_disk_quant.get("expert_dtype", None) or "").lower() == "fp4"
-    _drop_kv_scales = bool(_fp8_disk_quant.get("kv_cache_scheme"))
+    _drop_kv_scales = _declares_kv_cache_scales(_fp8_disk_quant)
     if base_model_is_quantized and quant_type == "fp8":
         _qc = getattr(_merge_base_model.config, "quantization_config", None)
         _qc_get = (_qc.get if isinstance(_qc, dict) else (lambda k, d = None: getattr(_qc, k, d))) if _qc is not None else None
@@ -9619,29 +9629,25 @@ def _fp8_block_size_of(quant):
 pass
 
 def _fp8_quant_config_on_disk(model_name_or_path, token = None):
-    """The base config.json's fp8 quantization_config dict, else {}."""
+    """The base config.json's fp8 quantization_config dict, else ModelOpt's hf_quant_config.json, else {}."""
     try:
         is_quantized, quant_type = check_model_quantization_status(model_name_or_path, token)
     except Exception:
         return {}
     if not is_quantized or quant_type != "fp8":
         return {}
-    config = None
-    try:
+    def _read(filename):
         if os.path.isdir(str(model_name_or_path)):
-            config = _load_quant_config_or_raise(
-                os.path.join(model_name_or_path, "config.json"), model_name_or_path
-            )
+            path = os.path.join(model_name_or_path, filename)
         else:
             from huggingface_hub import hf_hub_download
             repo_id, revision = _hub_repo_and_revision(model_name_or_path)
-            config = _load_quant_config_or_raise(
-                hf_hub_download(repo_id = repo_id, filename = "config.json", token = token, revision = revision),
-                model_name_or_path,
-            )
+            path = hf_hub_download(repo_id = repo_id, filename = filename, token = token, revision = revision)
+        return _load_quant_config_or_raise(path, model_name_or_path) or {}
+    try:
+        quant = _read("config.json").get("quantization_config") or _read("hf_quant_config.json")
     except Exception:
         return {}
-    quant = (config or {}).get("quantization_config") or {}
     return quant if isinstance(quant, dict) else {}
 pass
 
