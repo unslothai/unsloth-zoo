@@ -336,6 +336,71 @@ def _drop_never_win(autotuner, configs, kwargs, capability = None, repeats = Non
     return kept
 
 
+# Unsloth: the config each gated delta rule kernel keeps on RTX 30, 40 and 50 GPUs (K = V = 128, Triton 3.8). The first
+# call on a machine compiled 60 to 70 configs of 11 kernels and timed them, to end with these: 19.4 and 12.5 s on an
+# RTX 5090, 4.6 and 4.5 s with one config each. Picks of two cold runs on an RTX 3090 and an RTX 4090; on an RTX 5090
+# every config timed at 12 shapes (all 11 kernels together stay within 5% of the best config per shape, tuning on the
+# first shape within 7%). Any other card or shape still tunes, as do UNSLOTH_FLA_AUTOTUNE_PRUNE=0 and
+# UNSLOTH_FLA_FULL_AUTOTUNE=1.
+_SHARED_PICKS = {
+    "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64": ({"BV": 32}, 4, 1),
+    "chunk_bwd_kernel_dqkwg": ({}, 4, 2),
+    "chunk_local_cumsum_scalar_kernel": ({}, 1, 3),
+    "l2norm_fwd_kernel": ({"BT": 16}, 4, 3),
+    "l2norm_bwd_kernel": ({"BT": 16}, 4, 3),
+}
+_MEASURED_PICKS = {
+    (8, 6): {
+        **_SHARED_PICKS,
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 32}, 4, 2),
+        "recompute_w_u_fwd_kernel": ({}, 4, 3),
+        "chunk_gated_delta_rule_fwd_kkt_solve_kernel": ({"BK": 64}, 1, 3),
+        "chunk_fwd_kernel_o": ({"BK": 32, "BV": 32}, 2, 3),
+        "chunk_bwd_kernel_dv_local": ({}, 4, 2),
+        "prepare_wy_repr_bwd_kernel": ({}, 4, 3),
+    },
+    (8, 9): {
+        **_SHARED_PICKS,
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 64}, 4, 1),
+        "recompute_w_u_fwd_kernel": ({}, 4, 3),
+        "chunk_gated_delta_rule_fwd_kkt_solve_kernel": ({"BK": 64}, 2, 3),
+        "chunk_fwd_kernel_o": ({"BK": 64, "BV": 64}, 4, 3),
+        "chunk_bwd_kernel_dv_local": ({}, 4, 3),
+        "prepare_wy_repr_bwd_kernel": ({}, 4, 2),
+    },
+    (12, 0): {
+        **_SHARED_PICKS,
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64": ({"BV": 32}, 2, 2),
+        "recompute_w_u_fwd_kernel": ({}, 2, 2),
+        "chunk_gated_delta_rule_fwd_kkt_solve_kernel": ({"BK": 64}, 1, 3),
+        "chunk_fwd_kernel_o": ({"BK": 64, "BV": 64}, 4, 3),
+        "chunk_bwd_kernel_dv_local": ({}, 4, 3),
+        "prepare_wy_repr_bwd_kernel": ({}, 2, 3),
+    },
+}
+
+
+def _measured_pick(autotuner, configs, kwargs, capability = None):
+    """The one config worth compiling, or None to time them all; only a config this call offers is returned."""
+    name = getattr(autotuner, "kernel_name", None)
+    if len(configs) < 2 or name not in _MEASURED_PICKS[8, 6] or not _autotune_prune_enabled() \
+            or getattr(torch.version, "hip", None):
+        return None
+    if capability is None:
+        device = _operand_device(autotuner, kwargs)
+        if device is None or device.type != "cuda":
+            return None
+        capability = torch.cuda.get_device_capability(device)
+    pick = _MEASURED_PICKS.get(tuple(capability), {}).get(name)
+    call = {**(getattr(autotuner, "nargs", None) or {}), **kwargs}
+    if pick is None or any(isinstance(call.get(k), int) and call[k] != 128 for k in ("K", "V")):
+        return None
+    for config in configs:
+        if (config.kwargs, config.num_warps, config.num_stages) == pick and config.pre_hook is None:
+            return config
+    return None
+
+
 def sanitize_gpu_name(gpu_name: str) -> str:
     sanitized = re.sub(r"[^0-9A-Za-z]+", "_", gpu_name)
     sanitized = sanitized.strip("_")
@@ -661,6 +726,9 @@ class CachedAutotuner(Autotuner):
         configs = _drop_stage_only_twins(self, super().prune_configs(kwargs, *args, **kw), kwargs)
         self._unsloth_bench_repeats = {}
         configs = _drop_never_win(self, configs, kwargs, repeats = self._unsloth_bench_repeats)
+        pick = _measured_pick(self, configs, kwargs)
+        if pick is not None:
+            configs = [pick]
         self._unsloth_to_compile = configs
         return configs
 
