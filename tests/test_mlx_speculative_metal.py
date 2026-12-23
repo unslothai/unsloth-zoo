@@ -3841,6 +3841,21 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
                 assert {key[2]: verdict for key, verdict in inference._QSA_TREE_VERDICTS.items()} == {False: True, True: False}
         assert inference._QSA_TREE_SPLIT and all(inference._QSA_TREE_SPLIT.values())
         split = attention.split_attention
+        if not exact:
+            from unsloth_zoo.mlx import nax as _nax
+            seen_nax = []
+            with monkeypatch.context() as patch:
+                patch.setattr(attention, "split_attention", lambda *a, **kw: (seen_nax.append(kw.get("use_nax")) or split(*a, **kw)))
+                patch.setenv("UNSLOTH_MLX_NAX", "0")
+                _qwen4_verified(lm, _clone(cache), [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])[1].abort()
+                assert seen_nax and all(flag is False for flag in seen_nax)
+                seen_nax.clear()
+                patch.delenv("UNSLOTH_MLX_NAX", raising = False)
+                patch.setattr(inference, "_QSA_TREE_SPLIT", {k: v for k, v in inference._QSA_TREE_SPLIT.items() if not k[2]})
+                inference._qsa_tree_admit(lm, cache, 8)
+                seen_nax.clear()
+                _qwen4_verified(lm, _clone(cache), [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])[1].abort()
+                assert seen_nax and all(flag is _nax.nax_available() for flag in seen_nax)
 
         def nudged(*args, **kwargs):
             out = split(*args, **kwargs)
@@ -4002,6 +4017,258 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
                 logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
                 transaction.abort()
                 assert _bits(logits, stock) and list(inference._QSA_INDEX_PREP_VERDICTS.values()) == [False]
+
+
+def _glimmer_round_model(monkeypatch, dtype = mx.float32, vocab_size = 128):
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    from mlx_vlm.models.muse_glimmer.language import LanguageModel
+
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
+    mx.random.seed(0)
+    model = LanguageModel(TextConfig(hidden_size = 128, intermediate_size = 256, head_dim = 64, vocab_size = vocab_size,
+                                     num_hidden_layers = 2, num_attention_heads = 2, num_key_value_heads = 1,
+                                     sliding_window = 16))
+    model.eval()
+    model.set_dtype(dtype)
+    mx.eval(model.parameters())
+    return model
+
+
+def _glimmer_round_row(model, uid, length, **kwargs):
+    from unsloth_zoo.mlx.speculative import EngineRow
+
+    prompt = [(uid * 11 + i) % 100 + 1 for i in range(length)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([prompt]), cache = cache).logits)
+    return EngineRow(cache, 1, prompt, uid = uid, **kwargs)
+
+
+def _glimmer_round_follows(lm, entries, tokens, emitted = 0, atol = 2e-5):
+    """`entries` hold all of `tokens` but the last, and decode it as one uncached forward does; the last `emitted` are the target's own."""
+    logits = lm(mx.array([tokens])).logits[0].astype(mx.float32)
+    actual = lm(mx.array([tokens[-1:]]), cache = entries).logits[0, -1]
+    assert [entry.offset for entry in entries] == [len(tokens)] * len(entries)
+    assert mx.allclose(actual, logits[-1], atol = atol).item()
+    for i in range(len(tokens) - emitted, len(tokens)):
+        assert (logits[i - 1].max() - logits[i - 1, tokens[i]]).item() <= atol
+
+
+@pytest.mark.parametrize("kept", [(1, 3), (3, 1)])
+@pytest.mark.parametrize("mode", ["default", "undeclared", "uniform", "fast", "rectangular", "wrapped-drafter", "two-only"])
+def test_glimmer_round_gate_uses_live_cache_layout_and_target_policy(mode, kept, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    lm = _glimmer_round_model(monkeypatch)
+    native = callable(lm.requires_uniform_batch_acceptance)
+    if mode == "undeclared":
+        monkeypatch.delattr(type(lm), "requires_uniform_batch_acceptance")
+    elif mode == "uniform":
+        monkeypatch.setattr(lm, "requires_uniform_batch_acceptance", lambda entries: True)
+    elif mode in ("rectangular", "two-only"):
+        monkeypatch.setattr(lm, "requires_uniform_batch_acceptance",
+                            lambda entries: mode == "two-only" and entries[0].offset.shape[0] != 2)
+    elif mode == "fast":
+        monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    engine = S.SpeculativeEngine(lm, _rounds_only())
+    left, right, third = [_glimmer_round_row(lm, uid, 10 + uid, max_tokens = 32) for uid in range(3)]
+    if mode == "rectangular":
+        for row in (left, right, third):
+            ragged = row.cache[1]
+            entry = cache.KVCache()
+            entry.state = ragged.state
+            row.cache[1] = entry
+
+    def decode(*kept):
+        """One step: a round keeping `kept` tokens per row where the gate is open, else one plain token each."""
+        rounds, drafted = engine._rounds_allowed(), [row.draft_n for row in engine._rows]
+        for row, keep in zip(engine._rows, kept):
+            tokens = list(row.tokens)
+            for _ in range(keep):
+                tokens.append(mx.argmax(lm(mx.array([tokens])).logits[0, -1]).item())
+            drafts = (tokens[-keep:-1] + [(tokens[-1] + 1) % 128] * 4)[:4]
+            row.proposer = SimpleNamespace(propose = lambda history, size, drafts = drafts: drafts[:size])
+        with generation_mode(lm, call = ("batch", "speculative")):
+            assert inference._fast_verify_held(lm) == (mode == "fast")
+            outputs = list(engine.step(lambda: True))
+        assert [(len(out.tokens), out.draft_n) for out in outputs] == [(keep, n + 4) if rounds else (1, n) for keep, n in zip(kept, drafted)]
+        for i, row in enumerate(engine._rows):
+            _glimmer_round_follows(lm, [entry.extract(i) for entry in engine.cache], row.tokens, len(outputs[i].tokens))
+
+    engine.add(left)
+    assert engine._rounds_allowed()
+    engine.add(right)
+    if mode == "wrapped-drafter":
+        engine.drafter = SimpleNamespace(model = SimpleNamespace(requires_uniform_batch_acceptance = True))
+        engine._refresh_batch_rounds()
+        engine.drafter = None
+    assert engine._rounds_allowed() == (native and mode in ("default", "two-only"))
+    decode(*kept)
+    engine.add(third)
+    assert engine._rounds_allowed() == (native and mode in ("default", "wrapped-drafter"))
+    decode(*kept, 2)
+    engine.remove(1)
+    assert engine._rounds_allowed() == (native and mode in ("default", "two-only", "wrapped-drafter"))
+    decode(*kept)
+    engine.remove(0)
+    assert engine.rows == [2] and engine._rounds_allowed()
+
+
+@pytest.mark.parametrize("format", ["bf16", "fp16", "nvfp4"])
+@pytest.mark.parametrize("lengths,ticks", [((9, 11), 0), ((13, 16), 0), ((25, 26), 3)])
+def test_glimmer_round_commit_retains_each_rows_verified_kv(format, lengths, ticks, monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import speculative as S
+
+    if not hasattr(cache, "RaggedBatchKVCache"):
+        pytest.skip("Needs mlx-vlm's ragged full cache")
+    lm = _glimmer_round_model(monkeypatch, mx.float16 if format == "fp16" else mx.bfloat16)
+    if format == "nvfp4":
+        nn.quantize(lm, group_size = 16, bits = 4, mode = "nvfp4")
+        mx.eval(lm.parameters())
+    engine = S.SpeculativeEngine(lm, _rounds_only())
+    for uid, length in enumerate(lengths):
+        engine.add(_glimmer_round_row(lm, uid, length))
+    assert engine._rounds_allowed()
+    for tick in range(ticks):
+        mx.eval(lm(mx.array([[tick + 2], [tick + 10]]), cache = engine.cache).logits)
+    for keeps, tokens in [((1, 3), [[1, 2, 3, 4], [11, 12, 13, 14]]), ((3, 1), [[31, 32, 33, 34], [41, 42, 43, 44]])]:
+        previous = [[layer.extract(i) for i in range(2)] for layer in engine.cache]
+        starts = [None if isinstance(layer, cache.BatchRotatingKVCache)
+                  else (layer.offset + layer.left_padding).tolist() for layer in engine.cache]
+        logits, _, txn = engine._verify(mx.array(tokens))
+        mx.eval(logits)
+        expected = []
+        for layer, prior, start in zip(engine.cache, previous, starts):
+            update = txn._rotating[id(layer)].updates[0] if start is None else None
+            for i, (single, kept) in enumerate(zip(prior, keeps)):
+                for key, name in enumerate(("keys", "values")):
+                    past = getattr(single, name)
+                    if start is None:
+                        past = single._temporal_order(past)[..., -single.size():, :]
+                        added = update[key][i:i+1, :, :kept]
+                    else:
+                        past = past[..., :single.size(), :]
+                        added = getattr(layer, name)[i:i+1, :, start[i]:start[i]+kept]
+                    prefix = mx.concatenate([past, added], axis = 2)
+                    size = min(single.size() + kept, layer.max_size) if start is None else single.size() + kept
+                    expected.append((layer, i, name, single.offset + kept, prefix[..., -size:, :]))
+        txn.commit(keeps)
+        for layer, i, name, offset, wanted in expected:
+            row = layer.extract(i)
+            assert row.offset == offset
+            assert _bits(getattr(row, name)[..., -row.size():, :], wanted)
+
+
+@pytest.mark.parametrize("stop_uid", [0, 1])
+def test_glimmer_round_stop_keeps_scored_prefix_for_prompt_cache_reuse(stop_uid, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    if not hasattr(cache, "RaggedBatchKVCache"):
+        pytest.skip("Needs mlx-vlm's ragged full cache")
+    lm = _glimmer_round_model(monkeypatch)
+    engine = S.SpeculativeEngine(lm, _script(("plain", 4), ("copy", 4)), logprobs = True)
+
+    def processor(history, logits):
+        # Two likely ids, picked by every id so far; their odds move with the length.
+        left, ids = (history * mx.arange(1, history.size + 1)).sum() % 61 + 1, mx.arange(logits.shape[-1])
+        return mx.where(ids == left, 0.0, mx.where(ids == left + 64, -0.01 * history.size, -20.0))[None]
+
+    processor.history_only = True
+    # The splitmix64 stream of seed 71 from its second output: the draws' keys at positions 1 to 5.
+    keys = [0x7208f77cd2fb905a, 0xa1f3b74f09a42ffb, 0xc9e8ea6a0f96a238, 0x5598637517ec9f7b, 0xb4c9e2bdf3efa38]
+    histories, gold, retired = [], [], {}
+    for uid in range(2):
+        row = _glimmer_round_row(lm, uid, 19 + uid, processors = (processor,), sampling = SamplingParams(temperature = 0.7 * uid, seed = 71),
+                                 max_tokens = 7 if uid == stop_uid else 6)
+        tokens, scores = [*row.prompt, row.pending], []
+        for key in keys:
+            raw = processor(mx.array(tokens), mx.zeros((1, 128)))[0]
+            tokens.append(mx.argmax(raw / 0.7 + uid * mx.random.gumbel(raw.shape, key = mx.random.key(key))).item())
+            scores.append((raw[tokens[-1]] - mx.logsumexp(raw)).item())
+        histories.append(tokens)
+        gold.append(scores)
+        drafts = list(tokens)
+        if uid == stop_uid:
+            row.stop_tokens = frozenset(tokens[21 + uid : 22 + uid])
+        else:
+            drafts[23] = 127
+        engine.add(row)
+        engine._rows[-1].proposer = SimpleNamespace(propose = lambda history, size, drafts = drafts: drafts[len(history):len(history) + size])
+        engine.retiring[uid] = lambda take, uid = uid: retired.update({uid: take()})
+        if uid == 0:
+            first = list(engine.step(lambda: True))
+            assert first[0].tokens == tokens[20:21] and engine.controller.steps_planned == 1
+
+    assert engine._rounds_allowed()
+    survivor, ends = 1 - stop_uid, [24, 24]
+    ends[stop_uid] = 22 + stop_uid
+    outputs = list(engine.step())
+    assert engine.rows == [survivor] and set(retired) == {stop_uid} and all(out.draft_n > 0 for out in outputs)
+    for out in outputs:
+        assert out.tokens == histories[out.uid][21:ends[out.uid]]
+        assert out.logprobs == pytest.approx(gold[out.uid][1 - out.uid : ends[out.uid] - 20 - out.uid])
+    live = _clone(engine.cache)
+    engine.remove(survivor)
+    for uid, entries in ((stop_uid, retired[stop_uid]), (survivor, live), (survivor, retired[survivor])):
+        _glimmer_round_follows(lm, entries, histories[uid][:ends[uid]])
+
+
+@pytest.mark.parametrize("tree", [False, True])
+def test_glimmer_round_admission_consumes_prefetched_context(tree, monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.models import cache
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx import matmul, speculative as S
+
+    if not hasattr(cache, "RaggedBatchKVCache"):
+        pytest.skip("Needs mlx-vlm's ragged full cache")
+    if tree and not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    lm = _glimmer_round_model(monkeypatch, mx.bfloat16, 1024)
+    nn.quantize(lm, group_size = 64, bits = 4, class_predicate = lambda path, module: path == "lm_head")
+    lm.eval()
+    config = DFlash2Config(hidden_size = 128, intermediate_size = 256, vocab_size = 1024, head_dim = 64,
+                           num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
+                           num_target_layers = 2, target_layer_ids = [0], block_size = 4, mask_token_id = 127,
+                           conv_kernel_size = 2, conv_group_size = 32, selector_rank = 8, selector_top_k = 4)
+    model = DFlash2DraftModel(config)
+    model.set_dtype(mx.bfloat16)
+    drafter = S._built(S.ContextDrafter, model, lm)
+    if tree:
+        drafter.tree_budget = S.SizedTreeBudget({4: 1.0}, compare_chain = True)
+    engine = S.SpeculativeEngine(lm, _script(("draft", 3)), drafter)
+    left, right = [_glimmer_round_row(lm, i, 18 + i, max_tokens = 16) for i in range(2)]
+    for row in (left, right):
+        row.hidden = drafter.features(lm(mx.array([row.prompt]), **drafter.capture))
+    native, proposed = drafter.draft, []
+    alone = [native([], [drafter.start(row.prompt, row.hidden, row.pending)[0]], 3, []) for row in (left, right)]
+    drafter.draft = lambda *args: proposed.append(native(*args)) or proposed[-1]
+    engine.add(left)
+    draft = engine._rows[0].draft
+    draft.tree_rows = 4 * tree
+    drafter.prefetch([draft])
+    assert (draft.prefetched_tree is not None and draft.lattice is not None) if tree else draft.prefetched is not None
+    assert not draft.features and draft.cache[0].offset == len(left.prompt)
+    engine.add(right)
+    output = list(engine.step())
+    assert [out.draft_n for out in output] == [3, 3] and mx.array_equal(proposed[0], mx.concatenate(alone))
+    assert draft.tree_rows == 0 and draft.prefetched_tree is None and draft.prefetched is not None
+    for i, row in enumerate(engine._rows):
+        assert row.draft.cache[0].offset == len(row.tokens) - 1
+        _glimmer_round_follows(lm, [entry.extract(i) for entry in engine.cache], row.tokens, len(output[i].tokens), 0.02)
+    ahead = draft.prefetched
+    engine.remove(1)
+    assert engine.rows == [0] and engine._rounds_allowed() and engine._rows[0].draft is draft
+    output, tokens = list(engine.step()), engine._rows[0].tokens
+    assert output[0].draft_n == 6 and mx.array_equal(proposed[1], ahead)
+    assert draft.cache[0].offset == len(tokens) - 1
+    _glimmer_round_follows(lm, engine.cache, tokens, len(output[0].tokens), 0.02)
 
 
 @pytest.mark.parametrize("scoped", [False, True])
@@ -5539,6 +5806,90 @@ def test_sparse_draft_head_refines_each_shortlisted_row(monkeypatch, bits, dtype
     assert inference._sparse_head_candidates(head, hidden[:, :1], shape) and readers[-1] == matmul.lane_shortlist_reader(2, bits)
 
 
+def test_draft_mlp_shares_sums_in_the_lane_kernels_order(monkeypatch):
+    from functools import partial
+    from unsloth_zoo.mlx import matmul, nax
+
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    N, K = 64, 512
+    weights = mx.quantize(mx.random.normal((N, K), key = mx.random.key(84)).astype(mx.bfloat16), group_size = 64, bits = 4)
+    # Magnitudes spread over 2^20 make a group's fp32 sum depend on the order it is added in.
+    spread = 2.0 ** mx.random.randint(-10, 11, (16, K), key = mx.random.key(83))
+    x = (mx.random.normal((16, K), key = mx.random.key(82)) * spread).astype(mx.bfloat16)
+    launch = partial(matmul._lane_simd_launch, 16, (N,), K, 64, 4, mx.bfloat16, mx.float32, K // 64, None)
+    own = launch()(inputs = [x, *weights])[0]
+    paired, in_order = (launch(input_sums = True)(inputs = [x, *weights, matmul._lane_sums_launch(
+        16, K, 64, mx.bfloat16, paired = order)(inputs = [x])[0]])[0] for order in (True, False))
+    assert mx.array_equal(paired, own) and not mx.array_equal(in_order, own)
+
+
+@pytest.mark.parametrize("bits", [None, 4, 5, 6, 8])
+def test_draft_mlp_shares_affine_input_sums(monkeypatch, bits):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference, matmul, nax
+
+    if bits == 4 and not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
+    monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "1")
+    mlp = nn.Module()
+    mlp.gate = nn.Linear(128, 512, bias = False)
+    mlp.up = nn.Linear(128, 512, bias = False)
+    if bits is not None:
+        nn.quantize(mlp, group_size = 64, bits = bits)
+    mlp.set_dtype(mx.bfloat16)
+    mlp.eval()
+    inference.lane_drafter_projections(mlp)
+    inputs = mx.random.normal((1, 16, 128), key = mx.random.key(82)).astype(mx.bfloat16)
+    apply = lambda x: (mlp.gate(x), mlp.up(x))
+    expected = apply(inputs)
+    mx.eval(expected)
+    sums, products = [], []
+    original_sums, original_product = matmul._lane_sums_launch, matmul._lane_simd_launch
+
+    def count_sums(*args, **kwargs):
+        sums.append(args[0])
+        return original_sums(*args, **kwargs)
+
+    def count_product(*args, **kwargs):
+        if kwargs.get("input_sums"):
+            products.append(args[0])
+        return original_product(*args, **kwargs)
+
+    monkeypatch.setattr(matmul, "_lane_sums_launch", count_sums)
+    monkeypatch.setattr(matmul, "_lane_simd_launch", count_product)
+    for source in (inputs, -inputs):
+        expected = apply(source)
+        with inference.native_lane_projections():
+            mx.eval(inference._draft_mlp(apply, source))
+        assert not sums and not products
+        actual = inference._draft_mlp(apply, source)
+        for a, b in zip(actual, expected):
+            assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16))
+        assert sums == ([16] if bits == 4 else [])
+        assert products == ([16, 16] if bits == 4 else [])
+        sums.clear()
+        products.clear()
+        mx.eval(apply(source))
+        assert not sums and not products
+
+
+@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+def test_grouped_draft_head_rescore_matches_each_candidate(bits):
+    from unsloth_zoo.mlx import matmul
+
+    weights = mx.random.normal((64, 128), key = mx.random.key(101)).astype(mx.bfloat16)
+    rows = mx.random.normal((3, 128), key = mx.random.key(103)).astype(mx.bfloat16)
+    arrays = mx.quantize(weights, group_size = 64, bits = bits)
+    ids = ((mx.arange(33).reshape(3, 11) * 19) % 64).astype(mx.uint32)
+    expected = matmul._lane_indexed(rows, *arrays, ids, 64, bits)
+    assert mx.array_equal(matmul._lane_indexed(rows, *arrays, ids, 64, bits, simdgroups = 4).view(mx.uint16),
+                          expected.view(mx.uint16))
+    assert mx.array_equal(matmul._lane_indexed(rows[::-1], *arrays, ids[::-1, ::-1], 64, bits,
+                                              simdgroups = 4).view(mx.uint16), expected[::-1, ::-1].view(mx.uint16))
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_radix_shortlist_keeps_the_top_columns_and_the_lowest_tied_ones(dtype):
     from unsloth_zoo.mlx import matmul
@@ -5765,6 +6116,49 @@ def test_sparse_drafter_engages_and_matches_stock_draft_block(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(DFlash2DraftModel, "draft_block", lambda self, *args, **kwargs: mx.zeros((1, 4), mx.int32))
         assert inference.sparse_drafter(model, target, model.draft_block) == model.draft_block
+
+
+def test_a_sixteen_row_draft_shares_mlp_sums_and_groups_its_rescore(monkeypatch):
+    import mlx.nn as nn
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+    from unsloth_zoo.mlx import inference, matmul, nax
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *args: True)
+    monkeypatch.setenv("UNSLOTH_MLX_LANE_QMM", "1")
+    N, K, layers = 8224, 256, 2
+    extra = {"layer_types": ["full_attention"] * layers} if hasattr(DFlash2DraftModel, "_window_context") else {}
+    model = DFlash2DraftModel(DFlash2Config(hidden_size = K, intermediate_size = 512, num_hidden_layers = layers,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = N, block_size = 16,
+        mask_token_id = 0, target_layer_ids = [0], num_target_layers = 1, conv_kernel_size = 3, conv_group_size = 64,
+        selector_rank = 16, selector_top_k = 16, **extra))
+    for layer in model.layers:
+        nn.quantize(layer.mlp, group_size = 64, bits = 4)
+    model.set_dtype(mx.bfloat16)
+    model.embed_tokens = nn.Embedding(N, K)
+    model.embed_tokens.set_dtype(mx.bfloat16)
+    model.lm_head = nn.QuantizedLinear(K, N, bias = False, group_size = 64, bits = 6)
+    model.lm_head.set_dtype(mx.bfloat16)
+    model.eval()
+    target = nn.Module()
+    target.lm_head = model.lm_head
+    assert (inference.fused_drafter_ops(model) and inference.fused_drafter_layers(model) == layers
+            and inference.lane_drafter_projections(model))
+    sparse = inference.sparse_drafter(model, target, model.draft_block)
+    assert isinstance(sparse, inference._SparseDrafter)
+    sums, groups, launch_sums, indexed = [], [], matmul._lane_sums_launch, matmul._lane_indexed
+    monkeypatch.setattr(matmul, "_lane_sums_launch", lambda *a, **kw: sums.append(a[0]) or launch_sums(*a, **kw))
+    monkeypatch.setattr(matmul, "_lane_indexed",
+                        lambda *a, **kw: groups.append((a[0].shape[0], kw["simdgroups"])) or indexed(*a, **kw))
+    greedy = lambda logits: mx.argmax(logits, axis = -1)
+    hidden = mx.random.normal((1, 4, K), key = mx.random.key(5)).astype(mx.bfloat16)
+    for block, shared, grouped in ((16, [16] * layers, 4), (8, [], 1)):
+        mx.eval(sparse(mx.array([3], mx.int32), hidden, model.make_cache(), block, greedy, mx.int32))
+        assert sums == shared and [count for _, count in groups] == [grouped], (block, sums, groups)
+        sums.clear()
+        groups.clear()
 
 
 def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeypatch):
@@ -6417,23 +6811,52 @@ def test_draft_layer_folds_convolution_residual_and_keeps_context_cache(monkeypa
     assert folds == [(1, 7, 128)] * 8
 
 
-def test_draft_projections_keep_their_arrays_and_read_as_their_targets_do(monkeypatch):
+@pytest.mark.parametrize("few", [None, 4, 6])
+def test_draft_projections_keep_their_arrays_and_read_as_their_targets_do(monkeypatch, few):
     import mlx.nn as nn
-    from unsloth_zoo.mlx import inference, matmul
+    from unsloth_zoo.mlx import inference, matmul, nax
     if not matmul.lane_qmm_available():
         pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setattr(nax, "stock_few_rows", lambda N, K, group_size, bits: few if (N, K, group_size, bits) == (16384, 1024, 64, 4) else None)
     model = nn.Module()
     model.layers = [nn.QuantizedLinear(1024, n, bias = False, bits = 4, group_size = 64) for n in (128, 16384)]
     model.eval().set_dtype(mx.bfloat16)
-    hidden = mx.random.normal((17, 1024), key = mx.random.key(31)).astype(mx.bfloat16)
+    hidden = mx.random.normal((40, 1024), key = mx.random.key(31)).astype(mx.bfloat16)
     arrays = [(layer.weight, layer.scales, layer.biases) for layer in model.layers]
-    expected = [[matmul.lane_qmm(hidden[:rows], *weights, 64, 4, reader = "slices") for rows in (1, 7, 17)] for weights in arrays]
-    mx.eval(expected)
+    # Batches past 32 rows run in blocks, whose short last one is not a few-row call.
+    calls = [(hidden[:rows], [rows]) for rows in (1, 3, 4, 5, 6, 16, 17)] + [
+        (hidden[:batch * rows].reshape(batch, rows, -1), [32, batch * rows - 32]) for batch, rows in ((3, 12), (2, 20))]
+    lanes, lane = [], matmul.lane_qmm
+    def expect(x, blocks, weights, stock):
+        if stock:
+            return mx.quantized_matmul(x, *weights, group_size = 64, bits = 4)
+        flat = x.reshape(-1, 1024)
+        return mx.concatenate([lane(flat[start:start + 32], *weights, 64, 4, reader = "slices")
+                               for start in range(0, sum(blocks), 32)]).reshape(*x.shape[:-1], -1)
     assert inference.lane_drafter_projections(model) == 2
-    for layer, weights, reference in zip(model.layers, arrays, expected):
+    monkeypatch.setattr(matmul, "lane_qmm", lambda x, *a, **k: lanes.append(x.shape[0]) or lane(x, *a, **k))
+    for layer, weights, threshold in zip(model.layers, arrays, (None, few)):
         assert all(layer[name] is a for name, a in zip(("weight", "scales", "biases"), weights))
-        for rows, value in zip((1, 7, 17), reference):
-            assert mx.array_equal(layer(hidden[:rows]).view(mx.uint16), value.view(mx.uint16))
+        for x, blocks in calls:
+            stock = threshold is not None and threshold <= sum(blocks) <= 16
+            lanes.clear()
+            assert mx.array_equal(layer(x).view(mx.uint16), expect(x, blocks, weights, stock).view(mx.uint16)), blocks
+            assert lanes == ([] if stock else blocks)
+
+
+@pytest.mark.parametrize("weights, few", [
+    ((512, 1024, 64, 4), 4), ((512, 1024, 32, 5), 6), ((512, 1024, 64, 6), 6), ((512, 1024, 64, 8), 6), ((512, 1024, 64, 3), None),
+    ((512, 1024, 128, 4), None), ((480, 1024, 64, 4), None), ((528, 1024, 64, 4), None), ((512, 896, 64, 4), None), ((512, 1088, 64, 4), None),
+])
+def test_stock_few_rows_follow_mlx_dispatch(monkeypatch, weights, few):
+    from unsloth_zoo.mlx import nax
+    for name in ("_nax_gpu", "_stock_nax_kernels", "stock_qmm_mirrored"):
+        monkeypatch.setattr(nax, name, lambda: True)
+    assert nax.stock_few_rows(*weights) == few
+    for name in ("_nax_gpu", "_stock_nax_kernels", "stock_qmm_mirrored"):
+        with monkeypatch.context() as patch:
+            patch.setattr(nax, name, lambda: False)
+            assert nax.stock_few_rows(*weights) is None
 
 
 def test_a_long_prompts_first_round_reads_its_backlog_flush_and_prices_no_width(qwen_4bit, monkeypatch):

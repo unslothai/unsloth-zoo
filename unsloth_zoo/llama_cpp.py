@@ -2210,7 +2210,7 @@ def _fork_release_tag_for(tag):
         return _FORK_RELEASE_TAGS[tag]
     if not _converter_network_allowed():
         return _staged_fork_release_tag_for(tag)
-    found = None
+    found, newest = None, ""
     try:
         for page in range(1, _FORK_RELEASE_PAGES + 1):
             releases = _requests_get_with_retries(
@@ -2219,19 +2219,24 @@ def _fork_release_tag_for(tag):
             ).json()
             if not isinstance(releases, list) or not releases:
                 break
-            # Newest first, so the first match is the latest release on that tag.
+            # GitHub does not list the releases of one build by date.
+            last = None
             for release in releases:
-                if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+                if not isinstance(release, dict):
                     continue
                 name = release.get("tag_name")
-                if isinstance(name, str) and _upstream_tag_of(name) == tag:
-                    found = name
-                    break
-            if found or len(releases) < 100:
+                last = _upstream_tag_of(name) if isinstance(name, str) else None
+                if last != tag or release.get("draft") or release.get("prerelease"):
+                    continue
+                published = str(release.get("published_at") or "")
+                if found is None or published > newest:
+                    found, newest = name, published
+            # A build's releases sit together: once one is found, stop after a page ending on another build.
+            if (found and last != tag) or len(releases) < 100:
                 break
     except Exception as e:
         logger.warning("Unsloth: Could not list %s releases (%s).", LLAMA_CPP_FORK_REPO, e)
-        return _staged_fork_release_tag_for(tag)
+        return found or _staged_fork_release_tag_for(tag)
     if found:
         _FORK_RELEASE_TAGS[tag] = found
     return found

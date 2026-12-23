@@ -562,40 +562,43 @@ def test_a_companion_that_shares_the_chunker_keeps_the_pixels(monkeypatch, tmp_p
 
 def test_a_padded_image_tensor_stays_on_the_sample_axis():
     """SmolVLM and Idefics pad per sample; tensor rank, not counts, tells the layouts apart."""
-    padded = torch.arange(2 * 2 * 3 * 4 * 4).reshape(2, 2, 3, 4, 4)
-    sizes = torch.arange(2 * 2 * 2).reshape(2, 2, 2)
+    padded = torch.arange(3 * 2 * 3 * 4 * 4).reshape(3, 2, 3, 4, 4)
+    sizes = torch.arange(3 * 2 * 2).reshape(3, 2, 2)
     chunks = grpo_vision_chunks(
         {
             "pixel_values": padded,
             "image_sizes": sizes,
-            "num_images": [2, 0],
+            "num_images": [2, 1, 0],
         },
-        2,
+        3,
         1,
     )
-    assert len(chunks) == 2
+    assert len(chunks) == 3
     assert torch.equal(chunks[0]["pixel_values"], padded[0:1])
     assert torch.equal(chunks[1]["pixel_values"], padded[1:2])
     assert torch.equal(chunks[0]["image_sizes"], sizes[0:1])
     assert torch.equal(chunks[1]["image_sizes"], sizes[1:2])
+    assert chunks[2] == {}
 
 
 def test_a_flattened_image_tensor_is_still_sliced_by_image():
     """Control: a flat one-row-per-image tensor [N, C, H, W] with the same counts must still be sliced by image, not by sample."""
-    flat = torch.arange(2 * 3 * 4 * 4).reshape(2, 3, 4, 4)
-    sizes = torch.arange(2 * 2).reshape(2, 2)
+    flat = torch.arange(3 * 3 * 4 * 4).reshape(3, 3, 4, 4)
+    sizes = torch.arange(3 * 2).reshape(3, 2)
     chunks = grpo_vision_chunks(
         {
             "pixel_values": flat,
             "image_sizes": sizes,
-            "num_images": [2, 0],
+            "num_images": [2, 1, 0],
         },
-        2,
+        3,
         1,
     )
     assert torch.equal(chunks[0]["pixel_values"], flat[0:2])
-    assert chunks[1]["pixel_values"].shape[0] == 0
+    assert torch.equal(chunks[1]["pixel_values"], flat[2:3])
     assert torch.equal(chunks[0]["image_sizes"], sizes[0:2])
+    assert torch.equal(chunks[1]["image_sizes"], sizes[2:3])
+    assert chunks[2] == {}
 
 
 def test_a_patch_padded_image_tensor_outranks_the_flat_form_and_is_still_sliced_by_image():

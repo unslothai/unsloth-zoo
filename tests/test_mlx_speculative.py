@@ -3166,3 +3166,22 @@ def test_attention_tree_default_requires_a_split_kernel_for_every_width(monkeypa
         assert (budget.yields, budget.plain_window(remaining)) == (1, 3)
         row.state.stats.draft = [_Ema(0.95)] * 7
         assert engine._tree_plan(RoundPlan("round", rows=(RowPlan("draft", 7),)), [row.state]).tree == 0
+
+
+def test_attention_copies_compete_with_plain_steps_once_trees_lose(monkeypatch):
+    monkeypatch.setattr(I, "attention_tree_fits", lambda *_: True)
+    budget = SizedTreeBudget({8: 0.070}, plain_prior=0.048, compare_chain=True)
+    engine = _attention_steps(SimpleNamespace(tree_budget=budget, attention_tree=True, fast_verify=True, trained_depth=7))
+    row, engine._cache = engine._rows[0], []
+    row.draft, row.attention_tree_fallback = S.ContextRow([]), S._AttentionTreeFallback()
+    row.state.remaining, row.state.copy_available, row.state.stats.copy = 64, 7, _Ema(0.85)
+    for accepted, rounds in ((7, 64), (0, budget.RATE_ROUNDS)):
+        for _ in range(rounds):
+            budget.observe(8, set(range(1, accepted + 1)), 0.070)
+            row.attention_tree_fallback.observe(accepted + 1, 8, 0.070, 0.048)
+    plan = RoundPlan("round", rows=(RowPlan("draft", 7),))
+    copied = row.state.stats.expected(RowPlan("copy", 7)) / budget._cost(8)
+    assert 1 / 0.048 < copied < budget._rate()
+    assert engine._tree_plan(plan, [row.state]).rows == (RowPlan("copy", 7),)
+    row.state.copy_available = 0
+    assert engine._tree_plan(plan, [row.state]).kind == "plain"
