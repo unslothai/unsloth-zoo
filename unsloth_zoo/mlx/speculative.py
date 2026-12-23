@@ -2750,7 +2750,7 @@ class SpeculativeEngine:
                              plain: float | None = None) -> RoundPlan | None:
         if not state.copy_available or (tree_rate := budget._rate()) is None:
             return None
-        # A plain window's alternative is a plain step, and it runs no trees to compare with.
+        # A plain window's alternative is a plain step: the slower tree rate can still hold a better past.
         if plain is None:
             if (beside := budget._rate(copyable = True)) is None:
                 return None
@@ -2759,9 +2759,7 @@ class SpeculativeEngine:
         from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
 
         measured = self.controller.verify_cost.get(1, {})
-        best, best_rate = None, tree_rate * self.controller.hysteresis
-        if plain is not None:
-            best_rate = max(best_rate, 1 / plain)
+        best, best_rate = None, tree_rate * self.controller.hysteresis if plain is None else 1 / plain
         for count in range(1, self.controller._cap(state, state.copy_available) + 1):
             copy = RowPlan("copy", count)
             if budget.one_pass(count + 1):
