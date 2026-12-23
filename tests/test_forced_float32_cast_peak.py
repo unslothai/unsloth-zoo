@@ -26,7 +26,7 @@ from unsloth_zoo.patching_utils import _FORCED_FLOAT32_STAGE_BYTES
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 
-# Real 1 GiB threshold needs ~2 GiB free VRAM; a 4 MiB stand-in hits the same call-time path.
+# A 4 MiB stand-in needs little VRAM and takes the same path.
 _TEST_STAGE_BYTES = 4 * 1024 ** 2
 
 
@@ -210,7 +210,6 @@ def test_a_tied_parameter_is_cast_once_for_both_modules():
 
 
 class _ParameterOnTheGPU:
-    """All that the choice of a cast reads, so a CPU runner can ask it."""
     dtype = torch.bfloat16
     device = torch.device("cuda", 0)
 
