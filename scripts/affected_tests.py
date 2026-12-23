@@ -6,7 +6,8 @@
 merge; this finds most breaks before it.
 
 Order: changed test files, tests that name a changed function or class (rare names first), then tests that name a
-changed module. A file this workflow already runs is left out. A failure counts only when the base commit passes."""
+changed module. A file this workflow already runs is left out. A failure counts only when the file
+also fails in its own process and the base commit passes."""
 
 from __future__ import annotations
 
@@ -46,11 +47,13 @@ def names_in(source: str, lines: set[int]) -> set[str]:
     out = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if not node.name.startswith("__") and lines & set(range(node.lineno, node.end_lineno + 1)):
+            first = min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
+            if not node.name.startswith("__") and lines & set(range(first, node.end_lineno + 1)):
                 out.add(node.name)
     for node in tree.body:
-        if isinstance(node, ast.Assign) and lines & set(range(node.lineno, node.end_lineno + 1)):
-            out |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and lines & set(range(node.lineno, node.end_lineno + 1)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            out |= {target.id for target in targets if isinstance(target, ast.Name)}
     return out
 
 
@@ -93,8 +96,9 @@ def order(changed: list[str], names: set[str], tests: dict[str, str]) -> list[st
 
 
 def already_run(workflow: str) -> set[str]:
-    """Test files, and folders given to pytest, that the workflow names."""
-    code = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
+    """Test files, and folders given to pytest, that the workflow runs whole (a command with -k does not)."""
+    code = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith(("#", "echo ")))
+    code = "\n".join(line for line in re.sub(r"\\\n\s*", " ", code).splitlines() if " -k " not in line)
     return set(re.findall(r"tests/[\w/]*test_\w+\.py|(?<=pytest )tests/\w+(?= )", code))
 
 
@@ -211,18 +215,35 @@ def main() -> int:
     if not failed:
         return 0
     # A test that is already red on the base branch is not this pull request's fault.
-    changed = set(git("diff", "--name-only", args.base, "HEAD").splitlines())
     tree = work / "base-tree"
     git("worktree", "add", "--detach", str(tree), args.base)
-    again = sorted({path for paths in failed.values() for path in paths if path not in changed and (tree / path).exists()})
-    before = Run(args.python, tree, time.time() + 60 * args.minutes, work / "base")
+    again = sorted({path for paths in failed.values() for path in paths})
+    deadline = time.time() + 60 * args.minutes
+    head = Run(args.python, Path.cwd(), deadline, work / "head-alone")
+    before = Run(args.python, tree, deadline, work / "base")
     with ThreadPoolExecutor(args.workers) as pool:
-        base = list(pool.map(before, enumerate([path] for path in again)))
-    red = {test for r in base if r["started"] for test, state in r["seen"].items() if state == "failed"}
-    crashed = {r["files"][0] for r in base if r["started"] for test in r["seen"] if test.startswith("pytest exit")}
+        alone = pool.map(head, enumerate([path] for path in again))
+        base = pool.map(before, enumerate([path] for path in again if (tree / path).exists()))
+        alone, base = list(alone), [r for r in base if r["started"]]
+    red = {test for r in base for test, state in r["seen"].items() if state == "failed"}
+    crashed = {r["files"][0] for r in base for test in r["seen"] if test.startswith("pytest exit")}
+    confirmed, unfinished = {}, set()
+    for result in alone:
+        path = result["files"][0]
+        if not result["started"] or "late" in result["seen"].values():
+            unfinished.add(path)  # still counts as failed
+        if result["started"]:
+            confirmed.update({test: path for test, state in result["seen"].items() if state == "failed"})
+    for test, paths in failed.items():
+        if test not in confirmed:
+            left = unfinished & set(paths)
+            if left:
+                confirmed[test] = min(left)
+            elif not (test.startswith("pytest exit") and set(paths) & set(confirmed.values())):
+                print(f"::warning::{test} passes when its file runs in its own process")
     ours = 0
-    for test, paths in sorted(failed.items()):
-        if test in red or (test.startswith("pytest exit") and crashed & set(paths)):
+    for test, path in sorted(confirmed.items()):
+        if test in red or (test.startswith("pytest exit") and path in crashed):
             print(f"::warning::{test} fails without this pull request too")
         else:
             print(f"::error::{test} fails with this pull request and not without it")

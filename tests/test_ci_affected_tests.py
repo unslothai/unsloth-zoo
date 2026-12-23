@@ -35,6 +35,7 @@ def test_names_of_the_changed_lines() -> None:
     assert affected.names_in(SOURCE, {4}) == {"scale"}
     assert affected.names_in(SOURCE, {1}) == {"LIMIT"}
     assert affected.names_in(SOURCE, {8}) == {"Cache", "get"}
+    assert affected.names_in("@cache\ndef get(): pass\nSIZE: int = 4\n", {1, 3}) == {"get", "SIZE"}
     assert affected.names_in("def broken(:", {1}) == set()
 
 
@@ -61,6 +62,9 @@ def test_files_of_the_workflow_are_left_out() -> None:
     assert "tests/test_upstream_signatures.py" in done and len(done) > 100
     assert "tests/security" in done and "tests" not in done
     assert affected.already_run("# tests/test_only_in_a_comment.py") == set()
+    # Only three of its tests run here.
+    assert "tests/test_cpu_heap_reuse.py" not in done
+    assert affected.already_run("pytest tests/test_x.py -v \\\n  -k some\npytest tests/test_y.py") == {"tests/test_y.py"}
 
 
 def test_mlx_files_get_their_own_process() -> None:
@@ -95,9 +99,11 @@ def repo(tmp_path):
     write("tests/test_old.py", "from unsloth_zoo.maths import scale\ndef test_old():\n    assert scale(2) == 9\n")
     git("add", "."), git("commit", "-qm", "base")
 
-    def run(source):
+    def run(source, **tests):
         write("unsloth_zoo/maths.py", source)
-        git("commit", "-qam", "change")
+        for name, text in tests.items():
+            write(f"tests/{name}.py", text)
+        git("add", "."), git("commit", "-qm", "change")
         env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST")}
         # Two edits in one second can have the same size and time, and then the old bytecode is used.
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -114,3 +120,31 @@ def test_only_a_new_failure_is_red(repo) -> None:
     assert broken.returncode == 1, broken.stdout + broken.stderr
     assert "::error::tests.test_new::test_new fails with this pull request" in broken.stdout
     assert "::error::tests.test_old" not in broken.stdout
+
+
+def test_a_changed_file_with_an_old_failure_is_not_red(repo) -> None:
+    old = "from unsloth_zoo.maths import scale\ndef test_old():\n    assert scale(2) == 9\n"
+    got = repo(SOURCE, test_old = old + "def test_added():\n    assert scale(1) == 4\n")
+    assert got.returncode == 0, got.stdout + got.stderr
+    got = repo(SOURCE, test_old = old + "def test_added():\n    assert scale(1) == 5\n")
+    assert got.returncode == 1, got.stdout + got.stderr
+    assert "::error::tests.test_old::test_added" in got.stdout
+    assert "::error::tests.test_old::test_old" not in got.stdout
+
+
+def test_state_left_by_another_file_is_not_red(repo) -> None:
+    got = repo(
+        SOURCE.replace("x * LIMIT", "LIMIT * x"),
+        test_leak = "import unsloth_zoo.maths as maths\ndef test_leak():\n    maths.LIMIT = 5\n",
+    )
+    assert got.returncode == 0, got.stdout + got.stderr
+    assert "test_new::test_new passes when its file runs in its own process" in got.stdout
+
+
+def test_a_crash_is_red_only_when_new(repo) -> None:
+    crash = "import os\nfrom unsloth_zoo.maths import scale\ndef test_crash():\n    os._exit(3)\n"
+    got = repo(SOURCE, test_crash = crash)
+    assert got.returncode == 1, got.stdout + got.stderr
+    assert "::error::pytest exit 3" in got.stdout
+    got = repo(SOURCE.replace("x * LIMIT", "LIMIT * x"))
+    assert got.returncode == 0, got.stdout + got.stderr

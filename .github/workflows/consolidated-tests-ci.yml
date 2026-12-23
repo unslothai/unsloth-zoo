@@ -1102,7 +1102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-          # The merge commit and its base, for affected_tests.py.
+          # Merge commit and base, for affected_tests.py.
           fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -1373,7 +1373,8 @@ jobs:
             echo "no environment to run in; the step above says why"
             exit 0
           fi
-          if [ -z "$(python scripts/affected_tests.py)" ]; then
+          files="$(python scripts/affected_tests.py)"
+          if [ -z "$files" ]; then
             echo "no other test names what this pull request changes"
             exit 0
           fi
