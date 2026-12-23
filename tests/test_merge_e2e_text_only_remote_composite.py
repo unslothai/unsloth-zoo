@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 import warnings
 
 import pytest
@@ -29,30 +28,7 @@ import torch
 
 import _merge_e2e_helpers as H
 
-_REMOTE_PACKAGE = "transformers_modules"
-
-
-def _drop_remote_package():
-    for name in [n for n in sys.modules if n.partition(".")[0] == _REMOTE_PACKAGE]:
-        del sys.modules[name]
-
-
-@pytest.fixture(autouse = True)
-def _own_remote_code_cache(tmp_path, monkeypatch):
-    """Every test here loads repo code from folders called "base" and "merged". Transformers reads HF_MODULES_CACHE
-    once at import, so setting only the environment left all of it in the cache shared by the whole run."""
-    from transformers import dynamic_module_utils
-    cache = str(tmp_path / "modules")
-    shared = dynamic_module_utils.HF_MODULES_CACHE
-    monkeypatch.setenv("HF_MODULES_CACHE", cache)
-    monkeypatch.setattr(dynamic_module_utils, "HF_MODULES_CACHE", cache)
-    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != shared])
-    before = {n: m for n, m in sys.modules.items() if n.partition(".")[0] == _REMOTE_PACKAGE}
-    _drop_remote_package()
-    yield cache
-    _drop_remote_package()
-    sys.modules.update(before)
-
+pytestmark = pytest.mark.usefixtures("own_remote_code_cache")
 
 _CONFIGURATION = '''
 from transformers import PretrainedConfig, LlamaConfig
@@ -215,13 +191,13 @@ def test_trust_marker_found_through_peft_layers():
     assert not SU._loaded_with_trust_remote_code(NS(_unsloth_trust_remote_code = "yes"))
 
 
-def test_trust_is_not_carried_to_a_different_repo(tmp_path, _own_remote_code_cache):
+def test_trust_is_not_carried_to_a_different_repo(tmp_path, own_remote_code_cache):
     from unsloth_zoo import saving_utils as S
     H.set_offline_cpu_env()
     base, state = _write_base(tmp_path)
     pm = _text_only_peft(base, state, trusted = True)
     assert type(S._read_export_base_config(base, None, pm, source_is_loaded_repo = True)).__name__.startswith("TinyOmni")
-    copied = os.path.join(_own_remote_code_cache, _REMOTE_PACKAGE, "base")
+    copied = os.path.join(own_remote_code_cache, "transformers_modules", "base")
     assert os.path.isdir(copied)  # the trusted read copies the code here, so its absence below means something
     shutil.rmtree(copied)
     with pytest.raises(Exception):
@@ -317,7 +293,6 @@ def test_hub_code_without_a_commit_is_never_copied(monkeypatch, tmp_path):
 
 
 def test_code_of_a_substituted_source_is_never_copied(tmp_path):
-    import shutil
     from unsloth_zoo import saving_utils as S
     base, state = _write_base(tmp_path)
     other = os.path.join(str(tmp_path), "substituted")

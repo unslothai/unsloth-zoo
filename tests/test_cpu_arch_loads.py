@@ -397,11 +397,10 @@ def test_a_classifier_on_a_masked_lm_checkpoint_gets_a_new_pooler(monkeypatch, t
     assert torch.equal(model.bert.embeddings.word_embeddings.weight, saved.bert.embeddings.word_embeddings.weight)
 
 
-def test_remote_code_with_its_own_from_pretrained_still_loads(monkeypatch, tmp_path):
+def test_remote_code_with_its_own_from_pretrained_still_loads(monkeypatch, tmp_path, own_remote_code_cache):
     import json
     import transformers
     from unsloth_zoo.cpu.loader import FastCPUModel
-    monkeypatch.setattr("transformers.dynamic_module_utils.HF_MODULES_CACHE", str(tmp_path / "modules"))
     path = tmp_path / "wrapped_llama"
     _small_llama(path)
     (path / "modeling_wrapped.py").write_text(
