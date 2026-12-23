@@ -13,7 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""datasets before 4.8.4 beside torchvision 0.26+ (no torchvision.io.VideoReader): formatted rows stay readable."""
 import importlib.metadata
 import subprocess
 import sys

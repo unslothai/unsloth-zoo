@@ -13,15 +13,13 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Older `datasets` beside torchvision 0.26+. Its own small module: the CPU and MLX backends do not import dataset_utils."""
+"""Kept standalone so the CPU and MLX backends don't pull in dataset_utils."""
 
 __all__ = ["patch_datasets_missing_video_reader"]
 
 
 def patch_datasets_missing_video_reader():
-    """datasets before 4.8.4 imports torchvision.io.VideoReader for every number it formats as numpy / torch, and
-    torchvision 0.26 (torch 2.11) removed that class: with_format("torch") rows then raise ImportError. The flag
-    guards only the use of that class, so clear it for this pair. True if it was cleared."""
+    """Clear datasets' TORCHVISION_AVAILABLE (its only use is the VideoReader that torchvision 0.26 removed) for datasets < 4.8.4. True if cleared."""
     from importlib.metadata import PackageNotFoundError, version
     from packaging.version import Version
     try:
