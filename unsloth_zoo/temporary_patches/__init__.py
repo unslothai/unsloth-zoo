@@ -77,6 +77,7 @@ from .moe_utils_fp8 import *
 from .fp8_uncontained_weights import *
 from .fp8_partial_block_dequant import *
 from .fp8_unscaled_guard import *
+from .nvfp4_expert_global_scale import *
 from .flex_attention_bwd import *
 from .inductor_stride_guard import *
 from .grouped_mm_fallback_backward import *

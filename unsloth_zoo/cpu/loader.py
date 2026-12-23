@@ -622,9 +622,13 @@ def _with_extra_skip_modules(quantization_config, extra):
     return config
 
 
+_QUANTIZED_COMPANIONS = (".weight_scale_inv", ".activation_scale", ".weight_scale", ".weight_zero_point",
+                         ".weight_global_scale", ".weight_shape")
+
+
 def _is_fp8_dequantize(op):
-    # By type name: transformers.integrations.finegrained_fp8.Fp8Dequantize, without importing that module.
-    return type(op).__name__ == "Fp8Dequantize"
+    # By type name, without importing transformers' finegrained_fp8 / compressed_tensors. The latter also decodes NVFP4.
+    return type(op).__name__ in ("Fp8Dequantize", "CompressedTensorsDequantize", "DecompressExperts")
 
 
 def _has_fp8_dequantize_conversion(model):
@@ -652,8 +656,8 @@ def _drop_fp8_dequantize_conversions(model):
         return tuple(_strip(p) for p in getattr(conversion, "_original_target_patterns", None) or [])
 
     def _sources(patterns):
-        patterns = [_strip(p) for p in patterns or []]
-        return tuple(sorted(p for p in patterns if not p.endswith((".weight_scale_inv", ".activation_scale"))))
+        patterns = {re.sub(r"\.weight_packed$", ".weight", _strip(p)) for p in patterns or []}
+        return tuple(sorted(p for p in patterns if not p.endswith(_QUANTIZED_COMPANIONS)))
 
     def _source_forms(conversion):
         return {
@@ -729,8 +733,8 @@ def _drop_fp8_dequantize_conversions(model):
 
 def _drop_reverse_fp8_conversions(model):
     """Drop kept Fp8Dequantize conversions, which a merged save reverses into FP8 bytes without FP8 metadata."""
-    if not _has_fp8_dequantize_conversion(model):
-        return 0
+    if _is_compressed_tensors(model) or not _has_fp8_dequantize_conversion(model):
+        return 0  # an INT4 / INT8 model stays quantized
     try:
         return _drop_fp8_dequantize_conversions(model)
     except Exception as error:
@@ -1642,6 +1646,7 @@ class FastCPUModel:
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         if modelopt is not None:
             drop_modelopt_quantization_config(model)
+        _dequantize_compressed_linears(model)
         _drop_reverse_fp8_conversions(model)
         model._unsloth_cpu_checkpoint_dtype = _stored_checkpoint_dtype(model_name, token = token, revision = revision,
                                                                        **probe_kwargs)
@@ -3305,6 +3310,93 @@ def _dequantize_fp8_tables(model):
     return swapped
 
 
+def _is_compressed_tensors(model):
+    quant = getattr(getattr(model, "config", None), "quantization_config", None)
+    method = quant.get("quant_method") if isinstance(quant, dict) else getattr(quant, "quant_method", None)
+    return str(getattr(method, "value", method)).lower() == "compressed-tensors"
+
+
+def _check_experts_were_decoded(model, quant):
+    """Fused experts are decoded by transformers' load conversions. A version that cannot do it leaves random or unscaled
+    experts, without an error."""
+    params = [name for name, _ in model.named_parameters()]
+    linear = torch.nn.Linear(1, 1, device = "meta")
+    for conversion in getattr(model, "_weight_conversions", None) or ():
+        sources, targets = ([p.rstrip("$") for p in getattr(conversion, f"_original_{side}_patterns", None)
+                             or getattr(conversion, f"{side}_patterns", None) or ()] for side in ("source", "target"))
+        target = next(iter(targets), "")
+        source = next((p for p in sources if ".experts.*." in p and ".weight" in p), None)
+        param = next((name for name in params if target and name.endswith(target)), None)
+        if source is None or param is None:
+            continue
+        from compressed_tensors.utils.match import is_match
+
+        expert = param[: -len(target)] + source.rpartition(".weight")[0].replace("*", "0")
+        scheme = next((group["weights"] for group in (quant.get("config_groups") or {}).values() if group.get("weights")
+                       and is_match(expert, linear, group["targets"], quant.get("ignore") or ())), None)
+        stored = ".weight" if scheme is None or scheme["num_bits"] == 8 else ".weight_packed"
+        decodes = scheme is None or any(_is_fp8_dequantize(op) for op in getattr(conversion, "operations", None) or ())
+        if not decodes or not any(p.endswith(stored) for p in sources):
+            import transformers
+
+            raise RuntimeError(
+                f"Unsloth: transformers {transformers.__version__} cannot load the experts of this FP8 / NVFP4 model, so "
+                "the model would be wrong. Update transformers, or load a 16-bit version of this model."
+            )
+
+
+def _dequantize_compressed_linears(model):
+    """Decode the FP8 / NVFP4 layers of a compressed-tensors model to its own dtype and make it a plain model.
+    compressed-tensors itself decodes them in the first forward, so this takes no more memory. PEFT, full finetuning and
+    merged saves need plain weights. False, and nothing changed, for another method or format."""
+    from unsloth_zoo.saving_utils import _FP8_WEIGHT_DTYPES, _fp8_block_size_of, _fp8_dequantize_weight, _nvfp4_dequantize
+
+    if not _is_compressed_tensors(model):
+        return False
+    layers = [(name, module) for name, module in model.named_modules()
+              if getattr(module, "weight_scale", None) is not None]
+    for _, module in layers:
+        packed = getattr(module, "weight_packed", None)
+        if not isinstance(module, torch.nn.Linear) or (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
+                else packed.dtype != torch.uint8 or module.weight_scale.dtype != torch.float8_e4m3fn):
+            return False
+
+    dtype, quant = _model_dtype(model), model.config.quantization_config
+    quant = quant if isinstance(quant, dict) else quant.to_dict()
+    schemes = [group.get("weights") or {} for group in (quant.get("config_groups") or {}).values()]
+    if not layers and not any(scheme.get("type") == "float" for scheme in schemes):
+        return False  # only INT4 / INT8 experts
+    _check_experts_were_decoded(model, quant)
+
+    class _Tensors(dict):
+        get_tensor = dict.__getitem__
+
+    block_size = _fp8_block_size_of(quant)
+    while layers:  # popped, so each layer is freed once decoded
+        name, module = layers.pop()
+        scale = module.weight_scale.detach()
+        if getattr(module, "weight_packed", None) is not None:
+            weight = _nvfp4_dequantize(module.weight_packed, scale, getattr(module, "weight_global_scale", None))
+        else:
+            tensors = _Tensors({"weight": module.weight.detach(),
+                                "weight.weight_scale": scale.float() if scale.is_floating_point() else scale})
+            weight, _ = _fp8_dequantize_weight(tensors, tensors, "weight", block_size)
+        layer = torch.nn.Linear(weight.shape[1], weight.shape[0], bias = module.bias is not None, device = "meta")
+        layer.weight = torch.nn.Parameter(weight.detach().to(dtype))
+        layer.bias = module.bias
+        layer.train(module.training)
+        model.set_submodule(name, layer)
+    hook = vars(model).pop("ct_decompress_hook", None)
+    if hook is not None:
+        hook.remove()
+    model.hf_quantizer = None
+    for config in (model.config, getattr(model.config, "text_config", None)):
+        for name in ("quantization_config", "_pre_quantization_dtype"):
+            if config is not None:
+                vars(config).pop(name, None)
+    return True
+
+
 def _split_saved_vocab(model):
     config = getattr(model, "config", None)
     if not getattr(config, "tie_word_embeddings", False) or hasattr(config, "text_config"):
@@ -4059,11 +4151,14 @@ _STALE_SHARD = re.compile(r"model-\d{5}-of-\d{5}\.safetensors")
 def _remove_stale_weights(save_directory, names):
     """Re-exporting into the same folder: drop an earlier export's weights that are not part of this one, as
     save_pretrained does, so a different shard count leaves no obsolete shards (or a single file / index that
-    transformers would load instead). Only model.safetensors, model-NNNNN-of-NNNNN.safetensors and the index; other
-    files (adapters, tokenizer, other names) are never touched. Rank 0 only."""
+    transformers would load instead). Only model.safetensors, model-NNNNN-of-NNNNN.safetensors, the index and
+    hf_quant_config.json; other files (adapters, tokenizer, other names) are never touched. Rank 0 only."""
     if os.environ.get("RANK", "0").strip() not in ("", "0"):
         return
     keep = set(names)
+    # An earlier quantized export's: it would make the merged weights load as FP8 / NVFP4.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(os.path.join(save_directory, "hf_quant_config.json"))
     if len(names) > 1:
         keep.add("model.safetensors.index.json")
     for filename in os.listdir(save_directory):
