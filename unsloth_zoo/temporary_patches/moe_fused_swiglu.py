@@ -40,6 +40,7 @@ import warnings
 
 import torch
 import torch.nn.functional as F
+from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
@@ -99,7 +100,7 @@ def fused_swiglu_supported(gate_up: torch.Tensor) -> bool:
         and not _STATE["failed"]
         and (_STATE["compiled"] or not torch.compiler.is_compiling())
         and gate_up.is_cuda
-        and (torch.compiler.is_compiling() or type(gate_up) is torch.Tensor)  # no DTensor / subclasses
+        and (torch.compiler.is_compiling() or type(gate_up) is torch.Tensor and not is_cpp_fake_tensor(gate_up))
         and not is_rocm_torch(torch)
         and gate_up.dtype in _DTYPES
         and (gate_up.dtype != torch.bfloat16 or _bf16_capable(gate_up))
@@ -567,7 +568,7 @@ def torch_mode_active() -> bool:
     # torch.device): they see neither the raw Triton write nor its fp32 math.
     pre_dispatch = getattr(torch._ops, "_len_torch_dispatch_stack_pre_dispatch", None)
     return (
-        torch._C._len_torch_dispatch_stack() > 0
+        dispatch_modes_active() > 0
         or torch._C._len_torch_function_stack() > 0
         or (pre_dispatch is not None and pre_dispatch() > 0)
     )

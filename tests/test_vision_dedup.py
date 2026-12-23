@@ -221,6 +221,59 @@ def test_wrapper_keeps_signature_and_generate_runs(key, monkeypatch):
     assert out.shape[1] == inputs["input_ids"].shape[1] + 2
 
 
+def _tiny_config_default_model(key):
+    text = dict(vocab_size = 64, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1,
+                num_attention_heads = 2, num_key_value_heads = 2, head_dim = 8)
+    vision = dict(hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
+                  image_size = 16, patch_size = 4)
+    if key == "ministral3":
+        from transformers import Mistral3Config, Mistral3ForConditionalGeneration
+        return Mistral3ForConditionalGeneration(Mistral3Config(
+            text_config = dict(text, model_type = "mistral"), image_token_index = 5, spatial_merge_size = 2,
+            vision_config = dict(vision, model_type = "pixtral", head_dim = 8)))
+    from transformers import LlavaConfig, LlavaForConditionalGeneration
+    return LlavaForConditionalGeneration(LlavaConfig(
+        text_config = dict(text, model_type = "llama"), image_token_index = 5, vision_feature_layer = -1,
+        vision_config = dict(vision, model_type = "clip_vision_model", projection_dim = 16)))
+
+
+@pytest.mark.parametrize("key", ["ministral3", "llava"])
+def test_vision_feature_layer_from_the_config(key, monkeypatch):
+    """transformers fills vision_feature_layer by keyword for these: sharing an image raised "multiple values"."""
+    torch.manual_seed(0)
+    model = _tiny_config_default_model(key).eval()
+    pixels = torch.randn(3, 3, 16, 16)[[0, 1, 0, 2, 1]]
+    if key == "ministral3":  # one packed sequence of images with different sizes
+        sizes = torch.tensor([[16, 16], [16, 8], [16, 16], [8, 16], [16, 8]])
+        for row, (h, w) in zip(pixels, sizes.tolist()):
+            row[:, h:], row[:, :, w:] = 0, 0
+        tokens, extra = (sizes // 8).prod(-1).tolist(), {"image_sizes": sizes}
+    else:
+        tokens, extra = [16] * 5, {}
+    ids = torch.tensor([[1] + [5] * t + [8 + i] * (17 - t) for i, t in enumerate(tokens)])
+    batch = dict(input_ids = ids, attention_mask = torch.ones_like(ids), pixel_values = pixels, **extra)
+
+    def run():
+        model.zero_grad(set_to_none = True)
+        logits = model(**batch).logits
+        logits.square().sum().backward()
+        return logits.detach(), {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+
+    plain, plain_grads = run()
+    assert any("vision_tower" in name for name in plain_grads)
+    assert vision_dedup.install_image_dedup(model) == 1
+    before = dict(vision_dedup.DEDUP_STATS)
+    for _ in range(2):  # the first shared call is also the self-check
+        shared, shared_grads = run()
+        torch.testing.assert_close(shared, plain, atol = 1e-5, rtol = 1e-5)
+        assert shared_grads.keys() == plain_grads.keys()
+        for name, grad in plain_grads.items():
+            torch.testing.assert_close(shared_grads[name], grad, atol = 1e-4, rtol = 1e-4, msg = name)
+    assert vision_dedup.DEDUP_STATS["fallbacks"] == before["fallbacks"]
+    assert vision_dedup.DEDUP_STATS["deduped_calls"] == before["deduped_calls"] + 2
+    assert vision_dedup.DEDUP_STATS["images_encoded"] == before["images_encoded"] + 6
+
+
 def test_kill_switch_skips_install(monkeypatch):
     monkeypatch.setenv("UNSLOTH_GRPO_IMAGE_DEDUP", "0")
     _, model = _load("qwen2_5_vl")

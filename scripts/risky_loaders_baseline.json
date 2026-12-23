@@ -463,6 +463,14 @@
       "reason": "Imports the fixed transformers modeling modules for qwen3_5, qwen3_5_moe and qwen3_next (names built from a constant tuple) on transformers < 5.15."
     },
     {
+      "file": "unsloth_zoo/temporary_patches/gemma4.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "7a72c11824282b42",
+      "count": 1,
+      "reason": "Imports transformers.models.<family>.modeling_<family> for the two literal families in the loop (gemma4, gemma3n)."
+    },
+    {
       "file": "unsloth_zoo/temporary_patches/gemma4_float32.py",
       "rule": "dynamic-import",
       "sink": "import_module",

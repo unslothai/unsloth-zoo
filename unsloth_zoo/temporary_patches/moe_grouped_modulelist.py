@@ -119,6 +119,12 @@ except Exception:
     _triton_grouped_mm = _triton_grouped_mm_wanted = None
 
 try:
+    from .moe_utils import _torch_grouped_mm
+except Exception:
+    def _torch_grouped_mm(inputs, weight, offsets):
+        return torch._grouped_mm(inputs, weight, offs=offsets)
+
+try:
     from .moe_utils import _count_grouped_mm_sync
 except Exception:
     def _count_grouped_mm_sync(*args, **kwargs):
@@ -180,7 +186,7 @@ def _grouped_mm_fix(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> tor
         w = w.contiguous()
     _count_grouped_mm_sync("torch_fallback", x, w, offs.shape[0])
     try:
-        return torch._grouped_mm(x, w, offs=offs)
+        return _torch_grouped_mm(x, w, offs)
     except RuntimeError as e:
         if "strides should be multiple of 16 bytes" not in str(e):
             raise

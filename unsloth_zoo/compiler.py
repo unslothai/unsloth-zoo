@@ -2218,6 +2218,9 @@ def _verified_cache_source(function_location, expected_digest):
     return source
 
 
+_GENERATED_MODULE_COPIES = {}
+
+
 def _exec_verified_source(source, file_location, module_name):
     """Build and run a module from `source`, never reopening `file_location`.
 
@@ -2237,6 +2240,13 @@ def _exec_verified_source(source, file_location, module_name):
     except Exception:
         sys.modules.pop(module_name, None)
         raise
+    # Dynamo keeps the first module seen per __name__, so rebuilt copies get unique names; __module__ stays plain for pickling.
+    copies = _GENERATED_MODULE_COPIES.setdefault(module_name, [])
+    copies.append(new_module)
+    if len(copies) > 1:
+        for number, copy in enumerate(copies, 1):
+            copy.__name__ = f"{module_name}__r{number}"
+            sys.modules[copy.__name__] = copy
     return new_module
 pass
 
@@ -3163,6 +3173,22 @@ def fix_gemma4_forced_float32_ple_dtype(source, module = None):
 pass
 
 
+def _keep_deprecate_kwarg_decorators(definition, forward_source):
+    """Re-add `forward_source`'s `@deprecate_kwarg` lines above `definition`, else a `past_key_values=` cache is dropped."""
+    head = re.split(
+        r"^[ \t]*(?:async[ \t]+)?def\s", forward_source, maxsplit = 1, flags = re.MULTILINE
+    )[0]
+    decorators = re.findall(
+        r"^[ \t]*(@deprecate_kwarg\(.*\))[ \t]*$", head, flags = re.MULTILINE
+    )
+    indent = re.search(r"([ \t]*)def\s", definition)
+    if not decorators or indent is None:
+        return definition
+    lines = "".join(f"{indent.group(1)}{decorator}\n" for decorator in decorators)
+    return definition[: indent.start()] + lines + definition[indent.start() :]
+pass
+
+
 def _unwrap_undecorated_method(func, owner_qualname):
     """
     Recover the real, undecorated method hidden behind a decorator that returns
@@ -3514,15 +3540,16 @@ def create_standalone_class(
     source = f"{compile}\n{source}\n"
     # Use patched function name if forward was replaced by temporary patch
     forward_func_name = patched_forward_info[0] if patched_forward_info else f"{module}_forward"
+    decorated_definition = _keep_deprecate_kwarg_decorators(definition, definition_source)
     if add_loss_kwargs and patched_forward_info is None and full_class.find(definition) == -1:
         # Inherited forward (deprecated aliases): nothing to replace, so append an override.
         body_indent = re.search(r"([ \t]*)def\s", definition).group(1) + "    "
-        new_forward = definition.lstrip("\n") + "\n" + body_indent + \
+        new_forward = decorated_definition.lstrip("\n") + "\n" + body_indent + \
             f"return {forward_func_name}({parameters})\n"
         full_class = full_class.rstrip() + "\n\n" + new_forward
     else:
         left = re.match(r"[\s\n]{4,}", leftover).span()[1]
-        new_forward = definition + leftover[:left] + \
+        new_forward = decorated_definition + leftover[:left] + \
             f"return {forward_func_name}({parameters})\n"
         source_to_replace = patched_forward_info[1] if patched_forward_info else old_source
         full_class = full_class.replace(source_to_replace, new_forward)

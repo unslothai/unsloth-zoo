@@ -89,10 +89,8 @@ def _chunked_ce_forward_impl(hidden: torch.Tensor, weight: torch.Tensor, labels:
 
 
 def _native_bf16_gemm():
-    """bf16 GEMMs run in hardware (AMX / AVX512-BF16 on x86, BF16 on Arm), off Windows. Emulated bf16 GEMMs are far
-    slower than fp32 ones (EPYC 7763: 4.4 s vs 0.14 s for a 48-row head gradient). Windows keeps the fp32 path: no
-    gain measured there (EPYC 9V74)."""
-    if sys.platform == "win32":
+    """Emulated bf16 GEMMs are far slower than fp32 (EPYC 7763: 4.4 s vs 0.14 s for a 48-row head gradient)."""
+    if os.environ.get("UNSLOTH_CPU_HEAD_BF16", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
     from .runtime import cpu_bf16_supported
     return cpu_bf16_supported()
@@ -853,6 +851,22 @@ def patch_trl_fused_lm_head():
     return True
 
 
+_SDPA_THREADS = [1]  # torch.get_num_threads() breaks the graph under torch.compile: compiled layers read this copy
+
+
+def _gqa_backward_starves(key):
+    """torch's CPU attention backward splits by batch x key heads: when those are too few for the threads, repeating K/V is faster."""
+    if not (key.requires_grad and torch.is_grad_enabled()):
+        return False
+    if os.environ.get("UNSLOTH_CPU_SDPA_REPEAT_KV", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if not torch.compiler.is_compiling():
+        _SDPA_THREADS[0] = torch.get_num_threads()
+    tasks = key.shape[0] * key.shape[1]
+    # Measured: repeating loses from three tasks per four threads, and for one task, whose GEMMs are threaded instead.
+    return tasks > 1 and 2 * tasks <= _SDPA_THREADS[0]
+
+
 def patch_cpu_sdpa_gqa():
     """CPU SDPA takes enable_gqa masks (torch >= 2.5) to skip K/V repeats; CUDA rejects them."""
     try:
@@ -862,14 +876,21 @@ def patch_cpu_sdpa_gqa():
     original = getattr(sdpa_attention, "use_gqa_in_sdpa", None)
     if original is None:
         return False
+    _SDPA_THREADS[0] = torch.get_num_threads()
     if getattr(original, "_unsloth_cpu", False):
         return True
     from packaging.version import Version
-    if Version(torch.__version__.split("+")[0]) < Version("2.5.0"):
+    torch_version = Version(torch.__version__.split("+")[0])
+    if torch_version < Version("2.5.0"):
         return False
+    # Before torch 2.9 shared heads take the math kernel: repeating would round differently from the no-grad reference.
+    can_repeat = torch_version >= Version("2.9.0")
 
     @functools.wraps(original)
     def use_gqa_in_sdpa(attention_mask, key, *args, **kwargs):
+        if (can_repeat and torch.is_grad_enabled() and isinstance(key, torch.Tensor) and key.requires_grad and key.device.type == "cpu"
+                and key.dim() == 4 and os.environ.get("TRANSFORMERS_SDPA_FORCE_GQA", "0") != "1" and _gqa_backward_starves(key)):
+            return False
         if original(attention_mask, key, *args, **kwargs):
             return True
         value = args[0] if args else kwargs.get("value", key)
@@ -1364,7 +1385,9 @@ def patch_cpu_grad_total_norm():
         return True
 
     @functools.wraps(original)
-    def _get_total_norm(tensors, norm_type = 2.0, error_if_nonfinite = False, foreach = None):
+    def _get_total_norm(tensors, norm_type = 2.0, error_if_nonfinite = False, foreach = None, *args, **kwargs):
+        if args or kwargs:
+            return original(tensors, norm_type, error_if_nonfinite, foreach, *args, **kwargs)
         if isinstance(tensors, torch.Tensor):
             tensors = [tensors]
         tensors = list(tensors)

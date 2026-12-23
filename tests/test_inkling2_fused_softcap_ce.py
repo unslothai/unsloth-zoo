@@ -56,6 +56,9 @@ def test_inkling_forwards_fuse_with_the_module_softcap(entry):
     if entry is None:
         pytest.skip("transformers has no Inkling 2 (needs >= 5.23)")
     mod, cls = entry
+    # transformers 5.28: ACT2CLS["softcap"](beta = ...) replaces the model's own softcap module.
+    cap = "softcap" if any(name.endswith("Softcap") for name in vars(mod)) else "beta"
+    statement = _STATEMENT.replace(".softcap", f".{cap}")
     src = inspect.getsource(cls.forward)
     if _VOCAB_SLICE.search(src):
         # transformers 5.23 slices padded logits; fusing would softmax padding; stay unfused.
@@ -63,27 +66,27 @@ def test_inkling_forwards_fuse_with_the_module_softcap(entry):
         new, route, _ = compiler.fused_lm_head_forward(cls.__name__, cls, mod.__name__, src)
         assert route is None, route
         assert "unsloth_fused_lm_head_loss(" not in new and _VOCAB_SLICE.search(new)
-        assert _STATEMENT not in new and _MODULE_CALL in new
+        assert statement not in new and _MODULE_CALL in new
         return
     if "unsloth_fused_lm_head_loss(" in src:
         # The import hook already installed the fused forward (*ForCausalLM once unsloth_zoo is imported).
         assert forward_install.audit()["patched"][cls.__qualname__]["head_attr"] == "lm_head"
         fused = next(line for line in src.splitlines() if "unsloth_fused_lm_head_loss(" in line)
-        assert "logit_softcapping=self.logit_softcap.softcap" in fused and "vocab_size=None" in fused
-        assert _STATEMENT not in src and src.count(_MODULE_CALL) == 2
+        assert f"logit_softcapping=self.logit_softcap.{cap}" in fused and "vocab_size=None" in fused
+        assert statement not in src and src.count(_MODULE_CALL) == 2
         return
     assert "self.logit_softcap(logits)" in src   # the upstream form this handles
     inlined = inline_softcap_modules(src, cls)
-    assert _STATEMENT in inlined and "self.logit_softcap(logits)" not in inlined
+    assert statement in inlined and "self.logit_softcap(logits)" not in inlined
     new, route, _ = compiler.fused_lm_head_forward(cls.__name__, cls, mod.__name__, src)
     assert route == "ast", route
     fused = next(line for line in new.splitlines() if "unsloth_fused_lm_head_loss(" in line)
-    assert "logit_softcapping=self.logit_softcap.softcap" in fused
+    assert f"logit_softcapping=self.logit_softcap.{cap}" in fused
     # `vocab_size=logits.shape[-1]` would read logits the fused branch never binds.
     assert "vocab_size=None" in fused and "logits.shape" not in fused
     # Generation (no labels) and the custom-loss path call the softcap module as upstream does (hooks run).
-    assert _STATEMENT not in new and new.count(_MODULE_CALL) == 2
-    assert "isinstance(self.logit_softcap.softcap, (int, float))" in new
+    assert statement not in new and new.count(_MODULE_CALL) == 2
+    assert f"isinstance(self.logit_softcap.{cap}, (int, float))" in new
 
 
 class _Softcap(nn.Module):

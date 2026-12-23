@@ -1628,22 +1628,26 @@ class FastCPUModel:
             else tokenizer_kwargs
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, **adapter_kwargs, "revision": adapter_revision})
+                own_kwargs = {**own_kwargs, **adapter_kwargs, "revision": adapter_revision}
             elif adapter_name is not None and tokenizer_name != model_name:
                 # A separate tokenizer repo: the caller's revision, not the one the adapter recorded for its base.
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **{**own_kwargs, "revision": adapter_revision})
-            else:
-                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
+                own_kwargs = {**own_kwargs, "revision": adapter_revision}
+            tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
                 raise
             # An adapter saved without its tokenizer: the base model's, read from its GGUF when it has no tokenizer files.
-            base_tokenizer_kwargs = tokenizer_kwargs
+            own_kwargs = tokenizer_kwargs
             if kwargs.get("gguf_file") and "gguf_file" not in tokenizer_kwargs \
                     and not _has_tokenizer_files(model_name, revision, token, **probe_kwargs):
                 _print(f"{model_name} has no tokenizer files, so the tokenizer is read from {kwargs['gguf_file']}.")
-                base_tokenizer_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
-            tokenizer = AutoTokenizer.from_pretrained(model_name, **base_tokenizer_kwargs)
+                own_kwargs = dict(tokenizer_kwargs, gguf_file = kwargs["gguf_file"])
+            tokenizer = AutoTokenizer.from_pretrained(model_name, **own_kwargs)
+        # Transformers drops these, and the export looks tokenizer.model up again.
+        source_keys = ("revision", "cache_dir", "subfolder", "local_files_only")
+        tokenizer._unsloth_tokenizer_source_kwargs = {k: own_kwargs[k] for k in source_keys if k in own_kwargs}
+        model._unsloth_tokenizer_base_source = (
+            model_name, {k: tokenizer_kwargs[k] for k in source_keys if k in tokenizer_kwargs})
         # A saved pad past the base vocab gets its row from the resize below, so repair after it.
         if adapter_name is None and resize_model_vocab is None:
             _fix_cpu_pad_token(model, tokenizer)
@@ -1709,6 +1713,8 @@ class FastCPUModel:
         FastCPUModel._attach(model)
         if adapter_name is not None:
             from peft import PeftModel
+            from unsloth_zoo.portable_expert_adapters import patch_portable_expert_adapters
+            patch_portable_expert_adapters()
             FastCPUModel._prepare(model, use_gradient_checkpointing)
             if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
                 model.enable_input_require_grads()
@@ -1732,9 +1738,12 @@ class FastCPUModel:
                     model.resize_token_embeddings(rows)
             _fix_cpu_pad_token(model, tokenizer)
             _install_wrapped_linear_lora(model)
-            model = PeftModel.from_pretrained(
-                model, adapter_name, is_trainable = True, token = token, revision = adapter_revision, **adapter_kwargs,
-            )
+            from unsloth_zoo.peft_utils import adapter_layout_kwargs, report_unplaced_adapter_tensors
+            hub = dict(adapter_kwargs, token = token, revision = adapter_revision)
+            with report_unplaced_adapter_tensors():
+                model = PeftModel.from_pretrained(
+                    model, adapter_name, is_trainable = True, **hub, **adapter_layout_kwargs(model, adapter_name, **hub),
+                )
             _portable_wrapped_linear_targets(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
@@ -1910,7 +1919,8 @@ class FastCPUModel:
                 model, sorted(_MOE_MLP_LEAVES), None if replicated else layer_filter, layers_pattern,
                 kwargs.get("exclude_modules")))
             if default_target_names and (blockers or layer_filter is not None) and \
-                    _peft_maps_expert_targets(model) and _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
+                    _peft_maps_expert_targets(model) and not _peft_keeps_linear_targets() and \
+                    _moe_expert_target_parameters(model, sorted(_MOE_MLP_LEAVES)):
                 # PEFT would move dense gate/up/down_proj names onto the stacks too, past blockers and layer filter.
                 remapped = _peft_expert_target_mapping(model)
                 target_modules = [t for t in target_modules if t.rsplit(".", 1)[-1] not in remapped]
@@ -2012,6 +2022,8 @@ class FastCPUModel:
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
         _install_wrapped_linear_lora(model)
+        from unsloth_zoo.portable_expert_adapters import patch_portable_expert_adapters
+        patch_portable_expert_adapters()
         peft_model = get_peft_model(model, config)
         # Snapshot before the dtype casts below, as the GPU get_peft_model does.
         from .residual_lora import snapshot_residual_lora_init
@@ -2284,6 +2296,15 @@ def _peft_expert_target_mapping(model):
     kind = getattr(getattr(model, "config", None), "model_type", None)
     family = getattr(conversion, "_MODEL_TO_CONVERSION_PATTERN", {}).get(kind)
     return getattr(conversion, "_MOE_TARGET_MODULE_MAPPING", {}).get(family, {})
+
+
+def _peft_keeps_linear_targets():
+    try:
+        from peft.utils import transformers_weight_conversion as conversion
+    except ImportError:
+        return False
+    convert = getattr(conversion, "convert_peft_config_for_transformers", None)
+    return getattr(convert, "_unsloth_keeps_linear_targets", False)
 
 
 def _peft_maps_expert_targets(model):
@@ -2666,9 +2687,9 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             for key in ("num_labels", "id2label", "label2id", "problem_type"):
                 if key in kwargs:
                     setattr(kwargs["config"], key, kwargs.pop(key))
-        return AutoModelForSequenceClassification.from_pretrained(model_name, **load_kwargs, **kwargs)
+        return _load_with_its_weights(AutoModelForSequenceClassification, model_name, **load_kwargs, **kwargs)
     try:
-        return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, **kwargs)
+        return _load_with_its_weights(AutoModelForCausalLM, model_name, **load_kwargs, **kwargs)
     except ValueError as error:
         from transformers import PretrainedConfig
         passed = kwargs.get("config")
@@ -2697,6 +2718,7 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
         model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
                                                            output_loading_info = True, **kwargs)
         if not _text_weights_under_language_model(info):
+            _refuse_missing_weights(model, info, model_name)
             return model
         # Llava-style checkpoints nest text weights under language_model; unmapped, they would load random.
         legacy = any(key.startswith("language_model.") for key in info["unexpected_keys"])
@@ -2723,13 +2745,55 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             else:
                 with torch.no_grad():
                     head.weight.copy_(weight)
+        _refuse_missing_weights(model, info, model_name)
         return model
+
+
+def _load_with_its_weights(auto_class, model_name, **kwargs):
+    if kwargs.get("output_loading_info"):
+        return auto_class.from_pretrained(model_name, **kwargs)
+    loaded = None
+    try:
+        loaded = auto_class.from_pretrained(model_name, **{**kwargs, "output_loading_info": True})
+    except (AttributeError, TypeError):
+        if not kwargs.get("trust_remote_code"):
+            raise
+    if loaded is None:  # remote code whose own from_pretrained breaks on a (model, info) pair
+        return auto_class.from_pretrained(model_name, **kwargs)
+    if not isinstance(loaded, tuple):
+        return loaded
+    _refuse_missing_weights(*loaded, model_name)
+    return loaded[0]
+
+
+def _refuse_missing_weights(model, info, model_name):
+    quantized = getattr(getattr(model, "config", None), "quantization_config", None)
+    method = quantized.get("quant_method") if isinstance(quantized, dict) else getattr(quantized, "quant_method", None)
+    if quantized is not None and getattr(method, "value", method) != "bitsandbytes":
+        return  # packed formats store other tensors than the parameters they fill
+    missing = set(info.get("missing_keys") or ())
+    parameters = dict(model.named_parameters(remove_duplicate = False)) if missing else {}
+    found = {id(parameter) for name, parameter in parameters.items() if name not in missing}
+    prefix = getattr(model, "base_model_prefix", "") + "."
+    lost = [name for name in parameters
+            if name in missing and name.startswith(prefix) and id(parameters[name]) not in found
+            and "pooler" not in name.split(".")]  # masked LM checkpoints have none
+    if not lost:
+        return
+    unused = sorted(info.get("unexpected_keys") or ())
+    raise ValueError(
+        f"Unsloth: {model_name} was not loaded: {len(lost)} of the {type(model).__name__} weights are not in the "
+        f"checkpoint and would be random, for example {lost[0]}."
+        + (f" The checkpoint has {len(unused)} tensors the model does not use, for example {unused[0]}."
+           if unused else "")
+    )
 
 
 # Order matters: transformers 4.x takes the first match, so lm_head precedes the language_model prefixes.
 _TEXT_KEY_MAPPING = {
     r"^language_model\.lm_head\.": "lm_head.",
     r"^model\.language_model\.": "model.",
+    r"^model\.text_model\.": "model.",
     r"^language_model\.model\.": "model.",
 }
 
@@ -2741,7 +2805,7 @@ def _text_weights_under_language_model(info):
             candidates = ("language_model." + key,)
         elif key.startswith("model."):
             rest = key[len("model."):]
-            candidates = ("language_model.model." + rest, "model.language_model." + rest)
+            candidates = ("language_model.model." + rest, "model.language_model." + rest, "model.text_model." + rest)
         else:
             continue
         if any(candidate in unexpected for candidate in candidates):
@@ -3235,7 +3299,8 @@ def _split_saved_vocab(model):
             if module.disable_adapters or len(active) != 1 or active[0] not in module.modules_to_save:
                 return False
             original, module = module.original_module, module.modules_to_save[active[0]]
-        if type(original) is not kind or type(module) is not kind or module.weight.shape != original.weight.shape:
+        plain = _is_word_table(module, original) if kind is torch.nn.Embedding else type(module) is kind
+        if not plain or type(original) is not type(module) or module.weight.shape != original.weight.shape:
             return False
         originals.append(original.weight)
         weights.append(module.weight)
@@ -3329,6 +3394,17 @@ class _TokenTableSource:
                 block = block.index_copy(0, indices[use] - start, self.rows.detach()[use].to(block))
             f.write(memoryview(block.to(dtype).contiguous().view(torch.uint8).numpy()))
         return True
+
+
+def _is_word_table(table, original):
+    """nn.Embedding, or the scaled one of Gemma and others: it saves the raw weight, the config gives the scale back."""
+    kind = type(table)
+    if kind is torch.nn.Embedding:
+        return True
+    return (kind is type(original) and issubclass(kind, torch.nn.Embedding) and not table._modules
+            and kind.__module__.startswith("transformers.models.") and kind.__name__.endswith("ScaledWordEmbedding")
+            and table.weight.shape == original.weight.shape
+            and torch.equal(*(torch.as_tensor(getattr(m, "embed_scale", 1.0)) for m in (table, original))))
 
 
 def _cpu_saved_classifier_fields(table, original):
@@ -3450,7 +3526,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
             if len(active) != 1 or active[0] not in layer.trainable_tokens_delta:
                 return None
             table = layer.base_layer
-            if not ((module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)
+            if not ((module is hf.get_input_embeddings() and _is_word_table(table, table))
                     or (module is hf.get_output_embeddings() and type(table) is torch.nn.Linear and table.bias is None)):
                 return None
             weight, rows = table.weight, layer.trainable_tokens_delta[active[0]]
@@ -3499,7 +3575,7 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
                           and (table.bias is None) == (module.original_module.bias is None))
             nested = _cpu_saved_classifier_fields(table, original) if score_head and not head else ()
             if not (norm or layer_norm or head or projection or nested
-                    or (module is hf.get_input_embeddings() and type(table) is torch.nn.Embedding)):
+                    or (module is hf.get_input_embeddings() and _is_word_table(table, original))):
                 return None
             if projection or nested:
                 projection_storage.update(p.untyped_storage().data_ptr() for m in (original, table) for p in m.parameters())
@@ -4222,6 +4298,26 @@ def _move_aside_lora_adapter(save_directory):
     return target
 
 
+@contextlib.contextmanager
+def _left_padding_side(tokenizer, model):
+    """A saved tokenizer pads left for batched generate(), as the GPU save writes it; training keeps its side."""
+    source = getattr(tokenizer, "tokenizer", tokenizer)
+    # BERT classifiers pool the first token and BART positions are absolute: left pads would change their outputs.
+    can_generate = getattr(model, "can_generate", None)
+    # Repo-code models may define generate() without GenerationMixin; PeftModel always has one, so look at the wrapped model.
+    inner = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if (callable(can_generate) and not can_generate() and not hasattr(type(inner), "generate")) or \
+            getattr(getattr(model, "config", None), "is_encoder_decoder", False) or \
+            getattr(source, "_unsloth_keep_padding_side", False) or not hasattr(source, "padding_side"):
+        yield
+        return
+    padding_side, source.padding_side = source.padding_side, "left"
+    try:
+        yield
+    finally:
+        source.padding_side = padding_side
+
+
 def save_pretrained_merged(self, save_directory, tokenizer = None, save_method = "merged_16bit", **kwargs):
     """UNSLOTH_QLORA_MERGE_BASE=dequant merges into the dequantized 4-bit weights; may differ from the 16-bit original."""
     _check_save_method(save_method)
@@ -4240,7 +4336,10 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         # Runs after the merged write, so a failed save keeps the adapter in place.
         _move_aside_lora_adapter(save_directory)
     if tokenizer is not None:
-        tokenizer.save_pretrained(save_directory)
+        with _left_padding_side(tokenizer, self):
+            tokenizer.save_pretrained(save_directory)
+        preserve_sentencepiece_tokenizer_assets(tokenizer, save_directory, token = kwargs.get("token"),
+                                                base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     return save_directory
 
 
@@ -4279,13 +4378,15 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
         if hub.get("create_pr") and pr_revision:
             # Add the tokenizer to the model's PR instead of opening a second, model-less one.
             hub = {**hub, "create_pr": False, "revision": pr_revision}
-        tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
+        with _left_padding_side(tokenizer, self):
+            tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
     return repo_id
 
 
 # Shared with the MLX GGUF export (one guard for both converter paths).
 from unsloth_zoo.llama_cpp import loaded_remote_code as _loaded_remote_code  # noqa: E402
 from unsloth_zoo.llama_cpp import converter_remote_code_guard as _converter_remote_code  # noqa: E402
+from unsloth_zoo.llama_cpp import preserve_sentencepiece_tokenizer_assets  # noqa: E402
 
 
 def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_method = "q8_0", imatrix_file = None, **kwargs):
@@ -4323,13 +4424,13 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
     imatrix_dir = tempfile.mkdtemp(prefix = "unsloth_imatrix_") if imatrix_file else None
     try:
         imatrix = resolve_imatrix_file(imatrix_file, imatrix_dir, imatrix_repo_candidates(names), kwargs.get("token"))
-        return _save_gguf(self, save_directory, tokenizer, methods, imatrix)
+        return _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = kwargs.get("token"))
     finally:
         if imatrix_dir is not None:
             shutil.rmtree(imatrix_dir, ignore_errors = True)
 
 
-def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
+def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
@@ -4337,7 +4438,10 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix):
     unrounded = [m for m in methods if m in ("f32", "f16")]
     _save_merged(self, merged_directory, "merged_float32")
     if tokenizer is not None:
-        tokenizer.save_pretrained(merged_directory)
+        with _left_padding_side(tokenizer, self):
+            tokenizer.save_pretrained(merged_directory)
+        preserve_sentencepiece_tokenizer_assets(tokenizer, merged_directory, token = token,
+                                                base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     quantizer, converter = install_llama_cpp(print_output = False)
     base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
     direct = {"bf16", "f16", "q8_0", "f32"}

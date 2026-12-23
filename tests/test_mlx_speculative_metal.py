@@ -4406,7 +4406,7 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     import mlx.nn as nn
     from mlx.utils import tree_flatten
     from mlx_vlm.speculative.drafters import qwen4_exp_mtp
-    from unsloth_zoo.mlx.speculative import native_mtp_drafter
+    from unsloth_zoo.mlx.speculative import DraftController, SpeculativeEngine, companion_drafter, native_mtp_drafter
     default = {"group_size": 64, "bits": 4, "mode": "affine"}
     wide = {"fc_hidden": {**default, "bits": 8}, "layers.0.self_attn.q_proj": {**default, "bits": 8},
             "layers.0.mlp.shared_expert.down_proj": {**default, "bits": 8, "group_size": 128}}
@@ -4423,6 +4423,12 @@ def test_a_head_whose_overrides_name_its_checkpoint_paths_is_built_at_its_stored
     assert [(module.bits, module.group_size) for module in modules] == [(4, 64), (8, 64), (8, 64), (4, 64), (8, 128), (4, 64)]
     assert built.keys() == {key.removeprefix("mtp.") for key in tensors}
     assert all(mx.array_equal(built[key.removeprefix("mtp.")], value) for key, value in tensors.items())
+    companion = companion_drafter(tmp_path, qwen4[0])
+    for head, builtin in ((drafter, True), (companion, False)):
+        controller = DraftController(max_depth = 2)
+        SpeculativeEngine(qwen4[0], controller, head)
+        assert controller.reply_local_doubt is builtin
+        assert (controller._mtp_costs is not None) is builtin
 
 
 
