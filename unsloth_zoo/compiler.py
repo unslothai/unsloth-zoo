@@ -2218,7 +2218,6 @@ def _verified_cache_source(function_location, expected_digest):
     return source
 
 
-# Every copy of each generated module this process ran.
 _GENERATED_MODULE_COPIES = {}
 
 
@@ -2241,8 +2240,7 @@ def _exec_verified_source(source, file_location, module_name):
     except Exception:
         sys.modules.pop(module_name, None)
         raise
-    # Dynamo keeps the first module it sees under a __name__, so once a module is built again (another
-    # UNSLOTH_FORCE_FLOAT32) every copy gets its own; __module__ stays plain, so pickling is unchanged.
+    # Dynamo keeps the first module seen per __name__, so rebuilt copies get unique names; __module__ stays plain for pickling.
     copies = _GENERATED_MODULE_COPIES.setdefault(module_name, [])
     copies.append(new_module)
     if len(copies) > 1:
