@@ -3750,7 +3750,7 @@ def _gdn_arrays_cache_ok(cache):
     vlm_cache = _loaded_module("mlx_vlm.models.cache")
     lm_cache = _loaded_module("mlx_lm.models.cache")
     allowed = tuple(c for c in (getattr(vlm_cache, "ArraysCache", None), getattr(lm_cache, "ArraysCache", None)) if c is not None)
-    return (type(cache) in allowed and len(getattr(cache, "cache", ())) == 2
+    return (type(cache) in allowed and len(getattr(cache, "cache", ())) >= 2   # a PLE layer keeps its n-grams past these two
             and not getattr(cache, "is_speculating", False)
             and getattr(cache, "lengths", None) is None and getattr(cache, "left_padding", None) is None)
 

@@ -2142,7 +2142,7 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
     mask = mx.ones((1, 40), dtype = mx.bool_)
 
     def run_seq(use_scope):
-        c1, c2 = ArraysCache(2), ArraysCache(2)
+        c1, c2 = ArraysCache(2), ArraysCache(4)   # a PLE layer's cache has two more slots
         c_pad = ArraysCache(2, left_padding = [1])
         with decode.inference_scopes(gdn, ("speculative",)) if use_scope else contextlib.nullcontext():
             if use_scope:
@@ -2155,8 +2155,8 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
             ys = gdn(xs, cache = c1)
             ym = gdn(x0, mask = mask)
             ypad = gdn(x0, cache = c_pad)
-            mx.eval(y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state)
-        return y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state
+            mx.eval(y0, y1, y2, ys, ym, ypad, c1.state, c2.state[:2], c_pad.state)
+        return y0, y1, y2, ys, ym, ypad, c1.state, c2.state[:2], c_pad.state
 
     expected = run_seq(False)
     prework_k, norm_k = decode._gdn_prefill_kernels()
