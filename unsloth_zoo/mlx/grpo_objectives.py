@@ -61,7 +61,7 @@ def rollout_mismatch_sums(
     """CUDA Unsloth's grpo_rollout_mismatch_stats and grpo_rollout_bucket_stats (of buckets, else old and sampling) as
     float32 sums without the max / min fields, then 1; chi2 is centred (expm1) and the weights' second moment kept raw
     and about 1, for float32. logps=False takes a log ratio and zeros (no ppl fields); scored narrows the bucket and
-    entropy tokens. Exponents stop at 88, float32's exp range (CUDA's 670 is float64's)."""
+    entropy tokens. Exponents stop at 80, so float32 sums of thousands stay finite (CUDA's 670 is float64's)."""
     zero, keep = _scalar(0.0), (mask > 0) & ~mx.isnan(old - sampling)
     maskd = keep.astype(mx.float32)
     log_ratio = mx.clip(mx.where(keep, old - sampling, zero), -670.0, 670.0)
@@ -72,7 +72,7 @@ def rollout_mismatch_sums(
     row_log_ratio = log_ratio.sum(-1)
     chi2 = lambda x: mx.expm1(2.0 * mx.clip(x, -20.0, 20.0))  # noqa: E731
     sums = [
-        maskd.sum(), -log_ratio.sum(), (mx.where(keep, mx.expm1(mx.minimum(log_ratio, 88.0)) - log_ratio, zero)).sum(),
+        maskd.sum(), -log_ratio.sum(), (mx.where(keep, mx.expm1(mx.minimum(log_ratio, 80.0)) - log_ratio, zero)).sum(),
         w.sum(), (w * w).sum(), mx.where(keep, (w - 1) ** 2, zero).sum(), rejected.sum(), rows.sum(),
         ((rejected.sum(-1) > 0) * rows).sum(), mx.where(keep, chi2(log_ratio), zero).sum(),
         (chi2(row_log_ratio) * rows).sum(), (chi2(row_log_ratio / per_row) * rows).sum(),
@@ -80,8 +80,8 @@ def rollout_mismatch_sums(
     if logps:
         train, rollout = (mx.where(keep, mx.clip(x, -670.0, 670.0), zero).sum(-1) / per_row for x in (old, sampling))
         diff = rollout - train
-        sums += [rows.sum(), *((f(x) * rows).sum() for x in (train, rollout) for f in (lambda x: mx.exp(mx.minimum(-x, 88.0)), lambda x: -x)),  # noqa: E501
-                 (diff * rows).sum(), (mx.abs(diff) * rows).sum(), (mx.exp(mx.minimum(diff, 88.0)) * rows).sum()]
+        sums += [rows.sum(), *((f(x) * rows).sum() for x in (train, rollout) for f in (lambda x: mx.exp(mx.minimum(-x, 80.0)), lambda x: -x)),  # noqa: E501
+                 (diff * rows).sum(), (mx.abs(diff) * rows).sum(), (mx.exp(mx.minimum(diff, 80.0)) * rows).sum()]
     else:
         sums += [zero] * 8
     if clip_max is not None and clip_max > 0:
@@ -108,13 +108,52 @@ def rollout_mismatch_sums(
     return mx.stop_gradient(mx.stack([mx.array(x).astype(mx.float32) for x in sums]))
 
 
+def rollout_ratio_sums(old, sampling, mask, weights, by_row=False):
+    """TRL's sampling_logp_difference mean and max and importance_sampling_ratio min, mean and max of one micro-step, as
+    CUDA Unsloth averages them over micro-steps, then 1; by_row takes one ratio per completion."""
+    keep, zero, tokens = mask > 0, _scalar(0.0), mx.maximum(mask.sum(), _scalar(1.0))
+    gap = mx.abs(old - sampling)
+    gap = mx.where(keep & ~mx.isnan(gap), gap, zero)
+    w = mx.where(keep, mx.broadcast_to(weights, mask.shape), zero)
+    if by_row:  # a row without tokens reads 1, as TRL's
+        counts = mask.sum(-1)
+        w = mx.where(counts > 0, w.sum(-1) / mx.maximum(counts, _scalar(1.0)), _scalar(1.0))
+        low, mean = w.min(), w.mean()
+    else:
+        low, mean = mx.where(mask.sum() > 0, mx.where(keep, w, _scalar(math.inf)).min(), zero), w.sum() / tokens
+    return mx.stop_gradient(mx.stack([gap.sum() / tokens, gap.max(), low, mean, w.max(), _scalar(1.0)]))
+
+
+def rollout_extremes(old, sampling, mask, weights, logps=True):
+    """grpo_rollout_mismatch_stats' fields that pool by max: k3, the weight and its negative, a row's mean log-prob gap
+    (without logps, -inf) and its negative; -inf where no token is scored."""
+    keep, none = (mask > 0) & ~mx.isnan(old - sampling), _scalar(-math.inf)
+    log_ratio = mx.clip(mx.where(keep, old - sampling, _scalar(0.0)), -670.0, 670.0)
+    w = mx.broadcast_to(weights, mask.shape)
+    counts = keep.astype(mx.float32).sum(-1)
+    mean = lambda x: mx.where(keep, mx.clip(x, -670.0, 670.0), _scalar(0.0)).sum(-1) / mx.maximum(counts, _scalar(1.0))  # noqa: E731
+    rows, gap = (counts > 0) & logps, mean(sampling) - mean(old)
+    return mx.stop_gradient(mx.stack([
+        (mx.expm1(mx.minimum(log_ratio, 80.0)) - log_ratio).max(),
+        *(mx.where(keep, x, none).max() for x in (w, -w)), *(mx.where(rows, x, none).max() for x in (gap, -gap)),
+    ]).astype(mx.float32))
+
+
 ROLLOUT_MISMATCH_SUMS = 35
+ROLLOUT_RATIO_SUMS = 6
+ROLLOUT_EXTREMES = 5
 _ROLLOUT_BUCKETS = ("p_gt_0.9", "p_0.1_0.9", "p_lt_0.1")
 
 
-def rollout_mismatch_metrics(sums):
-    """CUDA Unsloth's grpo_rollout_mismatch_metrics and grpo_rollout_bucket_metrics from pooled sums; none when no
-    micro-step had inputs."""
+def rollout_ratio_metrics(sums):
+    names = ("sampling_logp_difference/mean", "sampling_logp_difference/max", "importance_sampling_ratio/min",
+             "importance_sampling_ratio/mean", "importance_sampling_ratio/max")
+    return {f"sampling/{name}": float(x) / float(sums[5]) for name, x in zip(names, sums)} if sums[5] > 0 else {}
+
+
+def rollout_mismatch_metrics(sums, extremes):
+    """CUDA Unsloth's grpo_rollout_mismatch_metrics and grpo_rollout_bucket_metrics from pooled sums and rollout_extremes;
+    none when no micro-step had inputs."""
     s = [float(x) for x in sums]
     n, k1, k3, w1, w2, c2, rejected, rows, rejected_rows = s[:9]
     if s[34] <= 0:
@@ -124,6 +163,7 @@ def rollout_mismatch_metrics(sums):
         "sampling/importance_sampling_ess": w1 * w1 / (n * w2) if n > 0 and w2 > 0 else 0.0,
         "sampling/importance_sampling_rejected_frac": rejected / max(n, 1.0),
         "sampling/importance_sampling_rejected_seq_frac": rejected_rows / max(rows, 1.0),
+        "sampling/rollout_kl_k3/max": float(extremes[0]),
     }
     if n > 0:
         # The second moment nearer the weights; pooled float32 sums still blur a spread under ~1e-3 of the mean.
@@ -133,6 +173,8 @@ def rollout_mismatch_metrics(sums):
             "sampling/rollout_chi2_token": s[9] / n, "sampling/importance_sampling_weight/mean": mean,
             "sampling/importance_sampling_weight/std": math.sqrt(max(variance, 0.0)) if n > 1 else 0.0,
             "sampling/rollout_logprobs_mismatch_count": s[23],
+            "sampling/importance_sampling_weight/max": float(extremes[1]),
+            "sampling/importance_sampling_weight/min": -float(extremes[2]),
         })
     if rows > 0:
         metrics["sampling/rollout_chi2_seq"], metrics["sampling/rollout_chi2_seq_geometric"] = s[10] / rows, s[11] / rows
@@ -140,6 +182,7 @@ def rollout_mismatch_metrics(sums):
         names = ("training_ppl", "training_log_ppl", "rollout_ppl", "rollout_log_ppl", "log_ppl_diff/mean",
                  "log_ppl_diff/abs_mean", "ppl_ratio")
         metrics.update({f"sampling/{name}": value / s[12] for name, value in zip(names, s[13:20])})
+        metrics["sampling/log_ppl_diff/max"], metrics["sampling/log_ppl_diff/min"] = float(extremes[3]), -float(extremes[4])
     if s[22] > 0:
         metrics["sampling/importance_sampling_ratio_fraction_high"] = s[20] / s[22]
         metrics["sampling/importance_sampling_ratio_fraction_low"] = s[21] / s[22]

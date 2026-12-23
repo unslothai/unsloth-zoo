@@ -2725,6 +2725,23 @@ def _preference_report(loss_fn, summed):
     )
 
 
+def _empty_preference_stats(loss_fn, leading=()):
+    """No batch's stats after leading: zeros, and -inf where the loss's trailing fields pool by max."""
+    stats = [0.0] * getattr(loss_fn, "_unsloth_preference_stats_width", len(loss_fn._unsloth_preference_metrics))
+    stats[:len(leading)] = map(float, leading)
+    if extremes := getattr(loss_fn, "_unsloth_preference_stats_max", 0):
+        stats[-extremes:] = [-math.inf] * extremes
+    return mx.array(stats, dtype=mx.float32)
+
+
+def _pool_stats(loss_fn, left, right):
+    """left + right, but the maximum in the fields the loss pools by max (GRPO's, which never trains distributed)."""
+    count = getattr(loss_fn, "_unsloth_preference_stats_max", 0)
+    if left is None or not count:
+        return right if left is None else left + right
+    return mx.concatenate([left[:-count] + right[:-count], mx.maximum(left[-count:], right[-count:])])
+
+
 @contextmanager
 def _training_patches_paused():
     # Rollouts sample as inference does, off the routers' training paths.
@@ -4698,9 +4715,7 @@ class MLXTrainer:
         # Opt-in by attribute: CCE, preference and user loss fns take no kwarg.
         score_kwargs = {}
         if metric_names:
-            stats = mx.zeros((getattr(
-                loss_fn, "_unsloth_preference_stats_width", len(metric_names),
-            ),))
+            stats = _empty_preference_stats(loss_fn)
         elif getattr(loss_fn, "_unsloth_token_accuracy", False):
             score_kwargs = {"return_correct": True}
             stats = mx.zeros((1,))
@@ -4750,7 +4765,7 @@ class MLXTrainer:
                     if stats is None:
                         mx.eval(all_losses, ntokens)
                     else:
-                        stats = stats + scored[2]
+                        stats = _pool_stats(loss_fn, stats, scored[2])
                         mx.eval(all_losses, ntokens, stats)
                     # HF dispatches on_prediction_step after each evaluation
                     # batch is folded into the running totals. Raised inside
@@ -4909,10 +4924,7 @@ class MLXTrainer:
                             split_stats = self._distributed_all_sum(
                                 split_stats, stream=mx.cpu,
                             )
-                            all_stats = (
-                                split_stats if all_stats is None
-                                else all_stats + split_stats
-                            )
+                            all_stats = _pool_stats(loss_fn, all_stats, split_stats)
                             mx.eval(all_stats)
                         mx.eval(all_losses, ntokens)
                         _record(f"eval_{split_name}_", split_losses, split_tokens,
@@ -6941,7 +6953,7 @@ class MLXTrainer:
                 grad, toks_f = tree_map(mx.zeros_like, model.trainable_parameters()), toks.astype(mx.float32)
             else:
                 grad, toks_f = prev_state[0], prev_state[1] + 1
-            loss, stats = mx.array(0.0, dtype=mx.float32), mx.array(stats)
+            loss, stats = mx.array(0.0, dtype=mx.float32), _empty_preference_stats(loss_fn, stats)
             if not do_update:
                 return loss, toks, stats, (grad, toks_f), None
             update = _apply_update_direct if _direct_single_step_update else _apply_update
@@ -7802,6 +7814,7 @@ class MLXTrainer:
                 mx.eval(summed_stats)
                 logs.update(_preference_report(loss_fn, summed_stats.tolist()))
             if isinstance(batches, GRPOBatchPlan):
+                batches.warn_rollout_mismatch(logs)
                 logs.update(batches.pop_metrics())
                 if args.log_completions and batches.completions is not None:
                     _main_print(format_completions(
@@ -8906,9 +8919,7 @@ class MLXTrainer:
             pending_supervised_tokens += supervised_toks
             pending_steps += 1
             if stats is not None:
-                pending_stats = (
-                    stats if pending_stats is None else pending_stats + stats
-                )
+                pending_stats = _pool_stats(loss_fn, pending_stats, stats)
             if do_update:
                 # Window applied: fold pending into committed and reset pending.
                 # Evaluating the committed accumulators here materializes the folded
@@ -8929,10 +8940,7 @@ class MLXTrainer:
                 pending_steps = 0
                 _metric_eval = (losses, n_tokens, supervised_tokens)
                 if pending_stats is not None:
-                    metric_stats = (
-                        pending_stats if metric_stats is None
-                        else metric_stats + pending_stats
-                    )
+                    metric_stats = _pool_stats(loss_fn, metric_stats, pending_stats)
                     pending_stats = None
                     _metric_eval = (*_metric_eval, metric_stats)
             else:

@@ -36,11 +36,12 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .grpo_objectives import (
-    CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, KL_CAPS, ROLLOUT_MISMATCH_SUMS, SCORE_CENTERING_SUMS,
-    TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms, importance_weights, loss_metric_names, loss_metric_values,
-    parse_rollout_rs, policy_term, reduce_policy_loss, reference_kl, rollout_mismatch_metrics, rollout_mismatch_sums, rollout_rs_keep,
-    sampler_kl,
-    score_centering_correction, score_centering_metrics, score_centering_sums, token_entropies,
+    CLIP_METRICS, GRPO_LOSS_TYPES, IMPORTANCE_SAMPLING_MODES, KL_CAPS, ROLLOUT_EXTREMES, ROLLOUT_MISMATCH_SUMS,
+    ROLLOUT_RATIO_SUMS, SCORE_CENTERING_SUMS, TOKEN_NORMALIZED_LOSS_TYPES, clamp, entropy_terms, importance_weights,
+    loss_metric_names, loss_metric_values, parse_rollout_rs, policy_term, reduce_policy_loss, reference_kl,
+    rollout_extremes, rollout_mismatch_metrics, rollout_mismatch_sums, rollout_ratio_metrics, rollout_ratio_sums,
+    rollout_rs_keep, sampler_kl, score_centering_correction, score_centering_metrics, score_centering_sums,
+    token_entropies,
 )
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
@@ -111,7 +112,8 @@ class GRPOObjective:
     entropy_coef: float = 0.0
     rollout_logps_as_old: bool = False
     importance_sampling_correction: bool = False
-    rollout_metrics: bool = False
+    rollout_metrics: bool = True  # the mismatch metrics, where rollout log-probs are corrected or bypassed
+    rollout_metrics_all_rows: bool = False  # also over micro-steps without an advantage
     vllm_importance_sampling_mode: str = "token_truncate"
     vllm_importance_sampling_clip_min: float | None = 0.0
     vllm_importance_sampling_clip_max: float | None = 2.0
@@ -122,6 +124,10 @@ class GRPOObjective:
     rollout_rs_retained: bool = False  # token means divide by the tokens rollout_rs keeps
     kl_cap: str = "clamp"
     truncated_support: "GRPOSampling | None" = None  # None scores the full vocabulary
+
+    @property
+    def measures_rollout(self):
+        return self.rollout_logps_as_old or self.importance_sampling_correction
 
     @property
     def scores_entropy(self):
@@ -485,8 +491,8 @@ def grpo_terms(
     objective, new, advantages, mask, *, old=None, ref=None, sampling=None, entropy_mask=None, correction=None,
     rs_keep=None,
 ):
-    """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight, and the rollout mismatch metrics'
-    inputs when they are on; sampling holds the sampler's own log-probs when the rollout engine reported them,
+    """Unsloth's ``grpo_compute_loss`` per-token loss, KL and importance weight, and the rollout diagnostics'
+    inputs when rollouts are measured; sampling holds the sampler's own log-probs when the rollout engine reported them,
     correction REINFORCE's per-token score centering term, rs_keep grpo_rollout_rs_keep's mask."""
     keep = mask > 0
     zero = mx.array(0.0, mx.float32)
@@ -526,11 +532,11 @@ def grpo_terms(
         objective, new, coef_1, token_log_ratio, advantages, ratio_mask, reinforce_weight, importance,
     )
     rollout = None
-    if objective.rollout_metrics and importance is not None:
+    if importance is not None:
         rollout = (mx.stop_gradient(new) if old is None else old, sampling, importance, dict(
             clip_min=objective.vllm_importance_sampling_clip_min, clip_max=objective.vllm_importance_sampling_clip_max,
         ))
-    elif objective.rollout_metrics and bypass and coef_1.shape == mask.shape:  # as CUDA: none for a sequence ratio
+    elif bypass and coef_1.shape == mask.shape:  # as CUDA: none for a sequence ratio
         ratio = mx.stop_gradient(coef_1) if rs_keep is None else mx.where(rs_keep, mx.stop_gradient(coef_1), zero)
         rollout = (mx.stop_gradient(new) - marked, mx.zeros_like(old), ratio, dict(
             logps=False, buckets=(mx.stop_gradient(new), marked), scored=keep & ~unscored,
@@ -586,11 +592,16 @@ def grpo_score_centering(objective, train_head, head, mask, bypass):
     return correction, score_centering_sums(correction, q_mass, p_mass, head_mask, mask)
 
 
-def grpo_rollout_stats(rollout, mask, entropies=None):
+def grpo_rollout_stats(objective, rollout, mask, entropies=None):
+    """(rollout_mismatch_sums and rollout_ratio_sums, rollout_extremes)."""
     if rollout is None:
-        return mx.zeros((ROLLOUT_MISMATCH_SUMS,), mx.float32)
+        return mx.zeros((ROLLOUT_MISMATCH_SUMS + ROLLOUT_RATIO_SUMS,)), mx.full((ROLLOUT_EXTREMES,), -math.inf)
     old, sampling, weights, options = rollout
-    return rollout_mismatch_sums(old, sampling, mask, weights, entropies=entropies, **options)
+    by_row = not objective.rollout_logps_as_old and not objective.vllm_importance_sampling_mode.startswith("token_")
+    return mx.concatenate([
+        rollout_mismatch_sums(old, sampling, mask, weights, entropies=entropies, **options),
+        rollout_ratio_sums(old, sampling, mask, weights, by_row),
+    ]), rollout_extremes(old, sampling, mask, weights, options.get("logps", True))
 
 
 def grpo_stats(objective, kl, coef_1, advantages, mask, entropies=None):
@@ -663,21 +674,30 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
         )
         loss = _reduce(objective, per_token, mask, normalizers, weights, keep) + bonus
         stats = grpo_stats(objective, kl, coef_1, advantages, mask, entropies)
-        if objective.rollout_metrics:  # summed sufficient statistics after the means' count, pooled before dividing
-            stats = mx.concatenate([stats, grpo_rollout_stats(rollout, mask, entropies)])
+        if objective.measures_rollout:  # summed sufficient statistics after the means' count, pooled before dividing
+            sums, extremes = grpo_rollout_stats(objective, rollout, mask, entropies)
+            stats = mx.concatenate([stats, sums])
         if objective.score_centering:
             stats = mx.concatenate([stats, mx.zeros((SCORE_CENTERING_SUMS,), mx.float32) if centering is None else centering])
+        if objective.measures_rollout:
+            stats = mx.concatenate([stats, extremes])
         return loss, mx.array(1, dtype=mx.int32), (stats, mx.stop_gradient(new)) if report_logps else stats
 
     names = grpo_metric_names(objective)
     loss_fn._unsloth_supervised_tokens = _supervised_tokens
     loss_fn._unsloth_preference_metrics = names
-    rollout_end = len(names) + 1 + ROLLOUT_MISMATCH_SUMS * objective.rollout_metrics
-    loss_fn._unsloth_preference_stats_width = rollout_end + SCORE_CENTERING_SUMS * bool(objective.score_centering)
+    mismatch_end = len(names) + 1 + ROLLOUT_MISMATCH_SUMS * objective.measures_rollout
+    rollout_end = mismatch_end + ROLLOUT_RATIO_SUMS * objective.measures_rollout
+    centering_end = rollout_end + SCORE_CENTERING_SUMS * bool(objective.score_centering)
+    # The trailing fields pool by max.
+    loss_fn._unsloth_preference_stats_max = ROLLOUT_EXTREMES * objective.measures_rollout
+    loss_fn._unsloth_preference_stats_width = centering_end + loss_fn._unsloth_preference_stats_max
     loss_fn._unsloth_preference_report = lambda summed: {
         **grpo_metric_values(summed, names),
-        **(rollout_mismatch_metrics(summed[len(names) + 1:rollout_end]) if objective.rollout_metrics else {}),
-        **(score_centering_metrics(summed[rollout_end:]) if objective.score_centering else {}),
+        **(rollout_mismatch_metrics(summed[len(names) + 1:mismatch_end], summed[centering_end:])
+           if objective.measures_rollout and objective.rollout_metrics else {}),
+        **(rollout_ratio_metrics(summed[mismatch_end:rollout_end]) if objective.measures_rollout else {}),
+        **(score_centering_metrics(summed[rollout_end:centering_end]) if objective.score_centering else {}),
     }
     loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
     loss_fn._unsloth_grpo_scorer = scorer
@@ -1190,6 +1210,8 @@ class GRPOBatchPlan:
         self.untruncated_logps = untruncated_logps
         self.truncated_support = truncated_support
         self.retained_rs = retained_rs
+        self._mismatch_warned = self._all_masked_warned = False
+        self._truncation_warned = None
         self.with_reference = with_reference
         self.max_seq_length = max_seq_length
         self.seed = seed
@@ -1793,7 +1815,47 @@ class GRPOBatchPlan:
             )
         return encoded
 
+    def warn_rollout_mismatch(self, metrics):
+        """CUDA Unsloth's grpo_warn_rollout_mismatch: once a run, on verl's rule of thumb for too large a mismatch."""
+        ess, chi2 = metrics.get("sampling/importance_sampling_ess", 0.0), metrics.get("sampling/rollout_chi2_token", 0.0)
+        found = [f"importance sampling ESS {ess:.3f} < 0.3"] * (0.0 < ess < 0.3) + [f"token chi2 {chi2:.3f} > 1.0"] * (chi2 > 1.0)
+        if found and not self._mismatch_warned:
+            self._mismatch_warned = True
+            warnings.warn(
+                f"Unsloth MLX GRPO: large train / rollout mismatch ({', '.join(found)}): a few tokens dominate the importance "
+                "sampling weights. Check the sampling penalties and filters, and quantized KV cache settings.",
+                stacklevel=2,
+            )
+
+    def _warn_truncation(self, rate):
+        """CUDA Unsloth's UNSLOTH_GRPO_TRUNCATION_WARN: a clipped share above it (default 0.10, 0 is off) warns at most
+        every 50 steps; a generation masked whole, once."""
+        try:
+            threshold = float(os.environ.get("UNSLOTH_GRPO_TRUNCATION_WARN", "0.10"))
+        except ValueError:
+            threshold = 0.10
+        if not self.counts_tokens or threshold <= 0 or rate <= threshold:
+            return
+        step = int(getattr(self._trainer_state, "global_step", 0))
+        limit = f"their length limit (up to {self.sampling.max_tokens} tokens within max_seq_length)"
+        if self.mask_truncated_completions and rate >= 1.0:
+            if not self._all_masked_warned:
+                self._all_masked_warned = True
+                warnings.warn(
+                    f"Unsloth MLX GRPO: every completion hit {limit} at step {step}, and mask_truncated_completions=True masks "
+                    "them all, so the step learns nothing. Raise the limit.", stacklevel=2,
+                )
+        elif self._truncation_warned is None or step - self._truncation_warned >= 50:
+            self._truncation_warned = step
+            advice = "" if self.mask_truncated_completions else " or set mask_truncated_completions=True"
+            warnings.warn(
+                f"Unsloth MLX GRPO: {rate:.0%} of completions hit {limit} at step {step} (warning above {threshold:.0%}, "
+                "UNSLOTH_GRPO_TRUNCATION_WARN). Truncation of 10-15% destabilises RL training (ScaleRL, arXiv 2510.13786): "
+                f"raise the limit{advice}.", stacklevel=2,
+            )
+
     def _record_generation(self, lengths, truncated, rewards, reward_stats):
+        self._warn_truncation(truncated.mean())
         terminated = lengths[~truncated] if (~truncated).any() else np.zeros(1)
         for name, values in (("length", lengths), ("terminated_length", terminated)):
             self._record(f"completions/mean_{name}", values.mean())
@@ -2132,6 +2194,8 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
     rollout_rs = parse_rollout_rs(
         os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS", ""), os.environ.get("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", ""),
     )
+    metrics = os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "").strip().lower()
+    every_row = metrics in ("1", "true", "yes", "on")
     # TRL scores at the configured temperature whatever generation_kwargs sample at.
     objective = GRPOObjective(
         loss_type=config.loss_type, beta=float(config.beta), epsilon=config.epsilon,
@@ -2151,11 +2215,7 @@ def grpo_objective(config, *, rollout_logps_as_old=False, importance_sampling=Fa
         kl_cap=os.environ.get("UNSLOTH_GRPO_KL_CAP", "clamp").strip().lower() or "clamp",
         rollout_logps_as_old=rollout_logps_as_old, importance_sampling_correction=importance_sampling,
         score_centering=score_centering, truncated_support=truncated_support,
-        # Requested only where they could be reported: a token-level bypass, or IS correction (never under the bypass).
-        rollout_metrics=os.environ.get("UNSLOTH_GRPO_ROLLOUT_METRICS", "0") == "1" and bool(
-            config.importance_sampling_level == "token" if getattr(config, "rollout_logprobs_as_old", None)
-            else getattr(config, "vllm_importance_sampling_correction", None)
-        ),
+        rollout_metrics=metrics == "" or every_row, rollout_metrics_all_rows=every_row,
     )
     if objective.reads_importance_sampling:  # a run that reads no weight never parses their settings
         objective = dataclasses.replace(objective, **grpo_importance_sampling(config))
@@ -2321,8 +2381,11 @@ def grpo_layout_options(objective, *, distributed=False):
     return {
         "group_by_length": regroup,
         "skip_zero_advantage": not distributed and objective.beta == 0 and objective.sampler_kl_coef == 0 and regroup,
-        # The metrics' sums need every micro-step: the same layout, without skipping a forward.
-        "forward_zero_advantage": objective.rollout_metrics,
+        # The same layout, without skipping a forward; a sequence-level bypass measures nothing.
+        "forward_zero_advantage": objective.rollout_metrics_all_rows and (
+            objective.importance_sampling_correction
+            or objective.rollout_logps_as_old and objective.importance_sampling_level == "token"
+        ),
     }
 
 
