@@ -1353,6 +1353,20 @@ def _fixed_frame_count(video_processor):
     return int(num_frames)
 
 
+def _second_sampling_loses_frames(video_processor, rates):
+    """True when a processor that samples at its own rate (Qwen3-VL, GLM-4V: 2 fps) must take the clips as they are.
+
+    The clips are sampled already: at `FPS` or below, unless the message asks for more with `fps` or `nframes`.
+    """
+    own_rate = getattr(video_processor, "fps", None)
+    if not own_rate or not getattr(video_processor, "do_sample_frames", False):
+        return False
+    if any(float(rate) > max(float(own_rate), FPS) for rate in rates):
+        return True
+    # transformers 4.x hands `fps=` to the sampler, which cannot take one rate per clip.
+    return not _VIDEO_RATE_FROM_METADATA and isinstance(collapse_fps(rates), list)
+
+
 def video_processor_kwargs(processor, videos, fps):
     """(videos, processor kwargs) carrying each video's sampling rate.
 
@@ -1362,12 +1376,15 @@ def video_processor_kwargs(processor, videos, fps):
     makes Qwen3-VL drop most frames; a list `fps=` is rejected outright.
     Fixed-count samplers (Gemma 4, `num_frames=32`) cannot sample a shorter clip, so every clip
     is resampled to that count here instead and the processor told not to resample.
+    Rate samplers (Qwen3-VL, 2 fps) would thin a clip whose message asked for a higher `fps`, so
+    they are told the same (see `_second_sampling_loses_frames`).
     """
     flat = [v for per_example in videos for v in per_example]
     fps = list(fps) if isinstance(fps, (list, tuple)) else ([fps] * len(flat) if fps is not None else [])
     if not _PROCESSOR_TAKES_VIDEO_METADATA or len(fps) != len(flat):
         return videos, {"fps": collapse_fps(fps)}
-    cap = _fixed_frame_count(getattr(processor, "video_processor", None))
+    video_processor = getattr(processor, "video_processor", None)
+    cap = _fixed_frame_count(video_processor)
     metadata, new_videos, i = [], [], 0
     for per_example in videos:
         kept = []
@@ -1392,7 +1409,7 @@ def video_processor_kwargs(processor, videos, fps):
     if not _VIDEO_RATE_FROM_METADATA:
         # transformers 4.x Qwen2.5-VL still takes the rate from fps= and ignores the metadata
         kwargs["fps"] = collapse_fps(fps)
-    if cap:
+    if cap or _second_sampling_loses_frames(video_processor, fps):
         kwargs["do_sample_frames"] = False
     return new_videos, kwargs
 
@@ -1554,6 +1571,21 @@ def process_vision_info(
     if return_video_kwargs:
         return image_inputs, video_inputs, {'fps': video_sample_fps_list}
     return image_inputs, video_inputs
+
+
+def _process_videos_only(messages, size_factor):
+    """(clips, {"fps": rates}) of the video parts, for rows whose images come from an `images` column."""
+    parts = [
+        part for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict) and part.get("type") == "video" and part.get("video") is not None
+    ]
+    if not parts:
+        return [], None
+    _, videos, video_kwargs = process_vision_info(
+        [{"content": parts}], size_factor=size_factor, return_video_kwargs=True,
+    )
+    return videos, video_kwargs
 
 
 def _declared_placeholder_tokens(defaults, tokenizer, processor, names):
@@ -2541,8 +2573,7 @@ class UnslothVisionDataCollator:
         # images=None means no column value: fall back to images embedded in the messages, as the PC path does.
         if example.get("images") is not None:
             image = self._load_column_images(example["images"])
-            video = []
-            video_kwarg = None
+            video, video_kwarg = _process_videos_only(messages, self.patch_size*2)
         else:
             image, video, video_kwarg = process_vision_info(
                 messages,
@@ -2673,7 +2704,7 @@ class UnslothVisionDataCollator:
             # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
             if column is not None and len(column) > 0:
                 imgs = self._load_column_images(column)
-                vids = []
+                vids, vids_kwarg = _process_videos_only(msg_list, self.patch_size*2)
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
                     msg_list,
