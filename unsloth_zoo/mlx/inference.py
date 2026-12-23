@@ -2694,7 +2694,10 @@ _GDN_NORM_PREFILL_SPECS = (
                                    "precise_swiglu": "3738cb319d8169f1"}}),
 )
 _QWEN4_LAYER_PREFILL_CONTRACT = {
-    "mlx_vlm.models.qwen4_exp.language": {"Qwen4ExpDecoderLayer.__call__": "d723f8e559fc7d10"},
+    "mlx_vlm.models.qwen4_exp.language": {
+        "Qwen4ExpDecoderLayer.__call__": "d723f8e559fc7d10", "Qwen4ExpPLELayer": None,
+        "Qwen4ExpPLELayer.__call__": "3ee24b1cd8f6a3bb",
+    },
 }
 _QWEN4_PREFILL_CACHED = {"_qwen4_rms_norm": "4474fbab75e313c3", "_qwen4_hyper_pointwise": "5a6f9a76f981f7c0"}
 _QWEN4_PREFILL_LOCK = RLock()
@@ -3858,7 +3861,10 @@ def _qwen4_layer_prefill_class(base):
                 or _QWEN4_LAYER_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_LAYER_PREFILL_BINDINGS[0])):
             return base.__call__(self, hidden_states, input_ids, mask, cache, position_ids)
         if "ple" in self:
-            hidden_states = hidden_states + self.ple(hidden_states, input_ids, cache, mask)
+            ple_class = _loaded_module(_QSA_LANGUAGE).Qwen4ExpPLELayer
+            if type(self.ple) is not ple_class:
+                return base.__call__(self, hidden_states, input_ids, mask, cache, position_ids)
+            hidden_states = hidden_states + ple_class.__call__(_FusedNormPLE(self.ple), hidden_states, input_ids, cache, mask)
         mixed, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
         if self.is_linear:
             branch = self.linear_attn(mixed, mask = mask, cache = cache)
@@ -15816,10 +15822,11 @@ def _qwen4_group_norm_fits(norm):
 
 
 def _qwen4_group_norm(norm, x):
-    """`norm(x)` in one launch, once that shape matched the native norm bit for bit (MLX's reduction varies with rows)."""
+    """`norm(x)` in one launch, once it matched the native norm bit for bit (at few rows, MLX's reduction varies with them)."""
     if x.dtype not in _HALF or x.shape[-1] != norm.weight.size:
         return norm(x)
-    key = ("group norm", x.shape, x.dtype, norm.weight.dtype, norm.group_size)
+    rows = x.shape if _qwen4_rows(x) < _QWEN4_PREFILL_MIN_ROWS else None
+    key = ("group norm", rows, x.dtype, norm.weight.dtype, norm.group_size)
     return _qwen4_verified(key, lambda: _qwen4_hc_norm(x, norm.weight, norm.group_size, norm.eps), lambda: norm(x), "group norm")
 
 
@@ -15831,15 +15838,23 @@ class _SubmittedTreePLE(NamedTuple):
     indices: mx.array
 
 
-class _TreePLE:
-    def __init__(self, module, tree):
-        self._module, self._tree, self._paths = module, tree, None
+class _FusedNormPLE:
+    """A PLE layer whose group norms each run in one launch."""
+
+    def __init__(self, module):
+        self._module = module
         for name in ("norm_key", "norm_query", "norm_conv"):
             if _qwen4_group_norm_fits(norm := getattr(module, name, None)):
                 setattr(self, name, functools.partial(_qwen4_group_norm, norm))
 
     def __getattr__(self, name):
         return getattr(self._module, name)
+
+
+class _TreePLE(_FusedNormPLE):
+    def __init__(self, module, tree):
+        super().__init__(module)
+        self._tree, self._paths = tree, None
 
     def _window(self, width):
         # The n-gram and conv windows share their path rows: derive both from the wider one.

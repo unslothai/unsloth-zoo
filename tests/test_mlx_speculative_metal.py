@@ -3781,6 +3781,33 @@ def test_a_qwen4_draft_trees_ple_norms_take_one_kernel_each_bit_for_bit(monkeypa
     assert [v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "group norm"] == [True]
 
 
+def _prefilled(lm, tokens, *ends, image = False):
+    from mlx_vlm.models.cache import make_prompt_cache
+    cache = make_prompt_cache(lm)
+    where = lambda a, b: dict(position_ids = mx.stack([mx.arange(a, b) // n for n in (1, 3, 5)])[:, None]) if image else {}   # axes apart, as an image's
+    logits = [lm(mx.array([tokens[a:b]]), cache = cache, **where(a, b)).logits for a, b in zip((0, *ends), ends)]
+    return _state(SimpleNamespace(logits = logits, hidden_states = None), cache)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_qwen4_prefill_ple_norms_take_one_kernel_each_bit_for_bit(monkeypatch, custom):
+    from unsloth_zoo.mlx import inference
+    model, ids = _qwen4_model(hidden_size = 2048)
+    lm = model.language_model
+    monkeypatch.setattr(inference, "_QWEN4_PREFILL_VERDICTS", {})
+    ple = [layer.ple for layer in lm.layers if "ple" in layer]
+    for layer in ple * custom:
+        layer.__class__ = type("CustomPLE", (type(layer),), {})   # may call super(), which the norm proxy cannot serve
+    weights, kernel, normed = {id(getattr(m, n).weight) for m in ple for n in ("norm_key", "norm_query", "norm_conv")}, inference._qwen4_hc_norm, []
+    monkeypatch.setattr(inference, "_qwen4_hc_norm", lambda x, w, *a: normed.append(id(w) in weights) or kernel(x, w, *a))
+    with inference.fused_qwen4_prefill(model):
+        with monkeypatch.context() as patch:
+            patch.setattr(inference, "_qwen4_group_norm_fits", lambda norm: False)
+            stock = (prefilled := functools.partial(_prefilled, lm, ids[0] * 2, 40, 80))()
+        assert not any(normed) and _same(stock, prefilled())
+    assert ple and normed.count(True) == (0 if custom else 2 * 3 * len(ple))
+
+
 @pytest.mark.parametrize("platform", ["darwin", "linux"])  # without the row cache no prefill read-ahead wraps the n-gram class
 def test_a_qwen4_trees_offloaded_ple_ids_hash_in_one_launch_bit_for_bit(tmp_path, monkeypatch, platform):
     from mlx.utils import tree_flatten
