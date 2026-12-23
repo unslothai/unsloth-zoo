@@ -499,6 +499,42 @@ def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monk
     assert limit() == before and cap == 3 << 30
 
 
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("vlm", [False, True])
+def test_a_load_ending_during_a_reply_leaves_it_wired(monkeypatch, vlm, stopped):
+    import mlx_lm
+    import mlx_vlm
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.generate import shared_wired_limit
+
+    stock = sys.modules["mlx_vlm.generate.common" if vlm else "mlx_lm.generate"].wired_limit
+    before = mx.set_wired_limit(0)
+    seen, load = [], shared_wired_limit()
+
+    def stream_generate(model, *args, **kwargs):
+        with stock(model):
+            load.__exit__(None, None, None)
+            seen.append(mx.set_wired_limit(mx.device_info(mx.gpu)["max_recommended_working_set_size"]))
+            yield SimpleNamespace(token = 3, generation_tokens = 1)
+
+    def put(tokens):
+        if stopped and seen:
+            raise KeyboardInterrupt
+
+    model = nn.Linear(4, 4)
+    model._tokenizer = model._processor = SimpleNamespace(bos_token = None, eos_token_ids = {0})
+    model._is_vlm_model = vlm
+    monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream_generate)
+    load.__enter__()
+    try:
+        with pytest.raises(KeyboardInterrupt) if stopped else contextlib.nullcontext():
+            loader._mlx_generate(model, input_ids = [[1, 2]], max_new_tokens = 1, streamer = SimpleNamespace(put = put, end = lambda: None))
+        assert seen == [mx.device_info(mx.gpu)["max_recommended_working_set_size"]]
+        assert mx.set_wired_limit(before) == 0
+    finally:
+        mx.set_wired_limit(before)
+
+
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
     model = _lazy_model(tmp_path)
 
