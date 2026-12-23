@@ -117,4 +117,5 @@ def test_explicit_rope_scaling_reaches_the_vlm_text_model(tmp_path):
 def test_llava_text_model_fallback_takes_rope_scaling_and_no_automatic_scaling(tmp_path):
     result = _run_probe(_LLAVA_PROBE, tmp_path)
     assert result["scaled"] > 1e-4, result
-    assert result["long"] == 0.0, result
+    # Two loads of one model can round differently on a CPU (6e-7 seen); real scaling moves the logits by 1e-3 and more.
+    assert result["long"] < 1e-5, result

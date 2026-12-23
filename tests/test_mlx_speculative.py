@@ -2,6 +2,7 @@
 
 import itertools
 import random
+import sys
 from collections import Counter, deque
 from math import prod
 from dataclasses import replace
@@ -2745,7 +2746,16 @@ def test_a_close_plain_rival_is_probed_only_once_its_price_is_stale():
 
 
 def _attention_steps(drafter):
-    engine = SpeculativeEngine(SimpleNamespace(), DraftController(max_depth=7), drafter)
+    from mlx_simulation import mlx_is_simulated
+
+    # The simulation hides this package so that nothing reports the engine as available. Its constructor only
+    # stores these two, and the callers here replace the verify step.
+    with pytest.MonkeyPatch.context() as patched:
+        if mlx_is_simulated():
+            common = SimpleNamespace(generation_stream=None, verify_forward=None)
+            patched.setitem(sys.modules, "mlx_vlm.speculative", SimpleNamespace(common=common))
+            patched.setitem(sys.modules, "mlx_vlm.speculative.common", common)
+        engine = SpeculativeEngine(SimpleNamespace(), DraftController(max_depth=7), drafter)
     engine._rows = [S._Row(S.EngineRow([], 1, []), engine.controller)]
     return engine
 
@@ -2875,6 +2885,10 @@ def test_attention_tree_predraft_uses_the_rows_it_can_verify(width):
 
 @pytest.mark.parametrize("remaining, short", [(13, True), (12, False)])
 def test_attention_tree_round_predrafts_the_offered_width(remaining, short):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("accepting a tree runs a Metal kernel")
     mx = S.mx
     indices, zeros = mx.arange(8), mx.zeros((8,), dtype=mx.int32)
     block = I.TreeBlock(indices, mx.zeros((8, 8), dtype=mx.int32), zeros - 1, zeros - 1)
