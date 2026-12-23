@@ -28,7 +28,7 @@ if mlx_is_simulated():
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason = "Requires Metal")
 
 import mlx.nn as nn
-from mlx.utils import tree_flatten, tree_map
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from unsloth_zoo.mlx import inference as zoo_inference
 from unsloth_zoo.mlx import offload as zoo_offload
 from unsloth_zoo.mlx.loader import (
@@ -354,6 +354,174 @@ def test_an_inkling2_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch
     assert len(stored) < len(params) and loaded["omlx"].keys() == loaded["mlx-vlm"].keys() >= params.keys() - {f"{experts}gate_proj.weight_scale_2"}
     for key, value in loaded["mlx-vlm"].items():
         assert value.dtype == loaded["omlx"][key].dtype and mx.array_equal(value, loaded["omlx"][key]), key
+
+
+MISTRAL5_PARAMS = {
+    "dim": 128, "n_layers": 6, "head_dim": 128, "hidden_dim": 256, "n_heads": 2, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 64,
+    "max_position_embeddings": 4096, "hybrid_layer_pattern": "M-*EME", "squared_relu_tanh_clamp_scale": 16.0,
+    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3, "decay": {"lower_bound": -2.0}},
+    "dsa": {"topk": 8, "n_heads": 4, "head_dim": 32, "norm_eps": 1e-6, "fp8_indexer": True, "fp8_kv_cache": True},
+    "moe": {"num_experts": 4, "num_experts_per_tok": 2, "expert_hidden_dim": 256, "expert_latent_dim": 64, "routed_scale": 3.16, "router_bias_space": "logit"},
+    "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+    "vision_encoder": {"hidden_size": 64, "num_attention_heads": 2, "intermediate_size": 64, "num_hidden_layers": 1, "patch_size": 14, "image_size": 56,
+                       "spatial_merge_size": 2, "image_token_id": 10},
+    "mtp": {"n_layers": 1, "depth": 3, "shortcut_moe": True, "dsa": {"topk": 8, "n_heads": 4, "head_dim": 32, "norm_eps": 1e-6}},
+}
+
+
+def _mistral5_experts(moe, spec, seed = 0):
+    from mlx_vlm.models.mistral5.weights import partition_experts
+
+    count, wide, latent = moe["num_experts"], moe["expert_hidden_dim"], moe["expert_latent_dim"]
+    found = {}
+    for i, (fc, shape) in enumerate((("fc1", (count, wide, latent)), ("fc2", (count, latent, wide)))):
+        arrays = mx.quantize(mx.random.normal(shape, key = mx.random.key(2 * seed + i)).astype(mx.bfloat16) * 0.1, **spec)
+        for leaf, array in zip(("weight", "scales", "biases"), arrays):
+            key = f".experts.{fc}.{'weight' if leaf == 'weight' else 'scales'}"  # biases are partitioned under the scales key
+            found[fc, leaf] = array, partition_experts({key: array}, moe)[key]
+    return found
+
+
+MISTRAL5_EXPERT_FORMATS = {"mxfp4": dict(group_size = 32, bits = 4, mode = "mxfp4"), "affine": dict(group_size = 64, bits = 3, mode = "affine")}
+
+
+def _omlx_mistral5_checkpoint(folder, params, trunk, head, specs):
+    """Write mlx-vlm's Mistral 5 tensors as omlx stores them (the forward map of its patches/mistral_large5/oq.py)."""
+    fused = {"qkv": "wqkv_gate", "wo_gate": "wqkv_gate", "w_decay": "w_decay_beta", "w_beta": "w_decay_beta", "wq": "qkv_proj", "wk": "qkv_proj", "wv": "qkv_proj"}
+    renames = [("attention_norm", "input_layernorm"), ("ffn_norm", "post_attention_layernorm"), ("attention_connection", "attention_wide_residual"),
+               ("ffn_connection", "ffn_wide_residual"), ("shortcut_moe_reader", "mlp.shortcut_wide_residual"), ("ffn.shortcut_moe_pre_norm", "mlp.shortcut_norm"),
+               ("ffn.experts.fc1", "mlp.switch_mlp.w1"), ("ffn.experts.fc2", "mlp.switch_mlp.w2"), ("ffn.", "mlp."), ("attention.conv.", "self_attn.conv1d."),
+               ("attention.o_norm", "self_attn.o_norm.weight"), ("attention.wo.", "self_attn.o_proj."), ("attention.", "self_attn.")]
+    top = [("vision_tower.vision_model.", "vision_tower."), ("pre_mm_projector_norm", "multi_modal_projector.norm"), ("patch_merger", "multi_modal_projector.patch_merger"),
+           ("vision_language_adapter.w_in", "multi_modal_projector.linear_1"), ("vision_language_adapter.w_out", "multi_modal_projector.linear_2"),
+           ("language_model.mtp.fc", "language_model.mtp.eagle_linear"), ("language_model.mtp.pre_fc_norm_embedding", "language_model.mtp.norm_e"),
+           ("language_model.mtp.pre_fc_norm_hidden", "language_model.mtp.norm_h")]
+    stacks, stored = {}, {}
+    for key, value in [*trunk.items(), *((f"language_model.mtp.{key}", value) for key, value in head.items())]:
+        parts = key.split(".")
+        at = 4 if parts[0] == "language_model" and "layers" in parts[2:3] else 0
+        prefix, name = ".".join(parts[: at]) + "." * bool(at), ".".join(parts[at :])
+        if at and parts[at] == "attention" and parts[at + 1] in fused:
+            stacks.setdefault(f"{prefix}self_attn.{fused[parts[at + 1]]}.{parts[-1]}", {})[parts[at + 1]] = value
+            continue
+        old, new = next((pair for pair in (renames if at else top) if name.startswith(pair[0])), ("", ""))
+        stored[prefix + new + name[len(old) :]] = value
+    for key, found in stacks.items():
+        stored[key] = mx.concatenate([found[name] for name in fused if name in found])
+    config = {
+        "model_type": "mistral_large5", "eos_token_id": 2, "image_token_index": 10, "spatial_merge_size": 2,
+        "text_config": {
+            "vocab_size": 64, "hidden_size": 128, "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 4096, "hybrid_layer_pattern": "M-*EME", "activation_tanh_clamp_scale": 16.0, "num_residual_streams": 3, "wide_residual_max_forget": 0.1,
+            "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 32, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4, "linear_num_householder": 3,
+            "linear_decay_lower_bound": -2.0, "n_routed_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": params["moe"]["expert_hidden_dim"], "moe_latent_size": 64,
+            "routed_scaling_factor": 3.16, "router_bias_space": "logit", "index_topk": 8, "index_n_heads": 4, "index_head_dim": 32, "indexer_norm_eps": 1e-6, "mtp_config": params["mtp"],
+        },
+        "vision_config": {**params["vision_encoder"], "model_type": "pixtral", "head_dim": 32},
+        "quantization": {"group_size": 64, "bits": 4, "mode": "affine", **specs},
+    }
+    folder.mkdir()
+    mx.save_safetensors(str(folder / "model.safetensors"), stored, metadata = {"format": "mlx"})
+    (folder / "config.json").write_text(json.dumps(config))
+    return config
+
+
+def test_a_mistral5_release_fetches_its_consolidated_shards(tmp_path):
+    pytest.importorskip("mlx_vlm.models.mistral5.config")
+    from unsloth_zoo.mlx.loader import _download_missing_index_shards
+
+    shards, fetched = ["consolidated-00001-of-00002.safetensors", "consolidated-00002-of-00002.safetensors"], []
+    fetch = lambda repo, revision, allow_patterns: fetched.append(allow_patterns) or tmp_path
+    (tmp_path / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": dict(zip("ab", shards))}))
+    _download_missing_index_shards("org/repo", str(tmp_path), None, fetch)
+    assert fetched == []
+    (tmp_path / "params.json").write_text(json.dumps(MISTRAL5_PARAMS))
+    _download_missing_index_shards("org/repo", str(tmp_path), None, fetch)
+    assert fetched == [shards]
+
+
+@pytest.mark.parametrize("experts, hidden", [("mxfp4", 256), ("affine", 256), ("mxfp4", 7168), ("affine", 7168)])
+def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch, experts, hidden):
+    mistral5 = pytest.importorskip("mlx_vlm.models.mistral5.mistral5")
+    import mlx_vlm.utils as vlm_utils
+    from mlx_vlm.models.mistral5.config import ModelConfig, from_consolidated
+    from mlx_vlm.speculative.drafters import mistral5_mtp
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.utils import save_merged_model
+    from unsloth_zoo.mlx.loader import _ensure_omlx_layout, _ensure_vlm_checkpoint_quantization, _keep_mistral5_router_biases, _mlx_lora_from_base, _mlx_lora_type_specs, _resolve_lora_keys, _mistral5_params_config, _mlx_vlm_config_override_data
+
+    monkeypatch.setattr(mistral5.Model, "sanitize", mistral5.Model.sanitize)
+    for name in ("load_model_weights", "replace_scaled_quantized_linears"):
+        monkeypatch.setattr(vlm_utils, name, getattr(vlm_utils, name))
+    monkeypatch.setattr(speculative, "_built", lambda wrapper, model, target, **kwargs: model)
+    params = copy.deepcopy(MISTRAL5_PARAMS)
+    params["moe"]["expert_hidden_dim"] = hidden  # 7168: mlx-vlm splits each expert's down projection in four
+    release = from_consolidated(params)
+    parts = {"trunk": mistral5.Model(ModelConfig.from_dict(copy.deepcopy(release))),
+             "head": mistral5_mtp.Model(mistral5_mtp.ModelConfig.from_dict({"text_config": copy.deepcopy(release["text_config"]), "block_size": 4}))}
+    eight = {"group_size": 64, "bits": 8, "mode": "affine"}
+    expected, stored, specs = {}, {}, {}
+    for part, model in parts.items():
+        # Distinct values per tensor, so a swap of two same-shaped tensors shows.
+        initial = tree_flatten(model.parameters())
+        model.update(tree_unflatten([(key, mx.random.normal(value.shape, key = mx.random.key(i)) * 0.05) for i, (key, value) in enumerate(initial)
+                                     if ".experts." not in key]))
+        nn.quantize(model, class_predicate = lambda path, module: hasattr(module, "to_quantized") and path.endswith((".wo", ".wq", ".wk", ".wv", ".qkv", ".wo_gate", ".w1"))
+                    and "indexer" not in path and eight)
+        whole, spec = {}, MISTRAL5_EXPERT_FORMATS[experts]
+        for seed, (path, module) in enumerate(model.named_modules()):
+            if path.endswith(".experts"):
+                for (fc, leaf), (array, held) in _mistral5_experts(params["moe"], spec, seed).items():
+                    linear, whole[f"{path}.{fc}.{leaf}"] = module[fc], array
+                    linear[leaf], linear.group_size, linear.bits, linear.mode = held, *spec.values()
+                    specs[("language_model.mtp." if part == "head" else "") + path.replace(".ffn.experts", ".mlp.switch_mlp") + fc.replace("fc", ".w")] = spec
+        expected[part] = dict(tree_flatten(model.parameters()))
+        stored[part] = {**expected[part], **whole}
+        root = "language_model.mtp." if part == "head" else ""
+        for path in {key.rsplit(".", 1)[0] for key in expected[part] if key.endswith(".scales") and ".experts." not in key}:
+            layer, _, module = (root + path).rpartition(".attention.")
+            name = {"wo": "o_proj", "wq": "qkv_proj", "qkv": "wqkv_gate"}.get(module)
+            specs.update({f"{layer}.self_attn.{name}": eight} if name else {} if layer else {(root + path).replace(".ffn.", ".mlp."): eight})
+    config = _omlx_mistral5_checkpoint(tmp_path / "omlx", params, stored["trunk"], stored["head"], specs)
+
+    translated = _mlx_vlm_config_override_data(config)
+    assert ModelConfig.from_dict(copy.deepcopy(translated)).to_dict() == ModelConfig.from_dict(copy.deepcopy(release)).to_dict()
+    _ensure_vlm_checkpoint_quantization()
+    _ensure_omlx_layout("mistral5")
+    (tmp_path / "view").mkdir()
+    (tmp_path / "view" / "model.safetensors").symlink_to(tmp_path / "omlx" / "model.safetensors")
+    (tmp_path / "view" / "config.json").write_text(json.dumps(translated))
+    model = vlm_utils.load_model(tmp_path / "view")
+    head = speculative.native_mtp_drafter(tmp_path / "omlx", None)
+    ids = mx.arange(20)[None]
+    for loaded, part in ((model, "trunk"), (head, "head")):
+        found = dict(tree_flatten(loaded.parameters()))
+        assert found.keys() == expected[part].keys()
+        for key, value in expected[part].items():
+            assert mx.array_equal(value, found[key]), key
+    assert mx.array_equal(model(ids).logits, parts["trunk"](ids).logits)
+
+    monkeypatch.setattr(mistral5.Model, "cast_predicate", None, raising = False)
+    monkeypatch.delattr(mistral5.Model, "cast_predicate")
+    _keep_mistral5_router_biases("mistral5")
+    _convert_mlx_dtype(model, mx.bfloat16)
+    assert {key.rpartition(".")[2] for key, value in tree_flatten(model.parameters()) if value.dtype == mx.float32} == {"router_biases"}
+
+    assert _resolve_lora_keys(model, {"fc1", "fc2"}) == set()
+    assert _resolve_lora_keys(model, {"fc1", "fc2", "w1"}) == {"ffn.w1", "ffn.shared_experts.w1"}
+    experts = next(module for name, module in model.named_modules() if name.endswith(".experts"))
+    experts.fc1 = _mlx_lora_from_base(experts.fc1, {"rank": 2, "scale": 1.0, "dropout": 0.0}, specs = _mlx_lora_type_specs())
+    experts.fc1.lora_b, before = mx.ones_like(experts.fc1.lora_b), experts.fc1.linear.weight
+    model._config = translated
+    save_merged_model(model, type("Tokenizer", (), {"save_pretrained": lambda self, path: None})(), tmp_path / "merged", dequantize = True)
+    saved, again = (dict(tree_flatten(found.parameters())) for found in (model, vlm_utils.load_model(tmp_path / "merged")))
+    assert again.keys() == saved.keys() and all(mx.array_equal(value, again[key]) for key, value in saved.items())
+    assert {key.split(".")[-3] for key in saved if key.endswith(".scales")} == {"experts"} and not mx.array_equal(experts.fc1.weight, before)
+
+    (tmp_path / "release").mkdir()
+    (tmp_path / "release" / "params.json").write_text(json.dumps(params))
+    assert _mistral5_params_config(tmp_path / "release") == json.loads(json.dumps(release)) and _mistral5_params_config(tmp_path / "omlx") == {}
+    assert _mlx_vlm_config_override_data({key: value for key, value in config.items() if key != "vision_config"}) is None
 
 
 def test_a_mixed_fp_checkpoint_with_a_scaled_embedding_loads_as_packed(tmp_path, monkeypatch):
@@ -1574,6 +1742,87 @@ def test_bulk_offload_rewarms_evicted_planes_and_keeps_hit_positions(tmp_path, m
     assert jobs
 
 
+def test_cold_shard_pipeline_preserves_hits_and_fallback(tmp_path, monkeypatch):
+    _skip_without_uncached_reads(tmp_path)
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    ids = mx.arange(int(table._offsets[1]) + 3, 990, 3)[None]
+    table(ids[:, ::5])
+    table._planes.join()
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", 64)
+    monkeypatch.setattr(zoo_offload, "_READ_THREADS", 2)
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: False)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *args, **kw: -used)
+    commands, warmed = [], []
+    warm_planes = zoo_offload._warm_planes
+
+    def warm(tables):
+        warmed.append(tables)
+        return warm_planes(tables)
+
+    def advise(fd, cmd, span):
+        commands.append((fd, *zoo_offload._RADVISORY.unpack(span)))
+
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", advise)
+    monkeypatch.setattr(zoo_offload, "_warm_planes", warm)
+    prior = table._planes
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert table._planes is not prior
+    assert warmed == [table._tables[1:]] and table._plane_start == 1
+    assert commands and all(width > table._tables[0].fields[0].row_bytes for _, _, width in commands)
+    table._planes.join()
+    commands.clear()
+
+    # A read reaching before the shards still being warmed widens the warming; one inside them does not.
+    for start, widened in ((2, True), (1, False)):
+        table._cache.ids.fill(-1)
+        busy = SimpleNamespace(is_alive = lambda: True)
+        object.__setattr__(table, "_planes", busy)
+        object.__setattr__(table, "_plane_start", start)
+        np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+        assert (table._planes is not busy) == widened and table._plane_start == 1
+    object.__setattr__(table, "_planes", prior)
+    commands.clear()
+
+    with monkeypatch.context() as sparse:
+        sparse.setattr(zoo_offload, "_STAGED_ROWS", 8)
+        sparse.setattr(zoo_offload.mmap, "PAGESIZE", 128)
+        table._cache.ids.fill(-1)
+        prior = table._planes
+        sparse_ids = mx.array([[int(start) + row for start in table._offsets[:-1] for row in (5, 6)]])
+        np.testing.assert_array_equal(_bits(table(sparse_ids)), _bits(module(sparse_ids)))
+        assert table._planes is prior
+        for shard in table._tables:
+            for fd, field in zip([shard.cached_fd, *(f.fd for f in shard.fields[1:])], shard.fields):
+                assert (fd, field.offset + 5 * field.row_bytes, 2 * field.row_bytes) in commands
+    table._planes.join()
+    commands.clear()
+
+    def fail_late(*args):
+        advise(*args)
+        if len(commands) == 10:
+            raise OSError
+
+    drained = []
+    wait, read = zoo_offload.wait, zoo_offload.read_ranges
+
+    def drain(tasks):
+        wait(tasks)
+        drained.extend(tasks)
+
+    def fallback(*args):
+        assert drained and all(task.done() for task in drained)
+        return read(*args)
+
+    monkeypatch.setattr(zoo_offload, "wait", drain)
+    monkeypatch.setattr(zoo_offload, "read_ranges", fallback)
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", fail_late)
+    np.testing.assert_array_equal(_bits(table(ids + 1)), _bits(module(ids + 1)))
+    assert len(commands) == 10
+
+
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
     _skip_without_uncached_reads(tmp_path)
     monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
@@ -1746,6 +1995,50 @@ def test_offloaded_experts_match_stock(tmp_path, lib, fraction):
     for got, want in zip(actual, expected):
         assert got.shape == want.shape
         np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
+@pytest.mark.parametrize("mode, hidden", [("mxfp4", 256), ("affine", 256), ("mxfp4", 7168), ("affine", 7168)])
+def test_offloaded_mistral5_experts_match_stock(tmp_path, mode, hidden):
+    """omlx's names on disk; at 7168 mlx-vlm splits each expert's down projection in four."""
+    language = pytest.importorskip("mlx_vlm.models.mistral5.language")
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+
+    params = json.loads(json.dumps(MISTRAL5_PARAMS))
+    params["moe"].update(num_experts = 64, num_experts_per_tok = 4, expert_hidden_dim = hidden, expert_latent_dim = 128)
+    config = TextConfig.from_dict(from_consolidated(params)["text_config"])
+    spec = MISTRAL5_EXPERT_FORMATS[mode]
+    arrays = _mistral5_experts(params["moe"], spec)
+    disk = {f"language_model.model.layers.0.mlp.switch_mlp.{fc.replace('fc', 'w')}.{leaf}": stored for (fc, leaf), (stored, _) in arrays.items()}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), disk)
+
+    def build():
+        layer = nn.Module()
+        layer.ffn = language.ShortcutMoE(config)
+        for (fc, leaf), (_, array) in arrays.items():
+            linear = layer.ffn.experts[fc]
+            linear[leaf], linear.group_size, linear.bits, linear.mode = array, *spec.values()
+        model = _holder("layers", [layer])
+        model.eval()
+        return model
+
+    calls = []
+    for i, (batch, length, among) in enumerate(((1, 1, 64), (1, 4, 64), (20, 2, 64), (1, 10, 64), (1, 12, 12), (1, 30, 64), (2, 100, 64), (1, 100, 12))):
+        x = mx.random.normal((batch, length, 128), key = mx.random.key(i)).astype(mx.bfloat16)
+        calls.append((x, _routes((batch, length), 100 + i, among), mx.random.uniform(shape = (batch, length, 4), key = mx.random.key(i))))
+    for fraction, cast in ((1.0, None), (0.75, None), (0.75, mx.float32)):
+        stock = build()
+        if cast is not None:
+            _convert_mlx_dtype(stock, cast)
+        expected = [stock.language_model.model.layers[0].ffn.experts.weighted(*call) for call in calls]
+        model = build()
+        found = offloadable(model, str(tmp_path), cast_dtype = cast)
+        report = offload_experts(model, str(tmp_path), fraction, cast_dtype = cast)
+        experts = model.language_model.model.layers[0].ffn.experts
+        assert report["on_disk_bytes"] == sum(array.nbytes for array in disk.values())
+        assert cast is not None or report["on_disk_bytes"] == found["expert_bytes"]
+        assert report["resident_bytes"] == found["expert_bytes"] * (8 if fraction == 1.0 else 16) // 64
+        for got, want in zip([experts.weighted(*call) * 1 for call in calls], expected):
+            np.testing.assert_array_equal(_bits(got), _bits(want))
 
 
 @pytest.mark.parametrize("int8", [False, True])
@@ -2564,6 +2857,28 @@ def test_offload_inventory(tmp_path):
     })
     (partial / "config.json").write_text(json.dumps(config))
     assert offload_inventory(str(partial))["experts"] == "its routed experts are not quantized"
+
+
+def test_mistral5_offload_is_priced_from_any_config(tmp_path):
+    pytest.importorskip("mlx_vlm.models.mistral5")
+    stack = mx.zeros((512, 32, 4), mx.uint32)
+    text = {"num_key_value_heads": 1, "head_dim": 256, "vocab_size": 8, "hybrid_layer_pattern": "M-MEM*E*-"}
+    forms = {  # config, experts' names, cache values a token
+        "omlx": ({**text, "num_hidden_layers": 5, "num_experts_per_tok": 10, "index_head_dim": 128}, "mlp.switch_mlp.w", 2 * (2 * 256 + 128)),
+        "mlx-vlm": ({**text, "moe": {"num_experts_per_tok": 10}, "dsa": {"head_dim": 128}}, "ffn.experts.fc", 2 * (2 * 256 + 128)),
+        "release": (MISTRAL5_PARAMS, None, 2 * 128 + 32),
+        "mimo": ({"num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 8, "hybrid_layer_pattern": [0, 1], "index_head_dim": 4}, None, 2 * 2 * 2 * 8),
+    }
+    for form, (config, name, values) in forms.items():
+        folder = tmp_path / form
+        folder.mkdir()
+        (folder / ("params.json" if form == "release" else "config.json")).write_text(json.dumps(config))
+        assert zoo_offload.context_bytes(str(folder), 1000) - zoo_offload.context_bytes(str(folder), 0) == 2 * 2 * 1000 * values
+        if name is not None:
+            mx.save_safetensors(str(folder / "model.safetensors"), {
+                f"language_model.model.layers.1.{name}{i}.{leaf}": stack for i in (1, 2) for leaf in ("weight", "scales")})
+            inventory = offload_inventory(str(folder))
+            assert (inventory["experts"], inventory["expert_bytes"], inventory["expert_floor_bytes"]) == (None, 4 * stack.nbytes, 4 * stack.nbytes * 10 // 512)
 
 
 def test_plan_offload_rule(units):

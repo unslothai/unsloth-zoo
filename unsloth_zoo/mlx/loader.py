@@ -1051,7 +1051,7 @@ def _patch_glm5_next_quantization_aliases(model_type):
     model.quantization_path_aliases = quantization_path_aliases
 
 
-def _omlx_glm5_next_weights(weights):
+def _omlx_glm5_next_weights(weights, model):
     """Names of the glm5_next layout omlx vendors (and writes GLM-5.3-Flash oQ quants in) as mlx-vlm's."""
     renamed = {}
     for key, value in weights.items():
@@ -1096,7 +1096,7 @@ def _omlx_deepseek_v41_quantization(config_data):
     return {**base, **modules}
 
 
-def _omlx_deepseek_v41_weights(weights):
+def _omlx_deepseek_v41_weights(weights, model):
     import mlx.core as mx
 
     weights = {_omlx_deepseek_v41_name(key): value for key, value in weights.items()}
@@ -1122,7 +1122,7 @@ def _split_rows(out, prefix, tensors, sizes, names):
             out[f"{prefix}{name}.{leaf}"] = part
 
 
-def _omlx_inkling2_weights(weights):
+def _omlx_inkling2_weights(weights, model):
     """omlx's Inkling 2 runtime layout back to source names (inverse of omlx ``patches/inkling2/loader.py``). Routed
     experts, the quantized embedding and head, and loop message queries take mlx-vlm's final names: its source path
     renames only unpacked weights."""
@@ -1199,6 +1199,153 @@ def _omlx_inkling2_weights(weights):
     return out
 
 
+# omlx's names in a layer to mlx-vlm's; the first matching prefix wins.
+_OMLX_MISTRAL5_LAYER = (
+    ("input_layernorm.", "attention_norm."),
+    ("post_attention_layernorm.", "ffn_norm."),
+    ("attention_wide_residual.", "attention_connection."),
+    ("ffn_wide_residual.", "ffn_connection."),
+    ("self_attn.conv1d.", "attention.conv."),
+    ("self_attn.o_norm.weight", "attention.o_norm"),
+    ("self_attn.o_proj", "attention.wo"),
+    ("self_attn.", "attention."),
+    ("mlp.shortcut_wide_residual.", "shortcut_moe_reader."),
+    ("mlp.shortcut_norm.", "ffn.shortcut_moe_pre_norm."),
+    ("mlp.switch_mlp.w1", "ffn.experts.fc1"),
+    ("mlp.switch_mlp.w2", "ffn.experts.fc2"),
+    ("mlp.", "ffn."),
+)
+_OMLX_MISTRAL5_TOP = (
+    ("vision_tower.", "vision_tower.vision_model."),
+    ("multi_modal_projector.norm.", "pre_mm_projector_norm."),
+    ("multi_modal_projector.patch_merger.", "patch_merger."),
+    ("multi_modal_projector.linear_1", "vision_language_adapter.w_in"),
+    ("multi_modal_projector.linear_2", "vision_language_adapter.w_out"),
+    ("language_model.mtp.eagle_linear", "language_model.mtp.fc"),
+    ("language_model.mtp.norm_e.", "language_model.mtp.pre_fc_norm_embedding."),
+    ("language_model.mtp.norm_h.", "language_model.mtp.pre_fc_norm_hidden."),
+)
+# Parts of each stacked projection, in the row order omlx stacks them.
+_OMLX_MISTRAL5_FUSED = {
+    "wqkv_gate": ("qkv", "wo_gate"),
+    "w_decay_beta": ("w_decay", "w_beta"),
+    "qkv_proj": ("wq", "wk", "wv"),
+}
+
+
+def _omlx_mistral5_name(name):
+    layer = re.match(r"language_model\.(?:model|mtp)\.layers\.\d+\.", name)
+    prefix = layer.group() if layer else ""
+    rest = name[len(prefix) :]
+    for old, new in _OMLX_MISTRAL5_LAYER if layer else _OMLX_MISTRAL5_TOP:
+        if rest.startswith(old):
+            return prefix + new + rest[len(old) :]
+    return name
+
+
+def _omlx_mistral5_config(config_data):
+    """mlx-vlm's ``mistral5`` config from omlx's ``mistral_large5``; None for other checkpoints and text-only quants (mlx-vlm's model always has a vision tower)."""
+    if config_data.get("model_type") != "mistral_large5" or not config_data.get("vision_config"):
+        return None
+    text = config_data["text_config"]
+    same = ("vocab_size", "hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads", "head_dim",
+            "hybrid_layer_pattern", "rms_norm_eps", "max_position_embeddings")
+    config = {
+        "model_type": "mistral5",
+        "text_config": {
+            **{key: text[key] for key in same},
+            "model_type": "mistral5",
+            "gdp": {
+                "n_qk_heads": text["linear_num_key_heads"], "n_v_heads": text["linear_num_value_heads"],
+                "qk_head_dim": text["linear_key_head_dim"], "v_head_dim": text["linear_value_head_dim"],
+                "conv_kernel_size": text["linear_conv_kernel_dim"], "num_householder": text["linear_num_householder"],
+                "decay": {"lower_bound": text["linear_decay_lower_bound"]},
+            },
+            # omlx drops the FP8 rounding of index and attention keys that every release sets.
+            "dsa": {
+                "topk": text["index_topk"], "n_heads": text["index_n_heads"], "head_dim": text["index_head_dim"],
+                "norm_eps": text["indexer_norm_eps"], "fp8_indexer": True, "fp8_kv_cache": True,
+            },
+            "moe": {
+                "num_experts": text["n_routed_experts"], "num_experts_per_tok": text["num_experts_per_tok"],
+                "expert_hidden_dim": text["moe_intermediate_size"], "expert_latent_dim": text["moe_latent_size"],
+                "routed_scale": text["routed_scaling_factor"], "router_bias_space": text["router_bias_space"],
+            },
+            "num_residuals": text["num_residual_streams"],
+            "max_forget": text["wide_residual_max_forget"],
+            "squared_relu_tanh_clamp_scale": text["activation_tanh_clamp_scale"],
+            "mtp": text.get("mtp_config"),
+        },
+        "vision_config": config_data["vision_config"],
+        "spatial_merge_size": config_data["spatial_merge_size"],
+        "image_token_id": config_data["image_token_index"],
+        "eos_token_id": config_data["eos_token_id"],
+    }
+    for field in ("quantization", "quantization_config"):
+        if isinstance(config_data.get(field), dict):
+            config[field] = renamed = {}
+            for path, spec in config_data[field].items():
+                if ".switch_mlp." in path:
+                    continue  # mlx-vlm builds routed experts packed; nn.quantize must not get them
+                parent, _, module = _omlx_mistral5_name(path).rpartition(".")
+                for part in _OMLX_MISTRAL5_FUSED.get(module, (module,)):
+                    renamed[f"{parent}.{part}" if parent else part] = spec
+    return config
+
+
+def _omlx_mistral5_weights(weights, model):
+    if not any(".self_attn." in key for key in weights):
+        return weights
+    return _split_omlx_mistral5(weights, model.config.text_config.to_dict())
+
+
+def _split_omlx_mistral5(weights, text):
+    """mlx-vlm's names for a Mistral 5 oQ quant; quantized rows are split, not requantized."""
+    gdp, dim, out, fused = text["gdp"], text["head_dim"], {}, {}
+    heads, value = gdp["n_v_heads"], gdp["n_v_heads"] * gdp["v_head_dim"]
+    sizes = {
+        "wqkv_gate": (heads * gdp["qk_head_dim"] * (1 + gdp["num_householder"]) + value * gdp["num_householder"], value),
+        "w_decay_beta": (heads, heads * gdp["num_householder"]),
+        "qkv_proj": (text["num_attention_heads"] * dim, dim, dim),
+    }
+    for key, tensor in weights.items():
+        name = _omlx_mistral5_name(key)
+        module, _, leaf = name.rpartition(".")
+        prefix, _, last = module.rpartition(".")
+        if last in _OMLX_MISTRAL5_FUSED:
+            fused.setdefault((prefix + ".", last), {})[leaf] = tensor
+        else:
+            out[name] = tensor
+    for (prefix, module), tensors in fused.items():
+        _split_rows(out, prefix, tensors, sizes[module], _OMLX_MISTRAL5_FUSED[module])
+    return out
+
+
+def _match_mistral5_expert_formats(model, weights):
+    """mlx-vlm builds Mistral 5's routed experts as MXFP4 only; give those stored affine (oQ3) their own format."""
+    from mlx_vlm.models.mistral5.weights import partition_experts
+
+    moe = model.config.text_config.moe
+    for path, module in model.named_modules():
+        if not path.endswith((".experts.fc1", ".experts.fc2")) or f"{path}.biases" not in weights:
+            continue
+        # Partitioned as mlx-vlm partitions the scales; it leaves biases out.
+        scales = f"{path}.scales"
+        weights[f"{path}.biases"] = partition_experts({scales: weights[f"{path}.biases"]}, moe)[scales]
+        in_dims = module.input_dims
+        module.weight, module.scales, module.biases = (weights[f"{path}.{leaf}"] for leaf in ("weight", "scales", "biases"))
+        module.group_size = in_dims // module.scales.shape[-1]
+        module.bits, module.mode = module.weight.shape[-1] * 32 // in_dims, "affine"
+        module.freeze()
+    return weights
+
+
+def _mistral5_model():
+    from mlx_vlm.models.mistral5.mistral5 import Model
+
+    return Model
+
+
 def _inkling2_model():
     from mlx_vlm.models.inkling2.inkling2 import Model
 
@@ -1223,6 +1370,7 @@ _OMLX_LAYOUTS = {
     "glm5_next": (_glm5_next_model, _omlx_glm5_next_weights),
     "inkling2": (_inkling2_model, _omlx_inkling2_weights),
     "inkling2_loop": (_inkling2_model, _omlx_inkling2_weights),
+    "mistral5": (_mistral5_model, _omlx_mistral5_weights),
 }
 
 
@@ -1243,7 +1391,9 @@ def _ensure_omlx_layout(model_type):
     original = model.sanitize
 
     def sanitize(self, weights):
-        return original(self, rename({key: value for key, value in weights.items() if not key.startswith("language_model.mtp.")}))
+        weights = {key: value for key, value in weights.items() if not key.startswith("language_model.mtp.")}
+        weights = original(self, rename(weights, self))
+        return _match_mistral5_expert_formats(self, weights) if model_type == "mistral5" else weights
 
     sanitize._unsloth_omlx_layout = True
     model.sanitize = sanitize
@@ -1508,6 +1658,9 @@ def _mlx_vlm_config_override_data(config_data):
     quantization = _omlx_deepseek_v41_quantization(config_data)
     if quantization is not None:
         return {**config_data, "quantization": quantization}
+    mistral5 = _omlx_mistral5_config(config_data)
+    if mistral5 is not None:
+        return mistral5
     corrected_model_type = _deepseek_ocr_config_model_type(config_data)
     if (
         corrected_model_type is None
@@ -1525,6 +1678,17 @@ def _mlx_vlm_config_override_data(config_data):
         f"mlx-vlm model_type={corrected_model_type!r}."
     )
     return patched_config
+
+
+def _mistral5_params_config(path):
+    params = _read_json_file(os.path.join(str(path), "params.json"))
+    if os.path.exists(os.path.join(str(path), "config.json")) or not (params.get("gdp") and params.get("vision_encoder")):
+        return {}
+    try:
+        from mlx_vlm.models.mistral5.config import from_consolidated
+    except ImportError:
+        return {}
+    return from_consolidated(params)
 
 
 def _keep_mlx_vlm_config_view_alive(model, override_dir):
@@ -2104,8 +2268,9 @@ def _download_missing_index_shards(model_name, local_path, revision, download):
     """Fetch index-mapped shards mlx-lm's `model*.safetensors` default skipped; mlx-vlm drops absent ones."""
     if os.path.isdir(model_name):
         return local_path
+    stem = "consolidated" if _mistral5_params_config(local_path) else "model"
     try:
-        with open(os.path.join(local_path, "model.safetensors.index.json")) as file:
+        with open(os.path.join(local_path, f"{stem}.safetensors.index.json")) as file:
             weight_map = json.load(file).get("weight_map") or {}
     except (OSError, ValueError, AttributeError):
         return local_path
@@ -4703,6 +4868,82 @@ def _source_token_sha256(source: str) -> str:
     except (IndentationError, tokenize.TokenError, TypeError):
         return ""
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
+def _keep_mistral5_router_biases(model_type) -> None:
+    """Load Mistral 5's router biases in the float32 they are stored in: rounded, they can route to other experts."""
+    if model_type != "mistral5":
+        return
+    try:
+        model = _mistral5_model()
+    except ImportError:
+        return
+    if not hasattr(model, "cast_predicate"):
+        model.cast_predicate = property(lambda self: lambda name: not name.endswith(".router_biases"))
+
+
+def _ensure_mistral5_gradients(model_type) -> None:
+    if model_type != "mistral5":
+        return
+    try:
+        from mlx_vlm.models.mistral5 import attention, gdp, language
+    except ImportError:
+        return
+    if getattr(attention.round_fp8, "_unsloth_gradient", False):
+        return
+    import mlx.core as mx
+
+    stock_round, stock_inverse, stock_reduce = attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts
+    stock_kernel, stock_ops = attention.gated_delta_kernel, attention.gated_delta_ops
+
+    def round_fp8(x, group_size=32, scale=None):
+        rounded = mx.custom_function(lambda x: stock_round(x, group_size, scale))
+        rounded.vjp(lambda x, cotangent, _output: cotangent)
+        return rounded(x)
+
+    @mx.custom_function
+    def inverse(lower):
+        return stock_inverse(lower)
+
+    @inverse.vjp
+    def inverse_vjp(_lower, cotangent, output):
+        transposed = output.swapaxes(-1, -2)
+        return -(transposed @ cotangent @ transposed)
+
+    @mx.custom_function
+    def reduced(values, weights, *order):
+        return stock_reduce(values, weights, *order)
+
+    @reduced.vjp
+    def reduced_vjp(primals, cotangent, _output):
+        values, weights, *order = primals
+        # float32 takes mlx-vlm's differentiable path, not its bfloat16 kernel.
+        _, (values_grad, weights_grad) = mx.vjp(
+            lambda v, w: stock_reduce(v, w, *order), [values.astype(mx.float32), weights], [cotangent.astype(mx.float32)])
+        return (values_grad.astype(values.dtype), weights_grad, *(mx.zeros_like(o) for o in order))
+
+    def reduce_experts(values, weights, order=None):
+        return reduced(values, weights, *(() if order is None else (order,)))
+
+    @mx.custom_function
+    def kernel(*inputs):
+        return stock_kernel(*inputs)
+
+    @kernel.vjp
+    def kernel_vjp(primals, cotangents, _outputs):
+        arrays, mask = primals[:6], primals[6:]
+        y, state = cotangents
+        if mask:  # the kernel's output is zero at a masked step, unlike the ops'
+            y = mx.where(mask[0][..., None, None], y, 0)
+        _, grads = mx.vjp(lambda *arrays: stock_ops(*arrays, *mask), list(arrays), [y, state])
+        return (*grads, *(mx.zeros_like(m) for m in mask))
+
+    def gated_delta_kernel(q, k, v, g, beta, state, mask=None):
+        return kernel(q, k, v, g, beta, state, *(() if mask is None else (mask,)))
+
+    round_fp8._unsloth_gradient = True
+    attention.gated_delta_kernel = gated_delta_kernel
+    attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts = round_fp8, inverse, reduce_experts
 
 
 def _ensure_xing4_0_sliced_hyper_connection_base(model_type) -> None:
@@ -9118,10 +9359,14 @@ def _weights_read_in_call(cls):
 
 
 def _adaptable(root, path):
+    from .utils import _packed_only_experts
+
     parts = str(path).split(".")
     for split in range(len(parts)):
         owner = _navigate(root, ".".join(parts[:split])) if split else root
         if ".".join(parts[split:]) in _weights_read_in_call(type(owner)):
+            return False
+        if isinstance(owner, _packed_only_experts()):  # a merge would round the adapter to the experts' 4 bits
             return False
     return True
 
@@ -10145,6 +10390,8 @@ class FastMLXModel:
                         config_data = json.load(f)
                 except (json.JSONDecodeError, KeyError):
                     config_data = {}
+            else:
+                config_data = _mistral5_params_config(local_path)
             original_local_path = local_path
             patched_config_data = _mlx_vlm_config_override_data(config_data)
             if patched_config_data is not None:
@@ -10888,6 +11135,8 @@ class FastMLXModel:
             _ensure_exact_verify_sums_promoted()
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
+            _keep_mistral5_router_biases(model_type)
+            _ensure_mistral5_gradients(model_type)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
