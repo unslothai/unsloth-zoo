@@ -3841,6 +3841,21 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
                 assert {key[2]: verdict for key, verdict in inference._QSA_TREE_VERDICTS.items()} == {False: True, True: False}
         assert inference._QSA_TREE_SPLIT and all(inference._QSA_TREE_SPLIT.values())
         split = attention.split_attention
+        if not exact:
+            from unsloth_zoo.mlx import nax as _nax
+            seen_nax = []
+            with monkeypatch.context() as patch:
+                patch.setattr(attention, "split_attention", lambda *a, **kw: (seen_nax.append(kw.get("use_nax")) or split(*a, **kw)))
+                patch.setenv("UNSLOTH_MLX_NAX", "0")
+                _qwen4_verified(lm, _clone(cache), [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])[1].abort()
+                assert seen_nax and all(flag is False for flag in seen_nax)
+                seen_nax.clear()
+                patch.delenv("UNSLOTH_MLX_NAX", raising = False)
+                patch.setattr(inference, "_QSA_TREE_SPLIT", {k: v for k, v in inference._QSA_TREE_SPLIT.items() if not k[2]})
+                inference._qsa_tree_admit(lm, cache, 8)
+                seen_nax.clear()
+                _qwen4_verified(lm, _clone(cache), [first, *ids[1][:7]], _tree_block(QWEN4_TREES[8])[0])[1].abort()
+                assert seen_nax and all(flag is _nax.nax_available() for flag in seen_nax)
 
         def nudged(*args, **kwargs):
             out = split(*args, **kwargs)
