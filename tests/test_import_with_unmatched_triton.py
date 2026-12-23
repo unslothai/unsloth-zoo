@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
-"""torch._inductor.async_compile imports Triton, which fails when the installed Triton does not match torch (an older
-torch with the newest triton-windows). The compile options must still be built, or the error names torch, not Triton."""
+"""Compile options must still build when torch._inductor.async_compile fails to import (mismatched Triton)."""
 
 import os
 import pathlib
