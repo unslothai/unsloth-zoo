@@ -2155,7 +2155,7 @@ class BlockSwap:
 
     def can_extend(self):
         """Every swapped layer is a plain copy in host RAM (no disk tier, no encoded or card-resident copy)."""
-        return bool(self.indices) and not (
+        return bool(self.blocks) and not (
             self._compress or self._auto_switched or self._vram or self._to_spill or self._disk_tier is not None
             or self.__dict__.get("_held")
         ) and all(b.disk is None and not b.compressed() and not b.in_vram() for b in self.blocks)
@@ -2214,7 +2214,7 @@ class BlockSwap:
         if any(b.resident for b in self.blocks):
             self._arm(forward = True)
             return []
-        packed, chunks = [], len(self._chunks)
+        packed, chunks, pinned_before = [], len(self._chunks), self.pinned_bytes
         _begin_host_session()
         try:
             _check_host_fit([b.nbytes() for b in new])
@@ -2242,6 +2242,7 @@ class BlockSwap:
                 _restore_raw_weights(b)
                 b.resident = True
             del self._chunks[chunks:]
+            self.pinned_bytes = pinned_before
             self._arm(forward = True)
             raise
         finally:
@@ -4278,9 +4279,22 @@ _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL = 16
 _SMALL_LOGITS_MARGIN_BYTES = 512 << 20
 
 
+# Models (_plan_key) whose load fit only with the smaller logits charge: their later estimates use it too.
+_SMALL_LOGITS_LOADS = set()
+
+
+def _plan_key(text):
+    return tuple(_config_get(text, name) for name in ("model_type", "hidden_size", "num_hidden_layers"))
+
+
+def remember_small_logits(config, needed):
+    (_SMALL_LOGITS_LOADS.add if needed else _SMALL_LOGITS_LOADS.discard)(_plan_key(_text_config(config)))
+
+
 def _has_experts(text):
-    names = ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
-    return any((_config_get(text, name) or 0) > 1 for name in names)
+    counts = [_config_get(text, name) or 0
+              for name in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")]
+    return any((max(n, default = 0) if isinstance(n, (list, tuple)) else n) > 1 for n in counts)
 
 
 def _fused_loss_rows(tokens, hidden, vocab):
@@ -4294,11 +4308,10 @@ def _fused_loss_rows(tokens, hidden, vocab):
         return 0
 
 
-def _step_peak_bytes(text, tokens, hidden, vocab, activations, batch_size):
-    """max(activations, fp32 logits). Unsloth's fused loss builds one chunk of logits at a time, not 2048 rows, so a
-    large vocabulary is charged that chunk plus a margin, never more than the 2048 rows. A MoE keeps the 2048 rows (they
-    also cover a layer's decoded 4-bit expert stacks), as does a DDP rank (its batch 1 plan is never redone)."""
-    wide = max(activations, min(tokens, 2048) * vocab * 4)
+def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wide):
+    """max(activations, one chunk of the fused loss's logits) plus a margin, never more than `wide` (2048 rows of
+    logits). A MoE keeps `wide` (it also covers a layer's decoded 4-bit expert stacks), as does a DDP rank (its batch 1
+    plan is never redone)."""
     try:
         if _has_experts(text) or int(os.environ.get("WORLD_SIZE", "1") or 1) > 1:
             return wide
@@ -4434,13 +4447,14 @@ def residual_streams(text):
 
 
 def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes = 0,
-                                    logit_rows = None, safety_bytes = 256 << 20, fragmentation = 1 / 16,
-                                    flash_attention = None, device = None, known_batch = False):
+                                    logit_rows = 2048, safety_bytes = 256 << 20, fragmentation = 1 / 16,
+                                    flash_attention = None, device = None, known_batch = False, small_logits = None):
     """max(activations, fp32 logits of `logit_rows` rows) + `extra_bytes`, plus `fragmentation` for split allocator
     blocks. The loss runs at the end of forward and the activation peak is in backward, so they never coexist.
-    `logit_rows` (None: the rows Unsloth's loss builds at once, see _step_peak_bytes). `flash_attention` (None: whether
-    `device` is sm80+) adds the flash attention backward workspaces. `known_batch`: the trainer runs these rows, so
-    what they need (training_step_bytes) plus a fixed margin."""
+    `flash_attention` (None: whether `device` is sm80+) adds the flash attention backward workspaces. `known_batch`: the
+    trainer runs these rows, so what they need (training_step_bytes) plus a fixed margin. `small_logits`: charge the
+    logits the fused loss builds at once (_small_logits_peak), which leaves less room for a batch the load does not know;
+    None: only for a model that could load no other way."""
     if known_batch:
         return _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device)
     text = _text_config(config)
@@ -4454,10 +4468,11 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
         flash_attention = _flash_attention_backward(device)
     if flash_attention:
         activations += tokens * _flash_backward_bytes_per_token(text, hidden)
-    if logit_rows is None:
-        peak = _step_peak_bytes(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)))
-    else:
-        peak = max(activations, min(tokens, int(logit_rows)) * int(vocab) * 4)
+    peak = max(activations, min(tokens, int(logit_rows)) * int(vocab) * 4)
+    if small_logits is None:
+        small_logits = _plan_key(text) in _SMALL_LOGITS_LOADS
+    if small_logits:
+        peak = _small_logits_peak(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)), peak)
     # fla's kernel memory sits outside torch's allocator: no fragmentation on it.
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
     base = peak + int(extra_bytes) + states

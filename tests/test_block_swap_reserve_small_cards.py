@@ -13,8 +13,8 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""The training reserve offload_layers = "auto" plans with: the logits the fused loss really builds, plus a margin.
-No GPU needed."""
+"""The training reserve offload_layers = "auto" plans with: 2048 rows of logits, or, where that refuses the load, the
+logits the fused loss really builds plus a margin. No GPU needed."""
 
 import os
 import sys
@@ -25,19 +25,33 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pytest
 
-from unsloth_zoo.block_swap import estimate_training_reserve_bytes, training_step_bytes
+from unsloth_zoo import block_swap
+from unsloth_zoo.block_swap import estimate_training_reserve_bytes, remember_small_logits, training_step_bytes
 from unsloth_zoo.fused_losses import chunked_logprob, fused_linear
 
 GiB = 2**30
 GEMMA3_4B = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, num_attention_heads = 8, head_dim = 256)
 MARGIN = 512 << 20
-BARE = dict(safety_bytes = 0, fragmentation = 0, flash_attention = False)
+WIDE = dict(safety_bytes = 0, fragmentation = 0, flash_attention = False)
+BARE = dict(WIDE, small_logits = True)
 
 
 @pytest.fixture(autouse = True)
 def _sixteen_bit(monkeypatch):
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "0")
     monkeypatch.delenv("WORLD_SIZE", raising = False)
+    monkeypatch.setattr(block_swap, "_SMALL_LOGITS_LOADS", set())
+
+
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 32])
+def test_the_small_charge_is_only_for_a_load_that_needed_it(batch):
+    full = max(2048 * 262208 * 4, batch * 2048 * 2560 * 48)
+    assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, **WIDE) == full
+    remember_small_logits(GEMMA3_4B, True)
+    small = estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, **WIDE)
+    assert small == estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, **BARE) <= full
+    remember_small_logits(GEMMA3_4B, False)
+    assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, **WIDE) == full
 
 
 def test_logits_are_charged_at_the_chunk_the_fused_loss_builds():
@@ -56,7 +70,8 @@ def test_logits_are_charged_at_the_chunk_the_fused_loss_builds():
 @pytest.mark.parametrize("batch, reserved", [(1, 0.99), (2, 1.41), (4, 2.14)])
 def test_the_reserve_keeps_a_margin_over_the_measured_step(batch, reserved):
     lora = 29_802_496 * 10  # rank 16 on every language linear: weight, gradient, 8-bit Adam state
-    got = estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, extra_bytes = lora, flash_attention = True)
+    got = estimate_training_reserve_bytes(
+        GEMMA3_4B, 2048, batch, extra_bytes = lora, flash_attention = True, small_logits = True)
     assert got > (reserved + 0.4) * GiB
 
 
@@ -70,40 +85,68 @@ def test_a_ddp_rank_keeps_the_old_charge(monkeypatch):
     assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, **BARE) == 2048 * 262208 * 4
 
 
-@pytest.mark.parametrize("batch", [1, 2, 4, 8, 32])
-def test_the_charge_never_rises(batch):
-    old = estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, logit_rows = 2048, **BARE)
-    assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, **BARE) <= old
-
-
 def test_float32_training_doubles_the_activations_under_the_old_charge(monkeypatch):
     acts = 3 * 2048 * 2560 * 48
     assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, 3, **BARE) == acts + MARGIN + acts // 4
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
-    old = estimate_training_reserve_bytes(GEMMA3_4B, 2048, 3, logit_rows = 2048, **BARE)
+    old = estimate_training_reserve_bytes(GEMMA3_4B, 2048, 3, **WIDE)
     assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, 3, **BARE) == min(old, 2 * acts + MARGIN + acts // 2)
 
 
-def test_auto_plans_a_large_vocabulary_model_that_fits():
-    """A 262K vocabulary on a small card: the plan used to refuse although one training step fits."""
+def _plan(free, layer = None, max_host_bytes = None):
     transformers = pytest.importorskip("transformers")
+    import torch
     from unsloth_zoo.device_map_planner import plan_block_swap
     config = transformers.LlamaConfig(
         hidden_size = 256, intermediate_size = 512, num_hidden_layers = 4, num_attention_heads = 4,
         num_key_value_heads = 4, vocab_size = 262208, tie_word_embeddings = True,
     )
-    import torch
     with torch.device("meta"):
         model = transformers.LlamaForCausalLM(config)
-    plan = plan_block_swap(model = model, max_memory = {0: 2 * GiB}, seq_len = 2048)
-    assert plan.layers == 0
+        if layer is not None:
+            for block in model.model.layers:
+                layer(block)
+    return config, plan_block_swap(model = model, max_memory = {0: free}, seq_len = 2048, max_host_bytes = max_host_bytes)
 
 
-def test_a_moe_keeps_the_old_charge(monkeypatch):
+def test_auto_plans_a_large_vocabulary_model_that_fits():
+    """A 262K vocabulary on a small card: the plan used to refuse although one training step fits."""
+    config, plan = _plan(2 * GiB)
+    assert plan.layers == 0 and "batches of 2 x 2048 tokens" in plan.describe()
+    # The trainer's estimates follow the load, else it would refuse the batch the load made room for.
+    assert plan.reserve_bytes < 2 * GiB < estimate_training_reserve_bytes(config, 2048, 2, small_logits = False)
+    assert estimate_training_reserve_bytes(config, 2048, 2) < 2 * GiB
+
+
+def test_a_load_that_fits_with_the_full_charge_keeps_it():
+    _plan(2 * GiB)
+    config, plan = _plan(4 * GiB)
+    assert plan.reserve_bytes > 2 * GiB and "batches of" not in plan.describe()
+    assert not block_swap._SMALL_LOGITS_LOADS
+
+
+def test_a_load_that_fits_neither_way_names_the_smaller_charge():
+    from unsloth_zoo.device_map_planner import DeviceMapInfeasible
+    with pytest.raises(DeviceMapInfeasible, match = r"batches of 2 x 2048 tokens"):
+        _plan(GiB)
+    assert not block_swap._SMALL_LOGITS_LOADS
+
+
+def test_fused_expert_stacks_keep_the_full_charge():
+    import torch
+    from unsloth_zoo.device_map_planner import DeviceMapInfeasible
+
+    def experts(block):
+        block.mlp.stack = torch.nn.Parameter(torch.empty(4, 256, 8))
+    with pytest.raises(DeviceMapInfeasible):
+        _plan(2 * GiB, experts)
+
+
+def test_a_moe_keeps_the_old_charge():
     # Its decoded 4-bit expert stacks are not counted anywhere else, so the wider logit charge is their room.
-    monkeypatch.delenv("WORLD_SIZE", raising = False)
-    moe = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, num_local_experts = 32)
-    assert estimate_training_reserve_bytes(moe, 2048, **BARE) == 2048 * 262208 * 4
+    for experts in (dict(num_local_experts = 32), dict(moe_num_experts = [64, 64])):
+        moe = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, **experts)
+        assert estimate_training_reserve_bytes(moe, 2048, **BARE) == 2048 * 262208 * 4
 
 
 def _shape(kind, hidden, mlp, heads, head_dim, vocab):

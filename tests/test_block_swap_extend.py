@@ -129,6 +129,7 @@ def test_nothing_happens_without_a_new_layer(device):
     assert swap.extend(layers, [1]) == [] and swap.more_layers(layers, 1 << 40, {device: 0}) == ([], {device: 0})
     swap._disk_tier = None
     swap.remove()
+    assert not swap.can_extend()
 
 
 @pytest.mark.parametrize("where", ["check", "pack"])
@@ -152,7 +153,7 @@ def test_a_failed_growth_leaves_the_old_swap_working(device, monkeypatch, where)
         monkeypatch.setattr(_mod._Block, "pack", pack)
     with pytest.raises(ValueError, match = "no host RAM"):
         swap.extend(layers, [1, 5])
-    assert swap.indices == [3, 7]
+    assert swap.indices == [3, 7] and swap.pinned_bytes <= swap.ram_bytes()
     if where == "check":
         assert ptrs == [layers[i].base.weight.data_ptr() for i in (1, 5)]
     assert _same(want, _step(layers, device))
