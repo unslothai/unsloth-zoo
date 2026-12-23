@@ -33,7 +33,7 @@ from unsloth_zoo.mlx import inference as zoo_inference
 from unsloth_zoo.mlx import offload as zoo_offload
 from unsloth_zoo.mlx.loader import (
     FastMLXModel, _MLXQuantizationSpec, _apply_mlx_quantization, _apply_offload, _auto_offload,
-    _convert_mlx_dtype, _finish_load, _load_mlx_vlm_with_extra_weight_filter, _mlx_save_pretrained_merged, _settle_offload,
+    _convert_mlx_dtype, _eval_in_chunks, _finish_load, _load_mlx_vlm_with_extra_weight_filter, _mlx_save_pretrained_merged, _settle_offload,
 )
 from unsloth_zoo.mlx.offload import (
     DiskEmbedding, OffloadSwitchGLU, context_bytes, offload_experts, offload_footprint, offload_inventory,
@@ -613,6 +613,95 @@ def test_load_reads_weights_in_bounded_evals(tmp_path, monkeypatch):
     assert mx.get_active_memory() - before >= _BYTES
 
 
+@pytest.mark.parametrize("device", [mx.gpu, mx.cpu])  # only the GPU reports a working set
+@pytest.mark.parametrize("cast", [False, True])
+def test_load_reads_weights_wired(tmp_path, monkeypatch, cast, device):
+    model = _lazy_model(tmp_path)
+    limits, at_eval, real_eval, set_wired = [0], [], mx.eval, mx.set_wired_limit
+    monkeypatch.setattr(mx, "eval", lambda *args: at_eval.append(limits[-1]) or real_eval(*args))
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
+    with mx.stream(device):
+        if cast:  # reads the weights before the load's last step
+            _convert_mlx_dtype(model, mx.bfloat16)
+        else:
+            _finish_load(model, None)
+    assert set(at_eval) == {mx.device_info(mx.gpu)["max_recommended_working_set_size"]} and limits[-1] == 0
+
+
+@pytest.mark.parametrize("load_first", [True, False])
+def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monkeypatch, load_first):
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    def limit():
+        found = mx.set_wired_limit(0)
+        mx.set_wired_limit(found)
+        return found
+
+    @contextlib.contextmanager
+    def generation():
+        with generation_mode(nn.Linear(4, 4)), zoo_inference._wired_limit_of(0, None):
+            yield
+
+    def overlap(*args):
+        monkeypatch.setattr(mx, "eval", real_eval)
+        other.submit(reply.__enter__ if load_first else finish).result()
+        assert limit() == wired
+        mx.set_cache_limit(3 << 30)   # as an offloaded model's cap would be installed meanwhile
+        real_eval(*args)
+
+    before, real_eval, reply = limit(), mx.eval, generation()
+    wired, cache_before = mx.device_info(mx.gpu)["max_recommended_working_set_size"], mx.set_cache_limit(2 << 30)
+    finish = lambda: reply.__exit__(None, None, None)
+    model = _lazy_model(tmp_path)
+    with concurrent.futures.ThreadPoolExecutor(1) as other:
+        if not load_first:
+            other.submit(reply.__enter__).result()
+        monkeypatch.setattr(mx, "eval", overlap)
+        _eval_in_chunks(model.parameters())
+        cap = mx.set_cache_limit(cache_before)
+        if load_first:
+            assert limit() == wired
+            other.submit(finish).result()
+            mx.set_cache_limit(cache_before)
+    assert limit() == before and cap == 3 << 30
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("vlm", [False, True])
+def test_a_load_ending_during_a_reply_leaves_it_wired(monkeypatch, vlm, stopped):
+    import mlx_lm
+    import mlx_vlm
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.generate import shared_wired_limit
+
+    stock = sys.modules["mlx_vlm.generate.common" if vlm else "mlx_lm.generate"].wired_limit
+    before = mx.set_wired_limit(0)
+    seen, load = [], shared_wired_limit()
+
+    def stream_generate(model, *args, **kwargs):
+        with stock(model):
+            load.__exit__(None, None, None)
+            seen.append(mx.set_wired_limit(mx.device_info(mx.gpu)["max_recommended_working_set_size"]))
+            yield SimpleNamespace(token = 3, generation_tokens = 1)
+
+    def put(tokens):
+        if stopped and seen:
+            raise KeyboardInterrupt
+
+    model = nn.Linear(4, 4)
+    model._tokenizer = model._processor = SimpleNamespace(bos_token = None, eos_token_ids = {0})
+    model._is_vlm_model = vlm
+    monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream_generate)
+    load.__enter__()
+    try:
+        with pytest.raises(KeyboardInterrupt) if stopped else contextlib.nullcontext():
+            loader._mlx_generate(model, input_ids = [[1, 2]], max_new_tokens = 1, streamer = SimpleNamespace(put = put, end = lambda: None))
+        assert seen == [mx.device_info(mx.gpu)["max_recommended_working_set_size"]]
+        assert mx.set_wired_limit(before) == 0
+    finally:
+        mx.set_wired_limit(before)
+
+
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
     model = _lazy_model(tmp_path)
 
@@ -830,6 +919,14 @@ def _ram_table(tmp_path, kind = "sharded_quantized", fraction = 1.0):
     model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
     offload_ple(model, str(tmp_path), fraction)
     return _site(model, name), module
+
+
+def test_table_rows_kept_in_memory_are_read_wired(tmp_path, monkeypatch):
+    limits, at_read, to_mx, set_wired = [0], [], zoo_offload._Field.to_mx, mx.set_wired_limit
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
+    monkeypatch.setattr(zoo_offload._Field, "to_mx", lambda field, buffer: at_read.append(limits[-1]) or to_mx(field, buffer))
+    _ram_table(tmp_path, fraction = 0.5)
+    assert set(at_read) == {mx.device_info(mx.gpu)["max_recommended_working_set_size"]} and limits[-1] == 0
 
 
 def _warm_chunk(cache):
@@ -2766,7 +2863,7 @@ def test_context_bytes(tmp_path):
 def test_auto_offload(tmp_path, monkeypatch):
     # The rule keeps 4 GiB of margin and reserve, so a small runner's own budget fits nothing.
     device_info = mx.device_info
-    monkeypatch.setattr(mx, "device_info", lambda: {**device_info(), "max_recommended_working_set_size": 64 << 30})
+    monkeypatch.setattr(mx, "device_info", lambda *args: {**device_info(*args), "max_recommended_working_set_size": 64 << 30})
     model = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4, "vocab_size": 16, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 8}))
     with warnings.catch_warnings():
