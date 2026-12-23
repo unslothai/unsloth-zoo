@@ -20,6 +20,7 @@ from .fla_vendor import *
 from .hub_kernel_export_check import *
 from .gdn_causal_conv1d import *
 from .gemma import *
+from .gemma3_text_rows import *
 from .misc import *
 from .t5 import *
 from .granitemoehybrid import *
