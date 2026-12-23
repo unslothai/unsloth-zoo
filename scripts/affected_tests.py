@@ -224,7 +224,10 @@ def main() -> int:
     with ThreadPoolExecutor(args.workers) as pool:
         alone = pool.map(head, enumerate([path] for path in again))
         base = pool.map(before, enumerate([path] for path in again if (tree / path).exists()))
-        alone, base = list(alone), [r for r in base if r["started"]]
+        alone, base = list(alone), list(base)
+    unknown = {r["files"][0] for r in base if not r["started"]}
+    base = [r for r in base if r["started"]]
+    late = {test for r in base for test, state in r["seen"].items() if state == "late"}
     red = {test for r in base for test, state in r["seen"].items() if state == "failed"}
     crashed = {r["files"][0] for r in base for test in r["seen"] if test.startswith("pytest exit")}
     confirmed, unfinished = {}, set()
@@ -245,6 +248,8 @@ def main() -> int:
     for test, path in sorted(confirmed.items()):
         if test in red or (test.startswith("pytest exit") and path in crashed):
             print(f"::warning::{test} fails without this pull request too")
+        elif test in late or path in unknown:
+            print(f"::warning::{test} fails, and the time limit came before it could run on the base commit")
         else:
             print(f"::error::{test} fails with this pull request and not without it")
             ours += 1

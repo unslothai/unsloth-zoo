@@ -148,3 +148,32 @@ def test_a_crash_is_red_only_when_new(repo) -> None:
     assert "::error::pytest exit 3" in got.stdout
     got = repo(SOURCE.replace("x * LIMIT", "LIMIT * x"))
     assert got.returncode == 0, got.stdout + got.stderr
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_an_unfinished_base_run_blames_nobody(tmp_path, monkeypatch, capsys, started) -> None:
+    path, test = "tests/test_x.py", "tests.test_x::test_x"
+
+    class Run:
+        def __init__(self, python, tree, deadline, out):
+            self.base = out.name == "base"
+            self.log = tmp_path / "log"
+            self.log.write_text("")
+
+        def __call__(self, numbered):
+            if self.base and not started:
+                return {"files": numbered[1], "started": False}
+            return {"files": numbered[1], "started": True, "log": self.log, "seen": {test: "late" if self.base else "failed"}}
+
+    def git(*args):
+        if args[0] == "worktree":
+            (Path(args[3]) / "tests").mkdir(parents = True)
+            (Path(args[3]) / path).write_text("")
+
+    monkeypatch.setattr(affected, "Run", Run)
+    monkeypatch.setattr(affected, "git", git)
+    monkeypatch.setattr(affected, "select", lambda base: [path])
+    monkeypatch.setattr(affected.tempfile, "mkdtemp", lambda **kwargs: str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["affected_tests.py", "--python", "python"])
+    assert affected.main() == 0
+    assert f"::warning::{test} fails, and the time limit" in capsys.readouterr().out
