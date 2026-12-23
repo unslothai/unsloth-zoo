@@ -101,10 +101,9 @@ def test_cpu_get_peft_model_trains_only_layers_that_learn(name, targets):
 @pytest.mark.parametrize("targets, expected", [
     (["q_proj", "weights_proj"], {"weights_proj"}),
     (["v_proj", "indexer.q_proj"], {"q_proj"}),
-], ids = ["leaf only the indexer has", "path through the indexer"])
+    (["v_proj", *(f"model.layers.{i}.self_attn.indexer.q_proj" for i in range(2))], {"q_proj"}),
+], ids = ["leaf only the indexer has", "path through the indexer", "full path"])
 def test_naming_the_indexer_keeps_it_with_a_warning(route, targets, expected, monkeypatch):
-    if route == "regex" and "indexer.q_proj" in targets:
-        pytest.skip("get_peft_regex reads every entry as a leaf name")
     from unsloth_zoo import peft_utils
     warnings = []
     monkeypatch.setattr(peft_utils.logger, "warning", lambda message, *a, **k: warnings.append(message))
