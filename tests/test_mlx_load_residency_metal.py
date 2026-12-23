@@ -450,14 +450,15 @@ def test_load_reads_weights_in_bounded_evals(tmp_path, monkeypatch):
 def test_load_reads_weights_wired(tmp_path, monkeypatch, cast, device):
     model = _lazy_model(tmp_path)
     limits, at_eval, real_eval, set_wired = [0], [], mx.eval, mx.set_wired_limit
-    monkeypatch.setattr(mx, "eval", lambda *args: at_eval.append(limits[-1]) or real_eval(*args))
+    monkeypatch.setattr(mx, "eval", lambda *args: at_eval.append((limits[-1], zoo_offload._ram_holds)) or real_eval(*args))
     monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
     with mx.stream(device):
         if cast:  # reads the weights before the load's last step
             _convert_mlx_dtype(model, mx.bfloat16)
         else:
             _finish_load(model, None)
-    assert set(at_eval) == {mx.device_info(mx.gpu)["max_recommended_working_set_size"]} and limits[-1] == 0
+    assert set(at_eval) == {(mx.device_info(mx.gpu)["max_recommended_working_set_size"], 1)}  # no PLE cache grows meanwhile
+    assert limits[-1] == zoo_offload._ram_holds == 0
 
 
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
@@ -682,15 +683,88 @@ def _ram_table(tmp_path, kind = "sharded_quantized", fraction = 1.0):
 def test_table_rows_kept_in_memory_are_read_wired(tmp_path, monkeypatch):
     limits, at_read, to_mx, set_wired = [0], [], zoo_offload._Field.to_mx, mx.set_wired_limit
     monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
-    monkeypatch.setattr(zoo_offload._Field, "to_mx", lambda field, buffer: at_read.append(limits[-1]) or to_mx(field, buffer))
+    monkeypatch.setattr(zoo_offload._Field, "to_mx", lambda field, buffer: at_read.append((limits[-1], zoo_offload._ram_holds)) or to_mx(field, buffer))
     _ram_table(tmp_path, fraction = 0.5)
-    assert set(at_read) == {mx.device_info(mx.gpu)["max_recommended_working_set_size"]} and limits[-1] == 0
+    assert set(at_read) == {(mx.device_info(mx.gpu)["max_recommended_working_set_size"], 1)}
+    assert limits[-1] == zoo_offload._ram_holds == 0
 
 
 def _warm_chunk(cache):
     chunk = cache.next_chunk(0)
     chunk.run()
     assert chunk.publish(0)
+
+
+def _set_vm_pages(monkeypatch, free = 0, files = 0, purgeable = 0, internal = 0, wire = 0):
+    from unsloth_zoo.mlx import _memory
+
+    pages = lambda gib: int(gib * 2**30) // zoo_offload.mmap.PAGESIZE
+    fresh = {b"vm.page_free_count": free, b"vm.page_pageable_external_count": files, b"vm.page_purgeable_count": purgeable}
+    monkeypatch.setattr(_memory, "_sysctl", lambda name: pages(fresh[name]))
+    stats = _memory._VMStatistics(internal = pages(internal), wire = pages(wire))
+    monkeypatch.setattr(_memory, "_vm_statistics", lambda: (stats, zoo_offload.mmap.PAGESIZE))
+
+
+@pytest.mark.parametrize("pages, metal, spare", [
+    (dict(free = 3, files = 14, internal = 10), 0, 7),               # 10 of 27 GiB stay file cache
+    (dict(free = 3, files = 5, internal = 19), 0, -2),               # free pages the file cache will want are not spare
+    (dict(free = 3, files = 14, internal = 10, purgeable = 1), 0, 8),
+    (dict(free = 3, files = 14, internal = 10, wire = 20), 5.4, 5),  # our wired buffers raise the floor
+    (dict(free = 3, files = 14, internal = 10, wire = 2.7), 27, 6),
+])
+def test_available_memory_leaves_macos_its_file_cache(monkeypatch, pages, metal, spare):
+    from unsloth_zoo.mlx import _memory
+
+    monkeypatch.setattr(_memory, "_BANKS", weakref.WeakSet())
+    _set_vm_pages(monkeypatch, **pages)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: int(metal * 2**30))
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    assert _memory._available() / 2**30 == pytest.approx(spare, abs = 1e-3)
+
+
+def test_ple_ram_yields_to_compression(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import _memory
+
+    table, module = _ram_table(tmp_path, "quantized")
+    cache, moved = table._ram, [5 << 30]
+    monkeypatch.setattr(_memory, "_squeezed_bytes", lambda: moved[0])
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 9 << 30)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *a, **kw: 1 << 30)
+    x = mx.array([[3, 91, 200]])
+
+    def until(done, seconds = 5):
+        deadline = time.monotonic() + seconds
+        while not done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return done()
+
+    with zoo_offload.hold_ram_fills():
+        np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
+        assert not until(lambda: cache.size, 1) and cache.last is not None
+    assert until(lambda: cache.size == cache.total * cache.width)
+    moved[0] += zoo_offload._SQUEEZE - 1
+    time.sleep(0.4)
+    assert cache.size
+    time.sleep(1)  # an old trickle does not add up
+    moved[0] += zoo_offload._SQUEEZE - 1
+    time.sleep(0.4)
+    assert cache.size
+
+    def squeeze_some():   # under the threshold each time, over it within a second
+        moved[0] += zoo_offload._SQUEEZE // 2
+        time.sleep(0.2)
+        return not cache.size
+
+    assert until(squeeze_some)
+    assert cache.retry > time.monotonic() + 20 and cache.watermark == 10 << 30
+    np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
+
+
+def test_warm_inference_holds_ple_ram_fills(monkeypatch):
+    held = []
+    monkeypatch.setattr(zoo_inference, "_warm_inference", lambda *args: held.append(zoo_offload._ram_holds))
+    zoo_inference.warm_inference(SimpleNamespace())
+    assert held == [1] and zoo_offload._ram_holds == 0
 
 
 def test_ple_ram_eviction_during_staged_read(tmp_path, monkeypatch):
@@ -780,6 +854,7 @@ def test_ple_ram_warmer(tmp_path, monkeypatch):
     monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *a, **kw: limit - used if started.is_set() else 1 << 30)
     monkeypatch.setattr(zoo_offload, "_pread_into", block)
     monkeypatch.setattr(zoo_offload, "_balance_ram", observe)
+    monkeypatch.setattr(zoo_offload._memory, "_squeezed_bytes", lambda: 0)  # other apps' load on this Mac
     x = mx.array([[3, 91, 200]])
     np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
     worker = zoo_offload._ram_worker
@@ -805,7 +880,7 @@ def test_ple_ram_ane_reservation(tmp_path, monkeypatch, physical):
     monkeypatch.setattr(_memory, "_BANKS", banks)
     monkeypatch.setattr(ane, "_BANKS", banks)
     monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
-    monkeypatch.setattr(_memory, "_sysctl", lambda name: (8 << 30) // zoo_offload.mmap.PAGESIZE)
+    _set_vm_pages(monkeypatch, free = 8)
     monkeypatch.setattr(mx, "get_memory_limit", lambda: 6 << 30)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
@@ -814,8 +889,9 @@ def test_ple_ram_ane_reservation(tmp_path, monkeypatch, physical):
     monkeypatch.setattr(zoo_offload, "_ram_caches", weakref.WeakSet([cache]))
     free = zoo_offload._TRANSIENT_RESERVE + (256 << 20) + zoo_offload._RAM_CHUNK + cache.size
     if physical:
-        pages = zoo_offload._TRANSIENT_RESERVE // zoo_offload.mmap.PAGESIZE
-        monkeypatch.setattr(_memory, "_sysctl", lambda name: pages if name == b"vm.page_free_count" else 0)
+        # What the file cache leaves is the reserve plus less than a page, so only the incoming bank evicts.
+        _set_vm_pages(monkeypatch, free = (zoo_offload._TRANSIENT_RESERVE * 27 / 17 + zoo_offload.mmap.PAGESIZE) / 2**30)
+        assert zoo_offload._ram_room(0) >= 0
     else:
         monkeypatch.setattr(mx, "get_active_memory", lambda: (6 << 30) - free)
     proj = nn.QuantizedLinear(64, 64)
@@ -835,6 +911,7 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     table, module = _ram_table(tmp_path, fraction = 0.5)
     cache = table._ram
     cache.step = 200
+    monkeypatch.setattr(_memory, "_squeezed_bytes", lambda: 0)  # other apps' load on this Mac
     bank = ane._Bank.__new__(ane._Bank)
     bank.bytes, bank.users, bank.program = 100, 1, SimpleNamespace(close = lambda: None)
     banks = weakref.WeakSet([bank])
@@ -848,7 +925,7 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(zoo_offload, "_available", lambda: 8 << 30)
     with mx.stream(mx.cpu):
         assert _memory._cache_room() == (6 << 30) - 1200
-    monkeypatch.setattr(_memory, "_sysctl", lambda name: 0)
+    _set_vm_pages(monkeypatch)
     assert _memory._available() == 0
     bank.release()
     assert _memory._cache_room() == (6 << 30) - 900

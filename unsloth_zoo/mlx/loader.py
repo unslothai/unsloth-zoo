@@ -9781,9 +9781,10 @@ def _eval_in_chunks(tree):
     from mlx.utils import tree_flatten
 
     from .inference import _wired_limit_of
+    from .offload import hold_ram_fills
 
     # Unwired, weights the GPU has not used yet are compressed to make room for the file cache's copy of them.
-    with _wired_limit_of(0, None):
+    with _wired_limit_of(0, None), hold_ram_fills():
         chunk, size = [], 0
         for _, value in tree_flatten(tree):
             if chunk and size + value.nbytes > _EVAL_CHUNK_BYTES:

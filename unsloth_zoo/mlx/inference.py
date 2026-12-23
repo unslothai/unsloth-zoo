@@ -25186,7 +25186,8 @@ def warm_inference(model, int8_prefill = None, ane_prefill = None, fast_verify =
         ane_prefill = resident.ane_prefill if ane_prefill is None else ane_prefill
         resident.invalidate()
     try:
-        _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width)
+        with offload.hold_ram_fills():
+            _warm_inference(model, int8_prefill, ane_prefill, fast_verify, verify_batch_size, verify_max_width)
     finally:
         if resident is not None:
             model.__dict__[_RESIDENT_SCOPES] = resident
