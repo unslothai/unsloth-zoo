@@ -391,6 +391,17 @@ class _MLXTokenizedDatasetView:
         item["attention_mask"] = [1] * len(encoded)
         return item
 
+    def _warn_plain_text_without_bos(self):
+        from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
+        try:
+            row = self._dataset[0]
+            if isinstance(row, dict) and "input_ids" in row: return
+            if self._formatting_func is not None: row = self._formatting_func(row)
+            texts = collect_mlx_texts(self._tokenizer, row, dataset_text_field = self._dataset_text_field)
+        except Exception:
+            return
+        _warn_plain_text_without_bos(self._tokenizer, self._tokenizer, texts[0] if texts else None, "train")
+
 
 class _PeekedBatchStream:
     """Yields pending batches first; close is forwarded since itertools.chain has no close."""
@@ -2953,6 +2964,7 @@ class MLXTrainer:
                 model_type=model_type,
                 append_eos=bool(getattr(self.args, "append_eos", True)),
             )
+            self.train_dataset._warn_plain_text_without_bos()
 
         # Freeze non-LoRA params when LoRA is detected. Otherwise LayerNorm
         # weights stay trainable and adaptive optimizers NaN on step 1 (their

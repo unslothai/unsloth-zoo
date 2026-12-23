@@ -4266,6 +4266,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos
+    from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
 
@@ -4415,6 +4416,8 @@ def sft_prepare_dataset(
             if (test_text is not None and test_text.startswith(bos_token)) or not add_special_tokens:
                 print("Unsloth: We found double BOS tokens - we shall remove one automatically.")
         pass
+
+        _warn_plain_text_without_bos(processing_class, tokenizer, test_text, dataset_name)
 
         # Plain text gets an EOS (as TRL does), so the model learns where a document ends and packed documents stay
         # apart. Rows already ending in EOS or any special token (chat-formatted text, notebooks adding EOS_TOKEN)
