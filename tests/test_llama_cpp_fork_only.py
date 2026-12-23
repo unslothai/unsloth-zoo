@@ -345,6 +345,25 @@ def test_upstream_tag_mapping_scans_past_three_release_pages(mod, monkeypatch):
     assert len(calls) == 5
 
 
+def test_upstream_tag_mapping_takes_the_newest_release_by_date(mod, monkeypatch):
+    # The order GitHub returned on 2026-12-22: the newest release of b13171 was second. The
+    # page ends inside the releases of b13171, so the next page is read too.
+    def release(tag, published_at):
+        return {**_release(tag), "published_at": published_at}
+
+    first = [_release(f"b{20000 - i}-mix-x") for i in range(98)]
+    first += [
+        release("b13171-mix-ed41b12", "2026-12-19T03:07:07Z"),
+        release("b13171-mix-036ab38", "2026-12-19T10:21:24Z"),
+    ]
+    second = [release("b13171-mix-8dc11a8", "2026-12-18T12:33:00Z")]
+    second += [release("b13146-mix-b2e591c", "2026-12-11T11:24:58Z")]
+    calls = _serve_release_list(mod, monkeypatch, [first, second])
+    mod._FORK_RELEASE_TAGS.clear()
+    assert mod._fork_release_tag_for("b13171") == "b13171-mix-036ab38"
+    assert len(calls) == 2
+
+
 def test_offline_pin_skips_a_newer_unusable_stage(mod, monkeypatch):
     monkeypatch.setattr(mod, "_requests_get_with_retries",
                         lambda *a, **k: pytest.fail("offline must not list releases"))
