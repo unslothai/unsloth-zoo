@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A compiled class only calls `<Class>_forward`, where the layer loop is: the hook must still find the tower."""
+"""The requires_grad hook must still find the layer loop in a compiled class's `<Class>_forward`."""
 
 import functools
 
