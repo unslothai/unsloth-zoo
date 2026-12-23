@@ -8,6 +8,8 @@ transformers = pytest.importorskip("transformers")
 
 from unsloth_zoo.cpu import ops
 
+TORCH_REPEATS = tuple(int(part) for part in torch.__version__.split(".")[:2]) >= (2, 9)
+
 
 @pytest.fixture
 def attention(monkeypatch):
@@ -46,6 +48,7 @@ def _step(model, batch):
 @pytest.mark.parametrize("kv_heads, batch, repeats", [(1, 2, True), (2, 1, True), (1, 1, False), (1, 3, False), (4, 4, False)])
 def test_backward_repeats_too_few_key_heads(monkeypatch, attention, kv_heads, batch, repeats):
     monkeypatch.setattr(torch, "get_num_threads", lambda: 4)
+    repeats = repeats and TORCH_REPEATS
     model = _model(kv_heads)
     loss, grads = _step(model, batch)
     assert attention == [not repeats] * 2
@@ -62,6 +65,18 @@ def test_no_grad_forward_keeps_the_shared_heads(monkeypatch, attention):
     with torch.no_grad():
         _model(1)(input_ids = torch.arange(16)[None])
     assert attention == [True] * 2
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_reference_forward_matches_the_policy_forward(monkeypatch, attention, dtype):
+    """DPO / GRPO compare a no-grad forward with the training one: equal weights must give equal logits."""
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 16)
+    model, ids = _model(1).to(dtype), torch.arange(32).reshape(2, 16)
+    policy = model(input_ids = ids).logits
+    with torch.no_grad():
+        reference = model(input_ids = ids).logits
+    assert attention == [not TORCH_REPEATS] * 2 + [True] * 2
+    assert torch.equal(policy.detach(), reference)
 
 
 def test_compiled_choice_has_no_graph_break(monkeypatch, attention):

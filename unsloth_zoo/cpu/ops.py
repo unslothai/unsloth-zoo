@@ -882,12 +882,15 @@ def patch_cpu_sdpa_gqa():
     if getattr(original, "_unsloth_cpu", False):
         return True
     from packaging.version import Version
-    if Version(torch.__version__.split("+")[0]) < Version("2.5.0"):
+    torch_version = Version(torch.__version__.split("+")[0])
+    if torch_version < Version("2.5.0"):
         return False
+    # Before torch 2.9 shared heads take the math kernel: repeating would round differently from the no-grad reference.
+    can_repeat = torch_version >= Version("2.9.0")
 
     @functools.wraps(original)
     def use_gqa_in_sdpa(attention_mask, key, *args, **kwargs):
-        if (isinstance(key, torch.Tensor) and not isinstance(key, torch.fx.Proxy) and key.device.type == "cpu"
+        if (can_repeat and torch.is_grad_enabled() and isinstance(key, torch.Tensor) and key.requires_grad and key.device.type == "cpu"
                 and key.dim() == 4 and os.environ.get("TRANSFORMERS_SDPA_FORCE_GQA", "0") != "1" and _gqa_backward_starves(key)):
             return False
         if original(attention_mask, key, *args, **kwargs):
