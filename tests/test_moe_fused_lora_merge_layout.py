@@ -455,8 +455,7 @@ def test_the_patches_are_idempotent(moe_param_wrapper_patch):
     assert not getattr(
         _pristine_get_delta_weight(), "_unsloth_moe_layout_patched", False,
     ), "the patch wrapped itself, so the original is no longer reachable"
-    # Another patch may sit on top (portable_expert_adapters) with this one's marker copied by functools.wraps, so count
-    # this patch's function, by name since it usually comes from the compiled cache copy of moe_utils.
+    # Matched by code name: identity fails on the compiled cache copy; functools.wraps copies the marker onto outer patches.
     names = []
     inspect.unwrap(PeftModel.save_pretrained, stop=lambda function: names.append(function.__code__.co_name))
     own = MU._patched_peft_model_save_pretrained.__code__.co_name
