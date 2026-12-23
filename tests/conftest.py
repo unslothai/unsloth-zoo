@@ -276,7 +276,7 @@ def own_remote_code_cache(tmp_path, monkeypatch):
     cache.mkdir()
     monkeypatch.setenv("HF_MODULES_CACHE", str(cache))
     monkeypatch.setattr(dynamic_module_utils, "HF_MODULES_CACHE", str(cache))
-    monkeypatch.syspath_prepend(str(cache))
+    monkeypatch.syspath_prepend(str(cache))  # transformers appends, so a folder leaked by another test would win
     before = _remote_code_modules()
     for name in before: del sys.modules[name]
     yield str(cache)
