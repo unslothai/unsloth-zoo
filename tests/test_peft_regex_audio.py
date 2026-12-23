@@ -19,6 +19,7 @@ additive; off is inert; on leaves non-audio models byte-identical; Gemma 4 / Gem
 embed_audio/embed_vision projections; conv and norm never match."""
 import re
 import pytest
+import torch
 import torch.nn as nn
 
 from unsloth_zoo.peft_utils import get_peft_regex
@@ -167,9 +168,12 @@ def _gemma4(size="E2B"):
                    (f"{b}.attention.norm_post_attn", lambda: nn.LayerNorm(8))]
     lin += ["audio_tower.subsample_conv_projection.input_proj_linear",
             "audio_tower.output_proj"]
-    lin += ["embed_vision.embedding_projection", "embed_audio.embedding_projection"]
+    lin += ["embed_audio.embedding_projection"]
     if size == "12B":
-        lin += ["vision_embedder.patch_dense"]
+        # The loaded module names; its checkpoints say vision_embedder.patch_dense / embed_vision.embedding_projection.
+        lin += ["embed_vision.patch_dense", "embed_vision.multimodal_embedder.embedding_projection"]
+    else:
+        lin += ["embed_vision.embedding_projection"]
     return FakeModel(lin, others, name=f"unsloth/gemma-4-{size}-it", model_type="gemma4")
 
 
@@ -264,7 +268,41 @@ def test_vision_flag_attaches_vision_projector(builder):
     on = matched(get_peft_regex(model, finetune_vision_layers=True,
                                 finetune_language_layers=True,
                                 finetune_audio_layers=False), ns)
-    assert any(n.endswith("embed_vision.embedding_projection") for n in on)
+    vision_embedder = [n for n in ns if ".embed_vision." in n]
+    assert vision_embedder and set(vision_embedder) <= on
+
+
+GEMMA4_12B_VISION = {"model.embed_vision.patch_dense", "model.embed_vision.multimodal_embedder.embedding_projection"}
+
+
+@pytest.fixture(scope="module")
+def gemma4_12b():
+    """Transformers' own Gemma 4 12B class, without weights: a renamed module must fail here, not go untrained."""
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Gemma4UnifiedForConditionalGeneration"):
+        pytest.skip("this transformers has no Gemma 4 12B")
+    config = transformers.Gemma4UnifiedConfig(vision_config=transformers.Gemma4UnifiedVisionConfig())
+    text = config.text_config
+    text.num_hidden_layers = 2
+    text.layer_types = ["sliding_attention", "full_attention"]
+    with torch.device("meta"):
+        return transformers.Gemma4UnifiedForConditionalGeneration(config)
+
+
+@pytest.mark.parametrize("flags,expected", [
+    (dict(), GEMMA4_12B_VISION),
+    (dict(finetune_language_layers=False), GEMMA4_12B_VISION),
+    (dict(finetune_vision_layers=False), set()),
+    (dict(finetune_mlp_modules=False), set()),
+    (dict(target_modules=["q_proj", "patch_dense"]), {"model.embed_vision.patch_dense"}),
+])
+def test_gemma4_12b_vision_flag_trains_its_vision_part(gemma4_12b, flags, expected):
+    # This model has no vision tower: these two Linears are all of its vision part.
+    ns = linear_names(gemma4_12b)
+    assert {n for n in ns if "vision" in n} == GEMMA4_12B_VISION
+    on = matched(get_peft_regex(gemma4_12b, **flags), ns)
+    assert {n for n in on if "vision" in n} == expected
+    assert any(".language_model." in n for n in on) is flags.get("finetune_language_layers", True)
 
 
 def test_audio_only_does_not_match_language():
@@ -392,7 +430,7 @@ def test_embedder_branches_gated_to_gemma_model_type():
     gem = _gemma4("12B")
     gon = matched(get_peft_regex(gem, finetune_vision_layers=True,
                                  finetune_language_layers=True), linear_names(gem))
-    assert any(n.endswith("embed_vision.embedding_projection") for n in gon)
+    assert any(n.endswith("embed_vision.multimodal_embedder.embedding_projection") for n in gon)
 
 
 def test_projector_branches_gated_under_mlp_flag():

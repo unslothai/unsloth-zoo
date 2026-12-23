@@ -30,6 +30,7 @@ __all__ = [
 import os
 
 import torch
+from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 from . import moe_ready_epoch as _ready_epoch
@@ -653,6 +654,7 @@ def _combine(y, routing_weights, sorted_tokens, expert_ids, sorted_idx, num_toke
         and y.is_cuda and not is_rocm_torch(torch)
         # FakeTensor / subclass probes must not reach the kernel: a failure there disables it process-wide.
         and type(y) is torch.Tensor and type(w) is torch.Tensor and type(sorted_idx) is torch.Tensor
+        and not is_cpp_fake_tensor(y)
     ):
         from .moe_triton_kernels import weighted_unpermute
         out = weighted_unpermute(y, sorted_idx, w, num_tokens, top_k, out_dtype = torch.float32)

@@ -6660,10 +6660,13 @@ def _centered_routed_class(base):
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
 
 
-def _rope_tables_body(offset, frequencies, scale, length, dtype):
+def _rope_tables_body(offset, frequencies, scale, length, dtype, positions = None):
     # EagerRoPE's angles and dtype rounding, as (batch, 1, length, half, frequency); the sine carries the rotation's sign.
     dtype = getattr(mx, dtype)
-    positions = mx.arange(length, dtype = mx.float32).reshape(1, 1, length, 1, 1) + offset.reshape(-1, 1, 1, 1, 1)
+    if positions is None:
+        positions = mx.arange(length, dtype = mx.float32).reshape(1, 1, length, 1, 1) + offset.reshape(-1, 1, 1, 1, 1)
+    else:
+        positions = positions.astype(mx.float32).reshape(1, 1, length, 1, 1)
     angles = positions * scale * frequencies
     sin = mx.sin(angles).astype(dtype) * mx.array([-1.0, 1.0], dtype = dtype).reshape(2, 1)
     return mx.broadcast_to(mx.cos(angles).astype(dtype), sin.shape), sin
@@ -6753,12 +6756,12 @@ def _dtype_name(dtype):
     return str(dtype).rsplit(".", 1)[-1]
 
 
-def _gated_prologue(layer, queries, keys, rope, offset):
+def _gated_prologue(layer, queries, keys, rope, offset, positions = None):
     """The native body's rescaled, rotated (batch, heads, length, dim) queries and keys."""
     if rope is None or offset.ndim > 1:   # an offset of no cache's shape goes to the native RoPE as is
         queries, keys = _query_scale(queries, layer.qk_scale_factor).transpose(0, 2, 1, 3), keys.transpose(0, 2, 1, 3)
         return (queries, keys) if rope is None else (rope(queries, offset = offset), rope(keys, offset = offset))
-    cos, sin = _rope_tables(offset, rope._frequencies, rope._scale, queries.shape[1], _dtype_name(queries.dtype))
+    cos, sin = _rope_tables(offset, rope._frequencies, rope._scale, queries.shape[1], _dtype_name(queries.dtype), positions)
     return _scaled_rope(queries, cos, sin, layer.qk_scale_factor), _scaled_rope(keys, cos, sin, None)
 
 
@@ -6774,6 +6777,16 @@ def _gated_attention_class(base):
     allowed = frozenset(params)
     keywords = allowed - {params[0]}
 
+    def admits_positions(self, dtype):
+        if getattr(_CENTERED_NATIVE, "depth", 0) or self.training or mx.default_device() != mx.gpu or not _holds(pins):
+            return False
+        rope = self.rope if self.use_rope else None
+        rope_pins = None if rope is None else _eager_rope_pins(type(rope))
+        return (isinstance(self.qk_scale_factor, (int, float))
+                and (rope is None or (rope_pins and _holds(rope_pins) and not rope.traditional and self.head_dim % 2 == 0
+                                      and rope._frequencies.shape == (self.head_dim // 2,)))
+                and _gated_prologue_verified(self, dtype, rope))
+
     def invoke(self, *args, **kwargs):
         if len(args) == 1 and kwargs.keys() <= keywords:
             x, mask, cache, verify = args[0], kwargs.get("mask"), kwargs.get("cache"), kwargs.get("verify_block")
@@ -6784,17 +6797,10 @@ def _gated_attention_class(base):
                 return _run_native(base, self, args, kwargs)
             x, mask, cache, verify = bound.get("x"), bound.get("mask"), bound.get("cache"), bound.get("verify_block")
         # Every decision that can hand the call to stock comes before the projections and the cache read.
-        if (verify or getattr(_CENTERED_NATIVE, "depth", 0) or not _holds(pins) or self.training
-                or not isinstance(x, mx.array) or x.ndim != 3 or mx.default_device() != mx.gpu):
+        if verify or not isinstance(x, mx.array) or x.ndim != 3 or not admits_positions(self, x.dtype):
             return _run_native(base, self, args, kwargs)
         rope = self.rope if self.use_rope else None
-        rope_pins = None if rope is None else _eager_rope_pins(type(rope))
         head_dim, dtype = self.head_dim, x.dtype
-        if (not isinstance(self.qk_scale_factor, (int, float))
-                or rope is not None and not (rope_pins and _holds(rope_pins) and not rope.traditional and head_dim % 2 == 0
-                                             and rope._frequencies.shape == (head_dim // 2,))
-                or not _gated_prologue_verified(self, dtype, rope)):
-            return _run_native(base, self, args, kwargs)
         batch, length, _ = x.shape
         queries = self.qk_norm(self.q_proj(x).reshape(batch, length, self.n_heads, head_dim))
         keys = self.qk_norm(self.k_proj(x).reshape(batch, length, self.n_kv_heads, head_dim))
@@ -6803,17 +6809,25 @@ def _gated_attention_class(base):
             return _run_native(base, self, args, kwargs)
         # Read once, where stock reads it.
         offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
-        queries, keys = _gated_prologue(self, queries, keys, rope, offset)
-        if cache is not None:
+        positions = cache.positions if isinstance(cache, _AttentionTreeCache) else None
+        queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
+        if positions is not None:
+            keys, values = cache.update_positioned(keys, values)
+        elif cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
-        output = attend(queries, keys, values, cache = cache, scale = self.scale, mask = mask)
+        output = None if positions is None else _split_tree_attention(queries, keys, values, self.scale, mask)
+        if output is None:
+            if positions is not None and cache.require_split:
+                raise _AttentionTreeUnavailable("tree attention requires split verification")
+            output = attend(queries, keys, values, cache = cache, scale = self.scale, mask = mask)
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         gate = self.gate_proj(x)
         if output.dtype == gate.dtype == dtype:
             return self.o_proj(_attention_gate(output, gate))
         return self.o_proj(output * mx.sigmoid(gate))
 
-    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
+    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
+                                                       "_unsloth_admits_positions": admits_positions})
 
 
 @contextmanager
@@ -11537,7 +11551,7 @@ def nax_quantized_linear(model, int8_prefill = None, *, _modules = None):
                     if base in switches.values() and not _nax_held(module):
                         _nax_restore(module)
                         base = type(module)
-                    if base is offload.OffloadSwitchGLU:
+                    if issubclass(base, offload.OffloadSwitchGLU):
                         owners.append(module)
                     if base in classes.values() or base in switches.values() or vars(module).get("_unsloth_repacked_nax_call"):
                         if getattr(module, "_unsloth_nax_qmm_scopes", 0) or "_unsloth_nax_owner" in vars(module):
@@ -13813,11 +13827,146 @@ def _tree_mask(tree, length):
     if cached is not None and cached[0] is tree and cached[1] == length:
         return cached[2]
     rows = tree.depth.size
-    taken = mx.arange(tree.path.shape[1])[None] <= tree.depth[:, None]
-    ancestors = mx.any((tree.path[..., None] == mx.arange(rows)) & taken[..., None], axis = 1)
-    mask = mx.concatenate([mx.ones((rows, length - rows), mx.bool_), ancestors], axis = 1)
+    mask = mx.concatenate([mx.ones((rows, length - rows), mx.bool_), _tree_ancestors(tree)], axis = 1)
     _VERIFY_STATE.tree_mask = (tree, length, mask)
     return mask
+
+
+def _tree_ancestors(tree):
+    taken = mx.arange(tree.path.shape[1])[None] <= tree.depth[:, None]
+    return mx.any((tree.path[..., None] == mx.arange(tree.depth.size)) & taken[..., None], axis = 1)
+
+
+def attention_tree_target(language_model):
+    text = getattr(language_model, "model", None)
+    layers = getattr(text, "layers", ())
+    return (bool(layers) and not language_model.training and hasattr(text, "full_attention_idx")
+            and hasattr(text, "sliding_attention_idx") and type(getattr(text, "sliding_window", None)) is int
+            and all(hasattr(layer, "is_sliding")
+                    and _gated_attention_class(getattr(type(layer.self_attn), "_unsloth_centered_native", type(layer.self_attn)))
+                    is not None for layer in layers if hasattr(layer, "self_attn"))
+            and all(hasattr(layer, "self_attn") for layer in layers))
+
+
+def attention_tree_fits(language_model, caches):
+    from mlx_vlm.models import cache as kv
+
+    if not caches or not attention_tree_target(language_model):
+        return False
+    text = language_model.model
+    append_types = (kv.KVCache, getattr(kv, "RaggedKVCache", kv.KVCache))
+    if len(caches) != len(text.layers) or type(caches[0]) not in (*append_types, kv.RotatingKVCache):
+        return False
+    offset = caches[0].offset
+    for layer, entry in zip(text.layers, caches):
+        if layer.is_sliding:
+            if type(entry) is not kv.RotatingKVCache or entry.keep or entry.max_size != text.sliding_window:
+                return False
+        elif type(entry) not in append_types:
+            return False
+        a, keys = layer.self_attn, entry.keys
+        admit = getattr(type(a), "_unsloth_admits_positions", None)
+        if (type(entry.offset) is not int or entry.offset != offset or keys is None or keys.shape[0] != 1
+                or admit is None or not admit(a, keys.dtype)):
+            return False
+    return True
+
+
+class _AttentionTreeUnavailable(RuntimeError):
+    pass
+
+
+class _AttentionTreeCache:
+    def __init__(self, entry, positions, mask, sliding, require_split):
+        self.entry, self.positions, self.mask = entry, positions, mask
+        self.require_split = require_split
+        self.offset = entry.offset
+        self.write = _submitting_write(entry.update_and_fetch) if sliding else entry.update_and_fetch
+        self.rows = None
+
+    def make_mask(self, *_args, **_kwargs):
+        return self.mask
+
+    def update_and_fetch(self, keys, values):
+        raise _AttentionTreeUnavailable("tree attention requires an explicit position for each row")
+
+    def update_positioned(self, keys, values):
+        self.rows = keys, values
+        return self.write(keys, values)
+
+
+class _AttentionTreeCommit:
+    def __init__(self, transaction, views):
+        self.transaction, self.views = transaction, views
+
+    def abort(self):
+        self.transaction.abort()
+
+    def commit_path(self, path):
+        if path != list(range(len(path))):
+            indices = mx.array(path, mx.int32)
+            for view in self.views:
+                entry = view.entry
+                keys, values = (mx.take(rows, indices, axis = 2) for rows in view.rows)
+                if (rotation := self.transaction._rotating.get(id(entry))) is not None:
+                    rotation.updates[:] = [(keys, values)]
+                else:
+                    begin, end = view.offset, view.offset + len(path)
+                    entry.keys[..., begin:end, :] = keys
+                    entry.values[..., begin:end, :] = values
+        self.transaction.commit(len(path))
+
+
+def _split_tree_cell(rows, heads, kv_heads, dim, dtype):
+    # MLX lowers this grouped short-block cell to separate matmuls and softmax.
+    return (2 <= rows <= 8 and heads >= kv_heads > 0 and heads % kv_heads == 0 and rows * heads > 32 * kv_heads
+            and dim in attention._SPLIT_VERIFY_HEAD_DIMS and dtype in (mx.bfloat16, mx.float16))
+
+
+def split_tree_widths(language_model, caches, widths):
+    if not attention.split_tree_attention_ready():
+        return ()
+    shapes = []
+    for layer, entry in zip(language_model.model.layers, caches):
+        a, k, v = layer.self_attn, entry.keys, entry.values
+        if (k is None or v is None or k.ndim != 4 or k.shape != v.shape or k.dtype != v.dtype
+                or k.shape[1] != a.n_kv_heads or k.shape[-1] != a.head_dim):
+            return ()
+        shapes.append((a.n_heads, a.n_kv_heads, a.head_dim, k.dtype))
+    return tuple(rows for rows in widths if all(_split_tree_cell(rows, *shape) for shape in shapes))
+
+
+def _split_tree_attention(queries, keys, values, scale, mask):
+    _, heads, rows, dim = queries.shape
+    if (_split_tree_cell(rows, heads, keys.shape[1], dim, queries.dtype)
+            and attention.split_verify_attention_supported(queries, keys, values)
+            and attention.split_tree_attention_ready()):
+        return attention.split_verify_attention(queries, keys, values, scale, mask = mask)
+    return None
+
+
+def verify_attention_tree(language_model, inputs, caches, block, *, require_split = False, **kwargs):
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    offset, width = caches[0].offset, inputs.shape[1]
+    positions = offset + block.depth
+    ancestors = _tree_ancestors(block)
+    full = mx.concatenate([mx.ones((width, offset), mx.bool_), ancestors], axis = 1)
+    window = language_model.model.sliding_window
+    past = min(offset, window - 1)
+    start = block.depth[:, None] - window
+    sliding = mx.concatenate([mx.arange(-past, 0) > start, ancestors & (block.depth[None] > start)], axis = 1)
+    transaction = start_speculative_cache(caches, width)
+    try:
+        views = [_AttentionTreeCache(entry, positions, sliding if layer.is_sliding else full, layer.is_sliding, require_split)
+                 for layer, entry in zip(language_model.model.layers, caches)]
+        out = language_model(inputs, cache = views, **kwargs)
+        if any(view.rows is None for view in views):
+            raise _AttentionTreeUnavailable("tree attention skipped a positioned cache write")
+        return out, _AttentionTreeCommit(transaction, views)
+    except BaseException:
+        transaction.abort()
+        raise
 
 
 def _verify_gdn_fits(layer, inputs, mask, cache):
@@ -16231,7 +16380,14 @@ def _build_exact_verify_class(base, name, *cache_key):
                 at = (mx.full((1, 1), cache.offset, mx.int32) + tree.depth if position_ids is None
                       else _tree_position_ids(tree.depth, cache.offset, position_ids))
                 selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, at, tree)
-                selection.split = _QSA_TREE_SPLIT.get((_qsa_tree_geometry(attention, cache.keys.dtype), length), False)
+                geometry = _qsa_tree_geometry(attention, cache.keys.dtype)
+                want_nax = _QSA_ATTN_MODULE._split_attention_uses_nax(attention.head_dim, cache.keys.dtype, nax_ok = _verify_nax_available())
+                if want_nax and _QSA_TREE_SPLIT.get((geometry, length, True), False):
+                    selection.split, selection.split_nax = True, True
+                elif _QSA_TREE_SPLIT.get((geometry, length, False), False):
+                    selection.split, selection.split_nax = True, False
+                else:
+                    selection.split, selection.split_nax = False, False
                 _VERIFY_STATE.tree_selection = selection
                 try:
                     output = self._attention(attention, x, None, cache, position_ids, None)
@@ -16913,16 +17069,16 @@ class DraftTree(NamedTuple):
 _TAKEN_TREE_ROWS = 10  # a gated delta layer keeps eight forked states, and the last two rows fork none
 
 
-def draft_tree(selector, hidden, anchor, candidates, unary, rows, taken = False, calibration = None):
+def draft_tree(selector, hidden, anchor, candidates, unary, rows, taken = False, calibration = None, *, attention_only = False):
     """The first `rows` nodes of the best-first tree over a block's candidate lattice, for one drafting row: best by the
     selector's own probabilities, or by those `calibration`'s float32 [2, depths] rows of alpha and beta map them to."""
     return _lattice_tree(selector.predecessor_codebook.weight, selector.hidden_projection(hidden), selector.successor_codebook.weight,
-                         anchor, candidates, unary, rows, taken, calibration)
+                         anchor, candidates, unary, rows, taken, calibration, attention_only = attention_only)
 
 
-def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken = False, calibration = None):
+def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken = False, calibration = None, *, attention_only = False):
     """`draft_tree` over edges `sum_r pred[parent][r] * projected[position][r] * succ[token][r]`, tables indexed by `candidates`' ids."""
-    if taken and rows > _TAKEN_TREE_ROWS:
+    if taken and rows > _TAKEN_TREE_ROWS and not attention_only:
         raise RuntimeError(f"a draft tree in taking order holds at most {_TAKEN_TREE_ROWS} rows")
     top = candidates.shape[-1]
     length, depth = projected.shape[1], min(rows - 1, candidates.shape[1])
@@ -17081,7 +17237,7 @@ def _draft_layer_class(base):
         x = finish(self.attention_conv, self.self_attn(x, x_ctx, rope, cache, projected_context), dynamic, residual)
         residual = x
         x, dynamic = self.mlp_conv.prepare(self.post_attention_layernorm(x))
-        return finish(self.mlp_conv, self.mlp(x), dynamic, residual)
+        return finish(self.mlp_conv, _draft_mlp(self.mlp, x), dynamic, residual)
     return type(f"_FusedDraft{base.__name__}", (base,), {"__call__": call})
 
 
@@ -17186,8 +17342,13 @@ def _lane_exact_width(rows):
     return rows <= (_LANE_LOW_ROWS if low is None else low)
 
 
-def _lane_low(module, rows):
+def _lane_verify_exact(module, rows):
     return _lane_exact_width(rows) and bool(module.__dict__.get("_unsloth_lane_verify_scopes"))
+
+
+def _lane_low(module, rows):
+    """Whether a whole call of `rows` rows, not a block of one, stays native."""
+    return _lane_verify_exact(module, rows) or module.__dict__.get("_unsloth_draft_stock_rows", 17) <= rows <= 16
 
 
 def _lanes_project(modules, rows):
@@ -17207,6 +17368,18 @@ def _stock_call(p, rows):
     return native.__call__ if native is not None and _lane_low(p, rows) else type(p).__call__
 
 
+def _draft_mlp(mlp, x):
+    if (x.ndim != 3 or x.shape[:2] != (1, 16) or x.dtype != mx.bfloat16
+            or mx.default_device() != mx.gpu or nax.nax_available() or getattr(_LANE_STATE, "native", False)):
+        return mlp(x)
+    outer = getattr(_LANE_STATE, "draft_mlp_sums", None)
+    _LANE_STATE.draft_mlp_sums = [x, None]
+    try:
+        return mlp(x)
+    finally:
+        _LANE_STATE.draft_mlp_sums = outer
+
+
 def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_head = False):
     """`module`'s projection of x on the lane kernel where `row_invariant_lane_projections` covers it, or None."""
     if (packed and module.__dict__.get("_repack_small_rows") and isinstance(x, mx.array)
@@ -17220,6 +17393,19 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
             not module.__dict__.get("_unsloth_lane_qmm") or
             isinstance(x, mx.array) and x.ndim and x.shape[-1] and _lane_low(module, x.size // x.shape[-1]))):
         return None
+    draft = getattr(_LANE_STATE, "draft_mlp_sums", None)
+    if (draft is not None and x is draft[0] and not packed and not module.training and "bias" not in module
+            and module.group_size == 64 and module.bits == 4 and _verify_bindings_intact(bindings)):
+        rows, width = x.shape[1:]
+        weights = _lane_plain_ready(module, x.shape, rows, width, x.dtype, _packing_cache(_NAX_QMM_VERIFIED))
+        if weights is not None:
+            outputs = weights[0].shape[0]
+            flat = x.reshape(rows, width)
+            if draft[1] is None:
+                draft[1] = matmul._lane_sums_launch(rows, width, 64, x.dtype, paired = True)(inputs = [flat])[0]
+            launch = matmul._lane_simd_launch(rows, (outputs,), width, 64, 4, x.dtype, x.dtype, width // 64, None,
+                                              input_sums = True)
+            return launch(inputs = [flat, *weights, draft[1]])[0].reshape(1, rows, outputs)
     most = matmul.LANE_QMM_MAX_ROWS
     tile = module.repacked.reshape(module.repacked.shape[0], -1) if packed else None
 
@@ -17236,7 +17422,7 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
         # Every block is gated and launched, so each still gets verified when an earlier one falls back.
         flat = x.reshape(-1, x.shape[-1])
         parts = [product(block) if not getattr(_LANE_STATE, "native", False)
-                 and (draft_head or module.__dict__.get("_unsloth_lane_qmm") and not _lane_low(module, block.shape[0])) else None
+                 and (draft_head or module.__dict__.get("_unsloth_lane_qmm") and not _lane_verify_exact(module, block.shape[0])) else None
                  for block in (flat[start:start + most] for start in range(0, flat.shape[0], most))]
         if any(part is None for part in parts):
             return None
@@ -18127,7 +18313,8 @@ def lane_drafter_projections(model) -> int:
     """Run a speculative drafter's covered projections on the `matmul.lane_qmm` kernel from now on; returns how many.
 
     A drafter only proposes tokens, which verification accepts or rejects, so its rows' fp32 reordering cannot change
-    the output. `UNSLOTH_MLX_LANE_QMM=0` keeps the native calls.
+    the output. Row counts stock serves with its own NAX kernel, which is faster, stay native.
+    `UNSLOTH_MLX_LANE_QMM=0` keeps every call native.
     """
     if not _lane_kernel_on():
         return 0
@@ -18143,6 +18330,9 @@ def lane_drafter_projections(model) -> int:
             vars(module)["_unsloth_draft_stock_class"] = _lane_module_class(nn.QuantizedLinear)
         else:
             module.__class__ = _lane_module_class(type(module))
+            few = nax.stock_few_rows(module.weight.shape[0], module.scales.shape[1] * module.group_size, module.group_size, module.bits)
+            if few is not None:
+                module._unsloth_draft_stock_rows = few
     return len(covered)
 
 
@@ -18368,22 +18558,41 @@ def _sparse_head_candidates(head, hidden, shape, scan = None):
         ids = matmul.radix_shortlist(coarse(w, scales, biases))
     else:
         ids = mx.take(runs[0], matmul.radix_shortlist(mx.concatenate([coarse(*run) for run in runs[1]], axis = 1)))
-    values = matmul._lane_indexed(flat, w, scales, biases, ids, head.group_size, head.bits)
+    groups = 4 if 15 <= M <= 16 and head.group_size == 64 and head.bits == 6 and not nax.nax_available() else 1
+    values = matmul._lane_indexed(flat, w, scales, biases, ids, head.group_size, head.bits, simdgroups = groups)
     return ids, values
 
 
-def _sparse_candidate_walk(selector, hidden, anchor, ids, values, multiplier, ascending = False):
-    if ascending:
-        values = values * multiplier
-    else:
-        order = mx.argsort(ids, axis = -1)
-        ids, values = mx.take_along_axis(ids, order, axis = -1), mx.take_along_axis(values, order, axis = -1) * multiplier
+class _ProposalLattice(NamedTuple):
+    hidden: mx.array
+    anchor: mx.array
+    candidates: mx.array
+    unary: mx.array
+
+    def chain(self, selector):
+        batch, _, top = self.candidates.shape
+        leading = mx.broadcast_to(self.anchor.reshape(batch, 1, 1), (batch, 1, top))
+        previous = mx.concatenate([leading, self.candidates[:, :-1]], axis = 1)
+        return _selector_walk(selector, previous, self.hidden, self.candidates, self.unary)
+
+    def tree(self, selector, rows, taken, calibration, attention_only):
+        return draft_tree(selector, self.hidden, self.anchor, self.candidates, self.unary, rows, taken, calibration,
+                          attention_only = attention_only)
+
+
+def _sparse_proposal_lattice(selector, hidden, anchor, ids, values, multiplier):
+    values = values * multiplier
     chosen = mx.argpartition(values, -selector.top_k, axis = -1)[:, -selector.top_k:]
     candidates = mx.take_along_axis(ids, chosen, axis = -1).reshape(*hidden.shape[:-1], selector.top_k)
     unary = mx.take_along_axis(values, chosen, axis = -1).reshape(candidates.shape)
-    previous = mx.concatenate([mx.broadcast_to(anchor.reshape(-1, 1, 1), (candidates.shape[0], 1, selector.top_k)),
-                               candidates[:, :-1]], axis = 1)
-    return _selector_walk(selector, previous, hidden, candidates, unary)
+    return _ProposalLattice(hidden, anchor, candidates, unary)
+
+
+def _sparse_candidate_walk(selector, hidden, anchor, ids, values, multiplier, ascending = False):
+    if not ascending:
+        order = mx.argsort(ids, axis = -1)
+        ids, values = (mx.take_along_axis(x, order, axis = -1) for x in (ids, values))
+    return _sparse_proposal_lattice(selector, hidden, anchor, ids, values, multiplier).chain(selector)
 
 
 def _shortlist_widths():
@@ -18447,7 +18656,7 @@ class _SparseDrafter:
         self._head_seconds = (time.perf_counter() - started) / 2
         return self._head_seconds
 
-    def __call__(self, last_bonus, hidden, cache, block_size, sampler, token_dtype = mx.int32, scan = None):
+    def __call__(self, last_bonus, hidden, cache, block_size, sampler, token_dtype = mx.int32, scan = None, *, retain = None):
         model, selector, original = self.model, self.selector, self.model.draft_block
         length = int(block_size) - 1
         batch = 1 if isinstance(last_bonus, int) else int(last_bonus.shape[0])
@@ -18466,9 +18675,12 @@ class _SparseDrafter:
             return selector.select(proposed, model._logits(proposed), anchor, sampler).astype(token_dtype)
         ids, values = shortlist
         self.sparse_calls += 1
-        return _sparse_candidate_walk(selector, proposed, anchor, ids, values, multiplier, ascending = True).astype(token_dtype)
+        lattice = _sparse_proposal_lattice(selector, proposed, anchor, ids, values, multiplier)
+        if retain is not None:
+            retain(lattice)
+        return lattice.chain(selector).astype(token_dtype)
 
-    def tree(self, last_bonus, hidden, cache, block_size, rows, scan = None, taken = False, calibration = None):
+    def tree(self, last_bonus, hidden, cache, block_size, rows, scan = None, taken = False, calibration = None, *, attention_only = False, retain = None):
         """This block's best-first `DraftTree` of `rows` rows, in taking order with `taken`."""
         outer_checks = getattr(_VERIFY_STATE, "verify_checks", None)
         _VERIFY_STATE.verify_checks = {}
@@ -18488,14 +18700,13 @@ class _SparseDrafter:
                 values = model._logits(proposed)
                 candidates = mx.argpartition(values, -selector.top_k, axis = -1)[..., -selector.top_k:]
                 unary = mx.take_along_axis(values, candidates, axis = -1)
+                lattice = _ProposalLattice(proposed, anchor, candidates, unary)
             else:
                 self.sparse_calls += 1
-                ids, values = shortlist
-                values = values * model.config.output_multiplier
-                chosen = mx.argpartition(values, -selector.top_k, axis = -1)[:, -selector.top_k:]
-                candidates = mx.take_along_axis(ids, chosen, axis = -1).reshape(*proposed.shape[:-1], selector.top_k)
-                unary = mx.take_along_axis(values, chosen, axis = -1).reshape(candidates.shape)
-            return draft_tree(selector, proposed, anchor, candidates, unary, rows, taken, calibration)
+                lattice = _sparse_proposal_lattice(selector, proposed, anchor, *shortlist, model.config.output_multiplier)
+                if retain is not None:
+                    retain(lattice)
+            return lattice.tree(selector, rows, taken, calibration, attention_only)
         finally:
             _VERIFY_STATE.verify_checks = outer_checks
 
@@ -19356,6 +19567,9 @@ def tree_index_rows(caches) -> list:
 
 def tree_commit(transaction, caches, path):
     """Commit block rows `path` (from the anchor) of a tree verify: a prefix as any block's, else their keys and values at the block's front, and each gated delta layer left the path's replay, which the next tree block folds in, reading the rows where they are."""
+    if isinstance(transaction, _AttentionTreeCommit):
+        transaction.commit_path(path)
+        return
     blocks = [vars(entry).pop("_unsloth_tree_rows", None) for entry in caches]
     indexed = [vars(entry).pop("_unsloth_tree_index", None) for entry in caches]
     if path == list(range(len(path))):
@@ -19788,7 +20002,8 @@ def _qsa_tree_kernel(source):
 
 _QSA_KERNELS = "mlx_vlm.models.qwen4_exp.qsa_kernel"
 _QSA_TREE_VERDICTS = {}   # (geometry, rows, kernel picks) -> whether sparse tree rows select and attend as their paths' chains
-_QSA_TREE_SPLIT = {}   # (geometry, rows) -> whether they attend on `attention.split_attention`
+_QSA_ATTN_MODULE = attention
+_QSA_TREE_SPLIT = {}   # (geometry, rows, use_nax) -> whether they attend on `attention.split_attention`
 
 
 @functools.cache
@@ -20204,7 +20419,8 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
     topk = selection.selected_blocks.shape[-1]
     if getattr(selection, "split", False):
         return attention.split_attention(queries, keys, values, selection.selected_blocks, selection.query_ends, scale,
-                                         selection.rows, selection.past, ascending = True)
+                                         selection.rows, selection.past, ascending = True,
+                                         use_nax = getattr(selection, "split_nax", None))
     return _qsa_tree_kernel(kernels._QSA_SPARSE_ATTENTION_SOURCE)(
         inputs = [mx.contiguous(queries), keys, values, mx.contiguous(selection.selected_blocks),
                   mx.contiguous(selection.query_ends.astype(mx.int32)),
@@ -20216,7 +20432,7 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
         output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
 
-def _qsa_tree_checked(attention, dtype, rows, routes):
+def _qsa_tree_checked(attention, dtype, rows, routes, *, check_nax = False):
     # A forked tree on synthetic keys past the sparse start, its prefix ending inside a block so path blocks mix both:
     # each row's picks on each pick route, and its output, must be its path's chain row's, bit for bit, through mlx-vlm's
     # own select and kernel (not the routes, whose first-use verdicts belong to live inputs). The split kernel's rows must
@@ -20232,7 +20448,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
     tree = TreeBlock(mx.array(depths, mx.int32), mx.array([p + [0] * (rows - len(p)) for p in paths], mx.int32), zeros, zeros)
     rng, key = np.random.default_rng(rows), mx.random.key(rows)
     same = lambda x, y: x.shape == y.shape and mx.array_equal(x.view(mx.uint16), y.view(mx.uint16)).item()
-    start, passed, native, split_ok = (topk + 1) * ratio, dict.fromkeys(routes, True), True, None
+    start, passed, native, split_simd, split_nax = (topk + 1) * ratio, dict.fromkeys(routes, True), True, None, (None if check_nax else False)
     # Just past the start a missing path block changes the picks; at twice it about half the blocks lose.
     for past in (start + 2, 2 * start + 1):
         key, *parts = mx.random.split(key, 5)
@@ -20243,15 +20459,16 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
             cache = language.QSAKVCache()
             cache.index_keys, cache.index_position_ids, cache.offset = prefix, mx.arange(past, dtype = mx.int32)[None], past
             return cache
-        chains = [select(indexer, qk[:, path], scratch(), (past + mx.arange(len(path), dtype = mx.int32))[None]) for path in paths]
-        for route in routes:
-            try:
-                picked = _qsa_tree_select(indexer, qk, scratch(), past + tree.depth[None], tree, route).selected_blocks
-                passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), picked[0, row]).item()
-                                                      for row, chain in enumerate(chains))
-            except (RuntimeError, ValueError) as error:
-                _unless_failed_buffer(error)
-                passed[route] = False
+        if routes:
+            chains = [select(indexer, qk[:, path], scratch(), (past + mx.arange(len(path), dtype = mx.int32))[None]) for path in paths]
+            for route in routes:
+                try:
+                    picked = _qsa_tree_select(indexer, qk, scratch(), past + tree.depth[None], tree, route).selected_blocks
+                    passed[route] = passed[route] and all(mx.array_equal(mx.sort(chain.selected_blocks[0, -1]), picked[0, row]).item()
+                                                          for row, chain in enumerate(chains))
+                except (RuntimeError, ValueError) as error:
+                    _unless_failed_buffer(error)
+                    passed[route] = False
         heads, kv, dim = attention.num_attention_heads, attention.num_key_value_heads, attention.head_dim
         # The second prefix's scores are peaked, so few keys carry each row.
         queries = mx.random.normal((1, heads, rows, dim), key = parts[2]).astype(dtype) * (1 if past == start + 2 else 8)
@@ -20264,43 +20481,58 @@ def _qsa_tree_checked(attention, dtype, rows, routes):
         ends = (past + depths + 1)[None].astype(np.int32)
         selection = SimpleNamespace(selected_blocks = mx.array(picks[None]), query_ends = mx.array(ends), rows = tree.path,
                                     past = mx.array([past], mx.int32), block_size = ratio)
-        out, chains = _qsa_tree_attention(queries, keys, values, attention.scale, selection), []
+        out = _qsa_tree_attention(queries, keys, values, attention.scale, selection) if routes else None
+        chains = []
         for row, path in enumerate(paths):
             chain = [mx.concatenate([x[:, :, :past], mx.take(x, past + mx.array(path), axis = 2)], axis = 2) for x in (keys, values)]
             chains.append((queries[:, :, path], *chain, mx.array(picks[path][None]), mx.array(ends[:, path])))
-            reference = attend(*chains[-1], scale = attention.scale, block_size = ratio, allow_sparse_decode = True)
-            native = native and same(reference[:, :, -1], out[:, :, row])
-        split_ok = split_ok is not False and split_attention_supported(queries, keys, values, ratio)
-        if split_ok:
-            selection.split = True
+            if routes:
+                reference = attend(*chains[-1], scale = attention.scale, block_size = ratio, allow_sparse_decode = True)
+                native = native and same(reference[:, :, -1], out[:, :, row])
+        def _check_split(use_nax):
+            selection.split, selection.split_nax = True, use_nax
             try:
                 fast = _qsa_tree_attention(queries, keys, values, attention.scale, selection)
-                split_ok = all(same(split_attention(*inputs, attention.scale)[:, :, -1], fast[:, :, row])
-                               and rounding_close(fast[:, :, row], _fp32_prefill(*inputs, attention.scale)[:, :, -1])
-                               for row, inputs in enumerate(chains))
+                return all(same(split_attention(*inputs, attention.scale, use_nax = use_nax)[:, :, -1], fast[:, :, row])
+                           and rounding_close(fast[:, :, row], _fp32_prefill(*inputs, attention.scale)[:, :, -1])
+                           for row, inputs in enumerate(chains))
             except (RuntimeError, ValueError) as error:   # a failing split kernel refuses that kernel only
                 _unless_failed_buffer(error)
-                split_ok = False
-    return passed, native, split_ok
+                return False
+
+        supported = split_attention_supported(queries, keys, values, ratio)
+        if routes:
+            split_simd = split_simd is not False and supported and _check_split(False)
+        if check_nax:
+            split_nax = split_nax is not False and supported and _check_split(True)
+    return passed, native, (bool(split_simd) if routes else None), (bool(split_nax) if check_nax else None)
 
 
 def _qsa_tree_admit(language_model, cache, rows):
     """Take the verdict on `rows`-row draft trees past the QSA indexer's sparse start, once per geometry."""
     layers = getattr(getattr(language_model, "model", None), "layers", ())
     for layer, entry in zip(layers, cache):
-        attention = getattr(layer, "self_attn", None)
-        if getattr(attention, "indexer", None) is None or getattr(entry, "keys", None) is None:
+        layer_attn = getattr(layer, "self_attn", None)
+        if getattr(layer_attn, "indexer", None) is None or getattr(entry, "keys", None) is None:
             continue
-        geometry = _qsa_tree_geometry(attention, entry.keys.dtype)
-        routes = [route for route in _qsa_tree_pick_routes(attention.indexer.n_heads) if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
-        if not routes or _qsa_tree_routes() is None:
+        geometry = _qsa_tree_geometry(layer_attn, entry.keys.dtype)
+        routes = [route for route in _qsa_tree_pick_routes(layer_attn.indexer.n_heads) if (geometry, rows, route) not in _QSA_TREE_VERDICTS]
+        need_nax = (layer_attn.indexer.compress_ratio == 4
+                    and layer_attn.num_attention_heads % layer_attn.num_key_value_heads == 0
+                    and layer_attn.num_attention_heads // layer_attn.num_key_value_heads <= 8
+                    and attention._split_attention_uses_nax(layer_attn.head_dim, entry.keys.dtype)
+                    and (geometry, rows, True) not in _QSA_TREE_SPLIT)
+        if (not routes and not need_nax) or _qsa_tree_routes() is None:
             continue
         _staged_ready()
         try:
-            picks, native, split = _qsa_tree_checked(attention, entry.keys.dtype, rows, routes)
+            picks, native, split_simd, split_nax = _qsa_tree_checked(layer_attn, entry.keys.dtype, rows, routes, check_nax = need_nax)
             # Settled once, so a route admitted on the split kernel never serves on a native kernel that failed.
-            split = _QSA_TREE_SPLIT.setdefault((geometry, rows), _settled(split))
-            verdicts = {route: _settled(verdict and (native or split)) for route, verdict in picks.items()}
+            if split_simd is not None:
+                split_simd = _QSA_TREE_SPLIT.setdefault((geometry, rows, False), _settled(split_simd))
+            if split_nax is not None:
+                _QSA_TREE_SPLIT.setdefault((geometry, rows, True), _settled(split_nax))
+            verdicts = {route: _settled(verdict and (native or split_simd)) for route, verdict in picks.items()}
         except (RuntimeError, ValueError) as error:
             _unless_failed_buffer(error)
             verdicts = dict.fromkeys(routes, False)
