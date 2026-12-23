@@ -93,6 +93,10 @@ dependencies = [
     "certifi>=2026.10.19",
 ]
 
+# vLLM loads this group in every engine and worker process it starts.
+[project.entry-points."vllm.general_plugins"]
+unsloth_biased_linear = "unsloth_zoo_downloads.biased_linear:register"
+
 [tool.setuptools.dynamic]
 version = {attr = "unsloth_zoo.__init__.__version__"}
 
