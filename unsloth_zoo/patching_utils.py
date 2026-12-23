@@ -960,10 +960,11 @@ def patch_model_and_tokenizer(
         # Workaround randomnly fixes it for torch versions < 2.
         requires_grad = old_input_embedding.requires_grad
         old_input_embedding.requires_grad_(False)
-        # A quantized head (bitsandbytes, torchao's tensor subclasses) has no rows to average or append, and one with its
-        # own row count does not follow the embedding: both keep the rows they have.
+        # Only a dense or packed Linear can grow. A quantized weight (bitsandbytes, torchao's tensor subclasses) has no rows
+        # to average, transformers cannot resize a custom head module, and a head with its own row count does not follow the
+        # embedding: these keep the rows they have.
         plain_output = old_output_embedding.numel() != 0 and old_output_embedding.is_floating_point() \
-            and type(old_output_embedding.data) is torch.Tensor
+            and type(old_output_embedding.data) is torch.Tensor and isinstance(model.get_output_embeddings(), torch.nn.Linear)
         output_rows = model.get_output_embeddings().out_features if packed_output else old_output_embedding.shape[0]
         if not is_tied and (packed_output or plain_output) and output_rows == old_input_embedding.shape[0]:
             # config.vocab_size covers the untied lm_head too: left short, a full save cannot be reloaded.

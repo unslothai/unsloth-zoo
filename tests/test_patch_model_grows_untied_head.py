@@ -95,7 +95,7 @@ def _patch(model, length):
 
 def _assert_reloads_equal(model, path):
     model.save_pretrained(path)
-    again = type(model).from_pretrained(path, dtype = model.dtype)
+    again = type(model).from_pretrained(path).to(model.dtype)  # the dtype argument is torch_dtype before 4.56
     saved, loaded = model.state_dict(), again.state_dict()
     assert saved.keys() == loaded.keys()
     assert all(torch.equal(saved[k], loaded[k]) for k in saved)
@@ -165,6 +165,26 @@ def test_a_quantized_head_is_left_alone():
     assert type(model.lm_head.weight.data) is _QuantizedWeight and model.lm_head.weight.shape[0] == ROWS
     with torch.no_grad():
         assert model(input_ids = IDS).logits.shape[-1] == ROWS
+
+
+class _CustomHead(nn.Module):
+    """A remote-code head: it has a `weight`, but is not the nn.Linear that transformers can resize."""
+
+    def __init__(self, weight):
+        super().__init__()
+        self.weight = nn.Parameter(weight)
+
+    def forward(self, x):
+        return x @ self.weight.t()
+
+
+def test_a_custom_head_module_does_not_fail_the_load():
+    model = _llama()
+    dense = model.lm_head.weight.detach().clone()
+    model.lm_head = _CustomHead(dense.clone())
+    _patch(model, GROWN)
+    assert model.get_input_embeddings().weight.shape[0] == GROWN
+    assert torch.equal(model.lm_head.weight, dense)
 
 
 @pytest.mark.parametrize("rows", [ROWS - 8, GROWN + 8], ids = ["shorter", "longer"])
