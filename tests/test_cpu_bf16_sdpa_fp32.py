@@ -17,11 +17,23 @@
 forwards), run through the fp32 SDPA kernel (exact upcast in, output rounded to bf16, gradients back in bf16),
 matching an fp32 SDPA on the same bf16 values; cached decode steps take it too on Linux aarch64 (not macOS, or with
 UNSLOTH_CPU_SDPA_FP32_DECODE=0)."""
+import importlib
 import os
 import platform
+import types
 
 import pytest
 import torch
+
+
+def _keep_torch_on_the_real_cpu(monkeypatch):
+    """torch.compile reads platform.machine() too: with "aarch64" on an x86 host it writes 4-wide NEON kernels that then
+    run with 8 or 16-wide registers and read out of bounds. Only our own gates may see the faked CPU."""
+    real = types.SimpleNamespace(**vars(platform))
+    for name in ("cpu_vec_isa", "cpp_builder", "codecache"):
+        module = importlib.import_module(f"torch._inductor.{name}")
+        if hasattr(module, "platform"):
+            monkeypatch.setattr(module, "platform", real)
 
 
 @pytest.fixture
@@ -38,6 +50,7 @@ def mapping(monkeypatch):
     monkeypatch.setitem(AttentionInterface._global_mapping, "sdpa", original)
     monkeypatch.setattr(sdpa_attention, "sdpa_attention_forward", original)
     monkeypatch.setattr(ops, "SDPA_FP32_ENGAGED", [0])
+    _keep_torch_on_the_real_cpu(monkeypatch)
     monkeypatch.setattr(platform, "machine", lambda: "aarch64")
     monkeypatch.setattr(platform, "system", lambda: "Linux")
     monkeypatch.delenv("UNSLOTH_CPU_SDPA_FP32", raising = False)
