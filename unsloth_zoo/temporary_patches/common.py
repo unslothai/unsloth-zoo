@@ -373,12 +373,13 @@ def get_torch_compile_options(
     if memory_planning: allow_inductor_pool_aliasing()
 
     try:
-        import torch._inductor.async_compile
+        # Not `import torch._inductor...`: that makes `torch` a local name, unset below when the import fails.
+        from torch._inductor import async_compile
         from torch.hub import tqdm
         def replaced_tqdm(*args, **kwargs):
             kwargs["desc"] = "Unsloth: Compiling kernels"
             return tqdm(*args, **kwargs)
-        torch._inductor.async_compile.tqdm = replaced_tqdm
+        async_compile.tqdm = replaced_tqdm
     except:
         print("Unsloth: Failed editing tqdm to replace Inductor Compilation:")
     pass

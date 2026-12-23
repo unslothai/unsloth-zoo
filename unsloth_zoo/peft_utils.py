@@ -362,8 +362,9 @@ def get_peft_regex(
     if finetune_vision_layers and finetune_mlp_modules and _is_gemma_mm:
         # Gemma vision embedders are flat projection and dense Linears, so gate them under the mlp flag like the audio projector; attention-only stays clean.
         vision_cores = []
-        if _scoped(["embedding_projection"]): vision_cores.append(r"\bembed_vision\.embedding_projection")
-        if _scoped(["patch_dense"]):          vision_cores.append(r"\bvision_embedder\.patch_dense")
+        # Gemma 4 12B: checkpoints say vision_embedder.patch_dense, transformers loads both Linears under embed_vision.
+        if _scoped(["embedding_projection"]): vision_cores.append(r"\bembed_vision\.(?:multimodal_embedder\.)?embedding_projection")
+        if _scoped(["patch_dense"]):          vision_cores.append(r"\b(?:vision_embedder|embed_vision)\.patch_dense")
         if _scoped(["input_proj"]):           vision_cores.append(r"\bvision_tower\.patch_embedder\.input_proj")
         candidate_branches += _linear_aware_branches(vision_cores)
     _is_qwen4_exp = bool(_config_model_types(model) & QWEN4_EXP_MODEL_TYPES)
