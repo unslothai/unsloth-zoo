@@ -3,11 +3,15 @@
 
 """Tokenizing without worker processes (Windows, macOS, offload_layers, little RAM) uses the tokenizer's threads."""
 
+import faulthandler
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import types
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 
 import pytest
 from datasets import Dataset
@@ -168,6 +172,64 @@ def test_a_forked_process_never_waits_for_the_parents_threads(tokenizer, work, r
     assert os.environ[ENV] == "false"
 
 
+def _encode_texts(tokenizer, texts):
+    return tokenizer(list(texts))["input_ids"]
+
+
+def _encode_columns(tokenizer, columns):
+    return {"ids": _encode_texts(tokenizer, columns["text"])}
+
+
+def _reward(tokenizer, text):
+    return _encode_texts(tokenizer, [text] * 64)[0]
+
+
+def _run_workers():
+    """Run as a script: every kind of worker process tokenizes after a map that used the tokenizer's threads."""
+    from torch.utils.data import DataLoader
+    from unsloth_zoo.rl_environments import execute_with_time_limit
+
+    faulthandler.dump_traceback_later(240)
+    tokenizer = _tokenizer()
+    _prepare(tokenizer, "text")
+    assert os.environ[ENV] == "false"
+    rows = _rows("text")
+    texts = rows["text"][:]
+    want = _encode_texts(tokenizer, texts)
+
+    # macOS spawns DataLoader workers unless told to fork.
+    for method in sorted({multiprocessing.get_start_method(), "fork"}):
+        loader = DataLoader(texts, batch_size = 8, num_workers = 2, collate_fn = partial(_encode_texts, tokenizer),
+                            multiprocessing_context = method)
+        assert [ids for batch in loader for ids in batch] == want
+        print("OK DataLoader", method, flush = True)
+
+    mapped = rows.map(partial(_encode_columns, tokenizer), batched = True, batch_size = 8, num_proc = 2)
+    assert mapped["ids"][:] == want
+    print("OK map", flush = True)
+
+    with ProcessPoolExecutor(2, mp_context = multiprocessing.get_context("fork")) as pool:
+        assert list(pool.map(partial(_reward, tokenizer), texts)) == want
+    assert execute_with_time_limit(60, backend = "process")(partial(_encode_texts, tokenizer))(texts) == want
+    print("OK rewards", flush = True)
+
+
+@pytest.mark.skipif(WINDOWS, reason = "Windows has no fork")
+def test_workers_tokenize_after_the_map():
+    env = {k: v for k, v in os.environ.items() if k != ENV}
+    root = os.path.dirname(os.path.dirname(unsloth_zoo.__file__))
+    env.update({NUM_PROC_ENV_VAR: "0", "PYTHONPATH": os.pathsep.join([root, env.get("PYTHONPATH", "")])})
+    run = subprocess.Popen([sys.executable, "-u", __file__], env = env, stdout = subprocess.PIPE,
+                           stderr = subprocess.STDOUT, text = True, start_new_session = True)
+    try:
+        out = run.communicate(timeout = 300)[0]
+    except subprocess.TimeoutExpired:
+        os.killpg(run.pid, signal.SIGKILL)  # the hung workers too
+        out = "HUNG\n" + run.communicate()[0]
+    done = [line.split()[1] for line in out.splitlines() if line.startswith("OK ")]
+    assert run.returncode == 0 and set(done) == {"DataLoader", "map", "rewards"}, out[-4000:]
+
+
 @pytest.mark.parametrize("given, want", [(None, None if WINDOWS else "false"), ("true", "true"), ("false", "false")])
 def test_importing_unsloth_zoo_leaves_the_threads_on_only_where_nothing_forks(given, want):
     env = {k: v for k, v in os.environ.items() if k != ENV}
@@ -176,3 +238,7 @@ def test_importing_unsloth_zoo_leaves_the_threads_on_only_where_nothing_forks(gi
     code = f"import os, unsloth_zoo; print('VALUE', os.environ.get({ENV!r}))"
     run = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 600)
     assert f"VALUE {want}" in run.stdout, run.stdout[-500:] + run.stderr[-2000:]
+
+
+if __name__ == "__main__":
+    _run_workers()
