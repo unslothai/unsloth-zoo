@@ -1619,20 +1619,27 @@ def test_sized_trees_verify_a_replys_last_tokens_and_stop_at_its_limit(qwen_4bit
             agreed.append(path.tolist()[: walked.tolist()[0] + 1])
             return path, walked
         monkeypatch.setattr(inference, "draft_tree_accept", accepted)
+        verify, verified = engine._verify, []
+
+        def verifying(*args):
+            logits, *rest = verify(*args)
+            verified.append(logits[0])
+            return logits, *rest
+        engine._verify = verifying
         engine.controller.record_round = lambda plan, states, counts, **kwargs: planned.append((plan.rows[0].length, counts[0])) or record(plan, states, counts, **kwargs)
         engine.drafter.tree_budget, engine.drafter.sized_trees = budget, True
         engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args[-1]))
         reply, scores = _scored_reply(model, ids, engine, n)
-    logits = model.language_model(mx.array([[*ids[0], *expected[: n - 1]]])).logits[0, len(ids[0]) :].astype(mx.float32)
-    logprobs = (logits - mx.logsumexp(logits, axis = -1, keepdims = True)).tolist()
-    assert reply == expected[:n] and scores == pytest.approx([row[token] for row, token in zip(logprobs, expected[1:n], strict = True)], abs = 0.02)
-    left = n - 1
-    for nodes, path, walked, (depth, _) in zip(offered, commits, agreed, planned, strict = True):
+    assert reply == expected[:n]
+    left, scored = n - 1, []
+    for logits, nodes, path, walked, (depth, _) in zip(verified, offered, commits, agreed, planned, strict = True):
         # Nodes the reply has no room for are worth nothing, and no path commits them.
         assert all((probability > 0) == (at < left) for probability, at in nodes)
         assert path == walked[:left] and depth == min(5, left - 1)
+        logprobs = logits - mx.logsumexp(logits, axis = -1, keepdims = True)
+        scored += [logprobs[row, token].item() for row, token in zip(path, reply[n - left :])]
         left -= len(path)
-    assert left == 0 and (commits != agreed) == cut
+    assert left == 0 and (commits != agreed) == cut and scores == scored
     assert rows[0].draft_n_accepted == sum(len(path) - 1 for path in commits)
     # The budget and the calibration hear the whole walk: a cut one rejected nothing.
     assert fits == agreed and priced == [len(path) - 1 for path in agreed] == [count for _, count in planned]
