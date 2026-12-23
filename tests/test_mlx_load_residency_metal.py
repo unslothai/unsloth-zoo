@@ -477,9 +477,12 @@ def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monk
     def overlap(*args):
         monkeypatch.setattr(mx, "eval", real_eval)
         other.submit(reply.__enter__ if load_first else finish).result()
+        assert limit() == wired
+        mx.set_cache_limit(3 << 30)   # as an offloaded model's cap would be installed meanwhile
         real_eval(*args)
 
     before, real_eval, reply = limit(), mx.eval, generation()
+    wired, cache_before = mx.device_info(mx.gpu)["max_recommended_working_set_size"], mx.set_cache_limit(2 << 30)
     finish = lambda: reply.__exit__(None, None, None)
     model = _lazy_model(tmp_path)
     with concurrent.futures.ThreadPoolExecutor(1) as other:
@@ -487,10 +490,12 @@ def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monk
             other.submit(reply.__enter__).result()
         monkeypatch.setattr(mx, "eval", overlap)
         _eval_in_chunks(model.parameters())
+        cap = mx.set_cache_limit(cache_before)
         if load_first:
-            assert limit() == mx.device_info(mx.gpu)["max_recommended_working_set_size"]
+            assert limit() == wired
             other.submit(finish).result()
-    assert limit() == before
+            mx.set_cache_limit(cache_before)
+    assert limit() == before and cap == 3 << 30
 
 
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
