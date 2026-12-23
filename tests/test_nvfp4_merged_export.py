@@ -450,3 +450,30 @@ def test_without_adapter_on_a_lora_model_keeps_its_trained_biases(tmp_path, monk
     bias = "model.layers.0.self_attn.q_proj.bias"
     assert not torch.equal(outs[True][bias], decoded[bias])
     assert all(torch.equal(outs[True][k], outs[False][k]) for k in decoded)
+
+
+@pytest.mark.parametrize("resolved", ["model-FP8", "model"])
+def test_an_fp8_checkpoint_without_an_adapter_ignores_its_16bit_sibling(resolved, tmp_path):
+    group = {"targets": ["Linear"], "weights": _FP8, "format": "float-quantized"}
+    quant = {"quant_method": "compressed-tensors", "format": "float-quantized", "config_groups": {"group_0": group}, "ignore": ["lm_head"]}
+    packed, decoded, decoded_dir = _nvfp4_checkpoint(str(tmp_path / "build"), H.make_spec("qwen3"), fp8 = True)
+    own, sibling = str(tmp_path / "model-FP8"), str(tmp_path / "model")
+    shutil.copytree(decoded_dir, sibling)
+    tensors = {}
+    for key, value in decoded.items():
+        if value.dim() != 2 or not key.endswith("_proj.weight"):
+            tensors[key] = value
+            continue
+        state, decoded[key] = _pack_fp8(value * 2)
+        tensors.update({f"{key[: -len('.weight')]}.{suffix}": t.contiguous() for suffix, t in state.items()})
+    os.makedirs(own)
+    save_file(tensors, os.path.join(own, "model.safetensors"), metadata = {"format": "pt"})
+    config = json.load(open(os.path.join(decoded_dir, "config.json")))
+    json.dump({**config, "quantization_config": quant}, open(os.path.join(own, "config.json"), "w"))
+    out = str(tmp_path / "out")
+    saving_utils.merge_and_overwrite_lora(
+        lambda *a, **k: str(tmp_path / resolved), model = _loaded(sibling, own), tokenizer = None, save_directory = out,
+        save_method = "merged_16bit", output_dtype = torch.bfloat16, without_adapter = True,
+    )
+    merged = H.read_safetensors_dir(out)
+    assert set(merged) == set(decoded) and all(torch.equal(merged[k], decoded[k]) for k in decoded)

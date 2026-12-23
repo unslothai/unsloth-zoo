@@ -6223,7 +6223,7 @@ def merge_and_overwrite_lora(
         if loop_iteration == 0:
             # Only do on the first iteration since MXFP4 gpt-oss might already have executed this
             try:
-                model_name = get_model_name(model.config._name_or_path, load_in_4bit = False)
+                model_name = model.config._name_or_path if without_adapter else get_model_name(model.config._name_or_path, load_in_4bit = False)
             except:
                 model_name = model.config._name_or_path
             pass
@@ -6236,7 +6236,7 @@ def merge_and_overwrite_lora(
         # For a 16bit merge of an FP8 base, prefer an existing 16bit sibling (e.g.
         # unsloth/GLM-5.2-FP8 -> unsloth/GLM-5.2) and merge LoRA onto full-precision
         # weights, mirroring the 4bit flow. Only dequantize the FP8 if no sibling exists.
-        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit":
+        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" and not without_adapter:
             _sibling = _resolve_fp8_16bit_sibling(model_name, token)
             if _sibling is not None:
                 if UNSLOTH_ENABLE_LOGGING:
