@@ -463,6 +463,7 @@ jobs:
           behavioral() {
             run_gate behavioral python -m pytest \
               tests/test_ci_cpu_gate_results.py \
+              tests/test_ci_affected_tests.py \
               tests/test_flex_rocm_static_compile.py \
               tests/test_compile_cache_concurrency.py \
               tests/test_top_level_imports_are_declared.py \
@@ -1089,6 +1090,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          # The merge commit and its base, for affected_tests.py.
+          fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
@@ -1349,3 +1352,18 @@ jobs:
           done
           [ "$failed" -eq 0 ] || exit 1
 
+      # The other zoo tests run in unsloth's Core CI, which sees this change only after the merge. This gives the
+      # tests that name what the pull request changes five minutes here, in an environment that is already built.
+      - name: Tests this pull request can affect
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          if [ "$(cat .lanes/pyproject.install 2>/dev/null)" != 0 ]; then
+            echo "no environment to run in; the step above says why"
+            exit 0
+          fi
+          if [ -z "$(python scripts/affected_tests.py)" ]; then
+            echo "no other test names what this pull request changes"
+            exit 0
+          fi
+          .lanes/venv-pyproject/bin/pip install -q gguf compressed-tensors "torch>=2.4.0,<2.11.0"
+          python scripts/affected_tests.py --python "$PWD/.lanes/venv-pyproject/bin/python"
