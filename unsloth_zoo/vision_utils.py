@@ -1823,9 +1823,19 @@ def _flatten_images(images):
 pass
 
 
+def _restore_image_padding(processor):
+    """Ministral 3 and Devstral Small 2 ship `"do_pad": null`. Pixtral's processor padded anyway before transformers 5.18;
+    now null switches padding off, and images of different sizes in one batch stay a list the vision tower cannot take."""
+    image_processor = getattr(processor, "image_processor", None)
+    if getattr(type(image_processor), "do_pad", None) is True and getattr(image_processor, "do_pad", True) is None:
+        image_processor.do_pad = True
+
+
 def patch_medias_processor(processor):
     """Let Kimi K2.5 / K2.7 `medias=` processors take `processor(text=..., images=...)`;
-    remote `messages=` / `medias=` calls are unchanged. Returns True if patched."""
+    remote `messages=` / `medias=` calls are unchanged. Returns True if patched.
+    The model loader calls this for every image processor, so a padding that its file left unset is restored here too."""
+    _restore_image_padding(processor)
     import inspect
     from transformers.feature_extraction_utils import BatchFeature
     cls = type(processor)
@@ -2116,6 +2126,7 @@ class UnslothVisionDataCollator:
         )
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
         _fix_audio_feature_extractor_padding_side(processor)
+        _restore_image_padding(processor)
         self.formatting_func = formatting_func
         self.completion_only_loss = completion_only_loss
         self.pad_to_multiple_of = pad_to_multiple_of
