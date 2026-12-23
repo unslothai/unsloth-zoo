@@ -4896,6 +4896,14 @@ def grpo_packing_reference_forward(model, **inputs):
 pass
 
 
+def grpo_first_packed_batch_diff(model, rows, targets, row_logps):
+    """Largest log-prob difference of an uncompiled packed forward against the rows alone; None without Unsloth or
+    where it cannot run."""
+    diff = getattr(sys.modules.get("unsloth.utils.packing"), "first_packed_batch_diff", None)
+    return None if diff is None else diff(model, rows, targets, row_logps)
+pass
+
+
 def grpo_packing_forward_tokens(lengths, bins, padded = False):
     """Tokens of the largest packed forward over `bins`: the size the trusted envelope, the unsafe mark and an OOM
     refer to. padded=True: documents times the longest one (the model re-pads per document)."""
@@ -6015,7 +6023,7 @@ def grpo_accumulated_loss(
                 # Imported here: this body is copied into the generated trainer.
                 from unsloth_zoo.rl_replacements import (
                     grpo_nonzero_static, grpo_host_lengths_to_device, grpo_packing_verify_rows, grpo_packing_trusted_bound,
-                    grpo_packing_reference_forward,
+                    grpo_packing_reference_forward, grpo_first_packed_batch_diff,
                 )
                 _pack_pad_id = trainer.processing_class.pad_token_id
                 _pack_keep = input_ids != _pack_pad_id
@@ -6086,11 +6094,47 @@ def grpo_accumulated_loss(
                         _pack_active = max(
                             sum(1 for _c in _pack_ccount_cpu[_b_lo:_b_hi] if _c > 0) for _b_lo, _b_hi in _pack_bins
                         )
+
+                def _pack_row_logps(hidden_states, ids):
+                    # Same width dispatch as the packed call below: raw logits, or hidden states of the Unsloth forward.
+                    _refresh_lm_head()
+                    if hidden_states.shape[-1] == lm_head.shape[1]:
+                        _fp32_bind()
+                        return chunked_hidden_states_selective_log_softmax(
+                            hidden_states, lm_head, ids, 1,
+                            logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
+                            lm_head_bias = lm_head_bias,
+                        )[0]
+                    return chunked_selective_log_softmax(
+                        hidden_states, ids, temperature = temperature, chunks = 1,
+                    )[0]
+
+                def _pack_first_batch_ok():
+                    # A packed batch that fails the comparison below would have compiled its blocks for nothing: compare
+                    # the first one uncompiled. Where that cannot run, the comparison below decides alone.
+                    if _sampling_support is not None:
+                        return True
+                    lo, hi = max(_pack_bins, key = lambda b: sum(1 for c in _pack_ccount_cpu[b[0]:b[1]] if c > 0))
+                    with torch.no_grad(), autocaster:
+                        diff = grpo_first_packed_batch_diff(
+                            unwrapped_model, [input_ids[i][_pack_keep[i]] for i in range(lo, hi)],
+                            _pack_ntgt_cpu[lo:hi], _pack_row_logps,
+                        )
+                    if diff is None or diff < 7e-1:
+                        return True
+                    if diff >= 1.5:
+                        unwrapped_model._unsloth_seq_packing_grad_ok = False
+                    else:
+                        unwrapped_model._unsloth_seq_packing_grad_unsafe_T = _pack_T
+                    if UNSLOTH_ENABLE_LOGGING:
+                        print(f"[Unsloth] GRPO seq-packing (grad) refused before compiling at T={_pack_T} (diff={diff:.3f})", flush = True)
+                    return False
+
                 # One row (all advantages zero keeps row 0 alone) stays on the padded loop even once packing is
                 # trusted: a one-document packed stream is a new size-1 specialisation of every compiled decoder
                 # layer, a full forward + backward recompile (20-40 s) the first time it appears mid-run.
                 if (not _pack_capped) and _pack_T >= 2 and len(_pack_nz_cpu) >= 2 and _pack_sw_ok \
-                        and (_pack_ok is True or _pack_active >= 2):
+                        and (_pack_ok is True or (_pack_active >= 2 and _pack_first_batch_ok())):
                     _pack_defer = (
                         _fused_route and _pg_layout is None and _pack_ok is True
                         and os.environ.get("UNSLOTH_GRPO_SEQ_PACKING_VERIFY", "0") != "1"
@@ -6260,21 +6304,7 @@ def grpo_accumulated_loss(
                                 _pack_rcols = _pack_rmask.nonzero(as_tuple = False).squeeze(1)[1:] - (_pack_L - _pack_W)
                                 if _sampling_support is not None:
                                     _sampling_support.at(_pack_i, _pack_rcols)
-                                # same width dispatch as the packed call above: this forward
-                                # returns raw logits whenever that one did, and the first
-                                # packed batch always lands here
-                                if _pack_rh.shape[-1] == lm_head.shape[1]:
-                                    _fp32_bind()
-                                    _pack_rsel = chunked_hidden_states_selective_log_softmax(
-                                        _pack_rh[:, :-1, :], lm_head, _pack_real[:, 1:], 1,
-                                        logit_scale_multiply, logit_scale_divide, logit_softcapping, temperature,
-                                        lm_head_bias = lm_head_bias,
-                                    )[0]
-                                else:
-                                    _pack_rsel = chunked_selective_log_softmax(
-                                        _pack_rh[:, :-1, :], _pack_real[:, 1:],
-                                        temperature = temperature, chunks = 1,
-                                    )[0]
+                                _pack_rsel = _pack_row_logps(_pack_rh[:, :-1, :], _pack_real[:, 1:])
                                 _pack_rkeep = _pack_rcols >= 0
                                 _pack_ref[_pack_i, _pack_rcols[_pack_rkeep]] = _pack_rsel[_pack_rkeep].to(torch.float32)
                         device_synchronize()
