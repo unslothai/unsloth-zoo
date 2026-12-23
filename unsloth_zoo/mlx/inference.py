@@ -2706,6 +2706,7 @@ _QWEN4_PREFILL_BINDINGS = [None]
 _GDN_PREFILL_BINDINGS = {}
 _GDN_NORM_PREFILL_BINDINGS = {}
 _QWEN4_LAYER_PREFILL_BINDINGS = [None]
+_QWEN4_ATTENTION_PREFILL_BINDINGS = [None]
 _GDN_PREFILL_MAX_DIM = 4096
 # Below this many token rows MLX picks other reduction kernels; decode and verify widths stay native.
 _QWEN4_PREFILL_MIN_ROWS = 32
@@ -3883,6 +3884,19 @@ def _qwen4_layer_prefill_class(base):
 
 
 @functools.cache
+def _qwen4_attention_prefill_class(base):
+    def prepare(self, q_proj_output, keys, values, cache, position_ids, position_embeddings, mask):
+        bindings, language = _QWEN4_ATTENTION_PREFILL_BINDINGS[0], _loaded_module(_QSA_LANGUAGE)
+        if (_qwen4_rows(q_proj_output) >= _QWEN4_PREFILL_MIN_ROWS and bindings is not None and _bindings_intact(bindings)
+                and _prep_qk_fits(self, language.Qwen4ExpRMSNorm, q_proj_output, mask, cache, position_ids, position_embeddings)
+                and (prepared := _prepare_qkv_fused(self, q_proj_output, keys, values, cache, position_ids, bindings)) is not None):
+            return *prepared, mask
+        return base._prepare_projected_qkv(self, q_proj_output, keys, values, cache, position_ids, position_embeddings, mask)
+
+    return type(f"_Qwen4Prefill{base.__name__}", (base,), {"_prepare_projected_qkv": prepare, "_unsloth_qwen4_prefill_native": base})
+
+
+@functools.cache
 def _gdn_prefill_class(base, spec = None):
     def call(self, inputs, mask = None, cache = None):
         pipe_tok = _PIPELINED_GATED_DELTA_CALLER.set(not self.training) if (spec is not None and spec.pipelined) else None
@@ -3917,6 +3931,10 @@ def fused_qwen4_prefill(model, *, _modules = None):
                 layer_ok = language is not None and _qwen4_hc_write_kernel() is not None
                 if layer_ok and (_QWEN4_LAYER_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_LAYER_PREFILL_BINDINGS[0])):
                     _QWEN4_LAYER_PREFILL_BINDINGS[0] = _resolved_bindings(_QWEN4_LAYER_PREFILL_CONTRACT)
+                attention_ok = language is not None and _prep_qk_kernel() is not None
+                if attention_ok and (_QWEN4_ATTENTION_PREFILL_BINDINGS[0] is None or not _bindings_intact(_QWEN4_ATTENTION_PREFILL_BINDINGS[0])):
+                    _QWEN4_ATTENTION_PREFILL_BINDINGS[0] = _resolved_bindings(_PREP_QK_CONTRACT)
+                attention_ready = attention_ok and _QWEN4_ATTENTION_PREFILL_BINDINGS[0] is not None
                 hc_ready = hc_ok and _QWEN4_PREFILL_BINDINGS[0] is not None
                 layer_ready = hc_ready and layer_ok and _QWEN4_LAYER_PREFILL_BINDINGS[0] is not None
                 gdn_ok = _gdn_prefill_kernels() is not None
@@ -3945,7 +3963,7 @@ def fused_qwen4_prefill(model, *, _modules = None):
                         if b is not None:
                             norm_specs.append((cls, key))
                 seen = set()
-                for _, module in _fusion_modules(model, _modules) if (hc_ready or gdn_specs or norm_specs) else ():
+                for _, module in _fusion_modules(model, _modules) if (hc_ready or attention_ready or gdn_specs or norm_specs) else ():
                     if id(module) in seen:
                         continue
                     if hc_ready and isinstance(module, language.Qwen4ExpGatedResidual):
@@ -3967,6 +3985,15 @@ def fused_qwen4_prefill(model, *, _modules = None):
                         if type(module).__call__ is not language.Qwen4ExpDecoderLayer.__call__:
                             continue
                         module.__class__ = _qwen4_layer_prefill_class(type(module))
+                    elif attention_ready and isinstance(module, language.Qwen4ExpAttention):
+                        seen.add(id(module))
+                        if module.__dict__.get("_unsloth_qwen4_prefill_scopes"):
+                            module._unsloth_qwen4_prefill_scopes += 1
+                            changed.append(module)
+                            continue
+                        if type(module)._prepare_projected_qkv is not language.Qwen4ExpAttention._prepare_projected_qkv:
+                            continue
+                        module.__class__ = _qwen4_attention_prefill_class(type(module))
                     else:
                         matched_gdn = next(((cls, spec) for cls, spec in gdn_specs if isinstance(module, cls)), None)
                         if matched_gdn is not None:
@@ -16548,6 +16575,7 @@ _PREP_QK_SOURCE = """
     const uint lane = thread_index_in_simdgroup;
     const int h = threadgroup_position_in_grid.x;
     const int bl = threadgroup_position_in_grid.y;
+    const int B = q_proj_shape[0], L = q_proj_shape[1];   // not template arguments: each length would build its own pipeline
     const int b = bl / L;
     const int t = bl % L;
     const bool is_q = h < QH;
@@ -16718,7 +16746,7 @@ def _prep_qk_fits(attention, rms_norm_cls, x, mask, cache, position_ids, positio
             or not (mask is None or isinstance(mask, str)) or x.ndim != 3 or x.dtype not in (mx.bfloat16, mx.float16)
             or os.environ.get("UNSLOTH_MLX_FUSED_QWEN4_ATTN", "1") == "0" or _prep_qk_kernel() is None
             or "_prepare_projected_qkv" in vars(attention)
-            or getattr(type(attention), "_prepare_projected_qkv", None) is not getattr(
+            or getattr(getattr(type(attention), "_unsloth_qwen4_prefill_native", type(attention)), "_prepare_projected_qkv", None) is not getattr(
                 getattr(_loaded_module("mlx_vlm.models.qwen3_5.language"), "Qwen3_5Attention", None), "_prepare_projected_qkv", None)):
         return False
     checks = getattr(_VERIFY_STATE, "verify_checks", None)
@@ -16783,7 +16811,7 @@ def _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_i
         return None
     pos_arr, pos3 = pos_info
     # `bindings` lives as long as its cached verifier class, so a rebound native gets a verdict of its own.
-    key = (id(bindings), B, L, QH, KH, D, rotary.dim, dtype, attention.q_norm.weight.dtype, attention.q_norm.eps, pos3)
+    key = (id(bindings), B, L if L < _QWEN4_PREFILL_MIN_ROWS else None, QH, KH, D, rotary.dim, dtype, attention.q_norm.weight.dtype, attention.q_norm.eps, pos3)
     verdict = _PREP_QK_VERDICTS.get(key)
     if verdict is False:
         return None
@@ -16792,8 +16820,7 @@ def _prepare_qkv_fused(attention, q_proj_output, keys, values, cache, position_i
         return _prep_qk_kernel()(
             inputs = [q_proj_output, keys, attention.q_norm.weight, attention.k_norm.weight,
                       _prep_qk_eps(attention.q_norm.eps), pos_arr, rotary.inv_freq, rotary.position_selector],
-            template = [("T", dtype), ("WT", attention.q_norm.weight.dtype), ("B", B), ("L", L),
-                        ("QH", QH), ("KH", KH), ("D", D), ("ROT", rotary.dim), ("POS3", pos3)],
+            template = [("T", dtype), ("WT", attention.q_norm.weight.dtype), ("QH", QH), ("KH", KH), ("D", D), ("ROT", rotary.dim), ("POS3", pos3)],
             grid = (32 * (QH + KH), B * L, 1), threadgroup = (32, 1, 1),
             output_shapes = [(B, QH, L, D), (B, KH, L, D)], output_dtypes = [dtype, dtype])
 

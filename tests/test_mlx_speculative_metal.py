@@ -3791,6 +3791,22 @@ def test_a_qwen4_draft_trees_ple_norms_take_one_kernel_each_bit_for_bit(monkeypa
     assert [v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "group norm"] == [True]
 
 
+def test_qwen4_prefill_prepares_queries_and_keys_in_one_kernel_bit_for_bit(monkeypatch):
+    from unsloth_zoo.mlx import inference
+    model, ids = _qwen4_model(head_dim = 256)
+    lm, kernel, calls = model.language_model, inference._prep_qk_kernel(), []
+    monkeypatch.setattr(inference, "_PREP_QK_VERDICTS", {})
+    monkeypatch.setattr(inference, "_prep_qk_kernel", lambda: lambda **kw: calls.append((kw["output_shapes"][0][2], kw["template"])) or kernel(**kw))
+    stock = [(prefilled := functools.partial(_prefilled, lm, ids[0] * 3, 40, 73, 77))(image = image) for image in (False, True)]
+    with inference.fused_qwen4_prefill(model):
+        assert all(_same(want, prefilled(image = image)) for image, want in enumerate(stock)) and not _same(*stock)
+    layers = sum(not layer.is_linear for layer in lm.layers)
+    text, image = calls[0][1], calls[-1][1]
+    assert calls == [(rows, kind) for kind in (text, image) for rows in (40, 33) for _ in range(layers)]   # one pipeline each for every length
+    assert text[-1] == ("POS3", False) and image[-1] == ("POS3", True) and list(inference._PREP_QK_VERDICTS.values()) == [True] * 2
+    assert not any("_prepare_projected_qkv" in vars(type(layer.self_attn)) for layer in lm.layers if not layer.is_linear)
+
+
 def _prefilled(lm, tokens, *ends, image = False):
     from mlx_vlm.models.cache import make_prompt_cache
     cache = make_prompt_cache(lm)
