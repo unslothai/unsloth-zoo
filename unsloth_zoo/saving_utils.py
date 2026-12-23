@@ -531,7 +531,7 @@ pass
 
 
 def _store_merged(W, dtype, key):
-    """A float32 merge in the checkpoint's dtype, rounded like every other merged weight."""
+    # `dtype` must be the one stored: a second cast (fp16 model, bf16 checkpoint) rounds the delta away.
     return _round_merged_weight(W, dtype, key).to(dtype)
 pass
 
@@ -1627,7 +1627,7 @@ def _merge_and_overwrite_lora(
                                 W, lora_stats, expert_idx, num_experts, torch.float32
                             )
 
-                        merged_W = _store_merged(merged_W, output_dtype or W.dtype, key)
+                        merged_W = _store_merged(merged_W, W.dtype, key)
                         _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_W, W.dtype)
                         processed_mxfp4_keys.add(key)
 
@@ -1656,7 +1656,7 @@ def _merge_and_overwrite_lora(
                         merged_down = _merge_moe_down_proj_expert(
                             down_W, lora_stats, expert_idx, num_experts, torch.float32
                         )
-                        merged_down = _store_merged(merged_down, output_dtype or down_W.dtype, key)
+                        merged_down = _store_merged(merged_down, down_W.dtype, key)
                         _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_down, down_W.dtype)
                         processed_mxfp4_keys.add(key)
                         if fused_key not in counted_lora_modules:
@@ -2006,7 +2006,7 @@ def _merge_moe_expert_quant_aware(
     )
 
     if requant_fn is None:
-        merged = _store_merged(merged, output_dtype or W.dtype, key)
+        merged = _store_merged(merged, W.dtype, key)
         write_dtype = W.dtype
     else:
         merged, write_dtype, extra_writes = requant_fn(merged)
@@ -2621,7 +2621,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     merged_gate_up = _merge_moe_fused_gate_up_expert(
                         gate_up_W, lora_stats, torch.float32, is_transposed=_is_transposed_format
                     )
-                    merged_gate_up = _store_merged(merged_gate_up, output_dtype or gate_up_W.dtype, gate_up_key)
+                    merged_gate_up = _store_merged(merged_gate_up, gate_up_W.dtype, gate_up_key)
                     _write_tensor_direct_torch(
                         mm,
                         header_metadata,
@@ -2656,7 +2656,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     merged_down = _merge_moe_fused_down_proj_expert(
                         down_W, lora_stats, torch.float32, is_transposed=_is_transposed_format
                     )
-                    merged_down = _store_merged(merged_down, output_dtype or down_W.dtype, down_key)
+                    merged_down = _store_merged(merged_down, down_W.dtype, down_key)
                     _write_tensor_direct_torch(
                         mm,
                         header_metadata,

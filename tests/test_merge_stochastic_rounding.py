@@ -177,10 +177,12 @@ def _kept(got, base):
     return float((got - base)[big].double().mean()) / DELTA
 
 
+@pytest.mark.parametrize("model_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("family", ["qwen3_moe", "gpt_oss", "gemma4", "qwen3_5_moe"])
-def test_expert_weights_keep_a_sub_ulp_delta(family, tmp_path, monkeypatch):
+def test_expert_weights_keep_a_sub_ulp_delta(family, model_dtype, tmp_path, monkeypatch):
+    """float16: a model loaded on a GPU without bf16 (T4) saves into a bf16 checkpoint."""
     if not H.family_available(family):
-        pytest.skip(f"{family} needs a newer transformers")
+        pytest.skip(reason=f"the installed transformers has no {family} model type")
     H.set_offline_cpu_env()
     spec = H.make_spec(family)
     base_dir = os.path.join(str(tmp_path), "base")
@@ -194,7 +196,7 @@ def test_expert_weights_keep_a_sub_ulp_delta(family, tmp_path, monkeypatch):
     for mode in ("nearest", "stochastic", "again"):
         monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest" if mode == "nearest" else "stochastic")
         out = os.path.join(str(tmp_path), mode)
-        H.run_merge(model, base_dir, out, save_dtype=torch.bfloat16)
+        H.run_merge(model, base_dir, out, save_dtype=model_dtype)
         saved[mode] = H.read_safetensors_dir(out)
     experts = [k for k in base if "experts." in k and base[k].dim() >= 2 and "bias" not in k]
     assert experts
