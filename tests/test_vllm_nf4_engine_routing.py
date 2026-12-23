@@ -53,7 +53,6 @@ def test_rtx_4090_routes_by_name(monkeypatch):
     assert _route_on(monkeypatch, (8, 9), name = card) is vllm_nf4._rtx_4090_route
     assert _route_on(monkeypatch, (8, 9), name = card, env = "1") is vllm_nf4._a100_route
     assert _route_on(monkeypatch, (8, 9), name = card, env = "0") is None
-    # The same architecture at other speeds: not measured, so bitsandbytes.
     for other in ("NVIDIA L4", "NVIDIA GeForce RTX 4060", card + " Laptop GPU", card + " D"):
         assert _route_on(monkeypatch, (8, 9), name = other) is None, other
 
@@ -61,14 +60,11 @@ def test_rtx_4090_routes_by_name(monkeypatch):
 def test_rtx_4090_routes_measured_shapes_only():
     r = vllm_nf4._rtx_4090_route
     G, W, D = vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT
-    # Llama 3.1 8B: o_proj, k_proj, one MLP shard, down_proj.
     assert [r(4096, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, D]
     assert [r(1024, 4096, m) for m in (1, 2, 4, 8, 16)] == [G, G, G, G, D]
     assert [r(14336, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, None]
-    # Slower than bitsandbytes in the sweep: 1.20x and 1.09x at 2 rows, 1.29x and 1.14x for this shape.
     assert r(3072, 8192, 2) is None and r(6144, 16384, 2) is None
     assert r(3072, 3072, 2) is None and r(3072, 3072, 4) is None
-    # Row counts between the measured ones and unmeasured shapes.
     assert [r(4096, 4096, m) for m in (3, 5, 6, 7, 9, 32, 64)] == [None] * 7
     assert r(2560, 2560, 4) is None and r(4096, 4097, 4) is None
 

@@ -51,8 +51,7 @@ def _a100_route(N, K, M):
 
 
 _ROWS = (1, 2, 4, 8, 16)
-# RTX 4090, (N, K): the kernel at each of _ROWS that took at most 0.97x of bitsandbytes' time, else 0.
-# Layer shards of Llama 3.1 8B, Mistral 7B, Qwen2.5 1.5B / 3B / 7B, Qwen3 4B / 8B, Phi-4, and some other widths.
+# RTX 4090, (N, K): per _ROWS entry, the kernel taking <= 0.97x of bitsandbytes' time, or 0 for bitsandbytes.
 _RTX_4090_KERNELS = {
     (4096, 4096): (0, 1, 1, 2, 3),
     (1024, 4096): (1, 1, 1, 1, 3),
@@ -96,7 +95,7 @@ _RTX_4090_KERNELS = {
 
 
 def _rtx_4090_route(N, K, M):
-    """Measured shapes and row counts only: no simple rule kept every one of them ahead of bitsandbytes."""
+    """No simple rule kept every measured shape ahead of bitsandbytes, hence this table."""
     kernels = _RTX_4090_KERNELS.get((N, K))
     return (kernels[_ROWS.index(M)] or None) if kernels and M in _ROWS else None
 
