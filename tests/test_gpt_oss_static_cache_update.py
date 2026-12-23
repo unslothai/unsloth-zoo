@@ -32,7 +32,7 @@ from unsloth_zoo import gpt_oss_decode_fused as F  # noqa: E402
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-# True when transformers' sliding window is a ring buffer, which takes the fast update on every step.
+# Ring-buffer sliding window (has `slots`): fast update on every step.
 RING = hasattr(cache_utils.StaticSlidingWindowLayer(12, 4), "slots")
 verified = pytest.mark.skipif(not F._static_classes(), reason = "transformers' static cache update is not a verified one")
 

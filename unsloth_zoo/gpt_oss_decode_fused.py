@@ -269,7 +269,7 @@ _CACHE_ENABLED = (
 _VERIFIED_UPDATE = {
     "Cache": ("035177fec467f485", "f5c3ba02bbf4c5f4"),
     "StaticLayer": ("6a9b8de193e7b639",),
-    # The second is a ring buffer: position p is written to slot p % window.
+    # Second digest: the ring-buffer variant.
     "StaticSlidingWindowLayer": ("c114eb5d4cfb9a71", "52cff6641a11876a"),
 }
 _STATIC_CLASSES = None
@@ -302,7 +302,7 @@ def _static_classes():
 
 def static_cache_update(cache, key_states, value_states, layer_idx):
     """cache.update(key_states, value_states, layer_idx) for one new token on an initialized StaticLayer or a
-    StaticSlidingWindowLayer (once full, or a ring buffer), with the same results and state; None when the call is not covered (callers
+    StaticSlidingWindowLayer (once full, or a ring buffer), same results and state; None if not covered (callers
     then run cache.update)."""
     if (
         not _CACHE_ENABLED or key_states.shape[-2] != 1 or key_states.device.type not in ("cuda", "cpu")

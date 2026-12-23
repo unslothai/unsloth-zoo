@@ -14,7 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# A one-token gpt-oss step with a static cache never reads a tensor on the host: each read stalls the step and stops CUDA graph decoding.
 from __future__ import annotations
 
 import json

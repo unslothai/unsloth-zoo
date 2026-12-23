@@ -4219,7 +4219,7 @@ def patch_GptOssModel():
         if cache_position is None:
             past_seen_tokens = (past_key_values.get_seq_length() if past_key_values is not None else 0)
             if isinstance(past_seen_tokens, torch.Tensor):
-                # arange(tensor) reads it on the host, which stalls every step and a CUDA graph capture refuses.
+                # arange(tensor) forces a host read, which breaks CUDA graph capture.
                 cache_position = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens.to(inputs_embeds.device)
             else:
                 cache_position = torch.arange(past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device)
