@@ -3996,9 +3996,11 @@ def _unsloth_merge_gguf_tokenizer(source, written):
     plain = lambda token: token.replace("\\u2581", " ")
     replaced = []
     for index, (a, b) in enumerate(zip(old, new)):
-        # A special token that is not text on its own is U+FFFD on either side; runs of spaces have two spellings.
-        if a == b or plain(a) == plain(b) or "\\ufffd" in a + b:
+        # Runs of spaces have two spellings. A token that is not text is U+FFFD, or spelled byte by byte by the converter.
+        if a == b or plain(a) == plain(b) or "\\ufffd" in b or a.replace("\\ufffd", "\\u00ef\\u00bf\\u00bd") == b:
             continue
+        if new_types[index] == 5 and b == f"[PAD{index}]":
+            continue  # the rebuilt tokenizer has no token here and the converter filled the hole
         if old_types[index] == 1:
             return None  # an ordinary token differs: this is another tokenizer
         replaced.append(index)
@@ -4006,6 +4008,11 @@ def _unsloth_merge_gguf_tokenizer(source, written):
     tokens, types = old + new[len(old):], old_types + new_types[len(old):]
     for index in replaced:
         tokens[index], types[index] = new[index], new_types[index]
+    changed = {written[k][2] for k in written if k.endswith("_token_id") and k in source and source[k][2] != written[k][2]}
+    for index, (a, b) in enumerate(zip(old_types, new_types)):
+        # An existing token the user made special: llama.cpp has to see it as control.
+        if b == 3 and (a == 1 or a == 4 and index in changed):
+            types[index] = 3
     merged[prefix + "tokens"] = (*source[prefix + "tokens"][:2], tokens)
     merged[prefix + "token_type"] = (*source[prefix + "token_type"][:2], types)
     scores = listed(source, "scores")
@@ -4034,18 +4041,29 @@ def _unsloth_source_tokenizer():
             print(f"Unsloth: WARNING: the tokenizer of {path} could not be read ({error}).")
     from conversion.base import TextModel
     find = TextModel.get_vocab_base_pre
+    state = {}
     def get_vocab_base_pre(self, tokenizer, *args, **kwargs):
-        pre = source.get("tokenizer.ggml.pre", (None, None, None))[2]
-        if not pre:
-            import json
-            try:
-                with open(os.path.join(str(self.dir_model), "tokenizer_config.json"), "r", encoding = "utf-8") as f:
-                    pre = json.load(f).get("unsloth_gguf_pre")
-            except Exception:
-                pre = None
-        if pre and isinstance(pre, str):
-            return pre
-        return find(self, tokenizer, *args, **kwargs)
+        import json, logging
+        try:
+            with open(os.path.join(str(self.dir_model), "tokenizer_config.json"), "r", encoding = "utf-8") as f:
+                saved = json.load(f).get("unsloth_gguf_pre")
+        except Exception:
+            saved = None
+        saved = saved if saved and isinstance(saved, str) else None
+        name = saved or source.get("tokenizer.ggml.pre", (None, None, None))[2]
+        if not name:
+            return find(self, tokenizer, *args, **kwargs)
+        # The guess first: some model classes check it. The name replaces it when the header is written.
+        state.update(saved = saved, error = None)
+        level = logging.root.manager.disable
+        logging.disable(max(level, logging.WARNING))
+        try:
+            return find(self, tokenizer, *args, **kwargs)
+        except NotImplementedError as error:
+            state["error"] = error
+            return name
+        finally:
+            logging.disable(level)
     TextModel.get_vocab_base_pre = get_vocab_base_pre
     try:
         from conversion.phi import Phi3MiniModel
@@ -4065,12 +4083,15 @@ def _unsloth_source_tokenizer():
                 return self._set_vocab_gpt2()
             return set_vocab(self)
         Phi3MiniModel.set_vocab = phi_set_vocab
-    if not source:
-        return
     write = gguf.GGUFWriter.write_header_to_file
     def write_header_to_file(self, *args, **kwargs):
         for fields in self.kv_data:
-            if "tokenizer.ggml.tokens" not in fields:
+            if "tokenizer.ggml.tokens" not in fields or not (source or state):
+                continue
+            pre = fields.get("tokenizer.ggml.pre")
+            if state.get("saved") and pre is not None:
+                pre.value = state["saved"]
+            if not source:
                 continue
             text = lambda v: v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else v
             written = {
@@ -4084,6 +4105,8 @@ def _unsloth_source_tokenizer():
                 print(f"Unsloth: WARNING: the tokenizer of {path} was not taken over ({error}).")
                 merged = None
             if merged is None:
+                if state.get("error") and not state["saved"]:
+                    raise state["error"]  # the source's name belongs to another tokenizer
                 continue
             for key in written:
                 del fields[key]

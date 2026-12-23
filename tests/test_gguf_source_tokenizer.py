@@ -149,6 +149,81 @@ def test_another_tokenizer_is_left_alone(tmp_path):
     assert got["tokens"] == written["tokens"] and got["scores"] == written["scores"]
 
 
+def test_another_tokenizer_does_not_get_the_pre_tokenizer_name(tmp_path):
+    result, source = _convert(tmp_path, {k: v for k, v in _SOURCE.items() if k != "pre"}, "source.gguf")
+    assert result.returncode == 0, result.stderr
+    writer = gguf.GGUFWriter(str(source), "llama")
+    writer.add_tokenizer_pre("minimax-m2")
+    writer.add_token_list(_SOURCE["tokens"])
+    writer.add_token_types(_SOURCE["token_type"])
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    written = _written(pre = "known")
+    written["tokens"][2] = "other"
+    _, out = _convert(tmp_path, written, "out.gguf", source)
+    assert _read(out)["pre"] == "llama-bpe"
+    result, _ = _convert(tmp_path, {**written, "pre": "unknown"}, "out.gguf", source)
+    assert result.returncode != 0 and "BPE pre-tokenizer was not recognized" in result.stderr
+
+
+def test_a_model_class_that_checks_the_pre_tokenizer_still_can(tmp_path):
+    entry = _ENTRYPOINT.replace(b"    model = TextModel()", b"""\
+    class Checked(TextModel):
+        def get_vocab_base_pre(self, tokenizer):
+            assert super().get_vocab_base_pre(tokenizer) == "llama-bpe"
+            return "checked"
+    model = Checked()""")
+    _source(tmp_path)  # writes the converter package
+    script = tmp_path / "checked.py"
+    script.write_bytes(llama_cpp._patch_source_tokenizer(entry)[0])
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"unsloth_gguf_pre": "minimax-m2"}))
+    out = tmp_path / "out.gguf"
+    result = subprocess.run(
+        [sys.executable, str(script), str(tmp_path), str(out), json.dumps(_written(pre = "known"))],
+        capture_output = True, text = True, encoding = "utf-8",
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "UNSLOTH_GGUF_SOURCE_TOKENIZER": ""},
+    )
+    assert result.returncode == 0, result.stderr
+    assert _read(out)["pre"] == "minimax-m2"
+
+
+def test_a_replaced_token_the_source_cannot_spell_stays(tmp_path):
+    _, source = _convert(tmp_path, {**_SOURCE, "tokens": ["\ufffd", *_SOURCE["tokens"][1:]]}, "source.gguf")
+    written = _written()
+    written["tokens"][0], written["token_type"][0] = "<mine>", 3
+    _, out = _convert(tmp_path, written, "out.gguf", source)
+    assert _read(out)["tokens"][0] == "<mine>" and _read(out)["token_type"][0] == 3
+
+
+@pytest.mark.parametrize("index", [3, 4])
+def test_an_existing_token_made_the_end_token_is_control(tmp_path, index):
+    written = _written(eos_token_id = index)
+    written["token_type"][index] = 3
+    _, out = _convert(tmp_path, written, "out.gguf", _source(tmp_path))
+    want = list(_SOURCE["token_type"])
+    want[index] = 3
+    assert _read(out)["eos_token_id"] == index and _read(out)["token_type"] == want
+
+
+def test_an_existing_word_made_special_is_control(tmp_path):
+    written = _written()
+    written["token_type"][3] = 3
+    _, out = _convert(tmp_path, written, "out.gguf", _source(tmp_path))
+    assert _read(out)["token_type"] == [3, 3, 1, 3, 4, 4, 5]
+
+
+@pytest.mark.parametrize("index", [3, 5])
+def test_a_hole_in_the_rebuilt_tokenizer_is_not_a_replaced_token(tmp_path, index):
+    # Gemma 3: transformers drops <0x09>, the converter writes [PAD247].
+    written = _written()
+    written["tokens"][index], written["token_type"][index] = f"[PAD{index}]", 5
+    source = _source(tmp_path)
+    _, out = _convert(tmp_path, written, "out.gguf", source)
+    assert _read(out) == _read(source)
+
+
 def test_fields_only_the_converter_writes_stay(tmp_path):
     # Older GGUFs do not say that accents are composed first; llama.cpp needs to know. The space scheme is a guess.
     written = _written(**{"normalizer.nfc": True, "metaspace.prepend_scheme": "first"})
