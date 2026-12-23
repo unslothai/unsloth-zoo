@@ -264,6 +264,26 @@ def _isolate_xet_health_state(tmp_path_factory, monkeypatch):
         yield
 
 
+def _remote_code_modules():
+    return {n: m for n, m in sys.modules.items() if n.partition(".")[0] == "transformers_modules"}
+
+
+@_pytest.fixture
+def own_remote_code_cache(tmp_path, monkeypatch):
+    """Transformers reads HF_MODULES_CACHE once at import, so patch the module attribute as well as the env var."""
+    from transformers import dynamic_module_utils
+    cache = tmp_path / "modules"
+    cache.mkdir()
+    monkeypatch.setenv("HF_MODULES_CACHE", str(cache))
+    monkeypatch.setattr(dynamic_module_utils, "HF_MODULES_CACHE", str(cache))
+    monkeypatch.syspath_prepend(str(cache))  # transformers appends, so a folder leaked by another test would win
+    before = _remote_code_modules()
+    for name in before: del sys.modules[name]
+    yield str(cache)
+    for name in _remote_code_modules(): del sys.modules[name]
+    sys.modules.update(before)
+
+
 # grpo_accumulated_loss sets UNSLOTH_RETURN_HIDDEN_STATES=1 and resets it only on exit, so a test stopping early
 # (test_grpo_autotune_per_step) leaks it to its xdist worker; patched causal LM forwards then return hidden states and
 # loss=None, breaking test_gpt_oss_router_logits_capture.
