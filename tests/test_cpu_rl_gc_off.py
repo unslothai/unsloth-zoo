@@ -2,7 +2,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 """CPU route: use_gradient_checkpointing = False must hold for DPO / KTO / GRPO / RLOO too. TRL's configs default
-gradient_checkpointing to True, and the Trainer re-enables checkpointing on the model from that flag."""
+gradient_checkpointing to True. "unsloth" turns it off when the activations fit in RAM."""
 
 import pytest
 
@@ -32,7 +32,7 @@ def _tiny(tmp_path):
     return transformers.LlamaForCausalLM.from_pretrained(tmp_path / "fixture"), tok
 
 
-@pytest.mark.parametrize("choice, expected", [(False, False), ("unsloth", True), (True, True)])
+@pytest.mark.parametrize("choice, expected", [(False, False), ("unsloth", False), (True, True)])
 def test_dpo_honours_gradient_checkpointing_choice(tmp_path, choice, expected):
     from datasets import Dataset
 
@@ -48,7 +48,9 @@ def test_dpo_honours_gradient_checkpointing_choice(tmp_path, choice, expected):
     args = trl.DPOConfig(output_dir = str(tmp_path / "out"), use_cpu = True, per_device_train_batch_size = 2,
                          max_steps = 1, max_length = 32, report_to = "none", save_strategy = "no",
                          bf16 = False, fp16 = False, gradient_checkpointing = True)
-    trl.DPOTrainer(model = model, ref_model = None, args = args, train_dataset = rows, processing_class = tok)
+    trainer = trl.DPOTrainer(model = model, ref_model = None, args = args, train_dataset = rows, processing_class = tok)
+    if choice == "unsloth":
+        trainer.train()
     assert bool(args.gradient_checkpointing) is expected, (choice, args.gradient_checkpointing)
 
 

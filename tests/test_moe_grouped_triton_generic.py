@@ -125,7 +125,7 @@ _AUTO = {
     (12, 0): {"lora": -1, "many": 2048, "mid": 1024, "few": 256, "dw": 256, "dw_few": 64},
     (12, 1): {"lora": -1, "many": 2048, "mid": 256, "few": 256, "dw": 64, "dw_few": 64},
     (8, 9): {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
-    (8, 6): {"lora": -1, "many": 32, "mid": 32, "few": 32, "dw": 0, "dw_few": 0},
+    (8, 6): {"lora": -1, "many": 2048, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
     (7, 5): {"lora": 128, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 
@@ -254,9 +254,10 @@ def test_gate_rows_threshold_and_operands(monkeypatch):
     assert at(32 * E, weight = big) and not at(32 * E + 1, weight = big)
     assert at(1024 * 64, weight = many) and not at(1024 * 64 + 1, weight = many)
     assert at(100000 * E, weight = lora)
-    _mock_cap((8, 6), index)                                      # unmeasured: sm89's former 32-row limits
-    assert at(32 * E) and not at(32 * E + 1)
-    assert at(32 * 64, weight = many) and not at(32 * 64 + 1, weight = many)
+    _mock_cap((8, 6), index)
+    assert at(2048 * E) and not at(2048 * E + 1)
+    assert at(32 * E, weight = big) and not at(32 * E + 1, weight = big)
+    assert at(2048 * 64, weight = many) and not at(2048 * 64 + 1, weight = many)
     assert at(100000 * E, weight = lora)
     _mock_cap((7, 5), index)                                      # T4: LoRA only, rows counted at rank 16
     assert not at(1) and not at(1, weight = many)
@@ -593,16 +594,18 @@ def test_eager_dw_fallback_with_broadcast_grad(dtype, transposed):
     x, param, _, offs, counts = _problem([5, 0, 19, 7], 64, 96, dtype, transposed = transposed)
     ref_dy = torch.ones(x.shape[0], _weight(param, transposed).shape[-1], device = "cuda", dtype = dtype)
     _, ref_dx, ref_dw = _fp64(x, param, ref_dy, counts, transposed)
+    _, size_dx, size_dw = _fp64(x.abs(), param.abs(), ref_dy, counts, transposed)
     for fn in (MU._triton_grouped_mm, torch.ops.unsloth_zoo.grouped_mm_triton.default):
         xx = x.detach().clone().requires_grad_(True)
         p = param.detach().clone().requires_grad_(True)
         before = _calls()
         fn(xx, _weight(p, transposed), offs).sum().backward()
         assert _calls()["wgrad"] == before["wgrad"]            # dW took the torch fallback, not the Triton kernel
-        # fp32 accumulation and one final rounding: within half an ulp of fp64 per element (2x margin here).
-        rtol = 2 ** -8 if dtype == torch.bfloat16 else 2 ** -11
-        for got, ref in ((p.grad, ref_dw), (xx.grad, ref_dx)):
-            bad = (got.double() - ref).abs() > rtol * ref.abs() + 1e-4 * ref.abs().max()
+        # torch may round each 8-row partial sum to the output dtype (RTX 4090 bf16), so bound by the sum of |terms|, not
+        # |ref|, which can cancel: eps is two roundings.
+        rtol = torch.finfo(dtype).eps
+        for got, ref, size in ((p.grad, ref_dw, size_dw), (xx.grad, ref_dx, size_dx)):
+            bad = (got.double() - ref).abs() > rtol * size + 1e-4 * ref.abs().max()
             assert not bad.any(), (fn, bad.nonzero()[:4].tolist(), (got.double() - ref).abs().max().item())
 
 

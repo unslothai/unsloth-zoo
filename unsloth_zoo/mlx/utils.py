@@ -955,9 +955,45 @@ def exempt_from_gradient_checkpointing(model):
     return model
 
 
+# The key dropout continues from while a VJP runs a checkpointed layer again; per context, as threads can train at once.
+_DROPOUT_REPLAY = contextvars.ContextVar("unsloth_mlx_dropout_replay", default=None)
+_bernoulli = mx.random.bernoulli
+
+
+def _replayable_bernoulli(p=0.5, shape=None, key=None, **kwargs):
+    """mx.random.bernoulli, which nn.Dropout draws from. MLX has no way to set its global key back to a traced one."""
+    replay = _DROPOUT_REPLAY.get()
+    if key is None and replay is not None:
+        replay[0], key = mx.random.split(replay[0])  # as the global key steps
+    return _bernoulli(p, shape, key, **kwargs)
+
+
+def _checkpoint(fn):
+    """`mx.checkpoint` whose second call of ``fn``, in the VJP, draws the dropout masks of the first: with new masks the
+    gradient is not the gradient of the loss that was returned."""
+    if callable(mx.random.state):  # the torch shim, whose checkpoint restores the RNG itself
+        return mx.checkpoint(fn)
+    replay = _DROPOUT_REPLAY.get()  # set when an outer checkpoint is repeating this one
+    key, forward = mx.random.state[0] if replay is None else replay[0], True
+
+    def call(*args, **kwargs):
+        nonlocal forward
+        if forward:
+            forward = False
+            return fn(*args, **kwargs)
+        token = _DROPOUT_REPLAY.set([key])
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _DROPOUT_REPLAY.reset(token)
+
+    return mx.checkpoint(call)
+
+
 def _patch_layer_class_for_gc(layer_cls):
     if getattr(layer_cls, '_orig_call', None) is not None:
         return  # already patched
+    mx.random.bernoulli = _replayable_bernoulli
     layer_cls._orig_call = layer_cls.__call__
     fn = layer_cls.__call__
 
@@ -997,7 +1033,7 @@ def _patch_layer_class_for_gc(layer_cls):
                 wrote = any(writes)
                 # Writes go first: mx.checkpoint misaligns cotangents after an output with no gradient (an index).
                 return (writes, out) if wrote else out
-            out = mx.checkpoint(inner_fn)(
+            out = _checkpoint(inner_fn)(
                 self.trainable_parameters(), *args, **kwargs)
             if not wrote:
                 return out
@@ -1029,7 +1065,7 @@ def _patch_layer_class_for_gc(layer_cls):
 
         repeated = []
         args, borrowed = _tie_to_hidden_state(args, slot.borrow())
-        out, recorded = mx.checkpoint(inner_fn)(
+        out, recorded = _checkpoint(inner_fn)(
             self.trainable_parameters(), borrowed, *args, **kwargs)
         leaves = [leaf for _, leaf in mlx.utils.tree_flatten(out)]
         slot.install(tuple(state if index is None else leaves[index] for state, index in zip(recorded, repeated)))
@@ -1056,6 +1092,12 @@ def apply_gradient_checkpointing(model):
     vt_layers = _get_vision_encoder_layers(model)
     if vt_layers is not None and len(vt_layers) > 0:
         _patch_layer_class_for_gc(type(vt_layers[0]))
+
+
+def gradient_checkpointing_applied(model):
+    """True if the language layers of `model` run under `mx.checkpoint`."""
+    layers = _get_transformer_layers(model)
+    return bool(layers) and getattr(type(layers[0]), "_orig_call", None) is not None
 
 
 def remove_gradient_checkpointing(model):
@@ -3752,6 +3794,7 @@ _VLM_STATIC_METADATA_MODEL_TYPES = {
     "mage_vl": ("image_grid_thw", "video_grid_thw"),
     # Pixtral's vision tower, which mistral3 and mistral4 checkpoints also load.
     "mistral3": ("image_sizes",),
+    "mistral5": ("image_sizes",),
     "pixtral": ("image_sizes",),
 }
 
@@ -7463,7 +7506,7 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True, **factor_kwargs)
+            extracted = process_vision_info(messages, return_video_kwargs=True, keep_image_size=True, **factor_kwargs)
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7552,7 +7595,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
 
             raw_images = item["images"]
             vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
-            extracted = process_vision_info(vision_infos, return_video_kwargs=True)
+            extracted = process_vision_info(vision_infos, return_video_kwargs=True, keep_image_size=True)
             images = extracted[0] if isinstance(extracted, tuple) and extracted else None
             if images is None:
                 images = []
@@ -11124,6 +11167,29 @@ def _restore_compile_state(snapshot):
             dict.update(node, contents)
         else:
             list.__setitem__(node, slice(None), contents)
+
+
+def recompute_in_backward(fn, captured):
+    """Run a compiled step whose captured state is `captured` with mlx 0.33's MLX_COMPILE_RECOMPUTE pass, dropping the
+    pass if it raises."""
+    enabled = True
+
+    def call(*args, **kwargs):
+        nonlocal enabled
+        # mlx reads the setting whenever a call (re)traces.
+        if enabled:
+            rng_before, captured_before = _mlx_rng_key(), _compile_state_snapshot(captured)
+            try:
+                with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+                    return fn(*args, **kwargs)
+            except IndexError as e:
+                # mlx 0.33.0 fails on an output that is a stop_gradient of a recomputed value (ml-explore/mlx#5186).
+                warnings.warn(f"Unsloth: MLX_COMPILE_RECOMPUTE failed ({e}); compiling without it.", RuntimeWarning)
+                _restore_mlx_rng_key(rng_before)
+                _restore_compile_state(captured_before)
+                enabled = False
+        return fn(*args, **kwargs)
+    return call
 
 
 @contextlib.contextmanager
@@ -15170,13 +15236,26 @@ def _scaled_quantized_weight_components(module):
     return base_weight, weight, scale_name, scale, pre
 
 
+def _packed_only_experts():
+    """mlx-vlm's Mistral 5 experts, which it can only build packed: a dense copy could not be loaded again."""
+    return getattr(sys.modules.get("mlx_vlm.models.mistral5.language"), "PackedExperts", ())
+
+
+def _packed_only_modules(model):
+    packed = _packed_only_experts()
+    return {id(experts[name]) for _, experts in model.named_modules() if isinstance(experts, packed) for name in ("fc1", "fc2")}
+
+
 def _dense_quantized_modules_mlx_lm_skips(model):
     """Dequantize what mlx-lm's dequantize_model skips and would save packed (global-scale NVFP4, mlx-vlm's
     QuantizedSwitchLinear), folding in the global scale and any AWQ pre_quant_scale."""
     vlm_switch = getattr(sys.modules.get("mlx_vlm.models.switch_layers"), "QuantizedSwitchLinear", None)
     vlm_switch = vlm_switch if isinstance(vlm_switch, type) else ()
+    kept = _packed_only_modules(model)
     dense = []
     for name, module in model.named_modules():
+        if id(module) in kept:
+            continue
         components = _scaled_quantized_weight_components(module)
         if components is not None:
             weight = components[1].astype(mx.bfloat16)
@@ -18749,23 +18828,8 @@ _PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json"}
 
 
 def _asset_link_stays_in_the_model(file, source):
-    """Refuse sidecar symlinks pointing outside the model, since a writable dir could aim generation_config.json at a
-    credential file; for snapshots/<sha> sources the root is the cache repo dir, so blobs/ links pass."""
-    try:
-        if not file.is_symlink():
-            return True
-        source = Path(source).resolve()
-        roots = [source]
-        for parent in (source, *source.parents):
-            if parent.name == "snapshots":
-                roots.append(parent.parent)
-                # huggingface_hub >= 1.32 shares Xet blobs cache-wide in <cache>/blobs.
-                roots.append(parent.parent.parent / "blobs")
-                break
-        target = file.resolve()
-        return any(target.is_relative_to(root) for root in roots)
-    except OSError:
-        return False
+    from unsloth_zoo.llama_cpp import asset_link_stays_in_the_model
+    return asset_link_stays_in_the_model(file, source)
 
 
 @contextlib.contextmanager
@@ -18988,11 +19052,52 @@ def _mlx_round_merged_weight(w, dtype, key):
     return w.astype(dtype)
 
 
+def _merge_on_quantized_grid(base, delta, magnitude, key):
+    """``base`` plus the float32 ``delta``, with DoRA's row norms ``magnitude`` or None. A quantized base sits exactly on
+    its grid, so round to nearest takes an update below half a step back out. Keep the grid and round the update up or
+    down at random, by the fraction of a step left over: it then survives on average, except where a code is already at
+    the end of the grid. Groups that move by more than a third of a step, or are nan, are quantized again as mlx-lm does."""
+    import copy
+    import zlib
+    bits, size = base.bits, base.group_size
+    seed = zlib.crc32(str(key).encode("utf-8")) ^ _MLX_SR_SEED
+    # About a million weights at a time, one block after the other, as each weight takes 50 bytes on the way.
+    block, parts = max(1, 2 ** 20 // delta.shape[-1]), []
+    for start in range(0, delta.size // delta.shape[-1], block):
+        packed, scales, biases, change = (
+            x.reshape(-1, x.shape[-1])[start:start + block] for x in (base.weight, base.scales, base.biases, delta))
+        if parts:
+            packed = mx.depends(packed, parts[-1])
+        old = mx.dequantize(packed, scales, biases, size, bits, dtype = mx.float32)
+        new = old + change
+        if magnitude is not None:
+            new = (magnitude[start:start + block] / mx.linalg.norm(new, axis = 1))[:, None] * new
+        steps = (new - old).reshape(*scales.shape, size) / scales[..., None].astype(mx.float32)
+        keep = mx.mean(steps * steps, axis = -1) <= 1 / 9
+        one = mx.ones(scales.shape, dtype = mx.float16)
+        codes = mx.dequantize(packed, one, mx.zeros_like(one), size, bits).reshape(steps.shape)
+        noise = mx.random.uniform(shape = steps.shape, key = mx.random.key(seed + start))
+        codes = mx.clip(codes + mx.floor(steps + noise), 0, 2 ** bits - 1).astype(mx.uint64)
+        # MLX packs eight codes into `bits` bytes, the first code lowest.
+        words = codes.reshape(*scales.shape, -1, 8) << (bits * mx.arange(8, dtype = mx.uint64))
+        words = mx.view(mx.sum(words, axis = -1, keepdims = True), mx.uint8)[..., :bits]
+        words = mx.view(mx.contiguous(words).reshape(*scales.shape, -1), mx.uint32)
+        again = mx.quantize(new.astype(scales.dtype), size, bits)
+        words = mx.where(keep[..., None], words, again[0].reshape(words.shape))
+        parts.append((words.reshape(packed.shape), mx.where(keep, scales, again[1]), mx.where(keep, biases, again[2])))
+
+    fused = copy.copy(base)
+    for name, part in zip(("weight", "scales", "biases"), zip(*parts)):
+        fused[name] = mx.concatenate(part).reshape(base[name].shape)
+    return fused
+
+
 def _fuse_mlx_lora_float32(module, dequantize, key):
     """Fuse an mlx-lm LoRA / DoRA layer in float32 and round the merged weight once to the base dtype, or return None
     to leave the module to its own fuse. mlx-lm's fuse casts the delta to the 16-bit base dtype before adding it
     (two roundings) and dequantizes a QLoRA base in 16-bit (three); on NAX GPUs its float32 GEMM also runs as TF32,
-    so the delta is taken on the CPU there. A quantized base kept quantized (merged_4bit) still uses mlx-lm."""
+    so the delta is taken on the CPU there. A quantized base kept quantized (merged_4bit) rounds to its own grid, or
+    uses mlx-lm's fuse with UNSLOTH_MERGE_ROUNDING=nearest and for modes other than affine."""
     try:
         from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
         from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
@@ -19012,8 +19117,10 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
         if not mx.issubdtype(weight.dtype, mx.floating):
             return None
         out_dtype, weight = weight.dtype, weight.astype(mx.float32)
-    elif dequantize and type(base) is quant_types.get(kind):
+    elif type(base) is quant_types.get(kind):
         args = dict(group_size = base.group_size, bits = base.bits, mode = getattr(base, "mode", "affine"))
+        if not dequantize and (args["mode"] != "affine" or _mlx_merge_rounding_mode() != "stochastic"):
+            return None
         try:
             # The dtype mlx-lm's fuse writes (the scales dtype, else bf16), taken lazily, and the same weights in float32.
             out_dtype = mx.dequantize(base.weight, base.scales, base.get("biases"), **args).dtype
@@ -19039,9 +19146,12 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
         delta = mx.matmul(scale * lora_b.T, lora_a.T, stream = stream)
         output_dims, input_dims = weight.shape
         fused = nn.Linear(input_dims, output_dims, bias = "bias" in base)
+    magnitude = module.m.astype(mx.float32) if kind in (DoRALinear, DoRAEmbedding) else None
+    if not dequantize and type(base) is not dense_types[kind]:
+        return _merge_on_quantized_grid(base, delta, magnitude, key)
     weight = weight + delta
-    if kind in (DoRALinear, DoRAEmbedding):
-        weight = (module.m.astype(mx.float32) / mx.linalg.norm(weight, axis = 1))[:, None] * weight
+    if magnitude is not None:
+        weight = (magnitude / mx.linalg.norm(weight, axis = 1))[:, None] * weight
     fused.weight = _mlx_round_merged_weight(weight, out_dtype, key) if out_dtype != mx.float32 else weight
     if "bias" in base and not isinstance(fused, nn.Embedding):
         fused.bias = base.bias
@@ -19250,8 +19360,9 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
     model.eval()
+    packed_only = _packed_only_modules(model)
     fused_linears = [
-        (n, _fuse_mlx_module(m, dequantize, key=n))
+        (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
         for n, m in model.named_modules()
         if hasattr(m, "fuse")
     ]
@@ -19329,6 +19440,9 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     src_path = _get_src_path(model)
     if src_path is not None:
         _copy_source_sidecars(src_path, path)
+    # copy_model: never retry a local link the sidecar copy refused.
+    from unsloth_zoo.llama_cpp import preserve_sentencepiece_tokenizer_assets
+    preserve_sentencepiece_tokenizer_assets(tokenizer, path, copy_model=not (src_path and os.path.isdir(src_path)))
 
     hf_repo = getattr(model, "_hf_repo", None)
     try:
@@ -19788,6 +19902,12 @@ def _is_same_file(a, b):
         return norm(a) == norm(b)
 
 
+def _gguf_file_stem(model):
+    # A stem of "", "." or ".." would write files beside save_directory, or mangle the name for "..".
+    stem = str(getattr(model, "_hf_repo", None) or "").rstrip("/").split("/")[-1]
+    return "model" if stem in ("", ".", "..") else stem
+
+
 def _gguf_imatrix_repo_candidates(model):
     """unsloth/<base>-GGUF repo ids that may ship an upstream imatrix for this model."""
     repos = []
@@ -19984,7 +20104,7 @@ def save_pretrained_gguf(
     # export succeeds having eaten the caller's input. Refuse rather than relocate; where their
     # file belongs is their call. Checked even if the drop guard cleared imatrix_file: same loss.
     if imatrix_source is not None:
-        base = save_directory / (getattr(model, "_hf_repo", None) or "model").split("/")[-1]
+        base = save_directory / _gguf_file_stem(model)
         for out in (f"{base}.{t.upper()}.gguf" for t in dict.fromkeys([first_conversion, *quant_types])):
             if _is_same_file(imatrix_source, out):
                 raise RuntimeError(
@@ -20120,13 +20240,7 @@ def save_pretrained_gguf(
         elif isinstance(result, str):
             converter = result
 
-        hf_repo = getattr(model, "_hf_repo", None)
-        if hf_repo:
-            model_name = hf_repo.split("/")[-1]
-        else:
-            model_name = "model"
-
-        output_base = str(save_directory / model_name)
+        output_base = str(save_directory / _gguf_file_stem(model))
 
         print(f"Unsloth: Converting to GGUF format...")
         kwargs = dict(
@@ -20635,8 +20749,12 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                     "restore as module state)"
                 )
                 continue
-            if tensor.dtype != live.dtype:
-                tensor = tensor.astype(live.dtype)
+            # modules_to_save trains in float32, so a float16 model must not round its snapshot.
+            keep32 = (
+                origin == "modules_to_save" and live.dtype == mx.float16
+                and not is_mlx_norm_parameter_path(f"{path}.{tname}")
+            )
+            tensor = tensor.astype(mx.float32 if keep32 else live.dtype)
             if bool(mx.array_equal(live, tensor)):
                 continue
             fs_plan.append((module, tname, tensor))
@@ -20671,6 +20789,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"map onto the loaded MLX model ({preview}). Refusing a "
             "partial import."
         )
+    from .loader import _has_float16_parameters, _restore_float16_full_module
+    float16_model = _has_float16_parameters(model)
     model.freeze()
     for module, tname, tensor in fs_plan:
         setattr(module, tname, tensor)
@@ -20681,6 +20801,9 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     model.train(bool(getattr(model, "training", False)))
     for path, origin in applied_full_state.items():
         if origin == "modules_to_save":
+            # Not norms: the trainer upcasts those, and here they would run the whole decoder in float32.
+            if not is_mlx_norm_parameter_path(f"{path}.weight"):
+                _restore_float16_full_module(by_name[path], float16_model)
             by_name[path].unfreeze()
     model._unsloth_full_state_modules = dict(applied_full_state)
     model._unsloth_peft_converted = True

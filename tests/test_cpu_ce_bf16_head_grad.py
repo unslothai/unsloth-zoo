@@ -25,7 +25,6 @@ from unsloth_zoo.cpu import ops
 
 @pytest.fixture(autouse = True)
 def _native_bf16(monkeypatch):
-    # The bf16 GEMM path is for CPUs with native bf16 off Windows; pretend this host is one, whatever runs the test.
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: True)
 
 
@@ -146,7 +145,7 @@ def test_gradient_accumulation_and_a_non_unit_grad_output(monkeypatch):
     assert _rel(w.grad, w32.grad.double()) < 1e-2
 
 
-def test_cpus_without_native_bf16_and_windows_keep_the_fp32_gemm(monkeypatch):
+def test_cpus_without_native_bf16_keep_the_fp32_gemm(monkeypatch):
     hidden, weight, labels = _inputs(64)
     monkeypatch.setattr(ops, "_native_bf16_gemm", lambda: False)
     assert _forward_head_grad_dtype(hidden, weight, labels, 128) == torch.float32
@@ -154,9 +153,38 @@ def test_cpus_without_native_bf16_and_windows_keep_the_fp32_gemm(monkeypatch):
     monkeypatch.setenv("UNSLOTH_CPU_HEAD_GRAD_FP32", "1")
     _, _, dw32 = _grads(hidden, weight, labels, 128)
     assert torch.equal(dw, dw32)
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_windows_follows_the_bf16_probe(monkeypatch, supported):
+    from unsloth_zoo.cpu import runtime
     monkeypatch.undo()
     monkeypatch.setattr(ops.sys, "platform", "win32")
-    assert not ops._native_bf16_gemm()
+    monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: supported)
+    assert ops._native_bf16_gemm() is supported
+    monkeypatch.setenv("UNSLOTH_CPU_HEAD_BF16", "0")
+    assert ops._native_bf16_gemm() is False
+
+
+def test_windows_with_native_bf16_forms_the_hidden_grad_with_the_bf16_gemm(monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    hidden, weight, labels = _inputs(64)
+    monkeypatch.undo()
+    monkeypatch.setattr(ops.sys, "platform", "win32")
+    monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: True)
+    blocked, original = [0], ops._low_head_mm
+
+    def count(*args):
+        blocked[0] += 1
+        return original(*args)
+
+    monkeypatch.setattr(ops, "_low_head_mm", count)
+    _, dh, _ = _grads(hidden, weight, labels, 32)
+    assert blocked[0] == 0
+    monkeypatch.setenv("UNSLOTH_CPU_HEAD_BF16", "0")
+    _, dh32, _ = _grads(hidden, weight, labels, 32)
+    assert blocked[0] > 0
+    assert _rel(dh, dh32.double()) < 1e-2
 
 
 @pytest.mark.parametrize("rows, hd, chunk_rows, hidden_dtype", [

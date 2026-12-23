@@ -373,12 +373,13 @@ def get_torch_compile_options(
     if memory_planning: allow_inductor_pool_aliasing()
 
     try:
-        import torch._inductor.async_compile
+        # Not `import torch._inductor...`: that makes `torch` a local name, unset below when the import fails.
+        from torch._inductor import async_compile
         from torch.hub import tqdm
         def replaced_tqdm(*args, **kwargs):
             kwargs["desc"] = "Unsloth: Compiling kernels"
             return tqdm(*args, **kwargs)
-        torch._inductor.async_compile.tqdm = replaced_tqdm
+        async_compile.tqdm = replaced_tqdm
     except:
         print("Unsloth: Failed editing tqdm to replace Inductor Compilation:")
     pass
@@ -657,6 +658,12 @@ def unwrap_norm_weight(weight):
     """
     if weight is None: return None
     return weight.reshape(-1)
+pass
+
+def gemma_rms_normalize(norm, x):
+    """Gemma 3n / 4 RMSNorm without its scale; transformers 5.28 inlined the `_norm` method into forward."""
+    if hasattr(norm, "_norm"): return norm._norm(x)
+    return x * torch.pow(x.pow(2).mean(-1, keepdim = True) + norm.variance_epsilon, -0.5)
 pass
 
 def publish_to_modeling_module(modeling_module, **names):

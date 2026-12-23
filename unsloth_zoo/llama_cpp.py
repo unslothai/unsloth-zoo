@@ -43,6 +43,7 @@ import subprocess
 import sys
 import os
 import time
+import functools
 import re
 import ast
 import requests
@@ -2209,7 +2210,7 @@ def _fork_release_tag_for(tag):
         return _FORK_RELEASE_TAGS[tag]
     if not _converter_network_allowed():
         return _staged_fork_release_tag_for(tag)
-    found = None
+    found, newest = None, ""
     try:
         for page in range(1, _FORK_RELEASE_PAGES + 1):
             releases = _requests_get_with_retries(
@@ -2218,19 +2219,24 @@ def _fork_release_tag_for(tag):
             ).json()
             if not isinstance(releases, list) or not releases:
                 break
-            # Newest first, so the first match is the latest release on that tag.
+            # GitHub does not list the releases of one build by date.
+            last = None
             for release in releases:
-                if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+                if not isinstance(release, dict):
                     continue
                 name = release.get("tag_name")
-                if isinstance(name, str) and _upstream_tag_of(name) == tag:
-                    found = name
-                    break
-            if found or len(releases) < 100:
+                last = _upstream_tag_of(name) if isinstance(name, str) else None
+                if last != tag or release.get("draft") or release.get("prerelease"):
+                    continue
+                published = str(release.get("published_at") or "")
+                if found is None or published > newest:
+                    found, newest = name, published
+            # A build's releases sit together: once one is found, stop after a page ending on another build.
+            if (found and last != tag) or len(releases) < 100:
                 break
     except Exception as e:
         logger.warning("Unsloth: Could not list %s releases (%s).", LLAMA_CPP_FORK_REPO, e)
-        return _staged_fork_release_tag_for(tag)
+        return found or _staged_fork_release_tag_for(tag)
     if found:
         _FORK_RELEASE_TAGS[tag] = found
     return found
@@ -2569,6 +2575,18 @@ def _ensure_converter_python_deps(print_output = False):
 pass
 
 
+def _with_granite_layer_types_patch(install):
+    """LoRA export runs convert_lora_to_gguf.py straight from the installed folder, without _download_convert_hf_to_gguf."""
+    @functools.wraps(install)
+    def wrapped(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR, *args, **kwargs):
+        result = install(llama_cpp_folder, *args, **kwargs)
+        _patch_granite_layer_types(llama_cpp_folder)
+        return result
+    return wrapped
+pass
+
+
+@_with_granite_layer_types_patch
 def install_llama_cpp(
     llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR,
     llama_cpp_targets = LLAMA_CPP_TARGETS,
@@ -3836,6 +3854,25 @@ def _apply_branding_patch_to_base(conv_base_path):
 pass
 
 
+_GRANITE_ATTENTION_PATTERN = re.compile(rb"""\btyp == (["'])attention\1""")
+
+
+def _patch_granite_layer_types(llama_cpp_dir):
+    """Make conversion/granite.py count transformers 5's "full_attention" layer_type as attention; without it every Granite 4 / Bamba layer reads as Mamba."""
+    path = os.path.join(llama_cpp_dir, "conversion", "granite.py")
+    try:
+        with open(path, "rb") as f:
+            content = f.read()
+        new_content, n = _GRANITE_ATTENTION_PATTERN.subn(b'typ in ("attention", "full_attention")', content)
+        if n == 0:
+            return "already-applied" if b"full_attention" in content else "pattern-missing"
+        _atomic_write_bytes(path, new_content)
+    except OSError:
+        return "pattern-missing"
+    return "applied"
+pass
+
+
 _NUM_EXPERTS_PATTERN = re.compile(
     rb'^([ \t]*)n_experts = self\.hparams\[(["\'])num_experts\2\]'
     rb'([ \t]*(?:\#[^\r\n]*)?)(\r?\n|$)',
@@ -4863,6 +4900,9 @@ def _download_convert_hf_to_gguf_cached(
             logger.error(f"Unsloth: Error applying Qwen2MoE num_experts patch: {e}", exc_info=True)
             raise
         _patch_stages.append(("Qwen2MoE num_experts alias", patched_content))
+
+        if _layout == "package" and _patch_granite_layer_types(_llama_cpp_dir) == "applied":
+            logger.info("Unsloth: Granite hybrid layer_types patch applied to conversion/granite.py.")
 
         # Patch 4: architectures whose converter reads the checkpoint's own config.json keys.
         try:
@@ -5990,6 +6030,109 @@ def _probe_child_gguf(python_exe, env, requirements, converter_location = None, 
         "Unsloth: gguf preflight probe returned no report (exit %s).", completed.returncode
     )
     return None
+
+
+def asset_link_stays_in_the_model(file, source):
+    """Refuse sidecar symlinks pointing outside the model, since a writable dir could aim generation_config.json at a
+    credential file; for snapshots/<sha> sources the root is the cache repo dir, so blobs/ links pass."""
+    try:
+        if not file.is_symlink():
+            return True
+        source = Path(source).resolve()
+        roots = [source]
+        for parent in (source, *source.parents):
+            if parent.name == "snapshots":
+                roots.append(parent.parent)
+                # huggingface_hub >= 1.32 shares Xet blobs cache-wide in <cache>/blobs.
+                roots.append(parent.parent.parent / "blobs")
+                break
+        target = file.resolve()
+        return any(target.is_relative_to(root) for root in roots)
+    except OSError:
+        return False
+
+
+def _find_tokenizer_model(source, options, token, sentencepiece):
+    if not source or not isinstance(source, (str, os.PathLike)):
+        return None
+    source = os.fspath(source)
+    if os.path.isdir(source):
+        path = Path(source) / (options.get("subfolder") or "") / "tokenizer.model"
+        return path if path.is_file() and asset_link_stays_in_the_model(path, source) else None
+    if os.path.isabs(source) or source.startswith("."):
+        return None
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+    try:
+        return Path(hf_hub_download(repo_id = source, filename = "tokenizer.model", token = token, **options))
+    except LocalEntryNotFoundError:
+        if sentencepiece:
+            raise  # Offline: unknown, not absent.
+    except EntryNotFoundError:
+        pass
+    return None
+
+
+def _tokenizer_model_differs(path, tokenizer):
+    """True only when the pieces are readable and are not this tokenizer's vocabulary."""
+    try:
+        # Protobuf, not sentencepiece: unsloth blocks that import on Windows.
+        from transformers.convert_slow_tokenizer import import_protobuf
+        proto = import_protobuf().ModelProto()
+        proto.ParseFromString(Path(path).read_bytes())
+        ids = list(range(len(proto.pieces)))
+        added = tokenizer.added_tokens_decoder
+        if any(i not in added for i in range(len(ids), len(tokenizer))):
+            return True
+        # Gemma 2's tokenizer.json spells one byte piece as a literal tab.
+        return any(token != p.piece and i not in added and p.type != p.BYTE
+                   for i, token, p in zip(ids, tokenizer.convert_ids_to_tokens(ids), proto.pieces))
+    except Exception:
+        return False
+
+
+def preserve_sentencepiece_tokenizer_assets(tokenizer, directory, *, token = None, copy_model = True, base_source = None):
+    # Transformers 5 saves neither file; without both, llama.cpp stores chat tokens as NORMAL and splits them.
+    try:
+        tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+        model = Path(directory) / "tokenizer.model"
+        config = Path(directory) / "tokenizer_config.json"
+        # A reused export folder can hold another model's file.
+        if copy_model and model.is_file() and _tokenizer_model_differs(model, tokenizer):
+            model.unlink()
+        if copy_model and not model.is_file():
+            backend = getattr(getattr(tokenizer, "backend_tokenizer", None), "model", None)
+            sentencepiece = bool(getattr(backend, "byte_fallback", False))
+            options = getattr(tokenizer, "_unsloth_tokenizer_source_kwargs", {})
+            sources = [(getattr(tokenizer, "name_or_path", None), options)]
+            if base_source is not None and sentencepiece:
+                sources.append(base_source)
+            error = None
+            for source in sources:
+                try:
+                    path = _find_tokenizer_model(*source, token, sentencepiece)
+                except Exception as exc:
+                    error = exc
+                    continue
+                if path is not None and not _tokenizer_model_differs(path, tokenizer):
+                    _atomic_write_bytes(model, path.read_bytes())
+                    break
+            else:
+                if error is not None:
+                    raise error
+
+        if not model.is_file() or not config.is_file():
+            return
+        decoder = {str(i): t.__getstate__() for i, t in getattr(tokenizer, "added_tokens_decoder", {}).items()}
+        if not decoder:
+            return
+        data = json.loads(config.read_text(encoding = "utf-8"))
+        if data.get("added_tokens_decoder") != decoder:
+            data["added_tokens_decoder"] = decoder
+            _atomic_write_bytes(config, (json.dumps(data, indent = 2, ensure_ascii = False) + "\n").encode("utf-8"))
+    except Exception as exc:
+        logger.warning("Unsloth: Could not restore SentencePiece tokenizer assets in %s, so a GGUF made from it may split "
+                       "chat tokens: %s", directory, exc)
 
 
 def loaded_remote_code(*objects):

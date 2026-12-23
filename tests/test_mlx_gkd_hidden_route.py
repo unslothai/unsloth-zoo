@@ -95,6 +95,25 @@ def test_hidden_route_matches_logits_route(monkeypatch, tied, frozen_head, beta,
         assert float(mx.abs(head[2][name] - grad).max().item()) / scale < 1e-4, name
 
 
+@pytest.mark.parametrize("route", [False, True])
+def test_float16_student_gets_the_float32_gradient(monkeypatch, route):
+    # Per logit it is (p - q) / (tokens * temperature): below float16's smallest step here, so it must not be rounded
+    # before the loss scale reaches it.
+    grads = []
+    for dtype in (mx.float32, mx.float16):
+        student, teacher = _model(4096, False, 0), _model(4096, False, 1)
+        student.set_dtype(dtype)
+        teacher.set_dtype(dtype)
+        teacher.freeze()
+        fn = _loss_fn(monkeypatch, route, student, teacher, 0.5, 128, 4.0, 257)
+        mx.random.seed(3)
+        batch, lengths = mx.random.randint(0, 4096, (2, 257)), mx.array([[1, 256]] * 2)
+        grads.append(nn.value_and_grad(student, lambda m: fn(m, batch, lengths)[0] * 65536)(student)[1])
+    want, got = (dict(tree_flatten(g)) for g in grads)
+    for name, grad in want.items():
+        assert mx.linalg.norm(got[name] - grad).item() < 0.02 * mx.linalg.norm(grad).item(), name
+
+
 def test_hidden_route_lowers_the_peak(monkeypatch):
     student, teacher = _model(32000, True, 0), _model(32000, True, 1)
     teacher.freeze()

@@ -26,6 +26,7 @@ pytest.importorskip(
 
 # Module-scope import: patches mutate sys.modules, and conftest's hygiene guard blames the test.
 import unsloth_zoo.temporary_patches  # noqa: F401,E402
+from unsloth_zoo.temporary_patches.common import gemma_rms_normalize  # noqa: E402
 
 
 def _configs(mm_dim=64, text_dim=32):
@@ -65,7 +66,7 @@ def test_projection_matches_fp64_reference():
     x = torch.randn(2, 16, 64)
 
     norm = embedder.embedding_pre_projection_norm
-    ref = (norm._norm(x.double())) @ embedder.embedding_projection.weight.double().T
+    ref = gemma_rms_normalize(norm, x.double()) @ embedder.embedding_projection.weight.double().T
 
     out = embedder(x)
     assert torch.allclose(out.double(), ref, atol=1e-4), (

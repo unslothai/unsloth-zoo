@@ -1323,7 +1323,7 @@ def _active_trainable_tokens_weight(module):
         return module.get_merged_weights(active).detach()
 pass
 
-def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
+def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per_layer_rows = None):
     # {name: (weight, bias)} of vocab layers nothing else writes; a LoRA-merged head gives only its bias.
     modules = []
     for getter in ("get_input_embeddings", "get_output_embeddings"):
@@ -1345,6 +1345,13 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings):
         bias = bias if isinstance(bias, torch.Tensor) else None
         weight = None if is_merged or skip_weights else weight
         if weight is not None or bias is not None: out[name] = (weight, bias)
+    if per_layer_rows is not None:
+        try: table = base_model.get_per_layer_input_embeddings()
+        except Exception: table = None
+        weight = getattr(table, "weight", None)
+        # Only a resized table: comparing gigabytes of frozen rows would slow every merge.
+        if weight is not None and weight.device.type != "meta" and weight.shape[0] != per_layer_rows:
+            out.update((n, (weight, None)) for n, m in base_model.named_modules() if m is table)
     return out
 pass
 
@@ -1365,6 +1372,20 @@ def _apply_vocab_override(W, vocab_overrides, lora_key, lora_stats):
     live = vocab_overrides.get(lora_key) if lora_stats is None and W is not None else None
     if live is None or W.dim() != live.dim() or tuple(live.shape[1:]) != tuple(W.shape[1:]): return W
     return _with_live_vocab_rows(W, live)
+pass
+
+def _expert_lora(lora_weights, prefix, down):
+    """(key, stats) of the down_proj or gate_up_proj LoRA on a fused expert stack, else (None, None); a lone gate_up_proj also sits on `experts`, so parameter_name tells them apart."""
+    inner = prefix + ".base_layer"
+    usual, other, leaf = (prefix, inner, ".down_proj") if down else (inner, prefix, ".gate_up_proj")
+    for key in (usual, other, prefix + leaf):
+        stats = lora_weights.get(key)
+        if stats is None or stats.lora_A is None:
+            continue
+        name = getattr(stats, "parameter_name", None)
+        if key != other if name is None else (name == "down_proj") == down:
+            return key, stats
+    return None, None
 pass
 
 @torch.inference_mode
@@ -1548,22 +1569,11 @@ def _merge_and_overwrite_lora(
                     # Fallback count only: the merge helpers re-resolve num_experts from the
                     # wrapped module (lora_stats), so a shard-local value here is corrected.
                     num_experts = available_experts
+                    fused_key, lora_stats = _expert_lora(converted_lora_weights, base_prefix, w_name == "w2")
                     if w_name == "w2":
-                        # down_proj LoRA: experts module, else fused .down_proj when unwrapped.
-                        fused_key = base_prefix
-                        lora_stats = converted_lora_weights.get(fused_key)
-                        if lora_stats is None:
-                            fused_key = base_prefix + ".down_proj"
-                            lora_stats = converted_lora_weights.get(fused_key)
                         merge_role = "down"
                         merge_fn = _merge_moe_down_proj_expert
                     else:
-                        # gate_up_proj LoRA: experts.base_layer, else .gate_up_proj when unwrapped.
-                        fused_key = base_prefix + ".base_layer"
-                        lora_stats = converted_lora_weights.get(fused_key)
-                        if lora_stats is None:
-                            fused_key = base_prefix + ".gate_up_proj"
-                            lora_stats = converted_lora_weights.get(fused_key)
                         merge_role = "gate" if w_name == "w1" else "up"
                         merge_fn = _merge_moe_gate_expert if w_name == "w1" else _merge_moe_up_expert
                     if lora_stats is not None and lora_stats.lora_A is not None and lora_stats.lora_B is not None:
@@ -1593,12 +1603,7 @@ def _merge_and_overwrite_lora(
                     if available_experts is not None and expert_idx >= available_experts:
                         continue
 
-                    # PEFT stores gate_up_proj LoRA on experts.base_layer
-                    fused_key = base_prefix + ".base_layer"
-                    lora_stats = converted_lora_weights.get(fused_key)
-                    if lora_stats is None:
-                        fused_key = base_prefix + ".gate_up_proj"
-                        lora_stats = converted_lora_weights.get(fused_key)
+                    fused_key, lora_stats = _expert_lora(converted_lora_weights, base_prefix, down = False)
 
                     if lora_stats is not None and lora_stats.lora_A is not None and lora_stats.lora_B is not None:
                         num_experts = moe_num_experts.get(base_prefix, None)
@@ -1630,8 +1635,7 @@ def _merge_and_overwrite_lora(
                     available_experts = moe_num_experts.get(base_prefix, None)
                     if available_experts is not None and expert_idx >= available_experts:
                         continue
-                    fused_key = base_prefix  # down_proj LoRA stored on experts module
-                    lora_stats = converted_lora_weights.get(fused_key)
+                    fused_key, lora_stats = _expert_lora(converted_lora_weights, base_prefix, down = True)
                     if lora_stats is None and len(processed_moe_gate) < 3:
                         if UNSLOTH_ENABLE_LOGGING:
                             logger.info(f"[merge_debug] No LoRA found for down_proj prefix {base_prefix}")
@@ -2435,6 +2439,21 @@ def _resolve_moe_num_experts_with_header(prefix, resolution_stats, moe_num_exper
     return num_experts
 
 
+# On-disk GraniteMoe names; transformers 5 loads them under block_sparse_moe.experts.
+_GRANITEMOE_STACKS = {"gate_up_proj": "input_linear.weight", "down_proj": "output_linear.weight"}
+
+
+def _fused_stack_key(prefix, name, keys):
+    key = f"{prefix}.{name}"
+    if key in keys:
+        return key
+    if prefix.endswith(".block_sparse_moe.experts"):
+        key = prefix[: -len("experts")] + _GRANITEMOE_STACKS[name]
+        if key in keys:
+            return key
+    return None
+
+
 def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, converted_lora_weights, moe_num_experts, output_dtype, counted_lora_modules, processed_mxfp4_keys, weight_block_size = None, use_dequant_base = False):
     count = 0
     debug_logged = 0
@@ -2468,6 +2487,11 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 if len(shape) == 3:
                     _is_transposed_format = shape[2] > shape[1]
                 break
+    if not is_gpt_oss_format and any(
+        key.endswith(".block_sparse_moe." + leaf) and len(meta.get("shape", ())) == 3
+        for key, meta in header_metadata.items() for leaf in _GRANITEMOE_STACKS.values()
+    ):
+        is_gpt_oss_format, _is_transposed_format = True, False   # [E, out, in] whatever the sizes
 
     if is_gpt_oss_format and UNSLOTH_ENABLE_LOGGING:
         try:
@@ -2532,8 +2556,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             base = lora_key.replace(".base_layer", "")
             # Try direct match first (standard models)
             if (
-                f"{base}.gate_up_proj" in header_metadata
-                or f"{base}.down_proj" in header_metadata
+                _fused_stack_key(base, "gate_up_proj", header_metadata) is not None
+                or _fused_stack_key(base, "down_proj", header_metadata) is not None
                 or _detect_moe_perexpert_scheme(base, header_metadata) is not None
             ):
                 _moe_lora_to_shard_prefix[lora_key] = base
@@ -2569,8 +2593,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
 
             if is_gate:
                 # gate_up_proj is stored as 3D tensor: (num_experts, 2*intermediate_dim, hidden_dim)
-                gate_up_key = f"{shard_prefix}.gate_up_proj"
-                if gate_up_key in header_metadata:
+                gate_up_key = _fused_stack_key(shard_prefix, "gate_up_proj", header_metadata)
+                if gate_up_key is not None:
                     gate_up_W = file.get_tensor(gate_up_key)
                     if gate_up_W.dtype in _FP8_WEIGHT_DTYPES:
                         raise RuntimeError(
@@ -2603,8 +2627,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                             pass
             else:
                 # down_proj is stored as 3D tensor: (num_experts, hidden_dim, intermediate_dim)
-                down_key = f"{shard_prefix}.down_proj"
-                if down_key in header_metadata:
+                down_key = _fused_stack_key(shard_prefix, "down_proj", header_metadata)
+                if down_key is not None:
                     down_W = file.get_tensor(down_key)
                     if down_W.dtype in _FP8_WEIGHT_DTYPES:
                         raise RuntimeError(
@@ -4638,6 +4662,12 @@ def _config_vocab_size(config):
 pass
 
 
+def _per_layer_vocab_size(config):
+    sizes = (getattr(holder, "vocab_size_per_layer_input", None) for holder in _text_configs(config))
+    return next((size for size in sizes if size is not None), None)
+pass
+
+
 def _carry_over_vocab_pad_records(base_config, trained_config):
     # Runs on every merged export, so must not raise; without records nothing moves.
     sources = _text_configs(trained_config) + [trained_config]
@@ -4677,6 +4707,11 @@ def _carry_over_vocab_size(base_config, trained_config):
         if getattr(holder, "vocab_size", None) is None: continue
         try: holder.vocab_size = trained_vocab_size
         except Exception: pass  # read-only on some composite configs
+    pass
+    per_layer_rows = _per_layer_vocab_size(trained_config)
+    for holder in _text_configs(base_config):
+        if per_layer_rows is not None and getattr(holder, "vocab_size_per_layer_input", None) is not None:
+            holder.vocab_size_per_layer_input = per_layer_rows
     pass
     # Alignment rows from add_new_tokens(pad_to_multiple_of = ...) are recorded on the text config;
     # vLLM only biases recorded rows, so the records go with the resized vocab.
@@ -6525,6 +6560,7 @@ def merge_and_overwrite_lora(
             f"`output_dtype = None` for the default 16-bit merge."
         )
     _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit) if _ct_packed_format == "pack-quantized" else None
+    _per_layer_rows = None
     # Step 1: Save base model config/architecture (no weights needed here)
     if save_method == "merged_16bit":
         # `config` is `model.config`, already the nested text config under `text_only = True`,
@@ -6546,6 +6582,7 @@ def merge_and_overwrite_lora(
             base_config = config
             carried_rope_keys = ()
         else:
+            _per_layer_rows = _per_layer_vocab_size(base_config)
             _carry_over_vocab_size(base_config, config)
             carried_rope_keys = _carry_over_rope_scaling(base_config, config, model)
         # Read before saving: an in-place export overwrites the source config.json.
@@ -7057,7 +7094,7 @@ def merge_and_overwrite_lora(
         and ("all" in bias_modes or key[:-len(".bias")] in bias_modules)
     })
     _vocab_modules = _untargeted_vocab_modules(
-        _merge_base_model, lora_weights, _merge_tie_word_embeddings,
+        _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
     ) if save_method == "merged_16bit" else {}
     _widened_total_size = 0
     _fp8_header_cache = {}
@@ -7973,8 +8010,8 @@ def _lora_key_has_backing(key, keys_set, count_packed_mxfp4 = True, valid_prefix
                 if b.endswith(suf):
                     cands.add(b[: -len(suf)])
         for cand in cands:
-            if (cand + ".gate_up_proj") in keys_set or (cand + ".down_proj") in keys_set:
-                return True                                  # fused 3D (GPT-OSS / Gemma4)
+            if _fused_stack_key(cand, "gate_up_proj", keys_set) or _fused_stack_key(cand, "down_proj", keys_set):
+                return True
             if valid_prefixes is not None:
                 # O(1): cand is a parent prefix of some per-expert .weight (or packed) tensor.
                 if cand in valid_prefixes:
@@ -8464,6 +8501,20 @@ def _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
 pass
 
 
+def _unbacked_expert_loras(lora_weights, safetensor_keys_seen, model_class_name, count_packed_mxfp4 = True):
+    """Trained expert-stack LoRAs no saved tensor backs: they cancel out of the module count, so nothing else reports them."""
+    converted = _convert_lora_keys_to_safetensor_format(
+        lora_weights, safetensor_keys_seen, model_class_name = model_class_name,
+    )
+    backed = _backed_lora_keys(converted, safetensor_keys_seen, False, count_packed_mxfp4 = count_packed_mxfp4)
+    return sorted(
+        key for key, stats in converted.items()
+        if isinstance(key, str) and ".experts" in key and key not in backed
+        and getattr(stats, "lora_B", None) is not None and bool(stats.lora_B.any())
+    )
+pass
+
+
 class PartialLoraMergeError(RuntimeError):
     """A merge would leave LoRA-bearing modules unmerged, so the export is refused. Distinct
     from the count check's `RuntimeError`: a target never resolved at all cancels out of both
@@ -8705,6 +8756,20 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
             "your `transformers` version and this message. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
         )
         unresolved = {("", ""): dict.fromkeys(lora_keys)}
+    elif disk_keys and (lost_experts := _unbacked_expert_loras(
+        lora_weights, disk_keys, model_class_name, count_packed_mxfp4 = count_packed_mxfp4,
+    )):
+        message = (
+            f"Unsloth: Refusing to write a partially merged model: the LoRA on {len(lost_experts)} expert stacks of "
+            f"{model_class_name} (first: `{lost_experts[0]}`) has no weight in this checkpoint it can be merged into, "
+            "so the export would miss that training. "
+            + ("The checkpoint names its expert weights in a way Unsloth does not know. Please report it at "
+               "https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. "
+               if count_packed_mxfp4 else
+               'save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". ')
+            + "model.save_pretrained still saves the adapter. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
+        )
+        unresolved = {("", ""): dict.fromkeys(lost_experts)}
     else:
         return unresolved
     if os.environ.get("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE") == "1":

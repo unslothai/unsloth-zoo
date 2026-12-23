@@ -909,6 +909,14 @@ _LANE_SIMD_FOLD = """
             sum[r] += float2(simd_shuffle_xor(sum[r].x, 16), simd_shuffle_xor(sum[r].y, 16));""" + _LANE_SIMD_ACCUMULATE + """        }
 """
 
+_LANE_SIMD_INPUT_SUMS_FOLD = """
+        _Pragma("unroll") for (int r = 0; r < RT; ++r) {
+            int first = min(mb + r * 8 + int(fn), M - 1);
+            int second = min(mb + r * 8 + int(fn) + 1, M - 1);
+            sum[r] = float2(sums[first * G + g], sums[second * G + g]);
+""" + _LANE_SIMD_ACCUMULATE + """        }
+"""
+
 _LANE_G32_CODE_PAIRS = """
             const device uchar* src = cols[c] + ulong(g) * (4 * BITS) + (fn / 2) * BITS;
             uint lo, hi;
@@ -1054,13 +1062,14 @@ _LANE_PAIRED_GROUP = """    const device uint* cols[CT];
             _Pragma("unroll") for (int c = 0; c < CT; ++c) acc[r][c] = simdgroup_matrix<float, 8, 8>(0.0f);
         }
 """
+_LANE_PAIRED_INPUT_SUM = """
+                _Pragma("unroll") for (int i = 0; i < H; ++i) sum[r] += float2(float(xa[r][i]), float(xb[r][i]));
+"""
 _LANE_PAIRED_ACTIVATIONS = """        _Pragma("unroll") for (int wi = 0; wi < WN; ++wi) {
             vec<T, H> xa[RT], xb[RT];
             _Pragma("unroll") for (int r = 0; r < RT; ++r) {
                 xa[r] = *(const device vec<T, H>*)(rows[r][0] + g * GS + CPW * wi);
-                xb[r] = *(const device vec<T, H>*)(rows[r][1] + g * GS + CPW * wi);
-                _Pragma("unroll") for (int i = 0; i < H; ++i) sum[r] += float2(float(xa[r][i]), float(xb[r][i]));
-            }
+                xb[r] = *(const device vec<T, H>*)(rows[r][1] + g * GS + CPW * wi);""" + _LANE_PAIRED_INPUT_SUM + """            }
 """
 _LANE_PAIRED_CODES = """            _Pragma("unroll") for (int i = 0; i < H; ++i) {
                 _Pragma("unroll") for (int c = 0; c < CT; ++c) {
@@ -1776,6 +1785,21 @@ _LANE_SUMS_SOURCE = """
     }
     sums[ulong(m) * G + g] = half_sums[0] + half_sums[1];
 """
+# The same sums added in the order `_LANE_PAIRED_LOOP` adds them over 4-bit codes, so sharing them changes no output bit.
+_LANE_PAIRED_SUMS_SOURCE = """
+    const uint g = thread_position_in_grid.x, m = thread_position_in_grid.y;
+    if (g >= G) return;
+    const device T* row = x + ulong(m) * K + g * GS;
+    float v[8];
+    _Pragma("unroll") for (int i = 0; i < 8; ++i) {
+        v[i] = 0.0f;
+        _Pragma("unroll") for (int wi = 0; wi < GS / 32; ++wi) {
+            const vec<T, 4> u = *(const device vec<T, 4>*)(row + (i >> 1) * (GS / 4) + (i & 1) * 4 + wi * 8);
+            v[i] += float(u[0]); v[i] += float(u[1]); v[i] += float(u[2]); v[i] += float(u[3]);
+        }
+    }
+    sums[ulong(m) * G + g] = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+"""
 _LANE_SUMS_SPLIT = """
     const float total = sums[ulong(m) * G + g];
     sums_hi[ulong(m) * G + g] = T(total);
@@ -2101,18 +2125,19 @@ def _lane_simd_layout(M, N, K, group_size, bits, nax_on, *, columns = None, tabl
 
 
 def _lane_simd_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, reader, *, columns = None, table = False,
-                      residual = False, layout = None):
+                      residual = False, layout = None, input_sums = False):
     """Simdgroup x @ W^T for several weights in one launch; each output's bits match its own."""
     packed = reader == "packed"
     if layout is None:
         layout = _lane_simd_layout(M, Ns[0], K, group_size, bits, bool(nax.nax_available()),
                                    columns = columns, table = table, packed = packed, residual = residual)
     return _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, reader != "slices",
-                             table, residual)
+                             table, residual, input_sums)
 
 
 @functools.cache
-def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, two_groups, table, residual):
+def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, two_groups, table, residual,
+                      input_sums = False):
     rows, column_tiles, simdgroups, variant, _, short_tail, one_row_tail = layout
     paired, paired_half, pairs32 = variant == "paired", variant == "paired_half", variant == "pairs32"
     span_bits = group_size // 4 * bits   # a lane's span starts at a multiple of its length: load it this wide
@@ -2135,6 +2160,8 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
         else:
             extract = f'            _Pragma("unroll") for (int t = 0; t < C8; ++t) pair[c][t] = {_LANE_G32_PAIR};\n'
             loop = loop.replace(_LANE_GENERIC_CODES, _LANE_G32_CODE_PAIRS + extract)
+    if input_sums:
+        loop = loop.replace(_LANE_PAIRED_INPUT_SUM, "").replace(_LANE_SIMD_FOLD, _LANE_SIMD_INPUT_SUMS_FOLD)
     if packed:
         loop = functools.reduce(lambda text, pair: text.replace(*pair), _LANE_SIMD_PACKED, loop)
     if two_groups:
@@ -2156,9 +2183,11 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
     prefix = "unsloth_lane_qmm_tail1" if one_row_tail else "unsloth_lane_qmm_tail8" if short_tail else "unsloth_lane_qmm"
     kernel = mx.fast.metal_kernel(name = "_".join(map(str, (prefix,
                                                             kind, *(["pairs32"] if pairs32 else []),
+                                                            *(["input_sums"] if input_sums else []),
                                                             *(["twogroups"] if two_groups else []),
                                                             *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ()), *((M,) if table else ())))),
-                                  input_names = [*inputs, *weights, *(["skip"] if residual else [])], output_names = outputs,
+                                  input_names = [*inputs, *weights, *(["sums"] if input_sums else []),
+                                                 *(["skip"] if residual else [])], output_names = outputs,
                                   header = parts, source = header + (prelude or _LANE_SIMD_ONE) + body)
     return functools.partial(kernel, grid = (32 * simdgroups, sum(Ns) // (8 * column_tiles), -(-M // rows)),
                              threadgroup = (32 * simdgroups, 1, 1), output_shapes = [(M, N) for N in Ns],
@@ -2166,14 +2195,14 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
 
 
 @functools.cache
-def _lane_sums_launch(M, K, group_size, dtype, split = False):
+def _lane_sums_launch(M, K, group_size, dtype, split = False, paired = False):
     """Each row's fp32 sum over each group and, `split`, its high and low halves in `dtype`."""
     constants = dict(K = K, GS = group_size, G = K // group_size)
-    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_sums" + "_split" * split, _LANE_METAL_TYPES[dtype], *constants.values()))),
+    kernel = mx.fast.metal_kernel(name = "_".join(map(str, ("unsloth_lane_sums" + "_split" * split + "_paired" * paired, _LANE_METAL_TYPES[dtype], *constants.values()))),
                                   input_names = ["x"], output_names = ["sums", *(("sums_hi", "sums_lo") if split else ())],
                                   header = _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype]) + "".join(
                                       _LANE_CONSTANT.format(key, value, "constant int") for key, value in constants.items()),
-                                  source = _LANE_PREAMBLE + _LANE_SUMS_SOURCE + _LANE_SUMS_SPLIT * split)
+                                  source = _LANE_PREAMBLE + (_LANE_PAIRED_SUMS_SOURCE if paired else _LANE_SUMS_SOURCE) + _LANE_SUMS_SPLIT * split)
     return functools.partial(kernel, grid = (-(-(K // group_size) // 32) * 32, M, 1), threadgroup = (32, 1, 1),
                              # MLX binds an input under 8 elements as `constant`, which the bias reader's `device` cast rejects.
                              output_shapes = [(max(M, -(-8 // (K // group_size))), K // group_size)] * (3 if split else 1),
@@ -2727,7 +2756,7 @@ _LANE_SPANNING_INDEXED = _LANE_INDEXED_SOURCE.replace(
 
 
 @functools.cache
-def _lane_indexed_kernel(K, group_size, bits, dtype, packed = False):
+def _lane_indexed_kernel(K, group_size, bits, dtype, packed = False, simdgroups = 1):
     header = _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype]) + f"constant int K={K}, GS={group_size}, BITS={bits}, G=K/GS;\n"
     inputs = ["x", "w", "ids"] if packed else ["x", "w", "scales", "biases", "ids"]
     name = f"unsloth_lane_indexed_{K}_{group_size}_{bits}_{_LANE_METAL_TYPES[dtype]}" + "_packed" * packed
@@ -2737,14 +2766,23 @@ def _lane_indexed_kernel(K, group_size, bits, dtype, packed = False):
         source = _LANE_SPANNING_INDEXED
     else:
         source = _LANE_INDEXED_SOURCE
+    if simdgroups > 1:
+        name += f"_simdgroups{simdgroups}"
+        source = source.replace(
+            "uint candidate = threadgroup_position_in_grid.x;",
+            f"""uint candidate = threadgroup_position_in_grid.x * {simdgroups} + simdgroup_index_in_threadgroup;
+    if (candidate >= ids_shape[1]) return;""",
+        )
     return mx.fast.metal_kernel(name = name, input_names = inputs, output_names = ["out"],
                                 header = header, source = source)
 
 
-def _lane_indexed(x, w, scales, biases, ids, group_size, bits):
+def _lane_indexed(x, w, scales, biases, ids, group_size, bits, *, simdgroups = 1):
     ids = ids.astype(mx.uint32)
-    return _lane_indexed_kernel(x.shape[-1], group_size, bits, x.dtype)(
-        inputs = [x, w, scales, biases, ids], grid = (32 * ids.shape[1], ids.shape[0], 1), threadgroup = (32, 1, 1),
+    threads = 32 * simdgroups
+    tiles = -(-ids.shape[1] // simdgroups)
+    return _lane_indexed_kernel(x.shape[-1], group_size, bits, x.dtype, simdgroups = simdgroups)(
+        inputs = [x, w, scales, biases, ids], grid = (threads * tiles, ids.shape[0], 1), threadgroup = (threads, 1, 1),
         output_shapes = [ids.shape], output_dtypes = [x.dtype])[0]
 
 

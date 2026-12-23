@@ -16,7 +16,7 @@
 
 """One-token flex decoding: a BlockMask CUDA-graph decode can refill in place, and the attention call.
 
-mask_mod reads only 0-d device offsets and a fixed [B, kv_length] padding tensor (slot j = position kv_offset + j), published
+mask_mod reads only device offsets and a fixed [B, kv_length] padding tensor, published
 as `_unsloth_graph_closure`; `_unsloth_mask_identity` names mask_function and keys the graph. Sliding window: q - W < k <= q.
 Sinks enter the softmax denominator only (float32). A row with no visible key returns zeros."""
 
@@ -89,7 +89,10 @@ def causal_window_mask_function(window = None):
 
 
 def _offset(x):
-    return int(x) if not isinstance(x, torch.Tensor) else x.to(torch.int64).reshape(()).clone()
+    """int, a private 0-d tensor copy, or [kv_length] for one offset per slot (slot j = position j + x[j], negative: unwritten)."""
+    if not isinstance(x, torch.Tensor):
+        return int(x)
+    return x.to(torch.int64).reshape(() if x.numel() == 1 else (-1,)).clone()
 
 
 def decode_padding(attention_mask, kv_length, kv_offset):
@@ -105,6 +108,8 @@ def decode_padding(attention_mask, kv_length, kv_offset):
     position = torch.arange(kv_length, device = full.device) + (
         kv_offset.to(full.device) if isinstance(kv_offset, torch.Tensor) else kv_offset
     )
+    if isinstance(kv_offset, torch.Tensor) and kv_offset.dim():
+        return full[:, position.clamp(0, width - 1)] & (position >= 0) & (position < width)
     return full[:, position.clamp(max = width - 1)] & (position < width)
 
 
@@ -122,12 +127,28 @@ def _cached_block_starts(n, block, device):
 
 
 def _make_mask_mod(mask_function, q_o, kv_o, pad = None):
+    if kv_o.dim():
+        return _make_slot_mask_mod(mask_function, q_o, kv_o, pad)
     if pad is not None:
         def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
             return mask_function(batch_idx, head_idx, q_idx + q_o, kv_idx + kv_o) & pad[batch_idx, kv_idx]
     else:
         def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
             return mask_function(batch_idx, head_idx, q_idx + q_o, kv_idx + kv_o)
+    return mask_mod
+
+
+def _make_slot_mask_mod(mask_function, q_o, kv_o, pad = None):
+    """Position is clamped because mask_function may index with it."""
+    if pad is not None:
+        def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
+            position = kv_idx + kv_o[kv_idx]
+            allowed = mask_function(batch_idx, head_idx, q_idx + q_o, position.clamp(min = 0))
+            return (position >= 0) & allowed & pad[batch_idx, kv_idx]
+    else:
+        def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
+            position = kv_idx + kv_o[kv_idx]
+            return (position >= 0) & mask_function(batch_idx, head_idx, q_idx + q_o, position.clamp(min = 0))
     return mask_mod
 
 
@@ -144,7 +165,11 @@ def build_decode_block_mask(device, batch_size, kv_length, q_off, kv_off, paddin
     n = (kv_length + BLOCK - 1) // BLOCK
     rows = batch_size or 1
     if isinstance(q_off, torch.Tensor) or isinstance(kv_off, torch.Tensor):
-        d = q_o if isinstance(kv_off, int) and kv_off == 0 else q_o - kv_o
+        if kv_o.dim():
+            # A ring fills slots 0..q, then all of them: slot 0's offset is 0 before it wraps and > 0 after.
+            d = torch.maximum(q_o, q_o - kv_o[0])
+        else:
+            d = q_o if isinstance(kv_off, int) and kv_off == 0 else q_o - kv_o
         kv_num_blocks = torch.bucketize(d.expand(rows, 1, 1), _block_starts(n, BLOCK, device),
                                         out_int32 = True, right = True)
     else:

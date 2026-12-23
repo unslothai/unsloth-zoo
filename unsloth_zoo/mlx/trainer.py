@@ -391,6 +391,17 @@ class _MLXTokenizedDatasetView:
         item["attention_mask"] = [1] * len(encoded)
         return item
 
+    def _warn_plain_text_without_bos(self):
+        from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
+        try:
+            row = self._dataset[0]
+            if isinstance(row, dict) and "input_ids" in row: return
+            if self._formatting_func is not None: row = self._formatting_func(row)
+            texts = collect_mlx_texts(self._tokenizer, row, dataset_text_field = self._dataset_text_field)
+        except Exception:
+            return
+        _warn_plain_text_without_bos(self._tokenizer, self._tokenizer, texts[0] if texts else None, "train")
+
 
 class _PeekedBatchStream:
     """Yields pending batches first; close is forwarded since itertools.chain has no close."""
@@ -570,6 +581,7 @@ from .utils import (
     _restore_mlx_rng_key,
     _compile_state_snapshot,
     _restore_compile_state,
+    recompute_in_backward,
     iterate_vlm_training_batches,
     normalize_mlx_chat_template,
     normalize_vlm_processor_chat_template,
@@ -585,6 +597,7 @@ from .utils import (
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
     apply_gradient_checkpointing,
+    gradient_checkpointing_applied,
     remove_gradient_checkpointing,
     install_padding_free,
     padding_free_mixer_classes,
@@ -2951,6 +2964,7 @@ class MLXTrainer:
                 model_type=model_type,
                 append_eos=bool(getattr(self.args, "append_eos", True)),
             )
+            self.train_dataset._warn_plain_text_without_bos()
 
         # Freeze non-LoRA params when LoRA is detected. Otherwise LayerNorm
         # weights stay trainable and adaptive optimizers NaN on step 1 (their
@@ -6986,6 +7000,16 @@ class MLXTrainer:
             )
             return lvalue, toks, stats, local_state, None
 
+        # ml-explore/mlx#4991; checkpointed layers leave it little to drop. Only the environment variable opts out: mlx
+        # caches the default of a config read, so an in-process 0 cannot be told from unset.
+        _compile_recompute = (
+            tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33)
+            and "MLX_COMPILE_RECOMPUTE" not in os.environ
+            and not gradient_checkpointing_applied(model)
+        )
+
+        _recomputing = recompute_in_backward if _compile_recompute else (lambda fn, captured: fn)
+
         if _use_compile:
             _uncompiled_step_fn = step_fn
             if _ddp_compile_local_grad:
@@ -7001,11 +7025,11 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = mx.compile(
+                    _compiled_local_grad_step = _recomputing(mx.compile(
                         _local_grad_step,
                         inputs=_compile_state,
                         outputs=_compile_state,
-                    )
+                    ), _compile_state)
                 except BaseException as e:
                     # Ordinary failures fall back to eager, but an interrupt
                     # must abort through the consensus instead of silently
@@ -7065,7 +7089,7 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = mx.compile(step_fn, inputs=state, outputs=state)
+                    step_fn = _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state)
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
@@ -7457,6 +7481,8 @@ class MLXTrainer:
                 if _compile_scope == "full_step"
                 else f"compile={_compile_scope}"
             )
+            if _compile_recompute:
+                features.append("recompute")
         elif _compile_decision is not None:
             features.append(f"compile={_compile_decision.support_state}")
         if use_lora_plus:

@@ -3597,6 +3597,10 @@ pass
 # Only ever used to break a tie no value can break, so unconventional names are unaffected.
 _ROLE_KEY_NAMES = ("role", "from")
 _CONTENT_KEY_NAMES = ("content", "value", "text")
+# Reasoning text that chat templates read next to the content of an assistant turn.
+_REASONING_KEY_NAMES = ("reasoning_content", "reasoning", "thinking")
+# Dataset columns that hold a row's system prompt beside its turns, first present wins (Studio reads the same three).
+_SYSTEM_COLUMN_NAMES = ("system", "system_prompt", "system_instruction")
 
 
 def standardize_data_formats(
@@ -3607,10 +3611,14 @@ def standardize_data_formats(
     aliases_for_assistant = ["gpt", "assistant", "output",],
     batch_size            = 1000,
     num_proc              = None,
+    include_system_column = True,
 ):
     """Standardize ShareGPT and similar formats to user/assistant HF format.
 
     The alias lists map source role names onto "system"/"user"/"assistant".
+    Text conversations keep reasoning_content / reasoning / thinking strings for the chat template.
+    A system, system_prompt or system_instruction column beside the turns becomes the system turn of each
+    conversation that has none. include_system_column = False leaves it out. The column itself is kept.
     """
     import collections
     import itertools
@@ -3631,6 +3639,24 @@ def standardize_data_formats(
         for message in example["conversations"]:
             for key, value in message.items():
                 uniques[key].append(value)
+    pass
+
+    # Reasoning is null on user turns and may start after the sample: the declared type decides, not the ten rows.
+    reasoning_keys = ()
+    turn_features  = None
+    names = set(str(key).strip().lower() for key in uniques)
+    if not is_vlm and not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
+        turns = (getattr(dataset, "features", None) or {}).get("conversations")
+        turn_features = turns[0] if isinstance(turns, list) else getattr(turns, "feature", None)
+        reasoning_keys = _REASONING_KEY_NAMES
+        if isinstance(turn_features, dict):
+            reasoning_keys = tuple(
+                key for key in reasoning_keys
+                if getattr(turn_features.get(key), "dtype", None) in ("string", "large_string")
+            )
+        for key in reasoning_keys:
+            if all(value is None or type(value) is str for value in uniques.get(key, ())):
+                uniques.pop(key, None)
     pass
 
     # Null / numeric per-turn metadata (SlimOrca, OpenHermes-2.5 "weight") is never the role or the text.
@@ -3716,6 +3742,19 @@ def standardize_data_formats(
                 )
             aliases_mapping[key] = role
 
+    system_column = None
+    if include_system_column:
+        system_column = next((name for name in _SYSTEM_COLUMN_NAMES if name in column_names), None)
+        declared = (getattr(dataset, "features", None) or {}).get(system_column)
+        if declared is not None and getattr(declared, "dtype", None) not in ("string", "large_string"):
+            system_column = None
+    if system_column is not None:
+        print(
+            f"Unsloth: Text in column `{system_column}` becomes the system turn of each conversation that has none. "
+            f"If your own code already adds it, or your chat template has no system role, "
+            f"pass `include_system_column = False`."
+        )
+
     # Normalise only on a miss; memo capped at _ALIAS_MEMO_LIMIT so a dataset cannot grow it.
     _ALIAS_MEMO_LIMIT = 64
 
@@ -3751,6 +3790,25 @@ def standardize_data_formats(
             pass
             all_convos.append(new_convo)
         pass
+        # A separate pass, so data without reasoning pays nothing per turn.
+        for key in reasoning_keys:
+            for convo, new_convo in zip(convos, all_convos):
+                for message, x in zip(convo, new_convo):
+                    value = message.get(key)
+                    if type(value) is str: x[key] = value
+        # Last, since the reasoning pass above pairs old and new turns by position.
+        if system_column is not None and system_column in examples:
+            for convo, system in zip(all_convos, examples[system_column]):
+                if not isinstance(system, str) or not system.strip() or not convo:
+                    continue
+                if any(x["role"] == "system" for x in convo):
+                    continue
+                # `to_sharegpt(merged_prompt = "{system}...", remove_unused_columns = False)` already put it here.
+                first = convo[0]["content"][0]["text"] if is_vlm else convo[0]["content"]
+                if first.lstrip().startswith(system.strip()):
+                    continue
+                if is_vlm: system = [ {"type" : "text", "text" : system} ]
+                convo.insert(0, {"role" : "system", "content" : system})
         return { "conversations" : all_convos, }
     pass
 
@@ -3774,6 +3832,11 @@ def standardize_data_formats(
         else:
             dataset_map_kwargs['num_proc'] = get_dataset_num_proc(num_proc)
         dataset_map_kwargs['desc'] = "Unsloth: Standardizing formats"
+        if reasoning_keys and isinstance(turn_features, dict):
+            # Else the first batch fixes the type, and one without reasoning drops it from all later batches.
+            turn = {"role" : Value("string"), "content" : Value("string")}
+            turn.update((key, turn_features[key]) for key in reasoning_keys)
+            dataset_map_kwargs['features'] = Features({**dataset.features, "conversations" : [turn]})
 
     return dataset.map(
         _standardize_dataset,
@@ -3782,7 +3845,7 @@ def standardize_data_formats(
 pass
 
 
-from datasets import (Dataset, IterableDataset,)
+from datasets import (Dataset, Features, IterableDataset, Value,)
 from datasets.formatting.formatting import LazyBatch
 try:
     from trl.trainer.utils import ConstantLengthDataset
@@ -4193,6 +4256,27 @@ def _pack_cache_store(packed, key):
         shutil.rmtree(temp, ignore_errors = True)
 
 
+def _starts_with_bos(text, bos_token):
+    if isinstance(text, (list, tuple)): text = text[0] if len(text) != 0 else None
+    return bool(bos_token) and isinstance(text, str) and text.startswith(bos_token)
+
+
+def _tokenize_one_bos(tokenizer, texts, bos_token, add_special_tokens, **kwargs):
+    """No second BOS on a row already starting with one, decided per row: a dataset-wide flag left two BOS, or none, on mixed rows."""
+    has_bos = [_starts_with_bos(x, bos_token) for x in ([texts] if isinstance(texts, str) else texts)] \
+        if add_special_tokens else []
+    if not any(has_bos) or all(has_bos):
+        return tokenizer(texts, add_special_tokens = add_special_tokens and not any(has_bos), **kwargs)
+    merged = {}
+    for flag in (True, False):
+        index = [i for i, x in enumerate(has_bos) if x is flag]
+        part = tokenizer([texts[i] for i in index], add_special_tokens = not flag, **kwargs)
+        for key, rows in part.items():
+            column = merged.setdefault(key, [None] * len(texts))
+            for i, row in zip(index, rows): column[i] = row
+    return merged
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4212,6 +4296,8 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos
+    from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
 
@@ -4350,17 +4436,19 @@ def sft_prepare_dataset(
         if chat_template is None:
             chat_template = ''
 
-        # Detect double BOS so we can drop the duplicate
+        # Literal BOS in the template: add none. Else _tokenize_one_bos drops duplicates per row.
         add_special_tokens = True
         bos_token_1 = getattr(processing_class, 'bos_token', None)
         bos_token_2 = getattr(tokenizer, 'bos_token', None)
         bos_token = bos_token_1 or bos_token_2
 
         if bos_token is not None:
-            if (test_text is not None and test_text.startswith(bos_token)) or bos_token in chat_template:
-                add_special_tokens = False
+            add_special_tokens = bos_token not in chat_template
+            if (test_text is not None and test_text.startswith(bos_token)) or not add_special_tokens:
                 print("Unsloth: We found double BOS tokens - we shall remove one automatically.")
         pass
+
+        _warn_plain_text_without_bos(processing_class, tokenizer, test_text, dataset_name)
 
         # Plain text gets an EOS (as TRL does), so the model learns where a document ends and packed documents stay
         # apart. Rows already ending in EOS or any special token (chat-formatted text, notebooks adding EOS_TOKEN)
@@ -4372,17 +4460,18 @@ def sft_prepare_dataset(
             if getattr(t, "special", False) and str(t)
         )
         if _text_eos: _text_ends += (_text_eos,)
+        _auto_eos = False
         if _text_eos:
-            # A tokenizer that appends EOS itself (add_eos_token = True) needs none from us.
             try:
                 _probe = tokenizer("a", add_special_tokens = add_special_tokens)["input_ids"]
-                if _probe and _probe[-1] == getattr(tokenizer, "eos_token_id", None):
-                    _text_eos = None
+                _auto_eos = bool(_probe) and _probe[-1] == getattr(tokenizer, "eos_token_id", None)
             except Exception:
                 pass
 
         def _with_eos(text):
             if not _text_eos or not isinstance(text, str) or text.rstrip().endswith(_text_ends):
+                return text
+            if _auto_eos and not _starts_with_bos(text, bos_token):
                 return text
             return text + _text_eos
 
@@ -4396,18 +4485,17 @@ def sft_prepare_dataset(
             texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
             if text_keep_end:
-                full = tokenizer(
-                    texts, return_token_type_ids = _needs_token_type_ids, add_special_tokens = add_special_tokens,
+                full = _tokenize_one_bos(
+                    tokenizer, texts, bos_token, add_special_tokens, return_token_type_ids = _needs_token_type_ids,
                 )
                 if isinstance(texts, str):
                     return {k: v[text_cut] for k, v in full.items()}
                 return {k: [row[text_cut] for row in v] for k, v in full.items()}
-            return tokenizer(
-                texts,
+            return _tokenize_one_bos(
+                tokenizer, texts, bos_token, add_special_tokens,
                 truncation = do_truncation,
                 max_length = max_seq_length,
                 return_token_type_ids = _needs_token_type_ids,
-                add_special_tokens = add_special_tokens,
             )
         pass
 
@@ -4545,12 +4633,11 @@ def sft_prepare_dataset(
                         pc_masks = pc_processed["assistant_masks"]
                 else:
                     _completion = _pc_completion(example)
-                    prompt_ids = tokenizer(
-                        example["prompt"], add_special_tokens=add_special_tokens,
+                    prompt_ids = _tokenize_one_bos(
+                        tokenizer, example["prompt"], bos_token, add_special_tokens,
                     )["input_ids"]
-                    pc_ids = tokenizer(
-                        example["prompt"] + _completion,
-                        add_special_tokens=add_special_tokens,
+                    pc_ids = _tokenize_one_bos(
+                        tokenizer, example["prompt"] + _completion, bos_token, add_special_tokens,
                     )["input_ids"]
                 labels = None
                 if assistant_only_loss and marker_masks:
@@ -4590,12 +4677,12 @@ def sft_prepare_dataset(
                         pc_masks = pc_processed["assistant_masks"] if assistant_only_loss and not marker_masks \
                             else [None] * len(batch_rows)
                     else:
-                        prompt_ids = tokenizer(
-                            [rows[i]["prompt"] for i in batch_rows], add_special_tokens=add_special_tokens,
+                        prompt_ids = _tokenize_one_bos(
+                            tokenizer, [rows[i]["prompt"] for i in batch_rows], bos_token, add_special_tokens,
                         )["input_ids"]
-                        pc_ids = tokenizer(
-                            [rows[i]["prompt"] + _pc_completion(rows[i]) for i in batch_rows],
-                            add_special_tokens=add_special_tokens,
+                        pc_ids = _tokenize_one_bos(
+                            tokenizer, [rows[i]["prompt"] + _pc_completion(rows[i]) for i in batch_rows],
+                            bos_token, add_special_tokens,
                         )["input_ids"]
                         pc_masks = [None] * len(batch_rows)
                     _check_batch_lengths(batch_rows, prompt_ids, pc_ids, pc_masks)

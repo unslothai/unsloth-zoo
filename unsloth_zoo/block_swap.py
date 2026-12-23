@@ -2035,22 +2035,9 @@ class BlockSwap:
                 self._optimizer_reserve = self._optimizer_bytes()
                 # Allocator high-water mark at install (load and the pre-swap model): only a rise past it is training.
                 self._hwm_base = {_cuda_index(dv): torch.cuda.max_memory_allocated(dv) for dv in self._peak_devs}
-            if self._auto and owner is not None:
-                # Logits and loss run after the last layer, so only the model's output sees the step's peak.
-                self.handles.append(owner.register_forward_hook(_opaque(self._output_peak)))
             _patch_peft_adapter_save()
             _patch_peft_merge()
-            for i, layer in enumerate(swapped):
-                self.handles.append(layer.register_forward_pre_hook(self._pre(i), with_kwargs = True))
-                self.handles.append(layer.register_forward_hook(self._post(i)))
-                self._hook_state(i, layer)
-            if self._auto:
-                # Unswapped layers below the first swapped one run their backward after its hook: sample them too.
-                first = min(self.pos, default = 0)
-                for li, layer in enumerate(layers[:first]):
-                    if li not in self.pos:
-                        self.handles.append(
-                            layer.register_forward_pre_hook(_opaque(self._plain_peak), with_kwargs = True))
+            self._install_hooks(layers)
 
             if self._staging_bytes():
                 self._disk_decoders = self._disk_compress_check()
@@ -2095,16 +2082,9 @@ class BlockSwap:
                      else self.ram_bytes())
             if self._disk_tier is not None:
                 self._report_disk()
-            if self.pinned_bytes < total:
-                # Pageable copies are several times slower than pinned ones and cannot hide behind compute.
-                print(f"Unsloth: offload_layers pinned {self.pinned_bytes / 2**30:.1f} of {total / 2**30:.1f} GiB of host "
-                      "memory; the rest is copied from pageable memory, several times slower. Free host RAM "
-                      "or lower offload_layers for full speed.")
+            self._report_pageable(total)
 
-            keys = [_pool_key(b) for b in self.blocks]
-            for key in set(keys):
-                self.free[key] = [self._new_slot(key) for _ in range(min(self.depth + 1, keys.count(key)))]
-
+            self._new_pools()
             self._arm(forward = True)
             if self._auto:
                 # A fresh allocator peak window from here on: the load's own peak would hide every training peak
@@ -2127,6 +2107,183 @@ class BlockSwap:
             raise
         finally:
             _end_host_session()
+
+    def _report_pageable(self, total):
+        if self.pinned_bytes < total:
+            # Pageable copies are several times slower than pinned ones and cannot hide behind compute.
+            print(f"Unsloth: offload_layers pinned {self.pinned_bytes / 2**30:.1f} of {total / 2**30:.1f} GiB of host "
+                  "memory; the rest is copied from pageable memory, several times slower. Free host RAM "
+                  "or lower offload_layers for full speed.")
+
+    def _install_hooks(self, layers):
+        owner = self._owner() if self._owner is not None else None
+        if self._auto and owner is not None:
+            # Logits and loss run after the last layer, so only the model's output sees the step's peak.
+            self.handles.append(owner.register_forward_hook(_opaque(self._output_peak)))
+        for i, li in enumerate(self.indices):
+            layer = layers[li]
+            self.handles.append(layer.register_forward_pre_hook(self._pre(i), with_kwargs = True))
+            self.handles.append(layer.register_forward_hook(self._post(i)))
+            self._hook_state(i, layer)
+        if self._auto:
+            # Unswapped layers below the first swapped one run their backward after its hook: sample them too.
+            for li, layer in enumerate(layers[:min(self.pos, default = 0)]):
+                if li not in self.pos:
+                    self.handles.append(
+                        layer.register_forward_pre_hook(_opaque(self._plain_peak), with_kwargs = True))
+
+    def _remove_hooks(self):
+        for h in self.handles:
+            h.remove()
+        self.handles = []
+        for m in list(getattr(self, "_ckpt_wrapped", ())):
+            parent, fn = None, m.__dict__.get("_gradient_checkpointing_func")
+            while fn is not None and getattr(fn, "_unsloth_block_swap", None) is not self:
+                parent, fn = fn, getattr(fn, "_unsloth_replay_checkpoint", None)   # under routing replay
+            if fn is None:
+                continue
+            if parent is None:
+                m._gradient_checkpointing_func = fn.__wrapped__
+            else:
+                parent._unsloth_replay_checkpoint = fn.__wrapped__
+        self._ckpt_wrapped = weakref.WeakSet()
+
+    def _new_pools(self):
+        keys = [_pool_key(b) for b in self.blocks]
+        for key in set(keys):
+            self.free[key] = [self._new_slot(key) for _ in range(min(self.depth + 1, keys.count(key)))]
+
+    def can_extend(self):
+        """Every swapped layer is a plain copy in host RAM (no disk tier, no encoded or card-resident copy)."""
+        return bool(self.blocks) and not (
+            self._compress or self._auto_switched or self._vram or self._to_spill or self._disk_tier is not None
+            or self.__dict__.get("_held")
+        ) and all(b.disk is None and not b.compressed() and not b.in_vram() for b in self.blocks)
+
+    def more_layers(self, layers, reserve_bytes, free_bytes):
+        """Layers to swap besides these so each card of `free_bytes` ({device: bytes}) keeps `reserve_bytes`, one layer
+        staying on every card: (layers, {device: bytes free with them swapped, net of the slots they add})."""
+        if not self.can_extend():
+            return [], dict(free_bytes)
+        owners = {}
+        for i, layer in enumerate(layers):
+            for _, p in _swappable(layer):
+                owners.setdefault(id(p), set()).add(i)
+        on_card = {}
+        for i, layer in enumerate(layers):
+            params = [(k, p) for k, p in _swappable(layer) if len(owners[id(p)]) == 1]
+            if i not in self.pos and params and all(p.device.type == "cuda" for _, p in params):
+                on_card.setdefault(params[0][1].device, {})[i] = (sum(p.nbytes for _, p in params), _layer_signature(params))
+        swapped, picks, room = set(self.indices), [], {}
+        for device, free in free_bytes.items():
+            mine = [b for b in self.blocks if b.home == device]
+            sizes = [b.nbytes() for b in mine]
+            sigs = [tuple((tuple(s[0]), s[1]) for s in b.sig) for b in mine]
+            pool, gained, left = _pool_bytes(sizes, self.depth, sigs), 0, dict(on_card.get(device, {}))
+            while free + gained < reserve_bytes and len(left) > 1:
+                # Farthest from every swapped layer, so each copy still hides behind compute.
+                i = max(left, key = lambda c: (min((abs(c - j) for j in swapped), default = len(layers)), c))
+                size, sig = left.pop(i)
+                sizes.append(size)
+                sigs.append(sig)
+                swapped.add(i)
+                picks.append(i)
+                gained = sum(sizes[len(mine):]) - (_pool_bytes(sizes, self.depth, sigs) - pool)
+            room[device] = free + gained
+        return sorted(picks), room
+
+    def _serve(self, blocks):
+        """Swap `blocks` ({layer: block}), each evicted, through a new slot pool."""
+        self.indices = sorted(blocks)
+        self.blocks = [blocks[i] for i in self.indices]
+        self.pos = {li: k for k, li in enumerate(self.indices)}
+        self.start = self.indices[0]
+        self._input_hooked = [False] * len(self.indices)
+        self._forward_task = [-1] * len(self.indices)
+        self._host_credit = [0] * len(self.indices)
+        self._peak_devs = sorted({torch.device(dv) for b in self.blocks for dv in (*b.sizes, b.home) if dv is not None
+                                  and torch.device(dv).type == "cuda"}, key = lambda d: d.index or 0)
+        self.free = {}
+        self._plan_pools()
+        self._new_pools()
+
+    def extend(self, layers, more):
+        """Swap layers `more` too, in place: the layers already in host RAM never come back to the card, so this works
+        where removing the swap and building a larger one would not fit. Between steps only. Returns the layers added,
+        [] when this swap cannot grow (can_extend)."""
+        more = sorted({int(i) % len(layers) for i in more} - set(self.indices))
+        if not more or not self.can_extend():
+            return []
+        owners = {}
+        for li, layer in enumerate(layers):
+            for _, p in _swappable(layer):
+                owners.setdefault(id(p), set()).add(li)
+        shared = {pid for pid, o in owners.items() if len(o) > 1}
+        new = [_Block(layers[i], self.streams, self.device, shared) for i in more]
+        if any(b.disk is not None or any(p.device.type == "meta" for p in b.params) for b in new):
+            return []
+        for dev in self.streams:
+            torch.cuda.synchronize(dev)
+        for b in self.blocks:
+            self._release(b)
+        if any(b.resident for b in self.blocks):
+            self._arm(forward = True)
+            return []
+        packed, chunks, pinned_before = [], len(self._chunks), self.pinned_bytes
+        kept, blocks = self.blocks, dict(zip(self.indices, self.blocks))
+        fences = next((b.fences for b in kept if b.fences is not None), {})
+        _begin_host_session()
+        try:
+            _check_host_fit([b.nbytes() for b in (*kept, *new)], on_host = self.ram_bytes())
+            bufs, register = [], _can_register()
+            for b in new:
+                if register:
+                    buf = _lazy_host_empty(b.nbytes())
+                    bufs.append(buf)
+                else:
+                    buf, pinned = _host_chunk(b.nbytes(), _pin_budget())
+                    self.pinned_bytes += pinned
+                regions, used = {}, 0
+                for d, need in b.sizes.items():
+                    regions[d] = buf[used:used + need]
+                    used += need
+                b.pack(regions)
+                self._chunks.append(buf)
+                packed.append(b)
+                b.evict()
+            if register:
+                self._pin_blocks(bufs)
+            for b in new:
+                b.fences = fences
+            self._serve(blocks | dict(zip(more, new)))
+        except BaseException:
+            regrouped = self.blocks is not kept
+            if regrouped:
+                self.free, self._slab_views = {}, {}
+            for b in packed:
+                _restore_raw_weights(b)
+                b.resident = True
+            if regrouped:
+                self._serve(blocks)
+            del self._chunks[chunks:]
+            self.pinned_bytes = pinned_before
+            self._arm(forward = True)
+            raise
+        finally:
+            _end_host_session()
+        self._remove_hooks()
+        for i, b in zip(more, new):
+            _place_buffers(layers[i], torch.device(b.home) if b.home is not None else self.device)
+            for p, d in zip(b.params, b.devices):
+                _place_companions(p, torch.device(d))
+        if self._auto:
+            self._optimizer_reserve = self._optimizer_bytes()
+            for dv in self._peak_devs:
+                self._hwm_base.setdefault(_cuda_index(dv), torch.cuda.max_memory_allocated(dv))
+        self._install_hooks(layers)
+        self._arm(forward = True)
+        self._report_pageable(self.ram_bytes())
+        return more
 
     def _on_disk(self, k):
         return getattr(self.blocks[k], "disk", None) is not None or k in self._to_spill
@@ -3506,20 +3663,7 @@ class BlockSwap:
         self.__dict__.pop("_held", None)
         # Undo snapshots of reversible promotions hold the disk stores and weights: removal ends them.
         self.__dict__.pop("_vram_demotable", None)
-        for h in self.handles:
-            h.remove()
-        self.handles = []
-        for m in list(getattr(self, "_ckpt_wrapped", ())):
-            parent, fn = None, m.__dict__.get("_gradient_checkpointing_func")
-            while fn is not None and getattr(fn, "_unsloth_block_swap", None) is not self:
-                parent, fn = fn, getattr(fn, "_unsloth_replay_checkpoint", None)   # under routing replay
-            if fn is None:
-                continue
-            if parent is None:
-                m._gradient_checkpointing_func = fn.__wrapped__
-            else:
-                parent._unsloth_replay_checkpoint = fn.__wrapped__
-        self._ckpt_wrapped = weakref.WeakSet()
+        BlockSwap._remove_hooks(self)
         tier = getattr(self, "_disk_tier", None)
         if tier is not None:
             tier.drain()
@@ -4137,6 +4281,118 @@ _ACTIVATION_BYTES_PER_TOKEN_HIDDEN = 48
 _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL = 16
 
 
+# Allocator slack, and the 16-bit vision tower of the Gemma-3 4-bit uploads, which the size table counts as 4-bit.
+_SMALL_LOGITS_MARGIN_BYTES = 512 << 20
+
+
+# Models whose load fit only with the smaller logits charge: their later estimates use it too.
+_SMALL_LOGITS_LOADS = set()
+
+
+def _plan_key(text):
+    return tuple(_config_get(text, name) for name in ("model_type", "hidden_size", "num_hidden_layers"))
+
+
+def remember_small_logits(config, needed):
+    (_SMALL_LOGITS_LOADS.add if needed else _SMALL_LOGITS_LOADS.discard)(_plan_key(_text_config(config)))
+
+
+def _has_experts(text):
+    counts = [_config_get(text, name) or 0
+              for name in ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")]
+    return any((max(n, default = 0) if isinstance(n, (list, tuple)) else n) > 1 for n in counts)
+
+
+def _fused_loss_rows(tokens, hidden, vocab):
+    """Rows of logits Unsloth's fused loss builds at once; 0 when the loss builds them all."""
+    try:
+        from unsloth_zoo.fused_losses.chunked_logprob import _FUSED_LINEAR
+        from unsloth_zoo.fused_losses.cross_entropy_loss import _use_chunked_ce
+        from unsloth_zoo.fused_losses.fused_linear import fused_linear_rows
+        if not (_FUSED_LINEAR and _use_chunked_ce({}, None)):
+            return 0
+        # bytes_per_logit = 0 skips the free memory cap, which only shrinks the chunk.
+        return fused_linear_rows(tokens, hidden, vocab, bytes_per_logit = 0)
+    except Exception:  # this file loaded on its own
+        return 0
+
+
+def _small_logits_peak(text, tokens, hidden, vocab, activations, batch_size, wide):
+    """max(activations, one chunk of the fused loss's logits) plus a margin, never more than `wide` (2048 rows of
+    logits). A MoE keeps `wide` (it also covers a layer's decoded 4-bit expert stacks), as does a DDP rank (its batch 1
+    plan is never redone)."""
+    try:
+        if _has_experts(text) or int(os.environ.get("WORLD_SIZE", "1") or 1) > 1:
+            return wide
+    except Exception:
+        return wide
+    chunk = _fused_loss_rows(tokens, hidden, vocab) * vocab * 4
+    if not chunk:
+        return wide
+    if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
+        activations = activations * 2  # measured in 16-bit; the loader sets this where the model trains in float32
+    # The load plans batch 1 before the trainer's batch is known: leave room for the notebooks' 2 rows.
+    activations = activations * max(2, batch_size) // batch_size
+    return min(wide, max(activations, chunk) + _SMALL_LOGITS_MARGIN_BYTES + activations // 4)
+
+
+def _flash_backward_bytes_per_token(text, hidden):
+    heads = _config_get(text, "num_attention_heads") or 0
+    head_dim = _config_get(text, "head_dim") or (int(hidden) // heads if heads else 0)
+    # Gemma-4 full-attention layers before transformers 5.15, where the global head_dim is the sliding one.
+    head_dim = max(int(head_dim), int(_config_get(text, "global_head_dim") or 0))
+    return int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
+
+
+# What a decoder layer's checkpointed backward holds, measured on Gemma-3 and Qwen3 with 2 to 24 rows of 2048 tokens.
+_MLP_BYTES_PER_TOKEN = 10
+_HIDDEN_BYTES_PER_TOKEN = 18
+_POST_NORM_BYTES_PER_TOKEN = 8
+_KNOWN_BATCH_FRAGMENTATION = 1 / 16
+_KNOWN_BATCH_SAFETY_BYTES = 128 << 20
+_KNOWN_BATCH_MARGIN_BYTES = 256 << 20
+
+
+def _known_batch_activations(text, tokens, hidden, flash_attention):
+    wide = _config_get(text, "intermediate_size") or 0
+    wide = max(int(w) for w in wide) if isinstance(wide, (list, tuple)) and wide else int(wide or 0)
+    kind = str(_config_get(text, "model_type") or "")
+    per_token = _MLP_BYTES_PER_TOKEN * (wide or 4 * hidden) + _HIDDEN_BYTES_PER_TOKEN * hidden
+    if kind.startswith(("gemma2", "gemma3", "gemma4", "glm4")):
+        per_token += _POST_NORM_BYTES_PER_TOKEN * hidden
+    per_token = max(per_token, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden) * residual_streams(text)
+    if flash_attention:
+        per_token += _flash_backward_bytes_per_token(text, hidden)
+    if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
+        per_token *= 2
+    return tokens * per_token
+
+
+def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_attention = None, device = None,
+                        logit_rows = None):
+    """Card memory a step of `batch_size` rows of `seq_len` tokens needs besides the weights, `extra_bytes` (gradients and
+    optimizer state) included. For a batch that is known: a loader's plan leaves more room
+    (estimate_training_reserve_bytes). `logit_rows` (None: the rows Unsloth's fused loss builds at once)."""
+    text = _text_config(config)
+    hidden = int(getattr(text, "hidden_size", None) or getattr(text, "n_embd", None) or getattr(text, "d_model", None) or 0)
+    vocab = int(getattr(text, "vocab_size", None) or 0)
+    tokens = max(1, int(seq_len)) * max(1, int(batch_size))
+    if flash_attention is None:
+        flash_attention = _flash_attention_backward(device)
+    if logit_rows is None:
+        logit_rows = _fused_loss_rows(tokens, hidden, vocab) or 2048
+    kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
+    base = max(_known_batch_activations(text, tokens, hidden, flash_attention), min(tokens, logit_rows) * vocab * 4)
+    base += int(extra_bytes) + states
+    return int(base + base * _KNOWN_BATCH_FRAGMENTATION + _KNOWN_BATCH_SAFETY_BYTES + kernel)
+
+
+def _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device):
+    rows = 2048 if _has_experts(_text_config(config)) else None
+    return _KNOWN_BATCH_MARGIN_BYTES + training_step_bytes(
+        config, seq_len, batch_size, extra_bytes, flash_attention, device, logit_rows = rows)
+
+
 def _flash_attention_backward(device = None):
     try:
         return torch.cuda.is_available() and torch.cuda.get_device_capability(device)[0] >= 8
@@ -4196,10 +4452,15 @@ def residual_streams(text):
 
 def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes = 0,
                                     logit_rows = 2048, safety_bytes = 256 << 20, fragmentation = 1 / 16,
-                                    flash_attention = None, device = None):
+                                    flash_attention = None, device = None, known_batch = False, small_logits = None):
     """max(activations, fp32 logits of `logit_rows` rows) + `extra_bytes`, plus `fragmentation` for split allocator
     blocks. The loss runs at the end of forward and the activation peak is in backward, so they never coexist.
-    `flash_attention` (None: whether `device` is sm80+) adds the flash attention backward workspaces."""
+    `flash_attention` (None: whether `device` is sm80+) adds the flash attention backward workspaces. `known_batch`: the
+    trainer runs these rows, so what they need (training_step_bytes) plus a fixed margin. `small_logits`: charge the
+    logits the fused loss builds at once (_small_logits_peak), which leaves less room for a batch the load does not know;
+    None: only for a model that could load no other way."""
+    if known_batch:
+        return _known_batch_reserve_bytes(config, seq_len, batch_size, extra_bytes, flash_attention, device)
     text = _text_config(config)
     hidden = (getattr(text, "hidden_size", None) or getattr(text, "n_embd", None)
               or getattr(text, "d_model", None) or 0)
@@ -4210,15 +4471,15 @@ def estimate_training_reserve_bytes(config, seq_len, batch_size = 1, extra_bytes
     if flash_attention is None:
         flash_attention = _flash_attention_backward(device)
     if flash_attention:
-        heads = _config_get(text, "num_attention_heads") or 0
-        head_dim = _config_get(text, "head_dim") or (int(hidden) // heads if heads else 0)
-        # Gemma-4 full-attention layers before transformers 5.15, where the global head_dim is the sliding one.
-        head_dim = max(int(head_dim), int(_config_get(text, "global_head_dim") or 0))
-        activations += tokens * int(heads) * int(head_dim) * _FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
-    logits = min(tokens, int(logit_rows)) * int(vocab) * 4
+        activations += tokens * _flash_backward_bytes_per_token(text, hidden)
+    peak = max(activations, min(tokens, int(logit_rows)) * int(vocab) * 4)
+    if small_logits is None:
+        small_logits = _plan_key(text) in _SMALL_LOGITS_LOADS
+    if small_logits:
+        peak = _small_logits_peak(text, tokens, int(hidden), int(vocab), activations, max(1, int(batch_size)), peak)
     # fla's kernel memory sits outside torch's allocator: no fragmentation on it.
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
-    base = max(activations, logits) + int(extra_bytes) + states
+    base = peak + int(extra_bytes) + states
     return int(base + base * fragmentation + int(safety_bytes) + kernel)
 
 
@@ -5067,6 +5328,48 @@ def host_bytes_to_come():
     return total
 
 
+def _host_tables_core():
+    try:
+        core = importlib.import_module("transformers.core_model_loading")
+        mu = importlib.import_module("transformers.modeling_utils")
+    except ImportError:
+        return None
+    needed = (getattr(core, "get_device", None), getattr(core, "set_param_for_module", None),
+              getattr(mu, "convert_and_load_state_dict_in_model", None))
+    return core if all(callable(f) for f in needed) else None
+
+
+def tables_load_straight_to_host():
+    return _host_tables_core() is not None
+
+
+def _read_tables_on_host(state):
+    core = _host_tables_core()
+    if core is None:
+        return []
+    mu = importlib.import_module("transformers.modeling_utils")
+    load, get_device = mu.convert_and_load_state_dict_in_model, core.get_device
+
+    @functools.wraps(load)
+    def convert_and_load_state_dict_in_model(*args, **kwargs):
+        model = kwargs.get("model", args[0] if args else None)
+        if model is not None:
+            # The first tensor is placed before the first set_param_for_module: learn the table names here.
+            state.bind(model)
+        return load(*args, **kwargs)
+
+    @functools.wraps(get_device)
+    def table_device(*args, **kwargs):
+        name = kwargs.get("param_name", args[1] if len(args) > 1 else None)
+        if isinstance(name, str) and any(name.startswith(prefix) for prefix in state.embedding_prefixes):
+            return "cpu"
+        return get_device(*args, **kwargs)
+
+    mu.convert_and_load_state_dict_in_model = convert_and_load_state_dict_in_model
+    core.get_device = table_device
+    return [(mu, "convert_and_load_state_dict_in_model", load), (core, "get_device", get_device)]
+
+
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
     """Wrap `from_pretrained`: each chosen layer moves to host RAM once its last (quantized) weight lands.
@@ -5097,6 +5400,8 @@ def load_layers_to_host(n, placement = "spread", embeddings = False):
             return out
         core.set_param_for_module = set_param_for_module
         patched.append((core, "set_param_for_module", original))
+        if embeddings:
+            patched += _read_tables_on_host(state)
     else:
         # transformers 4: weights load shard by shard; sweep after each shard.
         mu = importlib.import_module("transformers.modeling_utils")

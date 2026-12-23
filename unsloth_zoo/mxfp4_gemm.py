@@ -24,6 +24,7 @@ values per ``r``. Rows of ``x`` are sorted by expert (``counts[e]`` rows each, l
 (no expert schedule), e.g. a packed MXFP4 Linear."""
 
 import torch
+from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
 from .triton_specialize import jit_any_alignment as _jit_any_alignment
 
@@ -841,7 +842,7 @@ def mxfp4_grouped_mm_available(device = None) -> bool:
 
 def _probe_context_ok(device):
     """False inside a graph capture (the probe syncs) or a dispatch mode (make_fx's proxy mode would record the probe's ops)."""
-    if getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)():
+    if dispatch_modes_active():
         return False
     try:
         with torch.cuda.device(device):

@@ -382,9 +382,8 @@ def _gpt_oss_flex_mask(
     if device is None:
         device = cache_position.device if cache_position is not None else attention_mask.device
     # Copy: StaticLayer passes its live cumulative_length, bumped in place before attention reads this mask.
-    def offset(x):
-        return int(x) if not isinstance(x, torch.Tensor) else x.to(torch.int64).reshape(()).clone()
-    q_off, kv_off = offset(q_offset), offset(kv_offset)
+    from unsloth_zoo.flex_attention.decode import _make_mask_mod, _offset
+    q_off, kv_off = _offset(q_offset), _offset(kv_offset)
     padding = None
     if attention_mask is not None and attention_mask.dim() == 2:
         # One column per KV slot (slot j holds position kv_offset + j): a fixed [B, kv_length] whatever the offset,
@@ -395,15 +394,6 @@ def _gpt_oss_flex_mask(
     q_length, kv_length = int(q_length), int(kv_length)
     # Per-row blocks even without padding: packed documents make mask_function row dependent.
     bsz = batch_size
-
-    def make_mask_mod(q_o, kv_o, pad = None):
-        if pad is not None:
-            def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
-                return mask_function(batch_idx, head_idx, q_idx + q_o, kv_idx + kv_o) & pad[batch_idx, kv_idx]
-        else:
-            def mask_mod(batch_idx, head_idx, q_idx, kv_idx):
-                return mask_function(batch_idx, head_idx, q_idx + q_o, kv_idx + kv_o)
-        return mask_mod
 
     def build(device):
         if q_length == 1:
@@ -421,7 +411,7 @@ def _gpt_oss_flex_mask(
                 for x in (q_off, kv_off)
             )
             pad = padding.to(device) if padding is not None else None
-            block_mask = compiled_create_block_mask(make_mask_mod(q_o, kv_o, pad), bsz, None, q_length, kv_length, device = device)
+            block_mask = compiled_create_block_mask(_make_mask_mod(mask_function, q_o, kv_o, pad), bsz, None, q_length, kv_length, device = device)
         return block_mask
 
     # BlockMask.to() does not move mask_mod's captured tensors: rebuild per device. Weakref avoids a cycle.
@@ -4083,6 +4073,7 @@ def patch_GptOssModel():
         is_flex_attention_decoding,
         flex_attention_with_sink_decoding,
     )
+    from unsloth_zoo.flex_attention.flash_sink import has_padding_before_tokens
 
     _modeling = transformers.models.gpt_oss.modeling_gpt_oss
     _layer_cache_kwarg = cache_kwarg_name(_modeling.GptOssDecoderLayer.forward)
@@ -4227,7 +4218,11 @@ def patch_GptOssModel():
         cache_position = kwargs.pop("cache_position", None)
         if cache_position is None:
             past_seen_tokens = (past_key_values.get_seq_length() if past_key_values is not None else 0)
-            cache_position = torch.arange(past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device)
+            if isinstance(past_seen_tokens, torch.Tensor):
+                # arange(tensor) forces a host read, which breaks CUDA graph capture.
+                cache_position = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens.to(inputs_embeds.device)
+            else:
+                cache_position = torch.arange(past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device)
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
         hidden_states = inputs_embeds
@@ -4354,12 +4349,12 @@ def patch_GptOssModel():
                 hidden_states = rms_layernorm_forward(self.norm, hidden_states)
         else:
             # Dropping the mask keeps the shared causal BlockMask and avoids an
-            # O(seq_len^2) dense one. Left-padded callers (distillation, PPO) set
-            # _unsloth_keep_padding_mask so flex_attention_with_sink masks the padding.
+            # O(seq_len^2) dense one. Not when a pad precedes a real token: the sink attention must mask it.
             if (
                 self.training
                 and _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED
                 and not getattr(self, "_unsloth_keep_padding_mask", False)
+                and not has_padding_before_tokens(attention_mask, hidden_states.device)
             ):
                 attention_mask = None
 

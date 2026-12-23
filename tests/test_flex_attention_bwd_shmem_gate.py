@@ -141,6 +141,119 @@ class TestTheFallbackLadder:
             )
 
 
+class TestFewConfigsInsteadOfTheLadder:
+    """Without max_autotune a GeForce card compiles one or three backward kernels per attention, not nine."""
+
+    LIMIT = 101376
+    C = TestTheFallbackLadder.FakeConfig
+
+    def _pick(self, head_dim, block, stages, limit = LIMIT):
+        given = self.C(block, block, block, block, stages, 4)
+        out = flex._few_configs(self.C, [given], limit, head_dim, torch.bfloat16, block)
+        return given, out
+
+    def test_a_config_that_cannot_compile_is_replaced(self):
+        _, out = self._pick(256, 64, 2)
+        assert out == [self.C(32, 32, 32, 32, 1, 4)]
+
+    @pytest.mark.parametrize("head_dim, stages", [(128, 3), (192, 2)])
+    def test_a_config_that_may_compile_is_timed_against_two_safe_blocks(self, head_dim, stages):
+        given, out = self._pick(head_dim, 64, stages)
+        assert out == [given, self.C(64, 64, 64, 64, 1, 4), self.C(32, 32, 32, 32, 1, 4)]
+
+    def test_the_smallest_block_is_not_halved(self):
+        given, out = self._pick(256, 16, 8, limit = 65536)
+        assert out == [given, self.C(16, 16, 16, 16, 1, 4)]
+
+    @pytest.mark.parametrize("head_dim", [64, 128, 192, 256, 512])
+    @pytest.mark.parametrize("limit", [65536, 101376, 166912])
+    def test_the_added_configs_always_fit(self, head_dim, limit):
+        for block in (32, 64, 128):
+            given, out = self._pick(head_dim, block, 3, limit)
+            added = [c for c in out if c != given]
+            assert added
+            for c in added:
+                assert flex._estimate_shmem(c.block_m1, 1, head_dim, torch.bfloat16) <= limit
+
+    def test_nothing_fits_leaves_the_ladder(self):
+        assert self._pick(4096, 64, 2)[1] is None
+
+    def test_the_heuristic_returns_one_config(self, monkeypatch):
+        triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
+        if not hasattr(triton, "FlexBwDConfig"):
+            pytest.skip(reason = "FlexBwDConfig only exists on torch >= 2.10")
+        Config = triton.FlexBwDConfig
+
+        class Heuristic:
+            def get_flex_attn_bwd_configs(self, head_dim, dtype):
+                return [Config(64, 64, 64, 64, 2, 4)]
+
+        import torch._inductor.config as inductor_config
+
+        for name in [n for n in dir(triton) if hasattr(getattr(triton, n), "get_flex_attn_bwd_configs")]:
+            monkeypatch.setattr(triton, name, Heuristic)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(flex, "_shmem_limit", lambda device: self.LIMIT)
+        monkeypatch.delenv("UNSLOTH_FLEX_BWD_FULL_SEARCH", raising = False)
+        assert flex.patch_flex_attention_bwd_configs()
+        pick = lambda: Heuristic().get_flex_attn_bwd_configs(256, torch.bfloat16)  # noqa: E731
+        assert pick() == [Config(32, 32, 32, 32, 1, 4)]
+        monkeypatch.setenv("UNSLOTH_FLEX_BWD_FULL_SEARCH", "1")
+        assert len(pick()) == 9
+        monkeypatch.delenv("UNSLOTH_FLEX_BWD_FULL_SEARCH")
+        monkeypatch.setattr(inductor_config, "max_autotune", True)
+        assert len(pick()) == 9
+
+    @pytest.mark.parametrize("extra", [{}, {"v_head_dim": 256}], ids = ["positional", "keyword"])
+    def test_extra_arguments_reach_torch(self, monkeypatch, extra):
+        triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
+        if not hasattr(triton, "FlexBwDConfig"):
+            pytest.skip(reason = "FlexBwDConfig only exists on torch >= 2.10")
+        Config, seen = triton.FlexBwDConfig, []
+
+        class Heuristic:
+            def get_flex_attn_bwd_configs(self, head_dim, dtype, v_head_dim = None):
+                seen.append(v_head_dim)
+                return [Config(64, 64, 64, 64, 2, 4)]
+
+        for name in [n for n in dir(triton) if hasattr(getattr(triton, n), "get_flex_attn_bwd_configs")]:
+            monkeypatch.setattr(triton, name, Heuristic)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(flex, "_shmem_limit", lambda device: self.LIMIT)
+        monkeypatch.delenv("UNSLOTH_FLEX_BWD_FULL_SEARCH", raising = False)
+        assert flex.patch_flex_attention_bwd_configs()
+        args = () if extra else (256,)
+        out = Heuristic().get_flex_attn_bwd_configs(256, torch.bfloat16, *args, **extra)
+        assert out == [Config(32, 32, 32, 32, 1, 4)] and seen == [256]
+
+    def test_the_lowering_call_of_the_installed_torch_works(self, monkeypatch):
+        import importlib.util
+        import inspect
+        import sys
+
+        triton = pytest.importorskip("torch._inductor.template_heuristics.triton")
+        if importlib.util.find_spec("torch._inductor.heuristics") is not None:
+            monkeypatch.setitem(sys.modules, "torch._inductor.template_heuristics.triton", None)
+        choices = pytest.importorskip("torch._inductor.choices").InductorChoices()
+        if not hasattr(choices, "get_flex_attention_bwd_configs"):
+            pytest.skip(reason = "no flex backward configs on this torch")
+        for cls in {c for c in vars(triton).values() if isinstance(c, type) and hasattr(c, "get_flex_attn_bwd_configs")}:
+            original = cls.get_flex_attn_bwd_configs
+            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # no-op set: monkeypatch restores the original at teardown
+        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 9))
+        monkeypatch.setattr(flex, "_shmem_limit", lambda device: self.LIMIT)
+        assert flex.patch_flex_attention_bwd_configs()
+        assert triton.CUDAConfigHeuristic.get_flex_attn_bwd_configs._unsloth_flex_bwd
+        args = [256, torch.bfloat16, "cuda", 256]
+        args = args[:len(inspect.signature(choices.get_flex_attention_bwd_configs).parameters)]
+        assert choices.get_flex_attention_bwd_configs(*args)
+
+
 class TestThePatchIsSafeToApplyTwice:
     def test_a_second_call_does_not_wrap_the_wrapper(self):
         if not torch.cuda.is_available():

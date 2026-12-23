@@ -369,6 +369,7 @@ def _valid_rows(mask4, b_rows):
 @gpu
 @pytest.mark.parametrize("mask_kind", ["none", "bool_right_pad", "float"])
 def test_minimax_flex_matches_dense_block_mask(mask_kind):
+    _needs_minimax_flex("minimax_m3_vl")  # 5.26+ indexers have no build_block_mask to compare with
     _patched()
     torch.manual_seed(0)
     dev, dt = "cuda", torch.bfloat16

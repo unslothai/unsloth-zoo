@@ -653,6 +653,24 @@ def _protect_muse_glimmer_vision(model):
     tower.ln_post.float().register_forward_hook(lambda module, args, output: output.half())
 
 
+def _grow_untied_embeddings(model, n_rows):
+    """Grow the embedding and its untied lm_head to n_rows. New rows start at the mean of the old ones, as in
+    add_new_tokens: transformers' mean_resizing samples them, so every load of the same base would differ."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    from .tokenizer_utils import _accepts_mean_resizing
+    head = model.get_output_embeddings()
+    if getattr(head, "_unsloth_packed_lm_head", False):
+        head.unsloth_densify(reason = "the tokenizer has more tokens than the lm_head has rows")
+    old = [(m.weight.shape[0], m.weight.mean(0, dtype = torch.float32)) for m in (model.get_input_embeddings(), head)]
+    # Also updates model.vocab_size and the text config, which some models' losses reshape by.
+    model.resize_token_embeddings(n_rows, **({"mean_resizing": False} if _accepts_mean_resizing(model) else {}))
+    grown = model.get_input_embeddings().weight, model.get_output_embeddings().weight
+    with torch.no_grad():
+        for weight, (rows, mean) in zip(grown, old): weight[rows:] = mean.to(weight.dtype)
+    return grown
+pass
+
+
 def patch_model_and_tokenizer(
     model,
     tokenizer,
@@ -933,16 +951,31 @@ def patch_model_and_tokenizer(
         (len(tokenizer) > old_input_embedding.ds_shape[0]):
         model.resize_token_embeddings(len(tokenizer))
 
-    # Check for tied weights as well
-    is_tied = (old_input_embedding.data_ptr() == old_output_embedding.data_ptr()) \
-        or (model.config.tie_word_embeddings)
+    # Native FSDP2 sharded loading leaves this rank only its rows of the table, tagged on the Parameter: a short chunk is
+    # not a short table, and a rebuilt module would lose the tag.
+    chunk = getattr(old_input_embedding, "_unsloth_fsdp2_preload", None)
+    partitioned = zero3_partitioned or (chunk is not None and chunk["world"] > 1)
+
+    # torchao and meta tensors all report address 0, which does not mean a shared weight.
+    is_tied = (old_input_embedding is old_output_embedding) \
+        or (old_input_embedding.data_ptr() == old_output_embedding.data_ptr() != 0) \
+        or getattr(model.config, "tie_word_embeddings", False)
 
     # Check pad token's id -> we need to expand the embedding
-    if is_torch_embedding and not zero3_partitioned and (tokenizer is not None) and (len(tokenizer) > old_input_embedding.shape[0]):
+    if is_torch_embedding and not partitioned and (tokenizer is not None) and (len(tokenizer) > old_input_embedding.shape[0]):
         # Workaround randomnly fixes it for torch versions < 2.
         requires_grad = old_input_embedding.requires_grad
         old_input_embedding.requires_grad_(False)
-        old_input_embedding.resize_(len(tokenizer), old_input_embedding.shape[1])
+        # Quantized heads (bitsandbytes, torchao), custom head modules and heads with their own row count keep their rows:
+        # they cannot be averaged or resized, or do not follow the embedding.
+        plain_output = old_output_embedding.numel() != 0 and old_output_embedding.is_floating_point() \
+            and type(old_output_embedding.data) is torch.Tensor and isinstance(model.get_output_embeddings(), torch.nn.Linear)
+        output_rows = model.get_output_embeddings().out_features if packed_output else old_output_embedding.shape[0]
+        if not is_tied and (packed_output or plain_output) and output_rows == old_input_embedding.shape[0]:
+            # config.vocab_size covers the untied lm_head too: left short, a full save cannot be reloaded.
+            old_input_embedding, old_output_embedding = _grow_untied_embeddings(model, len(tokenizer))
+        else:
+            old_input_embedding.resize_(len(tokenizer), old_input_embedding.shape[1])
         old_input_embedding.requires_grad_(requires_grad)
 
         # Fix up all vocab sizes
@@ -959,7 +992,7 @@ def patch_model_and_tokenizer(
         pass
     pass
 
-    if is_torch_embedding and not zero3_partitioned:
+    if is_torch_embedding and not partitioned:
         model.set_input_embeddings(
             torch.nn.Embedding.from_pretrained(
                 old_input_embedding,
@@ -969,7 +1002,7 @@ def patch_model_and_tokenizer(
     pass
 
     # We also do this for the lm_head
-    if old_output_embedding.numel() != 0 and not zero3_partitioned:
+    if old_output_embedding.numel() != 0 and not partitioned:
 
         requires_grad = old_output_embedding.requires_grad
         lm_head = torch.nn.Linear(1, 1, bias = None)
@@ -986,7 +1019,7 @@ def patch_model_and_tokenizer(
 
     # Must tie lm_head and embed_tokens if they are tied!
     # Otherwise error will occur on saving models ie use save_model
-    if is_tied and not zero3_partitioned: model.tie_weights()
+    if is_tied and not partitioned: model.tie_weights()
 
     # For pipeline parallel models, we need to set the device for each layer for easier access later
     x, found_layers = get_model(model)

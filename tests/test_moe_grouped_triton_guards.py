@@ -134,6 +134,7 @@ def test_make_fx_records_the_computation(sim):
     assert calls == ["eager"]
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_trace_keeps_the_dispatched_op(sim):
     make, calls = sim
     torch.jit.trace(_route, _problem(make), check_trace = False)
@@ -362,6 +363,7 @@ def test_make_fx_replays_new_offsets_without_grouped_mm(no_native, grad):
         torch.testing.assert_close(gm(x, w, offsets), _reference(x, w, offsets))
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_trace_replays_new_offsets_without_grouped_mm(no_native):
     make, _ = no_native
     x, w, offsets = _small(make)
@@ -619,8 +621,8 @@ def test_captured_wgrad_keeps_the_kernel_past_its_own_dw_limit(sim, monkeypatch)
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_grad_enabled_export_replays_new_offsets_without_grouped_mm(monkeypatch, strict):
-    if not hasattr(torch, "export") or not isinstance(getattr(torch.compiler, "_is_exporting_flag", None), bool):
-        pytest.skip(reason = "torch without torch.export or its export flag: the fallback keeps its compile route")
+    if not hasattr(torch, "export") or not hasattr(torch.compiler, "is_exporting"):
+        pytest.skip(reason = "torch without torch.export or its export check: the fallback keeps its compile route")
     monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
     gen = torch.Generator().manual_seed(0)
 
@@ -645,6 +647,13 @@ def test_compiled_grad_call_ignores_a_folded_is_exporting(monkeypatch):
     monkeypatch.setattr(MU, "_IS_EXPORTING", lambda: True, raising = False)
     monkeypatch.setattr(torch.compiler, "_is_exporting_flag", False, raising = False)
     assert MU._offsets_traced_here() is False
+
+
+@pytest.mark.parametrize("exporting", [False, True])
+def test_export_check_without_the_flag_asks_is_exporting(monkeypatch, exporting):
+    monkeypatch.delattr(torch.compiler, "_is_exporting_flag", raising = False)
+    monkeypatch.setattr(torch.compiler, "is_exporting", lambda: exporting, raising = False)
+    assert MU._exporting() is exporting
 
 
 def test_compiled_grad_call_keeps_its_route(monkeypatch):
