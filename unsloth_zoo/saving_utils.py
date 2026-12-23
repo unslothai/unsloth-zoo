@@ -6214,9 +6214,11 @@ def merge_and_overwrite_lora(
     total_size_in_bytes = 0
     config = model.config
 
+    # `without_adapter`: write the 16-bit weights of the model's own quantized checkpoint. A PeftModel is still merged.
+    without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
+
     for loop_iteration in range(2):
-        # `without_adapter`: write the 16-bit weights of the model's own quantized checkpoint, with nothing to merge.
-        if not isinstance(model, PeftModel) and not (without_adapter and save_method == "merged_16bit"):
+        if not isinstance(model, PeftModel) and not without_adapter:
             warnings.warn("Model is not a PeftModel (no Lora adapters detected). Skipping Merge. Please use save_pretrained() or push_to_hub() instead!")
             return None
         if loop_iteration == 0:

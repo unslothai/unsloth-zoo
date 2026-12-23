@@ -429,3 +429,25 @@ def test_a_quantized_base_without_an_adapter_is_written_as_16bit(fp8, tmp_path):
     # Without the flag a model without an adapter is still skipped.
     with pytest.warns(UserWarning, match = "not a PeftModel"):
         assert saving_utils.merge_and_overwrite_lora(lambda *a, **k: packed, save_directory = str(tmp_path / "no"), **kwargs) is None
+
+
+def test_without_adapter_on_a_lora_model_keeps_its_trained_biases(tmp_path, monkeypatch):
+    from peft import LoraConfig, get_peft_model
+
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
+    spec = H.make_spec("qwen3")
+    spec.config.attention_bias = True
+    packed, decoded, decoded_dir = _nvfp4_checkpoint(str(tmp_path), spec)
+    model = get_peft_model(_loaded(decoded_dir, packed), LoraConfig(r = 4, target_modules = ["q_proj"], bias = "all"))
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.requires_grad: param.normal_(std = 0.05)
+    kwargs = dict(model = model, tokenizer = None, save_method = "merged_16bit", output_dtype = torch.bfloat16)
+    outs = {}
+    for flag in (False, True):
+        out = str(tmp_path / str(flag))
+        saving_utils.merge_and_overwrite_lora(lambda *a, **k: packed, save_directory = out, without_adapter = flag, **kwargs)
+        outs[flag] = H.read_safetensors_dir(out)
+    bias = "model.layers.0.self_attn.q_proj.bias"
+    assert not torch.equal(outs[True][bias], decoded[bias])
+    assert all(torch.equal(outs[True][k], outs[False][k]) for k in decoded)
