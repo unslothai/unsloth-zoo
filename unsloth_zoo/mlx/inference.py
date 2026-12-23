@@ -6585,8 +6585,159 @@ def _centered_finish(residual, output, weight, eps):
     return _centered_add(residual, output, _row_sum(_centered_square(output)), weight, eps, 1.0 / output.shape[-1])
 
 
-_CENTERED_FUSED = {"_centered_rms_norm": (_centered_norm, 0), "_prepare_mlp_input": (_centered_mlp_input, 1),
-                   "_finish_mlp": (_centered_finish, 1)}
+_CENTERED_JOIN_HEADER = """
+// The native chain rounds every product before it adds.
+#pragma METAL fp contract(off)
+
+template <typename T>
+METAL_FUNC T centered(float x, float scale, T w) {
+  return T(x * scale * (1.0f + float(w)));
+}
+
+// MLX's row_reduce order: each thread's part, then each simdgroup's, then theirs.
+METAL_FUNC float row_total(float part, threadgroup float* sums, uint lane, uint simd, uint simds) {
+  part = simd_sum(part);
+  if (simds == 1) {
+    return part;
+  }
+  if (lane == 0) {
+    sums[simd] = part;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return simd_sum(lane < simds ? sums[lane] : 0.0f);
+}
+"""
+
+_CENTERED_JOIN = """
+  constexpr uint STEP = 4 * GROUP, BLOCKS = (W + STEP - 1) / STEP;
+  constexpr float INVERSE = 1.0f / W;   // mx.mean multiplies the sum by it
+  const uint lid = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup;
+  const uint simd = simdgroup_index_in_threadgroup, simds = simdgroups_per_threadgroup;
+  const size_t row = threadgroup_position_in_grid.y * size_t(W);
+  threadgroup float post_sums[32], next_sums[32];
+  float v[BLOCKS][4];
+  float part = 0;
+  for (uint b = 0; b < BLOCKS; b++) {
+    for (uint i = 0, at = b * STEP + 4 * lid; i < 4 && at < W; i++, at++) {
+      v[b][i] = float(x[row + at]);
+      part += v[b][i] * v[b][i];
+    }
+  }
+  float scale = metal::precise::rsqrt(row_total(part, post_sums, lane, simd, simds) * INVERSE + eps[0]);
+  part = 0;
+  for (uint b = 0; b < BLOCKS; b++) {
+    for (uint i = 0, at = b * STEP + 4 * lid; i < 4 && at < W; i++, at++) {
+      const T sum = residual[row + at] + centered<T>(v[b][i], scale, post[at]);
+      h[row + at] = sum;
+      v[b][i] = float(sum);
+      part += v[b][i] * v[b][i];
+    }
+  }
+  scale = metal::precise::rsqrt(row_total(part, next_sums, lane, simd, simds) * INVERSE + eps[1]);
+  for (uint b = 0; b < BLOCKS; b++) {
+    for (uint i = 0, at = b * STEP + 4 * lid; i < 4 && at < W; i++, at++) {
+      normed[row + at] = centered<T>(v[b][i], scale, next[at]);
+    }
+  }
+"""
+
+
+def _transformable(fused, separate):
+    """`fused`, a Metal kernel's two outputs, with the vjp, jvp and vmap of `separate`, which computes the same ones."""
+    routed = mx.custom_function(fused)
+
+    @routed.vjp
+    def vjp(primals, cotangents, outputs):
+        return mx.vjp(separate, primals, cotangents)[1]
+
+    @routed.jvp
+    def jvp(primals, tangents):
+        return mx.jvp(separate, primals, [mx.zeros_like(p) if t is None else t for p, t in zip(primals, tangents)])[1]
+
+    @routed.vmap
+    def vmap(inputs, axes):
+        return mx.vmap(separate, in_axes = axes)(*inputs), (0, 0)
+
+    return routed
+
+
+@functools.cache
+def _centered_join_kernel():
+    return mx.fast.metal_kernel(name = "unsloth_centered_join", input_names = ["residual", "x", "post", "next", "eps"],
+                                output_names = ["h", "normed"], header = _CENTERED_JOIN_HEADER, source = _CENTERED_JOIN)
+
+
+@functools.lru_cache(maxsize = 64)
+def _centered_join_plan(shape, dtype, post_eps, next_eps):
+    width = shape[-1]
+    # row_reduce's threadgroup for a row this wide.
+    group = 32 if width <= 512 else 128 if width <= 1024 else min(1024, 32 * -(-width // 128))
+    args = dict(template = [("T", dtype), ("W", width), ("GROUP", group)], grid = (group, math.prod(shape) // width, 1),
+                threadgroup = (group, 1, 1), output_shapes = [shape, shape], output_dtypes = [dtype, dtype])
+    kernel, eps = _centered_join_kernel(), mx.array([post_eps, next_eps], mx.float32)
+    return mx.compile(_transformable(lambda *inputs: tuple(kernel(inputs = [*inputs, eps], **args)),
+                                     lambda *inputs: _centered_mlp_input(*inputs, post_eps, next_eps)))
+
+
+def _centered_join(residual, x, post_weight, next_weight, post_eps, next_eps):
+    """`h = residual + centered norm(x)` and `h`'s own centered norm, in one launch; the native chain's bits."""
+    return _centered_join_plan(x.shape, x.dtype, post_eps, next_eps)(residual, x, post_weight, next_weight)
+
+
+def _centered_joins(residual, x, *weights):
+    width = x.shape[-1]
+    if (width <= 64 or not x.size or residual.shape != x.shape   # row_reduce sums narrower rows in another order
+            or any(a.dtype != x.dtype for a in (residual, *weights)) or any(w.shape != (width,) for w in weights)):
+        return False
+    key = ("join", x.dtype, width)
+    verdict = _CENTERED_VERDICTS.get(key)
+    if verdict is None:
+        with _CENTERED_LOCK:
+            _staged_ready()
+            keys = mx.random.split(mx.random.key(width), 4)
+            w1, w2 = ((mx.random.normal((width,), key = k) * 0.5).astype(x.dtype) for k in keys[2:])
+            pairs = []
+            for shape in ((1, 1, width), (2, 17, width)):   # MLX sums 32 rows or more in another kernel
+                r, m = ((mx.random.normal(shape, key = k) * 4).astype(x.dtype) for k in keys[:2])
+                pairs += zip(_centered_join(r, m, w1, w2, 1e-8, 1e-5), _centered_mlp_input(r, m, w1, w2, 1e-8, 1e-5))
+            try:
+                verdict = _settled(_same_bits(pairs))
+            except (RuntimeError, ValueError) as error:
+                _unless_failed_buffer(error)
+                if "maximum allowed threads per threadgroup (" not in str(error):
+                    return False   # inside a function transformation, which cannot evaluate; checked later
+                verdict = _settled(False)
+            _CENTERED_VERDICTS[key] = verdict
+        if not verdict:
+            logger.warning("the joined centered RMS norms differ from the separate ones, or need more threads than this GPU "
+                           "allows, for %s rows of %d; the separate ones stay in use", x.dtype, width)
+    return verdict
+
+
+def _routed_norm(x, weight, eps):
+    normed, _CENTERED_NATIVE.normed = getattr(_CENTERED_NATIVE, "normed", None), None
+    # Taken only for the array, weight and epsilon it was made with.
+    if normed is not None and normed[0] is x and normed[2] is weight and normed[3] == eps:
+        return normed[1]
+    return _centered_norm(x, weight, eps)
+
+
+def _routed_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
+    joined = _centered_joins(residual, attention, post_weight, pre_weight)
+    return (_centered_join if joined else _centered_mlp_input)(residual, attention, post_weight, pre_weight, post_eps, pre_eps)
+
+
+def _routed_finish(residual, output, weight, eps):
+    after, _CENTERED_NATIVE.after = getattr(_CENTERED_NATIVE, "after", None), None
+    if after is None or not _centered_joins(residual, output, weight, after.weight):
+        return _centered_finish(residual, output, weight, eps)
+    h, normed = _centered_join(residual, output, weight, after.weight, eps, after.eps)
+    _CENTERED_NATIVE.normed = h, normed, after.weight, after.eps
+    return h
+
+
+_CENTERED_FUSED = {"_centered_rms_norm": (_routed_norm, 0), "_prepare_mlp_input": (_routed_mlp_input, 1),
+                   "_finish_mlp": (_routed_finish, 1)}
 
 
 def _centered_verified(dtype, width, natives):
@@ -6655,6 +6806,8 @@ def _centered_routed_class(base):
         if (self.training or getattr(_CENTERED_NATIVE, "depth", 0) or kwargs.get("verify_block")
                 or len(args) > verify_at and args[verify_at] or not _holds(pins)):
             return _run_native(base, self, args, kwargs)
+        if "_finish_mlp" in routes:
+            _CENTERED_NATIVE.after = self.__dict__.get("_unsloth_next_norm")
         return routed(self, *args, **kwargs)
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
@@ -6909,10 +7062,11 @@ def fused_centered_decoder(model, *, _modules = None):
     """Run the norm, query rescale, RoPE and output gate chains of Muse Glimmer decoder layers in fewer launches.
 
     Layers match by the pinned bodies they run, and each chain must equal the native one bit for bit on first use per
-    dtype and shape. Training, distributed models, `verify_block` forwards and any call after a reproduced method or
-    helper is rebound run natively. A batch's verify blocks attend on the split kernel, or run as stock's `verify_block`
-    does. Verify blocks that don't run as stock's also read an attention layer's projections of one format in one stock
-    launch, whose last bits can differ from separate ones. `UNSLOTH_MLX_CENTERED_DECODER=0` turns it off.
+    dtype and width, or head layout. Training, distributed models, `verify_block` forwards and any call after a
+    reproduced method or helper is rebound run natively. A batch's verify blocks attend on the split kernel, or run as
+    stock's `verify_block` does. Verify blocks that don't run as stock's also read an attention layer's projections of
+    one format in one stock launch, whose last bits can differ from separate ones. `UNSLOTH_MLX_CENTERED_DECODER=0`
+    turns it off.
     """
     changed = []
     try:
@@ -6931,15 +7085,23 @@ def fused_centered_decoder(model, *, _modules = None):
                         module.__class__ = patched
                         module._unsloth_centered_scopes = 1
                         changed.append(module)
+                for _, module in _fusion_modules(model, _modules) if changed else ():
+                    layers = module.get("layers") if isinstance(module, dict) else None
+                    for layer, after in zip(layers, layers[1:]) if isinstance(layers, list) else ():
+                        norm = after.get("input_layernorm") if isinstance(after, dict) else None
+                        if hasattr(type(layer), "_unsloth_centered_native") and hasattr(type(norm), "_unsloth_centered_native"):
+                            layer.__dict__["_unsloth_next_norm"] = norm
         yield model
     finally:
+        _CENTERED_NATIVE.normed = _CENTERED_NATIVE.after = None
         with _CENTERED_LOCK:
             for module in reversed(changed):
                 scopes = module.__dict__.get("_unsloth_centered_scopes", 0)
                 if scopes > 1:
                     module._unsloth_centered_scopes = scopes - 1
                     continue
-                module.__dict__.pop("_unsloth_centered_scopes", None)
+                for name in ("_unsloth_centered_scopes", "_unsloth_next_norm"):
+                    module.__dict__.pop(name, None)
                 native = getattr(type(module), "_unsloth_centered_native", None)
                 if native is not None:
                     module.__class__ = native

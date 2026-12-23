@@ -4632,9 +4632,9 @@ def _glimmer(dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 64):
         num_key_value_heads = kv_heads, head_dim = head_dim, vocab_size = 64, sliding_window = 8, layer_rope_theta = [10000.0, 0, 10000.0],
         layer_types = ["sliding_attention", "full_attention", "sliding_attention"]))
     model.set_dtype(dtype)
-    for _, module in model.named_modules():
+    for n, (_, module) in enumerate(model.named_modules()):
         if type(module) is glimmer.CenteredRMSNorm:
-            module.weight = (mx.random.normal(module.weight.shape, key = mx.random.key(7)) * 0.3).astype(dtype)
+            module.weight = (mx.random.normal(module.weight.shape, key = mx.random.key(n)) * 0.3).astype(dtype)
     model.eval()
     return glimmer, model
 
@@ -4658,7 +4658,7 @@ def test_centered_decoder_is_native_bitwise_and_writes_through_each_cache(dtype,
     expected, native_writes = run()
     expected_padded, _ = run(padded)
     launched = {}
-    for name in ("_scaled_rope", "_query_scale", "_attention_gate", "_centered_tail", "_centered_add"):
+    for name in ("_scaled_rope", "_query_scale", "_attention_gate", "_centered_tail", "_centered_add", "_centered_join"):
         monkeypatch.setattr(decode, name, functools.partial(
             lambda name, kernel, *args: launched.update({name: launched.get(name, 0) + 1}) or kernel(*args), name, getattr(decode, name)))
     with decode.inference_scopes(model):
@@ -4678,9 +4678,10 @@ def test_centered_decoder_is_native_bitwise_and_writes_through_each_cache(dtype,
     for a, b in zip(actual, expected):
         _equal(a, b)
     assert writes == native_writes and len(writes) == 4 * 3
-    # Per forward: the two sliding layers' queries and keys, the full layer's queries, three gates.
+    # Per forward: the two sliding layers' queries and keys, the full layer's queries, three gates. Of the norms, only the
+    # first layer's input norm and the last layer's finish run alone.
     assert {name: count / 4 for name, count in launched.items()} == {
-        "_scaled_rope": 4, "_query_scale": 1, "_attention_gate": 3, "_centered_tail": 6, "_centered_add": 3}
+        "_scaled_rope": 4, "_query_scale": 1, "_attention_gate": 3, "_centered_tail": 1, "_centered_add": 1, "_centered_join": 5}
 
 
 @pytest.mark.parametrize("warm_pins", [False, True], ids = ["cold", "warm"])
@@ -4751,16 +4752,17 @@ def test_centered_decoder_runs_what_stock_would_run_now(monkeypatch, caplog):
     modules = {"layer": layer, "attention": layer.self_attn, "norm": layer.input_layernorm}
     attention = modules["attention"]
     rope_utils = importlib.import_module(type(attention.rope).__module__)
-    native = lambda module, *args, **kwargs: type(module)._unsloth_centered_native.__call__(module, *args, **kwargs)
-    fused = ("_centered_tail", "_centered_add", "_centered_add_square", "_gated_prologue", "_attention_gate")
+    fused = ("_centered_tail", "_centered_add", "_centered_add_square", "_centered_join", "_gated_prologue", "_attention_gate")
     verify = "verify_block" in inspect.signature(glimmer.Attention.__call__).parameters
 
     def native_only(patch):
         for name in fused:
             patch.setattr(decode, name, lambda *args: pytest.fail("took the fused chain"))
 
+    expected = {name: module(x) for name, module in modules.items()}
+    verified = {name: modules[name](x, verify_block = True) for name in ("layer", "attention") if verify}
+    mx.eval(expected, verified)
     with decode.fused_centered_decoder(model):
-        expected = {name: native(module, x) for name, module in modules.items()}
         mx.eval(layer(x))
         for owner, name, module in ((glimmer, "_finish_mlp", "layer"), (glimmer, "_centered_rms_norm", "layer"),
                                     (rope_utils, "_compiled_eager_rope", "attention"), (glimmer.DecoderLayer, "__call__", "layer"),
@@ -4777,7 +4779,6 @@ def test_centered_decoder_runs_what_stock_would_run_now(monkeypatch, caplog):
                 patch.setattr(function, "__code__", function.__code__.replace())
                 native_only(patch)
                 _equal(modules[module](x), expected[module])
-        verified = {name: native(modules[name], x, verify_block = True) for name in ("layer", "attention") if verify}
         with monkeypatch.context() as patch:
             native_only(patch)
             layer.train()
@@ -4792,6 +4793,10 @@ def test_centered_decoder_runs_what_stock_would_run_now(monkeypatch, caplog):
             patch.setattr(decode, "_scaled_rope", lambda x, cos, sin, factor: mx.zeros_like(x).transpose(0, 2, 1, 3))
             _equal(attention(x), expected["attention"])
             assert "attention prologue differs" in caplog.text
+            patch.setattr(decode, "_centered_join", lambda residual, x, *args: (residual, x))
+            _equal(layer(x), expected["layer"])
+            assert "joined centered RMS norms differ" in caplog.text and "the fused centered RMS norms differ" not in caplog.text
+            decode._CENTERED_VERDICTS.clear()
             patch.setattr(decode, "_centered_add", lambda residual, *args: residual)
             _equal(layer(x), expected["layer"])
             assert "centered RMS norms differ" in caplog.text
@@ -4976,6 +4981,116 @@ def test_only_verify_blocks_join_projections(value_bits, monkeypatch):
         assert mx.allclose(joined, run(9)[0], atol = 0.02, rtol = 0.02).item()
 
 
+def test_centered_decoder_hands_a_norm_only_to_the_layer_it_was_made_for():
+    glimmer, model = _glimmer()
+    first, second, _ = model.model.layers
+    x, other = (mx.random.normal((1, 3, 320), key = mx.random.key(n)).astype(mx.bfloat16) for n in (5, 6))
+    norm = second.input_layernorm
+    expected, expected_other = second(first(x)), second(other)
+    with decode.fused_centered_decoder(model):
+        mx.eval(first(x))
+        h = first(x)
+        assert decode._CENTERED_NATIVE.normed[0] is h
+        taken = norm(h)
+        assert decode._CENTERED_NATIVE.normed is None
+        _equal(taken, glimmer._centered_rms_norm(h, norm.weight, norm.eps))
+        _equal(second(first(x)), expected)
+        first(x)
+        _equal(second(other), expected_other)   # another array
+        h, weight, eps = first(x), norm.weight, norm.eps
+        norm.weight = weight * 2
+        _equal(norm(h), glimmer._centered_rms_norm(h, weight * 2, eps))
+        norm.weight = weight
+        h = first(x)
+        norm.eps = 0.5
+        _equal(norm(h), glimmer._centered_rms_norm(h, weight, 0.5))
+        norm.eps = eps
+        _equal(second(first(x)), expected)
+        first(x)
+        with pytest.raises(ValueError):
+            first(x[..., :8])
+    assert decode._CENTERED_NATIVE.after is None and "_unsloth_next_norm" not in vars(first)
+    with decode.fused_centered_decoder(model):
+        first(x)
+    assert decode._CENTERED_NATIVE.normed is None
+
+
+@pytest.mark.parametrize("width", [65, 520, 1030, 4100])   # each threadgroup size of mx.mean, and a row that fills none evenly
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+def test_joined_centered_norms_match_native(width, dtype):
+    glimmer, _ = _glimmer()
+    for shape in ((1, 1, width), (2, 9, width), (1, 33, width)):
+        keys = mx.random.split(mx.random.key(width), 5)
+        spread = mx.exp(2 * mx.random.normal(shape, key = keys[4]))
+        residual, x = ((mx.random.normal(shape, key = k) * spread).astype(dtype) for k in keys[:2])
+        w1, w2 = ((mx.random.normal((width,), key = k) * 0.5).astype(dtype) for k in keys[2:4])
+        assert decode._centered_joins(residual, x, w1, w2)
+        for actual, expected in zip(decode._centered_join(residual, x, w1, w2, 1e-8, 1e-5),
+                                    glimmer._prepare_mlp_input(residual, x, w1, w2, 1e-8, 1e-5)):
+            _equal(actual, expected)
+    narrow = lambda a: a[..., :64]
+    assert not decode._centered_joins(narrow(residual), narrow(x), narrow(w1), narrow(w2))
+    assert not decode._centered_joins(residual, x, w1, w2.astype(mx.float16 if dtype != mx.float16 else mx.float32))
+    assert not decode._centered_joins(residual[:, :1], x, w1, w2) and not decode._centered_joins(residual, x, w1, w2[:1])
+
+
+@pytest.mark.parametrize("dtype, close", [(mx.bfloat16, 0.05), (mx.float32, 1e-4)])
+def test_centered_decoder_takes_function_transformations_as_native(dtype, close, monkeypatch):
+    _, model = _glimmer(dtype)
+    model.freeze()
+    for layer in model.model.layers:
+        for name in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
+            layer[name].unfreeze()
+    x, tangent = (model.model.embed_tokens(mx.random.randint(0, 64, (1, 40), key = mx.random.key(n))) for n in (1, 2))
+    logits = lambda x: model(None, inputs_embeds = x).logits
+    loss = lambda x: mx.square(logits(x).astype(mx.float32)).mean()
+    transforms = {
+        "vjp": lambda: [mx.grad(loss)(x), *(weight for _, weight in nn.utils.tree_flatten(nn.value_and_grad(model, loss)(x)[1]))],
+        "jvp": lambda: mx.jvp(loss, [x], [tangent])[1], "vmap": lambda: [mx.vmap(logits)(mx.stack([x, tangent]))]}
+    expected = {name: run() for name, run in transforms.items()}
+    mx.eval(expected)
+    with decode.fused_centered_decoder(model):
+        mx.eval(logits(x))   # the first-use checks cannot run inside a transformation
+        launched = []
+        for name in ("_centered_join",):
+            monkeypatch.setattr(decode, name, functools.partial(
+                lambda name, kernel, *args: launched.append(name) or kernel(*args), name, getattr(decode, name)))
+        for name, run in transforms.items():
+            launched.clear()
+            for actual, wanted in zip(run(), expected[name], strict = True):
+                error, size = (mx.linalg.norm(a.astype(mx.float32).reshape(-1)).item() for a in (actual - wanted, wanted))
+                assert 0 < size and error <= close * size, name
+            assert set(launched) == {"_centered_join"}
+
+
+def test_joined_norms_a_gpu_refuses_to_launch_are_probed_once(monkeypatch, caplog):
+    _, model = _glimmer()
+    layer, x, probes = model.model.layers[0], mx.random.normal((1, 3, 320), key = mx.random.key(5)).astype(mx.bfloat16), []
+    expected, key = layer(x), ("join", mx.bfloat16, 320)
+    kernel = mx.fast.metal_kernel(name = "too_many_threads", input_names = ["x"], output_names = ["h", "normed"], source = "h[0] = normed[0] = x[0];")
+
+    def too_many_threads(residual, x, *args):
+        probes.append(x.shape)
+        return kernel(inputs = [x], grid = (1 << 20, 1, 1), threadgroup = (1 << 20, 1, 1), output_shapes = [x.shape] * 2, output_dtypes = [x.dtype] * 2)
+
+    def refused(pairs):
+        raise ValueError("[eval] Attempting to eval an array during function transformations like compile or vmap is not allowed.")
+
+    with decode.fused_centered_decoder(model):
+        mx.eval(layer(x))
+        monkeypatch.setattr(decode, "_centered_join", too_many_threads)
+        decode._CENTERED_VERDICTS.pop(key)
+        with monkeypatch.context() as patch:   # inside a transformation nothing is settled
+            patch.setattr(decode, "_same_bits", refused)
+            _equal(layer(x), expected)
+        assert key not in decode._CENTERED_VERDICTS and not caplog.text
+        probes.clear()
+        for _ in range(2):
+            _equal(layer(x), expected)
+            assert probes == [(1, 1, 320), (2, 17, 320)]
+    assert decode._CENTERED_VERDICTS.pop(key) is False and caplog.text.count("need more threads than this GPU allows") == 1
+
+
 def test_centered_decoder_chains_match_native_in_fp32():
     # bf16 outputs hide a one-ulp fp32 drift, so compare fp32 outputs over many magnitudes.
     glimmer, model = _glimmer(mx.float32)
@@ -4987,7 +5102,8 @@ def test_centered_decoder_chains_match_native_in_fp32():
     pairs = [(decode._centered_norm(x, w1, 1e-5), glimmer._centered_rms_norm(x, w1, 1e-5)),
              *zip(decode._centered_mlp_input(residual, x, w1, w2, 1e-8, 1e-5),
                   glimmer._prepare_mlp_input(residual, x, w1, w2, 1e-8, 1e-5)),
-             (decode._centered_finish(residual, x, w1, 1e-8), glimmer._finish_mlp(residual, x, w1, 1e-8))]
+             (decode._centered_finish(residual, x, w1, 1e-8), glimmer._finish_mlp(residual, x, w1, 1e-8)),
+             *zip(decode._centered_join(residual, x, w1, w2, 1e-8, 1e-5), glimmer._prepare_mlp_input(residual, x, w1, w2, 1e-8, 1e-5))]
     attention = model.model.layers[0].self_attn
     rope, q = attention.rope, mx.random.normal((2, 1024, 4, 64), key = keys[5])
     offset = mx.array([3, 70000])
