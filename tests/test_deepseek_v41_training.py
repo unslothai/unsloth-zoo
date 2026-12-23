@@ -208,8 +208,11 @@ def test_auto_targets_cover_engram_and_skip_indexer(impl):
     }
     assert {n.rsplit(".", 1)[-1] for n in hit} == expected
     assert "lm_head" not in hit
+    # The attention has a q_b_proj too, so the bare name means that one: the indexer's gets no gradient.
     explicit = get_peft_regex(model, True, True, True, True, target_modules = ["q_b_proj"])
-    assert any(re.fullmatch(explicit, n) for n in linears if ".indexer." in n)
+    named = {n for n in linears if re.fullmatch(explicit, n)}
+    assert named == {n for n in linears if n.endswith(".q_b_proj") and ".indexer." not in n}
+    assert named and any(n.endswith(".indexer.q_b_proj") for n in linears)
 
 
 def test_num_experts_alias_and_cpu_runtime_loads_the_patch(impl):
