@@ -584,6 +584,9 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
         )
         missing += layer_missing
         matched += layer_matched
+    if layer_keys is None and any(_in_token_selector(name) for name in missing):
+        fresh = _read_without_kept_wrappers(model, lambda view: _resolve_lora_keys(view, target_modules))
+        missing = [name for name in missing if not _in_token_selector(name) or name in fresh]
     return sorted(set(missing)), matched
 
 
@@ -603,7 +606,11 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
             parent = modules.get(parent_name) if name else None
             kept = parent is not None and _is_lora_wrapper(parent)
             path = parent_name if kept else name
-            selected = (path in target_modules) if exact else _lora_name_matches_target(path, target_modules)
+            if exact:
+                # Older default adapters also sit on sparse attention indexers: keep them.
+                selected = path in target_modules or (kept and _in_token_selector(path))
+            else:
+                selected = _lora_name_matches_target(path, target_modules)
             if not selected or not _adaptable(root, name):
                 continue
             matched += 1
