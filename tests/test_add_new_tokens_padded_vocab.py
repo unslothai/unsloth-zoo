@@ -241,3 +241,30 @@ def test_add_new_tokens_to_reward_model(method, rows):
     torch.testing.assert_close(tail, before[VOCAB_TOK + 1:] if rows == PADDED else mean.expand_as(tail))
     assert torch.equal(score, model.score.weight)
     assert model._need_to_train_embeddings
+
+
+def test_a_composite_config_without_tie_word_embeddings_grows_untied():
+    """The top config of Inkling-2 has no `tie_word_embeddings`: adding a token stopped with AttributeError."""
+    model, tokenizer = _build(VOCAB_TOK, VOCAB_TOK)
+    text_config = LlamaConfig(**{**model.config.to_dict(), "tie_word_embeddings": False})
+    model = LlamaForCausalLM(text_config).eval()
+
+    class CompositeConfig(LlamaConfig):
+        def __getattribute__(self, name):
+            if name == "tie_word_embeddings":
+                raise AttributeError(f"'CompositeConfig' object has no attribute '{name}'")
+            return super().__getattribute__(name)
+
+        def get_text_config(self, *args, **kwargs):
+            return text_config
+
+    embedding = model.get_input_embeddings().weight.detach().clone()
+    head = model.get_output_embeddings().weight.detach().clone()
+    model.config = CompositeConfig(**{k: v for k, v in text_config.to_dict().items() if k != "tie_word_embeddings"})
+    add_new_tokens(model, tokenizer, new_tokens=["<newA>"])
+
+    new_embedding, new_head = model.get_input_embeddings().weight, model.get_output_embeddings().weight
+    assert new_embedding.shape[0] == new_head.shape[0] == VOCAB_TOK + 1
+    assert new_embedding.data_ptr() != new_head.data_ptr(), "an untied model must stay untied"
+    assert torch.equal(new_embedding[:VOCAB_TOK], embedding) and torch.equal(new_head[:VOCAB_TOK], head)
+    assert torch.allclose(new_embedding[VOCAB_TOK], embedding.mean(0), atol=1e-6)

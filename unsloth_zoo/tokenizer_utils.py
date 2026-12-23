@@ -275,7 +275,7 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
 
     # Check for tied weights as well
     is_tied = head is not None and (
-        old_input_embedding.data_ptr() == old_output_embedding.data_ptr() or model.config.tie_word_embeddings
+        old_input_embedding.data_ptr() == old_output_embedding.data_ptr() or getattr(model.config, "tie_word_embeddings", False)
     )
 
     if tokenizer is not None:
