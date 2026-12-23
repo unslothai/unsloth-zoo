@@ -115,6 +115,16 @@ def _shards_of(file):
     return [file]
 
 
+def _has_another_quantizer(path):
+    try:
+        with open(os.path.join(path, "config.json"), encoding = "utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return False
+    quants = [_as_dict(holder.get("quantization_config")) for holder in (config, _as_dict(config.get("text_config")))]
+    return any(quant and str(quant.get("quant_method", "")).lower() != "modelopt" for quant in quants)
+
+
 class _Checkpoint:
 
     def __init__(self, files, opener):
@@ -220,8 +230,12 @@ def _install():
         with _LOCK:
             if file not in checkpoints:
                 files = _shards_of(file)
-                decoded = modelopt_format(os.path.dirname(file)) is not None
-                checkpoints.update(dict.fromkeys(files, _Checkpoint(files, original) if decoded else None))
+                # Another thread may load a checkpoint of another format meanwhile. No ModelOpt marker is required: the
+                # caller's own `config` may be the only place that has it.
+                checkpoint = None if _has_another_quantizer(os.path.dirname(file)) else _Checkpoint(files, original)
+                if checkpoint is not None and not any(map(checkpoint.is_stored, checkpoint.tensors)):
+                    checkpoint = None
+                checkpoints.update(dict.fromkeys(files, checkpoint))
             return checkpoints[file]
 
     def safe_open(filename, *args, **kwargs):

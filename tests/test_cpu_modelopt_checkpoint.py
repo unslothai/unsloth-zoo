@@ -240,6 +240,11 @@ def test_overlapping_loads_decode_until_the_last_one_ends(tmp_path):
         torch.testing.assert_close(f.get_tensor(key), decoded[key], rtol = 1e-6, atol = 0)
     with modeling_utils.safe_open(str(tmp_path / "plain" / "model.safetensors"), framework = "pt") as f:
         assert not isinstance(f, _DecodedFile)
+    _checkpoint(tmp_path / "other")
+    config = tmp_path / "other" / "config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "quantization_config": {"quant_method": "fp8"}}))
+    with modeling_utils.safe_open(str(tmp_path / "other" / _SHARDS[0]), framework = "pt") as f:
+        assert not isinstance(f, _DecodedFile)
     second.__exit__(None, None, None)
     assert modeling_utils.safe_open is original
 
@@ -295,3 +300,15 @@ def test_another_variant_in_the_folder_is_not_read(sharded, load, tmp_path):
         model = load(folder, load_in_4bit = False, dtype = torch.float32, **kwargs)
         key = "model.layers.0.mlp.up_proj.weight"
         torch.testing.assert_close(model.state_dict()[key], decoded[key] * factor, rtol = 1e-6, atol = 0)
+
+
+def test_the_format_may_be_named_only_by_the_callers_config(load, tmp_path):
+    from transformers import AutoConfig
+
+    decoded = _checkpoint(tmp_path / "in")
+    os.remove(tmp_path / "in" / "hf_quant_config.json")
+    config = AutoConfig.from_pretrained(str(tmp_path / "in"))
+    config.quantization_config = {"quant_method": "modelopt", "quant_algo": "FP8"}
+    model = load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32, config = config)
+    key = "model.layers.0.mlp.up_proj.weight"
+    torch.testing.assert_close(model.state_dict()[key], decoded[key], rtol = 1e-6, atol = 0)
