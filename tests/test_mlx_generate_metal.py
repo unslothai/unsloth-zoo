@@ -1454,6 +1454,7 @@ apple_gpu_only = pytest.mark.skipif(not _apple_gpu(), reason="requires a non-par
 @apple_gpu_only
 def test_singleton_decode_serves_only_a_call_naming_the_speculative_trait(monkeypatch):
     from unsloth_zoo.mlx import inference
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
     model = nn.Module()
     model.proj = nn.QuantizedLinear(512, 512, bias = False, group_size = 64, bits = 4)
@@ -1626,6 +1627,7 @@ def test_small_row_scope_composes_restores_and_falls_back(monkeypatch, caplog):
     from unsloth_zoo.mlx import inference, matmul, nax
     from unsloth_zoo.mlx.generate import generation_mode
 
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "1")
     model = _QuantizedHead()
     calls = []
@@ -2027,6 +2029,7 @@ def test_tensor_lane_readers_keep_each_rows_bits_within_fp32_reordering(monkeypa
 @apple_gpu_only
 def test_inference_scopes_hold_fast_verify_around_every_scope_they_enter(monkeypatch):
     from unsloth_zoo.mlx import inference
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     head = nn.QuantizedLinear(512, 136, bias = False, group_size = 64, bits = 4)
     head._unsloth_lane_qmm = True
     head.__class__ = inference._lane_module_class(type(head))
@@ -2673,6 +2676,7 @@ def test_dense_prefill_linear_composes_with_the_small_row_scope(monkeypatch):
     from unsloth_zoo.mlx import inference, matmul, nax
     from unsloth_zoo.mlx.generate import generation_mode
 
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     model = _PrefillProjections()
     x = mx.random.normal((1, 2048, 512), key = mx.random.key(2)).astype(mx.bfloat16)
     few = mx.random.normal((2, 2, 512), key = mx.random.key(3)).astype(mx.bfloat16)   # a single sequence stays native
@@ -2781,6 +2785,7 @@ def test_tiled_prefill_takes_what_stock_runs_as_plain_qmm_bit_for_bit(monkeypatc
     mx.eval(natives)
     tiled, tile = [], inference.tiled_qmm
     monkeypatch.setattr(inference, "tiled_qmm", lambda x, *args: tiled.append(x.shape[0]) or tile(x, *args))
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     monkeypatch.setattr(inference, "_tiled_prefill_enabled", lambda: True)
     monkeypatch.setattr(matmul, "_SIMD_QMM_ROWS", _EVERY_ROW)
     monkeypatch.setattr(inference, "_DENSE_QMM_VERIFIED", {})

@@ -3271,6 +3271,30 @@ def test_a_speculative_calls_decode_steps_run_as_plain_decode_steps(qwen4, monke
             assert seen and not any(seen), verified.shape
 
 
+@pytest.mark.parametrize("target, exact", [("qwen_4bit", True), ("qwen4", True), ("inkling2", False)])
+def test_a_speculative_calls_batched_steps_split_products_only_where_verify_rows_are_exact(target, exact, request, monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import inference
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
+    model, ids = request.getfixturevalue(target)[:2]
+    model, multiply, rows = getattr(model, "language_model", model), mx.quantized_matmul, []
+    prompts, model._rope_deltas = [make_prompt_cache(model) for _ in range(3)], None   # an earlier test's batch can leave its own
+    for i, cache in enumerate(prompts):
+        mx.eval(model(mx.array([ids[0][i : 20 + i]]), cache = cache).logits)
+    tokens, batch = mx.array([[5], [9], [14]]), lambda: [type(entries[0]).merge(list(entries)) for entries in zip(*prompts)]
+    monkeypatch.setattr(mx, "quantized_matmul", lambda x, *args, **kwargs: (x.shape[:2] == (3, 1) and rows.append(3)) or multiply(x, *args, **kwargs))
+    with inference.inference_scopes(model, ("batch",)):
+        plain = model(tokens, cache = batch()).logits
+    whole = bool(rows)   # Qwen4's products run on kernels of its own
+    rows.clear()
+    with inference.inference_scopes(model, ("batch", "speculative")):
+        logits = model(tokens, cache = batch()).logits
+        assert bool(rows) == (whole and not exact)
+        assert any("_unsloth_singleton_scopes" in vars(module) for module in model.modules()) == exact
+        alone = [model(tokens[i : i + 1], cache = cache).logits for i, cache in enumerate(prompts)]
+    assert _bits(logits, mx.concatenate(alone) if exact else plain)
+
+
 @pytest.mark.parametrize("flag, prompt, batch", [("0", 40, False), ("0", 1200, False), ("1", 1200, False), ("low", 1200, False),
                                                  ("0", 2100, False), ("0", 2100, True), ("mid", 2100, False)])
 def test_a_qwen4_verify_block_attends_and_projects_as_its_decode_steps(qwen4, flag, prompt, batch, monkeypatch):
@@ -6942,6 +6966,7 @@ def test_fast_verify_takes_the_argument_then_the_env_and_the_outermost_scope_dec
         with generation_mode(model, call = speculative):   # but decides what nests in it
             assert _lanes_held(model)
     # Another model's decision is its own, singleton decode included.
+    monkeypatch.setattr(inference, "_verifies_row_exact", lambda modules: True)
     other = nn.Module()
     other.proj = nn.QuantizedLinear(512, 512, bias = False, group_size = 64, bits = 4)
     other.eval()
