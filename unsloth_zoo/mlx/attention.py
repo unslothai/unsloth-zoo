@@ -1761,24 +1761,323 @@ def split_attention_supported(queries, keys, values, block_size):
             and queries.dtype in (mx.bfloat16, mx.float16) and keys.dtype == values.dtype == queries.dtype)
 
 
-def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False):
+_NAX_SPLIT_SOURCE = r"""
+    constexpr int DH = D / 2;
+    constexpr int NO = DH / 32;
+    constexpr int BS = 4;
+    constexpr int STEP_BLOCKS = 8;
+    const ushort dh = simdgroup_index_in_threadgroup;
+    const ushort lane = thread_index_in_simdgroup;
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    const short fcol = 2 * fn;
+
+    const int L = queries_shape[2];
+    const int H = queries_shape[1];
+    const int g = int(threadgroup_position_in_grid.x);
+    const int kvh = g % KV_HEADS;
+    const int rem = g / KV_HEADS;
+    const int r = rem % L;
+    const int split = rem / L;
+    const int past = tree_past[0];
+    const int kL = keys_shape[2];
+    const float scale2 = scale[0] * 1.44269504089f;
+
+    const int qe = query_ends[r];
+    const int complete = qe >> 2;
+    const int ntail = qe - (complete << 2);
+    const int nsel = complete > 0 ? TOPK : 0;
+    const int U_total = nsel + (ntail > 0 ? 1 : 0);
+    const int u0_split = split * SPLIT_BLOCKS;
+    const int u1_split = (split == SPLITS - 1) ? U_total : min(u0_split + SPLIT_BLOCKS, U_total);
+    const int nsteps = u1_split > u0_split ? (u1_split - u0_split + STEP_BLOCKS - 1) / STEP_BLOCKS : 0;
+
+    const bool r_ok = fm < GQA;
+    const int h = kvh * GQA + (r_ok ? fm : 0);
+    const device T* qp = (const device T*)queries + (size_t(h) * L + r) * D + dh * DH + fcol;
+    const int ks = keys_strides[2], kd = keys_strides[3];
+    const int vs = values_strides[2], vd = values_strides[3];
+    const device T* kb = (const device T*)keys + size_t(kvh) * keys_strides[1] + (dh * DH + fcol) * kd;
+    const device T* vb = (const device T*)values + size_t(kvh) * values_strides[1] + (dh * DH + fcol) * vd;
+    const bool qvec = (reinterpret_cast<ulong>(qp) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool kvec = kd == 1 && ks % 8 == 0 && (reinterpret_cast<ulong>(kb) & (alignof(vec<T, 8>) - 1)) == 0;
+    const bool vvec = vd == 1 && vs % 8 == 0 && (reinterpret_cast<ulong>(vb) & (alignof(vec<T, 8>) - 1)) == 0;
+    auto blk = sel + size_t(r) * TOPK;
+    const int A = tree_rows_shape[1];
+    auto path = tree_rows + size_t(r) * A;
+
+    threadgroup float xchg[2][32 * 8];
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<T, T, float>();
+    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<T, T, float>();
+    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
+    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, T, float>();
+    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, T, float>();
+    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
+    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    UNROLL for (short i = 0; i < 16; ++i) {
+      of0[i] = 0.0f;
+      if (NO > 1) of1[i] = 0.0f;
+      if (NO > 2) of2[i] = 0.0f;
+      if (NO > 3) of3[i] = 0.0f;
+    }
+    float max_s = -INFINITY;
+    float sum_s = 0.0f;
+
+    auto load_vec8 = [](const device T* ptr, int stride_d, bool aligned) -> vec<T, 8> {
+      if (aligned) return *(const device vec<T, 8>*)ptr;
+      vec<T, 8> out;
+      UNROLL for (short e = 0; e < 8; ++e) out[e] = ptr[e * stride_d];
+      return out;
+    };
+
+    vec<T, 8> qa_reg[NO];
+    UNROLL for (short jj = 0; jj < NO; ++jj) {
+      qa_reg[jj] = r_ok ? load_vec8(qp + 32 * jj, 1, qvec) : vec<T, 8>(0);
+    }
+
+    int nrow_b[4];
+    int nrow_n[4];
+    int ncol_b[2];
+    int ncol_n[2];
+    auto fetch = [&](int u0) {
+      UNROLL for (short rr = 0; rr < 4; ++rr) {
+        const int u = u0 + ((16 * (rr >> 1) + fm + 8 * (rr & 1)) >> 2);
+        if (u < u1_split) {
+          if (u < nsel) {
+            const int b = blk[u];
+            const bool valid = uint(b) < uint(complete);
+            nrow_b[rr] = valid ? b : 0;
+            nrow_n[rr] = valid ? BS : 0;
+          } else {
+            nrow_b[rr] = complete;
+            nrow_n[rr] = ntail;
+          }
+        } else {
+          nrow_b[rr] = 0;
+          nrow_n[rr] = 0;
+        }
+      }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const int u = u0 + ((16 * f + fn) >> 2);
+        if (u < u1_split) {
+          if (u < nsel) {
+            const int b = blk[u];
+            const bool valid = uint(b) < uint(complete);
+            ncol_b[f] = valid ? b : 0;
+            ncol_n[f] = valid ? BS : 0;
+          } else {
+            ncol_b[f] = complete;
+            ncol_n[f] = ntail;
+          }
+        } else {
+          ncol_b[f] = 0;
+          ncol_n[f] = 0;
+        }
+      }
+    };
+    if (nsteps > 0) fetch(u0_split);
+    const int tail_lim = min(past, kL);
+
+    for (int step = 0; step < nsteps; ++step) {
+      uint krow[4];
+      bool rvalid[4];
+      UNROLL for (short rr = 0; rr < 4; ++rr) {
+        const int k_in_blk = (16 * (rr >> 1) + fm + 8 * (rr & 1)) & 3;
+        int pos = nrow_b[rr] * BS + k_in_blk;
+        if (pos >= past) pos = (pos - past < A) ? past + path[pos - past] : kL;
+        rvalid[rr] = k_in_blk < nrow_n[rr] && pos >= 0 && pos < kL;
+        krow[rr] = rvalid[rr] ? uint(pos) : 0u;
+      }
+      uint col_mask[2];
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const int n = ncol_n[f];
+        const long base = long(ncol_b[f]) * BS;
+        if (n <= 0) {
+          col_mask[f] = 0u;
+        } else if (base >= 0 && base + n <= tail_lim) {
+          col_mask[f] = (1u << uint(n)) - 1u;
+        } else {
+          uint m = 0u;
+          UNROLL for (short j = 0; j < 4; ++j) {
+            if (j < n) {
+              long pos = base + j;
+              if (pos >= past) pos = (pos - past < A) ? long(past) + path[pos - past] : long(kL);
+              if (pos >= 0 && pos < kL) m |= (1u << uint(j));
+            }
+          }
+          col_mask[f] = m;
+        }
+      }
+      if (step + 1 < nsteps) fetch(u0_split + (step + 1) * STEP_BLOCKS);
+      if (!simd_any((col_mask[0] | col_mask[1]) != 0u)) continue;
+
+      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+      UNROLL for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
+      UNROLL for (short jj = 0; jj < NO; ++jj) {
+        const vec<T, 8> qa = qa_reg[jj];
+        const vec<T, 8> a0 = load_vec8(kb + size_t(krow[0]) * ks + 32 * jj * kd, kd, kvec);
+        const vec<T, 8> a1 = load_vec8(kb + size_t(krow[1]) * ks + 32 * jj * kd, kd, kvec);
+        const vec<T, 8> a2 = load_vec8(kb + size_t(krow[2]) * ks + 32 * jj * kd, kd, kvec);
+        const vec<T, 8> a3 = load_vec8(kb + size_t(krow[3]) * ks + 32 * jj * kd, kd, kvec);
+        UNROLL for (short j = 0; j < 4; ++j) {
+          qa_ct[j] = qa[j]; qa_ct[4 + j] = T(0); qa_ct[8 + j] = qa[4 + j]; qa_ct[12 + j] = T(0);
+          kb_ct[j] = a0[j]; kb_ct[4 + j] = a1[j]; kb_ct[8 + j] = a2[j]; kb_ct[12 + j] = a3[j];
+          kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j]; kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
+        }
+        qk_op.run(qa_ct, kb_ct, s_ct);
+      }
+
+      threadgroup float* mine = xchg[dh] + lane * 8;
+      const threadgroup float* peer = xchg[1 - dh] + lane * 8;
+      UNROLL for (short i = 0; i < 4; ++i) { mine[i] = s_ct[i]; mine[4 + i] = s_ct[8 + i]; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float s[2][4];
+      UNROLL for (short i = 0; i < 4; ++i) { s[0][i] = s_ct[i] + peer[i]; s[1][i] = s_ct[8 + i] + peer[4 + i]; }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      float smax = -INFINITY;
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const uint m = col_mask[f];
+        UNROLL for (short j = 0; j < 4; ++j) {
+          const float x = ((m >> uint(j)) & 1u) ? s[f][j] * scale2 : -INFINITY;
+          s[f][j] = x;
+          smax = metal::max(smax, x);
+        }
+      }
+      const float mnew = metal::max(max_s, row_max(smax));
+      const float mref = mnew == -INFINITY ? 0.0f : mnew;
+      const float factor = (max_s == -INFINITY || max_s == mref) ? 1.0f : fast::exp2(max_s - mref);
+      max_s = mnew;
+      float psum = 0.0f;
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          const float p = fast::exp2(s[f][j] - mref);
+          s[f][j] = p;
+          psum += p;
+        }
+      }
+      sum_s = sum_s * factor + row_sum(psum);
+
+      if (simd_any(factor != 1.0f)) {
+        UNROLL for (short h = 0; h < 2; ++h) {
+          UNROLL for (short j = 0; j < 4; ++j) {
+            of0[8 * h + j] *= factor;
+            if (NO > 1) of1[8 * h + j] *= factor;
+            if (NO > 2) of2[8 * h + j] *= factor;
+            if (NO > 3) of3[8 * h + j] *= factor;
+          }
+        }
+      }
+
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short i = 0; i < 4; ++i) {
+          const half hi = half(s[f][i]);
+          pa_ct[i] = hi;
+          pa_ct[4 + i] = half(0);
+          pa_ct[8 + i] = half(s[f][i] - float(hi));
+          pa_ct[12 + i] = half(0);
+        }
+        UNROLL for (short jj = 0; jj < NO; ++jj) {
+          const vec<T, 8> ra = rvalid[2 * f] ? load_vec8(vb + size_t(krow[2 * f]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+          const vec<T, 8> rb = rvalid[2 * f + 1] ? load_vec8(vb + size_t(krow[2 * f + 1]) * vs + 32 * jj * vd, vd, vvec) : vec<T, 8>(0);
+          UNROLL for (short j = 0; j < 4; ++j) {
+            vb_ct[j] = ra[j]; vb_ct[4 + j] = rb[j]; vb_ct[8 + j] = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
+            vb_ct[16 + j] = ra[j]; vb_ct[20 + j] = rb[j]; vb_ct[24 + j] = ra[4 + j]; vb_ct[28 + j] = rb[4 + j];
+          }
+          if (jj == 0) pv_op.run(pa_ct, vb_ct, of0);
+          else if (jj == 1 && NO > 1) pv_op.run(pa_ct, vb_ct, of1);
+          else if (jj == 2 && NO > 2) pv_op.run(pa_ct, vb_ct, of2);
+          else if (NO > 3) pv_op.run(pa_ct, vb_ct, of3);
+        }
+      }
+    }
+
+    if (r_ok) {
+      const size_t at = (size_t(split) * L + r) * H + h;
+      device float* orow = part_o + at * D + dh * DH + fcol;
+      UNROLL for (short jj = 0; jj < NO; ++jj) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          float e0, e1;
+          if (jj == 0) { e0 = of0[j]; e1 = of0[8 + j]; }
+          else if (jj == 1) { e0 = of1[j]; e1 = of1[8 + j]; }
+          else if (jj == 2) { e0 = of2[j]; e1 = of2[8 + j]; }
+          else { e0 = of3[j]; e1 = of3[8 + j]; }
+          orow[32 * jj + j] = e0;
+          orow[32 * jj + 4 + j] = e1;
+        }
+      }
+      if (dh == 0 && fn == 0) {
+        part_m[at] = max_s;
+        part_l[at] = sum_s;
+      }
+    }
+"""
+
+
+@functools.cache
+def _nax_split_kernel():
+    if not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name = "unsloth_qsa_nax_split",
+        input_names = ["queries", "keys", "values", "sel", "query_ends", "tree_rows", "tree_past", "scale"],
+        output_names = ["part_o", "part_m", "part_l"],
+        header = _PREFILL_HEADER,
+        source = _NAX_SPLIT_SOURCE,
+        ensure_row_contiguous = False,
+    )
+
+
+def _split_attention_uses_nax(head_dim, dtype, *, nax_ok = None):
+    from . import nax
+    if head_dim not in (64, 128, 256) or dtype != mx.bfloat16:
+        return False
+    return nax.nax_available() if nax_ok is None else (bool(nax_ok) and nax._nax_gpu() and nax._stock_nax_kernels())
+
+
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None):
     """mlx-vlm's indexed QSA attention (inexact: fp32 sums in another order), for `split_attention_supported` calls. With
     `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past]; `ascending` picks skip the sort that makes a row's sums independent of its picks' order."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
-    splits = -(-(topk + 1) // SPLIT_BLOCKS)
     if rows is None:
         rows, past = mx.zeros((L, L), mx.int32), mx.array([keys.shape[2]], mx.int32)
+    sel = mx.contiguous(block_indices.astype(mx.int32) if ascending else mx.sort(block_indices.astype(mx.int32), axis = -1))
+    qends = mx.contiguous(query_ends.astype(mx.int32))
+    trows = mx.contiguous(rows.astype(mx.int32))
+    scale_arr = mx.array([scale], dtype = mx.float32)
     first, merge = _split_kernels()
-    # Wider staging halves the barriers but costs occupancy on short blocks.
-    dc = 64 if L >= 8 and D % 64 == 0 else 32
-    o, m, l = first(
-        inputs = [mx.contiguous(queries), keys, values, mx.contiguous(block_indices.astype(mx.int32) if ascending else mx.sort(block_indices.astype(mx.int32), axis = -1)),
-                  mx.contiguous(query_ends.astype(mx.int32)), mx.contiguous(rows.astype(mx.int32)), past,
-                  mx.array([scale], dtype = mx.float32)],
-        template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
-        grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
-        output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
+    if _split_attention_uses_nax(D, queries.dtype, nax_ok = use_nax) and (nax_k := _nax_split_kernel()) is not None:
+        split_blocks = 32
+        splits = max(1, (topk + split_blocks - 1) // split_blocks)
+        o, m, l = nax_k(
+            inputs = [mx.contiguous(queries), keys, values, sel, qends, trows, past, scale_arr],
+            template = [("T", queries.dtype), ("D", D), ("GQA", H // kv), ("TOPK", topk),
+                        ("SPLIT_BLOCKS", split_blocks), ("SPLITS", splits), ("KV_HEADS", kv)],
+            grid = (64 * splits * L * kv, 1, 1), threadgroup = (64, 1, 1),
+            output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
+    else:
+        splits = -(-(topk + 1) // SPLIT_BLOCKS)
+        # Wider staging halves the barriers but costs occupancy on short blocks.
+        dc = 64 if L >= 8 and D % 64 == 0 else 32
+        o, m, l = first(
+            inputs = [mx.contiguous(queries), keys, values, sel, qends, trows, past, scale_arr],
+            template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
+            grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
+            output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
     return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
                  threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import pathlib
 
 import pytest
 
@@ -32,7 +33,7 @@ def _child_env(**overrides: str) -> dict:
     return env
 
 
-# Per-submodule import smoke list kept explicit, not a glob, so a dropped or renamed file shows as a missing test; new files must be added here.
+# Files on disk are import-tested without being listed; the explicit list is what makes a dropped or renamed file fail.
 
 
 TEMPORARY_PATCHES_SUBMODULES = [
@@ -127,7 +128,17 @@ TEMPORARY_PATCHES_SUBMODULES = [
 ]
 
 
-@pytest.mark.parametrize("module_path", TEMPORARY_PATCHES_SUBMODULES)
+def _submodules_on_disk() -> set:
+    """Submodules in this checkout, read without importing the package, so collection stays import-free."""
+    pkg_dir = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo" / "temporary_patches"
+    return {
+        f"unsloth_zoo.temporary_patches.{p.stem}"
+        for p in pkg_dir.glob("*.py")
+        if p.name != "__init__.py" and not p.name.startswith("_")
+    }
+
+
+@pytest.mark.parametrize("module_path", sorted(_submodules_on_disk() | set(TEMPORARY_PATCHES_SUBMODULES)))
 def test_temporary_patches_submodule_imports(module_path):
     """Each temporary_patches submodule must import without raising."""
     importlib.import_module(module_path)
@@ -154,28 +165,14 @@ def test_torch_compile_options_is_dict():
     )
 
 
-def test_temporary_patches_submodule_list_is_complete():
-    """TEMPORARY_PATCHES_SUBMODULES must match the files on disk; a new submodule missing from it would silently bypass the import smoke test."""
-    import unsloth_zoo.temporary_patches as tp
-    import pathlib
-
-    pkg_dir = pathlib.Path(tp.__file__).parent
-    on_disk = {
-        f"unsloth_zoo.temporary_patches.{p.stem}"
-        for p in pkg_dir.glob("*.py")
-        if p.name != "__init__.py" and not p.name.startswith("_")
-    }
-    on_test = set(TEMPORARY_PATCHES_SUBMODULES)
-    missing = on_disk - on_test
-    assert not missing, (
-        "New temporary_patches submodule(s) on disk are NOT tested by "
-        f"this suite: {sorted(missing)}. Add them to "
-        "TEMPORARY_PATCHES_SUBMODULES above."
-    )
-    extra = on_test - on_disk
-    assert not extra, (
+def test_listed_temporary_patches_submodules_exist():
+    """A listed submodule that is gone from disk was dropped or renamed: update the list if that was intended."""
+    on_disk = _submodules_on_disk()
+    assert on_disk, "found no temporary_patches submodules, so nothing would be import-tested"
+    gone = set(TEMPORARY_PATCHES_SUBMODULES) - on_disk
+    assert not gone, (
         "TEMPORARY_PATCHES_SUBMODULES references modules that don't "
-        f"exist on disk: {sorted(extra)}. Remove them."
+        f"exist on disk: {sorted(gone)}. Remove them."
     )
 
 
