@@ -724,6 +724,9 @@ def fetch_image(
             factor=size_factor or 1,
         )
     elif size_factor is None and "min_pixels" not in ele and "max_pixels" not in ele:
+        width, height = image.size
+        if min(width, height) <= 3:  # slow processors mistake a side of 1 or 3 for the color channels
+            return image.resize((width * 4, height * 4), Image.Resampling.NEAREST)
         return image
     else:
         width, height = image.size
@@ -2017,9 +2020,8 @@ class _ImageSide:
 pass
 
 
-# These processors give every image the same number of tokens, whatever its size: shrinking it to 512 pixels first saves
-# no memory and blurs what the model learns from.
-_FIXED_BUDGET_MODEL_TYPES = ("gemma3", "gemma3n", "gemma4", "gemma4_unified")
+# Token count does not depend on the image size here, so the 512 pixel limit would only blur.
+_FIXED_BUDGET_MODEL_TYPES = ("gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma")
 
 
 def _processor_image_size(image_processor, width, height):
@@ -2583,7 +2585,7 @@ class UnslothVisionDataCollator:
                 messages,
                 size_factor=self.patch_size*2,
                 return_video_kwargs=True,
-                keep_image_size=True,  # rounding to whole patches is the processor's job: it stretched 240x40 to 256x32
+                keep_image_size=True,
             )
             if image is None: image = []
             if video is None: video = []
@@ -2715,7 +2717,7 @@ class UnslothVisionDataCollator:
                     msg_list,
                     size_factor=self.patch_size*2,
                     return_video_kwargs=True,
-                    keep_image_size=True,  # rounding to whole patches is the processor's job: it stretched 240x40 to 256x32
+                    keep_image_size=True,
                 )
                 if imgs is None: imgs = []
                 if vids is None: vids = []
@@ -2783,9 +2785,17 @@ class UnslothVisionDataCollator:
             if isinstance(img, (np.ndarray, torch.Tensor)):
                 img = images[i] = _array_to_pil(img)
             if not hasattr(img, "resize"): continue
-            target = _processor_image_size(image_processor, *img.size)
-            if target is not None and target[0] * target[1] < img.size[0] * img.size[1]:
-                images[i] = img.resize(target, getattr(image_processor, "resample", None))
+            w, h = img.size
+            target = _processor_image_size(image_processor, w, h)
+            if target is None or target[0] * target[1] >= w * h: continue
+            if _processor_image_size(image_processor, *target) != target:
+                # Gemma 4 would stretch 1008x576 again, to 1056x576: keep the aspect ratio at twice the size instead.
+                scale = 2 * max(target[0] / w, target[1] / h)
+                smaller = (round(w * scale), round(h * scale))
+                if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: continue
+                target = smaller
+            if img.mode in ("1", "P"): img = img.convert("RGB")  # PIL resizes these with NEAREST
+            images[i] = img.resize(target, getattr(image_processor, "resample", None))
         return images
 
     def _cast_pixel_values_dtype_inplace(self, batch, key='pixel_values'):

@@ -31,10 +31,12 @@ IMAGE_PROCESSORS = {
     "gemma4": ("gemma4.image_processing_gemma4", "Gemma4ImageProcessor", {}),
     "gemma3": ("siglip", "SiglipImageProcessor", dict(size = {"height": 896, "width": 896}, resample = 2)),
     "gemma3n": ("siglip", "SiglipImageProcessor", dict(size = {"height": 768, "width": 768}, resample = 2)),
+    "paligemma": ("siglip", "SiglipImageProcessor", dict(size = {"height": 448, "width": 448}, resample = 3)),
     "qwen2_5_vl": ("qwen2_vl", "Qwen2VLImageProcessor", {}),
     "qwen3_vl": ("qwen2_vl", "Qwen2VLImageProcessor", dict(patch_size = 16, size = {"shortest_edge": 65536, "longest_edge": 16777216})),
 }
-PATCH = {"gemma4": 16, "gemma3": 14, "gemma3n": 16, "qwen2_5_vl": 14, "qwen3_vl": 16}
+PATCH = {"gemma4": 16, "gemma3": 14, "gemma3n": 16, "paligemma": 14, "qwen2_5_vl": 14, "qwen3_vl": 16}
+SIDE = {"gemma3": 896, "paligemma": 448}
 
 
 class _Processor:
@@ -55,7 +57,7 @@ def _collator(family, **kwargs):
         cls = getattr(importlib.import_module(f"transformers.models.{module}"), name)
     except (ImportError, AttributeError):
         pytest.skip(f"this transformers has no {name}")
-    vision = SimpleNamespace(patch_size = PATCH[family], **({"image_size": 896} if family == "gemma3" else {}))
+    vision = SimpleNamespace(patch_size = PATCH[family], **({"image_size": SIDE[family]} if family in SIDE else {}))
     model = SimpleNamespace(
         config = SimpleNamespace(torch_dtype = "float32", model_type = family, vision_config = vision),
         get_input_embeddings = lambda: SimpleNamespace(weight = torch.zeros(1)),
@@ -90,8 +92,8 @@ def test_small_images_reach_the_processor_unchanged(family, size):
     assert seen.size == size and seen.tobytes() == image.tobytes()
 
 
-@pytest.mark.parametrize("family", ["gemma4", "gemma3", "gemma3n"])
-@pytest.mark.parametrize("size", [(640, 480), (800, 100), (1600, 900), (900, 1600), (4000, 3000)])
+@pytest.mark.parametrize("family", ["gemma4", "gemma3", "gemma3n", "paligemma"])
+@pytest.mark.parametrize("size", [(640, 480), (800, 100), (1600, 900), (900, 1600), (4000, 3000), (1482, 894), (3000, 1800), (4000, 300), (150, 6000)])
 def test_fixed_budget_models_train_on_the_pixels_inference_sees(family, size):
     collator, image = _collator(family), _image(*size)
     seen = _seen(collator, image)
@@ -100,8 +102,7 @@ def test_fixed_budget_models_train_on_the_pixels_inference_sees(family, size):
     assert got.shape == want.shape  # the same tokens, so the same memory
     assert all(torch.equal(torch.as_tensor(got_layout[k]), torch.as_tensor(want_layout[k])) for k in want_layout)
     assert float((got - want).norm() / (want - want.mean()).norm()) < 0.05
-    # A large photo is still shrunk before the batch is built, so a batch does not hold every photo at full size.
-    assert seen.size[0] * seen.size[1] <= max(size[0] * size[1] if size[0] * size[1] < 896 * 896 else 0, 896 * 896)
+    assert seen.size[0] * seen.size[1] <= 5 * 896 * 896  # a batch does not hold every photo at full size
 
 
 @pytest.mark.parametrize("family", ["qwen2_5_vl", "qwen3_vl"])
@@ -116,6 +117,21 @@ def test_an_explicit_size_wins():
     assert _seen(_collator("gemma4"), _image(640, 480), resized_height = 100, resized_width = 200).size == (200, 100)
     limited = _seen(_collator("gemma4"), _image(640, 480), max_pixels = 10000)
     assert limited.size[0] * limited.size[1] <= 10000
+
+
+@pytest.mark.parametrize("size", [(1, 1), (1, 40), (40, 3)])
+def test_tiny_images_do_not_look_like_channels(size):
+    collator, image = _collator("gemma3"), _image(*size)
+    seen = _seen(collator, image)
+    assert seen.size == (size[0] * 4, size[1] * 4)
+    assert _pixels(collator, seen)[0].shape == (1, 3, 896, 896)
+
+
+def test_palette_images_shrink_smoothly():
+    collator, image = _collator("gemma4"), _image(1600, 900).convert("P")
+    seen = collator._resize_images_inplace([image.copy()])[0]
+    want, got = _pixels(collator, image)[0], _pixels(collator, seen)[0]
+    assert float((got - want).norm() / (want - want.mean()).norm()) < 0.05
 
 
 def test_a_larger_token_budget_gets_the_whole_picture():
