@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A compiled class only calls `<Class>_forward`, where the layer loop is. The hook must still find the tower: its frozen
-patch embedding otherwise starves every checkpointed block, and LoRA on the vision part never trains (Gemma 4)."""
+"""A compiled class only calls `<Class>_forward`, where the layer loop is: the hook must still find the tower."""
 
 import functools
 
@@ -79,6 +78,10 @@ class DecoratedEncoder(_Encoder):
         return DecoratedEncoder_forward(self, inputs_embeds = inputs_embeds)
 
 
+class InheritingEncoder(PlainEncoder):
+    pass
+
+
 class _Tower(nn.Module):
     def __init__(self, encoder):
         super().__init__()
@@ -94,7 +97,6 @@ def _Tower_forward(self, pixel_values):
 
 
 class _Composite(nn.Module):
-    # The tower is reached through a helper, never as `self.vision_tower(` in forward.
     def __init__(self, encoder):
         super().__init__()
         self.vision_tower = _Tower(encoder)
@@ -107,10 +109,18 @@ class _Composite(nn.Module):
         return self.head(self.get_image_features(pixel_values))
 
 
-@pytest.mark.parametrize("encoder", [PlainEncoder, DecoratedEncoder])
-def test_every_block_of_a_compiled_tower_gets_a_gradient(encoder):
+def _device_map_hooks(model):
+    hooks = pytest.importorskip("accelerate.hooks")
+    for module in list(model.modules()):
+        hooks.add_hook_to_module(module, hooks.AlignDevicesHook(io_same_device = True))
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+@pytest.mark.parametrize("encoder", [PlainEncoder, DecoratedEncoder, InheritingEncoder])
+def test_every_block_of_a_compiled_tower_gets_a_gradient(encoder, dispatched):
     torch.manual_seed(0)
     model = _Composite(encoder)
+    if dispatched: _device_map_hooks(model)
     model.vision_tower.patch_embedder.weight.requires_grad_(False)
     requires_grad_for_gradient_checkpointing(model)
     model(torch.randn(2, 8)).sum().backward()
@@ -125,6 +135,6 @@ def test_a_frozen_compiled_tower_is_left_alone(encoder):
     requires_grad_for_gradient_checkpointing(model)
     seen = []
     model.vision_tower.encoder.layers[0].register_forward_pre_hook(lambda module, args: seen.append(args[0].requires_grad))
-    with pytest.warns(UserWarning):     # torch's notice that no input of the checkpoint needs a gradient
+    with pytest.warns(UserWarning):
         model(torch.randn(2, 8)).sum().backward()
     assert seen == [False]
