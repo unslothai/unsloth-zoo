@@ -108,6 +108,7 @@ def test_cpu_sdpa_keeps_kv_grouped_with_a_mask(monkeypatch):
     import transformers
     from transformers.integrations import sdpa_attention
     from unsloth_zoo.cpu import ops
+    monkeypatch.setenv("UNSLOTH_CPU_SDPA_REPEAT_KV", "0")
     original = sdpa_attention.use_gqa_in_sdpa
     # Another test may already have installed the patch (install_cpu_training_defaults): start from transformers' own.
     sdpa_attention.use_gqa_in_sdpa = getattr(original, "__wrapped__", original)
