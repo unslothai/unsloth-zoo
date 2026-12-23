@@ -487,14 +487,25 @@ def test_an_encoded_clip_cannot_open_other_files(monkeypatch):
         opened.append((source.read(), kwargs.get("container_options")))
         raise ValueError("not audio")
 
-    monkeypatch.setitem(sys.modules, "av", types.SimpleNamespace(open = refuse))
+    monkeypatch.setitem(sys.modules, "av", types.SimpleNamespace(open = refuse, formats_available = {"wav", "dash"}))
     with pytest.raises(DecisionRequestError, match = "could not be decoded"):
         decision._decode_audio(["data:audio/wav;base64,AAAA"])
-    assert opened == [(b"\0\0\0", {"protocol_whitelist": "none"})]
+    assert opened == [(b"\0\0\0", {"protocol_whitelist": "none", "format_whitelist": "wav"})]
 
 
-def test_a_playlist_clip_does_not_read_a_host_file(tmp_path, monkeypatch):
-    pytest.importorskip("av")
+@pytest.mark.parametrize(
+    "playlist",
+    [
+        "ffconcat version 1.0\nfile 'private.wav'\n",
+        # PyAV 12 to 14 read this one whatever the protocol whitelist says.
+        '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1S" '
+        'profiles="urn:mpeg:dash:profile:isoff-main:2011"><Period><AdaptationSet mimeType="audio/mp4">'
+        '<Representation id="0" bandwidth="1000"><BaseURL>private.m4a</BaseURL></Representation></AdaptationSet></Period></MPD>',
+    ],
+    ids = ["concat", "dash"],
+)
+def test_a_playlist_clip_does_not_read_a_host_file(tmp_path, monkeypatch, playlist):
+    av = pytest.importorskip("av")
     import base64
     import io
     import wave
@@ -506,6 +517,12 @@ def test_a_playlist_clip_does_not_read_a_host_file(tmp_path, monkeypatch):
         out.setframerate(16000)
         out.writeframes(b"\x10\x00" * 1600)
     (tmp_path / "private.wav").write_bytes(wav.getvalue())
+    with av.open(str(tmp_path / "private.m4a"), "w", format = "mp4") as out:
+        stream = out.add_stream("aac", rate = 16000)
+        for frame in av.open(io.BytesIO(wav.getvalue())).decode(audio = 0):
+            frame.pts = None
+            out.mux(stream.encode(frame))
+        out.mux(stream.encode(None))
     monkeypatch.chdir(tmp_path)
 
     def url(data):
@@ -513,7 +530,7 @@ def test_a_playlist_clip_does_not_read_a_host_file(tmp_path, monkeypatch):
 
     assert [clip.shape for clip in decision._decode_audio([url(wav.getvalue())])] == [(1600,)]
     with pytest.raises(DecisionRequestError):
-        decision._decode_audio([url(b"ffconcat version 1.0\nfile 'private.wav'\n")])
+        decision._decode_audio([url(playlist.encode())])
 
 
 def test_an_adapter_on_two_towers_of_the_same_layer_numbers_is_refused(tmp_path):
