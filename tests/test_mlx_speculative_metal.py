@@ -7263,8 +7263,7 @@ def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
     I.fused_drafter_ops(model)
     drafter = S.ContextDrafter(model, lm)
     drafter.attention_tree = drafter.sized_trees = True
-    budget = drafter.tree_budget = S.SizedTreeBudget({4: 0.070}, compare_chain=True)
-    budget._rates[0] = [S._Ema(2., budget.PROBE_SAMPLES), S._Ema(0.070, budget.PROBE_SAMPLES)]
+    drafter.tree_budget = S.SizedTreeBudget({4: 0.070}, compare_chain=True)
     sparse = drafter._draft = I._SparseDrafter(model, lm, model.draft_block, ())
     monkeypatch.setattr(sparse, "head_shape", lambda *args: (80, 64, mx.bfloat16))
 
@@ -7338,13 +7337,16 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             with patch.object(engine, "_round", return_value=[[]]):
                 S._warm_trees(engine, drafter, float)
             assert tuple(drafter.tree_budget.prior_work) == (5,)
+            assert drafter.tree_budget._plain_prior > 0
+            cache = prefill()
+            engine = S.SpeculativeEngine(lm, S.DraftController(max_depth=4), drafter)
+            engine.add(S.EngineRow(cache, tokens[0], [], hidden=mx.ones((1, 1, 128), model.fc.weight.dtype)))
             with patch.object(I, "_gated_prologue_verified", return_value=False):
                 assert not I.attention_tree_fits(lm, cache)
             with patch.object(engine, "_hidden", side_effect=ValueError("missing taps")), pytest.raises(ValueError, match="missing taps"):
                 verify(cache)
             assert [entry.offset for entry in cache] == [prefix, prefix]
             engine.controller.plan = lambda *a: S.RoundPlan("round", rows=(S.RowPlan("draft", 4),))
-            drafter.tree_budget.yields_to_controller = lambda *a: False
             row, ids = engine._rows[0], mx.arange(76, 80)
             def refuse(*args):
                 assert not row.draft.ready and row.draft.cache[0].offset == 1
@@ -7384,3 +7386,17 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
                 assert [entry.offset for entry in cache] == [prefix + len(path)] * 2
                 after = mx.array([[53, 23, 11]])
                 assert mx.allclose(lm(after, cache=cache).logits, lm(after, cache=replay_cache).logits, atol=tol, rtol=tol).item()
+        if split:
+            engine._cache, reference = prefill(), prefill()
+            linear = mx.array([[19, 7, 31, 62, 54, 11, 8, 21]])
+            path = mx.arange(8)
+            block = I.TreeBlock(path, mx.broadcast_to(path, (8, 8)), None, None)
+            with patch.object(engine, "_verify", wraps=engine._verify) as causal:
+                _, _, txn = engine._verify_tree(linear, block, lambda: 8)
+                causal.assert_called_once()
+            I.tree_commit(txn, engine._cache, [0, 1, 2])
+            mx.eval(lm(linear[:, :3], cache=reference).logits)
+            assert [entry.offset for entry in engine._cache] == [prefix + 3] * 2
+            follow = mx.array([[53, 23]])
+            assert mx.allclose(lm(follow, cache=engine._cache).logits,
+                               lm(follow, cache=reference).logits, atol=tol, rtol=tol).item()
