@@ -95,9 +95,48 @@ def test_qwen3_moe_expert_count(tmp_path):
     assert not changed and "num_experts" not in got
 
 
+_YARN = {"rope_type": "yarn", "factor": 8.0, "original_max_position_embeddings": 8192}
+
+
+@pytest.mark.parametrize("rope", [
+    {"full_attention": {"rope_theta": 5e5, **_YARN}, "sliding_attention": {"rope_type": "default", "rope_theta": 5e5}},
+    {"rope_theta": 5e5, **_YARN},
+])
+def test_olmo3(tmp_path, rope):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"model_type": "olmo3", "rope_parameters": rope}), encoding = "utf-8")
+    assert add_transformers_4_config_keys(path)
+    got = json.loads(path.read_text(encoding = "utf-8"))
+    assert got["rope_theta"] == 5e5 and got["rope_scaling"] == _YARN
+    # transformers 5.15 raises KeyError on flat rope_parameters beside rope_scaling.
+    assert got.get("rope_parameters") == (rope if "full_attention" in rope else None)
+
+
+def test_renamed_rope_keys(tmp_path):
+    rope = {"full_attention": {"rope_theta": 1.7e5}, "sliding_attention": {"rope_theta": 1.6e5}}
+    _, got = _add(tmp_path, {"model_type": "modernbert", "rope_parameters": rope})
+    assert got["global_rope_theta"] == 1.7e5 and got["local_rope_theta"] == 1.6e5
+    _, got = _add(tmp_path, {"model_type": "gpt_neox", "rope_parameters": {"rope_theta": 5e4, "partial_rotary_factor": 1.0}})
+    assert got["rotary_emb_base"] == 5e4 and got["rotary_pct"] == 1.0
+
+
+def test_phi3_scaling_transformers_4_rejects_is_not_written(tmp_path):
+    rope = {"rope_type": "linear", "factor": 2.0, "rope_theta": 1e4}
+    _, got = _add(tmp_path, {"model_type": "phi3", "rope_parameters": rope})
+    assert got["rope_theta"] == 1e4 and "rope_scaling" not in got
+
+
+def test_deeply_nested(tmp_path):
+    text = {"model_type": "qwen3_omni_moe_text", "num_local_experts": 4, "rope_parameters": {"rope_theta": 1e6, **_MROPE}}
+    _, got = _add(tmp_path, {"model_type": "a", "thinker_config": {"model_type": "b", "text_config": text}})
+    got = got["thinker_config"]["text_config"]
+    assert got["rope_theta"] == 1e6 and got["rope_scaling"] == _MROPE and got["num_experts"] == 4
+
+
 @pytest.mark.parametrize("config", [
     {"model_type": "llama", "rope_theta": 5e5, "rope_scaling": None},  # saved by transformers 4
     {"model_type": "gpt2"},
+    {"model_type": "qwen3_vl_vision", "rope_parameters": {"rope_type": "axial", "rope_theta": 1e4}},
     {"model_type": "x", "rope_parameters": {"full_attention": {"rope_theta": 1e6}}},
 ])
 def test_other_configs_are_left_alone(tmp_path, config):

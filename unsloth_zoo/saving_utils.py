@@ -4135,42 +4135,68 @@ def _remove_quantization_config(config_path: Path):
     pass
 pass
 
+_TRANSFORMERS_4_ROPE_TYPES = ("default", "linear", "dynamic", "yarn", "longrope", "llama3")
+# Saved by transformers 5 as `num_local_experts` only.
+_TRANSFORMERS_4_NUM_EXPERTS = (
+    "qwen3_moe", "qwen3_vl_moe_text", "qwen3_omni_moe_text", "qwen3_omni_moe_talker_text",
+)
+
+
+def _transformers_4_rope_keys(model_type, rope):
+    if not isinstance(rope, dict): return {}
+    new, local = {}, rope.get("sliding_attention")
+    local_theta = local.get("rope_theta") if isinstance(local, dict) else None
+    if model_type.startswith("modernbert"):
+        full = rope.get("full_attention")
+        return {"global_rope_theta": full.get("rope_theta") if isinstance(full, dict) else None,
+                "local_rope_theta": local_theta}
+    if model_type.startswith(("gemma3", "olmo3")):
+        # One set per attention type; transformers 4 never scales the sliding one.
+        if model_type.startswith("gemma3"): new["rope_local_base_freq"] = local_theta
+        rope = rope.get("full_attention", rope)
+    if not isinstance(rope, dict) or "rope_theta" not in rope: return new
+    rope_type = rope.get("rope_type") or rope.get("type") or "default"
+    if rope_type not in _TRANSFORMERS_4_ROPE_TYPES: return new
+    theta, partial = rope["rope_theta"], rope.get("partial_rotary_factor")
+    new.update(rope_theta = theta, partial_rotary_factor = partial)
+    if model_type.startswith("gpt_neox"): new.update(rotary_emb_base = theta, rotary_pct = partial)
+    scaling = {k: v for k, v in rope.items() if k not in ("rope_theta", "partial_rotary_factor")}
+    if model_type == "phi3":
+        # Its transformers 4 config accepts longrope with exactly these keys.
+        if rope_type == "longrope":
+            new["rope_scaling"] = {
+                "type": rope_type, "short_factor": rope.get("short_factor"), "long_factor": rope.get("long_factor"),
+            }
+    elif rope_type != "default" or set(scaling) - {"rope_type", "type"}:
+        new["rope_scaling"] = scaling
+    return new
+
+
 def add_transformers_4_config_keys(config_path):
-    """transformers 5 saves RoPE only as `rope_parameters` and Qwen3-MoE's expert count only as `num_local_experts`.
-    transformers 4 (and what runs on it) ignores both: a Llama or Qwen merge then loads with rope_theta = 10000 and
-    no RoPE scaling, silently. Write the released spellings beside them; transformers 5 reads the same values."""
+    """transformers 5 saves RoPE only as `rope_parameters`, which transformers 4 ignores: it then runs the model with
+    rope_theta = 10000 and no scaling, silently. Write the released spellings beside it, which 5.x reads the same."""
     config_path = Path(config_path)
     try:
         config = json.loads(config_path.read_text(encoding = "utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(config, dict): return False
-    added = {}
-    for holder in (config, *(v for v in config.values() if isinstance(v, dict) and "model_type" in v)):
-        new = {}
-        model_type = str(holder.get("model_type"))
-        rope = holder.get("rope_parameters")
-        if isinstance(rope, dict) and model_type.startswith("gemma3"):
-            # One set per attention type; the sliding one never scales.
-            local, rope = rope.get("sliding_attention"), rope.get("full_attention", rope)
-            if isinstance(local, dict): new["rope_local_base_freq"] = local.get("rope_theta")
-        if isinstance(rope, dict) and "rope_theta" in rope:
-            new["rope_theta"] = rope["rope_theta"]
-            new["partial_rotary_factor"] = rope.get("partial_rotary_factor")
-            scaling = {k: v for k, v in rope.items() if k not in ("rope_theta", "partial_rotary_factor")}
-            if scaling.get("rope_type", "default") != "default" or len(scaling) > 1:
-                if model_type == "phi3":
-                    # Its transformers 4 config accepts these three keys only.
-                    scaling = {"type": scaling["rope_type"], **{k: scaling[k] for k in ("short_factor", "long_factor") if k in scaling}}
-                new["rope_scaling"] = scaling
-        if model_type in ("qwen3_moe", "qwen3_vl_moe_text"):
-            new["num_experts"] = holder.get("num_local_experts")
+    changed, holders = False, [config]
+    while holders:
+        holder = holders.pop()
+        holders += [v for v in holder.values() if isinstance(v, dict) and "model_type" in v]
+        model_type, rope = str(holder.get("model_type")), holder.get("rope_parameters")
+        new = _transformers_4_rope_keys(model_type, rope)
+        if model_type in _TRANSFORMERS_4_NUM_EXPERTS: new["num_experts"] = holder.get("num_local_experts")
         new = {k: v for k, v in new.items() if v is not None and k not in holder}
+        if model_type == "olmo3" and "rope_theta" in new and "full_attention" not in rope:
+            # Flat as 5.0 to 5.5 save it, 5.15 drops the YaRN and crashes on rope_scaling beside it.
+            del holder["rope_parameters"]
         holder.update(new)
-        added.update(new)
-    if not added: return False
-    config_path.write_text(json.dumps(config, indent = 2, ensure_ascii = False) + "\n", encoding = "utf-8")
-    return True
+        changed = changed or bool(new)
+    if changed:
+        config_path.write_text(json.dumps(config, indent = 2, ensure_ascii = False) + "\n", encoding = "utf-8")
+    return changed
 pass
 
 
@@ -6676,6 +6702,7 @@ def merge_and_overwrite_lora(
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
         try:
             merged_model.save_pretrained(save_directory = save_directory)
+            add_transformers_4_config_keys(Path(save_directory) / "config.json")
             print(f"Unsloth: Merged 4bit model saved.")
         except Exception as e:
              raise RuntimeError(f"Failed to save merged 4-bit model: {e}")
@@ -6764,6 +6791,7 @@ def merge_and_overwrite_lora(
             trust_remote_code = False,
         )
         model_config.save_pretrained(save_directory)
+        add_transformers_4_config_keys(Path(save_directory) / "config.json")
         # Remove the quantization_config in the config.json file if it exists,
     # as we are exporting the model in 16-bit format.
 
