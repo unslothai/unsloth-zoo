@@ -43,6 +43,16 @@ STOCK_FIELDS = ("weight", "scales", "biases")
 _tiles = WeakValueDictionary()
 
 
+def holds_layouts(fn):
+    """Keep other threads from packing or restoring a projection until `fn` returns."""
+    @functools.wraps(fn)
+    def held(*args, **kwargs):
+        with conversion_lock:
+            return fn(*args, **kwargs)
+
+    return held
+
+
 def track_tile(tile):
     _tiles[id(tile)] = tile
 
@@ -164,6 +174,7 @@ def copy_projection(projection, memo, omit):
 
 
 def restore_model(model):
+    """Hold `conversion_lock` until the stock layouts are used: a warm-up on another thread may be packing `model`."""
     if has_tiles() and hasattr(model, "named_modules"):
         for _, module in model.named_modules():
             _restore(module)

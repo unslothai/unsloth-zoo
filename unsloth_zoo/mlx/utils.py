@@ -18942,18 +18942,20 @@ def _save_model_files(path, model, blocks=None):
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
+    from . import repack
+
     refuse_released_vision(model, "saving")
-    if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
+    with repack.conversion_lock:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
-    model.eval()
-    try:
-        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
-            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
-    finally:
-        if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
-            from .batch_rows import forget_ngram_tables
-            forget_ngram_tables(model, path)
-        mx.clear_cache()
+        model.eval()
+        try:
+            with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+        finally:
+            if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
+                from .batch_rows import forget_ngram_tables
+                forget_ngram_tables(model, path)
+            mx.clear_cache()
 
 
 def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
