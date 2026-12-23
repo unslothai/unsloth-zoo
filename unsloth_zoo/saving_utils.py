@@ -1408,6 +1408,7 @@ def _merge_and_overwrite_lora(
     source_path = None,
     fp8_shard_files = None,
     fp8_fp4_experts = False,
+    fp8_drop_kv_scales = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Merges LoRA and overwrites the safetensors file it was merged to (written from source_path when given)
@@ -1440,6 +1441,7 @@ def _merge_and_overwrite_lora(
             header_cache = fp8_header_cache,
             shard_files = fp8_shard_files,
             fp4_experts = fp8_fp4_experts,
+            drop_kv_scales = fp8_drop_kv_scales,
         )
     pass
 
@@ -3436,6 +3438,8 @@ def _nvfp4_bases(keys):
 pass
 
 _FP8_TABLE_SHARD = re.compile(r"^(.*)\.shard_\d+$")
+# compressed-tensors kv_cache_scheme buffers of an attention module: unused once the quantization config is gone, and unknown to the GGUF converter.
+_KV_CACHE_SCALE = re.compile(r"\.[qkv]_(?:scale|zero_point)$")
 
 def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = None):
     """`<table>.weight_scale` shared by `<table>.shard_<i>.weight` (Qwen3.8-Flash-Next-FP8 n-gram table); only a single value is broadcast."""
@@ -3680,7 +3684,7 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
     return removed
 pass
 
-def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False):
+def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False, drop_kv_scales = False):
     # All Unsloth Zoo code licensed under LGPLv3
     # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard.
     if header_cache is not None:
@@ -3750,6 +3754,8 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
             and (header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES or not key.endswith(".weight_scale"))
         }
         scale_keys_to_drop.update(nvfp4_companions)
+        if drop_kv_scales:
+            scale_keys_to_drop.update(k for k in safetensor_keys if _KV_CACHE_SCALE.search(k))
         def _dtype_anywhere(name):
             meta = header_metadata.get(name)
             if isinstance(meta, dict):
@@ -5217,7 +5223,9 @@ def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, 
                 tables.setdefault(m.group(1) + ".weight_scale", set()).add(k)
         for keys in headers.values():
             for key in keys:
-                weights = {w for w in _fp8_scale_key_weight_bases(key) if w in dtypes} | tables.get(key, set())
+                weights = {
+                    w for name in _fp8_scale_key_weight_bases(key) for w in (name, name + "_packed") if w in dtypes
+                } | tables.get(key, set())
                 if weights - set(keys):
                     rewrites_again = True
     needed = max(one_pass, growth + largest if rewrites_again else 0) + _REFRESH_DISK_MARGIN
@@ -5431,7 +5439,7 @@ def _export_index_atomically(source_path, destination, payload, mode_from = None
 pass
 
 
-# merged_16bit drops the quantization config: MXFP4 / INT packed weights are decoded to 16-bit, other packed formats refuse.
+# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded to 16-bit, other packed formats refuse.
 
 def _find_quantization_config(config):
     if not isinstance(config, dict):
@@ -5488,7 +5496,84 @@ def _compressed_packed_format(model_name, token = None, commit = None):
 pass
 
 
+def _inspect_compressed_nvfp4(model_name, token = None, commit = None):
+    """(why the merge cannot decode this NVFP4 checkpoint or None, weight args of its INT4 / INT8 groups)."""
+    quant = _compressed_tensors_quantization_config(model_name, token, commit) or {}
+    sparsity = quant.get("sparsity_config")
+    if isinstance(sparsity, dict) and str(sparsity.get("format") or "dense") != "dense":
+        return f"it is also sparsity-compressed ({sparsity.get('format')})", []
+    top = str(quant.get("format") or "")
+    found, int_schemes = False, []
+    for name, group in (quant.get("config_groups") or {}).items():
+        weights = group.get("weights") if isinstance(group, dict) else None
+        if not isinstance(weights, dict):
+            return f"group `{name}` has no weight quantization", []
+        if group.get("output_activations"):
+            return f"group `{name}` also quantizes output activations", []
+        layout = (str(weights.get("type") or "").lower(), weights.get("num_bits"))
+        # A group without its own format in a mixed checkpoint is recognised by its weights.
+        fmt = str(group.get("format") or ("" if top == "mixed-precision" else top))
+        if fmt == "pack-quantized" and not group.get("input_activations") and _int_pack_decodes(weights):
+            int_schemes.append(dict(weights))
+            continue
+        # Group ordering stores permuted columns beside a weight_g_idx.
+        in_place = str(weights.get("actorder") or "static").lower() in ("static", "weight")
+        if not in_place or weights.get("symmetric", True) is False:
+            return f"group `{name}` reorders its columns or uses zero points", []
+        if fmt == "nvfp4-pack-quantized" and layout == ("float", 4) and weights.get("group_size") in (None, 16):
+            found = True
+        elif not (
+            fmt in ("float-quantized", "naive-quantized", "mxfp8-quantized", "") and layout == ("float", 8)
+        ):
+            return f"group `{name}` is {fmt or 'unnamed'} {layout[0]} {layout[1]}-bit", []
+    return None if found else "it has no nvfp4-pack-quantized group", int_schemes
+pass
+
+
+def _compressed_nvfp4_disk_view(save_directory, filenames, int_plan = None):
+    """Keys and module shapes as the NVFP4 rewrite leaves them; a weight it cannot decode refuses here, before any shard changes."""
+    int_plan = int_plan or dict(bases = {}, logical = {})
+    keys, shapes = _compressed_int_disk_view(save_directory, filenames, int_plan)
+    headers = {}
+    for filename in filenames:
+        headers.update(_read_shard_header(os.path.join(save_directory, filename))[1])
+    dtype_of = lambda k: (headers.get(k) or {}).get("dtype")  # noqa: E731
+    shape_of = lambda k: tuple((headers.get(k) or {}).get("shape") or ())  # noqa: E731
+    for base in _nvfp4_bases(headers) - set(int_plan["bases"]):
+        packed, scale = base + _NVFP4_PACKED_SUFFIX, base + ".weight_scale"
+        shape = shape_of(packed)
+        if (
+            len(shape) < 2
+            or dtype_of(packed) != "U8"
+            or dtype_of(scale) != "F8_E4M3"
+            or shape_of(scale) != (*shape[:-1], shape[-1] * 2 // 16)
+            or base + ".weight_global_scale" not in headers
+            or base + ".weight_g_idx" in headers
+        ):
+            raise RuntimeError(
+                f"Unsloth: `{packed}` {dtype_of(packed)} {shape} with scale {dtype_of(scale)} {shape_of(scale)} is not "
+                "a complete NVFP4 weight, so the merged_16bit export cannot decode it. Nothing was merged."
+            )
+        for suffix in (_NVFP4_PACKED_SUFFIX, *_NVFP4_COMPANION_SUFFIXES):
+            keys.discard(base + suffix)
+        keys.add(base + ".weight")
+        if len(shape) == 2:
+            shapes[base] = (shape[0], shape[1] * 2)
+    return keys, shapes
+pass
+
+
 _INT_PACKED_SUFFIXES = ("weight_packed", "weight_scale", "weight_shape", "weight_zero_point", "weight_g_idx")
+
+
+def _int_pack_decodes(weights):
+    return (
+        str(weights.get("type") or "int") == "int"
+        and weights.get("num_bits") in (4, 8)
+        and str(weights.get("strategy") or "") in ("group", "channel")
+        and not weights.get("block_structure")
+    )
+pass
 
 
 def _compressed_int_pack_schemes(model_name, token = None, commit = None):
@@ -5512,12 +5597,7 @@ def _compressed_int_pack_schemes(model_name, token = None, commit = None):
         if group.get("input_activations") or group.get("output_activations"):
             raise refuse(f"group `{name}` also quantizes activations")
         strategy = str(weights.get("strategy") or "")
-        if (
-            str(weights.get("type") or "int") != "int"
-            or weights.get("num_bits") not in (4, 8)
-            or strategy not in ("group", "channel")
-            or weights.get("block_structure")
-        ):
+        if not _int_pack_decodes(weights):
             raise refuse(
                 f"group `{name}` is {weights.get('type')} {weights.get('num_bits')}-bit {strategy} "
                 "(only int 4 / 8-bit group or channel weights decode)"
@@ -5566,12 +5646,15 @@ def _read_tensors_by_shard(save_directory, locations, names):
 pass
 
 
-def _plan_compressed_int_rewrite(save_directory, filenames, schemes):
-    """All refusals happen here, before any shard is touched; companions in other shards are read up front."""
+def _plan_compressed_int_rewrite(save_directory, filenames, schemes, nvfp4_beside = False):
+    """All refusals happen here, before any shard is touched; companions in other shards are read up front.
+    `nvfp4_beside`: uint8 packs are NVFP4 weights, left to the FP8 rewrite."""
     locations, shapes, stored_shapes = {}, {}, {}
     for filename in filenames:
         with safe_open(os.path.join(save_directory, filename), framework = "pt", device = "cpu") as f:
             for key in f.keys():
+                if nvfp4_beside and key.endswith(_NVFP4_PACKED_SUFFIX) and f.get_slice(key).get_dtype() == "U8":
+                    continue
                 locations[key] = filename
                 if key.endswith(("_packed", ".weight_scale", ".weight_zero_point")):
                     shapes[key] = tuple(f.get_slice(key).get_shape())
@@ -6411,8 +6494,34 @@ def merge_and_overwrite_lora(
                 f"volume, or use `output_dtype = None` for a 16-bit merge."
             )
 
+    # Config reads at the shard commit: same files as the weights, and answered from the Hub cache.
+    _config_commit = None if is_local_path else _hub_revision
+    # Before anything is written: a refusal leaves the folder as it was, and an in-place export overwrites the source config.json.
+    _ct_packed_format = _compressed_packed_format(model_name, token, _config_commit) if save_method == "merged_16bit" else None
+    _ct_nvfp4_dequant, _ct_int_schemes = False, None
+    if _ct_packed_format is not None and _ct_packed_format not in ("mxfp4-pack-quantized", "pack-quantized"):
+        _refusal, _ct_int_schemes = _inspect_compressed_nvfp4(model_name, token, _config_commit)
+        if _refusal is not None:
+            raise RuntimeError(
+                f"Unsloth: `{model_name}` stores its weights compressed-tensors packed "
+                f"({_ct_packed_format}); a merged_16bit export of it is not supported, since {_refusal} "
+                "and the packed tensors would be written unmerged. Nothing was written. Save the adapter "
+                "with `model.save_pretrained(...)` instead."
+            )
+        # The FP8 rewrite decodes NVFP4 and the FP8 layers beside it, also when only text_config names the format.
+        _ct_nvfp4_dequant = True
+        base_model_is_quantized, quant_type = True, "fp8"
+    if upcast_to_float32 and (base_model_is_quantized or _ct_packed_format is not None):
+        raise RuntimeError(
+            f"Unsloth: a float32 merged export needs a 16-bit base checkpoint, but `{model_name}` "
+            f"is stored quantized ({quant_type or _ct_packed_format}). Nothing was merged. Use "
+            f"`output_dtype = None` for the default 16-bit merge."
+        )
+    if _ct_packed_format == "pack-quantized":
+        _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
+
     # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
-    _fp8_disk_quant = (
+    _fp8_disk_quant = _compressed_tensors_quantization_config(model_name, token, _config_commit) if _ct_nvfp4_dequant else (
         _fp8_quant_config_on_disk(model_name, token)
         if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" else {}
     )
@@ -6542,24 +6651,6 @@ def merge_and_overwrite_lora(
     pass
 
     # Default handle 16 bit merge and save/push
-    # Config reads at the shard commit: same files as the weights, and answered from the Hub cache.
-    _config_commit = None if is_local_path else _hub_revision
-    # Before Step 1: an in-place export overwrites the source config.json without its quantization config.
-    _ct_packed_format = _compressed_packed_format(model_name, token, _config_commit) if save_method == "merged_16bit" else None
-    if _ct_packed_format is not None and _ct_packed_format not in ("mxfp4-pack-quantized", "pack-quantized"):
-        raise RuntimeError(
-            f"Unsloth: `{model_name}` stores its weights compressed-tensors packed "
-            f"({_ct_packed_format}); a merged_16bit export of it is not supported, since the "
-            "packed tensors would be written unmerged. Nothing was written. Save the adapter "
-            "with `model.save_pretrained(...)` instead."
-        )
-    if upcast_to_float32 and (base_model_is_quantized or _ct_packed_format is not None):
-        raise RuntimeError(
-            f"Unsloth: a float32 merged export needs a 16-bit base checkpoint, but `{model_name}` "
-            f"is stored quantized ({quant_type or _ct_packed_format}). Nothing was merged. Use "
-            f"`output_dtype = None` for the default 16-bit merge."
-        )
-    _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit) if _ct_packed_format == "pack-quantized" else None
     _per_layer_rows = None
     # Step 1: Save base model config/architecture (no weights needed here)
     if save_method == "merged_16bit":
@@ -6939,6 +7030,7 @@ def merge_and_overwrite_lora(
     _merge_weight_block_size = None
     # DeepSeek-V4.1: expert_dtype "fp4" (int8-packed e2m1 experts), from the base config on disk or in memory.
     _merge_fp4_experts = str(_fp8_disk_quant.get("expert_dtype", None) or "").lower() == "fp4"
+    _drop_kv_scales = bool(_fp8_disk_quant.get("kv_cache_scheme"))
     if base_model_is_quantized and quant_type == "fp8":
         _qc = getattr(_merge_base_model.config, "quantization_config", None)
         _qc_get = (_qc.get if isinstance(_qc, dict) else (lambda k, d = None: getattr(_qc, k, d))) if _qc is not None else None
@@ -6980,14 +7072,19 @@ def merge_and_overwrite_lora(
 
     # Decoded per shard in the merge loop (low-disk upload still streams), folding in stack LoRAs.
     _mxfp4_rewrite = _int_rewrite = _disk_view = None
-    if _ct_int_schemes is not None:
-        _int_rewrite = _plan_compressed_int_rewrite(save_directory, final_safetensors_list, _ct_int_schemes)
+    if _ct_int_schemes:
+        _int_rewrite = _plan_compressed_int_rewrite(
+            save_directory, final_safetensors_list, _ct_int_schemes, nvfp4_beside = _ct_nvfp4_dequant,
+        )
         _disk_view = _compressed_int_disk_view(save_directory, final_safetensors_list, _int_rewrite)
     if _ct_mxfp4_dequant:
         _mxfp4_rewrite = _plan_compressed_mxfp4_rewrite(save_directory, final_safetensors_list, model)
         _disk_view = _compressed_mxfp4_disk_view(save_directory, final_safetensors_list, _mxfp4_rewrite)
         for _wrapper in _mxfp4_rewrite["wrappers"]:
             lora_weights.pop(_wrapper, None)
+
+    if _ct_nvfp4_dequant:
+        _disk_view = _compressed_nvfp4_disk_view(save_directory, final_safetensors_list, _int_rewrite)
 
     # Refuse a silently partial merge before any staged shard is mutated: the FP8 pre-rewrite
     # below dequantizes EVERY shard, so refusing after it rewrites the whole checkpoint first.
@@ -7012,6 +7109,12 @@ def merge_and_overwrite_lora(
             spools = base_model_is_quantized and quant_type == "mxfp4",
         )
 
+    if _ct_nvfp4_dequant and _int_rewrite is not None:
+        # INT layers beside NVFP4 (the per-layer embedding of unsloth/gemma-4-E2B-it-NVFP4) go first: the FP8 rewrite reads what is left.
+        for _fn in final_safetensors_list:
+            _rewrite_compressed_int_shard(save_directory, _fn, _int_rewrite, output_dtype)
+        _int_rewrite = None
+
     # FP8 MoE-expert LoRA + merged_16bit: the dense FP8 rewrite cannot fuse per-expert
     # adapters, so dequantize the whole model to 16bit first (dense rewrite with no LoRA +
     # cross-shard scale cleanup), then merge the expert adapters with the standard 16bit MoE
@@ -7030,6 +7133,7 @@ def merge_and_overwrite_lora(
                 header_cache = _prerewrite_header_cache,
                 shard_files = final_safetensors_list,
                 fp4_experts = _merge_fp4_experts,
+                drop_kv_scales = _drop_kv_scales,
             )
         _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _prerewrite_fp8_keys)
         # Model is now 16bit on disk; merge expert LoRA via the standard (non-quantized) path.
@@ -7125,6 +7229,7 @@ def merge_and_overwrite_lora(
             source_path = _deferred_sources.pop(filename, None),
             fp8_shard_files = final_safetensors_list,
             fp8_fp4_experts = _merge_fp4_experts,
+            fp8_drop_kv_scales = _drop_kv_scales,
         )
         n_saved_modules += merged_count
         safetensor_keys_seen.update(shard_keys)
@@ -9498,6 +9603,13 @@ pass
 
 def _fp8_block_size_of(quant):
     block = quant.get("weight_block_size")
+    if block is None:
+        # compressed-tensors names it per group; the loaded config object does not expose the groups.
+        for group in (quant.get("config_groups") or {}).values():
+            weights = group.get("weights") if isinstance(group, dict) else None
+            block = weights.get("block_structure") if isinstance(weights, dict) else None
+            if block:
+                break
     if isinstance(block, (list, tuple)) and len(block) == 2:
         try:
             return tuple(int(x) for x in block)
