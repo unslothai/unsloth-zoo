@@ -4478,6 +4478,19 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
             shutil.rmtree(imatrix_dir, ignore_errors = True)
 
 
+def _patched_converter(converter):
+    """llama.cpp's converter with Unsloth's patches, as the GPU and MLX exports run it."""
+    from unsloth_zoo import llama_cpp
+    if not os.path.isfile(converter):
+        return converter
+    folder = os.path.dirname(os.path.abspath(converter))
+    # As the MLX export: a converter tag or an incomplete install is left to the staged resolver.
+    pinned = os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip() or llama_cpp._converter_dir_is_incomplete(folder)
+    pin = contextlib.nullcontext() if pinned else llama_cpp.internal_scripts_dir_pin(folder)
+    with llama_cpp.use_local_gguf(os.path.join(folder, "gguf-py")), pin:
+        return llama_cpp._download_convert_hf_to_gguf()[0]
+
+
 def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
@@ -4491,6 +4504,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
         preserve_sentencepiece_tokenizer_assets(tokenizer, merged_directory, token = token,
                                                 base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     quantizer, converter = install_llama_cpp(print_output = False)
+    converter = _patched_converter(converter)
     base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
     direct = {"bf16", "f16", "q8_0", "f32"}
     # llama-quantize refuses to requantize from q8_0, so k-quants are made from a bf16 GGUF.

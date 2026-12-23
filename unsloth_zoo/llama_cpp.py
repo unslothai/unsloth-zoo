@@ -3941,6 +3941,222 @@ def _patch_checkpoint_hparams(content, layout = "package"):
 pass
 
 
+_SOURCE_TOKENIZER_MARKER = b"# UNSLOTH_SOURCE_TOKENIZER_APPLIED"
+# A model that was loaded from a GGUF and goes back to GGUF: the converter rebuilds the tokenizer from the saved folder,
+# where some of it is lost or guessed (sentencepiece scores, the pre-tokenizer name, token types, the space prefix).
+# Unsloth names the source file in UNSLOTH_GGUF_SOURCE_TOKENIZER; its fields win, tokens the user added or replaced stay.
+_SOURCE_TOKENIZER_BLOCK = b"""\
+# UNSLOTH_SOURCE_TOKENIZER_APPLIED
+def _unsloth_read_gguf_tokenizer(path):
+    import mmap, struct
+    formats = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    fields = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access = mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return fields
+        pos = 24
+        def text():
+            nonlocal pos
+            size = struct.unpack_from("<Q", data, pos)[0]
+            pos += 8 + size
+            return data[pos - size : pos]
+        def value(kind):
+            nonlocal pos
+            if kind == 8:
+                return text().decode("utf-8", "surrogateescape")
+            if kind == 9:
+                sub, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+                if sub in formats:
+                    layout = f"<{count}{formats[sub]}"
+                    pos += struct.calcsize(layout)
+                    return sub, list(struct.unpack_from(layout, data, pos - struct.calcsize(layout)))
+                return sub, [value(sub) for _ in range(count)]
+            layout = "<" + formats[kind]
+            pos += struct.calcsize(layout)
+            return struct.unpack_from(layout, data, pos - struct.calcsize(layout))[0]
+        for _ in range(struct.unpack_from("<Q", data, 16)[0]):
+            key = text().decode("utf-8")
+            kind = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            found = value(kind)
+            if key.startswith("tokenizer."):
+                fields[key] = (kind, *found) if kind == 9 else (kind, None, found)
+    return fields
+
+
+def _unsloth_merge_gguf_tokenizer(source, written, special = ()):
+    # Both: {key: (type, element type, value)}; special: ids the saved tokenizer marks. Returns the fields to write.
+    prefix = "tokenizer.ggml."
+    listed = lambda fields, key: fields[prefix + key][2] if prefix + key in fields else None
+    old, new = listed(source, "tokens"), listed(written, "tokens")
+    old_types, new_types = listed(source, "token_type"), listed(written, "token_type")
+    if not old or not new or len(new) < len(old) or not old_types or not new_types:
+        return None
+    plain = lambda token: token.replace("\\u2581", " ")
+    spelled = lambda token: token.encode("utf-8", "surrogateescape").decode("utf-8", "replace") \\
+        .replace("\\ufffd", "\\u00ef\\u00bf\\u00bd")
+    unreadable = lambda token: any(c == "\\ufffd" or "\\udc80" <= c <= "\\udcff" for c in token)
+    replaced = []
+    for index, (a, b) in enumerate(zip(old, new)):
+        # Runs of spaces have two spellings. A token that is not text is U+FFFD, raw bytes, or spelled byte by byte.
+        if a == b or plain(a) == plain(b) or unreadable(b) or spelled(a) == b:
+            continue
+        if new_types[index] == 5 and b == f"[PAD{index}]":
+            continue  # the rebuilt tokenizer has no token here and the converter filled the hole
+        if old_types[index] == 1:
+            return None  # an ordinary token differs: this is another tokenizer
+        replaced.append(index)
+    merged = {**written, **source}
+    tokens, types = old + new[len(old):], old_types + new_types[len(old):]
+    for index in replaced:
+        tokens[index], types[index] = new[index], new_types[index]
+    changed = {written[k][2] for k in written if k.endswith("_token_id") and k in source and source[k][2] != written[k][2]}
+    for index, (a, b) in enumerate(zip(old_types, new_types)):
+        # An existing token the user made special is control. From 4 to 3 can also be the converter's guess by name.
+        if b == 3 and (a == 1 or a == 4 and (index in changed or index in special)):
+            types[index] = 3
+    merged[prefix + "tokens"] = (*source[prefix + "tokens"][:2], tokens)
+    merged[prefix + "token_type"] = (*source[prefix + "token_type"][:2], types)
+    scores = listed(source, "scores")
+    if scores is not None and len(scores) == len(old):
+        merged[prefix + "scores"] = (*source[prefix + "scores"][:2], scores + [-1000.0] * (len(tokens) - len(old)))
+    for key in written:
+        # What the user can change after the load: the chat template and which tokens are special.
+        if "chat_template" in key or key.endswith("_token_id"):
+            merged[key] = written[key]
+    scheme = prefix + "metaspace.prepend_scheme"
+    if scheme not in source:
+        # Guessed from the rebuilt tokenizer: it would cut texts that start with a space unlike the source does.
+        merged.pop(scheme, None)
+    if listed(source, "model") != listed(written, "model") and listed(source, "merges") is None:
+        merged.pop(prefix + "merges", None)
+    return merged
+
+
+def _unsloth_source_tokenizer():
+    path = os.environ.get("UNSLOTH_GGUF_SOURCE_TOKENIZER")
+    source = {}
+    if path and os.path.isfile(path):
+        try:
+            source = _unsloth_read_gguf_tokenizer(path)
+        except Exception as error:
+            print(f"Unsloth: WARNING: the tokenizer of {path} could not be read ({error}).")
+    from conversion.base import TextModel
+    find = TextModel.get_vocab_base_pre
+    state = {}
+    def get_vocab_base_pre(self, tokenizer, *args, **kwargs):
+        import json, logging
+        try:
+            with open(os.path.join(str(self.dir_model), "tokenizer_config.json"), "r", encoding = "utf-8") as f:
+                saved = json.load(f).get("unsloth_gguf_pre")
+        except Exception:
+            saved = None
+        saved = saved if saved and isinstance(saved, str) else None
+        name = saved or source.get("tokenizer.ggml.pre", (None, None, None))[2]
+        if not name:
+            return find(self, tokenizer, *args, **kwargs)
+        # The guess first: some model classes check it. The name replaces it when the header is written.
+        state.update(saved = saved, error = None)
+        level = logging.root.manager.disable
+        logging.disable(max(level, logging.WARNING))
+        try:
+            return find(self, tokenizer, *args, **kwargs)
+        except NotImplementedError as error:
+            state["error"] = error
+            return name
+        finally:
+            logging.disable(level)
+    TextModel.get_vocab_base_pre = get_vocab_base_pre
+    models, init = [], TextModel.__init__
+    def __init__(self, *args, **kwargs):
+        models.append(self)
+        init(self, *args, **kwargs)
+    if source:
+        TextModel.__init__ = __init__
+    def special_ids():
+        import json
+        try:
+            with open(os.path.join(str(models[-1].dir_model), "tokenizer.json"), "r", encoding = "utf-8") as f:
+                return {token["id"] for token in json.load(f)["added_tokens"] if token.get("special")}
+        except Exception:
+            return set()
+    try:
+        from conversion.phi import Phi3MiniModel
+    except ImportError:
+        Phi3MiniModel = None
+    if Phi3MiniModel is not None:
+        # Phi-4-mini: the converter goes by the class name GPT2Tokenizer, which a tokenizer read from a GGUF lacks.
+        set_vocab = Phi3MiniModel.set_vocab
+        def phi_set_vocab(self):
+            import json
+            try:
+                with open(os.path.join(str(self.dir_model), "tokenizer.json"), "r", encoding = "utf-8") as f:
+                    decoder = json.load(f).get("decoder") or {}
+            except Exception:
+                decoder = {}
+            if decoder.get("type") == "ByteLevel" and not os.path.exists(os.path.join(str(self.dir_model), "tokenizer.model")):
+                return self._set_vocab_gpt2()
+            return set_vocab(self)
+        Phi3MiniModel.set_vocab = phi_set_vocab
+    write = gguf.GGUFWriter.write_header_to_file
+    def write_header_to_file(self, *args, **kwargs):
+        for fields in self.kv_data:
+            if "tokenizer.ggml.tokens" not in fields or not (source or state):
+                continue
+            pre = fields.get("tokenizer.ggml.pre")
+            if state.get("saved") and pre is not None:
+                pre.value = state["saved"]
+            if not source:
+                continue
+            text = lambda v: v.decode("utf-8", "surrogateescape") if isinstance(v, (bytes, bytearray)) else v
+            raw = lambda v: v.encode("utf-8", "surrogateescape") if isinstance(v, str) else v
+            written = {
+                k: (int(v.type), None if v.sub_type is None else int(v.sub_type),
+                    [text(x) for x in v.value] if isinstance(v.value, (list, tuple)) else v.value)
+                for k, v in fields.items() if k.startswith("tokenizer.")
+            }
+            try:
+                merged = _unsloth_merge_gguf_tokenizer(source, written, special_ids())
+            except Exception as error:
+                print(f"Unsloth: WARNING: the tokenizer of {path} was not taken over ({error}).")
+                merged = None
+            if merged is None:
+                if state.get("error") and not state["saved"]:
+                    raise state["error"]  # the source's name belongs to another tokenizer
+                continue
+            for key in written:
+                del fields[key]
+            kinds = gguf.GGUFValueType
+            for key, (kind, sub, value) in merged.items():
+                value = [raw(x) for x in value] if isinstance(value, list) else raw(value)
+                fields[key] = type_of(value, kinds(kind), None if sub is None else kinds(sub))
+            print(f"Unsloth: the tokenizer is written as in {path}.")
+        return write(self, *args, **kwargs)
+    from gguf.gguf_writer import GGUFValue as type_of
+    gguf.GGUFWriter.write_header_to_file = write_header_to_file
+
+
+try:
+    _unsloth_source_tokenizer()
+except (ImportError, AttributeError) as _error:
+    print(f"Unsloth: WARNING: this llama.cpp converter cannot take over the source GGUF's tokenizer ({_error}).")
+
+"""
+
+
+def _patch_source_tokenizer(content, layout = "package"):
+    """Insert _SOURCE_TOKENIZER_BLOCK before the entrypoint's `if __name__ == "__main__":`. Same statuses as
+    `_patch_checkpoint_hparams`."""
+    if layout != "package": return content, "not-package"
+    if _SOURCE_TOKENIZER_MARKER in content: return content, "already-applied"
+    match = _MAIN_GUARD_PATTERN.search(content)
+    if match is None: return content, "pattern-missing"
+    block = _SOURCE_TOKENIZER_BLOCK.replace(b"\n", _dominant_newline(content))
+    return content[:match.start()] + block + content[match.start():], "applied"
+pass
+
+
 def _patched_content_parses(content):
     """True iff the patched converter is still syntactically valid Python.
 
@@ -4913,6 +5129,12 @@ def _download_convert_hf_to_gguf_cached(
             logger.error(f"Unsloth: Error applying checkpoint hparams patch: {e}", exc_info=True)
             raise
         _patch_stages.append(("checkpoint hparams", patched_content))
+
+        # Patch 5: the tokenizer fields of the GGUF a finetuned model was loaded from.
+        patched_content, _source_tokenizer_status = _patch_source_tokenizer(patched_content, _layout)
+        if _source_tokenizer_status == "pattern-missing":
+            logger.warning("Unsloth: source tokenizer patch target `if __name__ == '__main__':` not found.")
+        _patch_stages.append(("source tokenizer", patched_content))
 
 
         # 4. Write Patched File
