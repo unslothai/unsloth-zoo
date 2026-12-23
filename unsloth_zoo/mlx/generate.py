@@ -2937,11 +2937,16 @@ def _overlapped_prefill(generate_step):
     submits = [index for index, node in enumerate(tree.body) if ast.unparse(node) == "mx.async_eval(y, logprobs)"]
     if len(submits) != 1 or not any(loops[0] in ast.walk(node) for node in tree.body[:submits[0]]):
         return None
+    submit = tree.body[submits[0]]
+    last = [node for node in ast.walk(tree) if isinstance(node, ast.Assign) and ast.unparse(node) == "input_ids = input_ids[:, -1:]"]
+    chunked = next((node for node in ast.walk(tree) if isinstance(node, ast.If) and loops[0] in ast.walk(node)), None)
+    holder = chunked and next((node for node in ast.walk(chunked) if last and isinstance(node, ast.If) and last[0] in node.body), None)
+    guard = holder and holder.test   # before the merge narrows it
     settle, release = statements.index(_CHUNK_SETTLE), statements.index("mx.clear_cache()")
     loops[0].body[settle] = ast.parse(f"(mx.eval if inputs_embeds.shape[1] > n_to_process + 1 else mx.async_eval)({_CHUNK_SETTLE[8:-1]})").body[0]
     loops[0].body[release] = ast.parse("if inputs_embeds.shape[1] > 1:\n    mx.clear_cache()\nelse:\n    _unsloth_release = True").body[0]
     # Released before this submit, the last chunk's in-flight buffers would return to the cache after the release.
-    tree.body.insert(submits[0] + 1, ast.parse("if _unsloth_release:\n    mx.clear_cache()").body[0])
+    tree.body.insert(tree.body.index(submit) + 1, ast.parse("if _unsloth_release:\n    mx.clear_cache()").body[0])
     start = int(ast.get_docstring(tree) is not None)
     for stmt in loops[0].body[:settle]:
         if (isinstance(stmt, ast.Assign) and isinstance(call := stmt.value, ast.Call)
@@ -2962,6 +2967,10 @@ def _overlapped_prefill(generate_step):
         tree.body.insert(start, ast.parse(
             f"from {__name__} import _can_merge_last_token as _unsloth_can_merge, _prefill_loop_continues as _unsloth_more, _prefill_final_step as _unsloth_final_step"
         ).body[0])
+    if holder is not None and len(last) == 1:   # sliced after the submit, the last token could not be read before the submitted chunk ends
+        last[0].value = ast.parse("_unsloth_last if input_ids.shape[1] else input_ids", mode = "eval").body   # an image can use the tokens up
+        read = ast.parse("_unsloth_last = mx.array(input_ids[:, -1:].tolist(), input_ids.dtype)").body
+        chunked.body[:0] = read if holder is chunked else [ast.If(guard, read, [])]
     tree.body.insert(start, ast.parse("_unsloth_release = False").body[0])
     return functools.wraps(generate_step)(stream(_function_from_ast(body, tree)))
 

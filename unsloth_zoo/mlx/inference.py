@@ -24508,14 +24508,15 @@ def _ple_host_hashed(base, module, tokens, input_ids, cache):
 def _ple_ahead_class(base):
     def __call__(self, input_ids, cache):
         if not (not self.training and isinstance(input_ids, mx.array) and input_ids.ndim == 2
-                and input_ids.shape[0] == 1 and input_ids.shape[1] >= _PLE_AHEAD_TOKENS
+                and input_ids.shape[0] == 1 and (input_ids.shape[1] >= _PLE_AHEAD_TOKENS
+                                                 or input_ids.shape[1] == 1 and _PLE_AHEAD_ROWS in vars(self))
                 and mx.issubdtype(input_ids.dtype, mx.integer)):
             return base.__call__(self, input_ids, cache)
         tokens = np.asarray(input_ids)[0].astype(np.int64)
         out = _ple_host_hashed(base, self, tokens, input_ids, cache)
         if out is None:
             out = base.__call__(self, input_ids, cache)
-        if prompts := vars(self).get(_PLE_AHEAD_PROMPTS):
+        if tokens.size >= _PLE_AHEAD_TOKENS and (prompts := vars(self).get(_PLE_AHEAD_PROMPTS)):
             _ple_read_ahead(self, prompts, tokens)
         return out
 

@@ -3249,6 +3249,16 @@ def test_disk_ple_read_ahead_reads_the_next_chunks_rows(qwen4, monkeypatch):
     assert inference._PLE_WINDOW_VERDICTS == {ArraysCache.update_window: True}
     assert [call.args[0].tolist() for call in prefetch.call_args_list] == [stock_rows(20, 40), stock_rows(40, 50), stock_rows(49, 50), stock_rows(20, 40)]
     assert [call.args[0].tolist() for call in prepared.call_args_list] == [stock_rows(20, 40), stock_rows(40, 50)]
+    stock, ours = ArraysCache(4), ArraysCache(4)
+    want = [ngram(mx.array([prompt[a:b]]), stock) for a, b in ((29, 49), (49, 50), (0, 1))]
+    prefetch.reset_mock(), prepared.reset_mock(), xors.clear()
+    with inference.disk_ple_read_ahead(model):
+        inference.note_prefill_prompt(model, prompt)
+        assert _bits(ngram(mx.array([prompt[29:49]]), ours), want[0])
+        inference._ple_ahead_pool().submit(lambda: None).result()
+        assert _bits(ngram(mx.array([prompt[49:50]]), ours), want[1]) and not xors
+        assert _bits(ngram(mx.array([prompt[:1]]), ours), want[2])
+        assert xors and [call.args[0].tolist() for call in prepared.call_args_list] == [stock_rows(49, 50)] and prefetch.call_count == 1
     monkeypatch.setattr(inference, "_ple_host_ids", lambda *args, host_ids = inference._ple_host_ids: host_ids(*args) + 1)
     monkeypatch.setattr(inference, "_PLE_HASH_VERDICTS", {})
     with inference.disk_ple_read_ahead(model):
@@ -5500,17 +5510,19 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
     [monkeypatch.setattr(ar, name, getattr(ar, name)) for name in ("run_speculative_rounds", "SpeculativePrefill", "_chunked_prefill_enabled")]
     monkeypatch.setattr(dispatch, "generate_step", ar.generate_step)
     install_speculative_seam()
-    calls = []
+    calls, built = [], []
 
     class Recorded:
         def __getattr__(self, name):
             value = getattr(mx, name)
+            if name == "array":
+                return lambda *args, **kw: built.append(len(calls) if isinstance(args[0], list) else None) or value(*args, **kw)
             return (lambda *args: calls.append(name) or value(*args)) if name in ("eval", "async_eval", "clear_cache") else value
 
     monkeypatch.setattr(ar, "mx", Recorded())
 
     def run(overlapped, step = 16):
-        calls.clear()
+        calls.clear(), built.clear()
         cache, marks, copies, hidden = make_prompt_cache(model.language_model), [], [], None
         # A checkpoint 1 token short of the last makes a 1-token chunk; one at the last reads lazy state.
         keep = lambda n, entries: marks.append(n) or copies.extend(mx.array(a) for _, a in tree_flatten([e.state for e in entries]))
@@ -5529,7 +5541,9 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
 
     chunks = -(-(len(ids[0]) - 2) // 16) + 1
     with patch.object(generate, "_int8_prefill", wraps=generate._int8_prefill) as checked:
-        stock, overlapped = run(False), run(True)
+        stock, early = run(False), built.count(0)
+        overlapped = run(True)
+        assert built.count(0) == early + 1   # the last token, on the host before anything is submitted
         assert not checked.called
         with patch.object(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default=True)):
             assert run(True)[0] == stock[0]
@@ -5545,10 +5559,17 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
         generate.install_overlapped_prefill()
         assert dispatch.generate_step is seam and generate._overlapped_prefill(seam) is None
         monkeypatch.setattr(dispatch, "generate_step", ar.generate_step)
-        unchunked = run(False, step = None)
+        unchunked, early = run(False, step = None), built.count(0)
         monkeypatch.setattr(dispatch, "generate_step", generate._overlapped_prefill(ar.generate_step))
-        assert run(True, step = None)[::2] == unchunked[::2]
+        assert run(True, step = None)[::2] == unchunked[::2] and built.count(0) == early   # no chunk, no early read
         assert generate._overlapped_prefill(functools.wraps(ar.generate_step)(lambda *args, **kwargs: None)) is None
+        # An image is one token and many embeddings, so its chunks can use the tokens up before the last step.
+        embed, call, sizes = model.get_input_embeddings, type(model.language_model).__call__, []
+        monkeypatch.setattr(model, "get_input_embeddings", lambda tokens, *args, **kw: embed(mx.repeat(tokens, 2, axis = 1), *args, **kw), raising = False)
+        monkeypatch.setattr(type(model.language_model), "__call__", lambda self, *args, **kw: sizes.append((args[0] if args else kw["inputs"]).shape[1]) or call(self, *args, **kw))
+        monkeypatch.setattr(dispatch, "generate_step", ar.generate_step)
+        stock = run(False)[0], sizes[:], sizes.clear()
+        assert (run(True)[0], sizes) == stock[:2] and 0 in sizes
 
 
 @pytest.mark.parametrize("companion", [None, "z-lab/Qwen3.5-4B-DFlash"])
