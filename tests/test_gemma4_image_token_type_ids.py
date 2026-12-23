@@ -13,7 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Gemma 4 with a bidirectional image mask (26B, 31B): images without mm_token_type_ids get the mask that the processor's marks give."""
 
 import pytest
 
@@ -75,7 +74,6 @@ def test_embeddings_with_images_are_not_marked_as_text(forward):
 
 
 def test_a_chunk_after_a_cache_is_not_marked(forward):
-    # Marks of the chunk alone would sit at the wrong positions and let text see the image after it.
     assert forward(False, input_ids = IDS, past_key_values = object(), pixel_values = torch.zeros(1)) is None
     assert forward(input_ids = IDS, past_key_values = object(), pixel_values = torch.zeros(1)).tolist() == [[0] * 7]
 
@@ -115,5 +113,5 @@ def test_an_image_step_without_marks_equals_the_step_with_them(monkeypatch):
     )
     marks = (ids == IMAGE).long()
     wanted = model(**batch, mm_token_type_ids = marks).logits
-    assert not torch.allclose(wanted, model(**batch, mm_token_type_ids = torch.zeros_like(ids)).logits)  # zeros are another mask
+    assert not torch.allclose(wanted, model(**batch, mm_token_type_ids = torch.zeros_like(ids)).logits)
     assert torch.equal(model(**batch).logits, wanted)

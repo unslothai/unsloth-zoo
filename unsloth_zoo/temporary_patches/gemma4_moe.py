@@ -109,7 +109,6 @@ def patch_gemma4_grpo_hidden_states():
         _cache = kwargs.pop("cache", None)
         if past_key_values is None:
             past_key_values = _cache
-        # 26B and 31B let the tokens of one image see each other through these marks (0 text, 1 image, 2 video).
         # Transformers reads them from the start of the sequence, so with a cache the marks of this chunk alone would be misplaced.
         _has_vision = past_key_values is None and (pixel_values is not None or pixel_values_videos is not None)
         if mm_token_type_ids is None and (self.training or _has_vision):
