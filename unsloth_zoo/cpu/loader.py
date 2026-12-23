@@ -37,7 +37,9 @@ from unsloth_zoo.utils import _is_out_of_memory
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
-from .runtime import available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, patch_bnb_cpu_dequant_4bit
+from .runtime import (
+    available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
+)
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
@@ -1240,6 +1242,36 @@ def _non_reentrant_checkpointing_on(model):
     return bool(funcs) and all(isinstance(getattr(f, "keywords", None), dict) and f.keywords.get("use_reentrant", True) is False for f in funcs)
 
 
+def _emulated_dtype(dtype):
+    """16-bit dtypes whose matmuls this CPU emulates."""
+    return (dtype == torch.bfloat16 and not cpu_bf16_supported()) or (dtype == torch.float16 and not cpu_fp16_supported())
+
+
+def _compute_4bit_model_in(model, dtype):
+    """Run a bitsandbytes 4-bit model in `dtype`. A pre-quantized checkpoint (-bnb-4bit) brings its own compute dtype,
+    bfloat16, and transformers 5 also leaves its unquantized weights in the stored dtype whatever dtype was asked for:
+    without native bf16 every matmul was then emulated (Qwen3-0.6B LoRA on an EPYC 7763: 405 s per step, 6.4 s
+    in float32). The packed weights are not touched. Emulated dtypes only, so a caller's float32 compute dtype on a bf16
+    CPU stays."""
+    if _emulated_dtype(dtype):  # UNSLOTH_CPU_BF16=1 / UNSLOTH_CPU_FP16=1 count as native
+        return 0
+    count = 0
+    for module in model.modules():
+        if type(module).__name__ != "Linear4bit" or not _emulated_dtype(getattr(module, "compute_dtype", None)):
+            continue
+        module.compute_dtype = dtype
+        state = getattr(module.weight, "quant_state", None)
+        if state is not None:
+            state.dtype = dtype  # the backward decodes the weight in this dtype
+        count += 1
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        # Not the packed weights: bnb_4bit_quant_storage = bfloat16 keeps their bytes in a 16-bit float tensor.
+        if tensor.dtype != dtype and _emulated_dtype(tensor.dtype) and type(tensor).__name__ != "Params4bit":
+            tensor.data = tensor.data.to(dtype)
+            count += 1
+    return count
+
+
 def _disable_bnb_cpu_weight_packing(model):
     """bitsandbytes (0.50) repacks a Linear4bit weight in place for its AVX512-BF16 kernel on the first
     eval forward without grad, and never unpacks it: backward through the packed weight is then wrong,
@@ -1409,19 +1441,6 @@ class FastCPUModel:
         # The config the model load reads: an explicit config= decides, else the checkpoint's (in its subfolder).
         probe_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
         requested_dtype = None
-        if dtype == torch.bfloat16 and not cpu_bf16_supported():
-            # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
-            # finetuning stays bf16: float32 would double its weights and AdamW states.
-            if not full_finetuning and _fp32_model_fits(
-                    model_name, token, revision, trust_remote_code, kwargs.get("resize_model_vocab"),
-                    **{k: v for k, v in kwargs.items() if k not in ("resize_model_vocab", "on_model_resolved")}):
-                dtype, requested_dtype = torch.float32, torch.bfloat16
-                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16), so training computes in "
-                       "float32 (emulated bfloat16 is many times slower); merged saves stay bfloat16. "
-                       "UNSLOTH_CPU_BF16=1 keeps bfloat16.")
-            else:
-                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16); bfloat16 will be emulated and "
-                       "many times slower than float32 (dtype = None picks float32 here).")
         if use_4bit:
             # A checkpoint quantized with another method (fp8, compressed-tensors, mxfp4) keeps its own config, as
             # on GPU: transformers refuses a BitsAndBytesConfig on top of it.
@@ -1432,6 +1451,20 @@ class FastCPUModel:
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
                 use_4bit, skipped_4bit = False, f"prequantized_{quant_method}"
+        if dtype == torch.bfloat16 and not cpu_bf16_supported():
+            # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
+            # finetuning stays bf16: float32 would double its weights and AdamW states. 4-bit weights stay packed either
+            # way (only the embeddings, norms and head widen), so they need no fit check.
+            if use_4bit and cpu_bnb_4bit_supported() or not full_finetuning and _fp32_model_fits(
+                    model_name, token, revision, trust_remote_code, kwargs.get("resize_model_vocab"),
+                    **{k: v for k, v in kwargs.items() if k not in ("resize_model_vocab", "on_model_resolved")}):
+                dtype, requested_dtype = torch.float32, torch.bfloat16
+                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16), so training computes in "
+                       "float32 (emulated bfloat16 is many times slower); merged saves stay bfloat16. "
+                       "UNSLOTH_CPU_BF16=1 keeps bfloat16.")
+            else:
+                _print("this CPU has no native bfloat16 (AMX / AVX512-BF16 / Arm BF16); bfloat16 will be emulated and "
+                       "many times slower than float32 (dtype = None picks float32 here).")
         if user_quantization and not use_4bit:
             # A caller's BitsAndBytesConfig skips the probe below; still fix the CPU dequant it will use.
             patch_bnb_cpu_dequant_4bit()
@@ -1610,6 +1643,10 @@ class FastCPUModel:
             if dtype == torch.float16 and not use_4bit:
                 dtype = _resolve_dtype(torch.float16)
                 model = model.to(dtype)
+            elif use_4bit and _emulated_dtype(dtype):
+                dtype = _resolve_dtype(None)
+        if use_4bit:
+            _compute_4bit_model_in(model, dtype)
         if full_finetuning:
             _print_full_finetuning_precision(dtype, master_choice, master_fit)
         max_seq_length = _clamp_to_learned_positions(model, max_seq_length)
