@@ -934,7 +934,10 @@ def patch_model_and_tokenizer(
         model.resize_token_embeddings(len(tokenizer))
 
     # Check for tied weights as well
-    is_tied = (old_input_embedding.data_ptr() == old_output_embedding.data_ptr()) \
+    # Not by address alone: torchao tensors (an int8-int4 QAT export) all report 0, and an untied quantized head
+    # would be replaced by the embedding.
+    is_tied = (old_input_embedding is old_output_embedding) \
+        or (old_input_embedding.data_ptr() == old_output_embedding.data_ptr() != 0) \
         or (model.config.tie_word_embeddings)
 
     # Check pad token's id -> we need to expand the embedding
