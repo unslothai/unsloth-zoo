@@ -1199,7 +1199,7 @@ def _omlx_inkling2_weights(weights, model):
     return out
 
 
-# omlx's names inside a Mistral 5 layer to mlx-vlm's, by first matching prefix.
+# omlx's names in a layer to mlx-vlm's; the first matching prefix wins.
 _OMLX_MISTRAL5_LAYER = (
     ("input_layernorm.", "attention_norm."),
     ("post_attention_layernorm.", "ffn_norm."),
@@ -1225,7 +1225,7 @@ _OMLX_MISTRAL5_TOP = (
     ("language_model.mtp.norm_e.", "language_model.mtp.pre_fc_norm_embedding."),
     ("language_model.mtp.norm_h.", "language_model.mtp.pre_fc_norm_hidden."),
 )
-# The projections omlx stacks by output row, in its row order.
+# Parts of each stacked projection, in the row order omlx stacks them.
 _OMLX_MISTRAL5_FUSED = {
     "wqkv_gate": ("qkv", "wo_gate"),
     "w_decay_beta": ("w_decay", "w_beta"),
@@ -1234,7 +1234,6 @@ _OMLX_MISTRAL5_FUSED = {
 
 
 def _omlx_mistral5_name(name):
-    """mlx-vlm's name for a tensor or module path of a Mistral 5 oQ quant."""
     layer = re.match(r"language_model\.(?:model|mtp)\.layers\.\d+\.", name)
     prefix = layer.group() if layer else ""
     rest = name[len(prefix) :]
@@ -1245,8 +1244,7 @@ def _omlx_mistral5_name(name):
 
 
 def _omlx_mistral5_config(config_data):
-    """mlx-vlm's ``mistral5`` config from omlx's ``mistral_large5``; None for any other checkpoint, and for a
-    text-only quant, since mlx-vlm's model always has its vision tower."""
+    """mlx-vlm's ``mistral5`` config from omlx's ``mistral_large5``; None for other checkpoints and text-only quants (mlx-vlm's model always has a vision tower)."""
     if config_data.get("model_type") != "mistral_large5" or not config_data.get("vision_config"):
         return None
     text = config_data["text_config"]
@@ -1263,7 +1261,7 @@ def _omlx_mistral5_config(config_data):
                 "conv_kernel_size": text["linear_conv_kernel_dim"], "num_householder": text["linear_num_householder"],
                 "decay": {"lower_bound": text["linear_decay_lower_bound"]},
             },
-            # omlx drops the release's FP8 rounding of index and attention keys, which every Mistral 5 release sets.
+            # omlx drops the FP8 rounding of index and attention keys that every release sets.
             "dsa": {
                 "topk": text["index_topk"], "n_heads": text["index_n_heads"], "head_dim": text["index_head_dim"],
                 "norm_eps": text["indexer_norm_eps"], "fp8_indexer": True, "fp8_kv_cache": True,
@@ -1288,7 +1286,7 @@ def _omlx_mistral5_config(config_data):
             config[field] = renamed = {}
             for path, spec in config_data[field].items():
                 if ".switch_mlp." in path:
-                    continue  # mlx-vlm builds the routed experts packed, so nn.quantize must not be given them
+                    continue  # mlx-vlm builds routed experts packed; nn.quantize must not get them
                 parent, _, module = _omlx_mistral5_name(path).rpartition(".")
                 for part in _OMLX_MISTRAL5_FUSED.get(module, (module,)):
                     renamed[f"{parent}.{part}" if parent else part] = spec
@@ -1302,7 +1300,7 @@ def _omlx_mistral5_weights(weights, model):
 
 
 def _split_omlx_mistral5(weights, text):
-    """A Mistral 5 oQ quant's tensors under mlx-vlm's names; quantized rows split without requantizing."""
+    """mlx-vlm's names for a Mistral 5 oQ quant; quantized rows are split, not requantized."""
     gdp, dim, out, fused = text["gdp"], text["head_dim"], {}, {}
     heads, value = gdp["n_v_heads"], gdp["n_v_heads"] * gdp["v_head_dim"]
     sizes = {
@@ -1683,7 +1681,6 @@ def _mlx_vlm_config_override_data(config_data):
 
 
 def _mistral5_params_config(path):
-    """The config mlx-vlm reads from the ``params.json`` of a Mistral 5 release, which ships no ``config.json``; else {}."""
     params = _read_json_file(os.path.join(str(path), "params.json"))
     if os.path.exists(os.path.join(str(path), "config.json")) or not (params.get("gdp") and params.get("vision_encoder")):
         return {}
@@ -2271,7 +2268,7 @@ def _download_missing_index_shards(model_name, local_path, revision, download):
     """Fetch index-mapped shards mlx-lm's `model*.safetensors` default skipped; mlx-vlm drops absent ones."""
     if os.path.isdir(model_name):
         return local_path
-    stem = "consolidated" if _mistral5_params_config(local_path) else "model"  # as Mistral names its releases' shards
+    stem = "consolidated" if _mistral5_params_config(local_path) else "model"
     try:
         with open(os.path.join(local_path, f"{stem}.safetensors.index.json")) as file:
             weight_map = json.load(file).get("weight_map") or {}
@@ -4886,7 +4883,6 @@ def _keep_mistral5_router_biases(model_type) -> None:
 
 
 def _ensure_mistral5_gradients(model_type) -> None:
-    """Gradients for the Mistral 5 functions mlx-vlm evaluates without any; their values stay mlx-vlm's."""
     if model_type != "mistral5":
         return
     try:
@@ -4902,7 +4898,7 @@ def _ensure_mistral5_gradients(model_type) -> None:
 
     def round_fp8(x, group_size=32, scale=None):
         rounded = mx.custom_function(lambda x: stock_round(x, group_size, scale))
-        rounded.vjp(lambda x, cotangent, _output: cotangent)  # straight-through
+        rounded.vjp(lambda x, cotangent, _output: cotangent)
         return rounded(x)
 
     @mx.custom_function
@@ -4921,7 +4917,7 @@ def _ensure_mistral5_gradients(model_type) -> None:
     @reduced.vjp
     def reduced_vjp(primals, cotangent, _output):
         values, weights, order = primals
-        # float32 values take mlx-vlm's own differentiable path instead of its bfloat16 kernel.
+        # float32 takes mlx-vlm's differentiable path, not its bfloat16 kernel.
         _, (values_grad, weights_grad) = mx.vjp(
             lambda v, w: stock_reduce(v, w, order), [values.astype(mx.float32), weights], [cotangent.astype(mx.float32)])
         return values_grad.astype(values.dtype), weights_grad, mx.zeros_like(order)
@@ -4929,7 +4925,6 @@ def _ensure_mistral5_gradients(model_type) -> None:
     def reduce_experts(values, weights, order=None):
         return reduced(values, weights, mx.arange(weights.size, dtype=mx.uint32) if order is None else order)
 
-    # Calls of up to 8 tokens run this kernel instead of the tiled update.
     @mx.custom_function
     def kernel(*inputs):
         return stock_kernel(*inputs)

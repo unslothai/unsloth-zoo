@@ -2493,7 +2493,7 @@ def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_byte
     layers = config.get("num_hidden_layers", 0)
     types = config.get("layer_types")
     pattern = config.get("hybrid_layer_pattern")
-    if not types and isinstance(pattern, str):  # Mistral 5: one mixer a layer, M linear and * full (MiMo's is a list)
+    if not types and isinstance(pattern, str):  # Mistral 5: M is linear, * is full; MiMo's pattern is a list.
         types = ["linear_attention" if mixer == "M" else "full_attention" for mixer in re.findall(r"[M*]", pattern)]
     if not types:
         interval = config.get("full_attention_interval")
@@ -2505,7 +2505,7 @@ def context_bytes(model_dir, tokens, prefill_step = PREFILL_STEPS[0], dtype_byte
     window = config.get("sliding_window") or tokens
     held = sum(tokens if kind == "full_attention" else min(tokens, window) for kind in types if "attention" in kind and kind != "linear_attention")
     index_dim = 0
-    if isinstance(pattern, str):  # Mistral 5 caches its sparse attention's index keys beside the attention keys
+    if isinstance(pattern, str):  # Mistral 5 also caches its sparse attention's index keys.
         index_dim = config.get("index_head_dim") or config["dsa"]["head_dim"]
     return 2 * (2 * heads * head_dim + index_dim) * dtype_bytes * held + 4 * prefill_step * config.get("vocab_size", 0) + _TRANSIENT_RESERVE
 
