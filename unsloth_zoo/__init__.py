@@ -21,13 +21,15 @@ from __future__ import annotations
 __version__ = "2026.12.12"
 
 import os
+import multiprocessing
 import platform
 import sys
 import warnings
 import re
-# Stop the tokenizers fork warning. Windows never forks: there the tokenizers keep their threads, since Dataset.map()
-# has no worker processes and would tokenize on one core. Elsewhere dataset_utils._tokenizer_threads lends them to a map.
+# Stop the tokenizers fork warning; Windows never forks and keeps the threads. Used by dataset_utils._tokenizer_threads.
 _TOKENIZER_THREADS_OFF = sys.platform != "win32" and "TOKENIZERS_PARALLELISM" not in os.environ
+# Threads are lent only in this process: a forked child inherits a dead thread pool and would hang on it.
+_TOKENIZER_THREADS_PID = os.getpid() if multiprocessing.parent_process() is None else None
 if _TOKENIZER_THREADS_OFF:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 

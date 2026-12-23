@@ -57,6 +57,7 @@ def tokenizer(monkeypatch):
     else:
         monkeypatch.setenv(ENV, "false")
     monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_OFF", not WINDOWS, raising = False)
+    monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_PID", os.getpid(), raising = False)
     monkeypatch.setenv(NUM_PROC_ENV_VAR, "0")
     return tok
 
@@ -86,7 +87,7 @@ def test_a_map_without_workers_uses_the_tokenizer_threads(tokenizer, kind, monke
     ids = _prepare(tokenizer, kind)
     assert len(ids) == 64 and _Seen.log
     # The last call is the map's; the ones before it only look at single rows.
-    assert _Seen.log[-1] == (None if WINDOWS else "true"), _Seen.log
+    assert _Seen.log[-1] is None, _Seen.log
     assert os.environ.get(ENV) == before
     monkeypatch.setenv(ENV, "false")
     monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_OFF", False, raising = False)
@@ -99,7 +100,7 @@ def test_threads_are_off_again_after_an_error_and_with_workers(tokenizer, monkey
     monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_OFF", True, raising = False)
     with pytest.raises(ValueError):
         with dataset_utils._tokenizer_threads(None):
-            assert os.environ[ENV] == "true"
+            assert ENV not in os.environ
             raise ValueError
     assert os.environ[ENV] == "false"
     with dataset_utils._tokenizer_threads(2):
@@ -129,22 +130,42 @@ def test_an_earlier_map_with_workers_does_not_leave_the_threads_off(tokenizer, m
         assert not real()
 
 
-def _child(queue, tokenizer):
-    queue.put(len(tokenizer([" ".join(WORDS)] * 256)["input_ids"]))
+def _encode(tokenizer):
+    return len(tokenizer([" ".join(WORDS)] * 256)["input_ids"])
+
+
+def _prepare_text(tokenizer):
+    return len(_prepare(tokenizer, "text"))
+
+
+def _put(queue, work, tokenizer):
+    queue.put(work(tokenizer))
+
+
+def _in_fork(work, tokenizer):
+    context = multiprocessing.get_context("fork")
+    queue = context.Queue()
+    child = context.Process(target = _put, args = (queue, work, tokenizer), daemon = True)
+    child.start()
+    try:
+        return queue.get(timeout = 60)
+    finally:
+        child.kill()
 
 
 @pytest.mark.skipif(WINDOWS, reason = "Windows has no fork")
-def test_a_process_forked_after_the_map_still_tokenizes(tokenizer):
-    # A DataLoader worker or a later map(num_proc): the thread pool of the parent does not exist there.
-    _prepare(tokenizer, "text")
-    context = multiprocessing.get_context("fork")
-    queue = context.Queue()
-    child = context.Process(target = _child, args = (queue, tokenizer), daemon = True)
-    child.start()
-    try:
-        assert queue.get(timeout = 60) == 256
-    finally:
-        child.kill()
+@pytest.mark.parametrize("during", [False, True])
+@pytest.mark.parametrize("work, rows", [(_encode, 256), (_prepare_text, 64)])
+def test_a_forked_process_never_waits_for_the_parents_threads(tokenizer, work, rows, during):
+    # DataLoader workers, a launcher that prepares the dataset again, or another thread forking during the map.
+    if during:
+        with dataset_utils._tokenizer_threads(None):
+            _encode(tokenizer)
+            assert _in_fork(work, tokenizer) == rows
+    else:
+        _prepare(tokenizer, "text")
+        assert _in_fork(work, tokenizer) == rows
+    assert os.environ[ENV] == "false"
 
 
 @pytest.mark.parametrize("given, want", [(None, None if WINDOWS else "false"), ("true", "true"), ("false", "false")])

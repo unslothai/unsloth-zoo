@@ -4108,21 +4108,24 @@ def _sweep_stale_map_dirs(parent):
 
 @_contextlib.contextmanager
 def _tokenizer_threads(num_proc):
-    """A tokenizing map() without worker processes (`num_proc` None) runs on the tokenizers library's own threads, not
-    on one core. Only where unsloth_zoo itself turned them off at import; off again afterwards, so a process forked
-    later (DataLoader workers) never waits for threads it does not have."""
+    """Lend a tokenizing map() without worker processes (`num_proc` None) the tokenizer's own threads, if unsloth_zoo
+    turned them off at import."""
     import os, sys
 
-    ours = getattr(sys.modules.get("unsloth_zoo"), "_TOKENIZER_THREADS_OFF", False)
-    value = os.environ.get("TOKENIZERS_PARALLELISM")
-    if num_proc is None and value is None:
-        # datasets' map(num_proc) leaves "false" in the process environment that the tokenizers read, though
-        # os.environ no longer shows it.
-        os.unsetenv("TOKENIZERS_PARALLELISM")
-    if num_proc is not None or not ours or value != "false":
+    zoo = sys.modules.get("unsloth_zoo")
+    forked = sys.platform != "win32" and getattr(zoo, "_TOKENIZER_THREADS_PID", None) != os.getpid()
+    if num_proc is not None or forked:
         yield
         return
-    os.environ["TOKENIZERS_PARALLELISM"] = "true"
+    value = os.environ.get("TOKENIZERS_PARALLELISM")
+    if value is None:
+        # datasets' map(num_proc) leaves "false" in the process environment, unseen by os.environ.
+        os.unsetenv("TOKENIZERS_PARALLELISM")
+    if value != "false" or not getattr(zoo, "_TOKENIZER_THREADS_OFF", False):
+        yield
+        return
+    # Unset, not "true": only then do the tokenizers turn themselves off in a process another thread forks meanwhile.
+    del os.environ["TOKENIZERS_PARALLELISM"]
     try:
         yield
     finally:
