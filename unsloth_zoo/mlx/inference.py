@@ -3047,7 +3047,7 @@ def _qwen4_hc_up_mix_kernel():
 def _qwen4_hc_up_mix_ok(up, down, x, streams, group, dtype):
     width, rows = streams * group, _qwen4_rows(x)
     if not (streams == 4 and group % 16 == 0 and x.ndim == 3 and x.shape[1] == rows
-            and _qwen4_hc_quant_ok(up, dtype) and _qwen4_hc_quant_ok(down, dtype) and down.weight.ndim == 2):
+            and _qwen4_hc_quant_ok(up, dtype, rows) and _qwen4_hc_quant_ok(down, dtype, rows) and down.weight.ndim == 2):
         return None
     K, gs = down.weight.shape[0], up.group_size
     if (up.weight.dtype != mx.uint32 or up.weight.shape != (width, K * up.bits // 32) or up.scales.shape != (width, K // gs)
@@ -3364,8 +3364,9 @@ def _qwen4_hc_write(x, branch, gate):
     )[0]
 
 
-def _qwen4_hc_quant_ok(linear, dtype):
-    call = type(linear).__call__
+def _qwen4_hc_quant_ok(linear, dtype, rows = 0):
+    # Fast Verify's lane wrapper passes longer calls to the class it wraps.
+    call = (rows > matmul.LANE_QMM_MAX_ROWS and vars(type(linear)).get("_unsloth_lane_native") or type(linear)).__call__
     return (isinstance(linear, nn.QuantizedLinear)
             and (call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS)
             and linear.mode == "affine" and linear.group_size in (32, 64, 128) and linear.bits in (2, 3, 4, 5, 6, 8)
@@ -3467,7 +3468,7 @@ def _qwen4_hc_read(module, x, native, pending = None):
     dtype = x.dtype
     inj_ok = (norm.weight.dtype == dtype and streams <= 8 and streams * group > 128
               and _qwen4_hc_norm_inject_kernels() is not None
-              and (not combine or (_qwen4_hc_quant_ok(inject, dtype) and inject.weight.shape[0] == streams
+              and (not combine or (_qwen4_hc_quant_ok(inject, dtype, rows) and inject.weight.shape[0] == streams
                                    and group % inject.group_size == 0)))
     if pending is not None:
         branch, gate = pending

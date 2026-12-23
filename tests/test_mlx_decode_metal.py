@@ -1996,6 +1996,8 @@ def test_qwen4_hc_up_mix_admits_only_calls_mlx_runs_unsplit_and_stock(monkeypatc
     assert ok(rows(65, batch = 65)) is None and ok(rows(130, batch = 65)) is None
     if spec is None:
         return
+    up.__class__ = down.__class__ = decode._lane_module_class(nn.QuantizedLinear)   # as Fast Verify leaves them
+    assert ok(rows(2048)) == spec
     monkeypatch.setattr(up, "_unsloth_nax_int8_prefill_rows", 1, raising = False)
     assert decode.prefill_route(up, 2048) == "int8" and ok(rows(2048)) is None
     monkeypatch.delattr(up, "_unsloth_nax_int8_prefill_rows")
