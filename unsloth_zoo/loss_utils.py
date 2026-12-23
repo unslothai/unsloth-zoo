@@ -373,6 +373,7 @@ from transformers.training_args import ParallelMode
 
 mark_static  = torch._dynamo.mark_static
 mark_dynamic = torch._dynamo.mark_dynamic
+maybe_mark_dynamic = torch._dynamo.maybe_mark_dynamic
 
 
 def _normalize_packed_seq_lengths(seq_lengths):
@@ -669,6 +670,13 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
                     token_type_ids = x["token_type_ids"]
                     mark_static (token_type_ids, 0)
                     mark_dynamic(token_type_ids, 1)
+                if input_ids is not None and not unshifted and input_ids.ndim == 2:
+                    # torch_compile = True traces these beside input_ids: one left static pins the length that
+                    # input_ids declares dynamic, which Dynamo raises on.
+                    for name in ("labels", "shift_labels", "position_ids"):
+                        value = x.get(name)
+                        if torch.is_tensor(value) and value.shape == input_ids.shape:
+                            maybe_mark_dynamic(value, 1)
                 count, short, bad = count_batch_items(
                     labels, attention_mask, input_ids,
                     None if unshifted else x.get("packed_seq_lengths"), unshifted = unshifted,
