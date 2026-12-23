@@ -11537,7 +11537,7 @@ def nax_quantized_linear(model, int8_prefill = None, *, _modules = None):
                     if base in switches.values() and not _nax_held(module):
                         _nax_restore(module)
                         base = type(module)
-                    if base is offload.OffloadSwitchGLU:
+                    if issubclass(base, offload.OffloadSwitchGLU):
                         owners.append(module)
                     if base in classes.values() or base in switches.values() or vars(module).get("_unsloth_repacked_nax_call"):
                         if getattr(module, "_unsloth_nax_qmm_scopes", 0) or "_unsloth_nax_owner" in vars(module):
