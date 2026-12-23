@@ -222,3 +222,30 @@ def test_a_tied_head_keeps_sharing_the_embedding(monkeypatch):
     _patch(model, GROWN)
     embed, head = _tables(model)
     assert embed is head and embed.shape[0] == GROWN and torch.equal(embed[:ROWS], old)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_a_ranks_chunk_of_a_sharded_load_is_not_grown(tied, monkeypatch):
+    # Native FSDP2 sharded loading: 64 of 128 rows, fewer than the tokenizer's, in a table that is long enough.
+    model = _llama(tied)
+    embed, head = _tables(model)
+    old = embed.detach().clone()
+    for weight in {id(embed): embed, id(head): head}.values():
+        weight._unsloth_fsdp2_preload = {"shape": (2 * ROWS, 16), "rows": (0, ROWS), "world": 2, "rank": 0}
+    monkeypatch.setattr(model, "resize_token_embeddings", lambda *a, **k: pytest.fail("resized"))
+    _patch(model, GROWN)
+    after = _tables(model)
+    assert after[0] is embed and after[1] is head and torch.equal(embed, old)
+    assert embed._unsloth_fsdp2_preload["world"] == 2 and model.config.vocab_size == ROWS
+
+
+def test_two_loads_grow_the_same_fp16_rows():
+    # Uninitialized or sampled rows would differ from load to load.
+    tables = []
+    for _ in range(2):
+        model = _llama(dtype = torch.float16)
+        torch.manual_seed(len(tables))
+        _patch(model, GROWN)
+        tables.append(_tables(model))
+    for one, two in zip(*tables):
+        assert one.dtype == torch.float16 and one.isfinite().all() and torch.equal(one, two)
