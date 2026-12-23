@@ -115,6 +115,30 @@ def test_stochastic_default_keeps_a_delta_below_half_a_bf16_step(monkeypatch):
     assert not mx.array_equal(sr, _fuse_mlx_module(lora, True, key="other.q_proj").weight).item()
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_default_rounds_a_strong_lora_to_nearest(monkeypatch, dtype):
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    lora = _factors(LoRALinear.from_base(_linear(dtype), r=R, scale=2.0), rel=0.05)
+    assert mx.array_equal(_fuse_mlx_module(lora, True).weight, _exact(lora).astype(dtype)).item()
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "stochastic")
+    assert not mx.array_equal(_fuse_mlx_module(lora, True).weight, _exact(lora).astype(dtype)).item()
+
+
+def test_default_keeps_a_light_embedding_lora_in_a_few_rows(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    base = nn.Embedding(4096, 64)
+    base.weight = mx.ones((4096, 64), dtype=mx.bfloat16)
+    for hit in (0.0, 0.5):
+        lora = LoRAEmbedding.from_base(base, r=1, scale=1.0)
+        rows = np.zeros((4096, 1), dtype=np.float32)
+        rows[1::512] = 2.0 ** -13
+        rows[0] = hit
+        lora.lora_a, lora.lora_b = mx.array(rows), mx.ones((1, 64))
+        got = _fuse_mlx_module(lora, True, key="embed").weight
+        assert mx.any(got[1::512] != 1).item()
+        assert mx.all(got[2::512] == 1).item()
+
+
 def test_stochastic_float16_is_unbiased_and_stays_between_neighbours(monkeypatch):
     from unsloth_zoo.mlx.utils import _mlx_stochastic_round
     x = mx.array(np.float32(1.0) + np.arange(4096, dtype=np.float32) * np.float32(2.0 ** -14))
