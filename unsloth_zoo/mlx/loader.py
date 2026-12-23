@@ -4890,7 +4890,7 @@ def _ensure_mistral5_gradients(model_type) -> None:
     if model_type != "mistral5":
         return
     try:
-        attention, gdp, language = (importlib.import_module(f"mlx_vlm.models.mistral5.{name}") for name in ("attention", "gdp", "language"))
+        from mlx_vlm.models.mistral5 import attention, gdp, language
     except ImportError:
         return
     if getattr(attention.round_fp8, "_unsloth_gradient", False):
