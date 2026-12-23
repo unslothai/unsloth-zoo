@@ -165,12 +165,10 @@ def test_sub_ulp_delta_vanishes_with_nearest_and_survives_by_default(tmp_path, m
 
 
 def _flat_lora(shape_a, shape_b):
-    """Factors whose product is DELTA everywhere, whichever way an expert layout slices them."""
     return torch.full(shape_a, DELTA / 4), torch.ones(shape_b)
 
 
 def _kept(got, base):
-    """Share of the DELTA update found where |W| >= 2**-7: round to nearest drops all of it there."""
     base, got = base.float(), got.float()
     big = base.abs() >= 2.0 ** -7
     assert int(big.sum()) >= 1000
@@ -209,7 +207,6 @@ def test_expert_weights_keep_a_sub_ulp_delta(family, model_dtype, tmp_path, monk
 
 @pytest.mark.parametrize("writer", ["mxfp4", "fp8"])
 def test_16bit_layers_of_a_quantized_checkpoint_keep_a_sub_ulp_delta(writer, tmp_path, monkeypatch):
-    """gpt-oss attention sits in bf16 beside MXFP4 experts; an FP8 checkpoint has its own 16-bit layers."""
     from collections import defaultdict
     from safetensors.torch import load_file, save_file
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
@@ -226,7 +223,6 @@ def test_16bit_layers_of_a_quantized_checkpoint_keep_a_sub_ulp_delta(writer, tmp
 
 
 def test_per_expert_lora_on_packed_experts_keeps_a_sub_ulp_delta(monkeypatch):
-    """gpt-oss in bnb 4-bit: one LoRA per expert, folded into the dequantized MXFP4 stack."""
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
     base = (torch.randn(2, 96, 128) * 0.05).to(torch.bfloat16)
     a, b = _flat_lora((4, 96), (128, 4))

@@ -3886,7 +3886,6 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                 elif getattr(lora_stats, "lora_A", None) is not None:
                     W = _merge_lora(W, lora_stats, output_key)
                     if not was_fp8:
-                        # A decoded FP8 weight lies between 16-bit steps, so nearest rounding already keeps the LoRA.
                         W = _store_merged(W, output_dtype, output_key)
                     merged = True
                     count += 1
