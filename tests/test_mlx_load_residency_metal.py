@@ -28,12 +28,12 @@ if mlx_is_simulated():
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason = "Requires Metal")
 
 import mlx.nn as nn
-from mlx.utils import tree_flatten, tree_map
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from unsloth_zoo.mlx import inference as zoo_inference
 from unsloth_zoo.mlx import offload as zoo_offload
 from unsloth_zoo.mlx.loader import (
     FastMLXModel, _MLXQuantizationSpec, _apply_mlx_quantization, _apply_offload, _auto_offload,
-    _convert_mlx_dtype, _finish_load, _load_mlx_vlm_with_extra_weight_filter, _mlx_save_pretrained_merged, _settle_offload,
+    _convert_mlx_dtype, _eval_in_chunks, _finish_load, _load_mlx_vlm_with_extra_weight_filter, _mlx_save_pretrained_merged, _settle_offload,
 )
 from unsloth_zoo.mlx.offload import (
     DiskEmbedding, OffloadSwitchGLU, context_bytes, offload_experts, offload_footprint, offload_inventory,
@@ -356,6 +356,174 @@ def test_an_inkling2_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch
         assert value.dtype == loaded["omlx"][key].dtype and mx.array_equal(value, loaded["omlx"][key]), key
 
 
+MISTRAL5_PARAMS = {
+    "dim": 128, "n_layers": 6, "head_dim": 128, "hidden_dim": 256, "n_heads": 2, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 64,
+    "max_position_embeddings": 4096, "hybrid_layer_pattern": "M-*EME", "squared_relu_tanh_clamp_scale": 16.0,
+    "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 32, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3, "decay": {"lower_bound": -2.0}},
+    "dsa": {"topk": 8, "n_heads": 4, "head_dim": 32, "norm_eps": 1e-6, "fp8_indexer": True, "fp8_kv_cache": True},
+    "moe": {"num_experts": 4, "num_experts_per_tok": 2, "expert_hidden_dim": 256, "expert_latent_dim": 64, "routed_scale": 3.16, "router_bias_space": "logit"},
+    "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+    "vision_encoder": {"hidden_size": 64, "num_attention_heads": 2, "intermediate_size": 64, "num_hidden_layers": 1, "patch_size": 14, "image_size": 56,
+                       "spatial_merge_size": 2, "image_token_id": 10},
+    "mtp": {"n_layers": 1, "depth": 3, "shortcut_moe": True, "dsa": {"topk": 8, "n_heads": 4, "head_dim": 32, "norm_eps": 1e-6}},
+}
+
+
+def _mistral5_experts(moe, spec, seed = 0):
+    from mlx_vlm.models.mistral5.weights import partition_experts
+
+    count, wide, latent = moe["num_experts"], moe["expert_hidden_dim"], moe["expert_latent_dim"]
+    found = {}
+    for i, (fc, shape) in enumerate((("fc1", (count, wide, latent)), ("fc2", (count, latent, wide)))):
+        arrays = mx.quantize(mx.random.normal(shape, key = mx.random.key(2 * seed + i)).astype(mx.bfloat16) * 0.1, **spec)
+        for leaf, array in zip(("weight", "scales", "biases"), arrays):
+            key = f".experts.{fc}.{'weight' if leaf == 'weight' else 'scales'}"  # biases are partitioned under the scales key
+            found[fc, leaf] = array, partition_experts({key: array}, moe)[key]
+    return found
+
+
+MISTRAL5_EXPERT_FORMATS = {"mxfp4": dict(group_size = 32, bits = 4, mode = "mxfp4"), "affine": dict(group_size = 64, bits = 3, mode = "affine")}
+
+
+def _omlx_mistral5_checkpoint(folder, params, trunk, head, specs):
+    """Write mlx-vlm's Mistral 5 tensors as omlx stores them (the forward map of its patches/mistral_large5/oq.py)."""
+    fused = {"qkv": "wqkv_gate", "wo_gate": "wqkv_gate", "w_decay": "w_decay_beta", "w_beta": "w_decay_beta", "wq": "qkv_proj", "wk": "qkv_proj", "wv": "qkv_proj"}
+    renames = [("attention_norm", "input_layernorm"), ("ffn_norm", "post_attention_layernorm"), ("attention_connection", "attention_wide_residual"),
+               ("ffn_connection", "ffn_wide_residual"), ("shortcut_moe_reader", "mlp.shortcut_wide_residual"), ("ffn.shortcut_moe_pre_norm", "mlp.shortcut_norm"),
+               ("ffn.experts.fc1", "mlp.switch_mlp.w1"), ("ffn.experts.fc2", "mlp.switch_mlp.w2"), ("ffn.", "mlp."), ("attention.conv.", "self_attn.conv1d."),
+               ("attention.o_norm", "self_attn.o_norm.weight"), ("attention.wo.", "self_attn.o_proj."), ("attention.", "self_attn.")]
+    top = [("vision_tower.vision_model.", "vision_tower."), ("pre_mm_projector_norm", "multi_modal_projector.norm"), ("patch_merger", "multi_modal_projector.patch_merger"),
+           ("vision_language_adapter.w_in", "multi_modal_projector.linear_1"), ("vision_language_adapter.w_out", "multi_modal_projector.linear_2"),
+           ("language_model.mtp.fc", "language_model.mtp.eagle_linear"), ("language_model.mtp.pre_fc_norm_embedding", "language_model.mtp.norm_e"),
+           ("language_model.mtp.pre_fc_norm_hidden", "language_model.mtp.norm_h")]
+    stacks, stored = {}, {}
+    for key, value in [*trunk.items(), *((f"language_model.mtp.{key}", value) for key, value in head.items())]:
+        parts = key.split(".")
+        at = 4 if parts[0] == "language_model" and "layers" in parts[2:3] else 0
+        prefix, name = ".".join(parts[: at]) + "." * bool(at), ".".join(parts[at :])
+        if at and parts[at] == "attention" and parts[at + 1] in fused:
+            stacks.setdefault(f"{prefix}self_attn.{fused[parts[at + 1]]}.{parts[-1]}", {})[parts[at + 1]] = value
+            continue
+        old, new = next((pair for pair in (renames if at else top) if name.startswith(pair[0])), ("", ""))
+        stored[prefix + new + name[len(old) :]] = value
+    for key, found in stacks.items():
+        stored[key] = mx.concatenate([found[name] for name in fused if name in found])
+    config = {
+        "model_type": "mistral_large5", "eos_token_id": 2, "image_token_index": 10, "spatial_merge_size": 2,
+        "text_config": {
+            "vocab_size": 64, "hidden_size": 128, "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 4096, "hybrid_layer_pattern": "M-*EME", "activation_tanh_clamp_scale": 16.0, "num_residual_streams": 3, "wide_residual_max_forget": 0.1,
+            "linear_num_key_heads": 2, "linear_num_value_heads": 2, "linear_key_head_dim": 32, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4, "linear_num_householder": 3,
+            "linear_decay_lower_bound": -2.0, "n_routed_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": params["moe"]["expert_hidden_dim"], "moe_latent_size": 64,
+            "routed_scaling_factor": 3.16, "router_bias_space": "logit", "index_topk": 8, "index_n_heads": 4, "index_head_dim": 32, "indexer_norm_eps": 1e-6, "mtp_config": params["mtp"],
+        },
+        "vision_config": {**params["vision_encoder"], "model_type": "pixtral", "head_dim": 32},
+        "quantization": {"group_size": 64, "bits": 4, "mode": "affine", **specs},
+    }
+    folder.mkdir()
+    mx.save_safetensors(str(folder / "model.safetensors"), stored, metadata = {"format": "mlx"})
+    (folder / "config.json").write_text(json.dumps(config))
+    return config
+
+
+def test_a_mistral5_release_fetches_its_consolidated_shards(tmp_path):
+    pytest.importorskip("mlx_vlm.models.mistral5.config")
+    from unsloth_zoo.mlx.loader import _download_missing_index_shards
+
+    shards, fetched = ["consolidated-00001-of-00002.safetensors", "consolidated-00002-of-00002.safetensors"], []
+    fetch = lambda repo, revision, allow_patterns: fetched.append(allow_patterns) or tmp_path
+    (tmp_path / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": dict(zip("ab", shards))}))
+    _download_missing_index_shards("org/repo", str(tmp_path), None, fetch)
+    assert fetched == []
+    (tmp_path / "params.json").write_text(json.dumps(MISTRAL5_PARAMS))
+    _download_missing_index_shards("org/repo", str(tmp_path), None, fetch)
+    assert fetched == [shards]
+
+
+@pytest.mark.parametrize("experts, hidden", [("mxfp4", 256), ("affine", 256), ("mxfp4", 7168), ("affine", 7168)])
+def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch, experts, hidden):
+    mistral5 = pytest.importorskip("mlx_vlm.models.mistral5.mistral5")
+    import mlx_vlm.utils as vlm_utils
+    from mlx_vlm.models.mistral5.config import ModelConfig, from_consolidated
+    from mlx_vlm.speculative.drafters import mistral5_mtp
+    from unsloth_zoo.mlx import speculative
+    from unsloth_zoo.mlx.utils import save_merged_model
+    from unsloth_zoo.mlx.loader import _ensure_omlx_layout, _ensure_vlm_checkpoint_quantization, _keep_mistral5_router_biases, _mlx_lora_from_base, _mlx_lora_type_specs, _resolve_lora_keys, _mistral5_params_config, _mlx_vlm_config_override_data
+
+    monkeypatch.setattr(mistral5.Model, "sanitize", mistral5.Model.sanitize)
+    for name in ("load_model_weights", "replace_scaled_quantized_linears"):
+        monkeypatch.setattr(vlm_utils, name, getattr(vlm_utils, name))
+    monkeypatch.setattr(speculative, "_built", lambda wrapper, model, target, **kwargs: model)
+    params = copy.deepcopy(MISTRAL5_PARAMS)
+    params["moe"]["expert_hidden_dim"] = hidden  # 7168: mlx-vlm splits each expert's down projection in four
+    release = from_consolidated(params)
+    parts = {"trunk": mistral5.Model(ModelConfig.from_dict(copy.deepcopy(release))),
+             "head": mistral5_mtp.Model(mistral5_mtp.ModelConfig.from_dict({"text_config": copy.deepcopy(release["text_config"]), "block_size": 4}))}
+    eight = {"group_size": 64, "bits": 8, "mode": "affine"}
+    expected, stored, specs = {}, {}, {}
+    for part, model in parts.items():
+        # Distinct values per tensor, so a swap of two same-shaped tensors shows.
+        initial = tree_flatten(model.parameters())
+        model.update(tree_unflatten([(key, mx.random.normal(value.shape, key = mx.random.key(i)) * 0.05) for i, (key, value) in enumerate(initial)
+                                     if ".experts." not in key]))
+        nn.quantize(model, class_predicate = lambda path, module: hasattr(module, "to_quantized") and path.endswith((".wo", ".wq", ".wk", ".wv", ".qkv", ".wo_gate", ".w1"))
+                    and "indexer" not in path and eight)
+        whole, spec = {}, MISTRAL5_EXPERT_FORMATS[experts]
+        for seed, (path, module) in enumerate(model.named_modules()):
+            if path.endswith(".experts"):
+                for (fc, leaf), (array, held) in _mistral5_experts(params["moe"], spec, seed).items():
+                    linear, whole[f"{path}.{fc}.{leaf}"] = module[fc], array
+                    linear[leaf], linear.group_size, linear.bits, linear.mode = held, *spec.values()
+                    specs[("language_model.mtp." if part == "head" else "") + path.replace(".ffn.experts", ".mlp.switch_mlp") + fc.replace("fc", ".w")] = spec
+        expected[part] = dict(tree_flatten(model.parameters()))
+        stored[part] = {**expected[part], **whole}
+        root = "language_model.mtp." if part == "head" else ""
+        for path in {key.rsplit(".", 1)[0] for key in expected[part] if key.endswith(".scales") and ".experts." not in key}:
+            layer, _, module = (root + path).rpartition(".attention.")
+            name = {"wo": "o_proj", "wq": "qkv_proj", "qkv": "wqkv_gate"}.get(module)
+            specs.update({f"{layer}.self_attn.{name}": eight} if name else {} if layer else {(root + path).replace(".ffn.", ".mlp."): eight})
+    config = _omlx_mistral5_checkpoint(tmp_path / "omlx", params, stored["trunk"], stored["head"], specs)
+
+    translated = _mlx_vlm_config_override_data(config)
+    assert ModelConfig.from_dict(copy.deepcopy(translated)).to_dict() == ModelConfig.from_dict(copy.deepcopy(release)).to_dict()
+    _ensure_vlm_checkpoint_quantization()
+    _ensure_omlx_layout("mistral5")
+    (tmp_path / "view").mkdir()
+    (tmp_path / "view" / "model.safetensors").symlink_to(tmp_path / "omlx" / "model.safetensors")
+    (tmp_path / "view" / "config.json").write_text(json.dumps(translated))
+    model = vlm_utils.load_model(tmp_path / "view")
+    head = speculative.native_mtp_drafter(tmp_path / "omlx", None)
+    ids = mx.arange(20)[None]
+    for loaded, part in ((model, "trunk"), (head, "head")):
+        found = dict(tree_flatten(loaded.parameters()))
+        assert found.keys() == expected[part].keys()
+        for key, value in expected[part].items():
+            assert mx.array_equal(value, found[key]), key
+    assert mx.array_equal(model(ids).logits, parts["trunk"](ids).logits)
+
+    monkeypatch.setattr(mistral5.Model, "cast_predicate", None, raising = False)
+    monkeypatch.delattr(mistral5.Model, "cast_predicate")
+    _keep_mistral5_router_biases("mistral5")
+    _convert_mlx_dtype(model, mx.bfloat16)
+    assert {key.rpartition(".")[2] for key, value in tree_flatten(model.parameters()) if value.dtype == mx.float32} == {"router_biases"}
+
+    assert _resolve_lora_keys(model, {"fc1", "fc2"}) == set()
+    assert _resolve_lora_keys(model, {"fc1", "fc2", "w1"}) == {"ffn.w1", "ffn.shared_experts.w1"}
+    experts = next(module for name, module in model.named_modules() if name.endswith(".experts"))
+    experts.fc1 = _mlx_lora_from_base(experts.fc1, {"rank": 2, "scale": 1.0, "dropout": 0.0}, specs = _mlx_lora_type_specs())
+    experts.fc1.lora_b, before = mx.ones_like(experts.fc1.lora_b), experts.fc1.linear.weight
+    model._config = translated
+    save_merged_model(model, type("Tokenizer", (), {"save_pretrained": lambda self, path: None})(), tmp_path / "merged", dequantize = True)
+    saved, again = (dict(tree_flatten(found.parameters())) for found in (model, vlm_utils.load_model(tmp_path / "merged")))
+    assert again.keys() == saved.keys() and all(mx.array_equal(value, again[key]) for key, value in saved.items())
+    assert {key.split(".")[-3] for key in saved if key.endswith(".scales")} == {"experts"} and not mx.array_equal(experts.fc1.weight, before)
+
+    (tmp_path / "release").mkdir()
+    (tmp_path / "release" / "params.json").write_text(json.dumps(params))
+    assert _mistral5_params_config(tmp_path / "release") == json.loads(json.dumps(release)) and _mistral5_params_config(tmp_path / "omlx") == {}
+    assert _mlx_vlm_config_override_data({key: value for key, value in config.items() if key != "vision_config"}) is None
+
+
 def test_a_mixed_fp_checkpoint_with_a_scaled_embedding_loads_as_packed(tmp_path, monkeypatch):
     qwen2_vl = pytest.importorskip("mlx_vlm.models.qwen2_vl")
     import mlx_vlm.utils as vlm_utils
@@ -443,6 +611,96 @@ def test_load_reads_weights_in_bounded_evals(tmp_path, monkeypatch):
     assert all(chunk and (len(chunk) == 1 or sum(chunk) <= budget) for chunk in chunks), chunks
     assert sum(map(sum, chunks)) == _BYTES
     assert mx.get_active_memory() - before >= _BYTES
+
+
+@pytest.mark.parametrize("device", [mx.gpu, mx.cpu])  # only the GPU reports a working set
+@pytest.mark.parametrize("cast", [False, True])
+def test_load_reads_weights_wired(tmp_path, monkeypatch, cast, device):
+    model = _lazy_model(tmp_path)
+    limits, at_eval, real_eval, set_wired = [0], [], mx.eval, mx.set_wired_limit
+    monkeypatch.setattr(mx, "eval", lambda *args: at_eval.append((limits[-1], zoo_offload._ram_holds)) or real_eval(*args))
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
+    with mx.stream(device):
+        if cast:  # reads the weights before the load's last step
+            _convert_mlx_dtype(model, mx.bfloat16)
+        else:
+            _finish_load(model, None)
+    assert set(at_eval) == {(mx.device_info(mx.gpu)["max_recommended_working_set_size"], 1)}  # no PLE cache grows meanwhile
+    assert limits[-1] == zoo_offload._ram_holds == 0
+
+
+@pytest.mark.parametrize("load_first", [True, False])
+def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monkeypatch, load_first):
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    def limit():
+        found = mx.set_wired_limit(0)
+        mx.set_wired_limit(found)
+        return found
+
+    @contextlib.contextmanager
+    def generation():
+        with generation_mode(nn.Linear(4, 4)), zoo_inference._wired_limit_of(0, None):
+            yield
+
+    def overlap(*args):
+        monkeypatch.setattr(mx, "eval", real_eval)
+        other.submit(reply.__enter__ if load_first else finish).result()
+        assert limit() == wired
+        mx.set_cache_limit(3 << 30)   # as an offloaded model's cap would be installed meanwhile
+        real_eval(*args)
+
+    before, real_eval, reply = limit(), mx.eval, generation()
+    wired, cache_before = mx.device_info(mx.gpu)["max_recommended_working_set_size"], mx.set_cache_limit(2 << 30)
+    finish = lambda: reply.__exit__(None, None, None)
+    model = _lazy_model(tmp_path)
+    with concurrent.futures.ThreadPoolExecutor(1) as other:
+        if not load_first:
+            other.submit(reply.__enter__).result()
+        monkeypatch.setattr(mx, "eval", overlap)
+        _eval_in_chunks(model.parameters())
+        cap = mx.set_cache_limit(cache_before)
+        if load_first:
+            assert limit() == wired
+            other.submit(finish).result()
+            mx.set_cache_limit(cache_before)
+    assert limit() == before and cap == 3 << 30
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.parametrize("vlm", [False, True])
+def test_a_load_ending_during_a_reply_leaves_it_wired(monkeypatch, vlm, stopped):
+    import mlx_lm
+    import mlx_vlm
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.generate import shared_wired_limit
+
+    stock = sys.modules["mlx_vlm.generate.common" if vlm else "mlx_lm.generate"].wired_limit
+    before = mx.set_wired_limit(0)
+    seen, load = [], shared_wired_limit()
+
+    def stream_generate(model, *args, **kwargs):
+        with stock(model):
+            load.__exit__(None, None, None)
+            seen.append(mx.set_wired_limit(mx.device_info(mx.gpu)["max_recommended_working_set_size"]))
+            yield SimpleNamespace(token = 3, generation_tokens = 1)
+
+    def put(tokens):
+        if stopped and seen:
+            raise KeyboardInterrupt
+
+    model = nn.Linear(4, 4)
+    model._tokenizer = model._processor = SimpleNamespace(bos_token = None, eos_token_ids = {0})
+    model._is_vlm_model = vlm
+    monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream_generate)
+    load.__enter__()
+    try:
+        with pytest.raises(KeyboardInterrupt) if stopped else contextlib.nullcontext():
+            loader._mlx_generate(model, input_ids = [[1, 2]], max_new_tokens = 1, streamer = SimpleNamespace(put = put, end = lambda: None))
+        assert seen == [mx.device_info(mx.gpu)["max_recommended_working_set_size"]]
+        assert mx.set_wired_limit(before) == 0
+    finally:
+        mx.set_wired_limit(before)
 
 
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
@@ -664,10 +922,103 @@ def _ram_table(tmp_path, kind = "sharded_quantized", fraction = 1.0):
     return _site(model, name), module
 
 
+def test_table_rows_kept_in_memory_are_read_wired(tmp_path, monkeypatch):
+    limits, at_read, to_mx, set_wired = [0], [], zoo_offload._Field.to_mx, mx.set_wired_limit
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: limits.append(limit) or set_wired(limit))
+    monkeypatch.setattr(zoo_offload._Field, "to_mx", lambda field, buffer: at_read.append((limits[-1], zoo_offload._ram_holds)) or to_mx(field, buffer))
+    _ram_table(tmp_path, fraction = 0.5)
+    assert set(at_read) == {(mx.device_info(mx.gpu)["max_recommended_working_set_size"], 1)}
+    assert limits[-1] == zoo_offload._ram_holds == 0
+
+
 def _warm_chunk(cache):
     chunk = cache.next_chunk(0)
     chunk.run()
     assert chunk.publish(0)
+
+
+def _set_vm_pages(monkeypatch, free = 0, files = 0, purgeable = 0, internal = 0, wire = 0):
+    from unsloth_zoo.mlx import _memory
+
+    pages = lambda gib: int(gib * 2**30) // zoo_offload.mmap.PAGESIZE
+    fresh = {b"vm.page_free_count": free, b"vm.page_pageable_external_count": files, b"vm.page_purgeable_count": purgeable}
+    monkeypatch.setattr(_memory, "_sysctl", lambda name: pages(fresh[name]))
+    stats = _memory._VMStatistics(internal = pages(internal), wire = pages(wire))
+    monkeypatch.setattr(_memory, "_vm_statistics", lambda: (stats, zoo_offload.mmap.PAGESIZE))
+
+
+@pytest.mark.parametrize("pages, metal, spare", [
+    (dict(free = 3, files = 14, internal = 10), 0, 7),               # 10 of 27 GiB stay file cache
+    (dict(free = 3, files = 5, internal = 19), 0, -2),               # free pages the file cache will want are not spare
+    (dict(free = 3, files = 14, internal = 10, purgeable = 1), 0, 8),
+    (dict(free = 3, files = 14, internal = 10, wire = 20), 5.4, 5),  # our wired buffers raise the floor
+    (dict(free = 3, files = 14, internal = 10, wire = 2.7), 27, 6),
+])
+def test_available_memory_leaves_macos_its_file_cache(monkeypatch, pages, metal, spare):
+    from unsloth_zoo.mlx import _memory
+
+    monkeypatch.setattr(_memory, "_BANKS", weakref.WeakSet())
+    _set_vm_pages(monkeypatch, **pages)
+    monkeypatch.setattr(mx, "get_active_memory", lambda: int(metal * 2**30))
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
+    assert _memory._available() / 2**30 == pytest.approx(spare, abs = 1e-3)
+
+
+def test_ple_ram_yields_to_compression(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import _memory
+
+    table, module = _ram_table(tmp_path, "quantized")
+    cache, moved = table._ram, [5 << 30]
+    monkeypatch.setattr(_memory, "_squeezed_bytes", lambda: moved[0])
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 9 << 30)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *a, **kw: 1 << 30)
+    x = mx.array([[3, 91, 200]])
+
+    def until(done, seconds = 5):
+        deadline = time.monotonic() + seconds
+        while not done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return done()
+
+    with zoo_offload.hold_ram_fills():
+        np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
+        assert not until(lambda: cache.size, 1) and cache.last is not None
+    assert until(lambda: cache.size == cache.total * cache.width)
+    moved[0] += zoo_offload._SQUEEZE - 1
+    time.sleep(0.4)
+    assert cache.size
+    time.sleep(1)  # an old trickle does not add up
+    moved[0] += zoo_offload._SQUEEZE - 1
+    time.sleep(0.4)
+    assert cache.size
+
+    def squeeze_some():   # under the threshold each time, over it within a second
+        moved[0] += zoo_offload._SQUEEZE // 2
+        time.sleep(0.2)
+        return not cache.size
+
+    assert until(squeeze_some)
+    assert cache.retry > time.monotonic() + 20 and cache.watermark == 10 << 30
+    np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
+
+
+def test_a_pending_ple_ram_fill_is_dropped_on_compression(tmp_path, monkeypatch):
+    monkeypatch.setattr(zoo_offload, "_available", lambda: 9 << 30)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *a, **kw: 1 << 30)
+    cache = _ram_table(tmp_path, "quantized")[0]._ram
+    cache.last = time.monotonic() - 1
+    fill = cache.next_chunk(0)
+    fill.run()
+    assert fill.fields is not None
+    zoo_offload._yield_ram([cache], True)
+    assert not fill.publish(0) and not cache.chunks
+
+
+def test_warm_inference_holds_ple_ram_fills(monkeypatch):
+    held = []
+    monkeypatch.setattr(zoo_inference, "_warm_inference", lambda *args: held.append(zoo_offload._ram_holds))
+    zoo_inference.warm_inference(SimpleNamespace())
+    assert held == [1] and zoo_offload._ram_holds == 0
 
 
 def test_ple_ram_eviction_during_staged_read(tmp_path, monkeypatch):
@@ -757,6 +1108,7 @@ def test_ple_ram_warmer(tmp_path, monkeypatch):
     monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *a, **kw: limit - used if started.is_set() else 1 << 30)
     monkeypatch.setattr(zoo_offload, "_pread_into", block)
     monkeypatch.setattr(zoo_offload, "_balance_ram", observe)
+    monkeypatch.setattr(zoo_offload._memory, "_squeezed_bytes", lambda: 0)  # other apps' load on this Mac
     x = mx.array([[3, 91, 200]])
     np.testing.assert_array_equal(_bits(table(x)), _bits(module(x)))
     worker = zoo_offload._ram_worker
@@ -782,7 +1134,7 @@ def test_ple_ram_ane_reservation(tmp_path, monkeypatch, physical):
     monkeypatch.setattr(_memory, "_BANKS", banks)
     monkeypatch.setattr(ane, "_BANKS", banks)
     monkeypatch.setattr(_memory, "_pressure_level", lambda: 1)
-    monkeypatch.setattr(_memory, "_sysctl", lambda name: (8 << 30) // zoo_offload.mmap.PAGESIZE)
+    _set_vm_pages(monkeypatch, free = 8)
     monkeypatch.setattr(mx, "get_memory_limit", lambda: 6 << 30)
     monkeypatch.setattr(mx, "get_cache_memory", lambda: 0)
     monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
@@ -791,8 +1143,9 @@ def test_ple_ram_ane_reservation(tmp_path, monkeypatch, physical):
     monkeypatch.setattr(zoo_offload, "_ram_caches", weakref.WeakSet([cache]))
     free = zoo_offload._TRANSIENT_RESERVE + (256 << 20) + zoo_offload._RAM_CHUNK + cache.size
     if physical:
-        pages = zoo_offload._TRANSIENT_RESERVE // zoo_offload.mmap.PAGESIZE
-        monkeypatch.setattr(_memory, "_sysctl", lambda name: pages if name == b"vm.page_free_count" else 0)
+        # What the file cache leaves is the reserve plus less than a page, so only the incoming bank evicts.
+        _set_vm_pages(monkeypatch, free = (zoo_offload._TRANSIENT_RESERVE * 27 / 17 + zoo_offload.mmap.PAGESIZE) / 2**30)
+        assert zoo_offload._ram_room(0) >= 0
     else:
         monkeypatch.setattr(mx, "get_active_memory", lambda: (6 << 30) - free)
     proj = nn.QuantizedLinear(64, 64)
@@ -812,6 +1165,7 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     table, module = _ram_table(tmp_path, fraction = 0.5)
     cache = table._ram
     cache.step = 200
+    monkeypatch.setattr(_memory, "_squeezed_bytes", lambda: 0)  # other apps' load on this Mac
     bank = ane._Bank.__new__(ane._Bank)
     bank.bytes, bank.users, bank.program = 100, 1, SimpleNamespace(close = lambda: None)
     banks = weakref.WeakSet([bank])
@@ -825,7 +1179,7 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     monkeypatch.setattr(zoo_offload, "_available", lambda: 8 << 30)
     with mx.stream(mx.cpu):
         assert _memory._cache_room() == (6 << 30) - 1200
-    monkeypatch.setattr(_memory, "_sysctl", lambda name: 0)
+    _set_vm_pages(monkeypatch)
     assert _memory._available() == 0
     bank.release()
     assert _memory._cache_room() == (6 << 30) - 900
@@ -1123,25 +1477,27 @@ def test_decode_fills_are_advised_past_the_small_limit_where_the_load_timed_it_f
         monkeypatch.setattr(zoo_offload, key, value)
     read, advise, in_core = zoo_offload.read_ranges, zoo_offload._advise, zoo_offload._in_core
     monkeypatch.setattr(np.random, "default_rng", lambda seed = None, rng = np.random.default_rng: rng(0))
-    # Only the slow paths move this clock; a batch's first advise after the idle sleep costs what a pool read does.
-    clock, batch = [0.0], []
-    monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = lambda: clock[0], sleep = lambda gap: batch.append(1)))
-    slow_pool = lambda jobs: (clock.append(clock.pop() + 1), read(jobs))[1]
-    slow_first = lambda *args: (batch and (batch.clear(), clock.append(clock.pop() + 1)), advise(*args))[1]
+    # Each clock read is 1 ms; an advise 5+ reads after the last costs as much as a pool read.
+    clock, gap = [0.0], [0]
+    tick = lambda: (gap.append(gap.pop() + 1), clock.append(clock.pop() + 0.001), clock[0])[-1]
+    monkeypatch.setattr(zoo_offload, "time", SimpleNamespace(perf_counter = tick))
+    slow_pool = lambda jobs: (clock.append(clock.pop() + 0.001), read(jobs))[1]
+    slow_first = lambda *args: (clock.append(clock.pop() + 0.001 * (gap.pop() >= 5)), gap.append(0), advise(*args))[2]
     failing = lambda jobs: (_ for _ in ()).throw(OSError(5, "Input/output error"))
     chosen = []
-    for pool, advising, cold, rows, fraction in ((slow_pool, advise, True, (1,), 1.0), (read, slow_first, True, (1,), 1.0),
+    for pool, advising, cold, rows, fraction in ((slow_pool, advise, None, (1,), 1.0),
+                                                 (slow_pool, advise, True, (1,), 1.0), (read, slow_first, True, (1,), 1.0),
                                                  (slow_pool, slow_first, True, (1,), 1.0), (slow_pool, advise, False, (1,), 1.0),
                                                  (slow_pool, lambda *args: False, True, (1,), 1.0),
                                                  (slow_pool, advise, True, (2,), 1.0), (failing, advise, True, (1,), 1.0),
                                                  (slow_pool, advise, True, (1,), 0.5)):
         monkeypatch.setattr(zoo_offload, "read_ranges", pool)
         monkeypatch.setattr(zoo_offload, "_advise", advising)
-        monkeypatch.setattr(zoo_offload, "_in_core", lambda mapped, row, row_bytes: not cold)
+        monkeypatch.setattr(zoo_offload, "_in_core", in_core if cold is None else lambda mapped, row, row_bytes: not cold)
         monkeypatch.setattr(zoo_offload, "_CALIBRATION_ROWS", rows)
         offload_ple(model := _lazy_copy(lambda: _holder(name, module), str(tmp_path)), str(tmp_path), fraction)
         chosen.append(_site(model, name)._advised_decode)
-    assert chosen == [True, False, False, False, False, False, False, False]
+    assert chosen == [True, True, False, False, False, False, False, False, False]
     calibrated, prefers, contract = [], zoo_offload._prefers_advised, zoo_inference._STAGED_ROWS_CONTRACT
     monkeypatch.setattr(zoo_offload, "_prefers_advised", lambda tables: calibrated.append(1) or prefers(tables))
     for env, off, staged in (("0", [], contract), ("1", [True], contract), ("1", [], {})):
@@ -1386,6 +1742,87 @@ def test_bulk_offload_rewarms_evicted_planes_and_keeps_hit_positions(tmp_path, m
     assert jobs
 
 
+def test_cold_shard_pipeline_preserves_hits_and_fallback(tmp_path, monkeypatch):
+    _skip_without_uncached_reads(tmp_path)
+    name, module = _table("sharded_quantized")
+    model = _lazy_copy(lambda: _holder(name, module), str(tmp_path))
+    offload_ple(model, str(tmp_path), 1.0)
+    table = _site(model, name)
+    ids = mx.arange(int(table._offsets[1]) + 3, 990, 3)[None]
+    table(ids[:, ::5])
+    table._planes.join()
+    monkeypatch.setattr(zoo_offload, "_STAGED_ROWS", 64)
+    monkeypatch.setattr(zoo_offload, "_READ_THREADS", 2)
+    monkeypatch.setattr(zoo_offload, "_in_core", lambda *args: False)
+    monkeypatch.setattr(zoo_offload, "_ram_room", lambda used, *args, **kw: -used)
+    commands, warmed = [], []
+    warm_planes = zoo_offload._warm_planes
+
+    def warm(tables):
+        warmed.append(tables)
+        return warm_planes(tables)
+
+    def advise(fd, cmd, span):
+        commands.append((fd, *zoo_offload._RADVISORY.unpack(span)))
+
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", advise)
+    monkeypatch.setattr(zoo_offload, "_warm_planes", warm)
+    prior = table._planes
+    np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+    assert table._planes is not prior
+    assert warmed == [table._tables[1:]] and table._plane_start == 1
+    assert commands and all(width > table._tables[0].fields[0].row_bytes for _, _, width in commands)
+    table._planes.join()
+    commands.clear()
+
+    # A read reaching before the shards still being warmed widens the warming; one inside them does not.
+    for start, widened in ((2, True), (1, False)):
+        table._cache.ids.fill(-1)
+        busy = SimpleNamespace(is_alive = lambda: True)
+        object.__setattr__(table, "_planes", busy)
+        object.__setattr__(table, "_plane_start", start)
+        np.testing.assert_array_equal(_bits(table(ids)), _bits(module(ids)))
+        assert (table._planes is not busy) == widened and table._plane_start == 1
+    object.__setattr__(table, "_planes", prior)
+    commands.clear()
+
+    with monkeypatch.context() as sparse:
+        sparse.setattr(zoo_offload, "_STAGED_ROWS", 8)
+        sparse.setattr(zoo_offload.mmap, "PAGESIZE", 128)
+        table._cache.ids.fill(-1)
+        prior = table._planes
+        sparse_ids = mx.array([[int(start) + row for start in table._offsets[:-1] for row in (5, 6)]])
+        np.testing.assert_array_equal(_bits(table(sparse_ids)), _bits(module(sparse_ids)))
+        assert table._planes is prior
+        for shard in table._tables:
+            for fd, field in zip([shard.cached_fd, *(f.fd for f in shard.fields[1:])], shard.fields):
+                assert (fd, field.offset + 5 * field.row_bytes, 2 * field.row_bytes) in commands
+    table._planes.join()
+    commands.clear()
+
+    def fail_late(*args):
+        advise(*args)
+        if len(commands) == 10:
+            raise OSError
+
+    drained = []
+    wait, read = zoo_offload.wait, zoo_offload.read_ranges
+
+    def drain(tasks):
+        wait(tasks)
+        drained.extend(tasks)
+
+    def fallback(*args):
+        assert drained and all(task.done() for task in drained)
+        return read(*args)
+
+    monkeypatch.setattr(zoo_offload, "wait", drain)
+    monkeypatch.setattr(zoo_offload, "read_ranges", fallback)
+    monkeypatch.setattr(zoo_offload.fcntl, "fcntl", fail_late)
+    np.testing.assert_array_equal(_bits(table(ids + 1)), _bits(module(ids + 1)))
+    assert len(commands) == 10
+
+
 def test_prefetched_rows_are_looked_up_from_the_row_cache(tmp_path, monkeypatch):
     _skip_without_uncached_reads(tmp_path)
     monkeypatch.setattr(zoo_offload.sys, "platform", "darwin")
@@ -1558,6 +1995,50 @@ def test_offloaded_experts_match_stock(tmp_path, lib, fraction):
     for got, want in zip(actual, expected):
         assert got.shape == want.shape
         np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
+@pytest.mark.parametrize("mode, hidden", [("mxfp4", 256), ("affine", 256), ("mxfp4", 7168), ("affine", 7168)])
+def test_offloaded_mistral5_experts_match_stock(tmp_path, mode, hidden):
+    """omlx's names on disk; at 7168 mlx-vlm splits each expert's down projection in four."""
+    language = pytest.importorskip("mlx_vlm.models.mistral5.language")
+    from mlx_vlm.models.mistral5.config import TextConfig, from_consolidated
+
+    params = json.loads(json.dumps(MISTRAL5_PARAMS))
+    params["moe"].update(num_experts = 64, num_experts_per_tok = 4, expert_hidden_dim = hidden, expert_latent_dim = 128)
+    config = TextConfig.from_dict(from_consolidated(params)["text_config"])
+    spec = MISTRAL5_EXPERT_FORMATS[mode]
+    arrays = _mistral5_experts(params["moe"], spec)
+    disk = {f"language_model.model.layers.0.mlp.switch_mlp.{fc.replace('fc', 'w')}.{leaf}": stored for (fc, leaf), (stored, _) in arrays.items()}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), disk)
+
+    def build():
+        layer = nn.Module()
+        layer.ffn = language.ShortcutMoE(config)
+        for (fc, leaf), (_, array) in arrays.items():
+            linear = layer.ffn.experts[fc]
+            linear[leaf], linear.group_size, linear.bits, linear.mode = array, *spec.values()
+        model = _holder("layers", [layer])
+        model.eval()
+        return model
+
+    calls = []
+    for i, (batch, length, among) in enumerate(((1, 1, 64), (1, 4, 64), (20, 2, 64), (1, 10, 64), (1, 12, 12), (1, 30, 64), (2, 100, 64), (1, 100, 12))):
+        x = mx.random.normal((batch, length, 128), key = mx.random.key(i)).astype(mx.bfloat16)
+        calls.append((x, _routes((batch, length), 100 + i, among), mx.random.uniform(shape = (batch, length, 4), key = mx.random.key(i))))
+    for fraction, cast in ((1.0, None), (0.75, None), (0.75, mx.float32)):
+        stock = build()
+        if cast is not None:
+            _convert_mlx_dtype(stock, cast)
+        expected = [stock.language_model.model.layers[0].ffn.experts.weighted(*call) for call in calls]
+        model = build()
+        found = offloadable(model, str(tmp_path), cast_dtype = cast)
+        report = offload_experts(model, str(tmp_path), fraction, cast_dtype = cast)
+        experts = model.language_model.model.layers[0].ffn.experts
+        assert report["on_disk_bytes"] == sum(array.nbytes for array in disk.values())
+        assert cast is not None or report["on_disk_bytes"] == found["expert_bytes"]
+        assert report["resident_bytes"] == found["expert_bytes"] * (8 if fraction == 1.0 else 16) // 64
+        for got, want in zip([experts.weighted(*call) * 1 for call in calls], expected):
+            np.testing.assert_array_equal(_bits(got), _bits(want))
 
 
 @pytest.mark.parametrize("int8", [False, True])
@@ -2378,6 +2859,28 @@ def test_offload_inventory(tmp_path):
     assert offload_inventory(str(partial))["experts"] == "its routed experts are not quantized"
 
 
+def test_mistral5_offload_is_priced_from_any_config(tmp_path):
+    pytest.importorskip("mlx_vlm.models.mistral5")
+    stack = mx.zeros((512, 32, 4), mx.uint32)
+    text = {"num_key_value_heads": 1, "head_dim": 256, "vocab_size": 8, "hybrid_layer_pattern": "M-MEM*E*-"}
+    forms = {  # config, experts' names, cache values a token
+        "omlx": ({**text, "num_hidden_layers": 5, "num_experts_per_tok": 10, "index_head_dim": 128}, "mlp.switch_mlp.w", 2 * (2 * 256 + 128)),
+        "mlx-vlm": ({**text, "moe": {"num_experts_per_tok": 10}, "dsa": {"head_dim": 128}}, "ffn.experts.fc", 2 * (2 * 256 + 128)),
+        "release": (MISTRAL5_PARAMS, None, 2 * 128 + 32),
+        "mimo": ({"num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 8, "hybrid_layer_pattern": [0, 1], "index_head_dim": 4}, None, 2 * 2 * 2 * 8),
+    }
+    for form, (config, name, values) in forms.items():
+        folder = tmp_path / form
+        folder.mkdir()
+        (folder / ("params.json" if form == "release" else "config.json")).write_text(json.dumps(config))
+        assert zoo_offload.context_bytes(str(folder), 1000) - zoo_offload.context_bytes(str(folder), 0) == 2 * 2 * 1000 * values
+        if name is not None:
+            mx.save_safetensors(str(folder / "model.safetensors"), {
+                f"language_model.model.layers.1.{name}{i}.{leaf}": stack for i in (1, 2) for leaf in ("weight", "scales")})
+            inventory = offload_inventory(str(folder))
+            assert (inventory["experts"], inventory["expert_bytes"], inventory["expert_floor_bytes"]) == (None, 4 * stack.nbytes, 4 * stack.nbytes * 10 // 512)
+
+
 def test_plan_offload_rule(units):
     assert [zoo_offload.prefill_step_limit(budget=b, resident=4, inventory=_inventory(), context_cost=lambda t, s: 16 + s, context=4096, ple=None, experts=None) for b in (4209, 8306, 16498)] == [4095, 8192, 8192]
     plan = lambda ple, experts, context, step: {"ple": ple, "experts": experts, "context": context, "prefill_step": step}
@@ -2449,7 +2952,7 @@ def test_context_bytes(tmp_path):
 def test_auto_offload(tmp_path, monkeypatch):
     # The rule keeps 4 GiB of margin and reserve, so a small runner's own budget fits nothing.
     device_info = mx.device_info
-    monkeypatch.setattr(mx, "device_info", lambda: {**device_info(), "max_recommended_working_set_size": 64 << 30})
+    monkeypatch.setattr(mx, "device_info", lambda *args: {**device_info(*args), "max_recommended_working_set_size": 64 << 30})
     model = _lazy_copy(lambda: _moe("lm"), str(tmp_path))
     (tmp_path / "config.json").write_text(json.dumps({"num_experts_per_tok": 4, "vocab_size": 16, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 8}))
     with warnings.catch_warnings():

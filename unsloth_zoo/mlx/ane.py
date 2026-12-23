@@ -43,8 +43,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from ._memory import (_BANKS, _BANK_LOCK, _PRESSURE_CRITICAL, _PRESSURE_WARN, _WIRED_FACTOR, _libc,
-                      _pressure_level, _working_set)
+from ._memory import (_BANKS, _BANK_LOCK, _PRESSURE_CRITICAL, _PRESSURE_WARN, _WIRED_FACTOR,
+                      _pressure_level, _vm_statistics, _working_set)
 
 __all__ = ["AneError", "available", "Surface", "Program", "Blob", "Function",
            "AnePrefillStatus", "prepare_ane_prefill", "release_ane_prefill", "ane_prefill_mlp"]
@@ -660,18 +660,10 @@ def _split_bytes(mlp, k):
     return _WIRED_FACTOR * 3 * k * _logical_shape(_projections(mlp)[2])[0]
 
 
-class _VMStatistics(ctypes.Structure):
-    _fields_ = [("free", ctypes.c_uint32), ("active", ctypes.c_uint32), ("inactive", ctypes.c_uint32),
-                ("wire", ctypes.c_uint32), ("rest", ctypes.c_uint8 * 256)]
-
-
 def _wired_bytes():
     """System-wide wired memory (Neural Engine buffers show); None if the kernel is silent."""
-    libc = _libc()
-    stats, count = _VMStatistics(), ctypes.c_uint32(38)   # HOST_VM_INFO64_COUNT
-    if libc.host_statistics64(libc.mach_host_self(), 4, ctypes.byref(stats), ctypes.byref(count)):   # HOST_VM_INFO64
-        return None
-    return stats.wire * ctypes.c_size_t.in_dll(libc, "vm_kernel_page_size").value
+    found = _vm_statistics()
+    return None if found is None else found[0].wire * found[1]
 
 
 def _memory_budget():

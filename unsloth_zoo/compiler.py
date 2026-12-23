@@ -2218,6 +2218,9 @@ def _verified_cache_source(function_location, expected_digest):
     return source
 
 
+_GENERATED_MODULE_COPIES = {}
+
+
 def _exec_verified_source(source, file_location, module_name):
     """Build and run a module from `source`, never reopening `file_location`.
 
@@ -2237,6 +2240,13 @@ def _exec_verified_source(source, file_location, module_name):
     except Exception:
         sys.modules.pop(module_name, None)
         raise
+    # Dynamo keeps the first module seen per __name__, so rebuilt copies get unique names; __module__ stays plain for pickling.
+    copies = _GENERATED_MODULE_COPIES.setdefault(module_name, [])
+    copies.append(new_module)
+    if len(copies) > 1:
+        for number, copy in enumerate(copies, 1):
+            copy.__name__ = f"{module_name}__r{number}"
+            sys.modules[copy.__name__] = copy
     return new_module
 pass
 

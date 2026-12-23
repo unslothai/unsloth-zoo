@@ -502,6 +502,51 @@ def test_a_checkpointed_layer_hands_its_shared_dict_writes_to_later_layers():
 
 
 @metal_only
+@pytest.mark.parametrize("compiled", [False, True])
+def test_a_checkpointed_layer_repeats_its_dropout_masks_in_the_backward(compiled):
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = LoRALinear.from_base(nn.Linear(8, 8), r=4, dropout=0.5)
+            self.proj.lora_b = mx.random.normal(self.proj.lora_b.shape)
+
+        def __call__(self, x):
+            own = mx.random.bernoulli(0.9, x.shape, mx.random.key(7))  # a key of the layer's own is left alone
+            return x + self.proj(x * own)
+
+    class Outer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first, self.second = Layer(), Layer()
+
+        def __call__(self, x):
+            return self.second(self.first(x))
+
+    mx.random.seed(0)
+    model, x = nn.Sequential(Outer(), Layer()), mx.random.normal((4, 8))
+
+    def run():
+        step = nn.value_and_grad(model, lambda x: (model(x) ** 2).mean())
+        if compiled:
+            state = [model.state, mx.random.state]
+            step = mx.compile(step, inputs=state, outputs=state)
+        mx.random.seed(1)
+        return [step(x) for _ in range(2)]  # the second step sees where the first left the global key
+
+    expected = run()
+    for classes in ([Layer], [Layer, Outer]):
+        for cls in classes:
+            mlx_utils._patch_layer_class_for_gc(cls)
+        try:
+            got = run()
+        finally:
+            for cls in classes:
+                mlx_utils._unpatch_layer_class_gc(cls)
+        for (_, value), (key, ref) in zip(tree_flatten(got), tree_flatten(expected)):
+            assert mx.allclose(value, ref, atol=1e-5), key
+
+
+@metal_only
 @pytest.mark.parametrize("appends", ["input", "output"])
 @pytest.mark.parametrize("keyword", [False, True])
 def test_a_checkpointed_layer_hands_its_list_appends_to_later_layers(appends, keyword):
@@ -5218,3 +5263,44 @@ def test_muse_glimmer_compile_patches_merge_images_and_pooled_videos_as_mlx_vlm_
     assert mx.allclose(mx.concatenate([image_only, video_only], axis=1), stock, atol=1e-5).item()
     with pytest.raises(ValueError, match="do not match"):
         model.get_input_embeddings(ids[:, :4], image, image_grid_thw=kwargs["image_grid_thw"])
+
+
+@metal_only
+def test_mistral5_functions_keep_their_values_and_gain_gradients(monkeypatch):
+    attention = pytest.importorskip("mlx_vlm.models.mistral5.attention")
+    from mlx_vlm.models.mistral5 import gdp, language
+    from unsloth_zoo.mlx.loader import _ensure_mistral5_gradients
+
+    stock = attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts
+    stock_kernel = attention.gated_delta_kernel
+    for module, name in ((attention, "round_fp8"), (attention, "gated_delta_kernel"), (gdp, "_unit_lower_inverse"), (language, "reduce_experts")):
+        monkeypatch.setattr(module, name, getattr(module, name))
+    _ensure_mistral5_gradients("mistral5")
+    noise = lambda i, shape, dtype = mx.float32: mx.random.normal(shape, key = mx.random.key(i)).astype(dtype)
+
+    def check(patched, original, reference, primals, cotangent, unused = 0):
+        [value], grads = mx.vjp(patched, primals, [cotangent])
+        assert mx.array_equal(value, original(*primals)) and value.dtype == cotangent.dtype
+        for i, (grad, expected) in enumerate(zip(grads, mx.vjp(reference, primals, [cotangent])[1], strict = True)):
+            assert mx.allclose(grad, expected, rtol = 1e-2, atol = 1e-3).item() and (mx.abs(expected).max().item() > 0) == (i >= unused)
+
+    x = noise(0, (2, 3, 128), mx.bfloat16)
+    assert not mx.array_equal(attention.round_fp8(x, 128), x)
+    check(lambda x: attention.round_fp8(x, 128), lambda x: stock[0](x, 128), lambda x: x, [x], noise(1, x.shape, x.dtype))
+    for heads in (24, 2):
+        lower = mx.tril(noise(2, (1, heads, 64, 64)) * 0.05, k = -1)
+        strict = lambda inverse: lambda x: inverse(mx.tril(x, k = -1))
+        check(strict(gdp._unit_lower_inverse), strict(stock[1]), strict(gdp._portable_inverse), [lower], mx.tril(noise(3, lower.shape), k = -1))
+    routed, weights = noise(4, (4, 6, 128), mx.bfloat16), mx.abs(noise(5, (1, 3, 2)))
+    for order in (None, mx.array([3, 0, 5, 1, 4, 2], dtype = mx.uint32)):
+        rows, values = (mx.arange(6), routed.reshape(4, 1, 3, 2, 1, 128)) if order is None else (order, routed)  # an unsorted call keeps its batch axes
+        dense = lambda v, w: (v.reshape(4, 6, 128)[:, rows].reshape(4, 1, 3, 2, 128) * w[..., None]).sum(axis = (0, 3)).astype(mx.bfloat16)
+        check(lambda v, w: language.reduce_experts(v, w, order), lambda v, w: stock[2](v, w, order), dense, [values, weights], noise(6, (1, 3, 128), mx.bfloat16))
+        assert mx.array_equal(language.reduce_experts(values.astype(mx.float16), weights, order), stock[2](values.astype(mx.float16), weights, order))
+    shapes = ((2, 6, 2, 32), (2, 6, 2, 32), (2, 6, 2, 8), (2, 6, 2), (2, 6, 2), (2, 2, 8, 32))
+    primals = [noise(10 + i, shape) * 0.1 for i, shape in enumerate(shapes)]
+    for mask in ((), (mx.array([[True] * 6, [False, False, True, True, True, True]]),)):
+        shown = mask[0][..., None, None] if mask else 1  # the kernel writes zeros at a masked step
+        for part, (shape, scale) in enumerate((((2, 6, 2, 8), shown), (shapes[-1], 1))):
+            output = lambda update, scale = None: lambda *p: update(*p, *mask)[part] * (1 if scale is None else scale)
+            check(output(attention.gated_delta_kernel), output(stock_kernel), output(attention.gated_delta_ops, scale), primals, noise(20, shape), unused = part)  # no query reaches the state
