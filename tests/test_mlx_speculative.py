@@ -2983,6 +2983,54 @@ def test_attention_tree_prices_a_wide_copy_as_one_pass():
     assert engine._attention_copy_plan(state, budget, 16).rows == (RowPlan("copy", 7),)
 
 
+@pytest.mark.parametrize("served, price, copied", [(16, 1.4, 15), (16, 3.0, 7), (0, 1.4, 7), (16, None, 7)])
+def test_attention_tree_prices_a_wide_copy_without_wide_trees(monkeypatch, served, price, copied):
+    budget = SizedTreeBudget({8: 0.070}, frontier=True, compare_chain=True)
+    engine = _attention_steps(SimpleNamespace(tree_budget=budget))
+    engine._cache, state = [], engine._rows[0].state
+    monkeypatch.setattr(I, "attention_tree_fits", lambda *_: True)
+    monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: tuple(n for n in widths if n <= served))
+    state.remaining, state.stats.copy, budget.wide_price = 64, _Ema(0.99), price
+    for _ in range(budget.RATE_ROUNDS):
+        budget.observe(8, set(range(1, 8)), 0.070)   # 8 tokens a tree: two passes for a copy's 15 do not pay
+        budget.observe_copyable(8, 7)
+    budget._emitted.value = budget._copyable[0].value = 7.0
+    state.copy_available = 15
+    assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", copied),)
+    if copied > 7:   # what these widths took replaces the warm-up's price
+        engine.controller.verify_cost[1] = {n: _Ema(0.210, 2) for n in range(9, 17)}
+        assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
+
+
+def test_attention_tree_prices_a_wide_copy_over_the_fastest_narrow_round(monkeypatch):
+    budget = SizedTreeBudget({3: 0.040, 5: 0.065, 8: 0.085}, frontier=True, compare_chain=True)
+    engine = _attention_steps(SimpleNamespace(tree_budget=budget))
+    monkeypatch.setattr(engine, "_one_pass", lambda *_: True)
+    state, budget.wide_price = engine._rows[0].state, 2.5   # 100 ms, not 2.5 of the 8-row round
+    state.remaining, state.stats.copy, state.copy_available = 64, _Ema(0.99), 15
+    for _ in range(budget.RATE_ROUNDS):
+        for rows, seconds in budget.prior_work.items():
+            budget.observe(rows, {1}, seconds)
+        budget.observe_copyable(8, 1)
+    assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 15),)
+    budget.wide_price = 5.0   # 200 ms, over twice the 8-row round's 85
+    assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
+
+
+@pytest.mark.parametrize("batch, width, ragged, fits, fast, served, runs", [
+    (1, 9, False, True, False, 16, True), (1, 16, False, True, False, 16, True), (1, 8, False, True, False, 16, False),
+    (1, 12, False, False, False, 16, False), (1, 12, False, True, True, 16, False), (1, 12, True, False, False, 16, False),
+    (1, 12, False, True, False, 8, False), (2, 16, True, False, False, 16, True), (2, 16, False, True, False, 16, False), (3, 12, True, True, False, 16, False),
+])
+def test_attention_wide_blocks_run_in_one_pass_where_the_split_kernel_serves_them(monkeypatch, batch, width, ragged, fits, fast, served, runs):
+    engine = _attention_steps(SimpleNamespace(tree_budget=SizedTreeBudget({8: 1.0}, compare_chain=True)))
+    engine._cache, engine._ragged_batch_rounds = [], ragged
+    monkeypatch.setattr(I, "attention_tree_fits", lambda *_: fits)
+    monkeypatch.setattr(I, "_fast_verify_decision", lambda *_: fast)
+    monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: tuple(n for n in widths if n <= served))
+    assert engine._one_pass(batch, width) is runs
+
+
 @pytest.mark.parametrize("widths, shape, compare, calls", [
     ((8, 16), (1, 16), True, [16]), ((8, 16), (1, 9), True, [9]), ((8, 16), (1, 13), True, [13]), ((8, 16), (1, 8), True, [8]), ((8, 16), (1, 17), True, [8, 8, 1]),
     ((8, 16), (2, 12), True, [8, 4]), ((4, 8), (1, 12), True, [8, 4]), ((8, 16), (1, 12), False, [8, 4]),
@@ -3021,12 +3069,12 @@ def test_attention_chain_verifies_an_offered_width_in_one_pass(monkeypatch, widt
 
 
 @pytest.mark.parametrize("trial, offers", [
-    ([9.0, 1.12], True), ([9.0, 5.0, 1.12], True), ([1.0, 1.2, 1.2], False), ([None], False), ([9.0, None], False),
+    ([9.0, 1.12], True), ([9.0, 5.0, 1.12], True), ([1.0, 1.2, 1.3], False), ([None], False), ([9.0, None], False),
     ([I._AttentionTreeUnavailable("mask")], False), ([9.0, RuntimeError("refused")], False),
     ([9.0, RuntimeError("[METAL] Command buffer execution failed: Caused GPU Timeout Error")], False),
 ])
 def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatch, trial, offers):
-    now, rounds = 0.0, []
+    now, rounds, prices = 0.0, [], []
     monkeypatch.setattr(I, "attention_tree_fits", lambda *_: True)
     monkeypatch.setattr(I, "_tree_rows_exact", lambda *_: False)
     monkeypatch.setattr(S, "time", SimpleNamespace(perf_counter=lambda: now))
@@ -3054,6 +3102,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
             S._warm_trees(engine, drafter, lambda rows: rows / 8)
         budget = drafter.tree_budget
         assert engine._rows[0].draft.tree_rows == 0 and next(outcomes, None) is None and budget.compare_chain and not budget.pinned
+        prices.append(budget.wide_price)
         return budget.prior_work, budget._prices, budget._plain_prior, drafter.tree_calibration.alpha.tolist(), list(rounds)
     narrow, tried = warmed((3, 8), []), warmed((3, 8, 16), trial)
     assert narrow[4] == [(8, 3, 8, 7), (8, 8, 8, 7), "plain", "plain"]
@@ -3062,6 +3111,8 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
     else:
         assert tried[:4] == narrow[:4] and narrow[3] == S.TreeCalibration(7).alpha.tolist()
+        timed = [cost for cost in trial[1:] if isinstance(cost, float)]   # refused as a tree, it still prices a copy
+        assert prices == [None, pytest.approx(min(timed)) if timed else None]
 
 
 @pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])

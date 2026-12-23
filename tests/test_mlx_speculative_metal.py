@@ -4247,6 +4247,39 @@ def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, ro
         seen.clear()
 
 
+# 260 keys are past the split kernel's cutoff for more than 8 rows, 23 below it.
+@pytest.mark.parametrize("dtype, prompt, width, passes, split", [
+    (mx.bfloat16, 260, 16, [16], [16]), (mx.float16, 260, 11, [11], [11]), (mx.bfloat16, 23, 16, [16], []),
+    (mx.bfloat16, 260, 18, [8, 8, 2], []), (mx.float32, 260, 11, [8, 3], []),
+])
+def test_glimmer_round_of_one_request_reads_a_wide_block_in_one_pass(dtype, prompt, width, passes, split, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import inference, speculative as S
+
+    if not inference.attention.split_tree_attention_ready(16):
+        pytest.skip("Needs the split kernel at 16 rows")
+    lm, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), []
+    engine = S.SpeculativeEngine(lm, _rounds_only())
+    engine.add(row := _glimmer_round_row(lm, 0, prompt))   # past the 16-row window
+    history, call, launched, kernel = list(row.prompt), type(lm).__call__, [], inference.attention.split_verify_attention
+    monkeypatch.setattr(inference.attention, "split_verify_attention", lambda q, *args, **kwargs: launched.append(q.shape[2]) or kernel(q, *args, **kwargs))
+    # What loading a model installs.
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", inference.attention.fused_sdpa_over(mx.fast.scaled_dot_product_attention))
+    monkeypatch.setattr(type(lm), "__call__", lambda self, ids, *args, **kwargs: seen.append(ids.shape[1]) or call(self, ids, *args, **kwargs))
+    for keep in (3, width):
+        block = mx.random.randint(1, 100, (1, width), key = mx.random.key(keep))
+        with inference.fused_centered_decoder(lm):
+            logits, _, txn = engine._verify(block)
+        assert seen == passes and launched == split
+        history += block[0].tolist()
+        want = lm(mx.array([history])).logits[0, -width:]
+        assert mx.allclose(logits[0], want, atol = 2e-5 if dtype == mx.float32 else 0.02).item()
+        txn.commit([keep])
+        history = history[: len(history) - width + keep]
+        seen.clear()
+        launched.clear()
+
+
 @pytest.mark.parametrize("change", ["lose", "gain"])
 def test_glimmer_round_splits_wrapped_caches_after_a_request_leaves_or_joins(change, monkeypatch):
     from mlx_vlm.models import cache

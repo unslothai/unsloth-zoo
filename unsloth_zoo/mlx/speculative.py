@@ -1681,6 +1681,8 @@ class SizedTreeBudget:
     # A round costs about two plain steps.
     MIN_ROUND_TOKENS = 2.0
     pinned = 0
+    # A one-pass block of more than `_NARROW_TREE_ROWS` rows over the fastest narrower round, as warm-up timed them.
+    wide_price: float | None = None
 
     def __init__(self, tree_work: dict[int, float], *, frontier: bool = False, settle_each_reply: bool = False,
                  plain_prior: float | None = None, compare_chain: bool = False):
@@ -2765,12 +2767,19 @@ class SpeculativeEngine:
             tree_rate = max(tree_rate, beside)
         from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
 
+        from .attention import _SPLIT_VERIFY_MAX_ROWS
+
         measured = self.controller.verify_cost.get(1, {})
+        longest = self.controller._cap(state, state.copy_available)
+        widest = min(longest + 1, _SPLIT_VERIFY_MAX_ROWS)
+        wide = widest if budget.wide_price and self._one_pass(1, widest) else 0
         best, best_rate = None, tree_rate * self.controller.hysteresis if plain is None else 1 / plain
-        for count in range(1, self.controller._cap(state, state.copy_available) + 1):
+        for count in range(1, longest + 1):
             copy = RowPlan("copy", count)
             if budget.one_pass(count + 1):
                 prior = budget._cost(budget.widest)
+            elif _NARROW_TREE_ROWS < count + 1 <= wide:
+                prior = min(map(budget._cost, budget.prior_work)) * budget.wide_price
             else:
                 prior = budget._cost(min(rows, DECODE_BLOCK_SIZE)) * math.ceil((count + 1) / DECODE_BLOCK_SIZE)
             estimate = measured.get(count + 1)
@@ -2893,6 +2902,21 @@ class SpeculativeEngine:
                 txn.abort()
             raise
 
+    def _one_pass(self, batch: int, width: int) -> bool:
+        """Whether a block of `width` rows a request runs in one pass, not in mlx-vlm's pieces of 8."""
+        if width <= _NARROW_TREE_ROWS or batch * width > _BATCH_PASS_ROWS:
+            return False
+        from .inference import _fast_verify_decision, attention_tree_fits, split_tree_widths
+
+        if batch == 1:
+            budget = getattr(self.drafter, "tree_budget", None)
+            if isinstance(budget, SizedTreeBudget) and budget.one_pass(width):
+                return True
+            fits = not _fast_verify_decision(self.lm) and attention_tree_fits(self.lm, self._cache)
+        else:
+            fits = self._ragged_batch_rounds
+        return fits and bool(split_tree_widths(self.lm, self._cache, (width,)))
+
     def _verify_block(self, inputs: mx.array):
         if self._exact:
             out = self.lm(inputs, cache = self._cache, speculative_verify = True, **{"capture_layer_ids": [], **self._kwargs()})
@@ -2917,18 +2941,12 @@ class SpeculativeEngine:
                     raise
             return logits, self._hidden(out), _rows_trimmed(transaction)
         self._materialize_deferred()
-        from .inference import split_tree_widths, submitting_cache_writes, verify_block_attention
+        from .inference import submitting_cache_writes, verify_block_attention
         with verify_block_attention():
             if self._marked_rows and inputs.shape[1] <= self._marked_rows:
                 out = self.lm(inputs, cache = self._cache, speculative_verify = True, **self._kwargs())
                 return out.logits, self._hidden(out), out.gdn_states
-            width, budget = inputs.shape[1], getattr(self.drafter, "tree_budget", None)
-            if inputs.shape[0] == 1:
-                wide = isinstance(budget, SizedTreeBudget) and budget.one_pass(width)
-            else:
-                wide = (self._ragged_batch_rounds and _NARROW_TREE_ROWS < width and inputs.size <= _BATCH_PASS_ROWS
-                        and bool(split_tree_widths(self.lm, self._cache, (width,))))
-            forward = _verify_in_one_pass if wide else self._verify_forward
+            forward = _verify_in_one_pass if self._one_pass(*inputs.shape[:2]) else self._verify_forward
             out, transaction = forward(submitting_cache_writes(self.lm), inputs, self._cache, **self._kwargs())
         return out.logits, self._hidden(out), transaction
 
@@ -4881,6 +4899,8 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, wide: i
                 return
             mx.synchronize(engine._stream)
             price = (time.perf_counter() - started) / narrow_seconds
+            if attempt:
+                budget.wide_price = min(price, budget.wide_price or price)
             if attempt and price <= _WIDE_ROUND_PRICE:
                 work = {**budget.prior_work, wide: budget.prior_work[budget.widest] * price}
                 budget = SizedTreeBudget(work, frontier = True, plain_prior = budget._plain_prior, compare_chain = True)
