@@ -33,7 +33,7 @@ from unsloth_zoo.mlx import inference as zoo_inference
 from unsloth_zoo.mlx import offload as zoo_offload
 from unsloth_zoo.mlx.loader import (
     FastMLXModel, _MLXQuantizationSpec, _apply_mlx_quantization, _apply_offload, _auto_offload,
-    _convert_mlx_dtype, _finish_load, _load_mlx_vlm_with_extra_weight_filter, _mlx_save_pretrained_merged, _settle_offload,
+    _convert_mlx_dtype, _eval_in_chunks, _finish_load, _load_mlx_vlm_with_extra_weight_filter, _mlx_save_pretrained_merged, _settle_offload,
 )
 from unsloth_zoo.mlx.offload import (
     DiskEmbedding, OffloadSwitchGLU, context_bytes, offload_experts, offload_footprint, offload_inventory,
@@ -459,6 +459,39 @@ def test_load_reads_weights_wired(tmp_path, monkeypatch, cast, device):
             _finish_load(model, None)
     assert set(at_eval) == {(mx.device_info(mx.gpu)["max_recommended_working_set_size"], 1)}  # no PLE cache grows meanwhile
     assert limits[-1] == zoo_offload._ram_holds == 0
+
+
+@pytest.mark.parametrize("load_first", [True, False])
+def test_a_load_overlapping_a_generation_restores_the_wired_limit(tmp_path, monkeypatch, load_first):
+    from unsloth_zoo.mlx.generate import generation_mode
+
+    def limit():
+        found = mx.set_wired_limit(0)
+        mx.set_wired_limit(found)
+        return found
+
+    @contextlib.contextmanager
+    def generation():
+        with generation_mode(nn.Linear(4, 4)), zoo_inference._wired_limit_of(0, None):
+            yield
+
+    def overlap(*args):
+        monkeypatch.setattr(mx, "eval", real_eval)
+        other.submit(reply.__enter__ if load_first else finish).result()
+        real_eval(*args)
+
+    before, real_eval, reply = limit(), mx.eval, generation()
+    finish = lambda: reply.__exit__(None, None, None)
+    model = _lazy_model(tmp_path)
+    with concurrent.futures.ThreadPoolExecutor(1) as other:
+        if not load_first:
+            other.submit(reply.__enter__).result()
+        monkeypatch.setattr(mx, "eval", overlap)
+        _eval_in_chunks(model.parameters())
+        if load_first:
+            assert limit() == mx.device_info(mx.gpu)["max_recommended_working_set_size"]
+            other.submit(finish).result()
+    assert limit() == before
 
 
 def test_unwalkable_weights_report_but_do_not_fail_the_load(tmp_path, capsys):
