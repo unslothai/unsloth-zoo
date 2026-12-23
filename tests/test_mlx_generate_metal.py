@@ -2289,7 +2289,7 @@ def test_non_nax_paired_half_2g32_preserves_rows_and_wide_columns(monkeypatch):
 
 @pytest.mark.parametrize("bits,group_size,dtype", [(4, 64, mx.bfloat16), (2, 32, mx.float16), (3, 32, mx.bfloat16),
                                                    (6, 128, mx.float16), (8, 64, mx.bfloat16), (5, 64, mx.bfloat16),
-                                                   (2, 128, mx.bfloat16)])
+                                                   (2, 128, mx.bfloat16), (8, 64, mx.float16)])
 @apple_gpu_only
 def test_non_nax_lanes_store_x_first_where_it_pays_with_the_same_bits(monkeypatch, bits, group_size, dtype, lane_metal_launches):
     from unsloth_zoo.mlx import matmul
@@ -2303,16 +2303,18 @@ def test_non_nax_lanes_store_x_first_where_it_pays_with_the_same_bits(monkeypatc
         m.setattr(matmul, "_lane_table_pays", lambda *a: False)
         expected = [matmul.lane_qmm(x, *w, group_size, bits) for w in weights]
         mx.eval(expected)
-    stored = set()
+    stored, passes = set(), {}
     for rows in (4, 5, 8, 9, 13, 16, 17, 23, 24, 25, 32):
         want = [y[-rows:] for y in expected]
         lane_metal_launches.clear()
         assert _same_bits(matmul.lane_qmms(x[-rows:], weights, group_size, bits), want), rows
-        (name, _, _), = lane_metal_launches
+        (name, grid, _), = lane_metal_launches
+        passes[rows] = grid[2]
         stored |= {rows} if "_table_" in name else set()
         assert _same_bits([matmul.lane_qmm(x[-rows:], *w, group_size, bits) for w in weights], want), rows
         assert ["_table_" in name for name, _, _ in lane_metal_launches[1:]] == [rows in stored, False]
     assert stored == {13, 16, 17, 23, 24, 25, 32} | ({9} if bits != 8 else set()) | ({5, 8} if paired else set())
+    assert [passes[rows] for rows in (17, 23, 24, 32)] == [1 if bits == 8 else 2] * 3 + [2]
     assert not matmul._lane_stored_layout(8, (8192,), 1024, group_size, bits, False).stored   # too shallow
     wide = _quantized(8192, k, group_size, dtype, bits, seed=3)
     with monkeypatch.context() as m:

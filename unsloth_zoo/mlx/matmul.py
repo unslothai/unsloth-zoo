@@ -2175,6 +2175,8 @@ def _lane_stored_layout(M, Ns, K, group_size, bits, nax_on):
     layout = _lane_simd_layout(M, max(Ns), K, group_size, bits, nax_on)
     if layout.one_row_tail or not _lane_table_pays(M, Ns, K, group_size, bits, nax_on):
         return layout
+    if bits == 8 and layout.short_tail:   # reading byte codes costs more than another tile's arithmetic
+        return layout._replace(stored = True, rows = 24, columns = 1, short_tail = False)
     if layout.columns > 2:   # wider tiles only share the reads of x, which the table already does
         layout = _lane_simd_layout(M, max(Ns), K, group_size, bits, nax_on, columns = 2)
     return layout._replace(stored = True)
