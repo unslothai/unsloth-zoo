@@ -13,8 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Training must see an image as inference does. The collator stretched images inside messages to multiples of two
-patches (240x40 to 256x32) and shrank them to 512 pixels for Gemma 4, whose processor then enlarged them again."""
 
 import importlib
 import pickle
@@ -71,7 +69,6 @@ def _image(width, height):
 
 
 def _seen(collator, image, **extra):
-    """The image the collator hands to the processor, for the notebook's messages and for prompt / completion rows."""
     messages = [{"role": "user", "content": [{"type": "image", "image": image, **extra}]}]
     row = collator._resize_images_inplace(collator._extract_images_videos_for_example({}, messages)[0])
     pc = collator._resize_images_inplace(collator._extract_images_for_pc({}, messages, [])[0])
@@ -99,10 +96,10 @@ def test_fixed_budget_models_train_on_the_pixels_inference_sees(family, size):
     seen = _seen(collator, image)
     want, want_layout = _pixels(collator, image)
     got, got_layout = _pixels(collator, seen)
-    assert got.shape == want.shape  # the same tokens, so the same memory
+    assert got.shape == want.shape
     assert all(torch.equal(torch.as_tensor(got_layout[k]), torch.as_tensor(want_layout[k])) for k in want_layout)
     assert float((got - want).norm() / (want - want.mean()).norm()) < 0.05
-    assert seen.size[0] * seen.size[1] <= 5 * 896 * 896  # a batch does not hold every photo at full size
+    assert seen.size[0] * seen.size[1] <= 5 * 896 * 896
 
 
 @pytest.mark.parametrize("family", ["qwen2_5_vl", "qwen3_vl"])

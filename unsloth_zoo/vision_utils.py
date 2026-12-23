@@ -707,7 +707,7 @@ def _decode_image(image) -> Image.Image:
 
 def fetch_image(
     ele: dict,
-    size_factor: int = IMAGE_FACTOR, # None keeps the image as it is, unless ele asks for a size
+    size_factor: int = IMAGE_FACTOR,
 ) -> Image.Image:
     if "image" in ele:
         image = ele["image"]
@@ -2020,12 +2020,11 @@ class _ImageSide:
 pass
 
 
-# Token count does not depend on the image size here, so the 512 pixel limit would only blur.
+# Token count is fixed for these models, so a 512 pixel limit would only blur.
 _FIXED_BUDGET_MODEL_TYPES = ("gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma")
 
 
 def _processor_image_size(image_processor, width, height):
-    """(width, height) the processor resizes this image to, None when it does not say."""
     if not getattr(image_processor, "do_resize", False): return None
     module = sys.modules.get(type(image_processor).__module__)
     preserving = getattr(module, "get_aspect_ratio_preserving_size", None)
@@ -2789,7 +2788,7 @@ class UnslothVisionDataCollator:
             target = _processor_image_size(image_processor, w, h)
             if target is None or target[0] * target[1] >= w * h: continue
             if _processor_image_size(image_processor, *target) != target:
-                # Gemma 4 would stretch 1008x576 again, to 1056x576: keep the aspect ratio at twice the size instead.
+                # Gemma 4 would stretch 1008x576 again to 1056x576; keep the aspect ratio at 2x the target.
                 scale = 2 * max(target[0] / w, target[1] / h)
                 smaller = (round(w * scale), round(h * scale))
                 if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: continue
