@@ -3316,6 +3316,35 @@ def _is_compressed_tensors(model):
     return str(getattr(method, "value", method)).lower() == "compressed-tensors"
 
 
+def _check_experts_were_decoded(model, quant):
+    """Fused experts are decoded by transformers' load conversions. A version that cannot do it leaves random or unscaled
+    experts, without an error."""
+    params = [name for name, _ in model.named_parameters()]
+    linear = torch.nn.Linear(1, 1, device = "meta")
+    for conversion in getattr(model, "_weight_conversions", None) or ():
+        sources, targets = ([p.rstrip("$") for p in getattr(conversion, f"_original_{side}_patterns", None)
+                             or getattr(conversion, f"{side}_patterns", None) or ()] for side in ("source", "target"))
+        target = next(iter(targets), "")
+        source = next((p for p in sources if ".experts.*." in p and ".weight" in p), None)
+        param = next((name for name in params if target and name.endswith(target)), None)
+        if source is None or param is None:
+            continue
+        from compressed_tensors.utils.match import is_match
+
+        expert = param[: -len(target)] + source.rpartition(".weight")[0].replace("*", "0")
+        scheme = next((group["weights"] for group in (quant.get("config_groups") or {}).values() if group.get("weights")
+                       and is_match(expert, linear, group["targets"], quant.get("ignore") or ())), None)
+        stored = ".weight" if scheme is None or scheme["num_bits"] == 8 else ".weight_packed"
+        decodes = scheme is None or any(_is_fp8_dequantize(op) for op in getattr(conversion, "operations", None) or ())
+        if not decodes or not any(p.endswith(stored) for p in sources):
+            import transformers
+
+            raise RuntimeError(
+                f"Unsloth: transformers {transformers.__version__} cannot load the experts of this FP8 / NVFP4 model, so "
+                "the model would be wrong. Update transformers, or load a 16-bit version of this model."
+            )
+
+
 def _dequantize_compressed_linears(model):
     """Decode the FP8 / NVFP4 layers of a compressed-tensors model to its own dtype and make it a plain model.
     compressed-tensors itself decodes them in the first forward, so this takes no more memory. PEFT, full finetuning and
@@ -3324,20 +3353,27 @@ def _dequantize_compressed_linears(model):
 
     if not _is_compressed_tensors(model):
         return False
-    layers = {name: module for name, module in model.named_modules()
-              if isinstance(module, torch.nn.Linear) and getattr(module, "weight_scale", None) is not None}
-    for module in layers.values():
+    layers = [(name, module) for name, module in model.named_modules()
+              if getattr(module, "weight_scale", None) is not None]
+    for _, module in layers:
         packed = getattr(module, "weight_packed", None)
-        if (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
+        if not isinstance(module, torch.nn.Linear) or (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
                 else packed.dtype != torch.uint8 or module.weight_scale.dtype != torch.float8_e4m3fn):
             return False
+
+    dtype, quant = _model_dtype(model), model.config.quantization_config
+    quant = quant if isinstance(quant, dict) else quant.to_dict()
+    schemes = [group.get("weights") or {} for group in (quant.get("config_groups") or {}).values()]
+    if not layers and not any(scheme.get("type") == "float" for scheme in schemes):
+        return False  # only INT4 / INT8 experts
+    _check_experts_were_decoded(model, quant)
 
     class _Tensors(dict):
         get_tensor = dict.__getitem__
 
-    dtype, quant = _model_dtype(model), model.config.quantization_config
-    block_size = _fp8_block_size_of(quant if isinstance(quant, dict) else quant.to_dict())
-    for name, module in layers.items():
+    block_size = _fp8_block_size_of(quant)
+    while layers:  # popped, so each layer is freed once decoded
+        name, module = layers.pop()
         scale = module.weight_scale.detach()
         if getattr(module, "weight_packed", None) is not None:
             weight = _nvfp4_dequantize(module.weight_packed, scale, getattr(module, "weight_global_scale", None))

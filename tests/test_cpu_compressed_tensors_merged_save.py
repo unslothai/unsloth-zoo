@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import pytest
 import torch
 
 pytest.importorskip("compressed_tensors")
 import transformers
+from packaging.version import Version
 from safetensors.torch import load_file, save_file
 
 from unsloth_zoo.cpu import FastCPUModel
@@ -111,8 +113,18 @@ def load(monkeypatch):
             return 96
 
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tokenizer())
-    return lambda folder, **kwargs: FastCPUModel.from_pretrained(
-        str(folder), max_seq_length = 32, load_in_4bit = False, **kwargs)[0]
+
+    def _load(folder, **kwargs):
+        try:
+            return FastCPUModel.from_pretrained(str(folder), max_seq_length = 32, load_in_4bit = False, **kwargs)[0]
+        except RuntimeError as error:
+            # 5.13 and 5.14 refuse FP8 experts themselves, with the second message.
+            refused = re.search("cannot load the experts|conversion of the weights", str(error))
+            if not refused or Version(transformers.__version__) >= Version("5.15"):
+                raise
+            pytest.skip(str(error))
+
+    return _load
 
 
 def _written(folder):
@@ -199,6 +211,27 @@ def test_an_int8_model_stays_quantized(load, tmp_path):
     (folder / "config.json").write_text(json.dumps(config))
     model = load(folder)
     assert model.config.quantization_config is not None and model.model.layers[0].mlp.up_proj.weight.dtype == torch.int8
+
+
+@pytest.mark.parametrize("kind", list(_KINDS))
+def test_experts_that_were_not_decoded_stop_the_load(load, tmp_path, kind):
+    from unsloth_zoo.cpu.loader import _check_experts_were_decoded
+
+    _checkpoint(tmp_path / "base", "qwen3_moe", kind)
+    quant = json.loads((tmp_path / "base" / "config.json").read_text())["quantization_config"]
+    model = load(tmp_path / "base")
+
+    class _Merge:  # a converter that only merges, as transformers 5.0 to 5.12 use
+        operations = []
+        _original_source_patterns = ["mlp.experts.*.down_proj.weight"]
+        _original_target_patterns = ["mlp.experts.down_proj"]
+
+    if not any(name.endswith("mlp.experts.down_proj") for name, _ in model.named_parameters()):
+        pytest.skip("this transformers keeps each expert as its own layers")
+    model._weight_conversions = [_Merge()]
+    with pytest.raises(RuntimeError, match = "cannot load the experts"):
+        _check_experts_were_decoded(model, quant)
+    _check_experts_were_decoded(model, {**quant, "ignore": ["re:.*mlp.experts.*"]})
 
 
 def test_nvfp4_experts_without_their_global_scale_stop_the_load():
