@@ -141,6 +141,26 @@ def test_an_unknown_token_that_is_not_text_comes_back(tmp_path):
     assert _read(out) == _read(source)
 
 
+@pytest.mark.parametrize("rebuilt", ["\ufffd", "\u00ef\u00bf\u00bd"])
+def test_tokens_that_are_not_text_keep_their_bytes(tmp_path, rebuilt):
+    tokens = [t.encode("utf-8") for t in _SOURCE["tokens"]]
+    tokens[5] = b"\xe2\x96"
+    source = tmp_path / "source.gguf"
+    writer = gguf.GGUFWriter(str(source), "llama")
+    writer.add_token_list(tokens)
+    writer.add_token_types(_SOURCE["token_type"])
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    written = _written(pre = "known")
+    written["tokens"][5] = rebuilt
+    result, out = _convert(tmp_path, written, "out.gguf", source)
+    assert result.returncode == 0, result.stderr
+    field = gguf.GGUFReader(str(out)).fields["tokenizer.ggml.tokens"]
+    assert [bytes(field.parts[i]) for i in field.data] == tokens
+
+
 def test_another_tokenizer_is_left_alone(tmp_path):
     written = _written(pre = "known")
     written["tokens"][2] = "other"

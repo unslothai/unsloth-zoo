@@ -3963,7 +3963,7 @@ def _unsloth_read_gguf_tokenizer(path):
         def value(kind):
             nonlocal pos
             if kind == 8:
-                return text().decode("utf-8", "replace")
+                return text().decode("utf-8", "surrogateescape")
             if kind == 9:
                 sub, count = struct.unpack_from("<IQ", data, pos)
                 pos += 12
@@ -3994,10 +3994,13 @@ def _unsloth_merge_gguf_tokenizer(source, written, special = ()):
     if not old or not new or len(new) < len(old) or not old_types or not new_types:
         return None
     plain = lambda token: token.replace("\\u2581", " ")
+    spelled = lambda token: token.encode("utf-8", "surrogateescape").decode("utf-8", "replace") \\
+        .replace("\\ufffd", "\\u00ef\\u00bf\\u00bd")
+    unreadable = lambda token: any(c == "\\ufffd" or "\\udc80" <= c <= "\\udcff" for c in token)
     replaced = []
     for index, (a, b) in enumerate(zip(old, new)):
-        # Runs of spaces have two spellings. A token that is not text is U+FFFD, or spelled byte by byte by the converter.
-        if a == b or plain(a) == plain(b) or "\\ufffd" in b or a.replace("\\ufffd", "\\u00ef\\u00bf\\u00bd") == b:
+        # Runs of spaces have two spellings. A token that is not text is U+FFFD, raw bytes, or spelled byte by byte.
+        if a == b or plain(a) == plain(b) or unreadable(b) or spelled(a) == b:
             continue
         if new_types[index] == 5 and b == f"[PAD{index}]":
             continue  # the rebuilt tokenizer has no token here and the converter filled the hole
@@ -4106,7 +4109,8 @@ def _unsloth_source_tokenizer():
                 pre.value = state["saved"]
             if not source:
                 continue
-            text = lambda v: v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else v
+            text = lambda v: v.decode("utf-8", "surrogateescape") if isinstance(v, (bytes, bytearray)) else v
+            raw = lambda v: v.encode("utf-8", "surrogateescape") if isinstance(v, str) else v
             written = {
                 k: (int(v.type), None if v.sub_type is None else int(v.sub_type),
                     [text(x) for x in v.value] if isinstance(v.value, (list, tuple)) else v.value)
@@ -4125,6 +4129,7 @@ def _unsloth_source_tokenizer():
                 del fields[key]
             kinds = gguf.GGUFValueType
             for key, (kind, sub, value) in merged.items():
+                value = [raw(x) for x in value] if isinstance(value, list) else raw(value)
                 fields[key] = type_of(value, kinds(kind), None if sub is None else kinds(sub))
             print(f"Unsloth: the tokenizer is written as in {path}.")
         return write(self, *args, **kwargs)
