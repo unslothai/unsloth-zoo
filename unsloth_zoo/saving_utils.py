@@ -3884,9 +3884,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                         merged = True
                         count += 1
                 elif getattr(lora_stats, "lora_A", None) is not None:
-                    W = _merge_lora(W, lora_stats, output_key)
-                    if not was_fp8:
-                        W = _store_merged(W, output_dtype, output_key)
+                    W = _store_merged(_merge_lora(W, lora_stats, output_key), output_dtype, output_key)
                     merged = True
                     count += 1
 

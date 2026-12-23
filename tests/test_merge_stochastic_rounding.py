@@ -222,6 +222,28 @@ def test_16bit_layers_of_a_quantized_checkpoint_keep_a_sub_ulp_delta(writer, tmp
     assert abs(_kept(got, base) - 1.0) < 0.1
 
 
+@pytest.mark.parametrize("scale_kind", ["power_of_two", "bfloat16", "float32"])
+def test_fp8_layers_keep_a_sub_ulp_delta(scale_kind, tmp_path, monkeypatch):
+    """Power-of-two (e8m0) and bf16 scales decode onto the bf16 grid, where round to nearest drops the delta."""
+    from collections import defaultdict
+    from safetensors.torch import load_file, save_file
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
+    name = "model.layers.0.self_attn.q_proj"
+    raw = torch.randn(256, 256) * 0.05
+    scale = raw.abs().amax(1, keepdim=True) / 448
+    if scale_kind == "power_of_two":
+        scale = 2.0 ** torch.ceil(torch.log2(scale))
+    elif scale_kind == "bfloat16":
+        scale = scale.to(torch.bfloat16)
+    packed = (raw / scale.float()).to(torch.float8_e4m3fn)
+    save_file({name + ".weight": packed, name + ".weight_scale": scale}, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    a, b = _flat_lora((4, 256), (256, 4))
+    lora = defaultdict(lambda: None, {name: S.LoraStats(module=None, lora_A=a, lora_B=b, alpha=1.0)})
+    S._merge_and_overwrite_lora_fp8(str(tmp_path), "model.safetensors", lora, torch.bfloat16, "LlamaForCausalLM")
+    got = load_file(str(tmp_path / "model.safetensors"))[name + ".weight"]
+    assert abs(_kept(got, packed.float() * scale.float()) - 1.0) < 0.15
+
+
 def test_per_expert_lora_on_packed_experts_keeps_a_sub_ulp_delta(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising=False)
     base = (torch.randn(2, 96, 128) * 0.05).to(torch.bfloat16)
