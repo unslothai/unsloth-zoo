@@ -25,8 +25,10 @@ import platform
 import sys
 import warnings
 import re
-# Stop TOKENIZERS_PARALLELISM warning
-if "TOKENIZERS_PARALLELISM" not in os.environ:
+# Stop the tokenizers fork warning. Windows never forks: there the tokenizers keep their threads, since Dataset.map()
+# has no worker processes and would tokenize on one core. Elsewhere dataset_utils._tokenizer_threads lends them to a map.
+_TOKENIZER_THREADS_OFF = sys.platform != "win32" and "TOKENIZERS_PARALLELISM" not in os.environ
+if _TOKENIZER_THREADS_OFF:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 # Detect offline mode first: hf_transfer bypasses huggingface_hub's offline guard, so leaving it on defeats HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE.
