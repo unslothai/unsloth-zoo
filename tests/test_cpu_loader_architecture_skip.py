@@ -106,7 +106,7 @@ def _tiny_qwen4(path):
     return str(path)
 
 
-def test_real_cpu_nf4_load_keeps_hyper_connections_bf16(tmp_path, monkeypatch):
+def test_real_cpu_nf4_load_keeps_hyper_connections_dense(tmp_path, monkeypatch):
     from unsloth_zoo.cpu import loader
 
     if not loader.cpu_bnb_4bit_supported():
@@ -119,6 +119,8 @@ def test_real_cpu_nf4_load_keeps_hyper_connections_bf16(tmp_path, monkeypatch):
     nf4 = {n for n, m in model.named_modules() if type(m).__name__ == "Linear4bit"}
     dense = {n: m.weight.dtype for n, m in model.named_modules() if type(m) is torch.nn.Linear}
     hyper = [n for n in dense if n.rsplit(".", 1)[-1] in HYPER]
-    assert hyper and all(dense[n] == torch.bfloat16 for n in hyper), dense
+    # A CPU without native bf16 computes the unquantized layers in float32.
+    kept = torch.bfloat16 if loader.cpu_bf16_supported() else torch.float32
+    assert hyper and all(dense[n] == kept for n in hyper), dense
     assert not any(n.rsplit(".", 1)[-1] in HYPER for n in nf4), nf4
     assert {"model.layers.0.linear_attn.in_proj_qkv", "model.layers.0.mlp.shared_expert.down_proj"} <= nf4, nf4
