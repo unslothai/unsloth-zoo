@@ -3943,7 +3943,7 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     ref = new + 0.3 * torch.randn(rows, width, generator=g)
     ref[1, 0], ref[0, 0] = new[1, 0] + 100, new[0, 0] + 4  # past the log-ratio clamp, and past the k3 clamp only
     # A token log ratio past VESPO's per-token clamp, offset by another so the row's weight stays near 1.
-    old[1, 1], old[1, 3] = new[1, 1] - 25, new[1, 3] + 20
+    old[1, 1], old[1, 3] = new[1, 1] - 25, new[1, 3] + 19  # torch 2.14's clamp passes no gradient at 20 itself
     mask = (torch.rand(rows, width, generator=g) > 0.3).float()
     mask[:, 0], mask[2] = 1, 0  # row 2 is a truncated row TRL masked
     mask[1, 1] = mask[1, 3] = 1
