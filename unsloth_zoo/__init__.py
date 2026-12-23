@@ -31,7 +31,8 @@ _TOKENIZER_THREADS_OFF = sys.platform != "win32" and "TOKENIZERS_PARALLELISM" no
 # Threads are lent only in this process: a forked child inherits a dead thread pool and would hang on it.
 _TOKENIZER_THREADS_PID = os.getpid() if multiprocessing.parent_process() is None else None
 if _TOKENIZER_THREADS_OFF:
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    # "False", so that a "false" the user sets later is told apart; the tokenizers read both alike.
+    os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
 # Detect offline mode first: hf_transfer bypasses huggingface_hub's offline guard, so leaving it on defeats HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE.
 _OFFLINE_TRUE = {"1", "true", "yes", "on"}

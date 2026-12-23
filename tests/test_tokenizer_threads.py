@@ -59,7 +59,7 @@ def tokenizer(monkeypatch):
     if WINDOWS:
         monkeypatch.delenv(ENV, raising = False)
     else:
-        monkeypatch.setenv(ENV, "false")
+        monkeypatch.setenv(ENV, "False")
     monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_OFF", not WINDOWS, raising = False)
     monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_PID", os.getpid(), raising = False)
     monkeypatch.setenv(NUM_PROC_ENV_VAR, "0")
@@ -93,22 +93,21 @@ def test_a_map_without_workers_uses_the_tokenizer_threads(tokenizer, kind, monke
     # The last call is the map's; the ones before it only look at single rows.
     assert _Seen.log[-1] is None, _Seen.log
     assert os.environ.get(ENV) == before
-    monkeypatch.setenv(ENV, "false")
-    monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_OFF", False, raising = False)
+    monkeypatch.setenv(ENV, "false")  # set after the import
     assert _prepare(tokenizer, kind) == ids
     assert set(_Seen.log) == {"false"}  # the user's own choice stays
 
 
 def test_threads_are_off_again_after_an_error_and_with_workers(tokenizer, monkeypatch):
-    monkeypatch.setenv(ENV, "false")
+    monkeypatch.setenv(ENV, "False")
     monkeypatch.setattr(unsloth_zoo, "_TOKENIZER_THREADS_OFF", True, raising = False)
     with pytest.raises(ValueError):
         with dataset_utils._tokenizer_threads(None):
             assert ENV not in os.environ
             raise ValueError
-    assert os.environ[ENV] == "false"
+    assert os.environ[ENV] == "False"
     with dataset_utils._tokenizer_threads(2):
-        assert os.environ[ENV] == "false"
+        assert os.environ[ENV] == "False"
     monkeypatch.delenv(ENV)
     with dataset_utils._tokenizer_threads(None):
         assert ENV not in os.environ
@@ -169,7 +168,7 @@ def test_a_forked_process_never_waits_for_the_parents_threads(tokenizer, work, r
     else:
         _prepare(tokenizer, "text")
         assert _in_fork(work, tokenizer) == rows
-    assert os.environ[ENV] == "false"
+    assert os.environ[ENV] == "False"
 
 
 def _encode_texts(tokenizer, texts):
@@ -192,7 +191,7 @@ def _run_workers():
     faulthandler.dump_traceback_later(240)
     tokenizer = _tokenizer()
     _prepare(tokenizer, "text")
-    assert os.environ[ENV] == "false"
+    assert os.environ[ENV] == "False"
     rows = _rows("text")
     texts = rows["text"][:]
     want = _encode_texts(tokenizer, texts)
@@ -230,7 +229,7 @@ def test_workers_tokenize_after_the_map():
     assert run.returncode == 0 and set(done) == {"DataLoader", "map", "rewards"}, out[-4000:]
 
 
-@pytest.mark.parametrize("given, want", [(None, None if WINDOWS else "false"), ("true", "true"), ("false", "false")])
+@pytest.mark.parametrize("given, want", [(None, None if WINDOWS else "False"), ("true", "true"), ("false", "false")])
 def test_importing_unsloth_zoo_leaves_the_threads_on_only_where_nothing_forks(given, want):
     env = {k: v for k, v in os.environ.items() if k != ENV}
     if given is not None:

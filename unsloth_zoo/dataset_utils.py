@@ -4121,7 +4121,7 @@ def _tokenizer_threads(num_proc):
     if value is None:
         # datasets' map(num_proc) leaves "false" in the process environment, unseen by os.environ.
         os.unsetenv("TOKENIZERS_PARALLELISM")
-    if value != "false" or not getattr(zoo, "_TOKENIZER_THREADS_OFF", False):
+    if value != "False" or not getattr(zoo, "_TOKENIZER_THREADS_OFF", False):
         yield
         return
     # Unset, not "true": only then do the tokenizers turn themselves off in a process another thread forks meanwhile.
@@ -4129,7 +4129,7 @@ def _tokenizer_threads(num_proc):
     try:
         yield
     finally:
-        os.environ["TOKENIZERS_PARALLELISM"] = "false"
+        os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
 
 def _map_to_disk_kwargs(dataset):
