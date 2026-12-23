@@ -131,13 +131,33 @@ def test_nothing_happens_without_a_new_layer(device):
     assert not swap.can_extend()
 
 
-@pytest.mark.parametrize("where", ["check", "pack"])
+def test_a_grown_swap_stays_under_the_host_limit(device, monkeypatch):
+    layers = _layers(device)
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+    layer = swap.blocks[0].nbytes()
+    monkeypatch.setattr(_mod._disk(), "host_limit_bytes", lambda: 3 * layer)
+    with pytest.raises(ValueError, match = "UNSLOTH_OFFLOAD_HOST_LIMIT"):
+        swap.extend(layers, [1, 5])
+    assert swap.extend(layers, [1]) == [1] and swap.ram_bytes() == 3 * layer
+    swap.remove()
+
+
+@pytest.mark.parametrize("where", ["check", "pack", "pool"])
 def test_a_failed_growth_leaves_the_old_swap_working(device, monkeypatch, where):
     layers = _layers(device)
     want = _step(layers, device)
     swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
-    ptrs = [layers[i].base.weight.data_ptr() for i in (1, 5)]
-    if where == "check":
+    ptrs, handles, pool = [layers[i].base.weight.data_ptr() for i in (1, 5)], list(swap.handles), swap.pool_bytes()
+    if where == "pool":
+        make, made = BlockSwap._new_slot, []
+
+        def new_slot(self, sig):
+            made.append(sig)
+            if len(made) == 2:
+                raise ValueError("no host RAM")
+            return make(self, sig)
+        monkeypatch.setattr(BlockSwap, "_new_slot", new_slot)
+    elif where == "check":
         def refuse(*args, **kwargs):
             raise ValueError("no host RAM")
         monkeypatch.setattr(_mod, "_check_host_fit", refuse)
@@ -153,6 +173,7 @@ def test_a_failed_growth_leaves_the_old_swap_working(device, monkeypatch, where)
     with pytest.raises(ValueError, match = "no host RAM"):
         swap.extend(layers, [1, 5])
     assert swap.indices == [3, 7] and swap.pinned_bytes <= swap.ram_bytes()
+    assert swap.handles == handles and swap.pool_bytes() == pool
     if where == "check":
         assert ptrs == [layers[i].base.weight.data_ptr() for i in (1, 5)]
     assert _same(want, _step(layers, device))

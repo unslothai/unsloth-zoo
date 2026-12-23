@@ -2192,6 +2192,21 @@ class BlockSwap:
             room[device] = free + gained
         return sorted(picks), room
 
+    def _serve(self, blocks):
+        """Swap `blocks` ({layer: block}), each evicted, through a new slot pool."""
+        self.indices = sorted(blocks)
+        self.blocks = [blocks[i] for i in self.indices]
+        self.pos = {li: k for k, li in enumerate(self.indices)}
+        self.start = self.indices[0]
+        self._input_hooked = [False] * len(self.indices)
+        self._forward_task = [-1] * len(self.indices)
+        self._host_credit = [0] * len(self.indices)
+        self._peak_devs = sorted({torch.device(dv) for b in self.blocks for dv in (*b.sizes, b.home) if dv is not None
+                                  and torch.device(dv).type == "cuda"}, key = lambda d: d.index or 0)
+        self.free = {}
+        self._plan_pools()
+        self._new_pools()
+
     def extend(self, layers, more):
         """Swap layers `more` too, in place: the layers already in host RAM never come back to the card, so this works
         where removing the swap and building a larger one would not fit. Between steps only. Returns the layers added,
@@ -2215,9 +2230,11 @@ class BlockSwap:
             self._arm(forward = True)
             return []
         packed, chunks, pinned_before = [], len(self._chunks), self.pinned_bytes
+        kept, blocks = self.blocks, dict(zip(self.indices, self.blocks))
+        fences = next((b.fences for b in kept if b.fences is not None), {})
         _begin_host_session()
         try:
-            _check_host_fit([b.nbytes() for b in new])
+            _check_host_fit([b.nbytes() for b in (*kept, *new)], on_host = self.ram_bytes())
             bufs, register = [], _can_register()
             for b in new:
                 if register:
@@ -2236,10 +2253,18 @@ class BlockSwap:
                 b.evict()
             if register:
                 self._pin_blocks(bufs)
+            for b in new:
+                b.fences = fences
+            self._serve(blocks | dict(zip(more, new)))
         except BaseException:
+            regrouped = self.blocks is not kept
+            if regrouped:
+                self.free, self._slab_views = {}, {}
             for b in packed:
                 _restore_raw_weights(b)
                 b.resident = True
+            if regrouped:
+                self._serve(blocks)
             del self._chunks[chunks:]
             self.pinned_bytes = pinned_before
             self._arm(forward = True)
@@ -2247,26 +2272,10 @@ class BlockSwap:
         finally:
             _end_host_session()
         self._remove_hooks()
-        fences = next((b.fences for b in self.blocks if b.fences is not None), {})
-        blocks = dict(zip(self.indices, self.blocks)) | dict(zip(more, new))
-        self.indices = sorted(blocks)
-        self.blocks = [blocks[i] for i in self.indices]
-        self.pos = {li: k for k, li in enumerate(self.indices)}
-        self.start = self.indices[0]
-        self._input_hooked = [False] * len(self.indices)
-        self._forward_task = [-1] * len(self.indices)
-        self._host_credit = [0] * len(self.indices)
-        self._peak_devs = sorted({torch.device(dv) for b in self.blocks for dv in (*b.sizes, b.home) if dv is not None
-                                  and torch.device(dv).type == "cuda"}, key = lambda d: d.index or 0)
         for i, b in zip(more, new):
-            b.fences = fences
             _place_buffers(layers[i], torch.device(b.home) if b.home is not None else self.device)
             for p, d in zip(b.params, b.devices):
                 _place_companions(p, torch.device(d))
-        # The old slots first: a new layout can regroup them.
-        self.free = {}
-        self._plan_pools()
-        self._new_pools()
         if self._auto:
             self._optimizer_reserve = self._optimizer_bytes()
             for dv in self._peak_devs:
@@ -4298,9 +4307,12 @@ def _fused_loss_rows(tokens, hidden, vocab):
     """Rows of logits Unsloth's fused loss builds at once; 0 when the loss builds them all."""
     try:
         from unsloth_zoo.fused_losses.chunked_logprob import _FUSED_LINEAR
+        from unsloth_zoo.fused_losses.cross_entropy_loss import _use_chunked_ce
         from unsloth_zoo.fused_losses.fused_linear import fused_linear_rows
+        if not (_FUSED_LINEAR and _use_chunked_ce({}, None)):
+            return 0
         # bytes_per_logit = 0 skips the free memory cap, which only shrinks the chunk.
-        return fused_linear_rows(tokens, hidden, vocab, bytes_per_logit = 0) if _FUSED_LINEAR else 0
+        return fused_linear_rows(tokens, hidden, vocab, bytes_per_logit = 0)
     except Exception:  # this file loaded on its own
         return 0
 

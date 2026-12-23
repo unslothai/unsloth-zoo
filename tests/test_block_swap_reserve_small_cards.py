@@ -27,7 +27,7 @@ import pytest
 
 from unsloth_zoo import block_swap
 from unsloth_zoo.block_swap import estimate_training_reserve_bytes, remember_small_logits, training_step_bytes
-from unsloth_zoo.fused_losses import chunked_logprob, fused_linear
+from unsloth_zoo.fused_losses import chunked_logprob, cross_entropy_loss, fused_linear
 
 GiB = 2**30
 GEMMA3_4B = types.SimpleNamespace(hidden_size = 2560, vocab_size = 262208, num_attention_heads = 8, head_dim = 256)
@@ -74,8 +74,12 @@ def test_the_reserve_keeps_a_margin_over_the_measured_step(batch, reserved):
     assert got > (reserved + 0.4) * GiB
 
 
-def test_a_loss_without_chunks_keeps_the_old_charge(monkeypatch):
-    monkeypatch.setattr(chunked_logprob, "_FUSED_LINEAR", False)
+@pytest.mark.parametrize("module, name, value", [
+    (chunked_logprob, "_FUSED_LINEAR", False), (cross_entropy_loss, "N_CHUNKS", "1"),
+    (cross_entropy_loss, "TARGET_GB", "4"), (cross_entropy_loss, "_CHUNKED_CE", False),
+])
+def test_a_loss_without_chunks_keeps_the_old_charge(monkeypatch, module, name, value):
+    monkeypatch.setattr(module, name, value)
     assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, **BARE) == 2048 * 262208 * 4
 
 
