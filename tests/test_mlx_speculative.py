@@ -3,6 +3,7 @@
 import itertools
 import random
 from collections import Counter, deque
+from contextlib import nullcontext
 from math import prod
 from dataclasses import replace
 from types import SimpleNamespace
@@ -2945,6 +2946,123 @@ def test_attention_tree_copy_must_beat_the_trees_run_where_it_was_on_offer():
     assert engine._attention_copy_plan(state, budget, 8) is None
 
 
+def test_attention_tree_prices_a_wide_copy_as_one_pass():
+    budget = SizedTreeBudget({8: 0.070, 16: 0.080}, frontier=True, compare_chain=True)
+    engine = _attention_steps(SimpleNamespace(tree_budget=budget))
+    state = engine._rows[0].state
+    state.remaining, state.stats.copy = 64, _Ema(0.99)
+    for _ in range(budget.RATE_ROUNDS):
+        budget.observe(8, {1, 2, 3}, 0.070)
+        budget.observe_copyable(8, 4)
+    budget._prices[16] = 0.080
+    for available, copied in ((7, 7), (15, 15), (16, 15)):
+        state.copy_available = available
+        assert engine._attention_copy_plan(state, budget, 16).rows == (RowPlan("copy", copied),)
+    budget._prices[16] = 0.200
+    state.copy_available = 15
+    assert engine._attention_copy_plan(state, budget, 16).rows == (RowPlan("copy", 7),)
+
+
+@pytest.mark.parametrize("widths, shape, compare, calls", [
+    ((8, 16), (1, 16), True, [16]), ((8, 16), (1, 9), True, [9]), ((8, 16), (1, 13), True, [13]), ((8, 16), (1, 8), True, [8]), ((8, 16), (1, 17), True, [8, 8, 1]),
+    ((8, 16), (2, 12), True, [8, 4]), ((4, 8), (1, 12), True, [8, 4]), ((8, 16), (1, 12), False, [8, 4]),
+])
+def test_attention_chain_verifies_an_offered_width_in_one_pass(monkeypatch, widths, shape, compare, calls):
+    from mlx_vlm.models.cache import KVCache, RotatingKVCache
+
+    mx, ran, window, kept = S.mx, [], 2048, shape[1] - 1
+    ids = mx.arange(3000, 3000 + shape[0] * shape[1]).reshape(shape)
+    monkeypatch.setattr(I, "submitting_cache_writes", lambda lm: lm)
+    engine = _attention_steps(SimpleNamespace(tree_budget=SizedTreeBudget(dict.fromkeys(widths, 1.0), compare_chain=compare)))
+    engine._kwargs, engine._hidden = dict, lambda out: None
+
+    def forward(inputs, cache, fail=False):
+        ran.append(inputs.shape[1])
+        fetched = [entry.update_and_fetch(*[inputs[:, None, :, None]] * 2)[0][:, 0, -window:, 0].tolist() for entry in cache]
+        if fail:
+            raise RuntimeError("no memory")
+        return SimpleNamespace(logits=inputs[..., None], hidden_states=None, shared_kv_states=None, fetched=fetched)
+
+    def prefill():
+        cache = [KVCache(), RotatingKVCache(window)]
+        forward(mx.broadcast_to(mx.arange(window - 8), (shape[0], window - 8)), cache)
+        return cache
+    engine.lm, engine._cache, reference = forward, prefill(), prefill()
+    ran.clear()
+    logits, _, transaction = engine._verify_block(ids)
+    assert ran == calls and logits.shape[:2] == shape
+    transaction.commit(kept)
+    forward(ids[:, :kept], reference)
+    engine.lm = lambda *args, **kwargs: forward(*args, **kwargs, fail=True)
+    with pytest.raises(RuntimeError, match="no memory"):
+        engine._verify_block(mx.zeros(shape, mx.int32))
+    assert forward(ids[:, -3:], engine._cache).fetched == forward(ids[:, -3:], reference).fetched
+    assert [entry.offset for entry in engine._cache] == [entry.offset for entry in reference]
+
+
+@pytest.mark.parametrize("trial, offers", [
+    ([9.0, 1.12], True), ([9.0, 5.0, 1.12], True), ([1.0, 1.2, 1.2], False), ([None], False), ([9.0, None], False),
+    ([I._AttentionTreeUnavailable("mask")], False), ([9.0, RuntimeError("refused")], False),
+    ([9.0, RuntimeError("[METAL] Command buffer execution failed: Caused GPU Timeout Error")], False),
+])
+def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatch, trial, offers):
+    now, rounds = 0.0, []
+    monkeypatch.setattr(I, "attention_tree_fits", lambda *_: True)
+    monkeypatch.setattr(I, "_tree_rows_exact", lambda *_: False)
+    monkeypatch.setattr(S, "time", SimpleNamespace(perf_counter=lambda: now))
+
+    def warmed(widths, trial):
+        drafter = SimpleNamespace(attention_tree=True, fast_verify=True, sized_trees=True, trained_depth=15, tree_widths=widths)
+        engine, outcomes = _attention_steps(drafter), iter(trial)
+        engine._cache, engine._rows[0].draft = [], SimpleNamespace(ready=True, tree_rows=0)
+
+        def run(plan, states):
+            nonlocal now
+            sized = drafter.tree_budget.size([(0.01, 1)] * (plan.tree - 1))
+            rounds.append((plan.tree, sized, engine._rows[0].draft.tree_rows, len(drafter.tree_calibration.alpha)))
+            drafter.tree_calibration.alpha = drafter.tree_calibration.alpha + 1
+            cost = next(outcomes) if plan.tree == 16 else 1.0 if len(rounds) > 1 else 3.0
+            if isinstance(cost, Exception):
+                raise cost
+            now += 0.1 * (cost or 0)
+            return None if cost is None else [[1]]
+        engine._round, engine._plain = run, lambda *_: rounds.append("plain") or []
+        engine.controller.plain_seconds = lambda: 0.05
+        rounds.clear()
+        failed = "Command buffer" in str(trial)
+        with pytest.raises(RuntimeError, match="GPU Timeout") if failed else nullcontext():
+            S._warm_trees(engine, drafter, lambda rows: rows / 8)
+        budget = drafter.tree_budget
+        assert engine._rows[0].draft.tree_rows == 0 and next(outcomes, None) is None and budget.compare_chain and not budget.pinned
+        return budget.prior_work, budget._prices, budget._plain_prior, drafter.tree_calibration.alpha.tolist(), list(rounds)
+    narrow, tried = warmed((3, 8), []), warmed((3, 8, 16), trial)
+    assert narrow[4] == [(8, 3, 8, 7), (8, 8, 8, 7), "plain", "plain"]
+    assert tried[4] == narrow[4] + [(16, 16, 16, 15)] * len(trial)
+    if offers:
+        assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
+    else:
+        assert tried[:4] == narrow[:4] and narrow[3] == S.TreeCalibration(7).alpha.tolist()
+
+
+def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch):
+    attention, asked = I.attention, []
+    monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {})
+    monkeypatch.setattr(attention, "split_verify_attention_available", lambda: True)
+    monkeypatch.setattr(attention, "split_verify_attention_ready", lambda: True)
+    monkeypatch.setattr(attention.nax, "kernel_probe_passed", lambda key, module, probe, _: asked.append((key.split(":")[-1], probe)) or "wide" not in probe)
+    layer = SimpleNamespace(self_attn=SimpleNamespace(n_heads=32, n_kv_heads=2, head_dim=128))
+    keys = S.mx.zeros((1, 2, 16, 128), dtype=S.mx.bfloat16)
+    args = SimpleNamespace(model=SimpleNamespace(layers=[layer])), [SimpleNamespace(keys=keys, values=keys)]
+    assert I.split_tree_widths(*args, (3, 8)) == (3, 8) and asked == [("tree", "probe_split_tree_attention")]
+    for _ in range(2):
+        assert I.split_tree_widths(*args, (3, 8, 16)) == (3, 8)
+    assert asked[1:] == [("tree16", "probe_wide_split_tree_attention")]
+    monkeypatch.setattr(attention, "split_verify_attention_supported", lambda *_: True)
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *_, mask: mask)
+    queries = S.mx.zeros((1, 32, 16, 128), dtype=S.mx.bfloat16)
+    assert [I._split_tree_attention(queries[:, :, :rows], keys, keys, 1.0, "split") for rows in (8, 16)] == ["split", None]
+
+
 @pytest.mark.parametrize("width, last_depth, compare, causal", [
     (5, 4, True, True), (8, 7, True, True), (5, 3, True, False), (9, 8, True, False), (5, 4, False, False),
 ])
@@ -3122,7 +3240,10 @@ def test_attention_tree_reply_ending_in_plain_steps_keeps_them(monkeypatch):
 
 @pytest.mark.parametrize("fast_verify, ready, widths, remaining, expected, compare", [
     (False, True, (4, 8), 64, 8, True),
-    (False, True, (8, 12), 64, 0, True),
+    (False, True, (8, 17), 64, 0, True),
+    (False, True, (4, 8, 16), 16, 16, True),
+    (False, True, (4, 8, 16), 15, 8, True),
+    (False, True, (4, 8, 16), 7, 8, True),
     (False, True, (4, 8), 7, 8, True),
     (False, True, (4, 8), 4, 8, True),
     (False, False, (4, 8), 64, 0, True),
@@ -3142,7 +3263,7 @@ def test_attention_tree_default_requires_a_split_kernel_for_every_width(monkeypa
     keys = S.mx.zeros((1, 2, 16, 128), dtype=S.mx.bfloat16)
     engine._cache = [SimpleNamespace(keys=keys, values=keys)]
     monkeypatch.setattr(I, "attention_tree_fits", lambda *a: True)
-    monkeypatch.setattr(I.attention, "split_tree_attention_ready", lambda: ready)
+    monkeypatch.setattr(I.attention, "split_tree_attention_ready", lambda rows=8: ready)
     row.state.remaining, row.state.stats.draft = remaining, [_Ema(0.15)] * 7
     assert SpeculativeEngine._tree_plan(engine, RoundPlan("round", rows=(RowPlan("draft", 7),)), [row.state]).tree == row.draft.tree_rows == expected
     if compare:

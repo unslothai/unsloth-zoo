@@ -7347,6 +7347,8 @@ def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(m
 
 @pytest.mark.parametrize("prefix,window,split", [(3, 8, False), (13, 8, False), (7, 2, False), (13, 8, True)])
 def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, split):
+    from dataclasses import replace
+
     from mlx_vlm.models.muse_glimmer import language
     from mlx_vlm.speculative.drafters.dflash2 import dflash2 as D
     from unsloth_zoo.mlx import inference as I, speculative as S
@@ -7376,7 +7378,7 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
         model.set_dtype(lm.model.embed_tokens.weight.dtype)
         drafter = S.ContextDrafter(model, lm)
         drafter.attention_tree = drafter.sized_trees = True
-        drafter.fast_verify, drafter.predraft_rows, drafter.tree_widths = not split, 0, (2, 5, 9)
+        drafter.fast_verify, drafter.predraft_rows, drafter.tree_widths = not split, 0, (2, 5, 17)
         engine = S.SpeculativeEngine(lm, S.DraftController(max_depth=4), drafter)
         engine.add(S.EngineRow(cache, tokens[0], [], hidden=mx.ones((1, 1, 128), model.fc.weight.dtype)))
         def verify(cache):
@@ -7441,6 +7443,24 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             linear = mx.array([[19, 7, 31, 62, 54, 11, 8, 21]])
             path = mx.arange(8)
             block = I.TreeBlock(path, mx.broadcast_to(path, (8, 8)), None, None)
+            wide = mx.random.randint(3, 80, (1, 16), key=mx.random.key(5))
+            parents, routes = [-1, 0, 0, 1, 1, 2, 3, 3, 5, 6, 8, 9, 9, 10, 12, 14], [[0]]
+            for row, parent in enumerate(parents[1:], 1):
+                routes.append([*routes[parent], row])
+            deep = I.TreeBlock(mx.array([len(route) - 1 for route in routes]),
+                               mx.array([route + [0] * (8 - len(route)) for route in routes]), None, None)
+            cache = engine._cache = prefill()
+            with patch.object(I.attention, "split_verify_attention", wraps=I.attention.split_verify_attention) as fused:
+                logits, _, txn = engine._verify_tree(wide, deep, None)
+            assert [call.kwargs["mask"].shape[0] for call in fused.call_args_list] == [16, 16]
+            for row, route in enumerate(routes):
+                replay_cache = prefill()
+                replay = lm(wide[:, mx.array(route)], cache=replay_cache).logits
+                assert mx.allclose(logits[0, row], replay[0, -1], atol=tol, rtol=tol).item(), row
+            I.tree_commit(txn, cache, routes[-1])
+            after = mx.array([[53, 23, 11]])
+            assert mx.allclose(lm(after, cache=cache).logits, lm(after, cache=replay_cache).logits, atol=tol, rtol=tol).item()
+            engine._cache = prefill()
             with patch.object(engine, "_verify", wraps=engine._verify) as causal:
                 _, _, txn = engine._verify_tree(linear, block, lambda: 8)
                 causal.assert_called_once()
@@ -7450,3 +7470,8 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             follow = mx.array([[53, 23]])
             assert mx.allclose(lm(follow, cache=engine._cache).logits,
                                lm(follow, cache=reference).logits, atol=tol, rtol=tol).item()
+            for size, offered in ((5, (3, 4, 5)), (16, (3, 4, 5, 6, 7, 8, 16))):
+                companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
+                with patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())):
+                    loaded = S._built(S.ContextDrafter, companion, lm)
+                assert loaded.attention_tree and loaded.trained_depth == size - 1 and loaded.tree_widths == offered
