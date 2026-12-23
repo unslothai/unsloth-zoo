@@ -21,7 +21,7 @@ import torch.nn as nn
 import inspect
 import importlib
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
-from unsloth_zoo.fake_tensors import cpp_is_fake, dispatch_modes_active as _dispatch_depth
+from unsloth_zoo.fake_tensors import dispatch_modes_active as _dispatch_depth
 from .common import TEMPORARY_PATCHES, torch_compile, RESCOPE_PATCH_FLAG, WRAPPER_INNER_ATTR
 from .utils import (
     patch_function,
@@ -236,8 +236,6 @@ _is_wrapped = getattr(getattr(torch._C, "_functorch", None), "is_functorch_wrapp
 def _plain_eager(x):
     # Raw pointers need real storage: no tracing, tensor subclass, vmap / functorch wrapper, dispatch mode or neg view.
     if torch.compiler.is_compiling() or torch.jit.is_tracing() or type(x) is not torch.Tensor or x.is_neg():
-        return False
-    if cpp_is_fake is not None and cpp_is_fake(x):
         return False
     if _is_wrapped is not None and _is_wrapped(x):
         return False

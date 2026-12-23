@@ -14,19 +14,20 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch 2.16's C++ fake tensors (CPP_FAKETENSOR=1) are plain torch.Tensor and their mode is off the dispatch stack, so type(), isinstance() and _len_torch_dispatch_stack() miss them."""
+"""torch 2.16's C++ fake tensors (CPP_FAKETENSOR=1): plain torch.Tensor type, and a mode that is not on the dispatch stack."""
 import torch
 
+_stack_len = getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)
 # Not hasattr(torch._C, "_is_fake_tensor"): 2.14 and 2.15 have it too, but Dynamo breaks the graph on it.
 if hasattr(torch._dynamo.config, "use_cpp_fake_tensor"):
     cpp_is_fake = torch._C._is_fake_tensor
-    _FAKE = torch._C._TorchDispatchModeKey.FAKE
+    _get_mode, _FAKE = torch._C._get_dispatch_mode, torch._C._TorchDispatchModeKey.FAKE
 
     def dispatch_modes_active():
-        return torch._C._len_torch_dispatch_stack() or int(torch._C._get_dispatch_mode(_FAKE) is not None)
+        return _stack_len() or int(_get_mode(_FAKE) is not None)
 else:
     cpp_is_fake = None
-    dispatch_modes_active = getattr(torch._C, "_len_torch_dispatch_stack", lambda: 0)
+    dispatch_modes_active = _stack_len
 
 
 def is_cpp_fake_tensor(x):

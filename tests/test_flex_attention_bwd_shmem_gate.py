@@ -241,7 +241,7 @@ class TestFewConfigsInsteadOfTheLadder:
             pytest.skip(reason = "no flex backward configs on this torch")
         for cls in {c for c in vars(triton).values() if isinstance(c, type) and hasattr(c, "get_flex_attn_bwd_configs")}:
             original = cls.get_flex_attn_bwd_configs
-            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # no-op: monkeypatch restores it at teardown
+            monkeypatch.setattr(cls, "get_flex_attn_bwd_configs", original)  # restored at teardown
         monkeypatch.setattr(torch.version, "hip", None)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)

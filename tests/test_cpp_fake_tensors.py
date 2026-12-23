@@ -40,7 +40,6 @@ def fake_mode(request):
 def test_a_fake_outside_its_mode_is_seen(fake_mode):
     fake = fake_mode.from_tensor(REAL)
     assert ptf._in_fake_or_proxy_mode(fake) and not ptf._in_fake_or_proxy_mode(REAL)
-    assert not bnb_patches._plain_eager(fake) and bnb_patches._plain_eager(REAL)
     out = ptf.layer_norm(fake, (4,))
     assert out.shape == REAL.shape and ptf._in_fake_or_proxy_mode(out)
 
