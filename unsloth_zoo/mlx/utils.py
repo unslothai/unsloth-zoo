@@ -15206,7 +15206,8 @@ def _packed_only_experts():
 
 
 def _packed_only_modules(model):
-    return {id(experts[name]) for experts in model.modules() if isinstance(experts, _packed_only_experts()) for name in ("fc1", "fc2")}
+    packed = _packed_only_experts()
+    return {id(experts[name]) for _, experts in model.named_modules() if isinstance(experts, packed) for name in ("fc1", "fc2")}
 
 
 def _dense_quantized_modules_mlx_lm_skips(model):

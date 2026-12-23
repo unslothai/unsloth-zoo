@@ -370,7 +370,6 @@ MISTRAL5_PARAMS = {
 
 
 def _mistral5_experts(moe, spec, seed = 0):
-    """``{(projection, leaf): (as stored, as mlx-vlm holds it)}`` of one layer's routed experts."""
     from mlx_vlm.models.mistral5.weights import partition_experts
 
     count, wide, latent = moe["num_experts"], moe["expert_hidden_dim"], moe["expert_latent_dim"]
@@ -378,7 +377,7 @@ def _mistral5_experts(moe, spec, seed = 0):
     for i, (fc, shape) in enumerate((("fc1", (count, wide, latent)), ("fc2", (count, latent, wide)))):
         arrays = mx.quantize(mx.random.normal(shape, key = mx.random.key(2 * seed + i)).astype(mx.bfloat16) * 0.1, **spec)
         for leaf, array in zip(("weight", "scales", "biases"), arrays):
-            key = f".experts.{fc}.{'weight' if leaf == 'weight' else 'scales'}"  # it splits these two leaves
+            key = f".experts.{fc}.{'weight' if leaf == 'weight' else 'scales'}"  # biases are partitioned under the scales key
             found[fc, leaf] = array, partition_experts({key: array}, moe)[key]
     return found
 
@@ -435,7 +434,7 @@ def test_a_mistral5_release_fetches_its_consolidated_shards(tmp_path):
     fetch = lambda repo, revision, allow_patterns: fetched.append(allow_patterns) or tmp_path
     (tmp_path / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": dict(zip("ab", shards))}))
     _download_missing_index_shards("org/repo", str(tmp_path), None, fetch)
-    assert fetched == []  # not a release without its params.json
+    assert fetched == []
     (tmp_path / "params.json").write_text(json.dumps(MISTRAL5_PARAMS))
     _download_missing_index_shards("org/repo", str(tmp_path), None, fetch)
     assert fetched == [shards]
@@ -463,7 +462,7 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
     eight = {"group_size": 64, "bits": 8, "mode": "affine"}
     expected, stored, specs = {}, {}, {}
     for part, model in parts.items():
-        # Distinct values per tensor, so a mapping that swaps two same-shaped tensors shows.
+        # Distinct values per tensor, so a swap of two same-shaped tensors shows.
         initial = tree_flatten(model.parameters())
         model.update(tree_unflatten([(key, mx.random.normal(value.shape, key = mx.random.key(i)) * 0.05) for i, (key, value) in enumerate(initial)
                                      if ".experts." not in key]))
@@ -510,7 +509,6 @@ def test_a_mistral5_oq_quant_loads_as_mlx_vlms_own_layout(tmp_path, monkeypatch,
 
     assert _resolve_lora_keys(model, {"fc1", "fc2"}) == set()
     assert _resolve_lora_keys(model, {"fc1", "fc2", "w1"}) == {"ffn.w1", "ffn.shared_experts.w1"}
-    # A merged_16bit save loads again, even one with an adapter on an expert, as another trainer may write.
     experts = next(module for name, module in model.named_modules() if name.endswith(".experts"))
     experts.fc1 = _mlx_lora_from_base(experts.fc1, {"rank": 2, "scale": 1.0, "dropout": 0.0}, specs = _mlx_lora_type_specs())
     experts.fc1.lora_b, before = mx.ones_like(experts.fc1.lora_b), experts.fc1.linear.weight
@@ -2600,7 +2598,7 @@ def test_mistral5_offload_is_priced_from_any_config(tmp_path):
         "omlx": ({**text, "num_hidden_layers": 5, "num_experts_per_tok": 10, "index_head_dim": 128}, "mlp.switch_mlp.w", 2 * (2 * 256 + 128)),
         "mlx-vlm": ({**text, "moe": {"num_experts_per_tok": 10}, "dsa": {"head_dim": 128}}, "ffn.experts.fc", 2 * (2 * 256 + 128)),
         "release": (MISTRAL5_PARAMS, None, 2 * 128 + 32),
-        "mimo": ({"num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 8, "hybrid_layer_pattern": [0, 1], "index_head_dim": 4}, None, 2 * 2 * 2 * 8),  # a list
+        "mimo": ({"num_hidden_layers": 2, "num_attention_heads": 2, "head_dim": 8, "hybrid_layer_pattern": [0, 1], "index_head_dim": 4}, None, 2 * 2 * 2 * 8),
     }
     for form, (config, name, values) in forms.items():
         folder = tmp_path / form

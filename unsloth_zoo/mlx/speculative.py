@@ -4582,7 +4582,6 @@ def _omlx_nextn_key(key: str, text_config: dict) -> str | None:
 
 
 def _omlx_mistral5_splitter():
-    """mlx-vlm's Mistral 5 splitter, reading the head omlx stores in its own layout under ``language_model.mtp.``."""
     from mlx_vlm.models.mistral5.weights import partition_experts
     from mlx_vlm.speculative.drafters.mistral5_mtp import Mistral5MTPSplitter
     from .loader import _global_quant_params, _split_omlx_mistral5

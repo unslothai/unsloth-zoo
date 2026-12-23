@@ -5242,20 +5242,20 @@ def test_mistral5_functions_keep_their_values_and_gain_gradients(monkeypatch):
     x = noise(0, (2, 3, 128), mx.bfloat16)
     assert not mx.array_equal(attention.round_fp8(x, 128), x)
     check(lambda x: attention.round_fp8(x, 128), lambda x: stock[0](x, 128), lambda x: x, [x], noise(1, x.shape, x.dtype))
-    for heads in (24, 2):  # each has its own Metal kernel
+    for heads in (24, 2):
         lower = mx.tril(noise(2, (1, heads, 64, 64)) * 0.05, k = -1)
-        strict = lambda inverse: lambda x: inverse(mx.tril(x, k = -1))  # as the model calls it
+        strict = lambda inverse: lambda x: inverse(mx.tril(x, k = -1))
         check(strict(gdp._unit_lower_inverse), strict(stock[1]), strict(gdp._portable_inverse), [lower], mx.tril(noise(3, lower.shape), k = -1))
-    values, weights = noise(4, (4, 6, 128), mx.bfloat16), mx.abs(noise(5, (1, 3, 2)))
+    routed, weights = noise(4, (4, 6, 128), mx.bfloat16), mx.abs(noise(5, (1, 3, 2)))
     for order in (None, mx.array([3, 0, 5, 1, 4, 2], dtype = mx.uint32)):
-        rows = mx.arange(6) if order is None else order
-        dense = lambda v, w: (v[:, rows].reshape(4, 1, 3, 2, 128) * w[..., None]).sum(axis = (0, 3)).astype(mx.bfloat16)
+        rows, values = (mx.arange(6), routed.reshape(4, 1, 3, 2, 1, 128)) if order is None else (order, routed)  # an unsorted call keeps its batch axes
+        dense = lambda v, w: (v.reshape(4, 6, 128)[:, rows].reshape(4, 1, 3, 2, 128) * w[..., None]).sum(axis = (0, 3)).astype(mx.bfloat16)
         check(lambda v, w: language.reduce_experts(v, w, order), lambda v, w: stock[2](v, w, order), dense, [values, weights], noise(6, (1, 3, 128), mx.bfloat16))
-    # Short calls: queries, keys, values, decay, beta and state of 2 heads over 6 steps, with and without a mask.
+        assert mx.array_equal(language.reduce_experts(values.astype(mx.float16), weights, order), stock[2](values.astype(mx.float16), weights, order))
     shapes = ((2, 6, 2, 32), (2, 6, 2, 32), (2, 6, 2, 8), (2, 6, 2), (2, 6, 2), (2, 2, 8, 32))
     primals = [noise(10 + i, shape) * 0.1 for i, shape in enumerate(shapes)]
     for mask in ((), (mx.array([[True] * 6, [False, False, True, True, True, True]]),)):
         shown = mask[0][..., None, None] if mask else 1  # the kernel writes zeros at a masked step
-        for part, (shape, scale) in enumerate((((2, 6, 2, 8), shown), (shapes[-1], 1))):  # the output, then the state
+        for part, (shape, scale) in enumerate((((2, 6, 2, 8), shown), (shapes[-1], 1))):
             output = lambda update, scale = None: lambda *p: update(*p, *mask)[part] * (1 if scale is None else scale)
             check(output(attention.gated_delta_kernel), output(stock_kernel), output(attention.gated_delta_ops, scale), primals, noise(20, shape), unused = part)  # no query reaches the state
