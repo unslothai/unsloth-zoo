@@ -77,7 +77,11 @@ def test_checked_models_skip_the_cap():
 
 def test_reference_rows_run_through_unsloths_uncompiled_forward(monkeypatch):
     calls = []
-    model = lambda **inputs: calls.append(("plain", inputs)) or "plain"
+
+    def model(**inputs):
+        calls.append(("plain", inputs))
+        return "plain"
+
     monkeypatch.delitem(sys.modules, "unsloth.utils.packing", raising = False)
     assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "plain"
     assert rr.grpo_first_packed_batch_diff(model, None, None, None) is None

@@ -4897,6 +4897,7 @@ pass
 
 
 def grpo_first_packed_batch_diff(model, rows, targets, row_logps):
+    """Largest log-prob difference, packed vs rows alone, uncompiled; None: Unsloth cannot run it. `rows`: callable."""
     diff = getattr(sys.modules.get("unsloth.utils.packing"), "first_packed_batch_diff", None)
     return None if diff is None else diff(model, rows(), targets, row_logps)
 pass
@@ -6057,7 +6058,8 @@ def grpo_accumulated_loss(
                 _pack_T = sum(_pack_nz_cpu)
                 _pack_W = logits_to_keep + max_left_pad
                 _pack_maxseg = max(_pack_nz_cpu) if _pack_nz_cpu else 0
-                # Rows longer than the sliding window pack only if the model splits them per document (DeepSeek-V4.1) or unsloth checked the window is kept by the current attention impl.
+                # Rows longer than the sliding window pack only if the model splits them per document (DeepSeek-V4.1)
+                # or unsloth checked that the current attention implementation keeps the window.
                 _pack_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
                 _pack_sw_ok = (
                     getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True
