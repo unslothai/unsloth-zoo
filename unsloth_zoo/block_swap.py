@@ -4613,19 +4613,25 @@ def _flash_backward_bytes_per_token(text, hidden):
 _MLP_BYTES_PER_TOKEN = 10
 _HIDDEN_BYTES_PER_TOKEN = 18
 _POST_NORM_BYTES_PER_TOKEN = 8
+# The MLP works on one residual stream. Qwen4-35B-A3B (4 streams) on an L4: the peak grows by 178 B/token/hidden over
+# 480 steps of 7,000 to 7,800 tokens. Rows past this length were measured higher (up to 235).
+_STREAM_WIDE_ROW_TOKENS = 16384
 _KNOWN_BATCH_FRAGMENTATION = 1 / 16
 _KNOWN_BATCH_SAFETY_BYTES = 128 << 20
 _KNOWN_BATCH_MARGIN_BYTES = 256 << 20
 
 
-def _known_batch_activations(text, tokens, hidden, flash_attention):
+def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0):
     wide = _config_get(text, "intermediate_size") or 0
     wide = max(int(w) for w in wide) if isinstance(wide, (list, tuple)) and wide else int(wide or 0)
     kind = str(_config_get(text, "model_type") or "")
-    per_token = _MLP_BYTES_PER_TOKEN * (wide or 4 * hidden) + _HIDDEN_BYTES_PER_TOKEN * hidden
+    mlp, streams = _MLP_BYTES_PER_TOKEN * (wide or 4 * hidden), residual_streams(text)
+    per_token = _HIDDEN_BYTES_PER_TOKEN * hidden
     if kind.startswith(("gemma2", "gemma3", "gemma4", "glm4")):
         per_token += _POST_NORM_BYTES_PER_TOKEN * hidden
-    per_token = max(per_token, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden) * residual_streams(text)
+    if seq_len > _STREAM_WIDE_ROW_TOKENS:
+        mlp *= streams
+    per_token = max(mlp + per_token * streams, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden * streams)
     if flash_attention:
         per_token += _flash_backward_bytes_per_token(text, hidden)
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
@@ -4647,7 +4653,7 @@ def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_
     if logit_rows is None:
         logit_rows = _fused_loss_rows(tokens, hidden, vocab) or 2048
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
-    base = max(_known_batch_activations(text, tokens, hidden, flash_attention), min(tokens, logit_rows) * vocab * 4)
+    base = max(_known_batch_activations(text, tokens, hidden, flash_attention, int(seq_len)), min(tokens, logit_rows) * vocab * 4)
     base += int(extra_bytes) + states
     return int(base + base * _KNOWN_BATCH_FRAGMENTATION + _KNOWN_BATCH_SAFETY_BYTES + kernel)
 
