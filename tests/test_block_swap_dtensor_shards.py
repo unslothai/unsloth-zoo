@@ -90,6 +90,10 @@ def test_moving_the_model_keeps_the_swapped_shard(layer):
     assert weight._local_tensor is local and layer.other.weight.dtype == torch.float64
     assert weight.dtype == weight._spec.tensor_meta.dtype == local.dtype == torch.float32
     assert model.state_dict()["0.weight"]._spec.tensor_meta.dtype == torch.float32
+    del layer.other
+    model.to("meta")
+    assert layer.weight._local_tensor is local and layer.weight.device == local.device
+    assert torch.equal(model.state_dict()["0.weight"].full_tensor(), torch.arange(6.0).view(2, 3))
     for handle in sw.handles:
         handle.remove()
     model.to("cpu")
