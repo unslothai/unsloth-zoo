@@ -455,4 +455,57 @@ def test_a_table_larger_than_the_ram_is_decoded_into_a_file(tmp_path, monkeypatc
         monkeypatch.setattr(fts.shutil, "disk_usage", lambda _: type("U", (), {"free": 200_000}))
         with pytest.raises(RuntimeError, match = "free disk space"):
             fts.decoded_table_buffer((1000, 64), torch.bfloat16)
+        monkeypatch.setattr(fts, "_available_host_bytes", lambda: 200_000)
+        assert fts._decoded_table_folder(128_000) is None  # too little disk, but it still fits in the RAM
     assert fts._SAVE_FOLDER.get() is None
+
+
+def test_save_pretrained_decodes_into_a_file_beside_the_save(table_file, tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    class Model(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.engram = UnslothFrozenTableEmbedding(rows, COLS, dtype = torch.float32, table_name = "engram")
+            self.proj = torch.nn.Linear(4, 4)
+            self.post_init()
+
+        def _init_weights(self, module):
+            pass
+
+    path, rows, _ = table_file
+    name = f"tbl_{int(T.IQ4_NL)}.weight"
+    model = Model(PretrainedConfig())
+    store = FrozenTableStore.from_gguf(str(path), name, mode = "disk")
+    model.engram.bind(store)
+    monkeypatch.setattr(fts, "_available_host_bytes", lambda: 1000)
+    monkeypatch.setattr(fts, "_SMALL_TABLE_BYTES", 0)
+    folders, temporary = [], fts.tempfile.TemporaryFile
+    monkeypatch.setattr(fts.tempfile, "TemporaryFile", lambda **kw: folders.append(kw["dir"]) or temporary(**kw))
+    fts._install_save_guard(PreTrainedModel)
+    out = tmp_path / "saved"
+    model.save_pretrained(out)
+    assert folders == [str(out)]
+    assert not list(out.glob(".unsloth_table_*"))
+    saved = load_file(str(out / "model.safetensors"))["engram.weight"]
+    assert _bits_equal(saved, _gguf_py_rows(path, name, rows, COLS)) == 0
+    store.close()
+
+
+@pytest.mark.parametrize("available", [200_000, 10_000])
+def test_a_save_folder_that_cannot_be_mapped(tmp_path, monkeypatch, available):
+    def no_mmap(*args, **kwargs):
+        raise OSError(19, "No such device")
+
+    monkeypatch.setattr(fts, "_available_host_bytes", lambda: available)
+    monkeypatch.setattr(fts, "_SMALL_TABLE_BYTES", 0)
+    monkeypatch.setattr(fts.mmap, "mmap", no_mmap)
+    with fts.decoded_tables_beside(tmp_path):
+        if available > 128_000:
+            assert fts.decoded_table_buffer((1000, 64), torch.bfloat16).shape == (1000, 64)
+        else:
+            with pytest.raises(RuntimeError, match = "local disk"):
+                fts.decoded_table_buffer((1000, 64), torch.bfloat16)

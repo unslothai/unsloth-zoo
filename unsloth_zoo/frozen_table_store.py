@@ -800,6 +800,8 @@ def _decoded_table_folder(nbytes: int) -> Optional[str]:
     os.makedirs(folder, exist_ok=True)
     free = shutil.disk_usage(folder).free
     if free < 2 * nbytes:
+        if nbytes <= 0.9 * available:
+            return None
         raise RuntimeError(
             f"Unsloth: saving this model decodes a lookup table of {nbytes / 2**30:.0f} GiB. That needs "
             f"{2 * nbytes / 2**30:.0f} GiB of free disk space in {folder} (half of it only during the save), and "
@@ -815,9 +817,16 @@ def decoded_table_buffer(shape, dtype) -> torch.Tensor:
     folder = _decoded_table_folder(nbytes)
     if folder is None:
         return torch.empty(shape, dtype=dtype)
-    with tempfile.TemporaryFile(dir=folder, prefix=".unsloth_table_") as f:
-        f.truncate(nbytes)
-        mapped = mmap.mmap(f.fileno(), nbytes)
+    try:
+        with tempfile.TemporaryFile(dir=folder, prefix=".unsloth_table_") as f:
+            f.truncate(nbytes)
+            mapped = mmap.mmap(f.fileno(), nbytes)
+    except OSError as e:  # some network / FUSE folders cannot be mapped
+        if nbytes > 0.9 * _available_host_bytes():
+            raise RuntimeError(
+                f"Unsloth: a lookup table of {nbytes / 2**30:.0f} GiB does not fit in the RAM and {folder} cannot hold "
+                f"it in a mapped file ({e}). Save to a local disk instead.") from e
+        return torch.empty(shape, dtype=dtype)
     return torch.frombuffer(mapped, dtype=dtype).view(shape)
 
 
