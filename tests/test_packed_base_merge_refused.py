@@ -66,7 +66,7 @@ def _merge(peft_model, folder, out, method, **kwargs):
     )
 
 
-@pytest.mark.parametrize("nested", [False, True])  # the config of a vision model holds it at the root or in text_config
+@pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("shards", [1, 2])
 @pytest.mark.parametrize("method", ["gptq", "awq"])
 def test_a_packed_checkpoint_is_refused_before_anything_is_written(tmp_path, method, shards, nested):
@@ -118,7 +118,6 @@ def test_a_push_creates_no_repository(tmp_path, monkeypatch):
 
 
 def test_a_16_bit_original_is_still_merged(tmp_path):
-    """The base name can resolve to the 16-bit model: that one takes the LoRA."""
     peft_model, _ = _checkpoint(tmp_path, {"quant_method": "gptq", "bits": 4})
     out = str(tmp_path / "out")
     _merge(peft_model, str(tmp_path / "plain"), out, "merged_16bit")
