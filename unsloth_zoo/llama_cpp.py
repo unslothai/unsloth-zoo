@@ -1180,17 +1180,19 @@ _RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _release_tags_from_feed():
-    """Tags of the newest unslothai/llama.cpp releases, newest first, from the Atom feed (not the API)."""
+    """Tags of the newest unslothai/llama.cpp releases, last published first, from the Atom feed (not the API)."""
     text = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases.atom", max_attempts = 2).text
-    tags = re.findall(r"<id>tag:github\.com,\d+:Repository/\d+/([^<]+)</id>", text)
-    return [t for t in tags if "-mix-" in t and _RELEASE_TAG.fullmatch(t)]
+    # The feed does not list the releases of one build by date; <updated> is the API's published_at.
+    entries = re.findall(r"<id>tag:github\.com,\d+:Repository/\d+/([^<]+)</id>\s*<updated>([^<]+)</updated>", text)
+    entries.sort(key = lambda entry: entry[1], reverse = True)
+    return [t for t, _ in entries if "-mix-" in t and _RELEASE_TAG.fullmatch(t)]
 
 
 def _latest_release_tags_without_api():
     """Candidates for the latest unslothai/llama.cpp release tag, best first, without api.github.com.
 
-    github.com/<repo>/releases/latest redirects to the same release the API calls latest. The feed is ordered by
-    creation, so its first entry can be a release that is not marked latest; it is only asked when the page fails."""
+    github.com/<repo>/releases/latest redirects to the release the API calls latest. The feed does not say which one
+    that is, so it is only asked when the page fails."""
     try:
         url = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases/latest", stream = True, max_attempts = 2).url
         tag = url.partition("/releases/tag/")[2]
@@ -2056,7 +2058,8 @@ def _newer_converter_for(architecture, converter_location, supported_types = Non
 def _newer_quantizer(quantizer_location):
     """llama-quantize of the latest release, kept beside the staged converters, or None. For a GGUF whose
     architecture the installed llama-quantize is too old to read."""
-    if _user_pinned_llama_cpp() or not _auto_install_enabled() or not _converter_network_allowed():
+    if (_user_pinned_llama_cpp() or _force_compile_requested()
+            or not _auto_install_enabled() or not _converter_network_allowed()):
         return None
     try:
         release = _resolve_llama_cpp_release(LLAMA_CPP_PUBLISHED_RELEASES_API)
@@ -2698,11 +2701,15 @@ def _install_fork_release_source(llama_cpp_folder):
     return tag
 
 
+def _force_compile_requested():
+    return os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on")
+
+
 def _maybe_install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_output = False):
     """Gate for the prebuilt path; UNSLOTH_LLAMA_FORCE_COMPILE=1 always
     compiles. No exception ever propagates to install_llama_cpp."""
     try:
-        if os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on"):
+        if _force_compile_requested():
             return None
         return _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = gpu_support, print_output = print_output)
     except Exception as e:

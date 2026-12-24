@@ -18,6 +18,7 @@ from unsloth_zoo import llama_cpp
 FORK = "https://github.com/unslothai/llama.cpp"
 TAG = "b9999-mix-abc1234"
 NEWER_UNLISTED = "b9999-mix-fff0000"
+OLDER = "b9999-mix-0000aaa"
 SOURCE = f"llama.cpp-source-{TAG}.tar.gz"
 ARCH = "BrandNewForCausalLM"
 
@@ -51,7 +52,9 @@ class GitHub:
         if url == f"{FORK}/releases/latest" and self.page_ok:
             return self._response(f"{FORK}/releases/tag/{TAG}")
         if url == f"{FORK}/releases.atom" and self.feed_ok:
-            ids = "".join(f"<id>tag:github.com,2008:Repository/1/{t}</id>" for t in (NEWER_UNLISTED, TAG))
+            entries = ((OLDER, "2026-01-01"), (TAG, "2026-01-02"), (NEWER_UNLISTED, "2026-01-03"))  # not by date
+            ids = "".join(f"<entry>\n<id>tag:github.com,2008:Repository/1/{t}</id>\n    <updated>{d}T00:00:00Z</updated></entry>"
+                          for t, d in entries)
             return self._response(url, body = f"<id>tag:github.com,2008:{FORK}/releases</id>{ids}".encode())
         if url == f"{FORK}/releases/download/{TAG}/llama-prebuilt-sha256.json":
             artifacts = {SOURCE: {"sha256": hashlib.sha256(self.archive).hexdigest()}, "llama-prebuilt-manifest.json": {}}
@@ -104,7 +107,7 @@ def test_the_converter_comes_from_that_release(github):
 def test_the_feed_answers_when_the_page_does_not_and_skips_a_release_without_files(github):
     github.page_ok = False
     assert llama_cpp._resolve_llama_cpp_release()[0] == TAG
-    assert any(NEWER_UNLISTED in u for u in github.urls)
+    assert any(NEWER_UNLISTED in u for u in github.urls) and not any(OLDER in u for u in github.urls)
 
 
 def test_a_pinned_release_needs_no_api(github, monkeypatch):
@@ -251,3 +254,11 @@ def test_a_newer_quantizer_is_verified_and_kept_out_of_the_install(github, monke
     assert llama_cpp._newer_quantizer("/old/llama-quantize") == os.path.join(folder, "llama-quantize")
     assert placed == [(folder, TAG, SOURCE, hashlib.sha256(github.archive).hexdigest())]
     assert llama_cpp._newer_quantizer(os.path.join(folder, "llama-quantize")) is None
+
+
+@pytest.mark.parametrize("name, value", [("UNSLOTH_LLAMA_FORCE_COMPILE", "1"), ("UNSLOTH_AUTO_INSTALL", "0"),
+                                         ("UNSLOTH_OFFLINE", "1"), ("UNSLOTH_LLAMA_TAG", TAG)])
+def test_no_quantizer_is_downloaded_against_the_users_choice(github, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    assert llama_cpp._newer_quantizer("/old/llama-quantize") is None
+    assert not github.urls
