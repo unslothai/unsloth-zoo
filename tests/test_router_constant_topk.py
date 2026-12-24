@@ -2,6 +2,8 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 import ast
+import importlib.util
+import sys
 
 import pytest
 import torch
@@ -71,6 +73,42 @@ def test_generated_routers(name, router):
             compiler.transformers = old
     ast.parse(compiled)
     assert "len(range(self." in compiled and "len(range(" not in eager
+
+
+def test_fused_router_recognizes_generated_forwards(tmp_path, monkeypatch):
+    import transformers
+    from unsloth_zoo.temporary_patches import moe_router_triton as fused
+
+    monkeypatch.setattr(compiler, "transformers", transformers, raising = False)
+
+    def generated_form(name, router, module, switch):
+        monkeypatch.setenv("UNSLOTH_CONSTANT_TOPK", switch)
+        source = compiler.create_standalone_class(router, module.__name__, dir(module), disable = False)
+        assert ("len(range(self." in source) == (switch == "1")
+        file = tmp_path / f"generated_{name}_{switch}.py"
+        file.write_text(source, encoding = "utf-8")
+        spec = importlib.util.spec_from_file_location(file.stem, file)
+        generated = importlib.util.module_from_spec(spec)
+        for space in (compiler, module):
+            vars(generated).update({k: v for k, v in vars(space).items() if not k.startswith("__")})
+        generated.torch_compile_with_fallback = lambda **options: (lambda function: function)
+        generated.torch_compile_options = {}
+        monkeypatch.setitem(sys.modules, file.stem, generated)
+        spec.loader.exec_module(generated)
+        return fused._router_form(getattr(generated, router))
+
+    recognized = 0
+    for name, router in fused._ROUTER_CLASSES:
+        try:
+            module = importlib.import_module(f"transformers.models.{name}.modeling_{name}")
+        except ImportError:
+            continue
+        if fused._router_form(getattr(module, router, object)) is None:
+            continue
+        form = generated_form(name, router, module, "0")
+        assert generated_form(name, router, module, "1") == form, router
+        recognized += form is not None
+    assert recognized
 
 
 class _Router(torch.nn.Module):
