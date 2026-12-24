@@ -4647,6 +4647,7 @@ def test_grpo_plan_order_follows_trl_repeat_sampler(bsz, spg, iterations, shuffl
 
 
 def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
+    import numpy as np
     import torch
     import mlx.core as mx
     from unsloth_zoo.mlx import generate as generate_module
@@ -4711,7 +4712,11 @@ def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
         (one, one, two), (two, one, two), (one, two, one))}) == 3  # which column holds which number counts
     assert _npr_row_key({"prompt": "q", "images": [one, two]}) != _npr_row_key({"prompt": "q", "images": [two, one]})
     rubric = lambda answer, held: _npr_row_key({"prompt": "q", "rubric": {"value": held, "answer": answer}})  # noqa: E731
-    assert rubric("yes", one) != rubric("no", one) and rubric("yes", object()) == rubric("yes", object())
+    assert rubric("yes", one) != rubric("no", one) and rubric("1", one) != rubric(1, one)
+    assert rubric("yes", [object(), lambda: 0]) == rubric("yes", [object(), lambda: 0])
+    words = lambda *parts: rubric("yes", np.array(["".join(part) for part in parts], dtype=object))  # noqa: E731
+    assert words("ab", "c") == words("ab", "c") != words("ab", "d")  # each call builds new strings
+    assert rubric("yes", np.array([-1], np.int8)) != rubric("yes", np.array([255], np.uint8))
 
 
 def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):

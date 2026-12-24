@@ -21,6 +21,7 @@ import copy
 import hashlib
 import math
 import os
+import re
 import sys
 import warnings
 from collections.abc import Mapping
@@ -844,11 +845,13 @@ def _npr_content(value):
     if hasattr(value, "detach"):
         value = value.detach().cpu()
         value = (value.double() if value.is_floating_point() else value).numpy()  # numpy has no bfloat16
+    if getattr(getattr(value, "dtype", None), "hasobject", False):
+        return _npr_content(value.tolist())  # its bytes are addresses; numpy-formatted lists of strings are such arrays
     if hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
         return (hashlib.sha1(value.tobytes()).hexdigest(),
-                *(getattr(value, name, None) for name in ("mode", "size", "shape")))
-    # The default repr holds an address, which changes at every read.
-    return type(value).__name__ if type(value).__repr__ is object.__repr__ else value
+                *(getattr(value, name, None) for name in ("mode", "size", "shape", "dtype")))
+    # An opaque object's repr may hold its address, which changes at every read.
+    return repr(value) if isinstance(value, str) else re.sub(" at 0x[0-9a-fA-F]+", "", repr(value))
 
 
 class _RepeatSamplerOrder:
