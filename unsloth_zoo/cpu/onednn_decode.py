@@ -29,6 +29,7 @@ them. UNSLOTH_CPU_ONEDNN_DECODE=0 turns this off."""
 
 import functools
 import os
+import platform
 import weakref
 
 import torch
@@ -61,8 +62,8 @@ def _multiply(x, packed, bias):
 @functools.cache
 def _available(dtype):
     """Whether this torch build and CPU run oneDNN's packed inner product and it agrees with F.linear."""
-    if not torch.backends.mkldnn.is_available():
-        return False
+    if platform.system() == "Darwin" or not torch.backends.mkldnn.is_available():
+        return False  # macOS multiplies through Accelerate, not measured against oneDNN
     try:
         generator = torch.Generator().manual_seed(0)
         weight = torch.randn(48, 40, generator = generator).to(dtype)
