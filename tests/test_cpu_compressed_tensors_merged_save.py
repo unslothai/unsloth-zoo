@@ -255,6 +255,7 @@ def test_nvfp4_experts_without_their_global_scale_stop_the_load():
 
 
 def test_a_packed_embedding_is_decoded():
+    """The int8 `embed_tokens_per_layer` of the Gemma 4 E2B / E4B NVFP4 releases: its class scales the embeddings."""
     from compressed_tensors.compressors import compress_module
     from compressed_tensors.quantization import QuantizationConfig, apply_quantization_config
     from unsloth_zoo.cpu.loader import _dequantize_compressed_linears
