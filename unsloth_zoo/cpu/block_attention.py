@@ -13,8 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Causal training attention on the CPU: float32 batched matmuls over a few heads and 64 or 128 query rows, so the
-scores stay in the cache. Probabilities are recomputed in backward."""
 import functools
 import os
 import platform
@@ -24,14 +22,11 @@ from torch.autograd.function import once_differentiable
 
 ENGAGED = [0]
 DTYPE = torch.float32
-# Query rows per block and bytes of scores per block of heads.
 ROWS, SCORE_BYTES = (128, 16 << 20) if platform.machine().lower() in ("aarch64", "arm64") else (64, 2 << 20)
 MIN_LENGTH, MAX_LENGTH = 256, 768
 
 
 class _Blocks:
-    """Scratch buffers and the walk over (batch row, head group, query rows)."""
-
     def __init__(self, q, k, mask, scale, buffers):
         self.B, self.H, self.L, _ = q.shape
         self.repeats = self.H // k.shape[1]
@@ -52,7 +47,6 @@ class _Blocks:
             yield start, min(self.L, start + self.rows)
 
     def shared(self, x, b, heads):
-        """Key / value heads of a group of query heads, contiguous."""
         x = x[b, heads] if self.repeats == 1 else x[b].index_select(0, self.owner[heads])
         return x.to(DTYPE)
 
@@ -112,9 +106,7 @@ class _BlockAttention(torch.autograd.Function):
 
 
 def block_attention(query, key, value, mask = None, scale = None, out_dtype = None):
-    """Causal attention of (batch, heads, length, width) query and (batch, heads / n, length, width) key / value.
-    `mask` is None or a (batch or 1, 1, length, length) bool mask within the causal triangle, True = visible, with at
-    least one visible key per query."""
+    """Causal attention; optional bool mask (True = visible) stays in the causal triangle and leaves each query a key."""
     ENGAGED[0] += 1
     if scale is None:
         scale = query.shape[-1] ** -0.5
@@ -126,8 +118,7 @@ def _setting():
 
 
 def block_attention_pays():
-    """Where it was measured faster : Linux on Arm, x86 without AVX-512, and Windows on x86 with bf16 but no
-    AMX. UNSLOTH_CPU_BLOCK_ATTENTION=0 / 1 turns it off / on anywhere."""
+    """Measured faster on Linux on Arm, Linux x86 with AVX2, and Windows x86 with AVX2 or with bf16 and no AMX."""
     if _setting() in ("0", "false", "no", "off"):
         return False
     if _setting() in ("1", "true", "yes", "on"):
@@ -148,8 +139,7 @@ def block_attention_pays():
 
 
 def _causal_bool_mask(mask, batch, length):
-    """A (batch or 1, 1, length, length) bool mask that shows no future key and leaves no query without a key. The
-    verdict is kept on the mask like the other verdicts of ops.py: the layers of one forward share the mask."""
+    """Whether the mask fits block_attention's contract; cached per _CAUSAL_PAD_EPOCH since a forward's layers share it."""
     from .ops import _CAUSAL_PAD_EPOCH
     if not (isinstance(mask, torch.Tensor) and mask.dtype == torch.bool and mask.dim() == 4
             and mask.device.type == "cpu" and mask.shape[0] in (1, batch) and mask.shape[1] == 1
@@ -187,8 +177,6 @@ def _takes(module, query, key, value, mask, args, kwargs):
 
 
 def patch_cpu_block_attention():
-    """Full-sequence causal attention (training, and the no-grad reference forwards compared with it) through
-    block_attention; everything else goes to the function that was registered before."""
     if not block_attention_pays():
         return False
     try:
