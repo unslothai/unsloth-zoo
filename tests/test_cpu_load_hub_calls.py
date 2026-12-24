@@ -54,7 +54,8 @@ def hub(monkeypatch, tmp_path):
         for name, sha in SHAS.items():
             if any(other in path for other in SHAS.values() if other != sha) and f"/{name}/" in path:
                 pytest.fail(f"{path} asks {name} for another repo's commit")
-        return httpx.Response(404, headers = {"X-Error-Code": "EntryNotFound"})
+        known = any(f"/{name}/" in path for name in SHAS)
+        return httpx.Response(404, headers = {"X-Error-Code": "EntryNotFound" if known else "RepoNotFound"})
 
     set_client_factory(lambda: httpx.Client(transport = httpx.MockTransport(answer)))
     yield tmp_path, requests
@@ -81,6 +82,26 @@ def test_every_repo_gets_its_own_commit(hub):
     _, tokenizer = _load(hub, "org/tiny-bnb-4bit", tokenizer_name = "org/words")
     assert tokenizer("a b c")["input_ids"][:3] == [8, 7, 6]
     assert any(path == "/api/models/org/tiny" for path in hub[1])
+
+
+def test_a_missing_repo_is_not_probed_for_an_adapter_online(hub):
+    with pytest.raises(OSError, match = "org/typo"):
+        _load(hub, "org/typo")
+    assert not [path for path in hub[1] if path.endswith("adapter_config.json")][1:], hub[1]
+
+
+def test_a_cached_adapter_the_hub_no_longer_shows_still_loads(hub):
+    root = hub[0] / "models--org--gone"
+    (root / "snapshots" / ("d" * 40)).mkdir(parents = True)
+    (root / "snapshots" / ("d" * 40) / "adapter_config.json").write_text(json.dumps(
+        {"peft_type": "LORA", "base_model_name_or_path": "org/tiny", "revision": None}))
+    (root / "refs").mkdir()
+    (root / "refs" / "main").write_text("d" * 40)
+    from unsloth_zoo.cpu import loader
+    with pytest.raises(LookupError):
+        loader._pin_revision("org/gone", None, None, cache_dir = str(hub[0]))
+    assert loader._adapter_base_model("org/gone", None, None, cache_dir = str(hub[0]), local_files_only = True) == \
+        ("org/tiny", None)
 
 
 def test_offline_and_folders_keep_the_revision(monkeypatch, tmp_path):

@@ -1508,15 +1508,21 @@ class FastCPUModel:
         adapter_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
         # One Hub round trip per repo, not one per file and config read below. Pins hold for their own repo only, so
         # asked_revision (what the caller or the adapter named) goes with every other one.
-        pins, asked_revision = {}, revision
+        pins, asked_revision, not_on_hub = {}, revision, set()
 
         def pinned(repo, asked):
             if (repo, asked) not in pins:
-                pins[repo, asked] = _pin_revision(repo, asked, token, **hub_kwargs)
+                try:
+                    pins[repo, asked] = _pin_revision(repo, asked, token, **hub_kwargs)
+                except LookupError:
+                    pins[repo, asked] = asked
+                    not_on_hub.add(repo)
             return pins[repo, asked]
 
         revision = pinned(model_name, asked_revision)
-        base = _adapter_base_model(model_name, token, revision, **adapter_kwargs)
+        # The Hub already said no: only a cached adapter can still be found.
+        base = _adapter_base_model(model_name, token, revision, **(
+            {**adapter_kwargs, "local_files_only": True} if model_name in not_on_hub else adapter_kwargs))
         if base is not None:
             # The caller's revision names the adapter repo's branch; the base keeps the one the adapter recorded.
             adapter_name, adapter_revision, adapter_asked = model_name, revision, asked_revision
@@ -3167,14 +3173,20 @@ def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder
 
 def _pin_revision(model_name, revision, token, cache_dir = None, local_files_only = False):
     """`revision` with its current commit attached (it still reads as the name asked for), so cached files, and files
-    known to be missing, need no Hub call. Unchanged offline, for local folders, on any failure (the load then reports
-    it) and on a transformers without resolve_revision."""
+    known to be missing, need no Hub call. Unchanged offline, for local folders, on a failed lookup (the load then
+    reports it) and on a transformers without resolve_revision. LookupError: the Hub has no such repo or revision."""
     try:
         from huggingface_hub import constants
-        from transformers.utils.hub import resolve_revision
-        if local_files_only or constants.HF_HUB_OFFLINE or os.path.exists(model_name):
-            return revision
-        return resolve_revision(model_name, revision, token = token, cache_dir = cache_dir)
+        from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
+        from transformers.utils.hub import hf_api, resolve_revision  # noqa: F401
+    except ImportError:
+        return revision
+    if local_files_only or constants.HF_HUB_OFFLINE or os.path.exists(model_name):
+        return revision
+    try:
+        return hf_api().resolve_revision(model_name, revision = revision, token = token, cache_dir = cache_dir)
+    except (RepositoryNotFoundError, RevisionNotFoundError) as error:
+        raise LookupError(model_name) from error
     except Exception:
         return revision
 
