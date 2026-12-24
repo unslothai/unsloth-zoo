@@ -80,7 +80,7 @@ def _lora(model, targets = None, **kwargs):
 
 
 def _in_tower(name):
-    return any(part in name for part in ("visual", "vision", "projector"))
+    return any(part in name for part in ("visual", "vision", "audio", "projector"))
 
 
 def _logits(model):
@@ -190,7 +190,8 @@ def test_gemma4_vision_layers_off_keeps_lora_out_of_the_towers(shared):
                 layer_types = ["full_attention"] * 3, hidden_size_per_layer_input = 8, vocab_size_per_layer_input = 256)
     vision = dict(hidden_size = 32, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2, head_dim = 16,
                   num_key_value_heads = 2, use_clipped_linears = True)
-    config = transformers.Gemma4Config(text_config = text, vision_config = vision, audio_config = None)
+    audio = dict(hidden_size = 32, num_hidden_layers = 1, num_attention_heads = 2, output_proj_dims = 32)
+    config = transformers.Gemma4Config(text_config = text, vision_config = vision, audio_config = audio)
 
     def targets(**kwargs):
         model = transformers.Gemma4ForConditionalGeneration._from_config(config, dtype = torch.float32)
@@ -198,7 +199,9 @@ def test_gemma4_vision_layers_off_keeps_lora_out_of_the_towers(shared):
 
     off = targets(finetune_vision_layers = False)
     assert off and not [n for n in off if _in_tower(n)]
-    assert [n for n in targets(finetune_vision_layers = True) if _in_tower(n)]
+    on = targets(finetune_vision_layers = True)
+    assert all(any(tower in n for n in on) for tower in ("vision_tower", "audio_tower"))
+    assert targets() == on
 
 
 _LINEAR4BIT = """

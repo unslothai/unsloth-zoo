@@ -2037,7 +2037,7 @@ class FastCPUModel:
         if exclude_modules is not None:
             kwargs["exclude_modules"] = exclude_modules
         vision_layers = kwargs.get("finetune_vision_layers")
-        # Text batches never run the towers, so LoRA there would not train; an explicit False counts for every model.
+        # Text batches never run the towers, so LoRA there would not train.
         if vision_layers is False or (getattr(model, "_unsloth_cpu_image_text", False) and not vision_layers):
             from unsloth_zoo.peft_utils import merge_excluded_modules
             towers = _linears_outside_text_model(model)
@@ -2875,7 +2875,7 @@ def _text_model_prefixes(model):
 def _linears_outside_text_model(model):
     prefixes = _text_model_prefixes(model)
     head = model.get_output_embeddings()
-    # Gemma 4 wraps its tower Linears (`q_proj.linear`): PEFT is given the wrapper's name, so that is left out too.
+    # PEFT targets Gemma 4's tower Linears by their wrapper (`q_proj`, not `q_proj.linear`).
     return [name for name, module in model.named_modules()
             if (isinstance(module, torch.nn.Linear) or isinstance(getattr(module, "linear", None), torch.nn.Linear))
             and module is not head and not name.startswith(prefixes)] if prefixes else []
