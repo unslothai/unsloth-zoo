@@ -5512,10 +5512,10 @@ def _patch_lora_update(source):
 pass
 
 
-# A frozen base on Unsloth's fp8 / int8 GEMMs (float8_training with LoRA, load_in_8bit = "int8") carries
-# `_unsloth_fused_lora_forward`: one autograd op running the base GEMM with the LoRA term in its epilogue and
-# a fused input gradient, as FastLanguageModel's projections do. It returns None when it cannot run (several
-# adapters, DoRA, mixed batches, ...) and PEFT's forward below runs unchanged.
+# A frozen base may carry `_unsloth_fused_lora_forward` (set by Unsloth on 16-bit, 4-bit, fp8 and int8 LoRA bases):
+# one autograd op running the base GEMM with the LoRA term in its epilogue and a fused input gradient, as
+# FastLanguageModel's projections do. It returns None when it cannot run (several adapters, DoRA, mixed batches,
+# integer inputs, ...) and PEFT's forward below runs unchanged.
 _LORA_FROZEN_BASE_FUSED = (
     "_unsloth_fused = getattr(self.base_layer, '_unsloth_fused_lora_forward', None)\n"
     "if _unsloth_fused is not None:\n"
@@ -5602,7 +5602,7 @@ def patch_lora_forwards(torch_compile_options):
             "if not x.is_floating_point(): x = _unsloth_lora_integer_input(self, x)"
             if integer_input_inline else "",
         )
-        if child == "Linear":
+        if child in ("Linear", "Linear4bit"):
             source = _patch_lora_frozen_base_fused(source)
 
         if hash(source) != old_hash:
