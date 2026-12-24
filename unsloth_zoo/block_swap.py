@@ -965,7 +965,13 @@ class _KeepShards:
 
     def __call__(self, fn, *args, **kwargs):
         held = {n: _held(p) for n in self.names if (p := self.module._parameters.get(n)) is not None}
-        out = type(self.module)._apply(self.module, fn, *args, **kwargs)
+        ids = {id(self.module._parameters[n]) for n in held}
+
+        def keep_dtype(t):
+            new = fn(t)
+            return new.to(t.dtype) if id(t) in ids else new   # the DTensor's metadata must match the shard put back
+
+        out = type(self.module)._apply(self.module, keep_dtype, *args, **kwargs)
         for n, local in held.items():
             p = self.module._parameters[n]
             if _held(p) is not p:
