@@ -30,8 +30,8 @@ if _METAL:
     # Module scope: leaked mlx-simulation shims must not hijack test-time imports.
     import mlx.nn as nn
     import mlx.optimizers as optim
-    from mlx.utils import tree_flatten, tree_map
-    from mlx_lm.tuner.lora import LoRALinear
+    from mlx.utils import tree_flatten, tree_map, tree_unflatten
+    from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
     from unsloth_zoo.mlx import inference, matmul
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -91,31 +91,50 @@ def test_gemma3_left_padding_reaches_the_cce_stack_as_it_reaches_the_model_call(
 
 
 @metal_only
-def test_muon_steps_every_moe_expert_as_its_own_matrix():
+@pytest.mark.parametrize("compiled", [False, True])
+def test_muon_steps_every_moe_expert_as_its_own_matrix(compiled):
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = LoRASwitchLinear(6, 32, 4, r=1)
+            self.dense = nn.Linear(6, 32)
+            self.conv = nn.Conv1d(6, 32, 4)
+            self.depthwise_conv = nn.Conv1d(32, 32, 4, groups=32)
+
     mx.random.seed(0)
-    start = {"experts": mx.random.normal((4, 32, 6)), "dense": mx.random.normal((32, 6)),
-             "depthwise_conv": mx.random.normal((32, 4, 1))}
-    grads = [{k: mx.random.normal(v.shape) for k, v in start.items()} for _ in range(2)]
+    model = Model()
+    start = dict(tree_flatten(model.parameters()))
+    grads = [{name: mx.random.normal(value.shape) for name, value in start.items()} for _ in range(2)]
     trainer = MLXTrainer.__new__(MLXTrainer)
-    trainer.model = types.SimpleNamespace(trainable_parameters=lambda: start)
+    trainer.model = model
     trainer.args = MLXTrainingConfig(optim="muon", learning_rate=0.1, weight_decay=0.0,
                                      lr_scheduler_type="constant", warmup_steps=0)
+    optimizer = trainer._build_optimizer(total_steps=2)
+    optimizer.init(model.trainable_parameters())
+    state = [model.state, optimizer.state]
 
-    def train(optimizer, pick):
-        params = pick(start)
-        for grad in grads:
-            params = optimizer.apply_gradients(pick(grad), params)
-        return params
+    def step(grad):
+        optimizer.update(model, tree_unflatten(list(grad.items())))
 
-    def muon():
-        return optim.Muon(learning_rate=0.1, weight_decay=0.0)
+    if compiled:
+        step = mx.compile(step, inputs=state, outputs=state)
+    for grad in grads:
+        step(grad)
+        mx.eval(state)
 
-    trained = train(trainer._build_optimizer(total_steps=2), dict)
-    alone = mx.stack([train(muon(), lambda tree: {"w": tree["experts"][i]})["w"] for i in range(4)])
-    assert mx.allclose(trained["experts"], alone, atol=1e-5)
-    plain = train(muon(), dict)
-    for name in ("dense", "depthwise_conv"):
-        assert mx.allclose(trained[name], plain[name], atol=1e-5), name
+    def alone(value, value_grads):
+        muon = optim.Muon(learning_rate=0.1, weight_decay=0.0)
+        for grad in value_grads:
+            value = muon.apply_gradients({"w": grad}, {"w": value})["w"]
+        return value
+
+    for name, trained in tree_flatten(model.parameters()):
+        value, value_grads = start[name], [grad[name] for grad in grads]
+        if name.startswith("experts."):
+            expected = mx.stack([alone(value[i], [grad[i] for grad in value_grads]) for i in range(4)])
+        else:
+            expected = alone(value, value_grads)
+        assert mx.allclose(trained, expected, atol=1e-5), name
 
 
 @metal_only
