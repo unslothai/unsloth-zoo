@@ -952,8 +952,7 @@ def patch_peft_param_wrapper_merge_4bit():
         return new_param
 
     def _merge_on_own_grid(layer, param, shape, adapter):
-        """merge_and_unload: write the LoRA into the 4-bit codes. Quantizing the sum again rounds an update below half a
-        step away, as the stack already sits on the 4-bit grid."""
+        """Requantizing the sum rounds away an update below half a 4-bit step, so write it into the codes."""
         try:
             from unsloth.models.lora_merge import merge_nf4_stack
         except ImportError:
