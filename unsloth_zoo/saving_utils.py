@@ -6341,19 +6341,22 @@ def _merge_source_name(model_name, save_method):
 pass
 
 
-# Checkpoints of these methods store codes no merge here decodes, mostly under other names (GPTQ and AWQ: `qweight`), so no
-# LoRA found its weight and the export was the packed base without the training.
+# Stored as codes no merge here decodes, mostly under other names (GPTQ and AWQ: `qweight`): the export would hold no training.
 _PACKED_QUANT_METHODS = frozenset((
     "gptq", "awq", "aqlm", "vptq", "hqq", "eetq", "higgs", "spqr", "quanto", "quark", "sinq", "fouroversix", "fp-quant",
-    "metal", "gemma", "auto-round",
+    "metal", "gemma", "auto-round", "torchao", "bitnet",
 ))
+_PEFT_MERGES_LOADED = frozenset(("hqq", "torchao", "bitnet"))
 
 
 def _refuse_packed_quant_base(quant, model_name, save_method):
-    method = quant.get("quant_method") if isinstance(quant, dict) else getattr(quant, "quant_method", None)
+    quant = quant if isinstance(quant, dict) else getattr(quant, "__dict__", {})
+    method = quant.get("quant_method")
     method = str(getattr(method, "value", method)).lower().replace("_", "-").removeprefix("intel/")
-    if method not in _PACKED_QUANT_METHODS or (method == "hqq" and save_method in _MERGES_FROM_LOADED_WEIGHTS):
-        return  # PEFT merges into loaded HQQ layers
+    if method not in _PACKED_QUANT_METHODS or (method in _PEFT_MERGES_LOADED and save_method in _MERGES_FROM_LOADED_WEIGHTS):
+        return
+    if method == "bitnet" and quant.get("quantization_mode") == "online":
+        return  # 16-bit weights, ternarized at run time
     raise RuntimeError(
         f"Unsloth: `{model_name}` is a checkpoint packed with {method.upper()}, and a LoRA cannot be merged into its packed weights "
         f"(save_method = \"{save_method}\"). Nothing was written. Save the adapter with `model.save_pretrained(...)`: it "
@@ -6639,11 +6642,9 @@ def merge_and_overwrite_lora(
         assert(max_size_in_bytes != 0 and total_size_in_bytes != 0)
 
         # Before prepare_saving, which creates the folder or the Hub repository.
-        _config_commit = None if is_local_path else _hub_revision
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
-            _refuse_packed_quant_base(
-                _find_quantization_config(_source_config_dict(model_name, token, _config_commit)), model_name, save_method,
-            )
+            _source_config = _source_config_dict(model_name, token, None if is_local_path else _hub_revision)
+            _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
 
         (
             username, repo_id, hf_api, token,

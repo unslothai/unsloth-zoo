@@ -85,15 +85,31 @@ def test_every_packed_method_is_refused(method):
     for quant in [{"quant_method": name} for name in spellings]:
         with pytest.raises(RuntimeError, match = "cannot be merged"):
             saving_utils._refuse_packed_quant_base(quant, "org/model", "merged_16bit")
-    saving_utils._refuse_packed_quant_base({"quant_method": "hqq"}, "org/model", "merged_4bit")  # PEFT merges loaded HQQ layers
+
+
+@pytest.mark.parametrize("method", ["hqq", "torchao", "bitnet"])
+def test_peft_still_merges_into_the_loaded_layers(method):
+    saving_utils._refuse_packed_quant_base({"quant_method": method}, "org/model", "merged_4bit")
 
 
 @pytest.mark.parametrize("quant", [
     None, {}, {"quant_method": "bitsandbytes", "load_in_8bit": True}, {"quant_method": "compressed-tensors"},
-    {"quant_method": "fp8"}, {"quant_method": "fbgemm_fp8"}, {"quant_method": "mxfp4"}, {"quant_method": "bitnet"},
+    {"quant_method": "fp8"}, {"quant_method": "fbgemm_fp8"}, {"quant_method": "mxfp4"},
+    {"quant_method": "bitnet", "linear_class": "autobitlinear", "quantization_mode": "online"},
 ])
 def test_what_the_merge_decodes_is_not_refused(quant):
     saving_utils._refuse_packed_quant_base(quant, "org/model", "merged_16bit")
+
+
+def test_a_config_object_is_read_like_its_dict():
+    from types import SimpleNamespace
+
+    online = SimpleNamespace(quant_method = "bitnet", quantization_mode = "online")
+    saving_utils._refuse_packed_quant_base(online, "org/model", "merged_16bit")
+    with pytest.raises(RuntimeError, match = "BITNET"):
+        saving_utils._refuse_packed_quant_base({"quant_method": "bitnet"}, "org/model", "merged_16bit")
+    with pytest.raises(RuntimeError, match = "GPTQ"):
+        saving_utils._refuse_packed_quant_base(SimpleNamespace(quant_method = "gptq"), "org/model", "merged_4bit")
 
 
 def test_a_push_creates_no_repository(tmp_path, monkeypatch):
