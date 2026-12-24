@@ -481,6 +481,62 @@ def test_vlm_prompt_completion_conversational_uses_cuda_prompt_split():
     assert batch["labels"].tolist() == [[-100, -100, 103]]
 
 
+class _RewritingTemplateProcessor:
+    """One token per character. As Qwen3.5's template, reasoning is rendered only after the last user message, and a
+    generation prompt with thinking off holds an empty one."""
+
+    tokenizer = _FakeTokenizer()
+    image_processor = object()
+    chat_template = "{{ messages }}"
+
+    def __init__(self):
+        self.images_seen = []
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        last = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        text = ""
+        for index, message in enumerate(messages):
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join("<image>" if part["type"] == "image" else part["text"] for part in content)
+            think, _, answer = content.rpartition("</think>")
+            shown = message["role"] == "assistant" and index > last
+            text += f"<|{message['role']}|>" + (f"<think>{think}</think>" if shown else "") + answer + "<|end|>"
+        return text + "<|assistant|><think></think>" if add_generation_prompt else text
+
+    def __call__(self, text, images=None, **_kwargs):
+        self.images_seen.append((text, images))
+        width = max(map(len, text))
+        return {
+            "input_ids": np.array([[ord(c) for c in t] + [0] * (width - len(t)) for t in text], dtype=np.int32),
+            "attention_mask": np.array([[1] * len(t) + [0] * (width - len(t)) for t in text], dtype=np.int32),
+        }
+
+
+def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites():
+    processor = _RewritingTemplateProcessor()
+    image = Image.new("RGB", (8, 8))
+    batch = _finalized_collate([{
+        "prompt": [
+            {"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris today?"}]},
+            {"role": "assistant", "content": "I should look it up.</think>lookup(city = 'Paris')"},
+            {"role": "tool", "content": [{"type": "image", "image": image}, {"type": "text", "text": "It is 42 degrees."}]},
+        ],
+        "completion": [
+            {"role": "assistant", "content": "It is hot."},
+            {"role": "user", "content": "And in Rome?"},
+            {"role": "assistant", "content": "I do not know."},
+        ],
+    }], processor, 1024, 16)
+
+    full, trained = ("".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels"))
+    assert "I should look it up." not in full and "lookup(city = 'Paris')" in full
+    assert trained == "It is hot.<|end|><|user|>And in Rome?<|end|><|assistant|><think></think>I do not know.<|end|>"
+    # The prompt's image stays beside its placeholder, in the half that is encoded with images.
+    (prompts, images), (completions, _) = processor.images_seen
+    assert "<image>" in prompts[0] and "<image>" not in completions[0] and images
+
+
 def test_vlm_prompt_completion_prefers_embedded_images_like_cuda():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 

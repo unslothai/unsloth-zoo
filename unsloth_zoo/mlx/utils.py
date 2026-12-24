@@ -9750,16 +9750,13 @@ def _collate_vlm_prompt_completion_batch(
             prompt_text = str(prompt)
 
         if completion_messages is not None:
-            combined = prompt_messages + completion_messages
-            prompt_completion_text = _render_vlm_messages(processor, combined)
+            render = partial(_render_vlm_messages, processor)
+            full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+            prompt_text, completion_text = full_text[:end], full_text[end:]
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
                 size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
-            prompt_text = _common_text_prefix(
-                prompt_text, prompt_completion_text,
-            )
-            completion_text = prompt_completion_text[len(prompt_text):]
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
