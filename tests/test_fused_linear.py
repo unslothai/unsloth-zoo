@@ -1507,3 +1507,26 @@ def test_without_triton_few_logits_at_a_time_give_the_same(monkeypatch, device, 
         for a, b in zip(whole, parts):
             # Not bit for bit: how a long sum is split over threads or a GPU's groups follows the shape of its input.
             _close(a, b, 1e-5 if dtype == torch.float32 else _tol(dtype), f"{dtype}")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("with_entropy", [False, True])
+def test_without_triton_gradient_over_its_own_logits(monkeypatch, dtype, with_entropy):
+    monkeypatch.setattr(fl, "_TRITON", False)
+    N, V, cpu = 23, 33, torch.device("cpu")
+    g = torch.Generator().manual_seed(0)
+    logits, bias = torch.randn(N, V, generator = g) * 4, torch.randn(V, generator = g)
+    tgt = torch.randint(0, V, (N,), generator = g)
+    tgt[::4] = -100
+    coef, ge = torch.randn(N, generator = g), torch.randn(N, generator = g) if with_entropy else None
+    st = fl._torch_forward(logits, bias, tgt, 1.0, 1.0, 30.0, None, (True, False, False, False))[0]
+
+    def run(x, dz_out):
+        return fl._row_backward(cpu, x, dz_out, tgt, bias, st["lse"], st["lpt"], st["ent"], coef, ge, (1.0, 1.0, 30.0), 0, V)
+
+    want = run(logits, torch.empty(N, V, dtype = dtype))
+    buf = fl._Buffers(N, V, cpu, True, dtype)
+    x = buf.logits(N)
+    x.copy_(logits)
+    monkeypatch.setattr(fl, "_TORCH_LOGITS", 3 * V)
+    _close(run(x, buf.grad_view(N, dtype)), want, 2 * torch.finfo(dtype).eps, f"{dtype}")
