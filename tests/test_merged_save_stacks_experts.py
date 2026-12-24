@@ -156,7 +156,7 @@ _PLAIN = """
 import sys, torch, transformers
 folder, name, ids = sys.argv[1], sys.argv[2], eval(sys.argv[3])
 model, report = getattr(transformers, name).from_pretrained(folder, dtype = torch.bfloat16, output_loading_info = True)
-assert "unsloth" not in "".join(m for m in sys.modules)
+assert not {"unsloth", "unsloth_zoo"} & set(sys.modules)
 with torch.no_grad(): logits = model.eval()(input_ids = torch.tensor(ids)).logits.float()
 torch.save({"logits": logits, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
 """
