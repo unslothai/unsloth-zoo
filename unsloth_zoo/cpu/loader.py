@@ -1748,6 +1748,8 @@ class FastCPUModel:
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
+            if getattr(model, "_unsloth_cpu_image_text", False):
+                _freeze_outside_text_model(model)
             FastCPUModel._prepare(model, use_gradient_checkpointing)
         # Chunked CE is off with return_logits, so the GA-aware router loss carries the aux loss.
         patch_cpu_router_aux_ga(model)
@@ -2034,6 +2036,12 @@ class FastCPUModel:
             model, caller_targets, target_modules, kwargs.get("exclude_modules"))
         if exclude_modules is not None:
             kwargs["exclude_modules"] = exclude_modules
+        if getattr(model, "_unsloth_cpu_image_text", False) and not kwargs.get("finetune_vision_layers"):
+            # Text batches never run the towers, so LoRA there would not train.
+            from unsloth_zoo.peft_utils import merge_excluded_modules
+            towers = _linears_outside_text_model(model)
+            if towers:
+                kwargs["exclude_modules"] = merge_excluded_modules(model, towers, [], kwargs.get("exclude_modules"))
         ensure_weight_tying = kwargs.pop("ensure_weight_tying", None)
         if getattr(model, "_need_to_train_embeddings", False) and kwargs.get("finetune_language_layers", True):
             # A layer filter keeps LoRA inside numbered layers, so it never adapts the vocabulary tables.
@@ -2743,7 +2751,9 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             )
         text = config.get_text_config() if hasattr(config, "get_text_config") else None
         if text is None or text is config or type(text) not in AutoModelForCausalLM._model_mapping:
-            raise
+            if not _has_image_text_class(config):
+                raise
+            return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
         quantization_config = getattr(config, "quantization_config", None)
         if quantization_config is not None and getattr(text, "quantization_config", None) is None:
             text.quantization_config = quantization_config
@@ -2753,6 +2763,9 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
         model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
                                                            output_loading_info = True, **kwargs)
         if not _text_weights_under_language_model(info):
+            if _misses_weights(model, info, model_name) and _has_image_text_class(config):
+                del model, info
+                return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
             _refuse_missing_weights(model, info, model_name)
             return model
         # Llava-style checkpoints nest text weights under language_model; unmapped, they would load random.
@@ -2780,8 +2793,99 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             else:
                 with torch.no_grad():
                     head.weight.copy_(weight)
+        if _misses_weights(model, info, model_name) and _has_image_text_class(config):
+            del model, info, head
+            return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
         _refuse_missing_weights(model, info, model_name)
         return model
+
+
+def _has_image_text_class(config):
+    from transformers import AutoModelForImageTextToText
+    # Encoder-decoders (Kosmos, UDOP) need more than text rows.
+    return type(config) in AutoModelForImageTextToText._model_mapping and not getattr(config, "is_encoder_decoder", False)
+
+
+def _misses_weights(model, info, model_name):
+    """transformers renames some checkpoints' weights only for the full model (MiniMax-M3)."""
+    try:
+        _refuse_missing_weights(model, info, model_name)
+    except ValueError:
+        return True
+    return False
+
+
+def _image_text_from_pretrained(model_name, config, load_kwargs, kwargs):
+    from transformers import AutoModelForImageTextToText
+    gc.collect()
+    _print(f"{type(config).__name__} has no text-only class; loading the full model. Only text is supported on CPU.")
+    quantization = kwargs.get("quantization_config")
+    if hasattr(quantization, "llm_int8_skip_modules"):
+        # transformers 5.x matches skip names only at the start or end of the module path: "visual" misses model.visual.blocks.
+        import copy
+        from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
+        quantization = copy.deepcopy(quantization)
+        quantization.llm_int8_skip_modules = sorted({*(quantization.llm_int8_skip_modules or ()),
+                                                     *SKIP_QUANTIZATION_MODULES,
+                                                     *(f"model.{name}" for name in SKIP_QUANTIZATION_MODULES)})
+        kwargs = {**kwargs, "quantization_config": quantization}
+    model = _load_with_its_weights(AutoModelForImageTextToText, model_name, **load_kwargs, config = config, **kwargs)
+    model._unsloth_cpu_image_text = True
+    model._unsloth_cpu_processor_files = _processor_files(model_name, load_kwargs, kwargs)
+    return model
+
+
+def _processor_files(model_name, load_kwargs, kwargs):
+    """Processor config paths; merged saves must copy them, since the CPU backend loads only the tokenizer."""
+    from transformers.utils import cached_file
+    hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder") and v is not None}
+    found = []
+    for name in ("processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json"):
+        try:
+            path = cached_file(model_name, name, token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
+                               _raise_exceptions_for_missing_entries = False, **hub)
+        except Exception:
+            path = None
+        if path is not None:
+            found.append(path)
+    return found
+
+
+def _kept_processor_files(model):
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    return [path for path in getattr(base, "_unsloth_cpu_processor_files", None) or () if os.path.isfile(path)]
+
+
+def _copy_processor_files(model, save_directory):
+    for path in _kept_processor_files(model):
+        target = os.path.join(save_directory, os.path.basename(path))
+        if not os.path.exists(target):
+            shutil.copyfile(path, target)
+
+
+def _text_model_prefixes(model):
+    text_config = model.config.get_text_config()
+    return tuple(name + "." for name, module in model.named_modules()
+                 if name and type(getattr(module, "config", None)) is type(text_config))
+
+
+def _linears_outside_text_model(model):
+    prefixes = _text_model_prefixes(model)
+    head = model.get_output_embeddings()
+    return [name for name, module in model.named_modules()
+            if isinstance(module, torch.nn.Linear) and module is not head and not name.startswith(prefixes)] \
+        if prefixes else []
+
+
+def _freeze_outside_text_model(model):
+    prefixes = _text_model_prefixes(model)
+    if not prefixes:
+        return
+    head = model.get_output_embeddings()
+    kept = {id(p) for p in head.parameters()} if head is not None else set()
+    for name, param in model.named_parameters():
+        if not name.startswith(prefixes) and id(param) not in kept:
+            param.requires_grad_(False)
 
 
 def _load_with_its_weights(auto_class, model_name, **kwargs):
@@ -4461,6 +4565,7 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
         _save_merged(self, save_directory, save_method, **kwargs)
         # Runs after the merged write, so a failed save keeps the adapter in place.
         _move_aside_lora_adapter(save_directory)
+        _copy_processor_files(self, save_directory)
     if tokenizer is not None:
         with _left_padding_side(tokenizer, self):
             tokenizer.save_pretrained(save_directory)
@@ -4499,8 +4604,16 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
     # Branch / PR / message options shared by model and tokenizer push_to_hub on transformers 4.57 and 5.x.
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
     info = model.push_to_hub(repo_id, token = token, private = private, **hub)
+    pr_revision = getattr(info, "pr_revision", None)
+    processor_files = _kept_processor_files(self)
+    if processor_files:
+        from huggingface_hub import HfApi
+        api = HfApi(token = token)
+        target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
+        for path in processor_files:
+            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target,
+                            revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision"))
     if tokenizer is not None:
-        pr_revision = getattr(info, "pr_revision", None)
         if hub.get("create_pr") and pr_revision:
             # Add the tokenizer to the model's PR instead of opening a second, model-less one.
             hub = {**hub, "create_pr": False, "revision": pr_revision}
