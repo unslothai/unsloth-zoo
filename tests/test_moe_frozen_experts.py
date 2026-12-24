@@ -125,7 +125,8 @@ def host(monkeypatch):
     monkeypatch.setattr(KO, "_DEVICE", h)
     monkeypatch.setattr(KO, "_free_pool", lambda: None)
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
-    monkeypatch.delenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", raising = False)
+    monkeypatch.setenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "1")
+    monkeypatch.setattr(KO, "measured_platform", lambda: True)
     KO.reset_kept_outputs()
     FE.FROZEN_EXPERTS_STATS.clear()
     yield h
@@ -423,3 +424,22 @@ def test_an_output_freed_while_the_pool_is_locked():
     assert returned and SA._HOST_RETURNS
     SA.host_pool_bytes()
     assert not SA._HOST_RETURNS
+
+
+@pytest.mark.parametrize("where", ["linux", "windows", "wsl", "rocm", "two ranks"])
+def test_only_measured_platforms_use_it_without_a_switch(monkeypatch, where):
+    from unsloth_zoo import rocm_build
+    monkeypatch.setattr(KO.sys, "platform", "win32" if where == "windows" else "linux")
+    monkeypatch.setattr(KO.platform, "release", lambda: "6.6.87-microsoft-standard-WSL2" if where == "wsl" else "6.8.0-generic")
+    monkeypatch.setattr(rocm_build, "is_rocm_torch", lambda *_: where == "rocm")
+    monkeypatch.setenv("WORLD_SIZE", "2" if where == "two ranks" else "1")
+    for name in ("UNSLOTH_GC_KEEP_OUTPUTS", "UNSLOTH_MOE_FROZEN_EXPERTS_OP"):
+        monkeypatch.delenv(name, raising = False)
+    KO.measured_platform.cache_clear()
+    try:
+        assert (KO._setting() == "auto") == FE._enabled() == (where == "linux")
+        monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+        monkeypatch.setenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "1")
+        assert KO._setting() == "on" and FE._enabled()
+    finally:
+        KO.measured_platform.cache_clear()

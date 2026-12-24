@@ -37,7 +37,9 @@ _TLS = threading.local()
 
 def _enabled():
     if not torch.compiler.is_compiling():
-        _ENABLED[0] = os.environ.get("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "1").strip().lower() not in ("0", "false", "no", "off")
+        value = os.environ.get("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "auto").strip().lower()
+        _ENABLED[0] = value not in ("0", "false", "no", "off") and (
+            value in ("1", "true", "yes", "on") or kept_outputs.measured_platform())
     return _ENABLED[0]
 
 

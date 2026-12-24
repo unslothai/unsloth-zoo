@@ -18,12 +18,15 @@
 A frozen op gives the same bytes in the replay and its backward does not read its output, so gradients are those of a full
 replay. `keep` in the first pass, `take` in the replay, both from custom ops at run time, so compiled layers keep their
 graphs. Off until training_step calls `step_begin`; stays on only when timed steps got faster.
-UNSLOTH_GC_KEEP_OUTPUTS=0 turns it off, =1 skips the timing (the RAM and VRAM checks stay)."""
+UNSLOTH_GC_KEEP_OUTPUTS=0 turns it off, =1 skips the timing (the RAM and VRAM checks stay)
+and turns it on beyond measured_platform()."""
 
 __all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
 
 import collections
+import functools
 import os
+import platform
 import sys
 import time
 import weakref
@@ -40,11 +43,24 @@ _VRAM_MARGIN = 256 << 20
 _TIMED_STEPS = 2
 
 
+@functools.lru_cache(maxsize = None)
+def measured_platform():
+    """Linux with one NVIDIA card. Windows, WSL, ROCm and several processes need the switch until runs are measured there."""
+    if sys.platform != "linux" or "microsoft" in platform.release().lower():
+        return False
+    if (os.environ.get("WORLD_SIZE") or "1").strip() != "1":
+        return False
+    from .rocm_build import is_rocm_torch
+    return not is_rocm_torch(torch)
+
+
 def _setting():
     value = os.environ.get("UNSLOTH_GC_KEEP_OUTPUTS", "auto").strip().lower()
     if value in ("0", "false", "no", "off"):
         return "off"
-    return "on" if value in ("1", "true", "yes", "on") else "auto"
+    if value in ("1", "true", "yes", "on"):
+        return "on"
+    return "auto" if measured_platform() else "off"
 
 
 class _Cuda:
