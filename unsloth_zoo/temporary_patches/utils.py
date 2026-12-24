@@ -56,7 +56,9 @@ __all__ = [
 import contextlib
 import functools
 import inspect
+import os
 import threading
+import weakref
 import sys
 import weakref
 import typing as t
@@ -2307,6 +2309,61 @@ def eager_under_zero3(func, compiled):
     return zero3_dispatch
 
 
+def _evaluation_shape_limit():
+    """Calls of one compiled function that may build graphs in evaluation before it runs there without torch.compile
+    (UNSLOTH_EVAL_SHAPE_LIMIT, 0 = no limit). recompile_limit is 1024 for training, too many builds to wait for here."""
+    try:
+        return max(0, int(os.environ.get("UNSLOTH_EVAL_SHAPE_LIMIT", "16")))
+    except ValueError:
+        return 16
+
+
+def _in_evaluation(args):
+    # training = False too: the no-grad first pass of a checkpointed training step must run like its recompute.
+    return not torch.is_grad_enabled() and bool(args) and getattr(args[0], "training", True) is False
+
+
+def _graphs_built():
+    from torch._dynamo.utils import counters
+    return counters["stats"].get("unique_graphs", 0)
+
+
+# One or many rows, times one or many tokens.
+_GRAPHS_PER_PARAM_LORA_LAYER = 4
+
+
+def _is_layer_own_graph(layer, state):
+    """PEFT gives every layer with LoRA on a bare parameter (the experts of an MoE) its own class, so each such layer
+    builds its own few graphs however regular the shapes are."""
+    peft_layer = _SYS_MODULES.get("peft.tuners.lora.layer")
+    wrapper = getattr(peft_layer, "ParamWrapper", None)
+    if wrapper is None or not isinstance(layer, torch.nn.Module):
+        return False
+    built = state["layers"].get(layer, 0)
+    if built >= _GRAPHS_PER_PARAM_LORA_LAYER or not any(isinstance(m, wrapper) for m in layer.modules()):
+        return False
+    state["layers"][layer] = built + 1
+    return True
+
+
+def _evaluate_with_shape_limit(func, compiled, state, args, kwargs):
+    if state["eager"]:
+        return func(*args, **kwargs)
+    before = _graphs_built()
+    out = compiled(*args, **kwargs)
+    # Count builds, not input shapes: the tokens per expert change inside the function.
+    if _graphs_built() > before and not _is_layer_own_graph(args[0], state):
+        state["count"] += 1
+        if state["count"] > state["limit"]:
+            state["eager"] = True
+            logger.warning(
+                f"Unsloth: {getattr(func, '__qualname__', func)} was compiled for {state['count']} new shapes in "
+                "evaluation. Evaluation runs it without torch.compile from here on; training is unchanged. "
+                "UNSLOTH_EVAL_SHAPE_LIMIT sets the limit (0 = none)."
+            )
+    return out
+
+
 # Set by Unsloth: (args, kwargs) of a compiled forward outside tracing -> True where its eager original is faster,
 # because the layers it holds have a kernel only eager code can call (4-bit layers, one token per row).
 EAGER_FORWARD_HOOK = [None]
@@ -2322,11 +2379,16 @@ def _eager_during_decode(func, compiled):
     the compiled markers so "is this compiled?" checks and `unwrap_already_compiled` behave
     exactly as they did on `compiled`. An enclosing compile traces `func`, so its graph-break
     policy governs: a nested fullgraph region made accelerate >= 1.13's disabled hooks fatal."""
+    limit = _evaluation_shape_limit()
+    state = {"count": 0, "eager": False, "limit": limit, "layers": weakref.WeakKeyDictionary()}
+
     @functools.wraps(compiled)
     def dispatch(*args, **kwargs):
         if (torch.compiler.is_compiling() or eager_decode_active() or zero3_partitioned_training()
                 or _hook_wants_eager(args, kwargs)):
             return func(*args, **kwargs)
+        if limit and _in_evaluation(args):
+            return _evaluate_with_shape_limit(func, compiled, state, args, kwargs)
         return compiled(*args, **kwargs)
     dispatch.__wrapped__ = func
     dispatch._unsloth_compiled_func = compiled

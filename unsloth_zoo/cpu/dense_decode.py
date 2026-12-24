@@ -1,0 +1,155 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import copy
+import os
+
+import torch
+import torch.nn.functional as F
+
+__all__ = ["dense_decode", "ENGAGED"]
+
+ENGAGED = [0]
+
+_RAM_SHARE = 0.5
+_RAM_RESERVE = 1 << 30
+_MIN_NEW_TOKENS = 3
+_COMPUTE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _enabled():
+    return os.environ.get("UNSLOTH_CPU_DENSE_DECODE", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _kind(module):
+    if "forward" in module.__dict__:  # an instance forward (a hook that wraps it) would be bypassed
+        return None
+    if getattr(module, "_unsloth_gguf_packed_linear", False):
+        packed = module._parameters.get("weight_packed", None)
+        if packed is None or packed.device.type != "cpu" or packed.dim() != 2 or packed.requires_grad \
+                or packed.is_inference() \
+                or "_unsloth_gguf_packed_home" in module.__dict__:
+            return None
+        return "gguf"
+    if type(module).__name__ == "Linear4bit" and type(module).__module__.startswith("bitsandbytes."):
+        weight = module.weight
+        state = getattr(weight, "quant_state", None)
+        if state is None or weight.device.type != "cpu" or weight.requires_grad or module.compute_dtype is None \
+                or weight.is_inference() \
+                or getattr(state, "packing_format_for_cpu", False) \
+                or tuple(state.shape) != (module.out_features, module.in_features):
+            return None
+        # Outside training bitsandbytes repacks the weight for its own fused CPU kernel where it has one.
+        if not module.training and getattr(module, "support_avx512bf16_for_cpu", False):
+            return None
+        return "bnb"
+    return None
+
+
+def _packed(module, kind):
+    return module._parameters["weight_packed"] if kind == "gguf" else module.weight
+
+
+def _key(module, kind):
+    packed = _packed(module, kind)
+    return packed.data_ptr(), packed._version
+
+
+def _decode(module, kind, dtype):
+    if kind == "gguf":
+        return module.dequantize_weight(dtype)
+    from bitsandbytes.functional import dequantize_4bit
+    state = copy.copy(module.weight.quant_state)
+    state.dtype = dtype
+    return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
+
+
+def _autocast_dtype():
+    try:
+        return torch.get_autocast_dtype("cpu") if torch.is_autocast_enabled("cpu") else None
+    except (TypeError, AttributeError):  # torch < 2.4
+        return torch.get_autocast_cpu_dtype() if torch.is_autocast_cpu_enabled() else None
+
+
+def _dense_forward(module, kind, forward, room):
+    kept = {}
+    numel = module.in_features * module.out_features
+
+    def wrapped(x, *args, **kwargs):
+        if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
+            return forward(x, *args, **kwargs)
+        autocast = _autocast_dtype()
+        dtype = module.compute_dtype if kind == "bnb" else (autocast or x.dtype)
+        # bitsandbytes computes in compute_dtype under autocast too; another autocast dtype falls back to forward.
+        if dtype not in _COMPUTE_DTYPES or autocast not in (None, dtype):
+            return forward(x)
+        key = (dtype, _key(module, kind))
+        weight = kept.get(key, None)
+        if weight is None:
+            if kept:
+                room[0] += numel * next(iter(kept))[0].itemsize
+                kept.clear()
+            if numel * dtype.itemsize > room[0]:
+                return forward(x)
+            room[0] -= numel * dtype.itemsize
+            weight = kept[key] = _decode(module, kind, dtype)
+        ENGAGED[0] += 1
+        bias = None if module.bias is None else module.bias.to(dtype)
+        y = F.linear(x.to(dtype), weight, bias)
+        return y.to(x.dtype) if kind == "bnb" else y
+    return wrapped
+
+
+class dense_decode:
+    def __init__(self, model, new_tokens = None):
+        self.model, self.new_tokens = model, new_tokens
+        self.active = 0
+        self._patched = []
+
+    def _eligible(self):
+        if not _enabled() or not isinstance(self.model, torch.nn.Module) or \
+                (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS):
+            return [], [0]
+        found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
+        if not found:
+            return [], [0]
+        from .runtime import _local_world_size, available_ram
+        available = available_ram()
+        if available is None:
+            return [], [0]
+        # Every training process on this host reads the same free RAM and keeps its own weights.
+        room = min(_RAM_SHARE * available, available - _RAM_RESERVE) / _local_world_size()
+        return (found if room > 0 else []), [room]
+
+    def __enter__(self):
+        try:
+            found, room = self._eligible()
+        except Exception:
+            found, room = [], [0]
+        for module, kind in found:
+            module.forward = _dense_forward(module, kind, module.forward, room)
+            self._patched.append(module)
+        self.active = len(self._patched)
+        return self
+
+    def __exit__(self, *exc):
+        for module in self._patched:
+            module.__dict__.pop("forward", None)
+        if self._patched:
+            from .runtime import _trim_if_idle
+            _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
+        self._patched = []
+        return False
