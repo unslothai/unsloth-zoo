@@ -178,8 +178,7 @@ def _fused_max_rows(device, ggml_type):
 
 # Compiled code launches the decode straight from the graph, a fused call goes through a Python custom op: for weights
 # up to this many values that launch costs more than the fused product saves. Q4_K on a T4 at 4 rows, decode + matmul
-# against fused: 6144 x 1536 0.28 / 0.46 ms, 8192 x 2048 0.42 / 0.44, 9728 x 2560 0.63 / 0.42, 19968 x 6656 3.31 / 1.19;
-# the crossover is the same for the other formats.
+# against fused: 6144 x 1536 0.28 / 0.46 ms, 8192 x 2048 0.42 / 0.44, 9728 x 2560 0.63 / 0.42, 19968 x 6656 3.31 / 1.19.
 _COMPILED_DENSE_ELEMS = 1 << 24
 
 
