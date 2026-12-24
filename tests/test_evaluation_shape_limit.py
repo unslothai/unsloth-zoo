@@ -64,9 +64,12 @@ def evaluate(block, forward):
     return out, graphs() - start
 
 
+RECOMPILE_LIMIT = "recompile_limit" if hasattr(torch._dynamo.config, "recompile_limit") else "cache_size_limit"  # torch 2.6
+
+
 # patch_torch_compile's settings; monkeypatch does not give the config back on torch 2.15.
 @torch._dynamo.config.patch(
-    capture_scalar_outputs = True, capture_dynamic_output_shape_ops = True, recompile_limit = 1024
+    **{"capture_scalar_outputs": True, "capture_dynamic_output_shape_ops": True, RECOMPILE_LIMIT: 1024}
 )
 def test_evaluation_stops_compiling(monkeypatch):
     block, forward = make(monkeypatch, 0)
