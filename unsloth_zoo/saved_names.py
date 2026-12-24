@@ -14,10 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""After a merged 16-bit save: does Transformers find the weights of the model under the names in the files?
-
-It only warns about a weight that is not there and leaves it random. This maps the names of the save as its loader does
-and compares them with a fresh model without data, so no weight is read."""
+"""Does Transformers find every weight of a merged 16-bit save? It only warns about a missing one and leaves it random."""
 
 import copy
 from types import SimpleNamespace
@@ -30,7 +27,6 @@ __all__ = ["names_transformers_cannot_read"]
 
 
 def _fresh(model):
-    """A new model of this class without data."""
     config = copy.deepcopy(model.config)
     for part in (config, getattr(config, "text_config", None)):
         if part is not None and getattr(part, "quantization_config", None) is not None:
@@ -40,7 +36,7 @@ def _fresh(model):
 
 
 def _missing_and_unread(names, fresh):
-    """The missing and unexpected keys of from_pretrained, as {name in the model} and {name as loaded: name in the file}."""
+    """from_pretrained's missing keys, and its unexpected ones as {name as loaded: name in the file}."""
     from transformers.conversion_mapping import get_model_conversion_mapping
     from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
@@ -67,13 +63,13 @@ def _missing_and_unread(names, fresh):
                 if type(module).__module__.split(".")[0] in ("unsloth", "unsloth_zoo"))
     missing = {name for name, _ in fresh.named_parameters() if name not in loaded and not name.startswith(own)}
     report = SimpleNamespace(missing_keys = missing, unexpected_keys = set(unread))
-    fresh._adjust_missing_and_unexpected_keys(report)  # what the model says may be absent or left over
+    fresh._adjust_missing_and_unexpected_keys(report)
     return report.missing_keys, {name: unread[name] for name in report.unexpected_keys}
 
 
 def _same_weight(missing, unread):
-    """experts.gate_up_proj and experts.0.gate_proj.weight, or proj.weight and proj.weight_packed. Not proj.bias and
-    proj.weight_scale: that bias may never have been in the checkpoint."""
+    """experts.gate_up_proj and experts.0.gate_proj.weight, or proj.weight and proj.weight_packed; not proj.bias and
+    proj.weight_scale."""
     parent, _, leaf = missing.rpartition(".")
     if not unread.startswith(parent + "."):
         return False
@@ -82,10 +78,7 @@ def _same_weight(missing, unread):
 
 
 def names_transformers_cannot_read(names, model):
-    """(weights that would be random, names in the save that nothing reads) where both are the same weight: it is in the
-    save, under a name that Transformers does not know. ([], []) when it cannot be told.
-
-    A part the checkpoint never had, for example a vision tower, has no unread names and is not reported."""
+    """(weights that would be random, their unknown names in the save), or ([], []) when it cannot be told."""
     try:
         if model.is_custom_code():
             return [], []
