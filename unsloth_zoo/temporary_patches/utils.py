@@ -2308,12 +2308,13 @@ def eager_under_zero3(func, compiled):
     return zero3_dispatch
 
 
-def _evaluation_graph_limit():
-    """Graphs one compiled function may build in evaluation before evaluation runs it without torch.compile
-    (UNSLOTH_EVAL_GRAPH_LIMIT, 0 = no limit). Training raises recompile_limit to 1024, far above what an evaluation
-    can wait for: a routed MoE block whose graph holds the token count of each expert built a graph per layer and text."""
+def _evaluation_shape_limit():
+    """Distinct input shapes one compiled function may build graphs for in evaluation before evaluation runs it
+    without torch.compile (UNSLOTH_EVAL_SHAPE_LIMIT, 0 = no limit). Training raises recompile_limit to 1024, far above
+    what an evaluation can wait for: a routed MoE block whose graph holds the token count of each expert built a
+    graph per layer and text."""
     try:
-        return max(0, int(os.environ.get("UNSLOTH_EVAL_GRAPH_LIMIT", "16")))
+        return max(0, int(os.environ.get("UNSLOTH_EVAL_SHAPE_LIMIT", "16")))
     except ValueError:
         return 16
 
@@ -2328,18 +2329,40 @@ def _graphs_built():
     return counters["stats"].get("unique_graphs", 0)
 
 
-def _evaluate_with_graph_limit(func, compiled, state, args, kwargs):
+def _shape_key(value):
+    """What a graph can be specialised on: tensor shapes and dtypes, and the numbers in arguments."""
+    if isinstance(value, torch.Tensor):
+        return tuple(value.shape), value.dtype
+    if isinstance(value, (list, tuple)):
+        return tuple(_shape_key(x) for x in value)
+    if isinstance(value, dict):
+        return tuple((k, _shape_key(value[k])) for k in value)
+    return value if isinstance(value, (bool, int, float, str, type(None))) else type(value)
+
+
+def _evaluate_with_shape_limit(func, compiled, state, args, kwargs):
     if state["eager"]:
         return func(*args, **kwargs)
     before = _graphs_built()
     out = compiled(*args, **kwargs)
-    state["graphs"] += _graphs_built() - before
-    if state["graphs"] > state["limit"]:
+    if _graphs_built() <= before:
+        return out  # an existing graph ran: runs do not count
+    shape = _shape_key((args[1:], kwargs))
+    built = (id(args[0]), shape)
+    # Other layers building for a known shape do not count. The same layer building again for the same shape does:
+    # a shape that only appears inside the function (tokens per expert) changed.
+    if shape not in state["shapes"] or built in state["built"]:
+        state["count"] += 1
+    state["shapes"].add(shape)
+    state["built"].add(built)
+    if state["count"] > state["limit"]:
         state["eager"] = True
+        state["shapes"].clear()
+        state["built"].clear()
         logger.warning(
-            f"Unsloth: {getattr(func, '__qualname__', func)} compiled {state['graphs']} graphs in evaluation, a sign that "
-            "its shapes change with every input. Evaluation runs it without torch.compile from here on; training is "
-            "unchanged. UNSLOTH_EVAL_GRAPH_LIMIT sets the limit (0 = none)."
+            f"Unsloth: {getattr(func, '__qualname__', func)} was compiled for {state['count']} different shapes in "
+            "evaluation. Evaluation runs it without torch.compile from here on; training is unchanged. "
+            "UNSLOTH_EVAL_SHAPE_LIMIT sets the limit (0 = none)."
         )
     return out
 
@@ -2349,15 +2372,15 @@ def _eager_during_decode(func, compiled):
     the compiled markers so "is this compiled?" checks and `unwrap_already_compiled` behave
     exactly as they did on `compiled`. An enclosing compile traces `func`, so its graph-break
     policy governs: a nested fullgraph region made accelerate >= 1.13's disabled hooks fatal."""
-    limit = _evaluation_graph_limit()
-    state = {"graphs": 0, "eager": False, "limit": limit}
+    limit = _evaluation_shape_limit()
+    state = {"count": 0, "eager": False, "limit": limit, "shapes": set(), "built": set()}
 
     @functools.wraps(compiled)
     def dispatch(*args, **kwargs):
         if torch.compiler.is_compiling() or eager_decode_active() or zero3_partitioned_training():
             return func(*args, **kwargs)
         if limit and _in_evaluation(args):
-            return _evaluate_with_graph_limit(func, compiled, state, args, kwargs)
+            return _evaluate_with_shape_limit(func, compiled, state, args, kwargs)
         return compiled(*args, **kwargs)
     dispatch.__wrapped__ = func
     dispatch._unsloth_compiled_func = compiled

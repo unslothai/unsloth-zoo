@@ -1,4 +1,4 @@
-"""A compiled block whose graph depends on the data stops compiling in evaluation after a few graphs, gives the same
+"""A compiled block whose graph depends on the data stops compiling in evaluation after a few shapes, gives the same
 numbers, and trains compiled as before. The case: a compiled function that gets the
 tokens per expert as a list of ints. Dynamo specializes the sizes 0 and 1, so every new set of experts with no token or
 one token is a new graph; short texts and many experts give a new set each time."""
@@ -38,9 +38,9 @@ def call(forward, block, x):
 
 def make(monkeypatch, limit = None):
     if limit is None:
-        monkeypatch.delenv("UNSLOTH_EVAL_GRAPH_LIMIT", raising = False)
+        monkeypatch.delenv("UNSLOTH_EVAL_SHAPE_LIMIT", raising = False)
     else:
-        monkeypatch.setenv("UNSLOTH_EVAL_GRAPH_LIMIT", str(limit))
+        monkeypatch.setenv("UNSLOTH_EVAL_SHAPE_LIMIT", str(limit))
     # Unsloth's settings (patching_utils.patch_torch_compile): counts go into the graph, the limit is out of reach
     monkeypatch.setattr(torch._dynamo.config, "capture_scalar_outputs", True)
     monkeypatch.setattr(torch._dynamo.config, "capture_dynamic_output_shape_ops", True)
@@ -78,31 +78,71 @@ def test_evaluation_stops_compiling(monkeypatch):
         torch.testing.assert_close(a, c)
 
 
+class Counted:
+    """A stand-in for a compiled function: builds `graphs` graphs where `builds(layer, x)` says so."""
+
+    def __init__(self, monkeypatch, builds, graphs = 1):
+        monkeypatch.delenv("UNSLOTH_EVAL_SHAPE_LIMIT", raising = False)
+        self.compiled = self.eager = 0
+
+        def body(layer, x):
+            self.eager += 1
+            return x
+
+        def compiled(layer, x):
+            self.compiled += 1
+            if builds(layer, x):
+                dynamo_utils.counters["stats"]["unique_graphs"] += graphs
+            return x
+
+        self.forward = utils._eager_during_decode(body, compiled)
+
+
+def layer():
+    return torch.nn.Linear(1, 1).eval()
+
+
 def test_training_and_its_no_grad_pass_stay_compiled(monkeypatch):
-    calls = {"compiled": 0, "eager": 0}
-
-    def body(self, x):
-        calls["eager"] += 1
-        return x
-
-    def compiled(self, x):
-        calls["compiled"] += 1
-        dynamo_utils.counters["stats"]["unique_graphs"] += 1
-        return x
-
-    monkeypatch.delenv("UNSLOTH_EVAL_GRAPH_LIMIT", raising = False)
-    forward = utils._eager_during_decode(body, compiled)
-    block, x = torch.nn.Linear(1, 1), torch.ones(1)
-    for _ in range(40):
-        forward(block, x)
+    c = Counted(monkeypatch, lambda layer, x: True)
+    block = layer().train()
+    for n in range(40):
+        c.forward(block, torch.ones(n))
         with torch.no_grad():  # reentrant checkpointing's first pass
-            forward(block, x)
-    assert calls == {"compiled": 80, "eager": 0}
+            c.forward(block, torch.ones(n))
+    assert (c.compiled, c.eager) == (80, 0)
     block.eval()
     with torch.no_grad():
-        for _ in range(40):
-            forward(block, x)
-    assert calls == {"compiled": 97, "eager": 23}  # 17 graphs, then without torch.compile
-    block.train()
-    forward(block, x)
-    assert calls["compiled"] == 98
+        for n in range(40):
+            c.forward(block, torch.ones(n))
+    assert (c.compiled, c.eager) == (97, 23)  # 17 shapes, then without torch.compile
+    c.forward(block.train(), torch.ones(3))
+    assert c.compiled == 98  # training afterwards is compiled again
+
+
+@torch.no_grad()
+def test_runs_graph_breaks_and_layers_do_not_count(monkeypatch):
+    seen = set()
+
+    def first_time(block, x):
+        new = (id(block), tuple(x.shape)) not in seen
+        seen.add((id(block), tuple(x.shape)))
+        return new
+
+    # 48 layers that each build 5 graphs for the same 3 shapes, evaluated 4 times
+    c = Counted(monkeypatch, first_time, graphs = 5)
+    layers = [layer() for _ in range(48)]
+    for _ in range(4):
+        for n in (8, 9, 10):
+            for block in layers:
+                c.forward(block, torch.ones(n))
+    assert (c.compiled, c.eager) == (48 * 3 * 4, 0)
+
+
+@torch.no_grad()
+def test_a_shape_that_changes_inside_counts(monkeypatch):
+    # The arguments always look the same, and the same layer still builds: its tokens per expert changed.
+    c = Counted(monkeypatch, lambda layer, x: True)
+    block = layer()
+    for _ in range(40):
+        c.forward(block, torch.ones(8))
+    assert (c.compiled, c.eager) == (17, 23)
