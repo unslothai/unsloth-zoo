@@ -466,6 +466,8 @@ class DraftController:
         self._reference: float | None = None
         self.draft_acceptance = [_Ema(self._PRIOR_ACCEPTANCE) for _ in range(self.max_depth)]
         self.copy_acceptance = _Ema(self._PRIOR_ACCEPTANCE)
+        # Each of the last replies' [tokens in a head block it had not seen before, tokens] (`_HeadScan`).
+        self.head_misses: deque[list[int]] = deque(maxlen = 15)
         self.verify_cost: dict[int, dict[int, _Ema]] = {}
         self.plain_cost: dict[int, _Ema] = {}
         self.draft_cost = {depth: _Ema() for depth in range(1, self.max_depth + 1)}
@@ -2481,7 +2483,7 @@ class SpeculativeEngine:
                 draft_cache = self.drafter.new_cache()
             elif isinstance(self.drafter, ContextDrafter):
                 head_scan = getattr(self.drafter._draft, "head_scan", None)
-                scan = head_scan(row.prompt) if row.hidden is not None and head_scan is not None else None
+                scan = head_scan(row.prompt, self.controller.head_misses) if row.hidden is not None and head_scan is not None else None
                 if scan is not None and (budget := self._scan_miss_budget(scan)) is not None:
                     scan.miss_budget = budget
                 kwargs = {k: v for k, v in (("tree_rows", initial_tree_rows), ("scan", scan), ("rows", row.prompt_rows)) if v}

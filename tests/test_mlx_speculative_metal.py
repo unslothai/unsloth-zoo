@@ -6657,6 +6657,8 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
     with monkeypatch.context() as patch:
         patch.setattr(inference, "_sparse_head_candidates", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("retimed")))
         assert draft.head_seconds() == first
+    record = S.DraftController(max_depth = 3).head_misses
+    assert draft.head_scan([1], record)._past is record
     def expected_budget(eng, head_s):
         lost, prob = 0.0, 1.0
         for k, ema in enumerate(eng.controller.draft_acceptance, 1):
@@ -6690,7 +6692,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         if hasattr(orig_draft, "tree"):
             wrapped.tree = orig_draft.tree
         base_tokens = [1, 2, 3, 8200] if seed is None else list(seed)
-        wrapped.head_scan = lambda tokens: inference._HeadScan(N, base_tokens)
+        wrapped.head_scan = lambda tokens, past = None: inference._HeadScan(N, base_tokens, past = past)
         wrapped.head_seconds = lambda retime: (on_head() if on_head is not None else first)
         drafter._draft = wrapped
         return drafter
@@ -6723,7 +6725,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
                 break
         assert eng1.token_wall_cost.value is not None and eng1.token_wall_cost.value > 0
         assert math.isclose(eng1._rows[0].draft.scan.miss_budget, expected_budget(eng1, first), rel_tol = 1e-9)
-        assert eng1._rows[0].draft.scan.runs(head) is not None
+        assert eng1._rows[0].draft.scan.runs(head) is not None and eng1._rows[0].draft.scan._past is shared_ctrl.head_misses
         eng1_before = eng1.token_wall_cost.value
         eng_fresh = S.SpeculativeEngine(model, shared_ctrl, drafter1)
         assert eng_fresh.token_wall_cost.value is None and eng_fresh._scan_miss_budget(cold) == 0.0

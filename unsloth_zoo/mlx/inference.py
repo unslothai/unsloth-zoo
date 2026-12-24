@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from threading import RLock, local
 from types import CodeType, FunctionType, MethodType, ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
@@ -20390,13 +20391,18 @@ _HEAD_SCAN_BLOCK, _HEAD_SCAN_BASE = 2048, 98304
 class _HeadScan:
     """Ids a reply's coarse shortlist reads: below `_HEAD_SCAN_BASE`, the last block and blocks of seen tokens."""
 
-    def __init__(self, N, tokens = (), *, miss_budget = None):
+    REPLY_TOKENS = 64   # a shorter reply often misses nothing, whatever its text
+
+    def __init__(self, N, tokens = (), *, miss_budget = None, past = None):
         self.N, self.blocks, self._runs, self._packed_spans = N, {(N - 1) // _HEAD_SCAN_BLOCK}, None, None
         self._tokens, self._counts, self.miss_budget = 0, {}, miss_budget
+        self._typical = median((missed - 0.5) / served for missed, served in past) if past else 0.0
+        self._past, self._reply = past, None
         self.note(tokens)
+        self._reply = [0, 0]
 
     def note(self, tokens):
-        tail = (self.N - 1) // _HEAD_SCAN_BLOCK
+        tail, before = (self.N - 1) // _HEAD_SCAN_BLOCK, self._tokens
         seen = set()
         for token in tokens:
             t = int(token)
@@ -20412,6 +20418,14 @@ class _HeadScan:
         if seen:
             self.blocks |= seen
             self._runs = self._packed_spans = None
+        if self._past is None or self._reply is None:
+            return
+        short = self._reply[1] < self.REPLY_TOKENS
+        self._reply[0] += len(seen)
+        self._reply[1] += self._tokens - before
+        # Joined while it runs: a caller that stops reading leaves no sign of a reply's end.
+        if short and self._reply[1] >= self.REPLY_TOKENS:
+            self._past.append(self._reply)
 
     def below_coverage_cap(self):
         return 4 * (_HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK) < 3 * self.N
@@ -20424,7 +20438,7 @@ class _HeadScan:
         if self.miss_budget is None or self._tokens <= 0:
             return True
         singletons = sum(1 for count in self._counts.values() if count == 1)
-        return singletons / self._tokens < self.miss_budget * ((self.N - scanned) / self.N)
+        return max(singletons / self._tokens, self._typical) < self.miss_budget * ((self.N - scanned) / self.N)
 
     def runs(self, head, source = None):
         """Each scanned position's id and each span's (weight, scales, biases); None to read the whole head."""
@@ -20559,10 +20573,10 @@ class _SparseDrafter:
             return None
         return shape
 
-    def head_scan(self, tokens):
+    def head_scan(self, tokens, past = None):
         """A reply's `_HeadScan`, started from its prompt; None when the head is not the sparse one."""
         shape = _sparse_head_shape(self.head)
-        return None if shape is None else _HeadScan(shape[0], tokens)
+        return None if shape is None else _HeadScan(shape[0], tokens, past = past)
 
     def head_seconds(self, retime = False):
         """The fastest timing of the whole head, as other work on the GPU only slows one; `retime` adds one, up to `HEAD_TIMINGS`."""
