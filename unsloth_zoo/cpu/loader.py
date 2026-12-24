@@ -38,10 +38,12 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import (
-    available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
+    available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
+    patch_bnb_cpu_dequant_4bit,
 )
 from .dense_decode import dense_decode
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
 )
@@ -1488,6 +1490,8 @@ class FastCPUModel:
         # "auto" keeps the checkpoint's own dtype (fp16 checkpoints still move off fp16 after loading).
         asked_auto = isinstance(dtype, str) and dtype.strip().lower() == "auto"
         auto_dtype = asked_auto and not master_fp32
+        if auto_dtype and cpu_bf16_crashes():
+            auto_dtype, dtype = False, None
         # Unsloth's own float32 marker compares the name case-sensitively, so a "Float32" request is marked here.
         user_float32 = not asked_auto and _parse_dtype(dtype) is torch.float32
         # Forced float32 master weights load as float32 straight from the checkpoint, whatever dtype was asked for.
@@ -1554,7 +1558,11 @@ class FastCPUModel:
             # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
             # finetuning stays bf16: float32 would double its weights and AdamW states. 4-bit weights stay packed either
             # way (only the embeddings, norms and head widen), so they need no fit check.
-            if use_4bit and cpu_bnb_4bit_supported() or not full_finetuning and _fp32_model_fits(
+            if cpu_bf16_crashes():
+                dtype, requested_dtype = torch.float32, torch.bfloat16
+                _print("bfloat16 matmuls crash Python on this computer (illegal instruction), so the model loads in "
+                       "float32; merged saves stay bfloat16.")
+            elif use_4bit and cpu_bnb_4bit_supported() or not full_finetuning and _fp32_model_fits(
                     model_name, token, revision, trust_remote_code, kwargs.get("resize_model_vocab"),
                     **{k: v for k, v in kwargs.items() if k not in ("resize_model_vocab", "on_model_resolved")}):
                 dtype, requested_dtype = torch.float32, torch.bfloat16
@@ -2251,6 +2259,7 @@ class FastCPUModel:
     def for_inference(model):
         model.eval()
         release_fp16_decode(model)  # rollout packs: eval-mode generate decodes through the model's own weights
+        release_onednn_decode(model)
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
@@ -3534,8 +3543,14 @@ def _unpack_encoding_generate(generate):
                 decode16 = fp16_decode(self).__enter__()
                 if not decode16.active:
                     decode16 = None
-            if decode16 is None and isinstance(self, torch.nn.Module) and self.training and \
-                    _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens):
+            fp32_copy = False
+            if decode16 is None and isinstance(self, torch.nn.Module) and self.training:
+                fp32_copy = _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
+                # Packs of only some layers would keep the others from the fp32 copy.
+                decode16 = onednn_decode(self, rows, whole = fp32_copy).__enter__()
+                if not decode16.active:
+                    decode16 = None
+            if decode16 is None and fp32_copy:
                 # Generating mid-training (GRPO / online DPO rollouts, train mode) without packs: decode with fp32
                 # frozen weights too, as upcasting every projection per token made a CPU GRPO step 1.6x slower on
                 # Apple Silicon (and wide AVX2 rollouts slower), then store bf16.

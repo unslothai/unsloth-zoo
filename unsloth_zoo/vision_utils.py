@@ -68,6 +68,7 @@ import warnings
 import os
 import re
 import sys
+from collections import deque
 from functools import lru_cache
 from collections.abc import Mapping
 
@@ -772,11 +773,83 @@ def smart_nframes(
     return nframes
 
 
+# Each frame thread holds about one more decoded frame (12 MB at 4K).
+_PYAV_MAX_THREADS = 8
+_PYAV_FRAME_THREADED_CODECS = frozenset(("h264", "hevc", "vp9"))
+
+
+class _DamagedVideo(Exception):
+    pass
+
+
+def _pyav_decode_threads() -> int:
+    """Frame threads for one PyAV decode: this process's share of the CPUs. 1 keeps the plain decode."""
+    if os.environ.get("UNSLOTH_VIDEO_DECODE_THREADS", "1") == "0":
+        return 1
+    from .dataset_num_proc import _ranks_on_this_host, _usable_cpus
+    share = _ranks_on_this_host()
+    worker = torch.utils.data.get_worker_info()
+    if worker is not None:
+        share *= max(1, worker.num_workers)
+    elif any(getattr(sys.modules.get(name), "parent_process", lambda: None)() is not None
+             for name in ("multiprocessing", "multiprocess")):
+        return 1  # a datasets.map(num_proc=...) process: its siblings already fill the other cores
+    return max(1, min((_usable_cpus() or 1) // share, _PYAV_MAX_THREADS))
+
+
 def _read_video_pyav(
     video_path: str,
     start: float = 0.0,
     end: Union[float, None] = None,
     sample: Union[Callable, None] = None,
+):
+    """`_decode_video_pyav` on several cores, or as before when the clip is damaged: frame threads conceal
+    errors differently and can take a file the plain decode refuses, or refuse one it takes."""
+    threads = _pyav_decode_threads()
+    if threads > 1:
+        try:
+            return _decode_video_pyav(video_path, start, end, sample, threads)
+        except _DamagedVideo:
+            pass
+    return _decode_video_pyav(video_path, start, end, sample)
+
+
+def _pyav_frames(container, stream, threads: int):
+    if threads <= 1 or stream.codec_context.name not in _PYAV_FRAME_THREADED_CODECS:
+        yield from container.decode(stream)
+        return
+    import av
+
+    stream.codec_context.thread_type = "AUTO"
+    stream.codec_context.thread_count = threads
+    packets, waiting = 0, deque(maxlen=64)
+    for packet in container.demux(stream):
+        if packet.size and not getattr(packet, "is_discard", False):
+            packets += 1
+            waiting.append((packets, packet.pts))
+        try:
+            frames = packet.decode()
+        except (av.error.FFmpegError, MemoryError) as exc:
+            raise _DamagedVideo from exc
+        for frame in frames:
+            if frame.is_corrupt:
+                raise _DamagedVideo
+            for index, (_, pts) in enumerate(waiting):
+                if pts == frame.pts:
+                    del waiting[index]
+                    break
+            yield frame
+    # FFmpeg drops the errors of packets still in a frame thread at the end: their frames are just missing.
+    if any(n > packets - threads for n, _ in waiting):
+        raise _DamagedVideo
+
+
+def _decode_video_pyav(
+    video_path: str,
+    start: float = 0.0,
+    end: Union[float, None] = None,
+    sample: Union[Callable, None] = None,
+    threads: int = 1,
 ):
     """Frames in [start, end] seconds as a (T, C, H, W) uint8 tensor, plus {"video_fps": fps}.
 
@@ -802,7 +875,7 @@ def _read_video_pyav(
                 container.seek(int(start / stream.time_base), stream=stream, backward=True)
             except av.error.FFmpegError:
                 container.seek(0, stream=stream)
-        for frame in container.decode(stream):
+        for frame in _pyav_frames(container, stream, threads):
             when = frame.time
             if when is not None:
                 if when < (start or 0.0):
