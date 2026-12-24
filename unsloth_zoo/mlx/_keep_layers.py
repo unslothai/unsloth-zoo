@@ -24,7 +24,7 @@ from mlx.utils import tree_flatten
 
 _LIMIT_SHARE = 0.8
 _FREE_SHARE = 0.6
-_MIN_STEPS = 12  # fewer remaining micro-steps do not pay for compiling the step again
+_MIN_STEPS = 12
 _MAX_CHANGES = 3
 _HEAD_BYTES = 1.25e9  # what the head's chunks add; 0.5 to 1.1 GB measured
 _DENSE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "gemma2", "gemma3_text", "phi3", "granite", "smollm3"))
@@ -55,14 +55,14 @@ def memory_budget(memory_limit):
 def batch_shape(batch):
     parts = [batch] if isinstance(batch, Mapping) else batch
     ids = parts[0]["input_ids"] if isinstance(parts[0], Mapping) else parts[0]
-    # A shared prompt carries a preference or GRPO batch's images in a later part.
+    # Preference and GRPO batches carry images in later parts.
     media = sum(value.size for part in parts if isinstance(part, Mapping) for _, value in tree_flatten(dict(part))
                 if isinstance(value, mx.array) and value.ndim > 1 and value.size > 4 * ids.size)
     return (*ids.shape[:2], media)
 
 
 class _Peak:
-    """MLX has one peak counter. restart() resets it per step; mx.get_peak_memory and reset_peak_memory keep the user's view."""
+    """MLX has one peak counter: restart() clears it per step, `before` keeps earlier peaks for mx.get_peak_memory."""
 
     def __init__(self):
         self.before = 0
@@ -83,7 +83,7 @@ class _Peak:
 
 _get_peak_memory, _reset_peak_memory = mx.get_peak_memory, mx.reset_peak_memory
 _PEAK = _Peak()
-_PEAK.get, _PEAK.reset = _PEAK.get, _PEAK.reset  # one object each, so restart can tell it is installed
+_PEAK.get, _PEAK.reset = _PEAK.get, _PEAK.reset  # one bound object each; restart() tests identity
 
 
 def layer_sizes(config):
@@ -96,7 +96,7 @@ def layer_sizes(config):
     try:
         hidden, heads, inner = (int(config[name]) for name in ("hidden_size", "num_attention_heads", "intermediate_size"))
         head = int(config.get("head_dim") or hidden // heads)
-        held = 22 if config["model_type"].startswith("gemma") else 12  # Gemma's tanh GELU keeps more steps than SiLU
+        held = 22 if config["model_type"].startswith("gemma") else 12
         return hidden, heads, heads * head, int(config.get("num_key_value_heads") or heads) * head, held * inner
     except (KeyError, TypeError, ValueError):
         return None
@@ -127,8 +127,7 @@ class KeepLayers:
 
     def _estimate(self, shape):
         hidden, heads, query, key_value, inner = self.sizes
-        # 1.0 to 2.3x what Llama, Qwen3 and Gemma 3 layers held on an M1: fp32 norms, rotated q/k,
-        # bf16 projections and MLP products, scores of short rows.
+        # Checked against what Llama, Qwen3 and Gemma 3 layers held on an M1.
         per_token = 4 * (4 * hidden + query + 2 * key_value) + 2 * (4 * hidden + 3 * query + 2 * key_value) + inner
         if shape[1] < _FUSED_WIDTH:
             per_token += 4 * heads * shape[1]

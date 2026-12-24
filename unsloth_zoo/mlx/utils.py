@@ -952,7 +952,6 @@ _CHECKPOINTED_LAYERS = contextvars.ContextVar("unsloth_mlx_checkpointed_layers",
 
 @contextlib.contextmanager
 def checkpointed_layers(count):
-    """Checkpoint only the first `count` language layers: the last ones are the first the backward frees."""
     token = _CHECKPOINTED_LAYERS.set(count)
     try:
         yield

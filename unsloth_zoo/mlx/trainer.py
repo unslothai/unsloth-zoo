@@ -6862,7 +6862,7 @@ class MLXTrainer:
         _keep_layers = None
         if _num_layers and distributed_world_size <= 1 and gradient_checkpointing_applied(model):
             _limit_gb = getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)
-            # Full logits (no chunked cross-entropy) and fp32 layers are measured, not estimated.
+            # Full logits, fp32 layers and compiled losses are measured, not estimated.
             _estimable = use_cce and _compiled_loss_fn is None and not computes_in_fp32(_layers[0])
             _keep_layers = KeepLayers(
                 _num_layers, keep_layers_setting(), memory_budget(1e9 * _limit_gb), _attention_heads(model),
