@@ -1345,7 +1345,7 @@ def train_on_responses_only(
     _template = getattr(processor, "chat_template", None) or getattr(tokenizer, "chat_template", None)
     r1_template = r1_outputs[1] is not None and "<｜tool▁outputs▁end｜>" in str(_template or "")
     result_wrappers = []
-    if _auto_parts and eos_token_id is not None:
+    if (_auto_parts or _detected_parts) and eos_token_id is not None:
         for opening, closing in (
             ("<｜tool▁outputs▁begin｜>", "<｜tool▁outputs▁end｜>"),
             ("\n\n<function_results>", "\n</function_results>\n\n"),
