@@ -17,9 +17,8 @@
 """Compile a graph's Triton kernels on threads where Inductor has one compile worker (Windows, whose worker pool needs
 fork; a container pinned to one GPU, whose workers cannot find it).
 
-Inductor then builds the kernels of a graph one after the other in this process. Triton releases the GIL in LLVM and
-ptxas, so threads can fill Triton's disk cache for all of them first; Inductor's own code runs unchanged afterwards and
-finds every binary there. A thread that fails changes nothing: Inductor compiles that kernel and raises its own error.
+Triton releases the GIL in LLVM and ptxas, so the threads fill its disk cache; Inductor's own code then runs unchanged
+and finds every binary there, or compiles a kernel whose thread failed and raises its own error.
 
 UNSLOTH_THREADED_KERNEL_COMPILE=0 turns it off, a number above 1 sets the thread count (and turns it on wherever
 Inductor has one worker). UNSLOTH_COMPILE_THREADS=1 / TORCHINDUCTOR_COMPILE_THREADS=1 set by the user turn it off."""
@@ -39,7 +38,6 @@ _COUNT = [0]
 
 
 def threaded_kernel_count():
-    """Kernels handed to threads so far in this process."""
     return _COUNT[0]
 
 
@@ -51,7 +49,7 @@ def _cpu_count():
 
 
 def _thread_count():
-    """Threads to use now; 1 = leave the compile to Inductor."""
+    """1 = leave the compile to Inductor."""
     value = os.environ.get("UNSLOTH_THREADED_KERNEL_COMPILE", "").strip().lower()
     if value in ("0", "off", "false", "no") or os.environ.get("TRITON_INTERPRET", "0") == "1":
         return 1
@@ -82,7 +80,7 @@ def _pool(threads):
 
 
 def _load_kernel(kernel_name, source_code):
-    """The generated kernel from a module object of our own: Inductor keeps and later uses the one it loads itself."""
+    """From a module object of our own: Inductor keeps and later uses the one it loads itself."""
     from torch._inductor.codecache import PyCodeCache
 
     key, path = PyCodeCache.write(source_code)
@@ -127,7 +125,6 @@ def _pending_class():
 
 
 def patch_inductor_threaded_kernels():
-    """Idempotent. False when this torch has no AsyncCompile to patch."""
     try:
         from torch._inductor import async_compile
         from torch._inductor.codecache import PyCodeCache
