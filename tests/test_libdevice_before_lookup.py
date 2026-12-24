@@ -27,7 +27,10 @@ affected = pytest.mark.skipif(not AFFECTED, reason = "this torch does not note l
 @pytest.fixture
 def seen(monkeypatch, tmp_path):
     """Patches a stand-in lookup that records which libdevice Triton would use, on a machine with a toolkit."""
-    knobs = pytest.importorskip("triton.knobs")
+    try:
+        from triton import knobs   # as torch does; the stand-in unsloth_zoo puts in Triton's place without a GPU has none
+    except ImportError:
+        pytest.skip("needs the real Triton")
     import torch.utils.cpp_extension as cpp_extension
 
     folder = tmp_path / "nvvm" / "libdevice"
