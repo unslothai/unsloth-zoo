@@ -17,6 +17,7 @@
 """A 16-bit merged save of a MoE repository that stores one tensor per expert in FP8 or NVFP4. Plain Transformers must
 load it with every weight in place. Gemma 4 has no converter for per-expert names, so its save must hold stacks."""
 
+import copy
 import json
 import os
 import re
@@ -163,8 +164,9 @@ import sys, torch, transformers
 folder, name, ids = sys.argv[1], sys.argv[2], eval(sys.argv[3])
 model, report = getattr(transformers, name).from_pretrained(folder, dtype = torch.bfloat16, output_loading_info = True)
 assert not {"unsloth", "unsloth_zoo"} & set(sys.modules)
-with torch.no_grad(): logits = model.eval()(input_ids = torch.tensor(ids)).logits.float()
-torch.save({"logits": logits, "weights": {n: p.data for n, p in model.named_parameters()}, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
+weights = {n: p.data for n, p in model.named_parameters()}
+with torch.no_grad(): logits = model.eval().float()(input_ids = torch.tensor(ids)).logits
+torch.save({"logits": logits, "weights": weights, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
 """
 
 
@@ -197,9 +199,12 @@ def _case(family, kind, shards, scenario, tmp_path):
         for name, param in peft_model.named_parameters():
             if ".lora_" in name:
                 param.normal_(std = 0.05)
-        want = peft_model.eval()(input_ids = torch.tensor(IDS)).logits.float()
-        with peft_model.disable_adapter():
-            base = peft_model(input_ids = torch.tensor(IDS)).logits.float()
+        # float32: in bf16 a CPU without AVX512 rounds enough to send a token to other experts of this tiny model.
+        twin = copy.deepcopy(peft_model).eval().float()
+        want = twin(input_ids = torch.tensor(IDS)).logits
+        with twin.disable_adapter():
+            base = twin(input_ids = torch.tensor(IDS)).logits
+        del twin
     out = str(tmp_path / "merged")
     H.run_merge(peft_model, str(tmp_path / "quantized"), out, save_dtype = torch.bfloat16)
     written, index = set(H.read_safetensors_dir(out)), H.read_index(out)
@@ -301,3 +306,22 @@ def test_models_that_read_per_expert_names_keep_them(tmp_path):
     keys = set(load_file(str(tmp_path / "model.safetensors")))
     assert any(".experts.0." in key for key in keys)
     assert stack_per_expert_weights(str(tmp_path), ["model.safetensors"], model) == {}
+
+
+@needs_v5
+def test_a_save_that_would_load_random_experts_stops(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils
+
+    monkeypatch.setattr(saving_utils, "stack_per_expert_weights", lambda *args: {})
+    with pytest.raises(RuntimeError, match = r"random numbers, for example .*experts\.down_proj.*Save the LoRA adapter"):
+        _case("gemma4", "nvfp4", 1, "experts", tmp_path)
+
+
+def test_a_part_the_checkpoint_never_had_is_no_reason_to_stop():
+    from unsloth_zoo.saved_names import names_transformers_cannot_read
+
+    H.set_offline_cpu_env()
+    model = _build("qwen3_moe")
+    names = set(model.state_dict())
+    assert names_transformers_cannot_read(names, model) == ([], [])
+    assert names_transformers_cannot_read({n for n in names if not n.startswith("lm_head")}, model) == ([], [])
