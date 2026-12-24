@@ -32,6 +32,7 @@ from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
 from .expert_stacks import stack_per_expert_weights
+from .saved_names import names_transformers_cannot_read
 from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
 from collections import defaultdict
 
@@ -7442,6 +7443,20 @@ def merge_and_overwrite_lora(
         for filename, _stacked_keys in stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model).items():
             weight_map = {key: name for key, name in weight_map.items() if name != filename}
             weight_map.update(dict.fromkeys(_stacked_keys, filename))
+    _written_files = [os.path.join(save_directory, f) for f in final_safetensors_list]
+    if save_method == "merged_16bit" and all(os.path.exists(f) for f in _written_files):
+        _written_names = set()
+        for _file in _written_files:
+            with safe_open(_file, framework = "pt", device = "cpu") as f:
+                _written_names.update(f.keys())
+        _random, _unread = names_transformers_cannot_read(_written_names, _merge_base_model)
+        if _random:
+            raise RuntimeError(
+                f"Unsloth: do not use the merged model in `{save_directory}`. Transformers would load {len(_random)} of its "
+                f"weights as random numbers, for example {_random[0]}, because the files name them differently, for example "
+                f"{_unread[0]}. Save the LoRA adapter with `save_pretrained` instead, it is not affected. Please report this at "
+                "https://github.com/unslothai/unsloth/issues."
+            )
     if _fp8_post_cleanup:
         if regenerate_index:
             for filename in final_safetensors_list:

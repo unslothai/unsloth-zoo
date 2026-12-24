@@ -1094,6 +1094,21 @@ def _top1_round(x_dtype, compute_dtype):
     return 1 if compute_dtype == torch.bfloat16 else 2
 
 
+# Without Triton: logits per pass, as every pass holds about 7 fp32 buffers of its logits.
+_TORCH_LOGITS = 1 << 23
+
+
+def _row_slices(x):
+    """Slices of whole rows with at most _TORCH_LOGITS logits each; one for an empty x."""
+    n, V = x.shape
+    step = max(_TORCH_LOGITS // max(V, 1), 1)
+    return [slice(a, min(a + step, n)) for a in range(0, max(n, 1), step)]
+
+
+def _part(t, rows):
+    return t if t is None or t.dim() == 0 else t[rows]
+
+
 def _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype = None):
     """Row statistics of raw logits x [R, V] (any dtype). want = (ent, sum, lssp, top1)."""
     sd = _stat_dtype(x.dtype)
@@ -1345,7 +1360,9 @@ def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write
         return out, dz
     CALLS["torch"] += 1
     top1_dtype = (None, torch.bfloat16, torch.float16)[top1_round]
-    out, z, lse, valid = _torch_forward(x, bias, tgt, inv_t, scale, cap, exact, want, top1_dtype)
+    parts = [_torch_forward(x[r], bias, tgt[r], inv_t, scale, cap, _part(exact, r), want, top1_dtype)[0]
+             for r in _row_slices(x)]
+    out = parts[0] if len(parts) == 1 else {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
     for key, dst in outs.items():
         if dst is not None and key in out:
             dst.copy_(out[key])
@@ -1491,9 +1508,10 @@ def _row_backward(device, x, dz_out, tgt, bias_slice, lse, lpt, ent, g, ge, scal
         return dz_out
     assert block_top is None, "exact-top backward needs the Triton kernel"
     CALLS["torch"] += 1
-    dz = _torch_dz(x, bias_slice, tgt, lse, lpt, inv_t, scale, cap, -g, smooth_keep, smooth_each, col0 = col0, ge = ge,
-                   ent = ent, n_total = n_total)
-    dz_out.copy_(dz.to(dz_out.dtype))
+    for r in _row_slices(x):
+        # dz_out may be a half view of x: each row lies in the bytes of its own logits.
+        dz_out[r] = _torch_dz(x[r], bias_slice, tgt[r], lse[r], lpt[r], inv_t, scale, cap, -_part(g, r), smooth_keep,
+                              smooth_each, col0 = col0, ge = _part(ge, r), ent = _part(ent, r), n_total = n_total)
     return dz_out
 
 
