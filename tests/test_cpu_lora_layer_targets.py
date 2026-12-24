@@ -112,7 +112,6 @@ def _with_numbered_experts(model):
     ({"finetune_last_n_layers": 2}, [1, 2]),
 ])
 def test_layer_filter_is_not_read_as_the_expert_index(request_, layers):
-    """transformers 4 has one module per expert, and PEFT < 0.20 trained expert 1 of every layer instead of layer 1."""
     from unsloth_zoo.cpu.loader import FastCPUModel
     peft_model = FastCPUModel.get_peft_model(_with_numbered_experts(_qwen3()), r = 4,
                                              target_modules = ["q_proj", "up_proj"],
