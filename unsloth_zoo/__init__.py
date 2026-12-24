@@ -18,16 +18,21 @@
 # is a TypeError on the 3.9 floor pyproject declares.
 from __future__ import annotations
 
-__version__ = "2026.12.12"
+__version__ = "2026.12.13"
 
 import os
+import multiprocessing
 import platform
 import sys
 import warnings
 import re
-# Stop TOKENIZERS_PARALLELISM warning
-if "TOKENIZERS_PARALLELISM" not in os.environ:
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# Stop the tokenizers fork warning; Windows never forks and keeps the threads. Used by dataset_utils._tokenizer_threads.
+_TOKENIZER_THREADS_OFF = sys.platform != "win32" and "TOKENIZERS_PARALLELISM" not in os.environ
+# Threads are lent only in this process: a forked child inherits a dead thread pool and would hang on it.
+_TOKENIZER_THREADS_PID = os.getpid() if multiprocessing.parent_process() is None else None
+if _TOKENIZER_THREADS_OFF:
+    # "False", so that a "false" the user sets later is told apart; the tokenizers read both alike.
+    os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
 # Detect offline mode first: hf_transfer bypasses huggingface_hub's offline guard, so leaving it on defeats HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE.
 _OFFLINE_TRUE = {"1", "true", "yes", "on"}

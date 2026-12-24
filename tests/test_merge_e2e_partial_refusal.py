@@ -328,7 +328,7 @@ def _fake_lora_weights(keys, shape):
         weights[key] = LoraStats(
             module = _FakeLinear(*shape),
             lora_A = torch.zeros(8, shape[1]),
-            lora_B = torch.zeros(shape[0], 8),
+            lora_B = torch.ones(shape[0], 8),
             alpha  = 1.0,
         )
     return weights
@@ -405,7 +405,7 @@ def test_even_one_unplaced_module_refuses_and_states_its_share(tmp_path, monkeyp
     lora_weights["model.extra." + target] = LoraStats(
         module = _FakeLinear(hidden, spec.config.hidden_size),
         lora_A = torch.zeros(8, spec.config.hidden_size),
-        lora_B = torch.zeros(hidden, 8),
+        lora_B = torch.ones(hidden, 8),
         alpha  = 1.0,
     )
     # Free that tensor so the extra module is the only claimant.
@@ -542,7 +542,7 @@ def _one_unplaced_lora(hidden = _H):
     lora_weights = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
     lora_weights["model.language_model.layers.0.self_attn.q_proj"] = LoraStats(
         module = torch.nn.Linear(hidden, hidden, bias = False),
-        lora_A = torch.zeros(8, hidden), lora_B = torch.zeros(hidden, 8), alpha = 1.0,
+        lora_A = torch.zeros(8, hidden), lora_B = torch.ones(hidden, 8), alpha = 1.0,
     )
     return lora_weights
 
@@ -588,7 +588,7 @@ def test_a_quantized_module_is_measured_by_its_feature_counts():
             )
 
     stats = LoraStats(module = _Packed(), lora_A = torch.zeros(8, _H),
-                      lora_B = torch.zeros(2 * _H, 8), alpha = 1.0)
+                      lora_B = torch.ones(2 * _H, 8), alpha = 1.0)
     assert SU._lora_target_logical_shape(stats) == (2 * _H, _H)
 
     lora_weights = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
@@ -616,7 +616,7 @@ def test_the_guard_stays_cheap_on_a_large_adapter():
                            "gate_proj", "up_proj", "down_proj", "extra_proj"):
             lora_weights[f"model.mystery_tower.layers.{layer}.self_attn.{projection}"] = LoraStats(
                 module = torch.nn.Linear(_H, _H, bias = False),
-                lora_A = torch.zeros(8, _H), lora_B = torch.zeros(_H, 8), alpha = 1.0,
+                lora_A = torch.zeros(8, _H), lora_B = torch.ones(_H, 8), alpha = 1.0,
             )
             key = f"model.layers.{layer}.self_attn.{projection}"
             disk_keys.add(key + ".weight")

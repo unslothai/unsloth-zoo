@@ -584,6 +584,9 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
         )
         missing += layer_missing
         matched += layer_matched
+    if layer_keys is None and any(_in_token_selector(name) for name in missing):
+        fresh = _read_without_kept_wrappers(model, lambda view: _resolve_lora_keys(view, target_modules))
+        missing = [name for name in missing if not _in_token_selector(name) or name in fresh]
     return sorted(set(missing)), matched
 
 
@@ -603,7 +606,11 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
             parent = modules.get(parent_name) if name else None
             kept = parent is not None and _is_lora_wrapper(parent)
             path = parent_name if kept else name
-            selected = (path in target_modules) if exact else _lora_name_matches_target(path, target_modules)
+            if exact:
+                # Older default adapters also sit on sparse attention indexers: keep them.
+                selected = path in target_modules or (kept and _in_token_selector(path))
+            else:
+                selected = _lora_name_matches_target(path, target_modules)
             if not selected or not _adaptable(root, name):
                 continue
             matched += 1
@@ -794,14 +801,16 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
     return attached
 
 
+def _in_token_selector(path):
+    return "indexer" in str(path).split(".")
+
+
 def _collect_all_linear_target_names(model):
-    """Leaf-suffix names of every dense or routed linear in model, as PEFT's all-linear target_modules; numeric list
-    indices are skipped, and both mlx-lm and mlx-vlm switch types count when loaded."""
     names = set()
     try:
         specs = _mlx_lora_type_specs()
         for path, mod in model.named_modules():
-            if not _is_mlx_lora_base(mod, specs):
+            if not _is_mlx_lora_base(mod, specs) or _in_token_selector(path):
                 continue
             for token in reversed(str(path).split(".")):
                 if token and not token.isdigit():
@@ -9376,7 +9385,7 @@ def _role_selected_paths(module, attention, mlp, skip_subtrees=()):
     wanted = {"attention": attention, "mlp": mlp}
     paths = [path for path, linear in _subtree_linears(module)
              if not _under_any(path, skip_subtrees) and _projects(linear)
-             and _adaptable(module, path)]
+             and _adaptable(module, path) and not _in_token_selector(path)]
     roles = {path: _linear_role(path) for path in paths}
     # A projection naming no role takes the role of the linears beside it, where
     # those agree; a patch embedding sits alone, so nothing lends it one.
@@ -9611,6 +9620,14 @@ def _resolve_lora_keys(model, target_modules):
             if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
                 keys.add(name)
 
+    # MiniMax-M3 and DeepSeek V4 reuse learning leaf names: unless a target names the indexer, keep leaves no learning key has.
+    if not any("indexer" in str(target) for target in target_modules):
+        learning = {name.rsplit(".", 1)[-1] for name in keys if not _in_token_selector(name)}
+        keys = {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}
+    asked_for = sorted(name for name in keys if _in_token_selector(name))
+    if asked_for:
+        warnings.warn(f"Unsloth: target_modules selects sparse attention indexer projection(s) such as {asked_for[0]}; "
+                      "the indexer only picks tokens and gets no gradient, so these adapters will not train.", stacklevel=3)
     return keys
 
 

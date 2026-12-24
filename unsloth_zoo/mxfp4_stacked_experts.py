@@ -421,13 +421,14 @@ def _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step,
 def _fused_fallback_ok(inputs, param):
     # Below sm_80 the verified tile kernel is slow but needs only its output: still better than an OOM.
     return (
-        is_mxfp4_expert_param(param) and param.mxfp4_transposed
+        is_mxfp4_expert_param(param)
         and mxfp4_grouped_gemv_available(inputs.device, inputs.dtype)
     )
 
 
 def _fused(inputs, param, transpose = True):
-    if not (inputs.is_cuda and is_mxfp4_expert_param(param) and param.mxfp4_transposed):
+    # `mxfp4_transposed` only names the logical shape: the packed rows are the output features either way.
+    if not (inputs.is_cuda and is_mxfp4_expert_param(param)):
         return False
     if mxfp4_gemm_available(inputs.device, inputs.dtype):
         return True

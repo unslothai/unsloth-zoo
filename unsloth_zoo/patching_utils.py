@@ -514,8 +514,8 @@ def patch_to_dict():
         setattr(PretrainedConfig, "to_dict", wrapped_to_dict)
 pass
 
-# Casts above this avoid `.to()` holding two full copies (gemma-4 E4B's embed_tokens_per_layer is 5.25 GiB).
-_FORCED_FLOAT32_STAGE_BYTES = 1 * 1024 ** 3
+# From this size casts avoid `.to()` holding two copies: Qwen3.5 2B's 970 MiB embedding did not fit twice on a 6 GB card.
+_FORCED_FLOAT32_STAGE_BYTES = 256 * 1024 ** 2
 _FORCED_FLOAT32_CHUNK_BYTES = 64 * 1024 ** 2
 
 
@@ -1268,36 +1268,10 @@ if _transformers_bnb is not None and \
     _transformers_bnb._replace_with_bnb_linear = _unsloth_replace_with_bnb_linear  # noqa: F821
 pass
 
-# Patch for transformers 5.x: should_convert_module uses re.match + endswith
-# but no substring component matching, so entries like "vision_tower" in
-# llm_int8_skip_modules miss names like "model.vision_tower.vision_model...".
-# 4.x patches _replace_with_bnb_linear (substring matching); on 5.x that no
-# longer exists, so patch should_convert_module instead.
-import transformers.quantizers.quantizers_utils as _quantizers_utils
-# A bitsandbytes too broken to import leaves _transformers_bnb None, which rules out 4.x's
-# _replace_with_bnb_linear the same way 5.x does. should_convert_module below is the marker
-# that actually separates the two, so the 5.x patch still applies instead of being skipped.
-if (_transformers_bnb is None or not hasattr(_transformers_bnb, "_replace_with_bnb_linear")) and \
-    hasattr(_quantizers_utils, "should_convert_module") and \
-    getattr(_quantizers_utils.should_convert_module, "__name__", "") != "_unsloth_should_convert_module":
-
-    _original_should_convert_module = _quantizers_utils.should_convert_module
-
-    def _unsloth_should_convert_module(full_name, patterns=None):
-        if patterns is None:
-            return True
-        should_not_convert = any(
-            re.match(f"{key}\\.", full_name) or
-            re.match(f"{key}", full_name) or
-            full_name.endswith(key) or
-            f".{key}." in f".{full_name}."
-            for key in patterns
-        )
-        return not should_not_convert
-
-    _quantizers_utils.should_convert_module = _unsloth_should_convert_module
-    if _transformers_bnb is not None and hasattr(_transformers_bnb, "should_convert_module"):
-        _transformers_bnb.should_convert_module = _unsloth_should_convert_module
+# transformers 5.x, or a bitsandbytes too broken to import (_transformers_bnb None).
+if _transformers_bnb is None or not hasattr(_transformers_bnb, "_replace_with_bnb_linear"):
+    from .quantization_skip_names import patch_should_convert_module
+    patch_should_convert_module(_transformers_bnb)
 pass
 
 # Unsloth Zoo - Utilities for Unsloth

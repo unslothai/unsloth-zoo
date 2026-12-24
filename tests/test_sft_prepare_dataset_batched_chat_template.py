@@ -117,6 +117,36 @@ def test_rows_with_tools_or_template_kwargs_match_one_call_per_row(assistant_onl
         assert ids == list(full["input_ids"])
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_empty_tool_lists_match_no_tools(as_json, prompt_completion):
+    # Like Llama 3.2, enter the tool branch whenever tools is not None.
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    words = ["<unk>", "<pad>", "<eos>", "tool", "query", "answer", "mul", "<bos>"]
+    backend = Tokenizer(models.WordLevel(dict(zip(words, range(len(words)))), unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object = backend, pad_token = "<pad>", eos_token = "<eos>",
+        unk_token = "<unk>", bos_token = "<bos>",
+        chat_template = (
+            "{% if tools is not none %}tool {% for t in tools %}{{ t.function.name }} {% endfor %}{% endif %}"
+            "{% for m in messages %}{{ m.content }} {% endfor %}"
+        ),
+    )
+    user = {"role": "user", "content": "query"}
+    reply = {"role": "assistant", "content": "answer"}
+    row = {"prompt": [user], "completion": [reply]} if prompt_completion else {"messages": [user, reply]}
+    rows = [
+        dict(row, tools = json.dumps(tools) if as_json and tools is not None else tools)
+        for tools in (None, [], TOOLS)
+    ]
+    data = _prepare(tokenizer, rows)
+    assert list(data["input_ids"]) == [[4, 5], [4, 5], [3, 6, 4, 5]]
+    if prompt_completion:
+        assert list(data["completion_mask"]) == [[0, 1], [0, 1], [0, 0, 0, 1]]
+
+
 def test_a_failing_row_raises_the_row_by_row_error():
     tokenizer = _tokenizer()
     rows = [{"messages": _conversation(i)} for i in range(8)]

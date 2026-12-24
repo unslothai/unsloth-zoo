@@ -352,9 +352,9 @@ pass
 def convert_deepseek_v41_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16):
     """Build Unsloth's native DeepSeek-V4.1 text model on vLLM's tensors (views, no copies)."""
     # All Unsloth Zoo code licensed under LGPLv3
-    from accelerate import init_empty_weights
+    from .meta_init import init_empty_weights_no_alloc
     model_class, config = _native_model_class_and_config(config)
-    with init_empty_weights(include_buffers = False):
+    with init_empty_weights_no_alloc():
         model = model_class._from_config(config, torch_dtype = dtype)
     tables = {k: v for k, v in quant_state_dict.items() if k.startswith("model.engram_tables.")}
     missing = []

@@ -44,6 +44,7 @@ import sys
 import os
 import time
 import functools
+import itertools
 import re
 import ast
 import requests
@@ -1164,9 +1165,64 @@ def _requests_get_with_retries(url, timeout = (10, 120), headers = None, stream 
             return response
         except requests.exceptions.RequestException as e:
             last_error = e
+            if _github_api_refused(url, e): break  # the quota resets hourly: seconds later is the same answer
             if attempt + 1 < max_attempts:
                 time.sleep(2 ** attempt)
     raise last_error
+
+
+def _github_api_refused(url, error):
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return str(url).startswith("https://api.github.com/") and status in (403, 429)
+
+
+_RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _release_tags_from_feed():
+    text = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases.atom", max_attempts = 2).text
+    # The feed does not list the releases of one build by date; <updated> is the API's published_at.
+    entries = re.findall(r"<id>tag:github\.com,\d+:Repository/\d+/([^<]+)</id>\s*<updated>([^<]+)</updated>", text)
+    entries.sort(key = lambda entry: entry[1], reverse = True)
+    return [t for t, _ in entries if "-mix-" in t and _RELEASE_TAG.fullmatch(t)]
+
+
+def _latest_release_tags_without_api():
+    """Latest release tags without the API: the releases/latest redirect, then the feed, which does not mark the latest."""
+    try:
+        url = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases/latest", stream = True, max_attempts = 2).url
+        tag = url.partition("/releases/tag/")[2]
+        if _RELEASE_TAG.fullmatch(tag):
+            yield tag
+    except Exception as e:
+        logger.info("Unsloth: Could not read the %s releases page (%s).", LLAMA_CPP_FORK_REPO, e)
+    try:
+        yield from _release_tags_from_feed()
+    except Exception as e:
+        logger.info("Unsloth: Could not read the %s releases feed (%s).", LLAMA_CPP_FORK_REPO, e)
+
+
+def _release_assets_without_api(tag):
+    if not _RELEASE_TAG.fullmatch(tag or ""):
+        return None
+    base = f"{LLAMA_CPP_FORK_GIT_URL}/releases/download/{tag}"
+    try:
+        published = _requests_get_with_retries(f"{base}/{LLAMA_CPP_PREBUILT_SHA256_ASSET}", max_attempts = 2).json()
+        names = [n for n in published["artifacts"] if _RELEASE_TAG.fullmatch(n)]
+    except Exception as e:
+        logger.info("Unsloth: Could not read the assets of %s %s (%s).", LLAMA_CPP_FORK_REPO, tag, e)
+        return None
+    if not names:
+        return None
+    return {name: f"{base}/{name}" for name in names + [LLAMA_CPP_PREBUILT_SHA256_ASSET]}
+
+
+def _resolve_release_without_api(tag = None):
+    for candidate in itertools.islice([tag] if tag else _latest_release_tags_without_api(), 3):
+        assets = _release_assets_without_api(candidate)
+        if assets:
+            return candidate, assets
+    return None
 
 
 def _resolve_llama_cpp_release(releases_api = LLAMA_CPP_RELEASES_API):
@@ -1182,6 +1238,12 @@ def _resolve_llama_cpp_release(releases_api = LLAMA_CPP_RELEASES_API):
         assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
         return release["tag_name"], assets
     except Exception as e:
+        # Unauthenticated API calls are limited to 60 an hour per address, which Colab machines share.
+        if releases_api == LLAMA_CPP_PUBLISHED_RELEASES_API:
+            release = _resolve_release_without_api(tag)
+            if release is not None:
+                logger.info("Unsloth: Using llama.cpp release %s, found without the GitHub API (%s).", release[0], e)
+                return release
         logger.warning("Unsloth: Could not resolve a llama.cpp release (%s).", e)
         return None
 
@@ -1702,12 +1764,17 @@ def _fork_release_source_assets(tag, source_assets = None):
     otherwise reads the release by tag. Raises on failure."""
     assets = dict(source_assets or {})
     if _fork_source_asset_name(tag) not in assets or LLAMA_CPP_PREBUILT_SHA256_ASSET not in assets:
-        release = _requests_get_with_retries(
-            f"{LLAMA_CPP_PUBLISHED_RELEASES_API}/tags/{tag}", headers = _github_auth_headers(),
-        ).json()
-        if not isinstance(release, dict) or release.get("draft"):
-            raise RuntimeError(f"Unsloth: {LLAMA_CPP_FORK_REPO} has no published release {tag}.")
-        assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
+        try:
+            release = _requests_get_with_retries(
+                f"{LLAMA_CPP_PUBLISHED_RELEASES_API}/tags/{tag}", headers = _github_auth_headers(),
+            ).json()
+        except Exception:
+            assets = _release_assets_without_api(tag)
+            if assets is None: raise
+        else:
+            if not isinstance(release, dict) or release.get("draft"):
+                raise RuntimeError(f"Unsloth: {LLAMA_CPP_FORK_REPO} has no published release {tag}.")
+            assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
     published = _fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}
     artifacts = published.get("artifacts") if isinstance(published, dict) else None
     return assets, (artifacts if isinstance(artifacts, dict) else {})
@@ -1940,6 +2007,72 @@ def _unsupported_arch_message(arch, converter_location):
         f"UNSLOTH_LLAMA_CPP_SCRIPTS_DIR at a llama.cpp checkout that has "
         f"convert_hf_to_gguf.py, conversion/ and gguf-py/ together."
     )
+
+
+def _user_pinned_llama_cpp():
+    scripts_dir = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", "").strip()
+    if scripts_dir and os.path.abspath(os.path.expanduser(scripts_dir)) != _internal_scripts_dir_pin:
+        return True
+    return any(os.environ.get(n, "").strip() for n in ("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "UNSLOTH_LLAMA_TAG"))
+
+
+def _newer_converter_for(architecture, converter_location, supported_types = None):
+    """Never changes the install (Unsloth Studio may run from it); the newer converter is staged separately."""
+    if not architecture:
+        return None
+    if _converter_maps_architecture(converter_location, architecture) and (
+        not supported_types or architecture in supported_types
+    ):
+        return None
+    if _user_pinned_llama_cpp() or not _converter_staging_enabled() or not _converter_network_allowed():
+        return None
+    try:
+        tag = _latest_converter_release_tag("")
+        installed = _staged_converter_tag(converter_location) or \
+            _read_prebuilt_marker(os.path.dirname(os.path.abspath(converter_location)))[1]
+        if not tag or tag == installed:
+            return None
+        location, text_archs, vision_archs = _download_convert_hf_to_gguf(staged_tag = tag)
+    except Exception as e:
+        logger.warning("Unsloth: Could not get a newer GGUF converter for %s (%s).", architecture, e)
+        return None
+    if architecture not in (set(text_archs or ()) | set(vision_archs or ())):
+        return None
+    print(f"Unsloth: The installed llama.cpp cannot convert `{architecture}` yet. Using the converter of "
+          f"release {tag} for this export.")
+    return location, text_archs, vision_archs
+
+
+def _newer_quantizer(quantizer_location):
+    if (_user_pinned_llama_cpp() or _force_compile_requested()
+            or not _auto_install_enabled() or not _converter_network_allowed()):
+        return None
+    try:
+        release = _resolve_llama_cpp_release(LLAMA_CPP_PUBLISHED_RELEASES_API)
+        if release is None:
+            return None
+        tag, assets = release
+        folder = os.path.join(_converter_cache_root(), f"llama-quantize-{tag}")
+        if os.path.abspath(quantizer_location).startswith(os.path.abspath(folder) + os.sep):
+            return None
+        try:
+            return check_llama_cpp(llama_cpp_folder = folder)[0]
+        except Exception:
+            pass
+        manifest = _fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_MANIFEST_ASSET)
+        checksums = (_fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}).get("artifacts", {})
+        for name, url in _select_cpu_assets(tag, assets, manifest):
+            sha256 = (checksums.get(name) or {}).get("sha256")
+            if not sha256:
+                continue
+            print(f"Unsloth: The installed llama-quantize is too old for this model. Downloading the one of "
+                  f"release {tag}.")
+            return _stage_prebuilt_install(
+                folder, tag, name, url, expected_sha256 = sha256, source_assets = assets, checksums = checksums,
+            )[0]
+    except Exception as e:
+        logger.warning("Unsloth: Could not get a newer llama-quantize (%s).", e)
+    return None
 
 
 def _extract_converter_sources_into(tag, dest_folder, source_assets = None, archive_dir = None,
@@ -2236,6 +2369,11 @@ def _fork_release_tag_for(tag):
                 break
     except Exception as e:
         logger.warning("Unsloth: Could not list %s releases (%s).", LLAMA_CPP_FORK_REPO, e)
+        if not found:
+            try:
+                found = next((t for t in _release_tags_from_feed() if _upstream_tag_of(t) == tag), None)
+            except Exception:
+                pass
         return found or _staged_fork_release_tag_for(tag)
     if found:
         _FORK_RELEASE_TAGS[tag] = found
@@ -2549,11 +2687,15 @@ def _install_fork_release_source(llama_cpp_folder):
     return tag
 
 
+def _force_compile_requested():
+    return os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on")
+
+
 def _maybe_install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_output = False):
     """Gate for the prebuilt path; UNSLOTH_LLAMA_FORCE_COMPILE=1 always
     compiles. No exception ever propagates to install_llama_cpp."""
     try:
-        if os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on"):
+        if _force_compile_requested():
             return None
         return _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = gpu_support, print_output = print_output)
     except Exception as e:
@@ -2722,6 +2864,12 @@ def install_llama_cpp(
         if source_tag is not None:
             print(f"Unsloth: Using the {LLAMA_CPP_FORK_REPO} {source_tag} source.")
         else:
+            print(
+                f"Unsloth: No {LLAMA_CPP_FORK_REPO} release could be downloaded, so its default branch is cloned and "
+                f"built instead. That branch can be older than the releases: exporting a new model may fail with "
+                f"'Model ... is not supported'. If it does, check the connection to github.com or set GH_TOKEN, "
+                f"move `{llama_cpp_folder}` away and export again."
+            )
             print(f"Unsloth: Cloning {LLAMA_CPP_FORK_REPO}...")
             # H2: Quote path to handle spaces in directory names
             quoted_folder = shlex.quote(llama_cpp_folder) if not IS_WINDOWS else f'"{llama_cpp_folder}"'
@@ -3121,6 +3269,18 @@ IMPORT_ROOTS = (".", "gguf-py")
 # Packages imported by name; only in these is a native file a Python module rather than one of the prebuilt bundle's runtime libraries.
 NAMED_IMPORT_PACKAGES = frozenset(IMPORTED_PACKAGE_SUBDIRS)
 
+# gguf-py's command line tools: a finding in one counts only once something the converter runs can load it.
+GGUF_TOOLS_PREFIX = "scripts/"
+# Always count: Unsloth's decision model export imports gguf.scripts.gguf_new_metadata, which runs __init__.py too.
+GGUF_TOOLS_UNSLOTH_IMPORTS = frozenset(("__init__.py", "gguf_new_metadata.py"))
+# Names that run or import code picked by a value. Unless that value is readable, any file could be the one it picks.
+CODE_LOADER_NAMES = frozenset((
+    "__import__", "import_module", "spec_from_file_location", "SourceFileLoader",
+    "exec_module", "load_module", "runpy", "pkgutil", "imp",
+    "exec", "eval", "compile", "builtins", "__builtins__",
+    "__path__", "_gcd_import", "get_code", "marshal", "pydoc", "runsource", "subprocess",
+))
+
 # Files Python executes that a source scan cannot read: native extensions are dlopened, and a .pyc with no source beside it runs as a sourceless import.
 NATIVE_MODULE_SUFFIXES = (".so", ".pyd", ".dll", ".dylib")
 BYTECODE_SUFFIXES = (".pyc", ".pyo")
@@ -3441,6 +3601,94 @@ def _scanned_locations(llama_cpp_dir):
                 locations = locations[:MAX_SCAN_LOCATIONS]
                 break
     return ScanPlan(locations, truncated)
+
+
+def _may_load(source, words):
+    """Whether `source` names one of `words`, or loads code whose name cannot be read."""
+    tree, readable = ast.parse(source), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args:
+            called = getattr(node.func, "id", getattr(node.func, "attr", None))
+            target = node.args[0]
+            if called in ("__import__", "import_module"):
+                # conversion/__init__.py picks its model module with __import__(f"conversion.{name}").
+                if isinstance(target, ast.JoinedStr) and target.values:
+                    head = getattr(target.values[0], "value", None)
+                    known = isinstance(head, str) and head.startswith("conversion.")
+                else:
+                    known = isinstance(getattr(target, "value", None), str)
+                if known:
+                    readable.add(id(node.func))         # walked after its call
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            text = node.value
+            if isinstance(text, bytes):
+                text = text.decode("latin-1")
+        elif isinstance(node, ast.Name):
+            text = node.id
+        elif isinstance(node, ast.Attribute):
+            text = "" if node.attr in ("eval", "compile") else node.attr     # model.eval(), re.compile()
+        elif isinstance(node, ast.alias):
+            text = node.name
+        elif isinstance(node, ast.ImportFrom):
+            text = node.module or ""
+        else:
+            continue
+        if text in CODE_LOADER_NAMES and id(node) not in readable:
+            return True
+        text = text.lower()
+        if any(word in text for word in words):
+            return True
+    return False
+
+
+def _is_gguf_tool(name):
+    """Whether a path relative to gguf-py/gguf is a command line tool Unsloth never imports."""
+    tool = name[len(GGUF_TOOLS_PREFIX):]
+    return (
+        name.startswith(GGUF_TOOLS_PREFIX) and "/" not in tool and name.isascii()
+        and tool not in GGUF_TOOLS_UNSLOTH_IMPORTS
+    )
+
+
+def _unreachable_gguf_tools(plan, entrypoint = None):
+    """The files of gguf-py/gguf/scripts that nothing the converter runs can load.
+
+    None of them when anything is unread or loads code under a computed name, so doubt keeps the finding.
+    """
+    if plan.truncated:
+        return frozenset()
+    tools, sources = [], [] if entrypoint is None else [entrypoint]
+    for location in plan.locations:
+        walk = _conversion_package_modules(
+            location.path,
+            file_limit = MAX_CONVERSION_PACKAGE_FILES + 1,
+            entry_limit = MAX_CONVERSION_PACKAGE_ENTRIES + 1,
+            recursive = location.recursive,
+            skip_names = location.skip,
+        )
+        if not walk.complete or _unscannable_modules(
+            location.path, walk.names, natives = location.natives,
+        ):
+            return frozenset()
+        for name in walk.names:
+            if not name.lower().endswith(".py"):
+                continue
+            if location.label == "gguf-py/gguf" and _is_gguf_tool(name):
+                tools.append(name)
+            else:
+                sources.append(os.path.join(location.path, *name.split("/")))
+    words = {GGUF_TOOLS_PREFIX.rstrip("/")}
+    words.update(name[len(GGUF_TOOLS_PREFIX):-len(".py")].lower() for name in tools)
+    try:
+        for source in sources:
+            if isinstance(source, str):
+                with open(source, "rb") as handle:
+                    source = handle.read(MAX_MODULE_BYTES + 1)
+            if len(source) > MAX_MODULE_BYTES or _may_load(source, words):
+                return frozenset()
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return frozenset()
+    return frozenset(tools)
 
 
 def _purge_imported_package_bytecode(llama_cpp_dir, is_local_copy = False):
@@ -3941,6 +4189,222 @@ def _patch_checkpoint_hparams(content, layout = "package"):
 pass
 
 
+_SOURCE_TOKENIZER_MARKER = b"# UNSLOTH_SOURCE_TOKENIZER_APPLIED"
+# A model that was loaded from a GGUF and goes back to GGUF: the converter rebuilds the tokenizer from the saved folder,
+# where some of it is lost or guessed (sentencepiece scores, the pre-tokenizer name, token types, the space prefix).
+# Unsloth names the source file in UNSLOTH_GGUF_SOURCE_TOKENIZER; its fields win, tokens the user added or replaced stay.
+_SOURCE_TOKENIZER_BLOCK = b"""\
+# UNSLOTH_SOURCE_TOKENIZER_APPLIED
+def _unsloth_read_gguf_tokenizer(path):
+    import mmap, struct
+    formats = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    fields = {}
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access = mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return fields
+        pos = 24
+        def text():
+            nonlocal pos
+            size = struct.unpack_from("<Q", data, pos)[0]
+            pos += 8 + size
+            return data[pos - size : pos]
+        def value(kind):
+            nonlocal pos
+            if kind == 8:
+                return text().decode("utf-8", "surrogateescape")
+            if kind == 9:
+                sub, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+                if sub in formats:
+                    layout = f"<{count}{formats[sub]}"
+                    pos += struct.calcsize(layout)
+                    return sub, list(struct.unpack_from(layout, data, pos - struct.calcsize(layout)))
+                return sub, [value(sub) for _ in range(count)]
+            layout = "<" + formats[kind]
+            pos += struct.calcsize(layout)
+            return struct.unpack_from(layout, data, pos - struct.calcsize(layout))[0]
+        for _ in range(struct.unpack_from("<Q", data, 16)[0]):
+            key = text().decode("utf-8")
+            kind = struct.unpack_from("<I", data, pos)[0]
+            pos += 4
+            found = value(kind)
+            if key.startswith("tokenizer."):
+                fields[key] = (kind, *found) if kind == 9 else (kind, None, found)
+    return fields
+
+
+def _unsloth_merge_gguf_tokenizer(source, written, special = ()):
+    # Both: {key: (type, element type, value)}; special: ids the saved tokenizer marks. Returns the fields to write.
+    prefix = "tokenizer.ggml."
+    listed = lambda fields, key: fields[prefix + key][2] if prefix + key in fields else None
+    old, new = listed(source, "tokens"), listed(written, "tokens")
+    old_types, new_types = listed(source, "token_type"), listed(written, "token_type")
+    if not old or not new or len(new) < len(old) or not old_types or not new_types:
+        return None
+    plain = lambda token: token.replace("\\u2581", " ")
+    spelled = lambda token: token.encode("utf-8", "surrogateescape").decode("utf-8", "replace") \\
+        .replace("\\ufffd", "\\u00ef\\u00bf\\u00bd")
+    unreadable = lambda token: any(c == "\\ufffd" or "\\udc80" <= c <= "\\udcff" for c in token)
+    replaced = []
+    for index, (a, b) in enumerate(zip(old, new)):
+        # Runs of spaces have two spellings. A token that is not text is U+FFFD, raw bytes, or spelled byte by byte.
+        if a == b or plain(a) == plain(b) or unreadable(b) or spelled(a) == b:
+            continue
+        if new_types[index] == 5 and b == f"[PAD{index}]":
+            continue  # the rebuilt tokenizer has no token here and the converter filled the hole
+        if old_types[index] == 1:
+            return None  # an ordinary token differs: this is another tokenizer
+        replaced.append(index)
+    merged = {**written, **source}
+    tokens, types = old + new[len(old):], old_types + new_types[len(old):]
+    for index in replaced:
+        tokens[index], types[index] = new[index], new_types[index]
+    changed = {written[k][2] for k in written if k.endswith("_token_id") and k in source and source[k][2] != written[k][2]}
+    for index, (a, b) in enumerate(zip(old_types, new_types)):
+        # An existing token the user made special is control. From 4 to 3 can also be the converter's guess by name.
+        if b == 3 and (a == 1 or a == 4 and (index in changed or index in special)):
+            types[index] = 3
+    merged[prefix + "tokens"] = (*source[prefix + "tokens"][:2], tokens)
+    merged[prefix + "token_type"] = (*source[prefix + "token_type"][:2], types)
+    scores = listed(source, "scores")
+    if scores is not None and len(scores) == len(old):
+        merged[prefix + "scores"] = (*source[prefix + "scores"][:2], scores + [-1000.0] * (len(tokens) - len(old)))
+    for key in written:
+        # What the user can change after the load: the chat template and which tokens are special.
+        if "chat_template" in key or key.endswith("_token_id"):
+            merged[key] = written[key]
+    scheme = prefix + "metaspace.prepend_scheme"
+    if scheme not in source:
+        # Guessed from the rebuilt tokenizer: it would cut texts that start with a space unlike the source does.
+        merged.pop(scheme, None)
+    if listed(source, "model") != listed(written, "model") and listed(source, "merges") is None:
+        merged.pop(prefix + "merges", None)
+    return merged
+
+
+def _unsloth_source_tokenizer():
+    path = os.environ.get("UNSLOTH_GGUF_SOURCE_TOKENIZER")
+    source = {}
+    if path and os.path.isfile(path):
+        try:
+            source = _unsloth_read_gguf_tokenizer(path)
+        except Exception as error:
+            print(f"Unsloth: WARNING: the tokenizer of {path} could not be read ({error}).")
+    from conversion.base import TextModel
+    find = TextModel.get_vocab_base_pre
+    state = {}
+    def get_vocab_base_pre(self, tokenizer, *args, **kwargs):
+        import json, logging
+        try:
+            with open(os.path.join(str(self.dir_model), "tokenizer_config.json"), "r", encoding = "utf-8") as f:
+                saved = json.load(f).get("unsloth_gguf_pre")
+        except Exception:
+            saved = None
+        saved = saved if saved and isinstance(saved, str) else None
+        name = saved or source.get("tokenizer.ggml.pre", (None, None, None))[2]
+        if not name:
+            return find(self, tokenizer, *args, **kwargs)
+        # The guess first: some model classes check it. The name replaces it when the header is written.
+        state.update(saved = saved, error = None)
+        level = logging.root.manager.disable
+        logging.disable(max(level, logging.WARNING))
+        try:
+            return find(self, tokenizer, *args, **kwargs)
+        except NotImplementedError as error:
+            state["error"] = error
+            return name
+        finally:
+            logging.disable(level)
+    TextModel.get_vocab_base_pre = get_vocab_base_pre
+    models, init = [], TextModel.__init__
+    def __init__(self, *args, **kwargs):
+        models.append(self)
+        init(self, *args, **kwargs)
+    if source:
+        TextModel.__init__ = __init__
+    def special_ids():
+        import json
+        try:
+            with open(os.path.join(str(models[-1].dir_model), "tokenizer.json"), "r", encoding = "utf-8") as f:
+                return {token["id"] for token in json.load(f)["added_tokens"] if token.get("special")}
+        except Exception:
+            return set()
+    try:
+        from conversion.phi import Phi3MiniModel
+    except ImportError:
+        Phi3MiniModel = None
+    if Phi3MiniModel is not None:
+        # Phi-4-mini: the converter goes by the class name GPT2Tokenizer, which a tokenizer read from a GGUF lacks.
+        set_vocab = Phi3MiniModel.set_vocab
+        def phi_set_vocab(self):
+            import json
+            try:
+                with open(os.path.join(str(self.dir_model), "tokenizer.json"), "r", encoding = "utf-8") as f:
+                    decoder = json.load(f).get("decoder") or {}
+            except Exception:
+                decoder = {}
+            if decoder.get("type") == "ByteLevel" and not os.path.exists(os.path.join(str(self.dir_model), "tokenizer.model")):
+                return self._set_vocab_gpt2()
+            return set_vocab(self)
+        Phi3MiniModel.set_vocab = phi_set_vocab
+    write = gguf.GGUFWriter.write_header_to_file
+    def write_header_to_file(self, *args, **kwargs):
+        for fields in self.kv_data:
+            if "tokenizer.ggml.tokens" not in fields or not (source or state):
+                continue
+            pre = fields.get("tokenizer.ggml.pre")
+            if state.get("saved") and pre is not None:
+                pre.value = state["saved"]
+            if not source:
+                continue
+            text = lambda v: v.decode("utf-8", "surrogateescape") if isinstance(v, (bytes, bytearray)) else v
+            raw = lambda v: v.encode("utf-8", "surrogateescape") if isinstance(v, str) else v
+            written = {
+                k: (int(v.type), None if v.sub_type is None else int(v.sub_type),
+                    [text(x) for x in v.value] if isinstance(v.value, (list, tuple)) else v.value)
+                for k, v in fields.items() if k.startswith("tokenizer.")
+            }
+            try:
+                merged = _unsloth_merge_gguf_tokenizer(source, written, special_ids())
+            except Exception as error:
+                print(f"Unsloth: WARNING: the tokenizer of {path} was not taken over ({error}).")
+                merged = None
+            if merged is None:
+                if state.get("error") and not state["saved"]:
+                    raise state["error"]  # the source's name belongs to another tokenizer
+                continue
+            for key in written:
+                del fields[key]
+            kinds = gguf.GGUFValueType
+            for key, (kind, sub, value) in merged.items():
+                value = [raw(x) for x in value] if isinstance(value, list) else raw(value)
+                fields[key] = type_of(value, kinds(kind), None if sub is None else kinds(sub))
+            print(f"Unsloth: the tokenizer is written as in {path}.")
+        return write(self, *args, **kwargs)
+    from gguf.gguf_writer import GGUFValue as type_of
+    gguf.GGUFWriter.write_header_to_file = write_header_to_file
+
+
+try:
+    _unsloth_source_tokenizer()
+except (ImportError, AttributeError) as _error:
+    print(f"Unsloth: WARNING: this llama.cpp converter cannot take over the source GGUF's tokenizer ({_error}).")
+
+"""
+
+
+def _patch_source_tokenizer(content, layout = "package"):
+    """Insert _SOURCE_TOKENIZER_BLOCK before the entrypoint's `if __name__ == "__main__":`. Same statuses as
+    `_patch_checkpoint_hparams`."""
+    if layout != "package": return content, "not-package"
+    if _SOURCE_TOKENIZER_MARKER in content: return content, "already-applied"
+    match = _MAIN_GUARD_PATTERN.search(content)
+    if match is None: return content, "pattern-missing"
+    block = _SOURCE_TOKENIZER_BLOCK.replace(b"\n", _dominant_newline(content))
+    return content[:match.start()] + block + content[match.start():], "applied"
+pass
+
+
 def _patched_content_parses(content):
     """True iff the patched converter is still syntactically valid Python.
 
@@ -3998,20 +4462,20 @@ def _qwen_already_handles_expert_aliases(conv_qwen_path):
 pass
 
 
-def _resolve_staged_convert_script():
+def _resolve_staged_convert_script(staged_tag = None):
     """Stage convert_hf_to_gguf.py, conversion/ and gguf-py/ from one llama.cpp
     revision and return (path, mtime_ns, size) for the staged entrypoint, or None.
 
     Same shape as the two resolvers above, so _get_llama_cpp_dir points at the stage
     and every later patch lands beside the trees the child actually imports. None
-    means "could not stage" and the caller falls back to the single-file download."""
+    means "could not stage"."""
     if not _converter_staging_enabled():
         logger.info(
             "Unsloth: UNSLOTH_CONVERTER_STAGE is off, so co-versioned converter "
             "sources will not be staged."
         )
         return None
-    repo, tag = _resolve_converter_revision(LLAMA_CPP_DEFAULT_DIR)
+    repo, tag = (LLAMA_CPP_FORK_REPO, staged_tag) if staged_tag else _resolve_converter_revision(LLAMA_CPP_DEFAULT_DIR)
     if not tag:
         return None
     stage_dir = _stage_converter_sources(tag, repo = repo or LLAMA_CPP_FORK_REPO)
@@ -4305,14 +4769,15 @@ def _conversion_package_modules(
     return PackageWalk(sorted(found), not unreadable, tuple(unreadable))
 
 
-def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
+def _scan_conversion_package(llama_cpp_dir, is_local_copy = False, entrypoint = None):
     """Scan every package the converter imports, beside an unverified converter.
 
     Same warn-or-raise contract as the entrypoint: these files are imported and
     executed by it, so leaving them unscanned let a clean entrypoint front a
     payload in conversion/__init__.py, or in a nested module below it, or in
     gguf-py/gguf, which arrives in the same undigested tarball and which the
-    entrypoint puts on sys.path itself.
+    entrypoint puts on sys.path itself. `entrypoint` is the converter's bytes,
+    which need not lie in `llama_cpp_dir` when it was downloaded on its own.
     """
     # Scan runs once per process; the cache key rebuilds the scan plan on every export and dominates its cost; memoizing
     # the plan is the cheaper option if needed; re-measure against a real clone before widening the scan.
@@ -4330,6 +4795,10 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
             f"looks in, so the ones past that were not read",
             is_local_copy = is_local_copy,
         )
+    # Lazy and cached: it parses every module, about a second.
+    unreachable = functools.lru_cache(maxsize = None)(
+        lambda: _unreachable_gguf_tools(plan, entrypoint)
+    )
     for location in plan.locations:
         _scan_imported_package(
             location.path,
@@ -4338,12 +4807,13 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
             is_local_copy = is_local_copy,
             skip_names = location.skip,
             boundary = llama_cpp_dir,
+            unreachable = unreachable if location.label == "gguf-py/gguf" else None,
         )
 
 
 def _scan_imported_package(
     package_dir, recursive = True, natives = True, is_local_copy = False,
-    skip_names = (), boundary = None,
+    skip_names = (), boundary = None, unreachable = None,
 ):
     """Read every module in one imported package, or report why it could not be.
 
@@ -4437,8 +4907,11 @@ def _scan_imported_package(
                 f"bytes this scan reads, so only its first part was checked",
                     is_local_copy = is_local_copy,
             )
+        tool = {}
+        if unreachable is not None and _is_gguf_tool(name):
+            tool["never_runs"] = lambda name = name: name in unreachable()
         warn_on_suspicious_converter(
-            content, path, is_local_copy = is_local_copy, log = logger,
+            content, path, is_local_copy = is_local_copy, log = logger, **tool,
         )
 
 
@@ -4527,12 +5000,16 @@ def _converter_is_trusted_local(script_path):
         return False
 
 
-def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf"):
+def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag = None):
     # Resolve env vars + sibling mtimes each call; both feed the @lru_cache key
     # so re-pulled checkouts re-run the patcher. Anchor conversion/ to the
     # converter being patched (matters when UNSLOTH_LLAMA_CPP_SCRIPTS_DIR points
     # at a different checkout), not always LLAMA_CPP_DEFAULT_DIR.
-    local_script_info = _resolve_local_convert_script()
+    local_script_info = _resolve_local_convert_script() if staged_tag is None else None
+    if staged_tag is not None:
+        local_script_info = _resolve_staged_convert_script(staged_tag)
+        if local_script_info is None:
+            raise _ConverterSourcesIncomplete(f"Unsloth: The converter of llama.cpp {staged_tag} could not be staged.")
     # An explicit revision pin outranks everything discovered on disk, since it is
     # what the unsupported-architecture message tells people to set.
     # UNSLOTH_LLAMA_CPP_SCRIPTS_DIR still outranks the pin, being more specific.
@@ -4703,7 +5180,9 @@ def _download_convert_hf_to_gguf_cached(
         # only the refusal is waived for a pin; skipping the sibling packages
         # entirely meant a stale or tampered conversion/ beside a pinned
         # entrypoint executed without even the advisory warning.
-        _scan_conversion_package(_llama_cpp_dir, is_local_copy = _trusted_local)
+        _scan_conversion_package(
+            _llama_cpp_dir, is_local_copy = _trusted_local, entrypoint = original_content,
+        )
 
         # 2. Detect layout BEFORE importing: the package entrypoint does
         # `from conversion import ...`, which a temp-file import resolves
@@ -4913,6 +5392,12 @@ def _download_convert_hf_to_gguf_cached(
             logger.error(f"Unsloth: Error applying checkpoint hparams patch: {e}", exc_info=True)
             raise
         _patch_stages.append(("checkpoint hparams", patched_content))
+
+        # Patch 5: the tokenizer fields of the GGUF a finetuned model was loaded from.
+        patched_content, _source_tokenizer_status = _patch_source_tokenizer(patched_content, _layout)
+        if _source_tokenizer_status == "pattern-missing":
+            logger.warning("Unsloth: source tokenizer patch target `if __name__ == '__main__':` not found.")
+        _patch_stages.append(("source tokenizer", patched_content))
 
 
         # 4. Write Patched File
@@ -6585,6 +7070,16 @@ def convert_to_gguf(
 
     _require_safe_bin_checkpoint_load(input_folder)
 
+    _architectures = config_file.get("architectures") or ()
+    _architecture = _architectures[0] if _architectures else None
+    _newer = _newer_converter_for(
+        _architecture, converter_location, (supported_vision_archs or set()) | (supported_text_archs or set()),
+    )
+    if _newer is not None:
+        converter_location, _newer_text_archs, _newer_vision_archs = _newer
+        if supported_text_archs is not None: supported_text_archs = _newer_text_archs
+        if supported_vision_archs is not None: supported_vision_archs = _newer_vision_archs
+
     # Decided BEFORE resolving the converter, so the resolution is scoped to the
     # halves this call really converts.
     if is_vlm and supported_vision_archs is not None:
@@ -6598,8 +7093,6 @@ def convert_to_gguf(
 
     # Resolve, once, which converter and which `gguf` the child will run with; a
     # consistent install is left untouched. See _resolve_converter_and_gguf.
-    _architectures = config_file.get("architectures") or ()
-    _architecture = _architectures[0] if _architectures else None
     converter_location, _gguf_py_pin, _gguf_report = _resolve_converter_and_gguf(
         converter_location, sys.executable, _architecture, is_vlm,
     )
@@ -6936,7 +7429,11 @@ def convert_to_gguf(
                     skew_note = _gguf_skew_diagnosis(
                         converter_location, command[0], _gguf_report, _architecture,
                     )
-                raise RuntimeError(f"Unsloth: Failed to convert {description} to GGUF with command `{cmd}`: {e}{details}{repair_note}{no_mtp_note}{skew_note}")
+                arch_note = ""
+                unsupported = re.search(r"Model (\S+) is not supported", captured)
+                if unsupported:
+                    arch_note = "\n--- unsloth ---\n" + _unsupported_arch_message(unsupported.group(1), converter_location)
+                raise RuntimeError(f"Unsloth: Failed to convert {description} to GGUF with command `{cmd}`: {e}{details}{repair_note}{no_mtp_note}{skew_note}{arch_note}")
 
         # Its partial output was just removed, so validation would fail for nothing.
         if optional_failed:
@@ -7207,12 +7704,13 @@ def quantize_gguf(
             raise FileNotFoundError(f"Unsloth: imatrix file `{imatrix}` does not exist.")
         _extra_flags = f"--imatrix {_quote(imatrix)} " + _extra_flags
 
-    command = (
-        f"{_quote(quantizer_location)} {_extra_flags}"
+    arguments = (
+        f"{_extra_flags}"
         # Validated above as a bare token, so quoting would only add a pair of
         # quotes that cmd.exe did not see in previous releases.
         f"{_quote(input_gguf)} {_quote(output_gguf)} {quant_type} {n_threads}"
     )
+    command = f"{_quote(quantizer_location)} {arguments}"
 
     if print_output:
         print(f"Unsloth: Quantizing to {_display_quant_type}...")
@@ -7223,29 +7721,43 @@ def quantize_gguf(
                 "output=Q6_K, token_embd=Q6_K)."
             )
 
-    try:
-        if print_output:
-            result = subprocess.run(command, shell=True, check=True,
-                                  encoding="utf-8", errors="replace",
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            print(result.stdout)
-        else:
-            # Capture so llama-quantize's output can be surfaced on failure.
-            subprocess.run(command, shell=True, check=True,
-                           encoding="utf-8", errors="replace",
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    newer_quantizer = None
+    while True:
+        try:
+            if print_output:
+                result = subprocess.run(command, shell=True, check=True,
+                                      encoding="utf-8", errors="replace",
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                print(result.stdout)
+            else:
+                subprocess.run(command, shell=True, check=True,
+                               encoding="utf-8", errors="replace",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            break
 
-    except subprocess.CalledProcessError as e:
-        if print_output and hasattr(e, 'stdout') and e.stdout:
-            print(e.stdout)
-        details = ""
-        for label, stream in (("stderr", getattr(e, "stderr", None)),
-                              ("stdout", getattr(e, "stdout", None))):
-            if not stream: continue
-            text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
-            text = text.strip()
-            if text: details += f"\n--- llama-quantize {label} ---\n{text}"
-        raise RuntimeError(f"Failed to quantize {input_gguf} to {_display_quant_type}: {e}{details}")
+        except subprocess.CalledProcessError as e:
+            details = ""
+            for label, stream in (("stderr", getattr(e, "stderr", None)),
+                                  ("stdout", getattr(e, "stdout", None))):
+                if not stream: continue
+                text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
+                text = text.strip()
+                if text: details += f"\n--- llama-quantize {label} ---\n{text}"
+            too_old = "unknown model architecture" in details
+            if too_old and newer_quantizer is None:
+                newer_quantizer = _newer_quantizer(quantizer_location)
+                if newer_quantizer is not None:
+                    command = f"{_quote(newer_quantizer)} {arguments}"
+                    continue
+            if print_output and hasattr(e, 'stdout') and e.stdout:
+                print(e.stdout)
+            if too_old:
+                details += (
+                    f"\n--- unsloth ---\nThe llama-quantize at `{newer_quantizer or quantizer_location}` does not know "
+                    f"this model's architecture yet. Update llama.cpp, or export with a type the converter writes "
+                    f"itself (`bf16`, `f16` or `q8_0`)."
+                )
+            raise RuntimeError(f"Failed to quantize {input_gguf} to {_display_quant_type}: {e}{details}")
 
     # Verify output exists and get size using pathlib
     output_path = Path(output_gguf)
@@ -8131,6 +8643,8 @@ def _gguf_shape_problems(model, readers, sample_size):
     problems = []
     for shard, shard_reader in readable:
         tensors = shard_reader.tensors
+        # Since December 2026 llama-quantize pads every tensor to 4 dimensions; one shorter tensor means an unpadded file.
+        padded = all(len(tensor.shape) == 4 for tensor in tensors)
         # Keyed on the shard name too, so equal-sized shards do not sample the
         # same positions and leave the same gaps.
         indices = _gguf_sample_indices(
@@ -8144,7 +8658,8 @@ def _gguf_shape_problems(model, readers, sample_size):
             # GGUF stores dimensions in reverse order.
             gguf_shape = tuple(int(x) for x in reversed(list(tensor.shape)))
             model_shape = shapes[hf_name]
-            if gguf_shape != model_shape:
+            stored_shape = (1,) * (4 - len(model_shape)) + model_shape if padded else model_shape
+            if gguf_shape != stored_shape:
                 problems.append(
                     f"`{tensor.name}` has shape {gguf_shape} but the model's "
                     f"`{hf_name}` has shape {model_shape}"

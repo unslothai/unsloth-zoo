@@ -871,7 +871,7 @@ def test_gguf_export_drops_the_unrequested_bf16_intermediate(monkeypatch, tmp_pa
         open(dst, "w").close()
 
     from types import SimpleNamespace
-    monkeypatch.setattr(loader, "_merged_copy", lambda model, method: (SimpleNamespace(save_pretrained = lambda d: None), False))
+    monkeypatch.setattr(loader, "_merged_copy", lambda *a: (SimpleNamespace(save_pretrained = lambda d: None), False))
     monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda print_output = False: ("q", "c"))
     monkeypatch.setattr(llama_cpp, "convert_to_gguf", convert)
     monkeypatch.setattr(llama_cpp, "quantize_gguf", quantize)

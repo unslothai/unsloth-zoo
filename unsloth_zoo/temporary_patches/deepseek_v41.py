@@ -367,88 +367,13 @@ pass
 TEMPORARY_PATCHES.append(patch_deepseek_v41_fake_quant_ste)
 
 
-# Grouped LoRA for o_a_proj (if unsloth's is absent): A [r,in_g], B [G*out_g,r], delta=B@A keeps
-# base shape; group g rows of B act on group g input; PEFT B(A(x)) is [..,G,G*out_g], cannot add.
-_GROUPED_LORA_CLS = None
-
-
-def _grouped_lora_linear_cls():
-    global _GROUPED_LORA_CLS
-    if _GROUPED_LORA_CLS is not None:
-        return _GROUPED_LORA_CLS
-    from peft.tuners.lora.layer import Linear as LoraLinear
-
-    class DeepseekV41GroupedLoraLinear(LoraLinear):
-        # Same layout as unsloth's grouped LoRA (shared lora_A, per-group lora_B): tensor parallel reads the flag.
-        _unsloth_grouped_lora = True
-
-        def forward(self, x, *args, **kwargs):
-            if (
-                self.disable_adapters
-                or self.merged
-                or kwargs.get("adapter_names") is not None
-                or not any(a in self.lora_A for a in self.active_adapters)
-            ):
-                return super().forward(x, *args, **kwargs)
-            base = self.get_base_layer()
-            n_groups = base.n_groups
-            result = self.base_layer(x, *args, **kwargs)
-            for active_adapter in self.active_adapters:
-                if active_adapter not in self.lora_A or self.use_dora.get(active_adapter, False):
-                    continue
-                lora_A = self.lora_A[active_adapter]
-                lora_B = self.lora_B[active_adapter]
-                dropout = self.lora_dropout[active_adapter]
-                scaling = self.scaling[active_adapter]
-                h = lora_A(dropout(x.to(lora_A.weight.dtype)))  # [..., G, r]
-                b = lora_B.weight.view(n_groups, -1, lora_B.weight.shape[-1])  # [G, out_g, r]
-                delta = torch.einsum("...gr,gor->...go", h, b)
-                if lora_B.bias is not None:
-                    delta = delta + lora_B.bias.view(n_groups, -1)
-                result = result + (delta * scaling).to(result.dtype)
-            return result
-
-    _GROUPED_LORA_CLS = DeepseekV41GroupedLoraLinear
-    return _GROUPED_LORA_CLS
-
-
+# Grouped LoRA for o_a_proj (if unsloth's is absent).
 def patch_deepseek_v41_grouped_lora():
-    modeling = _modeling()
-    if modeling is None:
+    grouped_cls = getattr(_modeling(), "DeepseekV41GroupedLinear", None)
+    if grouped_cls is None:
         return
-    grouped_cls = getattr(modeling, "DeepseekV41GroupedLinear", None)
-    if grouped_cls is None or not hasattr(grouped_cls, "__init__"):
-        return
-    try:
-        from peft.tuners.lora.model import LoraModel
-        from peft.tuners.tuners_utils import BaseTunerLayer
-    except Exception:
-        return
-    create = LoraModel.__dict__.get("_create_new_module")
-    if create is None or getattr(getattr(create, "__func__", create), "_unsloth_dsv41_grouped", False):
-        return
-    original = create.__func__ if isinstance(create, staticmethod) else create
-
-    def _create_new_module(lora_config, adapter_name, target, **kwargs):
-        base = target.get_base_layer() if isinstance(target, BaseTunerLayer) else target
-        # unsloth's get_peft_model registers its own grouped LoRA (unsloth/models/grouped_linear_lora.py) as a PEFT
-        # custom module; that one wins. This covers plain PEFT and the CPU loader.
-        custom = getattr(lora_config, "_custom_modules", None) or {}
-        if (
-            type(base) is grouped_cls
-            and not any(isinstance(base, key) for key in custom)
-            and not getattr(lora_config, "use_dora", False)
-        ):
-            kwargs.pop("loaded_in_8bit", None)
-            kwargs.pop("loaded_in_4bit", None)
-            return _grouped_lora_linear_cls()(target, adapter_name, config=lora_config, **kwargs)
-        return original(lora_config, adapter_name, target, **kwargs)
-
-    _create_new_module._unsloth_dsv41_grouped = True
-    _create_new_module.__wrapped__ = original
-    LoraModel._create_new_module = staticmethod(_create_new_module)
-    if UNSLOTH_ENABLE_LOGGING:
-        logger.info("Unsloth: DeepSeek-V4.1 grouped LoRA for DeepseekV41GroupedLinear (o_a_proj).")
+    from unsloth_zoo.grouped_linear_lora import install_grouped_linear_lora
+    install_grouped_linear_lora([grouped_cls])
 pass
 
 TEMPORARY_PATCHES.append(patch_deepseek_v41_grouped_lora)

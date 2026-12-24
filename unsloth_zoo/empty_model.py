@@ -261,7 +261,7 @@ pass
 def create_empty_causal_lm(config, dtype = torch.float16):
     # All Unsloth Zoo code licensed under LGPLv3
     from transformers import AutoModelForCausalLM
-    from accelerate import init_empty_weights
+    from .meta_init import init_empty_weights_no_alloc
     def _set_runtime_dtype(config_obj):
         for dtype_attr in ("dtype", "torch_dtype"):
             if hasattr(config_obj, dtype_attr):
@@ -287,7 +287,7 @@ def create_empty_causal_lm(config, dtype = torch.float16):
     error = None
     # include_buffers=False is required: buffers (e.g. Gemma 3's embed_scale, position_ids) need
     # real values, not empty meta tensors, or attribute access fails during inference.
-    with init_empty_weights(include_buffers = False):
+    with init_empty_weights_no_alloc():
         if model_name is not None and not using_text_subconfig:
             try:
                 # Persists quantization information for FP8 weights
@@ -651,11 +651,9 @@ def create_empty_vision_model(config, dtype = torch.float16):
 
     try:
         try:
-            # accelerate's init_empty_weights, not transformers.modeling_utils.
-            # Default include_buffers=False keeps buffers (e.g. Gemma 3's embed_scale)
-            # as real tensors so inference-time attribute access works.
-            from accelerate import init_empty_weights
-            with init_empty_weights():
+            # Buffers (e.g. Gemma 3's embed_scale) must stay real for inference-time attribute access.
+            from .meta_init import init_empty_weights_no_alloc
+            with init_empty_weights_no_alloc():
                 original_meta_model = model_cls(config)
         except Exception as e:
             print(f"Failed to create original_meta_model for {model_cls.__name__}. Error {e}")

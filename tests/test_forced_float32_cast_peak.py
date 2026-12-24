@@ -26,7 +26,7 @@ from unsloth_zoo.patching_utils import _FORCED_FLOAT32_STAGE_BYTES
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 
-# Real 1 GiB threshold needs ~2 GiB free VRAM; a 4 MiB stand-in hits the same call-time path.
+# A 4 MiB stand-in needs little VRAM and takes the same path.
 _TEST_STAGE_BYTES = 4 * 1024 ** 2
 
 
@@ -207,6 +207,44 @@ def test_a_tied_parameter_is_cast_once_for_both_modules():
     _cast_module(emb, torch.float16)
     assert head.weight is emb.weight and head.weight.dtype == torch.float16
     assert torch.equal(head.weight.detach(), expected)
+
+
+class _ParameterOnTheGPU:
+    dtype = torch.bfloat16
+    device = torch.device("cuda", 0)
+
+    def __init__(self, *shape):
+        self.shape = shape
+
+    def numel(self):
+        return self.shape[0] * self.shape[1]
+
+    def element_size(self):
+        return 2
+
+
+@pytest.mark.parametrize("rows, width, staged", [
+    (248320, 2048, True),   # Qwen3.5 2B: 970 MiB
+    (262144, 1152, True),   # Gemma 3 1B: 576 MiB
+    (2048, 8192, False),    # a projection: 32 MiB
+])
+def test_the_embeddings_of_small_models_are_not_doubled(monkeypatch, rows, width, staged):
+    from unsloth_zoo import patching_utils
+    monkeypatch.setattr(patching_utils, "_FORCED_FLOAT32_STAGE_BYTES", _FORCED_FLOAT32_STAGE_BYTES)
+    cast = []
+    monkeypatch.setattr(patching_utils, "_cast_large_param", lambda param, dtype: cast.append(param))
+    monkeypatch.setattr(patching_utils, "_cast_storage_free", lambda module, dtype: None)
+    param = _ParameterOnTheGPU(rows, width)
+
+    class Module:
+        def parameters(self, recurse = True):
+            return [param]
+
+        def to(self, dtype):
+            pass
+
+    patching_utils._bounded_cast_module(Module(), torch.float16)
+    assert cast == ([param] if staged else [])
 
 
 def _rss_anon():

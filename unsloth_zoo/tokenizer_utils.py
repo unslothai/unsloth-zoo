@@ -275,7 +275,7 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
 
     # Check for tied weights as well
     is_tied = head is not None and (
-        old_input_embedding.data_ptr() == old_output_embedding.data_ptr() or model.config.tie_word_embeddings
+        old_input_embedding.data_ptr() == old_output_embedding.data_ptr() or getattr(model.config, "tie_word_embeddings", False)
     )
 
     if tokenizer is not None:
@@ -329,6 +329,10 @@ def _initialize_added_rows(model, old_length, new_vocab_length, pad_to_multiple_
             "Unsloth: Model's config vocab_size did not get resized properly. Please file a bug report!"
         )
     pass
+    # Inkling-2 sizes its lm_head by unpadded_vocab_size; Inkling cuts the logits of a padded lm_head to it.
+    unpadded = getattr(text_config, "unpadded_vocab_size", None)
+    if unpadded is not None and lm_head_matrix is not None:
+        text_config.unpadded_vocab_size = resize_target if old_output_length == unpadded else max(unpadded, new_vocab_length)
 
     if new_token_pieces is not None:
         print(

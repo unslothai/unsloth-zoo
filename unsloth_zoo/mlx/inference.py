@@ -13977,7 +13977,8 @@ class _AttentionTreeCommit:
 
 def _split_tree_cell(rows, heads, kv_heads, dim, dtype):
     # MLX lowers this grouped short-block cell to separate matmuls and softmax.
-    return (2 <= rows <= 8 and heads >= kv_heads > 0 and heads % kv_heads == 0 and rows * heads > 32 * kv_heads
+    return (2 <= rows <= attention._SPLIT_VERIFY_MAX_ROWS and heads >= kv_heads > 0 and heads % kv_heads == 0
+            and rows * heads > 32 * kv_heads
             and dim in attention._SPLIT_VERIFY_HEAD_DIMS and dtype in (mx.bfloat16, mx.float16))
 
 
@@ -13991,15 +13992,16 @@ def split_tree_widths(language_model, caches, widths):
                 or k.shape[1] != a.n_kv_heads or k.shape[-1] != a.head_dim):
             return ()
         shapes.append((a.n_heads, a.n_kv_heads, a.head_dim, k.dtype))
-    return tuple(rows for rows in widths if all(_split_tree_cell(rows, *shape) for shape in shapes))
+    return tuple(rows for rows in widths if all(_split_tree_cell(rows, *shape) for shape in shapes)
+                 and (rows <= 8 or attention.split_tree_attention_ready(rows)))
 
 
 def _split_tree_attention(queries, keys, values, scale, mask):
     _, heads, rows, dim = queries.shape
     if (_split_tree_cell(rows, heads, keys.shape[1], dim, queries.dtype)
             and attention.split_verify_attention_supported(queries, keys, values)
-            and attention.split_tree_attention_ready()):
-        return attention.split_verify_attention(queries, keys, values, scale, mask = mask)
+            and attention.split_tree_attention_ready(rows)):
+        return attention.split_tree_attention(queries, keys, values, scale, mask)
     return None
 
 
