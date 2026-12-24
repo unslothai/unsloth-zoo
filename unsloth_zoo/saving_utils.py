@@ -3544,7 +3544,7 @@ def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = No
     return scale if scale is not None and scale.numel() == 1 else None
 pass
 
-def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size = None, extra_scale_lookup = None):
+def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size = None, extra_scale_lookup = None, output_dtype = None):
     """Dequantize one FP8 weight; return (W_real, [scale_keys to drop]).
 
     Raises if FP8 with no usable scale (never silent). Handles every dense scale layout
@@ -3586,6 +3586,8 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
             "weight_scale_inv; cannot dequantize to 16bit. The merged model would be "
             "corrupted. Please file a bug at https://github.com/unslothai/unsloth/issues."
         )
+    if output_dtype is torch.float32 and scale_inv.dtype in (torch.bfloat16, torch.float16):
+        scale_inv = scale_inv.to(torch.float32)  # the product is rounded to the dtype of the scale
     # Drop every companion scale for this weight (input_scale too on static FP8).
     scale_keys = [base + s for s in _FP8_SCALE_SUFFIXES if base + s in header_metadata]
     if base + ".scale" in scale_keys and not _dot_scale_is_companion(base, lambda k: k in header_metadata or (
@@ -3941,7 +3943,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                 was_fp8 = True
             else:
                 was_fp8 = key in llm_int8_keys or header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES
-                W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale)
+                W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale, output_dtype = output_dtype)
             merged = False
 
             lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
@@ -5352,6 +5354,8 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
             values = 2 * numel
         elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
             values = (32 // int_pack_bits) * numel
+        elif output_element_size > 2 and dtype in ("BF16", "F16"):
+            values = numel  # a float32 export widens these too
         else:
             values = 0
         total += max(stored, values * output_element_size)
@@ -5612,7 +5616,7 @@ def _export_index_atomically(source_path, destination, payload, mode_from = None
 pass
 
 
-# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded to 16-bit, other packed formats refuse.
+# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded, other packed formats refuse.
 
 def _find_quantization_config(config):
     if not isinstance(config, dict):
@@ -6720,12 +6724,6 @@ def merge_and_overwrite_lora(
         # The FP8 rewrite decodes NVFP4 and the FP8 layers beside it, also when only text_config names the format.
         _ct_nvfp4_dequant = True
         base_model_is_quantized, quant_type = True, "fp8"
-    if upcast_to_float32 and (base_model_is_quantized or _ct_packed_format is not None):
-        raise RuntimeError(
-            f"Unsloth: a float32 merged export needs a 16-bit base checkpoint, but `{model_name}` "
-            f"is stored quantized ({quant_type or _ct_packed_format}). Nothing was merged. Use "
-            f"`output_dtype = None` for the default 16-bit merge."
-        )
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
