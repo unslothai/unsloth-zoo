@@ -34,7 +34,7 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 
 _FLAG = "_unsloth_threaded_kernels"
-_MAX_THREADS = 8  # 32 hardware threads, Windows: 4, 8 and 16 threads were equally fast, 16 took more memory
+_MAX_THREADS = 8  # more is not faster and takes more memory
 _COUNT = [0]
 
 
@@ -106,15 +106,24 @@ def _fill_cache(kernel_name, source_code, device):
         return False
 
 
-class _Pending:
-    """Stands in the generated module's globals until async_compile.wait()."""
+@functools.lru_cache(1)
+def _pending_class():
+    """A subclass of Inductor's own future: MultiKernelCall and the lazy compile of AOT packages take kernels that
+    async_compile.wait() never sees, and accept only a kernel or that type (TritonFuture on torch 2.6)."""
+    from torch._inductor import codecache
 
-    def __init__(self, future, build):
-        self.future, self.build = future, build
+    class Pending(getattr(codecache, "TritonFuture", codecache.CodeCacheFuture)):
+        def __init__(self, future, build):
+            self.future, self.build, self.built = future, build, None
 
-    def result(self, *args, **kwargs):
-        self.future.result()
-        return self.build()
+        def result(self, *args, **kwargs):
+            if self.build is not None:
+                self.future.result()
+                self.built = self.build()
+                self.build = None
+            return self.built
+
+    return Pending
 
 
 def patch_inductor_threaded_kernels():
@@ -144,6 +153,7 @@ def _patch_class(cls):
             device = kwargs.get("device_str", args[0] if args else "cuda")
             if threads <= 1 or not str(device).startswith("cuda"):
                 return build()
+            pending = _pending_class()
             submitted = self.__dict__.setdefault("_unsloth_kernels", {})
             future = submitted.get(source_code)
             if future is None:
@@ -161,14 +171,20 @@ def _patch_class(cls):
                 _COUNT[0] += 1
         except Exception:
             return build()
-        return _Pending(future, build)
+        return pending(future, build)
 
     @functools.wraps(wait)
     def threaded_wait(self, scope):
-        for name, value in list(scope.items()):
-            if type(value) is _Pending:
-                scope[name] = value.result()
-        self.__dict__.pop("_unsloth_kernels", None)
+        submitted = self.__dict__.pop("_unsloth_kernels", None)
+        if submitted:
+            try:
+                for name, value in list(scope.items()):
+                    if isinstance(value, _pending_class()):
+                        scope[name] = value.result()
+            finally:
+                # After an error or Ctrl-C the queued kernels would still compile, and hold up the exit.
+                for future in submitted.values():
+                    future.cancel()
         return wait(self, scope)
 
     setattr(threaded_triton, _FLAG, True)

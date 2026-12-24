@@ -82,6 +82,42 @@ def test_a_failing_thread_leaves_the_kernel_to_inductor(monkeypatch):
         compiler.wait(scope)
 
 
+def test_a_failing_kernel_stops_the_queued_ones(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_THREADED_KERNEL_COMPILE", "2")
+    release, filled = threading.Event(), []
+
+    def fill(name, source, device):
+        if name != "bad":
+            release.wait(30)
+        filled.append(name)
+
+    monkeypatch.setattr(thread_compile, "_fill_cache", fill)
+    compiler = _fake_class([], fail = ("bad",))()
+    scope = {n: compiler.triton(n, f"source {n}") for n in ("bad", "b", "c", "queued")}
+    with pytest.raises(ValueError, match = "bad"):
+        compiler.wait(scope)
+    release.set()
+    for _ in range(2):
+        thread_compile._pool(2).submit(int).result()
+    assert "queued" not in filled
+
+
+def test_a_multi_kernel_gets_the_built_kernels(monkeypatch):
+    from torch._inductor.codegen.multi_kernel import MultiKernelCall
+
+    monkeypatch.setenv("UNSLOTH_THREADED_KERNEL_COMPILE", "2")
+    monkeypatch.setattr(thread_compile, "_fill_cache", lambda *a: None)
+    log = []
+    compiler = _fake_class(log)()
+    scope = {n: compiler.triton(n, f"source {n}") for n in ("a", "b")}
+    scope["multi"] = multi = MultiKernelCall.__new__(MultiKernelCall)
+    multi._kernels = [scope["a"], scope["b"]]
+    assert multi.kernels == ["kernel a", "kernel b"]
+    compiler.wait(scope)
+    assert (scope["a"], scope["b"]) == ("kernel a", "kernel b")
+    assert len([x for x in log if x[0] == "build"]) == 2   # one object each, as without threads
+
+
 def test_threads_see_the_callers_inductor_config(monkeypatch):
     monkeypatch.setenv("UNSLOTH_THREADED_KERNEL_COMPILE", "2")
     seen = []
