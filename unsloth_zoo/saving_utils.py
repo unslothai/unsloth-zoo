@@ -1661,7 +1661,7 @@ def _merge_and_overwrite_lora(
                             )
 
                         merged_W = _store_merged(merged_W, W.dtype, key)
-                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_W, W.dtype)
+                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_W, W.dtype, required = True)
                         processed_mxfp4_keys.add(key)
 
                         # Count the module once any part of it is processed
@@ -1690,7 +1690,7 @@ def _merge_and_overwrite_lora(
                             down_W, lora_stats, expert_idx, num_experts, torch.float32
                         )
                         merged_down = _store_merged(merged_down, down_W.dtype, key)
-                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_down, down_W.dtype)
+                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_down, down_W.dtype, required = True)
                         processed_mxfp4_keys.add(key)
                         if fused_key not in counted_lora_modules:
                             count += 1
@@ -2046,11 +2046,11 @@ def _merge_moe_expert_quant_aware(
         for extra_key, extra_tensor, extra_dtype in extra_writes:
             _write_tensor_direct_torch(
                 mm, header_metadata, length_of_header,
-                extra_key, extra_tensor, extra_dtype,
+                extra_key, extra_tensor, extra_dtype, required = True,
             )
             processed_mxfp4_keys.add(extra_key)
 
-    _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged, write_dtype)
+    _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged, write_dtype, required = True)
     processed_mxfp4_keys.add(key)
     return True
 
@@ -2592,6 +2592,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     mm, header_metadata, length_of_header,
                     _fused_key,
                     _store_merged(_with_base_rows(_fused_dev, _base_rows), _fused_W.dtype, _fused_key), _fused_W.dtype,
+                    required = True,
                 )
                 processed_mxfp4_keys.add(_fused_key)
 
@@ -2670,6 +2671,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         gate_up_key,
                         merged_gate_up,
                         gate_up_W.dtype,
+                        required = True,
                     )
                     processed_mxfp4_keys.add(gate_up_key)
                     module_updated = True
@@ -2705,6 +2707,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         down_key,
                         merged_down,
                         down_W.dtype,
+                        required = True,
                     )
                     processed_mxfp4_keys.add(down_key)
                     module_updated = True
@@ -10832,7 +10835,7 @@ class _SinglePassShardWriter:
         return data
 
     def commit(self):
-        # The merge ignores a failed expert write; publishing would leave that tensor without its LoRA.
+        # Published, the shard would hold a base tensor until the resized rewrite, which may fail too.
         if self._failed is not None: raise self._failed
         self._copy_to(self.size)
         self._out.flush()
@@ -10883,12 +10886,14 @@ class _SinglePassShardReader:
 pass
 
 
-def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key, tensor, output_dtype):
+def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key, tensor, output_dtype, required = False):
     """
-    Write tensor directly to memory-mapped file using pure PyTorch operations
+    Write tensor directly to memory-mapped file using pure PyTorch operations. False when it could not; `required`
+    raises instead, for an expert: only a dense tensor is rewritten later, so a lost write exports it without its LoRA.
     """
     try:
         if output_key not in header_metadata:
+            if required: raise RuntimeError(f"Unsloth: {output_key} has no slot in the exported shard")
             return False
 
         key_metadata = header_metadata[output_key]
@@ -10906,6 +10911,7 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Size mismatch for {output_key}: expected {expected_size}, got {tensor_bytes}")
+            if required: raise RuntimeError(f"Unsloth: {output_key} needs {expected_size} bytes, but its merge has {tensor_bytes}")
             return False
 
         # Zero-copy write into the mmap avoids a bytes() copy that doubled peak RAM; reshape(-1) gives the 1D buffer the
@@ -10922,6 +10928,7 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
     except Exception as e:
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Direct tensor write failed for {output_key}: {e}")
+        if required: raise
         return False
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.

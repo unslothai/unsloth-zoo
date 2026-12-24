@@ -300,6 +300,9 @@ def test_moe_shards_are_written_once_and_match_the_copy_path(tmp_path, monkeypat
     before, after = H.read_safetensors_dir(base), H.read_safetensors_dir(single)
     experts = [k for k in before if (".experts." in k or "sparse_moe." in k) and before[k].dim() >= 2]
     assert experts and all(not torch.equal(before[k], after[k]) for k in experts if not k.endswith("bias"))
+    expected = _digests(copied)
+    H.run_merge(peft_model, base, copied, save_dtype = None)   # over an earlier export
+    assert copies == [] and _digests(copied) == expected
 
 
 def _expert_shard(tmp_path, fused, roles, dtype = torch.float32):
@@ -374,6 +377,22 @@ def test_a_failed_expert_write_never_publishes_the_shard(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match = "No space left"):
         _merge_one(out, lora, source = src)
     assert os.listdir(out) == []
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("single", [False, True])
+def test_an_expert_that_cannot_be_written_stops_the_export(tmp_path, monkeypatch, fused, single):
+    from unsloth_zoo import saving_utils as S
+
+    src, _, lora = _expert_shard(tmp_path, fused, ("gate_up_proj", "down_proj"))
+    out = tmp_path / "out"
+    out.mkdir()
+    if not single: shutil.copyfile(src, out / "model.safetensors")
+    def _no_memory(data): raise MemoryError("no memory for the merged tensor")
+    monkeypatch.setattr(S, "memoryview", _no_memory, raising = False)   # fails before the shard sees the write
+    with pytest.raises(RuntimeError, match = "no memory for the merged tensor"):
+        _merge_one(out, lora, source = src if single else None)
+    if single: assert os.listdir(out) == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason = "POSIX file modes")
