@@ -28,6 +28,7 @@ import math
 import os
 import sys
 import types
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -1686,8 +1687,30 @@ def map_tables_from_cache(model, resolve):
         rows = torch.linspace(0, weight.shape[0] - 1, 64).long()
         if torch.equal(table[rows].view(torch.int16), weight.detach()[rows].view(torch.int16)):
             weight.data = table
+            _MAPPED_TABLES[module] = os.path.realpath(path)
             mapped += 1
     return mapped
+
+
+# Embedding module -> the checkpoint file its table is mapped from (map_tables_from_cache).
+_MAPPED_TABLES = weakref.WeakKeyDictionary()
+
+
+def release_mapped_tables(folder):
+    """Copies the tables that are mapped from a file in ``folder`` into RAM, so that a save can replace the file: Windows
+    refuses that while it is mapped. Returns how many."""
+    released = 0
+    for module, path in list(_MAPPED_TABLES.items()):
+        try:
+            inside = os.path.samefile(folder, os.path.dirname(path)) or any(
+                os.path.realpath(entry.path) == path for entry in os.scandir(folder) if entry.is_symlink())
+        except (OSError, TypeError):
+            continue  # the folder does not exist yet
+        if inside:
+            module.weight.data = module.weight.data.clone()
+            del _MAPPED_TABLES[module]
+            released += 1
+    return released
 
 
 def widen_trainable_tables(model):

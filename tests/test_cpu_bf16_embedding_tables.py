@@ -172,13 +172,71 @@ def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
     del model.table, parameter  # nothing keeps the file mapped (Windows could not delete it)
 
 
-def test_only_hub_models_are_mapped(monkeypatch, tmp_path):
+def test_hub_models_and_local_folders_are_mapped(monkeypatch, tmp_path):
     import huggingface_hub
     asked = []
-    monkeypatch.setattr(loader, "map_tables_from_cache", lambda model, resolve: asked.append(resolve("x")) or 1)
+    (tmp_path / "x").write_text("")
+    monkeypatch.setattr(loader, "map_tables_from_cache", lambda model, resolve: asked.append((resolve("x"), resolve("y"))) or 1)
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda repo, name, **kwargs: (repo, name))
-    assert loader._map_cached_tables(None, str(tmp_path), None) == 0 and asked == []
-    assert loader._map_cached_tables(None, "org/model", None, token = 1) == 1 and asked == [None]
+    assert loader._map_cached_tables(None, str(tmp_path), None) == 1 and asked.pop() == (str(tmp_path / "x"), None)
+    assert loader._map_cached_tables(None, "org/model", None, token = 1) == 1 and asked == [(None, None)]
+
+
+def _saved_model_with_table(folder):
+    import transformers
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size = 64, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 2, max_position_embeddings = 64, tie_word_embeddings = False))
+    model.model.table = torch.nn.Embedding(4096, 64).to(torch.bfloat16).requires_grad_(False)
+    model.save_pretrained(folder)
+    model.model.table._unsloth_bf16_table = True
+    return model, model.model.table.weight.detach().clone()
+
+
+@pytest.mark.parametrize("save", ["save_pretrained", "merged copy", "streamed merge"])
+def test_a_save_into_the_mapped_folder_takes_the_table_back(tmp_path, monkeypatch, save):
+    """Windows refuses to replace a mapped file. A save elsewhere keeps the mapping."""
+    import copy
+    import sys
+    from safetensors.torch import load_file
+    folder, other = tmp_path / "model", tmp_path / "other"
+    model, want = _saved_model_with_table(folder)
+    table, before = model.model.table, model.model.table.weight.data_ptr()
+    assert loader._map_cached_tables(model, str(folder), None) == 1
+    mapped = table.weight.data_ptr()
+    assert mapped != before and torch.equal(table.weight, want)
+    if sys.platform == "win32":  # what the save would run into
+        with pytest.raises(OSError):
+            open(folder / "model.safetensors", "wb")
+    model.save_pretrained(other)
+    assert table.weight.data_ptr() == mapped and table in ops._MAPPED_TABLES
+    if save == "save_pretrained":
+        model.save_pretrained(folder)
+    elif save == "merged copy":
+        copy.deepcopy(model).save_pretrained(folder)
+    else:
+        def stream(model, directory, *args, **kwargs):
+            assert table not in ops._MAPPED_TABLES
+            model.save_pretrained(directory)
+            return True
+        monkeypatch.setattr(loader, "_stream_merged_save", stream)
+        loader._save_merged(model, str(folder), "merged_16bit")
+    assert table.weight.data_ptr() != mapped and table not in ops._MAPPED_TABLES
+    assert torch.equal(table.weight, want) and not table.weight.requires_grad
+    assert torch.equal(load_file(folder / "model.safetensors")["model.table.weight"], want)
+    assert ops.release_mapped_tables(folder) == 0 and ops.release_mapped_tables(tmp_path / "missing") == 0
+
+
+def test_a_file_linked_into_the_folder_counts(tmp_path):
+    model, want = _saved_model_with_table(tmp_path / "real")
+    (tmp_path / "links").mkdir()
+    try:
+        (tmp_path / "links" / "model.safetensors").symlink_to(tmp_path / "real" / "model.safetensors")
+    except OSError:
+        pytest.skip(reason = "this Windows account may not create symbolic links")
+    assert loader._map_cached_tables(model, str(tmp_path / "links"), None) == 1
+    assert ops.release_mapped_tables(tmp_path / "links") == 1 and torch.equal(model.model.table.weight, want)
 
 
 def test_a_nested_model_refines_its_own_buffers():
@@ -208,3 +266,47 @@ def test_transformers_4_loads_in_fp32():
     import transformers
     config = type("Config", (), {"vocab_size_per_layer_input": 8, "hidden_size_per_layer_input": 4})()
     assert loader._has_per_layer_table("x", config = config) == (int(transformers.__version__.split(".")[0]) >= 5)
+
+
+@pytest.mark.parametrize("load_in_4bit", [True, False])
+@pytest.mark.parametrize("save", ["save_pretrained", "save_pretrained_merged"])
+def test_a_gemma_4_is_saved_over_the_folder_it_was_loaded_from(tmp_path, monkeypatch, save, load_in_4bit):
+    """The real load and saves; the table is mapped from the folder on Windows only."""
+    import sys
+    transformers = pytest.importorskip("transformers", minversion = "5.6")
+    pytest.importorskip("bitsandbytes")
+    from tokenizers import Tokenizer, models
+    from safetensors.torch import load_file
+    monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 1000)
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    folder = str(tmp_path / "model")
+    torch.manual_seed(0)
+    transformers.Gemma4ForCausalLM(transformers.Gemma4TextConfig(
+        vocab_size = 64, vocab_size_per_layer_input = 64, hidden_size = 128, hidden_size_per_layer_input = 24,
+        intermediate_size = 128, num_hidden_layers = 2, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 64,
+        num_kv_shared_layers = 0, layer_types = ["sliding_attention", "full_attention"], pad_token_id = 0,
+        bos_token_id = 2, eos_token_id = 1)).bfloat16().save_pretrained(folder)
+    vocab = {**{f"w{i}": i for i in range(62)}, "<unk>": 62, "</s>": 63}
+    transformers.PreTrainedTokenizerFast(tokenizer_object = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>")),
+                                         unk_token = "<unk>", eos_token = "</s>", pad_token = "</s>").save_pretrained(folder)
+    key = "model.embed_tokens_per_layer.weight"
+    want = load_file(f"{folder}/model.safetensors")[key].clone()
+    model, tokenizer = loader.FastCPUModel.from_pretrained(folder, max_seq_length = 32, dtype = torch.float32,
+                                                           load_in_4bit = load_in_4bit)
+    table = model.get_submodule(key.rpartition(".")[0])
+    assert table.weight.dtype == torch.bfloat16 and (table in ops._MAPPED_TABLES) == (sys.platform == "win32")
+    ids = torch.arange(3, 20).view(1, -1)
+    if save == "save_pretrained":
+        model.save_pretrained(folder)
+    else:
+        model = loader.FastCPUModel.get_peft_model(model, r = 4)
+        model.save_pretrained_merged(folder, tokenizer, save_method = "merged_16bit")
+    assert table not in ops._MAPPED_TABLES and torch.equal(table.weight, want)
+    assert torch.equal(load_file(f"{folder}/model.safetensors")[key], want)
+    with torch.no_grad():
+        before = model.eval()(input_ids = ids).logits
+        again = loader.FastCPUModel.from_pretrained(folder, max_seq_length = 32, dtype = torch.float32,
+                                                    load_in_4bit = load_in_4bit and save == "save_pretrained")[0]
+        torch.testing.assert_close(again.eval()(input_ids = ids).logits, before, rtol = 0.1, atol = 0.1)  # a 4-bit merge rounds to bf16
