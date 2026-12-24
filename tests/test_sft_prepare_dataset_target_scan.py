@@ -80,7 +80,6 @@ def test_rows_truncation_left_without_a_target_are_dropped(tmp_path, on_disk):
 
 @pytest.mark.parametrize("columns", [BOTH[:1], BOTH], ids = ["one", "both"])
 def test_the_result_keeps_one_fingerprint(columns):
-    # A new fingerprint per run would miss the datasets cache in every later map.
     dataset = _typed(_masks(500, 1), pa.list_(pa.int64()))
     first, second = (dataset_utils._drop_rows_without_target(dataset, columns) for _ in range(2))
     assert 0 < len(first) < len(dataset) and first._fingerprint == second._fingerprint

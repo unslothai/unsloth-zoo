@@ -3940,7 +3940,7 @@ pass
 
 
 def _drop_rows_without_target(dataset, mask_columns):
-    """Drop rows where no token has all of `mask_columns` set; returns `dataset` itself if none drop, since a no-op filter's indices mapping makes every later map gather row by row."""
+    """Drop rows with no token where all `mask_columns` are set; a map-style Dataset that loses no rows is returned as-is, since a no-op filter's indices mapping makes later maps gather row by row."""
     if _batched_columns(dataset):
         kept = dataset.with_format("arrow").filter(_rows_with_target, batched = True, input_columns = mask_columns)
         kept = kept.with_format(None, columns = dataset._format_columns, output_all_columns = dataset._output_all_columns)
