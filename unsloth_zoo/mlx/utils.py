@@ -2182,6 +2182,7 @@ _HEAD_TRANSFORM_KNOBS = {
     "logit_scale": ("args", "config"),          # Cohere: out * logit_scale
     "output_multiplier": ("attr", "args", "config"),  # Muse Glimmer: pre-softcap multiply
     "logits_scaling": ("attr", "args", "config"),  # Granite: out / logits_scaling
+    "logits_mup_width_multiplier": ("args", "config"),  # Inkling: divides the head's input
     "lm_head_multiplier": ("args", "config"),   # Falcon-H1 tied composite
     "dim_model_base": ("args", "config"),       # MiniCPM untied ratio divide
     "mup_width_multiplier": ("attr", "args", "config"),  # Phi3Small masked tail
@@ -2267,6 +2268,8 @@ def _aux_knob(tm, name):
 def _detect_head_transform(model, head_status):
     """Returns (scale, problem): a problem means fall back to eager, scale None is a no-op."""
     tm = _get_output_transform_owner(model)
+    if getattr(tm, "multimax", None) is not None:
+        return None, "MultiMax (ERNIE 5.5) reshapes logits after the output head, which fused CCE cannot reproduce"
     present = {}
     for name, sites in _HEAD_TRANSFORM_KNOBS.items():
         value, conflict = _knob_value(tm, name, sites)
@@ -2299,7 +2302,7 @@ def _detect_head_transform(model, head_status):
                           "supported range)")
         return scale, None
     # The remaining knobs are ratios num/den mirrored from their forwards.
-    if knob == "logits_scaling":
+    if knob in ("logits_scaling", "logits_mup_width_multiplier"):
         num, problem = 1.0, None
         den, p2 = _validated_knob(raw, knob)
     elif knob == "lm_head_multiplier":
