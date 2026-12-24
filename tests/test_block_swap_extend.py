@@ -108,7 +108,8 @@ def test_a_grown_swap_trains_like_one_built_that_size(device, depth, wide):
     assert [b.host_buf[device].data_ptr() for li, b in zip(swap.indices, swap.blocks) if li in (3, 7)] == host
     for _ in range(2):
         assert _same(want, _step(layers, device))
-    assert _same(state.values(), layers.state_dict().values())
+    # A swapped layer's entries come from its host copy, so on a card they are CPU tensors.
+    assert _same([v.cpu() for v in state.values()], [v.cpu() for v in layers.state_dict().values()])
     fresh_layers = _layers(device, wide)
     fresh = BlockSwap(fresh_layers, [0, 1, 3, 5, 7], prefetch_depth = depth, device = device)
     assert swap.pool_bytes() == fresh.pool_bytes() and swap.ram_bytes() == fresh.ram_bytes()
