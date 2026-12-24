@@ -2094,7 +2094,7 @@ class BlockSwap:
         self.layer_device = next(iter(homes)) if len(homes) == 1 else None
         for layer, b in zip(swapped, self.blocks):
             for name, p in layer.named_parameters():
-                if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(p) in shared):
+                if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(_held(p)) in shared):
                     p.data = p.data.to(self.device)
             # The block's home, not self.device: _move sends a block on another card its inputs there.
             _place_buffers(layer, torch.device(b.home) if b.home is not None else self.device)
@@ -3175,18 +3175,17 @@ class BlockSwap:
         if not where:
             return
         for module, name, k in where:
-            cur = module._parameters.get(name)
+            whole = module._parameters.get(name)
             old = b.params[k]
-            if cur is not None and cur is not old:
-                cur = _held(cur)
+            cur = whole if whole is None or whole is old else _held(whole)
             if cur is None or cur is old:
                 continue
             shape, dt = torch.Size(b.sig[k][0]), b.sig[k][1]
             li = self.indices[self.blocks.index(b)] if b in self.blocks else "?"
-            if cur.requires_grad or cur.shape != shape or cur.dtype != dt or cur.device.type == "meta":
+            if whole.requires_grad or cur.shape != shape or cur.dtype != dt or cur.device.type == "meta":
                 raise ValueError(
                     f"Unsloth: offload_layers swaps {name} of layer {li} to host memory, but it was replaced "
-                    f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
+                    f"by a {'trainable ' if whole.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
                     f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
                     "shape and dtype, or turn offload_layers off for this model.")
             # A raw layer on its card (promote_host_to_vram) takes the value like a host RAM one; a reversible disk
@@ -3214,8 +3213,8 @@ class BlockSwap:
                 elif not b.resident:
                     cur.data = b.empties[k]
             for m, n, j in where:
-                if j == k and m._parameters.get(n) is old:
-                    m._parameters[n] = cur
+                if j == k and _held(m._parameters.get(n)) is old:
+                    m._parameters[n] = whole
             del b.index[id(old)]
             b.index[id(cur)] = k
             b.params[k] = cur
@@ -3708,7 +3707,7 @@ class BlockSwap:
             def host_value(p, idx, packed):
                 nonlocal host
                 if use_placeholders and deferred is not None:
-                    stand_in = torch.empty(b.sig[idx][0], dtype = p.dtype, device = "meta")
+                    stand_in = torch.empty(b.sig[idx][0] if _held(p) is p else p.shape, dtype = p.dtype, device = "meta")
                     deferred[id(stand_in)] = (stand_in, b, p, packed)
                     return stand_in
                 if use_placeholders:
@@ -3722,7 +3721,7 @@ class BlockSwap:
                         return _as_held(p, _own_storage(host[idx]))
                     value = own.get(idx)
                     if value is None:
-                        value = own[idx] = _as_held(p, _packed_value(p, _own_storage(host[idx])))
+                        value = own[idx] = _as_held(p, _packed_value(_held(p), _own_storage(host[idx])))
                     return value
 
             for name, p in module.named_parameters(remove_duplicate = False):
@@ -3741,7 +3740,7 @@ class BlockSwap:
                 if not key.startswith(prefix) or not isinstance(v, torch.Tensor) or v.is_meta:
                     continue
                 for data, p, idx in renamed:
-                    if v.is_set_to(data):
+                    if _held(v).is_set_to(data):
                         state_dict[key] = host_value(p, idx, type(v) is type(p))
                         break
         return hook
@@ -3762,8 +3761,17 @@ class BlockSwap:
                 value = state_dict[key]
                 if not isinstance(value, torch.Tensor):
                     continue
-                value, whole, p = _held(value), p, _held(p)
+                whole, p = p, _held(p)
                 shape = torch.Size(b.sig[idx][0])
+                if p is not whole and _held(value) is not value:
+                    if value.shape != whole.shape:
+                        error_msgs.append(f"size mismatch for {key}: copying a param with shape {value.shape} from "
+                                          f"checkpoint, the shape in current model is {whole.shape}.")
+                        state_dict[key] = whole
+                        continue
+                    if value.placements != whole.placements:
+                        value = value.redistribute(placements = whole.placements)
+                value = _held(value)
                 # A packed stack's scales live on p, not in the host copy: checked here, set once the bytes are.
                 bad, companions = _companion_load(p, value, key) if value.shape == shape else (None, None)
                 if bad is not None:

@@ -93,3 +93,70 @@ def test_swapped_blocks_are_found_by_the_dtensor(layer):
         assert mod._swapped_blocks_of([layer.weight]) == [(sw, b)]
     finally:
         mod._LIVE_SWAPS.discard(sw)
+
+
+def test_a_replaced_dtensor_reaches_every_alias_and_a_trainable_one_is_refused(layer):
+    from torch.distributed.tensor import DTensor
+
+    layer.tied = torch.nn.Linear(3, 2, bias = False)
+    layer.tied.weight = layer.weight
+    sw, b = _swap(layer)
+    spec = layer.weight._spec
+    new = torch.nn.Parameter(DTensor(torch.full((2, 3), 7.0), spec, requires_grad = False), requires_grad = False)
+    layer.weight = new
+    sw._rekey(b)
+    assert layer.tied.weight is new and torch.equal(b.host[0], torch.full((2, 3), 7.0))
+    sw._rekey(b)
+    layer.weight = torch.nn.Parameter(DTensor(torch.ones(2, 3), spec, requires_grad = False))
+    with pytest.raises(ValueError, match = "trainable"):
+        sw._rekey(b)
+
+
+def test_a_dtensor_saved_under_another_key_gets_the_host_copy(layer):
+    sw, b = _swap(layer)
+    state = {"renamed": layer.weight.data}
+    sw._state_dict(0)(layer, state, "", {})
+    assert torch.equal(state["renamed"].full_tensor(), torch.arange(6.0).view(2, 3))
+
+
+def test_a_deferred_stand_in_has_the_whole_shape(layer):
+    from torch.distributed.tensor import DTensor, Shard
+
+    whole = DTensor(
+        layer.weight._local_tensor,
+        type(layer.weight._spec)(layer.weight._spec.mesh, (Shard(0),), tensor_meta = type(
+            layer.weight._spec.tensor_meta)(torch.Size([4, 3]), (3, 1), torch.float32)),
+        requires_grad = False)
+    layer.weight = torch.nn.Parameter(whole, requires_grad = False)
+    sw, b = _swap(layer)
+    b.disk = object()
+    try:
+        with mod.deferred_swapped_state_dict():
+            assert layer.state_dict()["weight"].shape == (4, 3)
+    finally:
+        b.disk = None
+
+
+def _load_with_other_placements(rank, store):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+
+    dist.init_process_group("gloo", init_method = f"file://{store}", rank = rank, world_size = 2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        layer = torch.nn.Linear(4, 4, bias = False)
+        layer.weight = torch.nn.Parameter(distribute_tensor(torch.zeros(4, 4), mesh, [Shard(0)]), requires_grad = False)
+        sw, b = _swap(layer)
+        for k, placement in enumerate((Replicate(), Shard(1), Shard(0))):
+            value = torch.arange(16.0).view(4, 4) + k
+            layer.load_state_dict({"weight": distribute_tensor(value, mesh, [placement])})
+            assert torch.equal(b.host[0], value.chunk(2)[rank])
+        with pytest.raises(RuntimeError, match = "size mismatch"):
+            layer.load_state_dict({"weight": distribute_tensor(torch.zeros(3, 4), mesh, [Shard(0)])})
+    finally:
+        dist.destroy_process_group()
+
+
+def test_a_checkpoint_with_other_placements_is_redistributed(tmp_path):
+    torch.multiprocessing.spawn(_load_with_other_placements, args = (str(tmp_path / "store"),), nprocs = 2)
