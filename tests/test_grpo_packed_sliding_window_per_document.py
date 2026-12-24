@@ -81,6 +81,7 @@ def test_reference_rows_run_through_unsloths_uncompiled_forward(monkeypatch):
     model = lambda **inputs: calls.append(("plain", inputs)) or "plain"
     monkeypatch.delitem(sys.modules, "unsloth.utils.packing", raising = False)
     assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "plain"
+    assert rr.grpo_first_packed_batch_diff(model, None, None, None) is None  # `rows` is never called
     packing = SimpleNamespace(packing_reference_forward = lambda model, **inputs: calls.append(("once", inputs)) or "once")
     monkeypatch.setitem(sys.modules, "unsloth.utils.packing", packing)
     assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "once"

@@ -4898,9 +4898,9 @@ pass
 
 def grpo_first_packed_batch_diff(model, rows, targets, row_logps):
     """Largest log-prob difference of an uncompiled packed forward against the rows alone; None without Unsloth or
-    where it cannot run."""
+    where it cannot run. `rows` is a callable: without Unsloth no row is read."""
     diff = getattr(sys.modules.get("unsloth.utils.packing"), "first_packed_batch_diff", None)
-    return None if diff is None else diff(model, rows, targets, row_logps)
+    return None if diff is None else diff(model, rows(), targets, row_logps)
 pass
 
 
@@ -6117,7 +6117,7 @@ def grpo_accumulated_loss(
                     lo, hi = max(_pack_bins, key = lambda b: sum(1 for c in _pack_ccount_cpu[b[0]:b[1]] if c > 0))
                     with torch.no_grad(), autocaster:
                         diff = grpo_first_packed_batch_diff(
-                            unwrapped_model, [input_ids[i][_pack_keep[i]] for i in range(lo, hi)],
+                            unwrapped_model, lambda: [input_ids[i][_pack_keep[i]] for i in range(lo, hi)],
                             _pack_ntgt_cpu[lo:hi], _pack_row_logps,
                         )
                     if diff is None or diff < 7e-1:
