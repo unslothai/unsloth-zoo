@@ -1435,11 +1435,22 @@ class FastCPUModel:
         adapter_name = adapter_revision = None
         hub_kwargs = {k: kwargs[k] for k in ("cache_dir", "local_files_only") if k in kwargs}
         adapter_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
+        # One Hub round trip per repo, not one per file and config read below. Pins hold for their own repo only, so
+        # asked_revision (what the caller or the adapter named) goes with every other one.
+        pins, asked_revision = {}, revision
+
+        def pinned(repo, asked):
+            if (repo, asked) not in pins:
+                pins[repo, asked] = _pin_revision(repo, asked, token, **hub_kwargs)
+            return pins[repo, asked]
+
+        revision = pinned(model_name, asked_revision)
         base = _adapter_base_model(model_name, token, revision, **adapter_kwargs)
         if base is not None:
             # The caller's revision names the adapter repo's branch; the base keeps the one the adapter recorded.
-            adapter_name, adapter_revision = model_name, revision
-            model_name, revision = base
+            adapter_name, adapter_revision, adapter_asked = model_name, revision, asked_revision
+            model_name, asked_revision = base
+            revision = pinned(model_name, asked_revision)
             # A subfolder locates the adapter inside its repo, not the base model.
             kwargs.pop("subfolder", None)
             _print(f"{adapter_name} is a LoRA adapter; loading its base {model_name} first.")
@@ -1511,6 +1522,7 @@ class FastCPUModel:
             base = _PREQUANTIZED_SUFFIX.sub("", model_name)
             _print(f"{model_name} is pre-quantized; loading {base} for 16-bit training.")
             model_name = base
+            revision = pinned(model_name, asked_revision)
         # Studio's progress / stall-watchdog callback, never a model kwarg; adapter before base, as on GPU.
         on_model_resolved = kwargs.pop("on_model_resolved", None)
         if on_model_resolved is not None:
@@ -1682,9 +1694,10 @@ class FastCPUModel:
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
                 own_kwargs = {**own_kwargs, **adapter_kwargs, "revision": adapter_revision}
-            elif adapter_name is not None and tokenizer_name != model_name:
+            elif tokenizer_name != model_name:
                 # A separate tokenizer repo: the caller's revision, not the one the adapter recorded for its base.
-                own_kwargs = {**own_kwargs, "revision": adapter_revision}
+                own_kwargs = {**own_kwargs, "revision": pinned(
+                    tokenizer_name, asked_revision if adapter_name is None else adapter_asked)}
             tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
@@ -1698,9 +1711,12 @@ class FastCPUModel:
             tokenizer = AutoTokenizer.from_pretrained(model_name, **own_kwargs)
         # Transformers drops these, and the export looks tokenizer.model up again.
         source_keys = ("revision", "cache_dir", "subfolder", "local_files_only")
-        tokenizer._unsloth_tokenizer_source_kwargs = {k: own_kwargs[k] for k in source_keys if k in own_kwargs}
-        model._unsloth_tokenizer_base_source = (
-            model_name, {k: tokenizer_kwargs[k] for k in source_keys if k in tokenizer_kwargs})
+        # Both keep the revision as it was asked for, not this load's pin.
+        asked = {id(pin): name for (_, name), pin in pins.items()}
+        tokenizer._unsloth_tokenizer_source_kwargs, base_source = (
+            {k: asked.get(id(source[k]), source[k]) if k == "revision" else source[k] for k in source_keys if k in source}
+            for source in (own_kwargs, tokenizer_kwargs))
+        model._unsloth_tokenizer_base_source = (model_name, base_source)
         # A saved pad past the base vocab gets its row from the resize below, so repair after it.
         if adapter_name is None and resize_model_vocab is None:
             _fix_cpu_pad_token(model, tokenizer)
@@ -3027,6 +3043,20 @@ def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder
             return f.get_tensor(key)
     except Exception:
         return None
+
+
+def _pin_revision(model_name, revision, token, cache_dir = None, local_files_only = False):
+    """`revision` with its current commit attached (it still reads as the name asked for), so cached files, and files
+    known to be missing, need no Hub call. Unchanged offline, for local folders, on any failure (the load then reports
+    it) and on a transformers without resolve_revision."""
+    try:
+        from huggingface_hub import constants
+        from transformers.utils.hub import resolve_revision
+        if local_files_only or constants.HF_HUB_OFFLINE or os.path.exists(model_name):
+            return revision
+        return resolve_revision(model_name, revision, token = token, cache_dir = cache_dir)
+    except Exception:
+        return revision
 
 
 def _adapter_base_model(model_name, token, revision, **hub_kwargs):
