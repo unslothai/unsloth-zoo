@@ -83,6 +83,11 @@ def _cpu_4bit(monkeypatch):
     patch_bnb_cpu_dequant_4bit()  # bitsandbytes <= 0.50.2 decodes rows of 32 wrong, also in the reference below
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tokenizer())
+    try:
+        import peft.tuners.lora.torchao as peft_torchao
+        monkeypatch.setattr(peft_torchao, "is_torchao_available", lambda: False)  # an old PEFT cannot import a new torchao
+    except (ImportError, AttributeError):
+        pass
 
 
 def _config(layout):
@@ -149,6 +154,12 @@ def _write(layout, folder):
                 else:
                     source[key + "down_proj.weight"] = decoded[e].clone()
     save_file({k: v.float() for k, v in source.items()}, dense + "/model.safetensors", metadata = {"format": "pt"})
+    with open(dense + "/config.json") as f:
+        fields = json.load(f)
+    # The dtype it is stored in: a CPU without bfloat16 matmuls would round a bfloat16 checkpoint's frozen weights.
+    fields.update({k: "float32" for k in ("dtype", "torch_dtype") if k in fields})
+    with open(dense + "/config.json", "w") as f:
+        json.dump(fields, f)
     config.save_pretrained(packed)
     save_file(out, packed + "/model.safetensors", metadata = {"format": "pt"})
     with open(packed + "/config.json") as f:
