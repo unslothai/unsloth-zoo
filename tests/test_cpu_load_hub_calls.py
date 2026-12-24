@@ -70,7 +70,6 @@ def test_the_commit_is_looked_up_once(hub, revision):
     # transformers itself may ask once more while it builds the tokenizer.
     lookups = [path for path in hub[1] if path in ("/api/models/org/tiny", "/api/models/org/tiny/revision/main")]
     assert len(lookups) <= 2, hub[1]
-    # Read again at export: what the caller asked for, not the pin.
     assert type(tokenizer._unsloth_tokenizer_source_kwargs["revision"]) is type(revision)
     assert model._unsloth_tokenizer_base_source[1]["revision"] == revision
 

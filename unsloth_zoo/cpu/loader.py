@@ -1519,7 +1519,6 @@ class FastCPUModel:
             return pins[repo, asked]
 
         revision = pinned(model_name, asked_revision)
-        # The Hub already said no: only a cached adapter can still be found.
         base = _adapter_base_model(model_name, token, revision, **(
             {**adapter_kwargs, "local_files_only": True} if model_name in not_on_hub else adapter_kwargs))
         if base is not None:
@@ -3169,7 +3168,6 @@ def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder
 
 
 def _pin_revision(model_name, revision, token, cache_dir = None, local_files_only = False):
-    """Pin revision to the Hub's current commit; LookupError if the Hub lacks the repo or revision, else revision unchanged."""
     try:
         from huggingface_hub import constants
         from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
