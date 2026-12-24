@@ -50,7 +50,7 @@ from unsloth_zoo.quantization_skip_names import (
 )
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
-    patch_cpu_router_aux_ga,
+    patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
     store_frozen_linears_in_bf16,
 )
 
@@ -1624,6 +1624,7 @@ class FastCPUModel:
 
         # As on GPU: a name in the skip list ("router") also keeps what is below that module in 16-bit.
         patch_should_convert_module()
+        patch_weight_converter_kwargs()
         quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         head_config_built = False
@@ -2162,6 +2163,7 @@ class FastCPUModel:
             target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern,
                                                 allow_empty = bool(kwargs.get("target_parameters")))
             layers_to_transform = layers_pattern = None
+        layers_pattern = _outer_layers_pattern(model, layers_to_transform, layers_pattern)
         # FastModel.get_peft_model(task_type = ...) is the caller's, as on GPU; omitted or None picks it from the model.
         task = kwargs.pop("task_type", None) or ("SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM")
         config = LoraConfig(
@@ -2386,6 +2388,23 @@ def _total_transformer_layers(model):
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 return value
     return None
+
+
+def _outer_layers_pattern(model, layers_to_transform, layers_pattern = None):
+    """PEFT < 0.20 reads a name's last number as the layer, so name the outer stack ("layers") as the pattern."""
+    if not layers_to_transform or layers_pattern:
+        return layers_pattern
+    from peft import LoraConfig
+    from peft.tuners.tuners_utils import check_target_module_exists
+
+    probe = LoraConfig(target_modules = ["proj"], layers_to_transform = [1])
+    if check_target_module_exists(probe, "model.layers.1.experts.0.proj"):
+        return layers_pattern
+    names = [name.split(".") for name, _ in model.named_modules()]
+    numbered = [(name, [i for i in range(2, len(name) - 1) if name[i].isdigit()]) for name in names]
+    if not any(len(at) > 1 for _, at in numbered):
+        return layers_pattern
+    return sorted({name[at[0] - 1] for name, at in numbered if at})
 
 
 def _cpu_layer_targets(model, targets, layers, pattern, allow_empty = False):
