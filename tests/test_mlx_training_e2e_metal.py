@@ -2058,7 +2058,7 @@ def test_layer_ordered_update_frees_gradients_during_backward():
     for (name, left), (_, right) in zip(*results):
         assert mx.array_equal(left, right).item(), name
     layer_grads = 16 * 2048 * 2048 * 2
-    # Measured on M1: full ordering saves 256-272 MiB, half the layers 104 MiB; the 1.5-layer bar sits between.
+    # Limit 192 MiB. Measured on M1: 272 saved, rarely 256 (likely one layer freed late); only half the layers in order: 104.
     assert peaks[1] <= peaks[0] - 1.5 * layer_grads
 
 
