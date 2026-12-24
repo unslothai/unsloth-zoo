@@ -19,7 +19,6 @@ patches it on CUDA (unsloth_zoo.rl_replacements.grpo_compute_loss)."""
 
 import copy
 import hashlib
-import json
 import math
 import os
 import sys
@@ -833,55 +832,23 @@ def _npr_settings():
 
 
 def _npr_row_key(row):
-    """CUDA's row identity: the prompt without media, the other scalar and structured columns, the media hashes."""
-    if not isinstance(row, Mapping):
-        return hashlib.sha1(repr(row).encode("utf-8", "surrogatepass")).hexdigest()
-    media = []
-
-    def visit(value):
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                visit(item)
-        elif isinstance(value, Mapping):
-            for item in value.values():
-                visit(item)
-        elif _npr_is_media(value):
-            if hasattr(value, "detach"):
-                value = value.detach().cpu()
-                value = (value.double() if value.is_floating_point() else value).numpy()  # numpy has no bfloat16
-            digest = hashlib.sha1(value.tobytes())
-            digest.update(repr((getattr(value, "mode", None), getattr(value, "size", None),
-                                getattr(value, "shape", None))).encode())
-            media.append((name, digest.hexdigest()))
-
-    scalars = []
-    for name in sorted(row):
-        value = row[name]
-        if name != "prompt" and isinstance(value, (str, int, float, bool)):
-            scalars.append((name, value))
-        elif name not in ("prompt", "image", "images") and isinstance(value, (Mapping, list, tuple)):
-            try:
-                scalars.append((name, "json", json.dumps(value, sort_keys=True, separators=(",", ":"))))
-            except (TypeError, ValueError):
-                pass  # an opaque object has no stable text
-        visit(value)
-    text = repr((_npr_text(row.get("prompt")), scalars, media))
-    return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
+    """A row's identity across epochs and runs: every column, with images and tensors by content."""
+    return hashlib.sha1(repr(_npr_content(row)).encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _npr_is_media(value):
-    # A torch tensor has no tobytes; torch-formatted datasets hold numbers as tensors too.
-    return hasattr(value, "detach") or hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape"))
-
-
-def _npr_text(value):
+def _npr_content(value):
     if isinstance(value, (list, tuple)):
-        return [_npr_text(item) for item in value]
+        return [_npr_content(item) for item in value]
     if isinstance(value, Mapping):
-        return {name: _npr_text(item) for name, item in sorted(value.items())}
-    if _npr_is_media(value):
-        return "<media>"
-    return value
+        return {name: _npr_content(value[name]) for name in sorted(value, key=str)}
+    if hasattr(value, "detach"):
+        value = value.detach().cpu()
+        value = (value.double() if value.is_floating_point() else value).numpy()  # numpy has no bfloat16
+    if hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
+        return (hashlib.sha1(value.tobytes()).hexdigest(),
+                *(getattr(value, name, None) for name in ("mode", "size", "shape")))
+    # The default repr holds an address, which changes at every read.
+    return type(value).__name__ if type(value).__repr__ is object.__repr__ else value
 
 
 class _RepeatSamplerOrder:

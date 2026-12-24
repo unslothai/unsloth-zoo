@@ -4710,6 +4710,8 @@ def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
     assert len({_npr_row_key({"prompt": "q", "answer": a, "low": b, "high": c}) for a, b, c in (
         (one, one, two), (two, one, two), (one, two, one))}) == 3  # which column holds which number counts
     assert _npr_row_key({"prompt": "q", "images": [one, two]}) != _npr_row_key({"prompt": "q", "images": [two, one]})
+    rubric = lambda answer, held: _npr_row_key({"prompt": "q", "rubric": {"value": held, "answer": answer}})  # noqa: E731
+    assert rubric("yes", one) != rubric("no", one) and rubric("yes", object()) == rubric("yes", object())
 
 
 def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
