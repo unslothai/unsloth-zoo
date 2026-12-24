@@ -554,7 +554,7 @@ def _checkpoint_quant_config(model_name, config = None, **kwargs):
     return _quant_config_of(config_dict) if isinstance(config_dict, dict) else None
 
 
-def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None, **hub_kwargs):
+def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None, variant = None, **hub_kwargs):
     from safetensors import safe_open
     from transformers.utils import cached_file
 
@@ -562,12 +562,13 @@ def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None
         return cached_file(model_name, filename, subfolder = subfolder or "", token = token, revision = revision,
                            _raise_exceptions_for_missing_entries = False, **hub_kwargs)
 
+    suffix = f".{variant}" if variant else ""
     try:
-        index = resolve("model.safetensors.index.json")
+        index = resolve(f"model.safetensors.index{suffix}.json")
         if index:
             with open(index) as f:
                 return list(json.load(f)["weight_map"])
-        with safe_open(resolve("model.safetensors"), framework = "pt") as f:
+        with safe_open(resolve(f"model{suffix}.safetensors"), framework = "pt") as f:
             return list(f.keys())
     except Exception:
         return []
@@ -576,7 +577,7 @@ def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None
 _BNB_STATE_KEY = re.compile(r"(.+)\.(?:weight\.quant_state\.bitsandbytes__\w+|SCB)$")
 
 
-def _keeps_transformers_matching(model_name, config, token, revision, probe_kwargs):
+def _keeps_transformers_matching(model_name, config, token, revision, probe_kwargs, variant = None):
     """A quantized checkpoint is rebuilt with the matching it was saved with. CPU saves made before
     patch_should_convert_module hold routers and vision towers in 4-bit."""
     quant = _checkpoint_quant_config(model_name, config = config, token = token, revision = revision, **probe_kwargs)
@@ -587,7 +588,7 @@ def _keeps_transformers_matching(model_name, config, token, revision, probe_kwar
     skips = quant.get("llm_int8_skip_modules")
     if not skips:
         return False
-    keys = _checkpoint_keys(model_name, token = token, revision = revision, **probe_kwargs)
+    keys = _checkpoint_keys(model_name, token = token, revision = revision, variant = variant, **probe_kwargs)
     return stored_with_transformers_matching([m[1] for m in map(_BNB_STATE_KEY.match, keys) if m], skips)
 
 
@@ -1679,7 +1680,7 @@ class FastCPUModel:
         )
         decoded_weights = decode_modelopt_weights() if modelopt is not None else contextlib.nullcontext()
         own_matching = transformers_skip_matching(_keeps_transformers_matching(
-            model_name, kwargs.get("config"), token, revision, probe_kwargs))
+            model_name, kwargs.get("config"), token, revision, probe_kwargs, kwargs.get("variant")))
         with warnings.catch_warnings(), decoded_weights, own_matching:
             warnings.simplefilter("ignore")
             model = None

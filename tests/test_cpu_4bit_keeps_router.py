@@ -78,8 +78,9 @@ def _routers(model):
     return {name: type(module).__name__ for name, module in model.named_modules() if name.endswith(".router.proj")}
 
 
+@pytest.mark.parametrize("variant", [{}, {"variant": "nf4"}])
 @pytest.mark.parametrize("sharded", [False, True])
-def test_checkpoint_saved_with_a_4_bit_router_still_loads(tmp_path, monkeypatch, plain_transformers, sharded):
+def test_checkpoint_saved_with_a_4_bit_router_still_loads(tmp_path, monkeypatch, plain_transformers, sharded, variant):
     from unsloth_zoo.cpu import loader
 
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
@@ -88,8 +89,8 @@ def test_checkpoint_saved_with_a_4_bit_router_still_loads(tmp_path, monkeypatch,
     source, saved, again = (str(tmp_path / name) for name in ("source", "saved", "again"))
     transformers.AutoModelForCausalLM.from_config(_gemma4()).to(torch.bfloat16).save_pretrained(source)
 
-    def load(path):
-        model = FastCPUModel.from_pretrained(path, load_in_4bit = True, max_seq_length = 32)
+    def load(path, **kwargs):
+        model = FastCPUModel.from_pretrained(path, load_in_4bit = True, max_seq_length = 32, **kwargs)
         return model[0] if isinstance(model, tuple) else model
 
     ids = torch.arange(12)[None]
@@ -98,8 +99,8 @@ def test_checkpoint_saved_with_a_4_bit_router_still_loads(tmp_path, monkeypatch,
         old = load(source)
     if set(_routers(old).values()) != {"Linear4bit"}:
         pytest.skip("transformers 4.x never quantized the router")
-    old.save_pretrained(saved, **({"max_shard_size": "20KB"} if sharded else {}))
-    model = load(saved)
+    old.save_pretrained(saved, **({"max_shard_size": "20KB"} if sharded else {}), **variant)
+    model = load(saved, **variant)
     assert set(_routers(model).values()) == {"Linear4bit"}
     with torch.no_grad():
         assert torch.equal(model(input_ids = ids).logits, old(input_ids = ids).logits)
