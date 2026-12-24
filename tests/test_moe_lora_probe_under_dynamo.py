@@ -59,24 +59,21 @@ def test_probe_gives_a_verdict_when_dynamo_compiles_its_frame(restore_param_wrap
     assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj") is expected
 
 
-
 def _records(experts, attr):
     return {name: dict(entry) if isinstance(entry, dict) else entry for name, entry in experts.__dict__.get(attr, {}).items()}
 
 
 @pytest.mark.parametrize("experts_cls, expected", [(_StashIgnoringExperts, False), (_StashReadingExperts, True)])
 def test_records_made_before_the_trace_stay_as_they_are(restore_param_wrapper, experts_cls, expected):
-    # A record that first appears, or changes, inside a compiled call costs the layer a second graph.
     assert MU.patch_param_wrapper_for_moe()
     model = _build(experts_cls)
     _, experts = _wrapper_and_experts(model)
     assert MU.prepare_moe_lora_records(model) >= 1
-    keys = set(experts.__dict__)
     compiled = _records(experts, MU._MOE_LORA_COMPILED_VERDICT_ATTR)
     assert compiled["gate_up_proj"][1] is expected
-    assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj") is None   # nothing measured yet
+    assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj") is None
     x = _inputs()
-    plain = model(x).detach()                      # an eager call measures: only its own record is new
+    plain = model(x).detach()
     assert _records(experts, MU._MOE_LORA_COMPILED_VERDICT_ATTR) == compiled
     assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj") is expected
     graphs = []
@@ -99,7 +96,6 @@ def test_records_made_before_the_trace_stay_as_they_are(restore_param_wrapper, e
     assert count and len(graphs) == count
     torch.testing.assert_close(first, plain)
     torch.testing.assert_close(second, plain)
-    assert keys
 
 
 def test_a_measured_answer_replaces_the_one_read_from_the_code(restore_param_wrapper, monkeypatch):
@@ -114,3 +110,17 @@ def test_a_measured_answer_replaces_the_one_read_from_the_code(restore_param_wra
     assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj", compiled) is False
     model(_inputs())
     assert MU.moe_lora_forward_applies_stash(experts, "gate_up_proj", compiled) is True
+
+
+def test_a_compiled_call_follows_the_record_made_before_the_trace(restore_param_wrapper):
+    assert MU.patch_param_wrapper_for_moe()
+    model = _build(_StashIgnoringExperts)
+    x = _inputs()
+    plain = model(x).detach()
+    MU.prepare_moe_lora_records(model)
+    _, experts = _wrapper_and_experts(model)
+    # A wrong measured record: following it would drop the expert LoRA from the output.
+    MU._record_moe_lora_forward_verdict(experts, "gate_up_proj", True)
+    assert not torch.allclose(model(x), plain)
+    torch._dynamo.reset()
+    torch.testing.assert_close(torch.compile(model, backend = "eager")(x).detach(), plain)

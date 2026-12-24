@@ -5217,9 +5217,8 @@ def _record_moe_lora_forward_verdict(
 
 
 def prepare_moe_lora_records(model) -> int:
-    """Create the expert LoRA records of every ParamWrapper in `model` before its layers are compiled, and return how
-    many were prepared. A record that first appears inside a traced call makes the graph of that call true only once: the
-    next call would need a second graph."""
+    """Create every ParamWrapper's expert LoRA records before its layers are compiled (one first created inside a traced
+    call costs a second graph); returns how many were prepared."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
     prepared = 0
@@ -5756,8 +5755,7 @@ def _patched_param_wrapper_forward(
         # per experts module and parameter, before the call that counts, so the call that
         # counts always runs exactly one experts forward on the path the verdict names.
         compiling = torch.compiler.is_compiling()
-        # Compiled calls read the record prepare_moe_lora_records made before the trace. The measured one first appears
-        # at an eager call (generate) and would cost every layer a second graph; where it differs it is copied over.
+        # The measured record first appears at an eager call (generate): reading it here would trace every layer again.
         applies_stash = (
             moe_lora_forward_applies_stash(experts_module, param_name, _MOE_LORA_COMPILED_VERDICT_ATTR)
             if compiling else None
