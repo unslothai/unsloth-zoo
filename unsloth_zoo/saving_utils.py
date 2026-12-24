@@ -1523,6 +1523,7 @@ def _merge_and_overwrite_lora(
             filename_original if source_path is None else source_path, framework = "pt", device = "cpu",
             **pread_backend_kwargs(),
         ) as file:
+            if source_path is not None: file = _SinglePassShardReader(file, mm)
             safetensor_keys = list(file.keys())
             safetensor_keys_seen.update(safetensor_keys)
             bias_overrides = _get_bias_overrides(biases, safetensor_keys, model_class_name)
@@ -2497,6 +2498,9 @@ def _fused_stack_key(prefix, name, keys):
 def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, converted_lora_weights, moe_num_experts, output_dtype, counted_lora_modules, processed_mxfp4_keys, weight_block_size = None, use_dequant_base = False):
     count = 0
     debug_logged = 0
+    # File order, so a shard streamed from its source is written once; merges of one tensor keep their order.
+    def _file_offset(key):
+        return header_metadata[key]["data_offsets"][0] if key in header_metadata else -1
     file_path = getattr(file, "path", None)
     if UNSLOTH_ENABLE_LOGGING:
         try:
@@ -2557,7 +2561,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 continue
             _perexpert.setdefault(_fused_key, {})[int(_m.group(3))] = (_lk, _ls)
 
-        for _fused_key, _experts in _perexpert.items():
+        for _fused_key, _experts in sorted(_perexpert.items(), key = lambda item: _file_offset(item[0])):
             if _fused_key in processed_mxfp4_keys:
                 continue
             # header only: a pread handle would read a skipped stack in full
@@ -2614,6 +2618,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 ):
                     _moe_lora_to_shard_prefix[lora_key] = remapped
 
+    _expert_loras = []
     for lora_key, lora_stats in converted_lora_weights.items():
         shard_prefix = _moe_lora_to_shard_prefix.get(lora_key)
         if shard_prefix is None:
@@ -2627,6 +2632,13 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             is_gate = False
         else:
             is_gate = lora_key.endswith(".base_layer")
+        _expert_loras.append((lora_key, lora_stats, shard_prefix, is_gate))
+    if is_gpt_oss_format:
+        _expert_loras.sort(key = lambda lora: _file_offset(
+            _fused_stack_key(lora[2], "gate_up_proj" if lora[3] else "down_proj", header_metadata)))
+
+    _expert_merges = []
+    for lora_key, lora_stats, shard_prefix, is_gate in _expert_loras:
         prefix = shard_prefix
 
         # Handle GPT-OSS fused 3D tensor format
@@ -2743,42 +2755,29 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     pass
             continue
 
-        module_updated = False
-        already_counted = lora_key in counted_lora_modules
         if UNSLOTH_ENABLE_LOGGING and debug_logged < 8:
             try:
                 logger.info(f"[merge_debug] Merging {lora_key} is_gate={is_gate} num_experts={num_experts} A={tuple(lora_stats.lora_A.shape) if getattr(lora_stats,'lora_A',None) is not None else None} B={tuple(lora_stats.lora_B.shape) if getattr(lora_stats,'lora_B',None) is not None else None}")
                 debug_logged += 1
             except Exception:
                 pass
+        roles = (
+            ("gate", gate_name, _merge_moe_gate_expert), ("up", up_name, _merge_moe_up_expert),
+        ) if is_gate else (("down", down_name, _merge_moe_down_proj_expert),)
         for expert_idx in range(num_experts):
-            if is_gate:
-                gate_key = f"{prefix}.{expert_idx}.{gate_name}.weight"
-                up_key   = f"{prefix}.{expert_idx}.{up_name}.weight"
-                if _merge_moe_expert_quant_aware(
-                    "gate", gate_key, file, header_metadata, lora_stats,
-                    expert_idx, num_experts, output_dtype, mm, length_of_header,
-                    processed_mxfp4_keys, _merge_moe_gate_expert,
-                    weight_block_size = weight_block_size,
-                ):
-                    module_updated = True
-                if _merge_moe_expert_quant_aware(
-                    "up", up_key, file, header_metadata, lora_stats,
-                    expert_idx, num_experts, output_dtype, mm, length_of_header,
-                    processed_mxfp4_keys, _merge_moe_up_expert,
-                    weight_block_size = weight_block_size,
-                ):
-                    module_updated = True
-            else:
-                down_key = f"{prefix}.{expert_idx}.{down_name}.weight"
-                if _merge_moe_expert_quant_aware(
-                    "down", down_key, file, header_metadata, lora_stats,
-                    expert_idx, num_experts, output_dtype, mm, length_of_header,
-                    processed_mxfp4_keys, _merge_moe_down_proj_expert,
-                    weight_block_size = weight_block_size,
-                ):
-                    module_updated = True
-        if module_updated and not already_counted:
+            for role, name, merge_fn in roles:
+                key = f"{prefix}.{expert_idx}.{name}.weight"
+                if key in header_metadata:
+                    _expert_merges.append((lora_key, lora_stats, role, key, expert_idx, num_experts, merge_fn))
+
+    _expert_merges.sort(key = lambda merge: _file_offset(merge[3]))
+    for lora_key, lora_stats, role, key, expert_idx, num_experts, merge_fn in _expert_merges:
+        if _merge_moe_expert_quant_aware(
+            role, key, file, header_metadata, lora_stats,
+            expert_idx, num_experts, output_dtype, mm, length_of_header,
+            processed_mxfp4_keys, merge_fn,
+            weight_block_size = weight_block_size,
+        ) and lora_key not in counted_lora_modules:
             count += 1
             counted_lora_modules.add(lora_key)
     return count
@@ -6934,7 +6933,7 @@ def merge_and_overwrite_lora(
         pass
     pass
 
-    # Plain 16-bit merges write each shard once from its source; rewrite / split / widen / dequant, MoE,
+    # Plain 16-bit merges write each shard once from its source; rewrite / split / widen / dequant,
     # nested names and output links keep the copy. UNSLOTH_MERGE_SINGLE_PASS=0 keeps it everywhere.
     _single_pass_merge = (
         save_method == "merged_16bit"
@@ -6944,7 +6943,6 @@ def merge_and_overwrite_lora(
         and _ct_packed_format is None
         and not needs_splitting
         and not upcast_to_float32
-        and not any(isinstance(k, str) and (".experts" in k or ".moe" in k) for k in lora_weights)
         and os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") != "0"
     )
     _deferred_sources = {}
@@ -9122,9 +9120,10 @@ def _seed_unbacked_trained_tensors(save_directory, safetensors_list, lora_weight
         header_metadata = json.loads(f.read(length_of_header))
     temp_path = path + ".unsloth_seed_tmp"
     try:
-        precreate_private_temp(temp_path, path)  # restricted weights stay private while written
+        precreate_private_temp(temp_path, source)  # restricted weights stay private while written
         _stream_rewrite_resized_shard(source, temp_path, header_metadata, length_of_header, tensors)
-        keep_mode(temp_path, path, add = stat.S_IWUSR)  # the rewritten shard keeps the mode of the one it replaces
+        # The mode of the shard it replaces, else what a copy of the source would get.
+        keep_mode(temp_path, path, source_mode = stat.S_IMODE(os.stat(source).st_mode), add = stat.S_IWUSR)
         os.replace(temp_path, path)
     except Exception:
         if os.path.exists(temp_path): os.remove(temp_path)
@@ -10773,12 +10772,13 @@ class _SinglePassShardWriter:
             _fd, self._staging = tempfile.mkstemp(
                 dir = os.path.dirname(destination) or os.curdir, prefix = ".unsloth-copy-",
             )
-            self._out = os.fdopen(_fd, "wb")
+            self._out = os.fdopen(_fd, "w+b")
         except BaseException:
             self.close()
             raise
         self._cursor = 0
-        self._wrote = False
+        self._written = set()
+        self._failed = None
         self._kernel_copy = hasattr(os, "copy_file_range")
 
     def _copy_to(self, end):
@@ -10812,13 +10812,28 @@ class _SinglePassShardWriter:
         data = memoryview(data).cast("B")
         if start is None or stop is None or start < 0 or stop > self.size or stop - start != data.nbytes:
             raise IndexError("Unsloth: shard write does not match the tensor's byte slot")
-        self._copy_to(start)
-        self._out.seek(start)
-        self._out.write(data)
+        try:
+            self._copy_to(start)
+            self._out.seek(start)
+            self._out.write(data)
+        except Exception as e:
+            self._failed = e
+            raise
         self._cursor = max(self._cursor, stop)
-        self._wrote = True
+        self._written.add((start, stop))
+
+    def read_back(self, start, stop):
+        """The bytes an earlier write put in this slot, or None when the source still holds them."""
+        if (start, stop) not in self._written: return None
+        self._out.seek(start)
+        data = bytearray(stop - start)
+        if self._out.readinto(data) != len(data):
+            raise RuntimeError(f"Unsloth: unexpected EOF reading {self._staging}")
+        return data
 
     def commit(self):
+        # The merge ignores a failed expert write; publishing would leave that tensor without its LoRA.
+        if self._failed is not None: raise self._failed
         self._copy_to(self.size)
         self._out.flush()
         os.fsync(self._out.fileno())
@@ -10827,7 +10842,7 @@ class _SinglePassShardWriter:
         # Same metadata as copy2 + overwrite.
         shutil.copystat(self.source_path, self._staging)
         st = os.stat(self._staging)
-        if self._wrote:
+        if self._written:
             os.utime(self._staging, ns = (st.st_atime_ns, time.time_ns()))
         # Re-export over an earlier output: keep that file's mode, else a 0600 shard the user restricted takes the base
         # checkpoint's (usually 0644) mode on publication; a first export takes the base's mode narrowed by the umask.
@@ -10844,6 +10859,27 @@ class _SinglePassShardWriter:
             try: os.remove(self._staging)
             except OSError: pass
             self._staging = None
+pass
+
+
+class _SinglePassShardReader:
+    """The source shard as the merge sees it: a tensor already merged reads back merged, as it does from a
+    copied shard, so a second LoRA on the same tensor adds to the first instead of replacing it."""
+    def __init__(self, file, writer):
+        self._file = file
+        self._writer = writer
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+    def get_tensor(self, key):
+        entry = self._writer.header_metadata.get(key)
+        if entry is not None:
+            start, stop = (8 + self._writer.length_of_header + offset for offset in entry["data_offsets"])
+            data = self._writer.read_back(start, stop)
+            if data:
+                return torch.frombuffer(data, dtype = SAFETENSORS_DTYPES[entry["dtype"]]).reshape(entry["shape"])
+        return self._file.get_tensor(key)
 pass
 
 

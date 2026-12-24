@@ -235,3 +235,161 @@ def test_writer_close_without_commit_leaves_destination(tmp_path):
     writer.close()
     assert out.read_bytes() == b"previous"
     assert sorted(os.listdir(tmp_path)) == ["out.safetensors", "src.safetensors"]
+
+
+def _moe(tmp_path, family, shard_size):
+    """A tiny MoE with LoRA on its experts, attention, router and lm_head, whichever way this transformers names them."""
+    import transformers as T
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    if not H.family_available(family):
+        pytest.skip(reason = f"installed transformers has no {family}")
+    if family == "mixtral":
+        config = T.MixtralConfig(**H._common(num_local_experts = 12, num_experts_per_tok = 2))
+    elif family == "lfm2_moe":
+        config = T.Lfm2MoeConfig(**H._common(moe_intermediate_size = 48, num_experts = 12, num_experts_per_tok = 2,
+                                             num_dense_layers = 0, layer_types = ["full_attention"] * 2))
+    else:
+        config = H.make_spec(family).config
+        if hasattr(config, "num_experts"): config.num_experts = 12   # 10 sorts before 2 in the shard
+    base = str(tmp_path / "base")
+    torch.manual_seed(H.SEED)
+    T.AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(
+        base, safe_serialization = True, max_shard_size = shard_size)
+    model = T.AutoModelForCausalLM.from_pretrained(base, dtype = torch.float32)
+    model.config._name_or_path = base
+    linear = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)]
+    stacks = [n for n, p in model.named_parameters() if p.dim() == 3 and n.endswith(("gate_up_proj", "down_proj"))]
+    if not stacks and not any(".experts." in n for n in linear):
+        pytest.skip(reason = f"this transformers has no expert LoRA for {family}")
+    router = [n for n, p in model.named_parameters() if n.endswith((".gate.weight", ".router.weight"))
+              and n[: -len(".weight")] not in linear] if stacks else []
+    peft_model = get_peft_model(model, LoraConfig(
+        r = 4, lora_alpha = 8, bias = "none", target_modules = linear, target_parameters = (stacks + router) or None))
+    H.seed_lora(peft_model)
+    return base, peft_model
+
+
+@pytest.mark.parametrize("shard_size", ["5GB", "20KB"])
+@pytest.mark.parametrize("family", ["qwen3_moe", "mixtral", "lfm2_moe", "granitemoe", "gpt_oss"])
+def test_moe_shards_are_written_once_and_match_the_copy_path(tmp_path, monkeypatch, family, shard_size):
+    from unsloth_zoo import saving_utils as S
+
+    base, peft_model = _moe(tmp_path, family, shard_size)
+    copied, single = str(tmp_path / "copied"), str(tmp_path / "single")
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "0")
+    H.run_merge(peft_model, base, copied, save_dtype = None)
+
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "1")
+    copies, late, real_experts = _count_shard_copies(monkeypatch), [], S._merge_moe_experts_file
+    def _experts(mm, *args, **kwargs):
+        if not isinstance(mm, S._SinglePassShardWriter): return real_experts(mm, *args, **kwargs)
+        real_write = type(mm).__setitem__
+        def _write(self, index, data):
+            if index.start < self._cursor: late.append(index)
+            return real_write(self, index, data)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(mm), "__setitem__", _write)
+            return real_experts(mm, *args, **kwargs)
+    monkeypatch.setattr(S, "_merge_moe_experts_file", _experts)
+    H.run_merge(peft_model, base, single, save_dtype = None)
+    assert copies == []
+    assert late == []   # an expert behind the cursor means its base bytes were already written
+    assert _digests(single) == _digests(copied)
+    before, after = H.read_safetensors_dir(base), H.read_safetensors_dir(single)
+    experts = [k for k in before if (".experts." in k or "sparse_moe." in k) and before[k].dim() >= 2]
+    assert experts and all(not torch.equal(before[k], after[k]) for k in experts if not k.endswith("bias"))
+
+
+def _expert_shard(tmp_path, fused, roles, dtype = torch.float32):
+    """One shard and one LoRA per role, all keyed on the same experts module."""
+    from collections import defaultdict
+    from unsloth_zoo.saving_utils import LoraStats
+
+    torch.manual_seed(0)
+    E, r, I, D = 12, 2, 6, 4
+    prefix = "model.layers.0.mlp.experts"
+    if fused:
+        tensors = {f"{prefix}.down_proj": torch.randn(E, D, I), f"{prefix}.gate_up_proj": torch.randn(E, 2 * I, D)}
+    else:
+        tensors = {f"{prefix}.{e}.{name}.weight": torch.randn(*((D, I) if name == "down_proj" else (I, D)))
+                   for e in range(E) for name in ("down_proj", "gate_proj", "up_proj")}
+    tensors["model.norm.weight"] = torch.ones(D)
+    tensors = {k: v.to(dtype) for k, v in tensors.items()}
+    src = _shard_bytes(tmp_path, tensors)
+    lora = defaultdict(lambda: None)
+    for depth, role in enumerate(roles):
+        rows, cols = (D, I) if role == "down_proj" else (2 * I, D)
+        lora[prefix + ".base_layer" * depth] = LoraStats(
+            None, torch.randn(E * r, cols), torch.randn(rows, E * r), 0.5, parameter_name = role)
+    return src, tensors, lora
+
+
+def _merge_one(directory, lora, source = None):
+    from unsloth_zoo import saving_utils as S
+
+    S._merge_and_overwrite_lora(
+        save_directory = str(directory), filename = "model.safetensors", lora_weights = lora,
+        output_dtype = None, model_class_name = "Qwen3MoeForCausalLM", source_path = source)
+    return (directory / "model.safetensors").read_bytes()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("roles", [("down_proj", "down_proj"), ("gate_up_proj", "down_proj", "gate_up_proj")])
+def test_two_loras_on_one_expert_tensor_both_reach_the_file(tmp_path, fused, roles, dtype):
+    from safetensors.torch import load_file
+
+    src, tensors, lora = _expert_shard(tmp_path, fused, roles, dtype)
+    source_bytes = open(src, "rb").read()
+    folders = [tmp_path / name for name in ("copied", "single", "first")]
+    for folder in folders: folder.mkdir()
+    shutil.copyfile(src, folders[0] / "model.safetensors")
+    shutil.copyfile(src, folders[2] / "model.safetensors")
+    copied = _merge_one(folders[0], lora)
+    assert _merge_one(folders[1], lora, source = src) == copied
+    assert open(src, "rb").read() == source_bytes
+
+    # And it is a sum: leaving out the last LoRA changes the tensors it shares with an earlier one.
+    last = lora.pop(list(lora)[-1])
+    _merge_one(folders[2], lora)
+    both, one = (load_file(str(folder / "model.safetensors")) for folder in folders[1:])
+    shared = [k for k in tensors if ("down_proj" in k) == (last.parameter_name == "down_proj") and "experts" in k]
+    assert shared and all(not torch.equal(both[k], one[k]) and not torch.equal(one[k], tensors[k]) for k in shared)
+
+
+def test_a_failed_expert_write_never_publishes_the_shard(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils as S
+
+    src, _, lora = _expert_shard(tmp_path, False, ("gate_up_proj", "down_proj"))
+    out = tmp_path / "out"
+    out.mkdir()
+    calls, real = [], S._SinglePassShardWriter._copy_to
+    def _full_disk_once(self, end):
+        calls.append(end)
+        if len(calls) == 5: raise OSError(28, "No space left on device")
+        return real(self, end)
+    monkeypatch.setattr(S._SinglePassShardWriter, "_copy_to", _full_disk_once)
+    with pytest.raises(RuntimeError, match = "No space left"):
+        _merge_one(out, lora, source = src)
+    assert os.listdir(out) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "POSIX file modes")
+@pytest.mark.parametrize("mode", [0o600, 0o644])
+def test_a_shard_that_gains_a_trained_head_keeps_the_base_shard_mode(tmp_path, mode):
+    from transformers import AutoModelForSequenceClassification
+    from peft import LoraConfig, get_peft_model
+
+    base, _ = _build(tmp_path)
+    shard = os.path.join(base, "model.safetensors")
+    os.chmod(shard, mode)
+    model = AutoModelForSequenceClassification.from_pretrained(base, num_labels = 3, dtype = torch.float32)
+    model.config._name_or_path = base
+    peft_model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj"], task_type = "SEQ_CLS"))
+    out, old_umask = str(tmp_path / "out"), os.umask(0o022)
+    try: H.run_merge(peft_model, base, out, save_dtype = torch.bfloat16)
+    finally: os.umask(old_umask)
+    assert "score.weight" in H.read_safetensors_dir(out)
+    assert os.stat(os.path.join(out, "model.safetensors")).st_mode & 0o777 == mode
