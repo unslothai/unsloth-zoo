@@ -13,7 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""CPU generate(): packed GGUF and bitsandbytes 4-bit projections unpack once per call, with the same tokens."""
 
 import pytest
 import torch
@@ -25,7 +24,6 @@ from unsloth_zoo.cpu import loader, runtime  # noqa: E402
 
 
 class PackedLinear(torch.nn.Linear):
-    """The parts of Unsloth's packed GGUF Linear that dense_decode reads; `decodes` counts whole-weight decodes."""
     _unsloth_gguf_packed_linear = True
 
     def __init__(self, linear):
@@ -108,7 +106,7 @@ def test_same_logits_with_one_decode_per_weight(monkeypatch, kind, train):
     tokens2, logits2 = _generate(model)
     if kind == "bnb" and not train and dd.ENGAGED[0] == before:
         pytest.skip("bitsandbytes decodes with its own CPU kernel here")
-    assert dd.ENGAGED[0] - before == 14 * 8  # 14 projections, a prefill and 7 decode steps
+    assert dd.ENGAGED[0] - before == 14 * 8
     assert torch.equal(tokens, tokens2) and torch.equal(logits, logits2)
     if kind == "gguf":
         assert set(slow) == {8} and {m.decodes for m in packed} == {1}
@@ -162,7 +160,7 @@ def test_gradients_hooks_and_short_calls_keep_the_packed_path(monkeypatch):
         with torch.no_grad():
             want = torch.nn.functional.linear(x, packed[1].weight)
             assert torch.equal(packed[1](x), want)
-            packed[1].weight_packed.add_(1)  # an edit in place is decoded again
+            packed[1].weight_packed.add_(1)
             assert torch.equal(packed[1](x), torch.nn.functional.linear(x, packed[1].weight))
         assert dd.ENGAGED[0] == before + 2
     assert "forward" in packed[0].__dict__ and "forward" not in packed[1].__dict__

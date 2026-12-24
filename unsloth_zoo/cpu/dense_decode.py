@@ -14,16 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""generate() on the CPU with packed weights: unpack each one once per call, not once per token.
-
-A packed GGUF projection and a bitsandbytes 4-bit one decode their whole weight in every forward. That is a small part
-of a training step (1024 rows share one decode), but a rollout decodes a few rows per token, so unpacking took most of
-a GRPO step. Inside `dense_decode(model)` every frozen packed projection keeps the weight its first forward decoded,
-in the dtype of that forward, and multiplies with it: the same F.linear on the same values, so the same tokens.
-
-The copies live until the generate call returns, which gives their RAM back, and only use RAM that is free: at most _RAM_SHARE of it, and
-_RAM_RESERVE stays free for the KV cache. When not all of them fit, the first projections get one and the others
-decode per token as before. UNSLOTH_CPU_DENSE_DECODE=0 turns it off."""
+"""Unpack packed GGUF and bitsandbytes 4-bit projection weights once per generate() call, not once per token."""
 
 import copy
 import os
@@ -33,12 +24,10 @@ import torch.nn.functional as F
 
 __all__ = ["dense_decode", "ENGAGED"]
 
-# Calls answered from a kept weight (tests and benchmarks read it).
 ENGAGED = [0]
 
 _RAM_SHARE = 0.5
 _RAM_RESERVE = 1 << 30
-# Fewer new tokens than this do not repay holding the weights.
 _MIN_NEW_TOKENS = 3
 _COMPUTE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -48,7 +37,6 @@ def _enabled():
 
 
 def _kind(module):
-    """"gguf", "bnb", or None for a module this file leaves alone."""
     if "forward" in module.__dict__:  # an instance forward (a hook that wraps it) would be bypassed
         return None
     if getattr(module, "_unsloth_gguf_packed_linear", False):
@@ -104,7 +92,7 @@ def _dense_forward(module, kind, forward):
             return forward(x, *args, **kwargs)
         autocast = _autocast_dtype()
         dtype = module.compute_dtype if kind == "bnb" else (autocast or x.dtype)
-        # bitsandbytes computes in compute_dtype under autocast too, so another autocast dtype keeps its own path.
+        # bitsandbytes computes in compute_dtype under autocast too; another autocast dtype falls back to forward.
         if dtype not in _COMPUTE_DTYPES or autocast not in (None, dtype):
             return forward(x)
         key = (dtype, _key(module, kind))
@@ -120,14 +108,11 @@ def _dense_forward(module, kind, forward):
 
 
 def _element_size():
-    """Bytes per weight a rollout computes in: 2 where the CPU multiplies bf16 itself, else 4."""
     from .runtime import cpu_bf16_supported
     return 2 if cpu_bf16_supported() else 4
 
 
 class dense_decode:
-    """Context manager around one generate() call; `active` counts the projections that may keep their weight."""
-
     def __init__(self, model, new_tokens = None):
         self.model, self.new_tokens = model, new_tokens
         self.active = 0

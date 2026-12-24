@@ -3469,7 +3469,6 @@ def _unpack_encoding_generate(generate):
             # Train-mode rollouts of float32 weights: cast each projection to bf16 once, not per decoded token.
             weight_cache = _rollout_bf16_weight_cache(self) if isinstance(self, torch.nn.Module) and self.training \
                 else contextlib.nullcontext()
-            # Packed GGUF and 4-bit projections: unpacked once per call where RAM allows, not once per token.
             with weight_cache, dense_decode(self, new_tokens):
                 if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
                     # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
