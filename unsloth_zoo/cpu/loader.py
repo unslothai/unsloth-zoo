@@ -2760,19 +2760,21 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
         _print(f"{type(config).__name__} has no causal LM class; loading its text model ({type(text).__name__}).")
         if "key_mapping" in kwargs or "output_loading_info" in kwargs:
             return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
-        model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
-                                                           output_loading_info = True, **kwargs)
-        if not _text_weights_under_language_model(info):
-            if _misses_weights(model, info, model_name) and _has_image_text_class(config):
-                del model, info
-                return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
-            _refuse_missing_weights(model, info, model_name)
-            return model
         # Llava-style checkpoints nest text weights under language_model; unmapped, they would load random.
-        legacy = any(key.startswith("language_model.") for key in info["unexpected_keys"])
-        del model, info
-        import gc
-        gc.collect()
+        names = _nested_text_names(model_name, text, load_kwargs, kwargs)
+        if names is None:
+            model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
+                                                               output_loading_info = True, **kwargs)
+            if not _text_weights_under_language_model(info):
+                if _misses_weights(model, info, model_name) and _has_image_text_class(config):
+                    del model, info
+                    return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
+                _refuse_missing_weights(model, info, model_name)
+                return model
+            names = info["unexpected_keys"]
+            del model, info
+            gc.collect()
+        legacy = any(key.startswith("language_model.") for key in names)
         from transformers import __version__
         from packaging.version import Version
         # transformers 4.x prefixes "model." onto keys when none starts with it, and rejects renames onto lm_head.
@@ -2950,6 +2952,50 @@ def _text_weights_under_language_model(info):
         if any(candidate in unexpected for candidate in candidates):
             return True
     return False
+
+
+def _nested_text_names(model_name, text, load_kwargs, kwargs):
+    """The checkpoint's tensor names when they show that a load without _TEXT_KEY_MAPPING would find no text weights,
+    so that model is not built only to be thrown away. None when unsure: the load itself then decides."""
+    if any(kwargs.get(k) for k in ("gguf_file", "state_dict", "variant", "force_download")) \
+            or kwargs.get("use_safetensors") is False or getattr(text, "transformers_weights", None):
+        return None
+    try:
+        from safetensors import safe_open
+        from transformers import AutoModelForCausalLM
+        from transformers.utils import cached_file
+        model_class = AutoModelForCausalLM._model_mapping[type(text)]
+        if getattr(model_class, "_checkpoint_conversion_mapping", None):
+            return None
+        try:
+            from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        except ImportError:  # transformers 4
+            pass
+        else:
+            # transformers may rename this text model's keys itself.
+            if any(get_checkpoint_conversion_mapping(name) for name in (text.model_type, model_class.__name__)):
+                return None
+        hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder") and v is not None}
+        hub.update(token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
+                   _raise_exceptions_for_missing_entries = False)
+        # The load reads the same files in the same order, so this downloads nothing extra.
+        path = cached_file(model_name, "model.safetensors", **hub)
+        if path is not None:
+            with safe_open(path, framework = "pt") as f:
+                names = set(f.keys())
+        else:
+            path = cached_file(model_name, "model.safetensors.index.json", **hub)
+            if path is None:
+                return None
+            with open(path, encoding = "utf-8") as f:
+                names = set(json.load(f)["weight_map"])
+    except Exception:
+        return None
+    if any(name.startswith(("model.embed_tokens.", "model.layers.", "model.norm.")) for name in names):
+        return None
+    nested = [prefix for prefix in ("language_model.model.", "model.language_model.", "model.text_model.")
+              if prefix + "embed_tokens.weight" in names]
+    return names if len(nested) == 1 else None
 
 
 def _drop_text_key_mapping(model):
