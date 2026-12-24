@@ -190,8 +190,9 @@ def test_kept_rows_stay_within_their_limit(tmp_path, monkeypatch):
     for start in range(0, 1000, 100):
         store.read_ahead(torch.arange(start, start + 100))
     assert [int(batch.ids[0]) for batch in store._ahead] == [900, 800]
+    read = fts.FROZEN_TABLE_STATS["read_ahead_rows"]
     store.read_ahead(torch.arange(0, 300))
-    assert len(store._ahead) == 2
+    assert len(store._ahead) == 2 and fts.FROZEN_TABLE_STATS["read_ahead_rows"] == read
 
 
 @pytest.mark.parametrize("cold", [False, True])

@@ -1462,16 +1462,17 @@ class FrozenTableStore:
         uniq = torch.unique(ids.reshape(-1).long(), sorted=True)
         if uniq.numel() == 0 or int(uniq[0]) < 0 or int(uniq[-1]) >= self.num_rows:
             return
-        size = uniq.numel() * self.row_bytes
+        room = _AHEAD_KEEP_BYTES - uniq.numel() * self.row_bytes
+        if room < 0:
+            return
         batch = _ReadAhead(uniq)
-        if size <= _AHEAD_KEEP_BYTES:
-            kept, room = [batch], _AHEAD_KEEP_BYTES - size
-            for old in self._ahead:  # newest first
-                room -= old.ids.numel() * self.row_bytes
-                if room < 0:
-                    break
-                kept.append(old)
-            self._ahead = tuple(kept)  # replaced, never changed: a lookup walks it without a lock
+        kept = [batch]
+        for old in self._ahead:  # newest first
+            room -= old.ids.numel() * self.row_bytes
+            if room < 0:
+                break
+            kept.append(old)
+        self._ahead = tuple(kept)  # replaced, never changed: a lookup walks it without a lock
         try:
             rows, tasks = {}, []
             for name, plane in self.planes.items():
