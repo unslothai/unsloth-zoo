@@ -3522,7 +3522,7 @@ def test_grpo_shared_prefix_matches_each_row_alone(monkeypatch, family, checkpoi
     packed = np.zeros((len(rows), 128), dtype=np.int32)
     for index, row in enumerate(rows):
         packed[index, :len(row)] = row
-    prefix = g.GRPOBatchPlan._prefix_ids(SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _processor=None), packed, lengths)  # noqa: E501
+    prefix = g.GRPOBatchPlan._prefix_ids(SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=None), packed, lengths)  # noqa: E501
     assert prefix.shape == (2, 32)
     logps, weights = g.grpo_logps(0.7, _make_preference_cce_scorer(model, temperature=0.7), differentiated=True), mx.array(rng.normal(size=(len(rows), 127)).astype(np.float32))  # noqa: E501
 
@@ -3625,7 +3625,7 @@ def test_vision_grpo_shared_prefix_matches_each_row_alone(monkeypatch, tmp_path,
     for index, row in enumerate(rows):
         packed[index, :len(row)] = row
     vision = lambda batch, lengths, media, features=None: g._grpo_vision_batch(processor, model._config, batch, lengths, media)  # noqa: E731
-    plan = SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _processor=processor, _model_config=model._config, _inputs=vision)  # noqa: E501
+    plan = SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=processor, _model_config=model._config, _inputs=vision)  # noqa: E501
     prefix = g.GRPOBatchPlan._prefix_ids(plan, packed, lengths, media)
     assert prefix is not None and prefix["input_ids"].shape[0] == 2 and ("pixel_values" in prefix) == image
     temperature = 1.0 if config["model_type"] == "gemma4" else 0.7  # a softcapped head scores at temperature 1 only
