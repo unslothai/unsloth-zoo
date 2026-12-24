@@ -171,6 +171,9 @@ _ST_DTYPES = {
     "F32": (torch.float32, 4),
     "F64": (torch.float64, 8),
 }
+for _name, _size in (("uint16", 2), ("uint32", 4), ("uint64", 8)):
+    if hasattr(torch, _name):
+        _ST_DTYPES[f"U{8 * _size}"] = (getattr(torch, _name), _size)
 if hasattr(torch, "float8_e4m3fn"):
     _ST_DTYPES["F8_E4M3"] = (torch.float8_e4m3fn, 1)
 if hasattr(torch, "float8_e5m2"):
@@ -2058,6 +2061,49 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
     return make_fp8_tensor_scaled_decode(st_dtype, scale), {"weight_scale": scale.reshape(tuple(scale.shape))}
 
 
+# Set on an nn.Embedding whose checkpoint may store it as fp8 rows and one weight_scale (UNSLOTH_FROZEN_TABLE=gpu).
+SCALED_TABLE_MARK = "_unsloth_maybe_scaled_fp8"
+
+
+@torch.no_grad()
+def scale_fp8_embeddings(model: nn.Module, checkpoint_files, quantizer=None) -> List[str]:
+    """Multiply marked embeddings loaded from fp8 rows by the checkpoint's ``weight_scale``. transformers casts the
+    fp8 rows to the load dtype and drops the scale unless its own fp8 quantizer runs. Returns the scaled names."""
+    marked = [(n, m) for n, m in model.named_modules()
+              if type(m) is nn.Embedding and getattr(m, SCALED_TABLE_MARK, False)]
+    if not marked or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
+        return []
+    method = getattr(getattr(quantizer, "quantization_config", None), "quant_method", None)
+    if str(getattr(method, "value", method)) == "fp8":
+        return []  # FP8Embedding or the dequantizing load applied it
+    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
+    done = []
+    for name, module in marked:
+        found = _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)
+        if not found:
+            continue
+        planes, suffixes = {"weight": [k for k, _ in found]}, {"weight": [x for _, x in found]}
+        try:
+            _, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes)
+        except RuntimeError as e:
+            prefix = found[0][0][: len(found[0][0]) - len(found[0][1])]
+            scales = [k for k in keys if k.startswith(prefix) and "scale" in k[len(prefix):]]
+            if not scales:
+                continue  # rows stored without a scale hold their values
+            raise RuntimeError(f"Unsloth: {name} is stored as fp8 rows with {scales[:2]}, which cannot be applied: "
+                               "only one per-tensor weight_scale is supported.") from e
+        setattr(module, SCALED_TABLE_MARK, False)
+        weight = module.weight
+        # A layer of another pipeline stage is a stand-in without storage.
+        if not extras or weight.is_meta or not all(weight.stride()):
+            continue
+        scale = extras["weight_scale"].reshape(()).to(device=weight.device, dtype=weight.dtype)
+        for rows in weight.data.split(1 << 20):
+            rows.mul_(scale)
+        done.append(name)
+    return done
+
+
 _LOAD_HOOK_INSTALLED = [False]
 _FULL_SAVE = [0]
 
@@ -2092,6 +2138,7 @@ def install_frozen_table_load_hook() -> bool:
         return True
 
     def _bind_after_load(model, checkpoint_files, quantizer):
+        scale_fp8_embeddings(model, checkpoint_files, quantizer)
         unbound = [n for n, m in iter_frozen_table_modules(model) if not m.is_bound]
         if unbound:
             if not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
