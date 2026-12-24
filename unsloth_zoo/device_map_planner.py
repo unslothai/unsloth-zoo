@@ -833,7 +833,10 @@ _PACKED_EXPERT_KEY = re.compile(
     r"^(?P<prefix>.+)\.experts\.(?P<idx>\d+)\.(?P<proj>[A-Za-z0-9_]+)\."
     r"(?P<suffix>weight_packed|weight_scale_2|weight_scale|weight_global_scale|weight)$"
 )
-_SAFETENSORS_BYTES = {"U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F16": 2, "BF16": 2, "F32": 4, "I32": 4, "I64": 8}
+_SAFETENSORS_BYTES = {
+    "U8": 1, "I8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1, "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+    "F32": 4, "I32": 4, "U32": 4, "F64": 8, "I64": 8, "U64": 8,
+}
 
 
 def _packed_stack_bytes(model: nn.Module) -> dict[str, tuple[int, int]]:
@@ -2555,8 +2558,9 @@ def build_meta_model(
     ``rewritten_quantization_config`` replaces the serialized block (ModelOpt FP8 ->
     ``fp8``), sized as pre-quantized.
     """
-    from accelerate import init_empty_weights
     from transformers import AutoConfig
+
+    from .meta_init import init_empty_weights_no_alloc
 
     rewritten_qcfg = from_pretrained_kwargs.pop("rewritten_quantization_config", None)
     runtime_qcfg = _runtime_quantization_config(from_pretrained_kwargs)
@@ -2591,7 +2595,7 @@ def build_meta_model(
             merge = getattr(AutoHfQuantizer, "merge_quantization_configs", None)
             qcfg = merge(serialized_qcfg, runtime_qcfg) if callable(merge) else serialized_qcfg
             hf_quantizer = AutoHfQuantizer.from_config(qcfg)
-    with init_empty_weights():
+    with init_empty_weights_no_alloc():
         # `trust_remote_code` has to travel to `from_config` too. AutoConfig can
         # resolve a dynamic config on its own, but the model class then lives in
         # the same Hub repo and `from_config` only fetches it when it is allowed

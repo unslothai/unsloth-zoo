@@ -4410,6 +4410,8 @@ def _expert_cache_module(param = None):
     global _EXPERT_CACHE_MOD
     if torch.compiler.is_compiling():
         return None
+    if getattr(param, "_unsloth_routed_rows_only", False):
+        return None   # offloaded_experts.py: only the routed experts of its stack are current
     if not _expert_cache_env_on() and not (param is not None and _expert_cache_default_on(param)):
         return None
     if _EXPERT_CACHE_MOD is None:
@@ -7002,6 +7004,12 @@ def _loop_expert_weight(param, expert_idx, dtype):
     return weight
 
 
+def _frozen_experts(module, hidden_states, top_k_index, top_k_weights, model_type):
+    if _FROZEN_EXPERTS is None or not _moe_uses_new_packed_expert_weights(module):
+        return None
+    return _FROZEN_EXPERTS(module, hidden_states, top_k_index, top_k_weights, model_type)
+
+
 def forward_native_grouped_mm(
     self,
     hidden_states: torch.Tensor,
@@ -7040,6 +7048,10 @@ def forward_native_grouped_mm(
             hidden_states = hidden_states.to(_stack.dtype)
         elif _stack is not None and _stack.dtype != torch.float32:
             hidden_states = hidden_states.to(moe_compute_dtype(hidden_states))
+
+    _whole = _frozen_experts(self, hidden_states, top_k_index, top_k_weights, getattr(self, "_unsloth_model_type", None))
+    if _whole is not None:
+        return _whole if is_2d_input else _whole.view(batch_size, sequence_length, hidden_dim)
 
     # Routing: count tokens per expert, sort to group by expert, gather inputs.
     flat_top_k = top_k_index.view(-1)
@@ -7931,3 +7943,10 @@ def forward_native_moe_loop(
         )
 
     return final_hidden_states.to(hidden_states.dtype) if fp32_reference else final_hidden_states
+
+
+# Absolute import: the copy of this file in the compile cache runs outside the package.
+try:
+    from unsloth_zoo.temporary_patches.moe_frozen_experts import frozen_experts as _FROZEN_EXPERTS
+except Exception:
+    _FROZEN_EXPERTS = None

@@ -41,7 +41,13 @@ from .runtime import (
     available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+from .bnb_experts import (
+    FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
+)
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
+from unsloth_zoo.quantization_skip_names import (
+    patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
+)
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga,
@@ -526,9 +532,9 @@ def _config_dtype(config):
 _SUB_CONFIG_KEYS = ("text_config", "language_config", "llm_config", "decoder", "generator")
 
 
-def _quant_method_of(config):
-    """quant_method of the quantization_config in ``config`` (a dict or a PretrainedConfig), at its root or in a
-    language-model sub-config, else None."""
+def _quant_config_of(config):
+    """The quantization_config in ``config`` (a dict or a PretrainedConfig) as a dict, from its root or a language-model
+    sub-config, else None."""
     def field(holder, name):
         return holder.get(name) if isinstance(holder, dict) else getattr(holder, name, None)
 
@@ -542,22 +548,69 @@ def _quant_method_of(config):
             quant = quant.to_dict() if hasattr(quant, "to_dict") else {"quant_method": getattr(quant, "quant_method", None)}
         method = quant.get("quant_method") if isinstance(quant, dict) else None
         if method:
-            return str(getattr(method, "value", method)).lower()
+            return quant
     return None
 
 
+def _quant_method_of(config):
+    method = (_quant_config_of(config) or {}).get("quant_method")
+    return str(getattr(method, "value", method)).lower() if method else None
+
+
 def _checkpoint_quant_method(model_name, config = None, **kwargs):
-    """quant_method of a quantization_config the checkpoint ships, else None. An explicit ``config`` is what the
+    return _quant_method_of({"quantization_config": _checkpoint_quant_config(model_name, config, **kwargs)})
+
+
+def _checkpoint_quant_config(model_name, config = None, **kwargs):
+    """The quantization_config the checkpoint ships as a dict, else None. An explicit ``config`` is what the
     model load uses, so it decides; ``kwargs`` carry the hub arguments (``subfolder`` included)."""
     if config is not None and not isinstance(config, (str, os.PathLike)):
-        return _quant_method_of(config)
+        return _quant_config_of(config)
     try:
         from transformers import PretrainedConfig
 
         config_dict, _ = PretrainedConfig.get_config_dict(config or model_name, **kwargs)
     except Exception:
         return None
-    return _quant_method_of(config_dict) if isinstance(config_dict, dict) else None
+    return _quant_config_of(config_dict) if isinstance(config_dict, dict) else None
+
+
+def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None, variant = None, **hub_kwargs):
+    from safetensors import safe_open
+    from transformers.utils import cached_file
+
+    def resolve(filename):
+        return cached_file(model_name, filename, subfolder = subfolder or "", token = token, revision = revision,
+                           _raise_exceptions_for_missing_entries = False, **hub_kwargs)
+
+    suffix = f".{variant}" if variant else ""
+    try:
+        index = resolve(f"model.safetensors.index{suffix}.json")
+        if index:
+            with open(index) as f:
+                return list(json.load(f)["weight_map"])
+        with safe_open(resolve(f"model{suffix}.safetensors"), framework = "pt") as f:
+            return list(f.keys())
+    except Exception:
+        return []
+
+
+_BNB_STATE_KEY = re.compile(r"(.+)\.(?:weight\.quant_state\.bitsandbytes__\w+|SCB)$")
+
+
+def _keeps_transformers_matching(model_name, config, token, revision, probe_kwargs, variant = None):
+    """A quantized checkpoint is rebuilt with the matching it was saved with. CPU saves made before
+    patch_should_convert_module hold routers and vision towers in 4-bit."""
+    quant = _checkpoint_quant_config(model_name, config = config, token = token, revision = revision, **probe_kwargs)
+    if quant is None:
+        return False
+    if _quant_method_of({"quantization_config": quant}) != "bitsandbytes":
+        return True
+    skips = quant.get("llm_int8_skip_modules")
+    if not skips:
+        return False
+    keys = _checkpoint_keys(model_name, token = token, revision = revision, variant = variant, **probe_kwargs)
+    return stored_with_transformers_matching([m[1] for m in map(_BNB_STATE_KEY.match, keys) if m], skips)
 
 
 def _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs):
@@ -1569,6 +1622,8 @@ class FastCPUModel:
                        "and can be 100x slower. Reload with full_finetuning = False for LoRA (get_peft_model), "
                        "or use a smaller model.")
 
+        # As on GPU: a name in the skip list ("router") also keeps what is below that module in 16-bit.
+        patch_should_convert_module()
         quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         head_config_built = False
@@ -1645,9 +1700,17 @@ class FastCPUModel:
             trust_remote_code = trust_remote_code,
         )
         decoded_weights = decode_modelopt_weights() if modelopt is not None else contextlib.nullcontext()
-        with warnings.catch_warnings(), decoded_weights:
+        packed_experts = None
+        if use_4bit and quant_method == "bitsandbytes":
+            packed_experts = load_4bit_experts(_checkpoint_keys(
+                model_name, token = token, revision = revision, variant = kwargs.get("variant"), **probe_kwargs))
+        own_matching = transformers_skip_matching(_keeps_transformers_matching(
+            model_name, kwargs.get("config"), token, revision, probe_kwargs, kwargs.get("variant")))
+        with warnings.catch_warnings(), decoded_weights, own_matching, packed_experts or contextlib.nullcontext():
             warnings.simplefilter("ignore")
             model = None
+            if packed_experts is not None and packed_experts.key_mapping:
+                load_kwargs["key_mapping"] = {**packed_experts.key_mapping, **(kwargs.pop("key_mapping", None) or {})}
             try:
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
             except RuntimeError as error:
@@ -1662,6 +1725,8 @@ class FastCPUModel:
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+        if packed_experts is not None and use_4bit:
+            packed_experts.finish(model, None if auto_dtype else dtype)
         if modelopt is not None:
             drop_modelopt_quantization_config(model)
         _dequantize_compressed_linears(model)
@@ -1968,6 +2033,8 @@ class FastCPUModel:
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
+        if mlp and isinstance(target_modules, list):
+            target_modules += [t for t in per_expert_targets(model, requested_targets) if t not in target_modules]
         if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
             layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
                 not isinstance(layers_to_transform, bool) else (layers_to_transform or None)
@@ -2062,8 +2129,9 @@ class FastCPUModel:
             model, caller_targets, target_modules, kwargs.get("exclude_modules"))
         if exclude_modules is not None:
             kwargs["exclude_modules"] = exclude_modules
-        if getattr(model, "_unsloth_cpu_image_text", False) and not kwargs.get("finetune_vision_layers"):
-            # Text batches never run the towers, so LoRA there would not train.
+        vision_layers = kwargs.get("finetune_vision_layers")
+        # Text batches never run the towers, so LoRA there would not train.
+        if vision_layers is False or (getattr(model, "_unsloth_cpu_image_text", False) and not vision_layers):
             from unsloth_zoo.peft_utils import merge_excluded_modules
             towers = _linears_outside_text_model(model)
             if towers:
@@ -2895,6 +2963,8 @@ def _copy_processor_files(model, save_directory):
 
 def _text_model_prefixes(model):
     text_config = model.config.get_text_config()
+    # Gemma 4 without shared KV layers (12B, 26B, 31B) hands out a proxy of its text config.
+    text_config = getattr(text_config, "_real", text_config)
     return tuple(name + "." for name, module in model.named_modules()
                  if name and type(getattr(module, "config", None)) is type(text_config))
 
@@ -2902,9 +2972,10 @@ def _text_model_prefixes(model):
 def _linears_outside_text_model(model):
     prefixes = _text_model_prefixes(model)
     head = model.get_output_embeddings()
+    # PEFT targets Gemma 4's tower Linears by their wrapper (`q_proj`, not `q_proj.linear`).
     return [name for name, module in model.named_modules()
-            if isinstance(module, torch.nn.Linear) and module is not head and not name.startswith(prefixes)] \
-        if prefixes else []
+            if (isinstance(module, torch.nn.Linear) or isinstance(getattr(module, "linear", None), torch.nn.Linear))
+            and module is not head and not name.startswith(prefixes)] if prefixes else []
 
 
 def _freeze_outside_text_model(model):
@@ -3483,6 +3554,28 @@ def _check_experts_were_decoded(model, quant):
             )
 
 
+def _is_packed_embedding(module):
+    """An embedding stored as packed integers (Gemma 4 E2B / E4B `embed_tokens_per_layer` of the NVFP4 releases)."""
+    scheme = getattr(getattr(module, "quantization_scheme", None), "weights", None)
+    kind = getattr(scheme, "type", None)
+    return (isinstance(module, torch.nn.Embedding) and getattr(module, "weight_packed", None) is not None
+            and getattr(kind, "value", kind) == "int")
+
+
+def _decode_packed_embedding(module, dtype):
+    """In place: the class (Gemma scales its embeddings) and its buffers stay."""
+    from compressed_tensors.compressors import decompress_module
+
+    with torch.no_grad():
+        decompress_module(module)
+    weight = module.weight.detach().to(dtype)
+    for name in [name for name in module._parameters if name.startswith("weight")]:
+        del module._parameters[name]
+    module.weight = torch.nn.Parameter(weight, requires_grad = False)
+    for name in ("quantization_scheme", "quantization_status", "quantization_enabled", "forward"):
+        vars(module).pop(name, None)
+
+
 def _dequantize_compressed_linears(model):
     """Decode the FP8 / NVFP4 layers of a compressed-tensors model to its own dtype and make it a plain model.
     compressed-tensors itself decodes them in the first forward, so this takes no more memory. PEFT, full finetuning and
@@ -3494,6 +3587,8 @@ def _dequantize_compressed_linears(model):
 
     layers = [(name, module) for name, module in model.named_modules()
               if getattr(module, "weight_scale", None) is not None]
+    embeddings = [module for _, module in layers if _is_packed_embedding(module)]
+    layers = [(name, module) for name, module in layers if not _is_packed_embedding(module)]
     for _, module in layers:
         packed = getattr(module, "weight_packed", None)
         if not isinstance(module, torch.nn.Linear) or (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
@@ -3510,6 +3605,8 @@ def _dequantize_compressed_linears(model):
     class _Tensors(dict):
         get_tensor = dict.__getitem__
 
+    for module in embeddings:
+        _decode_packed_embedding(module, dtype)
     block_size = _fp8_block_size_of(quant)
     while layers:  # popped, so each layer is freed once decoded
         name, module = layers.pop()
@@ -3529,6 +3626,8 @@ def _dequantize_compressed_linears(model):
     if hook is not None:
         hook.remove()
     model.hf_quantizer = None
+    # Trainer reads hf_quantizer of a model marked as quantized.
+    model.is_quantized = False
     for config in (model.config, getattr(model.config, "text_config", None)):
         for name in ("quantization_config", "_pre_quantization_dtype"):
             if config is not None:
@@ -3953,32 +4052,6 @@ def _expert_bank_shape(param, quantized_only = False):
     return tuple(param.shape)
 
 
-def _dequantized_expert(weight, expert):
-    """One expert of a 4-bit stack, bit-identical to dequantizing the whole stack."""
-    import bitsandbytes as bnb
-    from bitsandbytes.functional import QuantState
-
-    state = weight.quant_state
-    shape = tuple(weight._original_shape)
-    per_expert = shape[1] * shape[2]
-    flat = weight.data.reshape(-1)
-    per_element = 2 * flat.element_size()
-    if per_expert % state.blocksize or per_expert % per_element:
-        # Experts not on a block boundary: dequantize the stack once and take the slice.
-        return bnb.functional.dequantize_4bit(weight.data, state).reshape(shape)[expert]
-    absmax = state.absmax
-    if getattr(state, "nested", False):
-        absmax = bnb.functional.dequantize_blockwise(state.absmax, state.state2) + state.offset
-    blocks = per_expert // state.blocksize
-    sub = QuantState(
-        absmax = absmax.float()[expert * blocks : (expert + 1) * blocks].contiguous(),
-        shape = torch.Size(shape[1:]), code = state.code, blocksize = state.blocksize,
-        quant_type = state.quant_type, dtype = state.dtype,
-    )
-    count = per_expert // per_element
-    return bnb.functional.dequantize_4bit(flat[expert * count : (expert + 1) * count].unsqueeze(-1), sub)
-
-
 class _ExpertSource:
     """One dense expert of an (experts, out, in) bank at a time. PEFT packs A by expert and B by rank then expert."""
     def __init__(self, weight, wrapper):
@@ -3988,7 +4061,7 @@ class _ExpertSource:
 
     def expert(self, index):
         if type(self.weight).__name__ == "Params4bit":
-            return _dequantized_expert(self.weight, index)
+            return decode_expert(self.weight, index)
         return self.weight[index]
 
     @torch.no_grad()
@@ -4228,7 +4301,7 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
-            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _EmbeddingLoraSource, _ExpertSource)) and make.write_blocks(f, shape, dtype):
+            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _EmbeddingLoraSource, _ExpertSource, FusedExpertsSource)) and make.write_blocks(f, shape, dtype):
                 continue
             value = make()
             if tuple(value.shape) != shape:
@@ -4437,6 +4510,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if target is not None and dtype.is_floating_point and not (dtype == torch.float32 and kept_fp32(out)):
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
+    entries = fuse_per_expert_entries(entries)
     if expert_adapters or not _prepare_stream_save_layout(hf, entries, allow_rename = bool(packed)):
         return False
 

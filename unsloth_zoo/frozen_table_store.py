@@ -63,14 +63,17 @@ __all__ = [
 ]
 
 from contextlib import contextmanager
+import contextvars
 import copy
 import functools
 import hashlib
 import json
 import mmap
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -171,6 +174,9 @@ _ST_DTYPES = {
     "F32": (torch.float32, 4),
     "F64": (torch.float64, 8),
 }
+for _name, _size in (("uint16", 2), ("uint32", 4), ("uint64", 8)):
+    if hasattr(torch, _name):
+        _ST_DTYPES[f"U{8 * _size}"] = (getattr(torch, _name), _size)
 if hasattr(torch, "float8_e4m3fn"):
     _ST_DTYPES["F8_E4M3"] = (torch.float8_e4m3fn, 1)
 if hasattr(torch, "float8_e5m2"):
@@ -773,6 +779,54 @@ def _available_host_bytes() -> int:
         return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError, AttributeError):
         return 0
+
+
+_SAVE_FOLDER = contextvars.ContextVar("_unsloth_frozen_table_save_folder", default=None)
+
+
+@contextmanager
+def decoded_tables_beside(folder):
+    token = _SAVE_FOLDER.set(os.fspath(folder) if folder else None)
+    try:
+        yield
+    finally:
+        _SAVE_FOLDER.reset(token)
+
+
+def _decoded_table_folder(nbytes: int) -> Optional[str]:
+    folder, available = _SAVE_FOLDER.get(), _available_host_bytes()
+    if nbytes <= _SMALL_TABLE_BYTES or folder is None or not available or nbytes <= 0.5 * available:
+        return None
+    os.makedirs(folder, exist_ok=True)
+    free = shutil.disk_usage(folder).free
+    if free < 2 * nbytes:
+        if nbytes <= 0.9 * available:
+            return None
+        raise RuntimeError(
+            f"Unsloth: saving this model decodes a lookup table of {nbytes / 2**30:.0f} GiB. That needs "
+            f"{2 * nbytes / 2**30:.0f} GiB of free disk space in {folder} (half of it only during the save), and "
+            f"{free / 2**30:.0f} GiB are free. Save the LoRA adapter instead, or save to a larger disk.")
+    return folder
+
+
+def decoded_table_buffer(shape, dtype) -> torch.Tensor:
+    """Uninitialized CPU tensor; if over half the free RAM, a mapped and already-deleted file (its pages can leave RAM)."""
+    shape = tuple(int(d) for d in shape)
+    nbytes = int(np.prod(shape, dtype=np.int64)) * torch.empty((), dtype=dtype).element_size()
+    folder = _decoded_table_folder(nbytes)
+    if folder is None:
+        return torch.empty(shape, dtype=dtype)
+    try:
+        with tempfile.TemporaryFile(dir=folder, prefix=".unsloth_table_") as f:
+            f.truncate(nbytes)
+            mapped = mmap.mmap(f.fileno(), nbytes)
+    except OSError as e:  # some network / FUSE folders cannot be mapped
+        if nbytes > 0.9 * _available_host_bytes():
+            raise RuntimeError(
+                f"Unsloth: a lookup table of {nbytes / 2**30:.0f} GiB does not fit in the RAM and {folder} cannot hold "
+                f"it in a mapped file ({e}). Save to a local disk instead.") from e
+        return torch.empty(shape, dtype=dtype)
+    return torch.frombuffer(mapped, dtype=dtype).view(shape)
 
 
 _SMALL_TABLE_BYTES = 256 << 20
@@ -1527,7 +1581,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
 
     def _decode_all(self, chunk_rows: int = 1 << 20) -> torch.Tensor:
         store = self.frozen_table_store
-        out = torch.empty((self.num_embeddings, *self.row_shape), dtype=self.table_dtype)
+        out = decoded_table_buffer((self.num_embeddings, *self.row_shape), self.table_dtype)
         for lo in range(0, self.num_embeddings, chunk_rows):
             ids = torch.arange(lo, min(lo + chunk_rows, self.num_embeddings))
             out[lo:lo + ids.numel()] = store.gather(ids, dtype=self.table_dtype).cpu()
@@ -2058,6 +2112,49 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
     return make_fp8_tensor_scaled_decode(st_dtype, scale), {"weight_scale": scale.reshape(tuple(scale.shape))}
 
 
+# Set on an nn.Embedding whose checkpoint may store it as fp8 rows and one weight_scale (UNSLOTH_FROZEN_TABLE=gpu).
+SCALED_TABLE_MARK = "_unsloth_maybe_scaled_fp8"
+
+
+@torch.no_grad()
+def scale_fp8_embeddings(model: nn.Module, checkpoint_files, quantizer=None) -> List[str]:
+    """Multiply marked embeddings loaded from fp8 rows by the checkpoint's ``weight_scale``. transformers casts the
+    fp8 rows to the load dtype and drops the scale unless its own fp8 quantizer runs. Returns the scaled names."""
+    marked = [(n, m) for n, m in model.named_modules()
+              if type(m) is nn.Embedding and getattr(m, SCALED_TABLE_MARK, False)]
+    if not marked or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
+        return []
+    method = getattr(getattr(quantizer, "quantization_config", None), "quant_method", None)
+    if str(getattr(method, "value", method)) == "fp8":
+        return []  # FP8Embedding or the dequantizing load applied it
+    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
+    done = []
+    for name, module in marked:
+        found = _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)
+        if not found:
+            continue
+        planes, suffixes = {"weight": [k for k, _ in found]}, {"weight": [x for _, x in found]}
+        try:
+            _, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes)
+        except RuntimeError as e:
+            prefix = found[0][0][: len(found[0][0]) - len(found[0][1])]
+            scales = [k for k in keys if k.startswith(prefix) and "scale" in k[len(prefix):]]
+            if not scales:
+                continue  # rows stored without a scale hold their values
+            raise RuntimeError(f"Unsloth: {name} is stored as fp8 rows with {scales[:2]}, which cannot be applied: "
+                               "only one per-tensor weight_scale is supported.") from e
+        setattr(module, SCALED_TABLE_MARK, False)
+        weight = module.weight
+        # A layer of another pipeline stage is a stand-in without storage.
+        if not extras or weight.is_meta or not all(weight.stride()):
+            continue
+        scale = extras["weight_scale"].reshape(()).to(device=weight.device, dtype=weight.dtype)
+        for rows in weight.data.split(1 << 20):
+            rows.mul_(scale)
+        done.append(name)
+    return done
+
+
 _LOAD_HOOK_INSTALLED = [False]
 _FULL_SAVE = [0]
 
@@ -2092,6 +2189,7 @@ def install_frozen_table_load_hook() -> bool:
         return True
 
     def _bind_after_load(model, checkpoint_files, quantizer):
+        scale_fp8_embeddings(model, checkpoint_files, quantizer)
         unbound = [n for n, m in iter_frozen_table_modules(model) if not m.is_bound]
         if unbound:
             if not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
@@ -2209,10 +2307,11 @@ def _install_save_guard(PreTrainedModel):
     @functools.wraps(original)
     def save_pretrained(self, save_directory, *args, **kwargs):
         _check_save_target(self, save_directory)
-        if not _prepare_full_table_save(self, args, kwargs):
-            return original(self, save_directory, *args, **kwargs)
-        with full_table_export():
-            return original(self, save_directory, *args, **kwargs)
+        with decoded_tables_beside(save_directory):
+            if not _prepare_full_table_save(self, args, kwargs):
+                return original(self, save_directory, *args, **kwargs)
+            with full_table_export():
+                return original(self, save_directory, *args, **kwargs)
 
     save_pretrained._unsloth_frozen_table_guard = True
     PreTrainedModel.save_pretrained = save_pretrained
