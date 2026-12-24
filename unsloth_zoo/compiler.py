@@ -7635,9 +7635,10 @@ def unsloth_compile_transformers(
             )
             bad_torch_modules.add(module)
         elif splits_tokens_by_expert(getattr(modeling_file, module, None)):
-            # Granite MoE (transformers before the GraniteMoeExperts class) and JetMoe split the tokens by per-expert counts.
-            # The router and the experts are not compiled, but a compiled caller inlines them: new counts for almost
-            # every text, so evaluation compiled a new graph per text (3 to 150 s each).
+            # Granite MoE (transformers before the GraniteMoeExperts class) and JetMoe split the tokens by per-expert
+            # counts. The experts are not compiled, but a compiled caller stops there and torch then compiled their
+            # forward on its own, again for every new set of experts with 0 or 1 token: on Windows ROCm one evaluation
+            # of 8 texts built 314 graphs in 434 s, now 3 in 2.3 s.
             print(
                 f"Unsloth: Will not compile {module} since it splits tokens by per-expert counts."
             )
