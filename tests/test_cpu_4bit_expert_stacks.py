@@ -292,6 +292,17 @@ def test_training_lowers_the_loss_and_the_adapter_reloads(checkpoint, tmp_path):
 
 
 @_plain
+def test_decodes_straight_to_the_dtype_of_the_model(checkpoint, monkeypatch):
+    """The checkpoints here decode to float32, as an older one might; the cast after every decode takes about 20 times as long as the decode."""
+    monkeypatch.setenv("UNSLOTH_CPU_BF16", "1")
+    loaded = FastCPUModel.from_pretrained(checkpoint[0], max_seq_length = 32, dtype = torch.bfloat16, load_in_4bit = True)
+    model = loaded[0] if isinstance(loaded, tuple) else loaded
+    states = {s.dtype for p in model.parameters() if type(p).__name__ == "Params4bit"
+              for s in (p.quant_state, *(s for row in getattr(p, "_unsloth_expert_states", ()) for s in row))}
+    assert states == {torch.bfloat16} and torch.isfinite(_logits(model)).all()
+
+
+@_plain
 def test_generates(checkpoint):
     packed, dense = checkpoint
     out = [_load(p, load_in_4bit = p == packed).generate(IDS, attention_mask = torch.ones_like(IDS), max_new_tokens = 8,

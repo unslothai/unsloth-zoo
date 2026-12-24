@@ -533,6 +533,14 @@ def finish_4bit_experts(model, replaced = (), dtype = None):
         model._weight_conversions = [
             c for c in model._weight_conversions if not ours & set(getattr(c, "source_patterns", None) or ())
             and not any(type(op).__name__.startswith("Bnb") for op in getattr(c, "operations", None) or ())]
+    if dtype == torch.bfloat16:
+        # A checkpoint names the dtype it decodes to: float16 in gpt-oss's repos. Decoding a 5760 x 2880 expert straight to
+        # bfloat16 takes 0.7 ms, to float16 or float32 and then a cast 12 to 24 ms (8 threads, Xeon 8559C).
+        for p in model.parameters():
+            if type(p).__name__ == "Params4bit":
+                for state in (getattr(p, "quant_state", None), *(s for row in getattr(p, "_unsloth_expert_states", ()) for s in row)):
+                    if state is not None and state.dtype in (torch.float16, torch.float32):
+                        state.dtype = dtype
     if count:
         for p in model.parameters():
             # transformers 5 keeps the stored dtypes: gpt-oss's repos hold embeddings, routers and biases in float16.
