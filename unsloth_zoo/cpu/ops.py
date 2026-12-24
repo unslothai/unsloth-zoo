@@ -1670,8 +1670,7 @@ def cpu_causal_conv1d(hidden_states, weight, bias = None, activation = None, **k
 
 
 def patch_weight_converter_kwargs():
-    """peft 0.19 loads a MoE adapter with arguments that WeightConverter of transformers 5 does not take. As
-    patch_transformers_weight_converter_kwargs does on the GPU, whose module a CPU load never imports."""
+    """The CPU twin of patch_transformers_weight_converter_kwargs: drops the arguments only peft 0.19 passes."""
     try:
         from transformers.core_model_loading import WeightConverter
     except ImportError:
