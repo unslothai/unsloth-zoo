@@ -1507,11 +1507,26 @@ class FastCPUModel:
         adapter_name = adapter_revision = None
         hub_kwargs = {k: kwargs[k] for k in ("cache_dir", "local_files_only") if k in kwargs}
         adapter_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
-        base = _adapter_base_model(model_name, token, revision, **adapter_kwargs)
+        # A pin holds only for its own repo, so each repo is pinned from the revision asked of it.
+        pins, asked_revision, not_on_hub = {}, revision, set()
+
+        def pinned(repo, asked):
+            if (repo, asked) not in pins:
+                try:
+                    pins[repo, asked] = _pin_revision(repo, asked, token, **hub_kwargs)
+                except LookupError:
+                    pins[repo, asked] = asked
+                    not_on_hub.add(repo)
+            return pins[repo, asked]
+
+        revision = pinned(model_name, asked_revision)
+        base = _adapter_base_model(model_name, token, revision, **(
+            {**adapter_kwargs, "local_files_only": True} if model_name in not_on_hub else adapter_kwargs))
         if base is not None:
             # The caller's revision names the adapter repo's branch; the base keeps the one the adapter recorded.
-            adapter_name, adapter_revision = model_name, revision
-            model_name, revision = base
+            adapter_name, adapter_revision, adapter_asked = model_name, revision, asked_revision
+            model_name, asked_revision = base
+            revision = pinned(model_name, asked_revision)
             # A subfolder locates the adapter inside its repo, not the base model.
             kwargs.pop("subfolder", None)
             _print(f"{adapter_name} is a LoRA adapter; loading its base {model_name} first.")
@@ -1583,6 +1598,7 @@ class FastCPUModel:
             base = _PREQUANTIZED_SUFFIX.sub("", model_name)
             _print(f"{model_name} is pre-quantized; loading {base} for 16-bit training.")
             model_name = base
+            revision = pinned(model_name, asked_revision)
         # Studio's progress / stall-watchdog callback, never a model kwarg; adapter before base, as on GPU.
         on_model_resolved = kwargs.pop("on_model_resolved", None)
         if on_model_resolved is not None:
@@ -1767,9 +1783,10 @@ class FastCPUModel:
         try:
             if adapter_name is not None and tokenizer_name == adapter_name:
                 own_kwargs = {**own_kwargs, **adapter_kwargs, "revision": adapter_revision}
-            elif adapter_name is not None and tokenizer_name != model_name:
+            elif tokenizer_name != model_name:
                 # A separate tokenizer repo: the caller's revision, not the one the adapter recorded for its base.
-                own_kwargs = {**own_kwargs, "revision": adapter_revision}
+                own_kwargs = {**own_kwargs, "revision": pinned(
+                    tokenizer_name, asked_revision if adapter_name is None else adapter_asked)}
             tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, **own_kwargs)
         except (OSError, ValueError):
             if adapter_name is None or tokenizer_name != adapter_name:
@@ -1783,9 +1800,12 @@ class FastCPUModel:
             tokenizer = AutoTokenizer.from_pretrained(model_name, **own_kwargs)
         # Transformers drops these, and the export looks tokenizer.model up again.
         source_keys = ("revision", "cache_dir", "subfolder", "local_files_only")
-        tokenizer._unsloth_tokenizer_source_kwargs = {k: own_kwargs[k] for k in source_keys if k in own_kwargs}
-        model._unsloth_tokenizer_base_source = (
-            model_name, {k: tokenizer_kwargs[k] for k in source_keys if k in tokenizer_kwargs})
+        # Both keep the revision as it was asked for, not this load's pin.
+        asked = {id(pin): name for (_, name), pin in pins.items()}
+        tokenizer._unsloth_tokenizer_source_kwargs, base_source = (
+            {k: asked.get(id(source[k]), source[k]) if k == "revision" else source[k] for k in source_keys if k in source}
+            for source in (own_kwargs, tokenizer_kwargs))
+        model._unsloth_tokenizer_base_source = (model_name, base_source)
         # A saved pad past the base vocab gets its row from the resize below, so repair after it.
         if adapter_name is None and resize_model_vocab is None:
             _fix_cpu_pad_token(model, tokenizer)
@@ -2878,19 +2898,21 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
         _print(f"{type(config).__name__} has no causal LM class; loading its text model ({type(text).__name__}).")
         if "key_mapping" in kwargs or "output_loading_info" in kwargs:
             return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
-        model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
-                                                           output_loading_info = True, **kwargs)
-        if not _text_weights_under_language_model(info):
-            if _misses_weights(model, info, model_name) and _has_image_text_class(config):
-                del model, info
-                return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
-            _refuse_missing_weights(model, info, model_name)
-            return model
         # Llava-style checkpoints nest text weights under language_model; unmapped, they would load random.
-        legacy = any(key.startswith("language_model.") for key in info["unexpected_keys"])
-        del model, info
-        import gc
-        gc.collect()
+        names = _nested_text_names(model_name, text, load_kwargs, kwargs)
+        if names is None:
+            model, info = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text,
+                                                               output_loading_info = True, **kwargs)
+            if not _text_weights_under_language_model(info):
+                if _misses_weights(model, info, model_name) and _has_image_text_class(config):
+                    del model, info
+                    return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
+                _refuse_missing_weights(model, info, model_name)
+                return model
+            names = info["unexpected_keys"]
+            del model, info
+            gc.collect()
+        legacy = any(key.startswith("language_model.") for key in names)
         from transformers import __version__
         from packaging.version import Version
         # transformers 4.x prefixes "model." onto keys when none starts with it, and rejects renames onto lm_head.
@@ -3073,6 +3095,48 @@ def _text_weights_under_language_model(info):
     return False
 
 
+def _nested_text_names(model_name, text, load_kwargs, kwargs):
+    """Tensor names when a load without _TEXT_KEY_MAPPING would find no text weights; None when unsure, and the load decides."""
+    if any(kwargs.get(k) for k in ("gguf_file", "state_dict", "variant", "force_download")) \
+            or kwargs.get("use_safetensors") is False or getattr(text, "transformers_weights", None):
+        return None
+    try:
+        from safetensors import safe_open
+        from transformers import AutoModelForCausalLM
+        from transformers.utils import cached_file
+        model_class = AutoModelForCausalLM._model_mapping[type(text)]
+        if getattr(model_class, "_checkpoint_conversion_mapping", None):
+            return None
+        try:
+            from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        except ImportError:
+            pass
+        else:
+            # transformers may rename this text model's keys itself.
+            if any(get_checkpoint_conversion_mapping(name) for name in (text.model_type, model_class.__name__)):
+                return None
+        hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder") and v is not None}
+        hub.update(token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
+                   _raise_exceptions_for_missing_entries = False)
+        path = cached_file(model_name, "model.safetensors", **hub)
+        if path is not None:
+            with safe_open(path, framework = "pt") as f:
+                names = set(f.keys())
+        else:
+            path = cached_file(model_name, "model.safetensors.index.json", **hub)
+            if path is None:
+                return None
+            with open(path, encoding = "utf-8") as f:
+                names = set(json.load(f)["weight_map"])
+    except Exception:
+        return None
+    if any(name.startswith(("model.embed_tokens.", "model.layers.", "model.norm.")) for name in names):
+        return None
+    nested = [prefix for prefix in ("language_model.model.", "model.language_model.", "model.text_model.")
+              if prefix + "embed_tokens.weight" in names]
+    return names if len(nested) == 1 else None
+
+
 def _drop_text_key_mapping(model):
     """transformers 5.x reverses kept renamings on save: the text checkpoint keeps its own model. / lm_head. names."""
     conversions = getattr(model, "_weight_conversions", None)
@@ -3102,6 +3166,24 @@ def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder
             return f.get_tensor(key)
     except Exception:
         return None
+
+
+def _pin_revision(model_name, revision, token, cache_dir = None, local_files_only = False):
+    """Pin revision to the Hub's current commit; LookupError if the Hub lacks the repo or revision, else revision unchanged."""
+    try:
+        from huggingface_hub import constants
+        from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
+        from transformers.utils.hub import hf_api, resolve_revision  # noqa: F401
+    except ImportError:
+        return revision
+    if local_files_only or constants.HF_HUB_OFFLINE or os.path.exists(model_name):
+        return revision
+    try:
+        return hf_api().resolve_revision(model_name, revision = revision, token = token, cache_dir = cache_dir)
+    except (RepositoryNotFoundError, RevisionNotFoundError) as error:
+        raise LookupError(model_name) from error
+    except Exception:
+        return revision
 
 
 def _adapter_base_model(model_name, token, revision, **hub_kwargs):
