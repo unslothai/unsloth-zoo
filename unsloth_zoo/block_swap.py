@@ -955,6 +955,28 @@ def _as_held(p, value):
     return type(p)(value, p._spec, requires_grad = False)
 
 
+class _KeepShards:
+    """module._apply for a module with swapped DTensor shards: `.to(device)` gives a DTensor a new local tensor, which
+    the swap engine does not know. The old one goes back, so a move leaves swapped shards alone, as it does plain weights."""
+
+    def __init__(self, module, names):
+        self.module, self.names = module, names
+        module.__dict__["_apply"] = self
+
+    def __call__(self, fn, *args, **kwargs):
+        held = {n: _held(p) for n in self.names if (p := self.module._parameters.get(n)) is not None}
+        out = type(self.module)._apply(self.module, fn, *args, **kwargs)
+        for n, local in held.items():
+            p = self.module._parameters[n]
+            if _held(p) is not p:
+                p._local_tensor = local
+        return out
+
+    def remove(self):
+        if self.module.__dict__.get("_apply") is self:
+            del self.module.__dict__["_apply"]
+
+
 def _swappable(module):
     kept = {id(p) for m in module.modules() if getattr(m, "_unsloth_host_kept", False) for p in m.parameters()}
     out = []
@@ -3765,6 +3787,10 @@ class BlockSwap:
         for m in layer.modules():
             if any(p is not None and id(_held(p)) in self.blocks[i].index for p in m._parameters.values()):
                 self.handles.append(m._register_load_state_dict_pre_hook(self._load_state_dict(i), with_module = True))
+            shards = [n for n, p in m._parameters.items()
+                      if p is not None and _held(p) is not p and id(_held(p)) in self.blocks[i].index]
+            if shards:
+                self.handles.append(_KeepShards(m, shards))
 
     def _state_dict(self, i):
         def hook(module, state_dict, prefix, local_metadata):
