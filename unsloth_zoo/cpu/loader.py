@@ -1330,6 +1330,10 @@ def _emulated_dtype(dtype):
 
 def _has_per_layer_table(model_name, config = None, **kwargs):
     """Gemma 3n / 4 E2B and E4B: an embedding table with a vector per token and layer, larger than all other weights."""
+    from transformers import __version__
+    from unsloth_zoo.utils import Version
+    if Version(__version__) < Version("5.0.0"):
+        return False  # its _init_weights cannot recompute the buffers a bf16 load rounds (_refine_rounded_buffers)
     try:
         if config is None:
             from transformers import AutoConfig
@@ -1361,8 +1365,10 @@ def _refine_rounded_buffers(model):
     tables), so that widening the model gives what an fp32 load gives. A value that does not round to the loaded one
     is left alone."""
     saved = set(model.state_dict().keys())
-    refined = 0
+    refined, owners = 0, {}
     for prefix, module in model.named_modules():
+        # The nearest model computes them, as in transformers: Gemma 3n's text model reads its own hidden_size.
+        owner = owners[prefix] = module if hasattr(module, "_init_weights") else owners.get(prefix.rpartition(".")[0], model)
         loaded = {name: value for name, value in module._buffers.items()
                   if value is not None and value.dtype == torch.bfloat16 and f"{prefix}.{name}" not in saved}
         if not loaded:
@@ -1371,12 +1377,12 @@ def _refine_rounded_buffers(model):
         if isinstance(module, torch.nn.Embedding):
             scale = getattr(module, "scalar_embed_scale", None) or module.embedding_dim ** 0.5
             wide = {name: torch.tensor(scale) for name, value in loaded.items() if value.dim() == 0}
-        elif not module._parameters and hasattr(model, "_init_weights"):
+        elif not module._parameters and hasattr(owner, "_init_weights"):
             try:
                 for name, value in loaded.items():
                     module._buffers[name] = value.float()
                 with torch.no_grad():
-                    model._init_weights(module)
+                    owner._init_weights(module)
                 wide = {name: module._buffers[name] for name in loaded}
             except Exception:
                 wide = {}
@@ -1997,6 +2003,7 @@ class FastCPUModel:
                     model, adapter_name, is_trainable = True, **hub, **adapter_layout_kwargs(model, adapter_name, **hub),
                 )
             _portable_wrapped_linear_targets(model)
+            widen_trainable_tables(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
         return model, tokenizer

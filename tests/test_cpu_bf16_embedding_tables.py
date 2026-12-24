@@ -68,6 +68,11 @@ def test_output_is_the_fp32_model_s(model):
     assert model.table.weight.dtype == torch.bfloat16 and model.table.padding_idx == 49
     assert isinstance(model.table, ScaledEmbedding) and type(model.table).__name__ == "ScaledEmbedding"
     assert torch.equal(copy.deepcopy(model).table(ids), out)
+    calls = []
+    hook = model.table.register_forward_pre_hook(lambda module, args: calls.append(args[0]))
+    model.table(ids)
+    hook.remove()
+    assert len(calls) == 1 and calls[0] is ids
     # A trainable copy (modules_to_save) and a widened table run their own forward.
     model.table.float()
     assert torch.equal(model.table(ids), want.table(ids))
@@ -157,6 +162,10 @@ def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
     assert ops.map_tables_from_cache(model, resolve) == 1
     assert model.table.weight is parameter and parameter.data_ptr() != before
     assert torch.equal(model.table(ids), want) and torch.equal(parameter, state["model.table.weight"])
+    with torch.no_grad():  # a LoRA merge writes in place: this process only, never the file
+        parameter[1] += 1
+        assert torch.equal(parameter[1], state["model.table.weight"][1] + 1)
+        parameter[1] = state["model.table.weight"][1]
     # Another table in the file (a fine-tune loaded over it, a local edit) is left alone.
     model.table.weight = torch.nn.Parameter(parameter.detach() + 1, requires_grad = False)
     assert ops.map_tables_from_cache(model, resolve) == 0 and ops.map_tables_from_cache(model, lambda name: None) == 0
@@ -170,3 +179,32 @@ def test_only_hub_models_are_mapped(monkeypatch, tmp_path):
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda repo, name, **kwargs: (repo, name))
     assert loader._map_cached_tables(None, str(tmp_path), None) == 0 and asked == []
     assert loader._map_cached_tables(None, "org/model", None, token = 1) == 1 and asked == [None]
+
+
+def test_a_nested_model_refines_its_own_buffers():
+    class Text(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.width = 128
+            self.register_buffer("scale", torch.tensor(128 ** -0.5).bfloat16(), persistent = False)
+
+        def _init_weights(self, module):
+            if isinstance(module, Text):
+                module.scale.fill_(self.width ** -0.5)
+
+    class Outer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = Text()
+
+        _init_weights = Text._init_weights  # reads a width the outer model does not have
+
+    net = Outer()
+    assert loader._refine_rounded_buffers(net) == 1 and torch.equal(net.model.scale, torch.tensor(128 ** -0.5))
+
+
+def test_transformers_4_loads_in_fp32():
+    """It leaves Gemma 3n's per_layer_input_scale rounded after a bf16 load."""
+    import transformers
+    config = type("Config", (), {"vocab_size_per_layer_input": 8, "hidden_size_per_layer_input": 4})()
+    assert loader._has_per_layer_table("x", config = config) == (int(transformers.__version__.split(".")[0]) >= 5)

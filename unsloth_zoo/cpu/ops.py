@@ -1623,11 +1623,11 @@ def _bf16_table_class(base):
             if weight.dtype != torch.bfloat16 or weight.requires_grad or not isinstance(input_ids, torch.Tensor):
                 return super().forward(input_ids, *args, **kwargs)
             ids, index = torch.unique(input_ids, return_inverse = True)
-            padding_idx, self.padding_idx = self.padding_idx, None  # an index into the whole table
-            try:
-                return torch.func.functional_call(self, {"weight": weight[ids].float()}, (index, *args), kwargs)
-            finally:
-                self.padding_idx = padding_idx
+            # A view of self: base's forward runs without a second call of self's hooks. padding_idx indexes the whole table.
+            rows = object.__new__(base)
+            rows.__dict__ = {**self.__dict__, "padding_idx": None,
+                             "_parameters": {**self._parameters, "weight": weight.index_select(0, ids).float()}}
+            return base.forward(rows, index, *args, **kwargs)
 
     Bf16StoredTable.__name__, Bf16StoredTable.__qualname__ = base.__name__, base.__qualname__
     Bf16StoredTable.__module__ = base.__module__
@@ -1640,13 +1640,12 @@ def bf16_tables_wanted():
 
 def map_tables_from_cache(model, resolve):
     """Windows: transformers reads checkpoints into private memory there, so a kept table takes RAM (4.4 GB for Gemma 4
-    E2B) that nothing can take back. This maps it read-only from the cached checkpoint instead, as every other system
-    loads it: the rows a batch reads come from the file cache, and the rest counts as free. `resolve(filename)` gives the
+    E2B) that nothing can take back. This maps it copy-on-write (a LoRA merge writes in place) from the cached checkpoint
+    instead, as every other system loads it: the rows a batch reads come from the file cache, the rest counts as free. `resolve(filename)` gives the
     path of a cached checkpoint file or None. Returns how many tables were mapped."""
     import json
     import mmap
     import struct
-    import warnings
     tables = {name: module for name, module in model.named_modules()
               if getattr(module, "_unsloth_bf16_table", False) and module.weight.dtype == torch.bfloat16
               and not module.weight.requires_grad}
@@ -1682,11 +1681,8 @@ def map_tables_from_cache(model, resolve):
         begin = start + entry["data_offsets"][0]
         base = begin // mmap.ALLOCATIONGRANULARITY * mmap.ALLOCATIONGRANULARITY
         with open(path, "rb") as f:
-            view = mmap.mmap(f.fileno(), begin - base + 2 * weight.numel(), access = mmap.ACCESS_READ, offset = base)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)  # not writable: the table is frozen
-            table = torch.frombuffer(view, dtype = torch.bfloat16, count = weight.numel(), offset = begin - base)
-        table = table.view(weight.shape)
+            view = mmap.mmap(f.fileno(), begin - base + 2 * weight.numel(), access = mmap.ACCESS_COPY, offset = base)
+        table = torch.frombuffer(view, dtype = torch.bfloat16, count = weight.numel(), offset = begin - base).view(weight.shape)
         rows = torch.linspace(0, weight.shape[0] - 1, 64).long()
         if torch.equal(table[rows].view(torch.int16), weight.detach()[rows].view(torch.int16)):
             weight.data = table
