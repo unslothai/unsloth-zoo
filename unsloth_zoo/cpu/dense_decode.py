@@ -42,6 +42,7 @@ def _kind(module):
     if getattr(module, "_unsloth_gguf_packed_linear", False):
         packed = module._parameters.get("weight_packed", None)
         if packed is None or packed.device.type != "cpu" or packed.dim() != 2 or packed.requires_grad \
+                or packed.is_inference() \
                 or "_unsloth_gguf_packed_home" in module.__dict__:
             return None
         return "gguf"
@@ -49,6 +50,7 @@ def _kind(module):
         weight = module.weight
         state = getattr(weight, "quant_state", None)
         if state is None or weight.device.type != "cpu" or weight.requires_grad or module.compute_dtype is None \
+                or weight.is_inference() \
                 or getattr(state, "packing_format_for_cpu", False) \
                 or tuple(state.shape) != (module.out_features, module.in_features):
             return None
@@ -84,8 +86,9 @@ def _autocast_dtype():
         return torch.get_autocast_cpu_dtype() if torch.is_autocast_cpu_enabled() else None
 
 
-def _dense_forward(module, kind, forward):
+def _dense_forward(module, kind, forward, room):
     kept = {}
+    numel = module.in_features * module.out_features
 
     def wrapped(x, *args, **kwargs):
         if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
@@ -98,7 +101,12 @@ def _dense_forward(module, kind, forward):
         key = (dtype, _key(module, kind))
         weight = kept.get(key, None)
         if weight is None:
-            kept.clear()
+            if kept:
+                room[0] += numel * next(iter(kept))[0].itemsize
+                kept.clear()
+            if numel * dtype.itemsize > room[0]:
+                return forward(x)
+            room[0] -= numel * dtype.itemsize
             weight = kept[key] = _decode(module, kind, dtype)
         ENGAGED[0] += 1
         bias = None if module.bias is None else module.bias.to(dtype)
@@ -107,47 +115,35 @@ def _dense_forward(module, kind, forward):
     return wrapped
 
 
-def _element_size():
-    from .runtime import cpu_bf16_supported
-    return 2 if cpu_bf16_supported() else 4
-
-
 class dense_decode:
     def __init__(self, model, new_tokens = None):
         self.model, self.new_tokens = model, new_tokens
         self.active = 0
         self._patched = []
 
-    def _fitting(self):
+    def _eligible(self):
+        """([(module, kind), ...], [bytes the unpacked weights may use])"""
         if not _enabled() or not isinstance(self.model, torch.nn.Module) or \
                 (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS):
-            return []
+            return [], [0]
         found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
-            return []
+            return [], [0]
         from .runtime import _local_world_size, available_ram
         available = available_ram()
         if available is None:
-            return []
+            return [], [0]
         # Every training process on this host reads the same free RAM and keeps its own weights.
         room = min(_RAM_SHARE * available, available - _RAM_RESERVE) / _local_world_size()
-        size, chosen = _element_size(), []
-        for module, kind in found:
-            # A model loaded in float32 computes in it on a bf16 CPU too.
-            compute = getattr(module, "compute_dtype", None)
-            room -= max(size, compute.itemsize if compute is not None else 0) * module.in_features * module.out_features
-            if room < 0:
-                break
-            chosen.append((module, kind))
-        return chosen
+        return (found if room > 0 else []), [room]
 
     def __enter__(self):
         try:
-            chosen = self._fitting()
+            found, room = self._eligible()
         except Exception:
-            chosen = []
-        for module, kind in chosen:
-            module.forward = _dense_forward(module, kind, module.forward)
+            found, room = [], [0]
+        for module, kind in found:
+            module.forward = _dense_forward(module, kind, module.forward, room)
             self._patched.append(module)
         self.active = len(self._patched)
         return self
