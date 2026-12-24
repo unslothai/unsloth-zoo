@@ -132,6 +132,19 @@ def test_weights_that_do_not_fit_decode_per_token(monkeypatch):
         assert ctx.active == 0
 
 
+def test_float32_models_count_four_bytes_per_weight_on_a_bf16_cpu(monkeypatch):
+    model = _model("gguf").train()
+    packed = [m for m in model.modules() if isinstance(m, PackedLinear)]
+    monkeypatch.setattr(dd, "_element_size", lambda: 2)
+    monkeypatch.setattr(dd, "_RAM_RESERVE", 0)
+    room = 4 * sum(m.in_features * m.out_features for m in packed[:3])
+    monkeypatch.setattr(runtime, "available_ram", lambda: int(room / dd._RAM_SHARE) + 8)
+    for m in packed:
+        m.compute_dtype = torch.float32
+    with dd.dense_decode(model, 8) as ctx:
+        assert ctx.active == 3
+
+
 def test_gradients_hooks_and_short_calls_keep_the_packed_path(monkeypatch):
     model = _model("gguf").train()
     packed = [m for m in model.modules() if isinstance(m, PackedLinear)]

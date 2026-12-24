@@ -137,12 +137,7 @@ class dense_decode:
         if not _enabled() or not isinstance(self.model, torch.nn.Module) or \
                 (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS):
             return []
-        found, seen = [], set()
-        for module in self.model.modules():
-            kind = _kind(module) if id(module) not in seen else None
-            if kind is not None:
-                seen.add(id(module))
-                found.append((module, kind))
+        found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
             return []
         from .runtime import _local_world_size, available_ram
@@ -153,7 +148,9 @@ class dense_decode:
         room = min(_RAM_SHARE * available, available - _RAM_RESERVE) / _local_world_size()
         size, chosen = _element_size(), []
         for module, kind in found:
-            room -= size * module.in_features * module.out_features
+            # A model loaded in float32 computes in it on a bf16 CPU too.
+            compute = getattr(module, "compute_dtype", None)
+            room -= max(size, compute.itemsize if compute is not None else 0) * module.in_features * module.out_features
             if room < 0:
                 break
             chosen.append((module, kind))
