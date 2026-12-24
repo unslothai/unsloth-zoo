@@ -912,6 +912,50 @@ def test_a_correct_split_export_reports_nothing(llama_cpp, tmp_path):
     assert llama_cpp._gguf_shape_problems(model, readers, sample_size = 8) == []
 
 
+@pytest.mark.parametrize("wrong", [False, True])
+def test_a_file_from_a_current_llama_quantize_has_the_models_shapes(llama_cpp, tmp_path, wrong):
+    """Since December 2026 llama-quantize stores 4 dimensions for every tensor: a (4, 8) weight as (1, 1, 4, 8)."""
+    path = write_gguf(
+        tmp_path / "model.Q4_K_M.gguf", keys = UNIVERSAL,
+        tensors = {
+            "blk.0.attn_q.weight": np.ones((1, 1, 8, 4) if wrong else (1, 1, 4, 8), dtype = np.float32),
+            "blk.0.attn_norm.weight": np.ones((1, 1, 1, 8), dtype = np.float32),
+        },
+    )
+    model = _FakeModel({
+        "model.layers.0.self_attn.q_proj.weight": (4, 8),
+        "model.layers.0.input_layernorm.weight": (8,),
+    })
+    readers = [(path, llama_cpp._open_gguf_reader(path))]
+    problems = llama_cpp._gguf_shape_problems(model, readers, sample_size = 8)
+    assert [problem.split("`")[1] for problem in problems] == ["blk.0.attn_q.weight"] * wrong
+
+
+@pytest.mark.parametrize("stored, model_shape, other, accepted", [
+    ((1, 1, 4, 8), (4, 8), (8,), False),
+    ((8,), (1, 8), (8,), False),
+    ((1, 8), (1, 8), (8,), True),
+    ((1, 3, 4, 4), (1, 3, 4, 4), (1, 1, 1, 8), True),
+    ((1, 3, 4, 4), (1, 3, 4, 4), (8,), True),
+    ((1, 1, 4, 4), (1, 3, 4, 4), (1, 1, 1, 8), False),
+    ((1, 3, 4, 4), (3, 1, 4, 4), (1, 1, 1, 8), False),
+])
+def test_only_a_fully_padded_file_gets_padded_shapes(llama_cpp, tmp_path, stored, model_shape, other, accepted):
+    path = write_gguf(
+        tmp_path / "model.gguf", keys = UNIVERSAL,
+        tensors = {
+            "blk.0.attn_q.weight": np.ones(stored, dtype = np.float32),
+            "blk.0.attn_norm.weight": np.ones(other, dtype = np.float32),
+        },
+    )
+    model = _FakeModel({
+        "model.layers.0.self_attn.q_proj.weight": model_shape,
+        "model.layers.0.input_layernorm.weight": (8,),
+    })
+    problems = llama_cpp._gguf_shape_problems(model, [(path, llama_cpp._open_gguf_reader(path))], sample_size = 8)
+    assert (problems == []) == accepted
+
+
 def test_an_unreadable_later_shard_does_not_break_the_shape_pass(llama_cpp, tmp_path):
     """An unreadable shard is already fatal in the metadata pass, so the shape pass skips it and still checks the readable shards."""
     model, readers = _two_shard_readers(llama_cpp, tmp_path, (2, 2))

@@ -4814,7 +4814,7 @@ def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False
     # Meta-device count, so MoE experts and vision towers are included; None = use the formula.
     import fnmatch
     import transformers
-    from accelerate import init_empty_weights
+    from .meta_init import init_empty_weights_no_alloc
 
     quant_config = getattr(config, "quantization_config", None) or {}
     if not isinstance(quant_config, dict): quant_config = quant_config.to_dict()
@@ -4841,7 +4841,7 @@ def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False
         auto_class = getattr(transformers, auto_class, None)
         if auto_class is None: continue
         try:
-            with init_empty_weights():
+            with init_empty_weights_no_alloc():
                 meta_model = auto_class.from_config(config)
             break
         except Exception:

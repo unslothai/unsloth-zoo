@@ -2215,7 +2215,8 @@ def train_on_responses_only(
         import warnings as _w
         with _w.catch_warnings():
             _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-            return dataset.map(_tokenize_and_mask if fuse else _tokenize_fn, **_map_kwargs), fuse
+            with _tokenizer_threads(_map_kwargs.get("num_proc")):
+                return dataset.map(_tokenize_and_mask if fuse else _tokenize_fn, **_map_kwargs), fuse
     pass
 
     # Drop samples with all labels -100 (no training signal). Happens when
@@ -3847,6 +3848,8 @@ pass
 
 from datasets import (Dataset, Features, IterableDataset, Value,)
 from datasets.formatting.formatting import LazyBatch
+from .datasets_video_reader import patch_datasets_missing_video_reader
+patch_datasets_missing_video_reader()
 try:
     from trl.trainer.utils import ConstantLengthDataset
 except:
@@ -4103,6 +4106,32 @@ def _sweep_stale_map_dirs(parent):
                 shutil.rmtree(os.path.join(parent, name), ignore_errors = True)
     except Exception:
         pass
+
+
+@_contextlib.contextmanager
+def _tokenizer_threads(num_proc):
+    """Lend a tokenizing map() without worker processes (`num_proc` None) the tokenizer's own threads, if unsloth_zoo
+    turned them off at import."""
+    import os, sys
+
+    zoo = sys.modules.get("unsloth_zoo")
+    forked = sys.platform != "win32" and getattr(zoo, "_TOKENIZER_THREADS_PID", None) != os.getpid()
+    if num_proc is not None or forked:
+        yield
+        return
+    value = os.environ.get("TOKENIZERS_PARALLELISM")
+    if value is None:
+        # datasets' map(num_proc) leaves "false" in the process environment, unseen by os.environ.
+        os.unsetenv("TOKENIZERS_PARALLELISM")
+    if value != "False" or not getattr(zoo, "_TOKENIZER_THREADS_OFF", False):
+        yield
+        return
+    # Unset, not "true": only then do the tokenizers turn themselves off in a process another thread forks meanwhile.
+    del os.environ["TOKENIZERS_PARALLELISM"]
+    try:
+        yield
+    finally:
+        os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
 
 def _map_to_disk_kwargs(dataset):
@@ -4511,7 +4540,7 @@ def sft_prepare_dataset(
         else:
             map_kwargs["batch_size"] = _iterable_batch_size(dataset)
         # Tokenize an in-memory dataset into a temp file, not anonymous RAM; only these maps, not packing.
-        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs
+        from unsloth_zoo.dataset_utils import _map_to_disk_kwargs, _tokenizer_threads
         _tokenize_map_kwargs = {**map_kwargs, **_map_to_disk_kwargs(dataset)}
 
         if do_messages or do_prompt_completion:
@@ -4608,7 +4637,8 @@ def sft_prepare_dataset(
                     template_kwargs = dict(example.get("chat_template_kwargs") or {})
                     if training_chat_template is not None:
                         template_kwargs["chat_template"] = training_chat_template
-                    tools = _row_tools(example)
+                    # Match TRL. Llama renders tool instructions even for an empty list.
+                    tools = _row_tools(example) or None
                     prompt = _clean_messages(example["prompt"])
                     completion = _clean_messages(example["completion"])
                     prompt_ids = processing_class.apply_chat_template(
@@ -4701,11 +4731,12 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                dataset = dataset.map(
-                    _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
-                    batched=_batch_map,
-                    remove_columns=source_column_names, **_tokenize_map_kwargs,
-                )
+                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                    dataset = dataset.map(
+                        _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
+                        batched=_batch_map,
+                        remove_columns=source_column_names, **_tokenize_map_kwargs,
+                    )
             # Drop rows truncation left without a target, as TRL does.
             # Prompt-history assistant turns are no target while completion_mask applies.
             pc_completion_only = getattr(self, "completion_only_loss", None)
@@ -4757,7 +4788,8 @@ def sft_prepare_dataset(
                 if training_chat_template is not None:
                     template_kwargs["chat_template"] = training_chat_template
                 messages = _clean_messages(example["messages"])
-                tools = _row_tools(example)
+                # Keep this in both map functions so datasets invalidates old tokenized rows.
+                tools = _row_tools(example) or None
                 processed = processing_class.apply_chat_template(
                     messages, tools = tools,
                     tokenize = True, return_dict = True,
@@ -4812,11 +4844,12 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message = ".*couldn't be hashed properly.*")
-                dataset = dataset.map(
-                    _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
-                    batched=_batch_map,
-                    remove_columns=source_column_names, **_tokenize_map_kwargs,
-                )
+                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                    dataset = dataset.map(
+                        _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
+                        batched=_batch_map,
+                        remove_columns=source_column_names, **_tokenize_map_kwargs,
+                    )
             if assistant_only_loss:
                 # Truncation can drop every assistant token; such a row has no target.
                 if _batched_columns(dataset):
@@ -4831,7 +4864,8 @@ def sft_prepare_dataset(
             import warnings as _w
             with _w.catch_warnings():
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
-                dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
+                with _tokenizer_threads(map_kwargs.get("num_proc")):
+                    dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
 
         # VLMs need .pad; switch the data collator
         # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.

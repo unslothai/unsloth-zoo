@@ -180,12 +180,13 @@ def test_patches_are_noops_without_port(monkeypatch):
     patch_module.patch_deepseek_v41_grouped_lora()
 
 
-def test_auto_targets_cover_engram_and_skip_indexer(impl):
+def test_auto_targets_cover_engram_and_skip_indexer(impl, monkeypatch):
     import re
 
     DeepseekV41TextConfig = impl.TextConfig
     DeepseekV41ForCausalLM = impl.modeling.DeepseekV41ForCausalLM
 
+    from unsloth_zoo import peft_utils
     from unsloth_zoo.peft_utils import get_peft_regex
 
     config = DeepseekV41TextConfig(
@@ -208,8 +209,24 @@ def test_auto_targets_cover_engram_and_skip_indexer(impl):
     }
     assert {n.rsplit(".", 1)[-1] for n in hit} == expected
     assert "lm_head" not in hit
-    explicit = get_peft_regex(model, True, True, True, True, target_modules = ["q_b_proj"])
-    assert any(re.fullmatch(explicit, n) for n in linears if ".indexer." in n)
+
+    def explicit(*targets, **flags):
+        regex = get_peft_regex(model, target_modules = list(targets), **flags)
+        return {n for n in linears if re.fullmatch(regex, n)}
+
+    # The attention and its indexer both have a q_b_proj. The bare name means the one that learns.
+    in_indexer = {n for n in linears if n.endswith(".indexer.q_b_proj")}
+    in_attention = {n for n in linears if n.endswith(".q_b_proj")} - in_indexer
+    assert in_indexer and in_attention
+    assert explicit("q_b_proj") == in_attention
+    # Pointing at the indexer is a choice: it is taken, with a warning that it will not train.
+    warnings = []
+    monkeypatch.setattr(peft_utils.logger, "warning", lambda message, *a, **k: warnings.append(message))
+    assert explicit("indexer.q_b_proj") == in_indexer
+    assert explicit("q_b_proj", "indexer.q_b_proj") == in_attention | in_indexer
+    one = sorted(in_indexer)[0]
+    assert explicit(one) == {one}
+    assert len(warnings) == 3 and all("will not train" in message for message in warnings), warnings
 
 
 def test_num_experts_alias_and_cpu_runtime_loads_the_patch(impl):
@@ -261,6 +278,21 @@ def test_grouped_lora_defers_to_a_registered_custom_module(impl):
     peft_model = get_peft_model(_tiny_model(impl), config)
     wrapped = [m for n, m in peft_model.named_modules() if n.endswith("self_attn.o_a_proj")]
     assert wrapped and all(type(m) is CallerGroupedLoRA for m in wrapped)
+
+
+def test_a_dora_adapter_added_to_a_grouped_lora_is_not_applied_as_plain_lora(impl):
+    _patches()
+    from peft import LoraConfig, get_peft_model
+
+    ids = torch.randint(0, 256, (1, 16), generator = torch.Generator().manual_seed(2))
+    model = get_peft_model(_tiny_model(impl), LoraConfig(r = 4, target_modules = ["o_a_proj"])).eval()
+    dora = LoraConfig(r = 4, target_modules = ["o_a_proj"], use_dora = True, init_lora_weights = False)
+    model.add_adapter("dora", dora)
+    with torch.no_grad(), model.disable_adapter():
+        base = model(input_ids = ids).logits
+    model.set_adapter("dora")
+    with torch.no_grad():
+        torch.testing.assert_close(model(input_ids = ids).logits, base)
 
 
 def test_no_placement_bare_names_are_relative_to_no_split_modules(impl):

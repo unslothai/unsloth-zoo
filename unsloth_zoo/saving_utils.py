@@ -467,9 +467,13 @@ def _is_bnb_4bit_base(module):
 pass
 
 
-# Stochastic rounding: round to nearest drops low-lr LoRA deltas below half a 16-bit ulp of W.
-_MERGE_ROUNDING_MODES = ("nearest", "stochastic")
-_MERGE_ROUNDING_DEFAULT = "stochastic"
+# Round to nearest is the closest 16-bit weight, but drops low-lr LoRA deltas below half a 16-bit ulp of W. Stochastic
+# rounding keeps them on average for a little more noise. "auto": nearest where it keeps _MERGE_KEEP of a layer's LoRA,
+# else stochastic (Unsloth Studio applies the same rule to image and video LoRAs).
+_MERGE_ROUNDING_MODES = ("auto", "nearest", "stochastic")
+_MERGE_ROUNDING_DEFAULT = "auto"
+_MERGE_KEEP = 0.98
+_MERGE_SAMPLE_ROWS = 256
 _SR_CHUNK = 1 << 24
 _SR_SEED = 0x2B7E1516
 
@@ -522,11 +526,45 @@ def _stochastic_round(W, dtype, key):
 pass
 
 
+def _sample_rows(W):
+    # A copy of rows spread over W; a stack of experts counts as one long list of rows.
+    total = W.shape[:-1].numel()
+    rows = torch.arange(0, total, max(1, total // _MERGE_SAMPLE_ROWS), device = W.device)
+    return W[torch.unravel_index(rows, W.shape[:-1])].float()
+pass
+
+
+def _with_base_rows(merged, base_rows):
+    # What `merged` was before its LoRA, for _round_merged_weight. A copy or view of `merged` loses it: it then rounds
+    # stochastically, which never drops a LoRA.
+    merged._unsloth_base_rows = base_rows
+    return merged
+pass
+
+
+def _nearest_keeps_lora(W, base_rows, dtype):
+    want = _sample_rows(W)
+    change = want - base_rows
+    # Unchanged rows (tokens never seen, experts without a LoRA): the sample may miss the rows the LoRA is in.
+    if not change.ne(0).any(-1).all(): return False
+    return bool(((want.to(dtype).float() - base_rows) * change).sum() >= _MERGE_KEEP * change.square().sum())
+pass
+
+
 def _round_merged_weight(W, dtype, key):
-    if dtype in (torch.bfloat16, torch.float16) and W.dtype == torch.float32 \
-            and _merge_rounding_mode() == "stochastic":
-        return _stochastic_round(W, dtype, key)
-    return W
+    base_rows = W.__dict__.pop("_unsloth_base_rows", None)
+    if dtype not in (torch.bfloat16, torch.float16) or W.dtype != torch.float32: return W
+    mode = _merge_rounding_mode()
+    if mode == "nearest" or (mode == "auto" and base_rows is not None and _nearest_keeps_lora(W, base_rows, dtype)):
+        return W
+    del base_rows
+    return _stochastic_round(W, dtype, key)
+pass
+
+
+def _store_merged(W, dtype, key):
+    # `dtype` must be the one stored: a second cast (fp16 model, bf16 checkpoint) rounds the delta away.
+    return _round_merged_weight(W, dtype, key).to(dtype)
 pass
 
 
@@ -594,9 +632,9 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
         new_size = lora_B.shape[0]
         W_new = torch.zeros(new_size, W.shape[1], dtype=W.dtype, device=W.device)
         W_new[:min(W.shape[0], new_size)] = W[:new_size]
-        W = W_new.addmm_(lora_B, lora_A, alpha=lora_stats.alpha)
-    else:
-        W = W.addmm_(lora_B, lora_A, alpha=lora_stats.alpha)
+        W = W_new
+    base_rows = _sample_rows(W.t() if flip else W)
+    W = W.addmm_(lora_B, lora_A, alpha=lora_stats.alpha)
     # DoRA as in PEFT: the merged W0 + delta is scaled by m / (per-output-row L2 norm over the input dim); W already holds it, so fold m onto it.
     magnitude = getattr(lora_stats, "magnitude", None)
     if magnitude is not None:
@@ -610,7 +648,7 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
         W = (magnitude / weight_norm).unsqueeze(1) * W
     if not torch.isfinite(torch.amax(W)).item():
         raise ValueError('Unsloth: Merge failed as there are infinite elements in ' + name)
-    return W.t().contiguous() if flip else W
+    return _with_base_rows(W.t().contiguous() if flip else W, base_rows)
 pass
 
 
@@ -1408,6 +1446,7 @@ def _merge_and_overwrite_lora(
     source_path = None,
     fp8_shard_files = None,
     fp8_fp4_experts = False,
+    fp8_drop_kv_scales = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Merges LoRA and overwrites the safetensors file it was merged to (written from source_path when given)
@@ -1440,6 +1479,7 @@ def _merge_and_overwrite_lora(
             header_cache = fp8_header_cache,
             shard_files = fp8_shard_files,
             fp4_experts = fp8_fp4_experts,
+            drop_kv_scales = fp8_drop_kv_scales,
         )
     pass
 
@@ -1612,13 +1652,14 @@ def _merge_and_overwrite_lora(
 
                         if proj_type == "gate_proj":
                              merged_W = _merge_moe_gate_expert(
-                                W, lora_stats, expert_idx, num_experts, output_dtype or W.dtype
+                                W, lora_stats, expert_idx, num_experts, torch.float32
                             )
                         else:
                              merged_W = _merge_moe_up_expert(
-                                W, lora_stats, expert_idx, num_experts, output_dtype or W.dtype
+                                W, lora_stats, expert_idx, num_experts, torch.float32
                             )
 
+                        merged_W = _store_merged(merged_W, W.dtype, key)
                         _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_W, W.dtype)
                         processed_mxfp4_keys.add(key)
 
@@ -1645,8 +1686,9 @@ def _merge_and_overwrite_lora(
                             logger.info(f"[merge_debug] Applying down_proj LoRA for {fused_key} expert {expert_idx}")
                         down_W = file.get_tensor(key)
                         merged_down = _merge_moe_down_proj_expert(
-                            down_W, lora_stats, expert_idx, num_experts, output_dtype or down_W.dtype
+                            down_W, lora_stats, expert_idx, num_experts, torch.float32
                         )
+                        merged_down = _store_merged(merged_down, down_W.dtype, key)
                         _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_down, down_W.dtype)
                         processed_mxfp4_keys.add(key)
                         if fused_key not in counted_lora_modules:
@@ -1990,9 +2032,13 @@ def _merge_moe_expert_quant_aware(
             return False
         W, requant_fn = loaded
 
-    merged = merge_fn(W, lora_stats, expert_idx, num_experts, output_dtype or W.dtype)
+    merged = merge_fn(
+        W, lora_stats, expert_idx, num_experts,
+        torch.float32 if requant_fn is None else output_dtype or W.dtype,
+    )
 
     if requant_fn is None:
+        merged = _store_merged(merged, W.dtype, key)
         write_dtype = W.dtype
     else:
         merged, write_dtype, extra_writes = requant_fn(merged)
@@ -2218,22 +2264,19 @@ def _merge_moe_gate_or_up_expert(W, lora_stats, expert_idx, num_experts, output_
         a_f     = a_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
         b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
 
+        W = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
         if layout == "swapped":
             half = a_f if ungated else (a_f[:, :I] if role == "gate" else a_f[:, I:])
             delta = b_f @ half
-            merged = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta.transpose(0, 1), alpha = lora_stats.alpha,
-            )
+            merged = W.add(delta.transpose(0, 1), alpha = lora_stats.alpha)
         else:
             half = b_f if ungated else (b_f[:I, :] if role == "gate" else b_f[I:, :])
             delta = half @ a_f
-            merged = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta, alpha = lora_stats.alpha,
-            )
+            merged = W.add(delta, alpha = lora_stats.alpha)
 
         merged = _trained_merged_weight(lora_stats, merged, role, expert_idx)
         _MOE_MERGE_STATE["applied"] += 1
-        return merged.to(output_dtype)
+        return _with_base_rows(merged.to(output_dtype), _sample_rows(W))
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # A misspelled UNSLOTH_MOE_LORA_B_LAYOUT is a configuration mistake, not an expert
         # this merge can skip. Recording it as a fallback returns the base weight unmerged,
@@ -2306,18 +2349,15 @@ def _merge_moe_down_proj_expert(down_W, lora_stats, expert_idx, num_experts, out
         b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
 
         delta = b_f @ a_f
+        down_W = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
         if layout == "swapped":
-            merged = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta.transpose(0, 1), alpha = lora_stats.alpha,
-            )
+            merged = down_W.add(delta.transpose(0, 1), alpha = lora_stats.alpha)
         else:
-            merged = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta, alpha = lora_stats.alpha,
-            )
+            merged = down_W.add(delta, alpha = lora_stats.alpha)
 
         merged = _trained_merged_weight(lora_stats, merged, "down", expert_idx)
         _MOE_MERGE_STATE["applied"] += 1
-        return merged.to(output_dtype)
+        return _with_base_rows(merged.to(output_dtype), _sample_rows(down_W))
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same as the gate/up merge: a misspelled layout must re-raise, not be recorded as an expert that merged unchanged and was written out.
         raise
@@ -2530,6 +2570,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             _num_experts_disk = _fused_W.shape[0]
             _device = _active_merge_device()
             _fused_dev = _fused_W.to(_device, dtype = torch.float32, non_blocking = _merge_non_blocking())
+            # With use_dequant_base the LoRA lands on another base than this one: left unknown.
+            _base_rows = None if use_dequant_base else _sample_rows(_fused_dev)
             _merged_any = False
             for _idx, (_lk, _ls) in _experts.items():
                 if _idx >= _num_experts_disk or _ls.lora_A is None or _ls.lora_B is None:
@@ -2544,7 +2586,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             if _merged_any:
                 _write_tensor_direct_torch(
                     mm, header_metadata, length_of_header,
-                    _fused_key, _fused_dev.to(_fused_W.dtype), _fused_W.dtype,
+                    _fused_key,
+                    _store_merged(_with_base_rows(_fused_dev, _base_rows), _fused_W.dtype, _fused_key), _fused_W.dtype,
                 )
                 processed_mxfp4_keys.add(_fused_key)
 
@@ -2605,8 +2648,9 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         )
                     # Merge LoRA into fused 3D tensor
                     merged_gate_up = _merge_moe_fused_gate_up_expert(
-                        gate_up_W, lora_stats, output_dtype or gate_up_W.dtype, is_transposed=_is_transposed_format
+                        gate_up_W, lora_stats, torch.float32, is_transposed=_is_transposed_format
                     )
+                    merged_gate_up = _store_merged(merged_gate_up, gate_up_W.dtype, gate_up_key)
                     _write_tensor_direct_torch(
                         mm,
                         header_metadata,
@@ -2639,8 +2683,9 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         )
                     # Merge LoRA into fused 3D tensor
                     merged_down = _merge_moe_fused_down_proj_expert(
-                        down_W, lora_stats, output_dtype or down_W.dtype, is_transposed=_is_transposed_format
+                        down_W, lora_stats, torch.float32, is_transposed=_is_transposed_format
                     )
+                    merged_down = _store_merged(merged_down, down_W.dtype, down_key)
                     _write_tensor_direct_torch(
                         mm,
                         header_metadata,
@@ -2843,6 +2888,7 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
         lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
         lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
 
+        base_rows = _sample_rows(gate_up_merged)
         gate_up_merged = _apply_fused_expert_lora_delta(
             gate_up_merged, lora_A_dev, lora_B_dev, num_experts, rank,
             dim_A, dim_B, lora_stats.alpha, use_transpose,
@@ -2850,7 +2896,7 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
 
         gate_up_merged = _trained_merged_weight(lora_stats, gate_up_merged, "gate_up")
         _MOE_MERGE_STATE["applied"] += 1
-        return gate_up_merged.to(output_dtype)
+        return _with_base_rows(gate_up_merged.to(output_dtype), base_rows)
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same reasoning as the per-expert helpers: a misspelled layout is a configuration
         # mistake, and _merge_moe_experts_file writes whatever this returns.
@@ -2930,6 +2976,7 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
         lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
         lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
 
+        base_rows = _sample_rows(down_merged)
         down_merged = _apply_fused_expert_lora_delta(
             down_merged, lora_A_dev, lora_B_dev, num_experts, rank,
             dim_A, dim_B, lora_stats.alpha, use_transpose,
@@ -2937,7 +2984,7 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
 
         down_merged = _trained_merged_weight(lora_stats, down_merged, "down")
         _MOE_MERGE_STATE["applied"] += 1
-        return down_merged.to(output_dtype)
+        return _with_base_rows(down_merged.to(output_dtype), base_rows)
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same reasoning as the per-expert helpers: a misspelled layout is a configuration
         # mistake, and _merge_moe_experts_file writes whatever this returns.
@@ -3013,7 +3060,7 @@ def _fold_perexpert_lora_into_fused(W, fused_base_name, converted_lora_weights):
         # W[idx] is (in, out); _merge_lora expects a Linear weight (out, in).
         _w_lin = W[_idx].transpose(0, 1).contiguous()
         _merged = _merge_lora(_w_lin, _ls, f"{fused_base_name}.{_idx}")
-        W[_idx] = _merged.transpose(0, 1).to(dtype = W.dtype, device = W.device)
+        W[_idx] = _store_merged(_merged, W.dtype, f"{fused_base_name}.{_idx}").transpose(0, 1).to(W.device)
         folded += 1
     return folded
 pass
@@ -3163,12 +3210,14 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                     _refuse_dora_on_moe(lora_stats)
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] DEQUANTIZING MXFP4 & MERGING LoRA into Key Group: {base_name}")
-                    count += 1; W = _merge_lora(W, lora_stats, output_key)
+                    count += 1; W = _store_merged(_merge_lora(W, lora_stats, output_key), output_dtype, output_key)
                 elif (_pw_stats := _paramwrapper_expert_lora(converted_lora_weights, base_name)) is not None:
                     # Dequantized W is GPT-OSS (E, in, out), hence is_transposed.
                     _merge_fused = (_merge_moe_fused_gate_up_expert if base_name.endswith(".gate_up_proj")
                                     else _merge_moe_fused_down_proj_expert)
-                    W = _merge_fused(W, _pw_stats, output_dtype or W.dtype, is_transposed = True)
+                    W = _store_merged(
+                        _merge_fused(W, _pw_stats, torch.float32, is_transposed = True), output_dtype or W.dtype, output_key,
+                    )
                     count += 1
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] DEQUANTIZING MXFP4 & MERGING expert LoRA into Key Group: {base_name}")
@@ -3203,7 +3252,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
             if W is not None and lora_stats is not None and hasattr(lora_stats, 'lora_A') and lora_stats.lora_A is not None:
                 if not action_logged:
                     count += 1
-                    W = _merge_lora(W, lora_stats, output_key)
+                    W = _store_merged(_merge_lora(W, lora_stats, output_key), output_dtype, output_key)
                     action_logged = True
             elif (W is not None and lora_stats is not None and not action_logged
                   and getattr(lora_stats, "lora_A", None) is None
@@ -3436,6 +3485,15 @@ def _nvfp4_bases(keys):
 pass
 
 _FP8_TABLE_SHARD = re.compile(r"^(.*)\.shard_\d+$")
+# compressed-tensors kv_cache_scheme buffers of an attention module: unused once the quantization config is gone, and unknown to the GGUF converter.
+_KV_CACHE_SCALE = re.compile(r"\.[qkv]_(?:scale|zero_point)$")
+
+def _declares_kv_cache_scales(quant):
+    # `kv_cache_scheme` in config.json, `kv_cache_quant_algo` in ModelOpt's hf_quant_config.json.
+    nested = quant.get("quantization")
+    blocks = (quant, nested) if isinstance(nested, dict) else (quant,)
+    return any(block.get("kv_cache_scheme") or block.get("kv_cache_quant_algo") for block in blocks)
+pass
 
 def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = None):
     """`<table>.weight_scale` shared by `<table>.shard_<i>.weight` (Qwen3.8-Flash-Next-FP8 n-gram table); only a single value is broadcast."""
@@ -3680,7 +3738,7 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
     return removed
 pass
 
-def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False):
+def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False, drop_kv_scales = False):
     # All Unsloth Zoo code licensed under LGPLv3
     # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard.
     if header_cache is not None:
@@ -3750,6 +3808,8 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
             and (header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES or not key.endswith(".weight_scale"))
         }
         scale_keys_to_drop.update(nvfp4_companions)
+        if drop_kv_scales:
+            scale_keys_to_drop.update(k for k in safetensor_keys if _KV_CACHE_SCALE.search(k))
         def _dtype_anywhere(name):
             meta = header_metadata.get(name)
             if isinstance(meta, dict):
@@ -3855,7 +3915,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                         merged = True
                         count += 1
                 elif getattr(lora_stats, "lora_A", None) is not None:
-                    W = _merge_lora(W, lora_stats, output_key)
+                    W = _store_merged(_merge_lora(W, lora_stats, output_key), output_dtype, output_key)
                     merged = True
                     count += 1
 
@@ -4121,6 +4181,71 @@ def _remove_quantization_config(config_path: Path):
         json.dump(config, f, indent = 4)
     pass
 pass
+
+_TRANSFORMERS_4_ROPE_TYPES = ("default", "linear", "dynamic", "yarn", "longrope", "llama3")
+# Saved by transformers 5 as `num_local_experts` only.
+_TRANSFORMERS_4_NUM_EXPERTS = (
+    "qwen3_moe", "qwen3_vl_moe_text", "qwen3_omni_moe_text", "qwen3_omni_moe_talker_text",
+)
+
+
+def _transformers_4_rope_keys(model_type, rope):
+    if not isinstance(rope, dict): return {}
+    new, local = {}, rope.get("sliding_attention")
+    local_theta = local.get("rope_theta") if isinstance(local, dict) else None
+    if model_type.startswith("modernbert"):
+        full = rope.get("full_attention")
+        return {"global_rope_theta": full.get("rope_theta") if isinstance(full, dict) else None,
+                "local_rope_theta": local_theta}
+    if model_type.startswith(("gemma3", "olmo3")):
+        # One set per attention type; transformers 4 never scales the sliding one.
+        if model_type.startswith("gemma3"): new["rope_local_base_freq"] = local_theta
+        rope = rope.get("full_attention", rope)
+    if not isinstance(rope, dict) or "rope_theta" not in rope: return new
+    rope_type = rope.get("rope_type") or rope.get("type") or "default"
+    if rope_type not in _TRANSFORMERS_4_ROPE_TYPES: return new
+    theta, partial = rope["rope_theta"], rope.get("partial_rotary_factor")
+    new.update(rope_theta = theta, partial_rotary_factor = partial)
+    if model_type.startswith("gpt_neox"): new.update(rotary_emb_base = theta, rotary_pct = partial)
+    scaling = {k: v for k, v in rope.items() if k not in ("rope_theta", "partial_rotary_factor")}
+    if model_type == "phi3":
+        # Its transformers 4 config accepts longrope with exactly these keys.
+        if rope_type == "longrope":
+            new["rope_scaling"] = {
+                "type": rope_type, "short_factor": rope.get("short_factor"), "long_factor": rope.get("long_factor"),
+            }
+    elif rope_type != "default" or set(scaling) - {"rope_type", "type"}:
+        new["rope_scaling"] = scaling
+    return new
+
+
+def add_transformers_4_config_keys(config_path):
+    """transformers 5 saves RoPE only as `rope_parameters`, which transformers 4 ignores: it then runs the model with
+    rope_theta = 10000 and no scaling, silently. Write the released spellings beside it, which 5.x reads the same."""
+    config_path = Path(config_path)
+    try:
+        config = json.loads(config_path.read_text(encoding = "utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(config, dict): return False
+    changed, holders = False, [config]
+    while holders:
+        holder = holders.pop()
+        holders += [v for v in holder.values() if isinstance(v, dict) and "model_type" in v]
+        model_type, rope = str(holder.get("model_type")), holder.get("rope_parameters")
+        new = _transformers_4_rope_keys(model_type, rope)
+        if model_type in _TRANSFORMERS_4_NUM_EXPERTS: new["num_experts"] = holder.get("num_local_experts")
+        new = {k: v for k, v in new.items() if v is not None and k not in holder}
+        if model_type == "olmo3" and "rope_theta" in new and "full_attention" not in rope:
+            # Flat as 5.0 to 5.5 save it, 5.15 drops the YaRN and crashes on rope_scaling beside it.
+            del holder["rope_parameters"]
+        holder.update(new)
+        changed = changed or bool(new)
+    if changed:
+        config_path.write_text(json.dumps(config, indent = 2, ensure_ascii = False) + "\n", encoding = "utf-8")
+    return changed
+pass
+
 
 def _remove_transformers_version(config_path: Path):
     if not config_path.exists():
@@ -5217,7 +5342,9 @@ def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, 
                 tables.setdefault(m.group(1) + ".weight_scale", set()).add(k)
         for keys in headers.values():
             for key in keys:
-                weights = {w for w in _fp8_scale_key_weight_bases(key) if w in dtypes} | tables.get(key, set())
+                weights = {
+                    w for name in _fp8_scale_key_weight_bases(key) for w in (name, name + "_packed") if w in dtypes
+                } | tables.get(key, set())
                 if weights - set(keys):
                     rewrites_again = True
     needed = max(one_pass, growth + largest if rewrites_again else 0) + _REFRESH_DISK_MARGIN
@@ -5268,12 +5395,13 @@ def _remove_previous_export_weights(save_directory, filenames):
 pass
 
 
-_REMOTE_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+_REMOTE_STALE_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin", "hf_quant_config.json")
 
 
 def _remove_previous_remote_weights(hf_api, repo_id, filenames):
     """Hub side of _remove_previous_export_weights: uploads only add files. An earlier adapter goes too, since
-    transformers would load its base model plus the adapter instead of the merged weights."""
+    transformers would load its base model plus the adapter instead of the merged weights, and ModelOpt's
+    hf_quant_config.json, since it would make them load as FP8 / NVFP4."""
     keep = set(filenames)
     if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
         keep.add("model.safetensors.index.json")
@@ -5285,7 +5413,7 @@ def _remove_previous_remote_weights(hf_api, repo_id, filenames):
     stale = sorted(
         name for name in remote
         if name not in keep
-        and (name in _EXPORT_WEIGHT_FILES or name in _REMOTE_ADAPTER_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name))
+        and (name in _EXPORT_WEIGHT_FILES or name in _REMOTE_STALE_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name))
     )
     if not stale:
         return []
@@ -5431,7 +5559,7 @@ def _export_index_atomically(source_path, destination, payload, mode_from = None
 pass
 
 
-# merged_16bit drops the quantization config: MXFP4 / INT packed weights are decoded to 16-bit, other packed formats refuse.
+# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded to 16-bit, other packed formats refuse.
 
 def _find_quantization_config(config):
     if not isinstance(config, dict):
@@ -5488,7 +5616,84 @@ def _compressed_packed_format(model_name, token = None, commit = None):
 pass
 
 
+def _inspect_compressed_nvfp4(model_name, token = None, commit = None):
+    """(why the merge cannot decode this NVFP4 checkpoint or None, weight args of its INT4 / INT8 groups)."""
+    quant = _compressed_tensors_quantization_config(model_name, token, commit) or {}
+    sparsity = quant.get("sparsity_config")
+    if isinstance(sparsity, dict) and str(sparsity.get("format") or "dense") != "dense":
+        return f"it is also sparsity-compressed ({sparsity.get('format')})", []
+    top = str(quant.get("format") or "")
+    found, int_schemes = False, []
+    for name, group in (quant.get("config_groups") or {}).items():
+        weights = group.get("weights") if isinstance(group, dict) else None
+        if not isinstance(weights, dict):
+            return f"group `{name}` has no weight quantization", []
+        if group.get("output_activations"):
+            return f"group `{name}` also quantizes output activations", []
+        layout = (str(weights.get("type") or "").lower(), weights.get("num_bits"))
+        # A group without its own format in a mixed checkpoint is recognised by its weights.
+        fmt = str(group.get("format") or ("" if top == "mixed-precision" else top))
+        if fmt == "pack-quantized" and not group.get("input_activations") and _int_pack_decodes(weights):
+            int_schemes.append(dict(weights))
+            continue
+        # Group ordering stores permuted columns beside a weight_g_idx.
+        in_place = str(weights.get("actorder") or "static").lower() in ("static", "weight")
+        if not in_place or weights.get("symmetric", True) is False:
+            return f"group `{name}` reorders its columns or uses zero points", []
+        if fmt == "nvfp4-pack-quantized" and layout == ("float", 4) and weights.get("group_size") in (None, 16):
+            found = True
+        elif not (
+            fmt in ("float-quantized", "naive-quantized", "mxfp8-quantized", "") and layout == ("float", 8)
+        ):
+            return f"group `{name}` is {fmt or 'unnamed'} {layout[0]} {layout[1]}-bit", []
+    return None if found else "it has no nvfp4-pack-quantized group", int_schemes
+pass
+
+
+def _compressed_nvfp4_disk_view(save_directory, filenames, int_plan = None):
+    """Keys and module shapes as the NVFP4 rewrite leaves them; a weight it cannot decode refuses here, before any shard changes."""
+    int_plan = int_plan or dict(bases = {}, logical = {})
+    keys, shapes = _compressed_int_disk_view(save_directory, filenames, int_plan)
+    headers = {}
+    for filename in filenames:
+        headers.update(_read_shard_header(os.path.join(save_directory, filename))[1])
+    dtype_of = lambda k: (headers.get(k) or {}).get("dtype")  # noqa: E731
+    shape_of = lambda k: tuple((headers.get(k) or {}).get("shape") or ())  # noqa: E731
+    for base in _nvfp4_bases(headers) - set(int_plan["bases"]):
+        packed, scale = base + _NVFP4_PACKED_SUFFIX, base + ".weight_scale"
+        shape = shape_of(packed)
+        if (
+            len(shape) < 2
+            or dtype_of(packed) != "U8"
+            or dtype_of(scale) != "F8_E4M3"
+            or shape_of(scale) != (*shape[:-1], shape[-1] * 2 // 16)
+            or base + ".weight_global_scale" not in headers
+            or base + ".weight_g_idx" in headers
+        ):
+            raise RuntimeError(
+                f"Unsloth: `{packed}` {dtype_of(packed)} {shape} with scale {dtype_of(scale)} {shape_of(scale)} is not "
+                "a complete NVFP4 weight, so the merged_16bit export cannot decode it. Nothing was merged."
+            )
+        for suffix in (_NVFP4_PACKED_SUFFIX, *_NVFP4_COMPANION_SUFFIXES):
+            keys.discard(base + suffix)
+        keys.add(base + ".weight")
+        if len(shape) == 2:
+            shapes[base] = (shape[0], shape[1] * 2)
+    return keys, shapes
+pass
+
+
 _INT_PACKED_SUFFIXES = ("weight_packed", "weight_scale", "weight_shape", "weight_zero_point", "weight_g_idx")
+
+
+def _int_pack_decodes(weights):
+    return (
+        str(weights.get("type") or "int") == "int"
+        and weights.get("num_bits") in (4, 8)
+        and str(weights.get("strategy") or "") in ("group", "channel")
+        and not weights.get("block_structure")
+    )
+pass
 
 
 def _compressed_int_pack_schemes(model_name, token = None, commit = None):
@@ -5512,12 +5717,7 @@ def _compressed_int_pack_schemes(model_name, token = None, commit = None):
         if group.get("input_activations") or group.get("output_activations"):
             raise refuse(f"group `{name}` also quantizes activations")
         strategy = str(weights.get("strategy") or "")
-        if (
-            str(weights.get("type") or "int") != "int"
-            or weights.get("num_bits") not in (4, 8)
-            or strategy not in ("group", "channel")
-            or weights.get("block_structure")
-        ):
+        if not _int_pack_decodes(weights):
             raise refuse(
                 f"group `{name}` is {weights.get('type')} {weights.get('num_bits')}-bit {strategy} "
                 "(only int 4 / 8-bit group or channel weights decode)"
@@ -5566,12 +5766,15 @@ def _read_tensors_by_shard(save_directory, locations, names):
 pass
 
 
-def _plan_compressed_int_rewrite(save_directory, filenames, schemes):
-    """All refusals happen here, before any shard is touched; companions in other shards are read up front."""
+def _plan_compressed_int_rewrite(save_directory, filenames, schemes, nvfp4_beside = False):
+    """All refusals happen here, before any shard is touched; companions in other shards are read up front.
+    `nvfp4_beside`: uint8 packs are NVFP4 weights, left to the FP8 rewrite."""
     locations, shapes, stored_shapes = {}, {}, {}
     for filename in filenames:
         with safe_open(os.path.join(save_directory, filename), framework = "pt", device = "cpu") as f:
             for key in f.keys():
+                if nvfp4_beside and key.endswith(_NVFP4_PACKED_SUFFIX) and f.get_slice(key).get_dtype() == "U8":
+                    continue
                 locations[key] = filename
                 if key.endswith(("_packed", ".weight_scale", ".weight_zero_point")):
                     shapes[key] = tuple(f.get_slice(key).get_shape())
@@ -5897,7 +6100,9 @@ def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype
                     deltas[cache_key] = _expert_lora_delta(stacks[stack_path][1], cache_key[1], index)
                 if deltas[cache_key] is not None:
                     delta = _expert_slice(deltas[cache_key][None], stacks[stack_path][0], 0, proj)
-                    weight = weight + delta.to(weight.device)
+                    base_rows = _sample_rows(weight)
+                    weight = _with_base_rows(weight + delta.to(weight.device), base_rows)
+                    weight = _store_merged(weight, dtype, base + ".weight")
             tensors[base + ".weight"] = weight.to(dtype).cpu().contiguous()
     precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
     save_file(tensors, path + ".unsloth_tmp", metadata = metadata)
@@ -6097,6 +6302,7 @@ def merge_and_overwrite_lora(
     low_disk_space_usage = False,
     use_temp_file        = False,
     cleanup_temp_file    = True,
+    without_adapter      = False,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Directly downloads 16bit original weights and merges LoRA
@@ -6130,14 +6336,16 @@ def merge_and_overwrite_lora(
     total_size_in_bytes = 0
     config = model.config
 
+    without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
+
     for loop_iteration in range(2):
-        if not isinstance(model, PeftModel):
+        if not isinstance(model, PeftModel) and not without_adapter:
             warnings.warn("Model is not a PeftModel (no Lora adapters detected). Skipping Merge. Please use save_pretrained() or push_to_hub() instead!")
             return None
         if loop_iteration == 0:
             # Only do on the first iteration since MXFP4 gpt-oss might already have executed this
             try:
-                model_name = get_model_name(model.config._name_or_path, load_in_4bit = False)
+                model_name = model.config._name_or_path if without_adapter else get_model_name(model.config._name_or_path, load_in_4bit = False)
             except:
                 model_name = model.config._name_or_path
             pass
@@ -6150,7 +6358,7 @@ def merge_and_overwrite_lora(
         # For a 16bit merge of an FP8 base, prefer an existing 16bit sibling (e.g.
         # unsloth/GLM-5.2-FP8 -> unsloth/GLM-5.2) and merge LoRA onto full-precision
         # weights, mirroring the 4bit flow. Only dequantize the FP8 if no sibling exists.
-        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit":
+        if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" and not without_adapter:
             _sibling = _resolve_fp8_16bit_sibling(model_name, token)
             if _sibling is not None:
                 if UNSLOTH_ENABLE_LOGGING:
@@ -6411,8 +6619,34 @@ def merge_and_overwrite_lora(
                 f"volume, or use `output_dtype = None` for a 16-bit merge."
             )
 
+    # Config reads at the shard commit: same files as the weights, and answered from the Hub cache.
+    _config_commit = None if is_local_path else _hub_revision
+    # Before anything is written: a refusal leaves the folder as it was, and an in-place export overwrites the source config.json.
+    _ct_packed_format = _compressed_packed_format(model_name, token, _config_commit) if save_method == "merged_16bit" else None
+    _ct_nvfp4_dequant, _ct_int_schemes = False, None
+    if _ct_packed_format is not None and _ct_packed_format not in ("mxfp4-pack-quantized", "pack-quantized"):
+        _refusal, _ct_int_schemes = _inspect_compressed_nvfp4(model_name, token, _config_commit)
+        if _refusal is not None:
+            raise RuntimeError(
+                f"Unsloth: `{model_name}` stores its weights compressed-tensors packed "
+                f"({_ct_packed_format}); a merged_16bit export of it is not supported, since {_refusal} "
+                "and the packed tensors would be written unmerged. Nothing was written. Save the adapter "
+                "with `model.save_pretrained(...)` instead."
+            )
+        # The FP8 rewrite decodes NVFP4 and the FP8 layers beside it, also when only text_config names the format.
+        _ct_nvfp4_dequant = True
+        base_model_is_quantized, quant_type = True, "fp8"
+    if upcast_to_float32 and (base_model_is_quantized or _ct_packed_format is not None):
+        raise RuntimeError(
+            f"Unsloth: a float32 merged export needs a 16-bit base checkpoint, but `{model_name}` "
+            f"is stored quantized ({quant_type or _ct_packed_format}). Nothing was merged. Use "
+            f"`output_dtype = None` for the default 16-bit merge."
+        )
+    if _ct_packed_format == "pack-quantized":
+        _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
+
     # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
-    _fp8_disk_quant = (
+    _fp8_disk_quant = _compressed_tensors_quantization_config(model_name, token, _config_commit) if _ct_nvfp4_dequant else (
         _fp8_quant_config_on_disk(model_name, token)
         if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" else {}
     )
@@ -6517,6 +6751,7 @@ def merge_and_overwrite_lora(
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
         try:
             merged_model.save_pretrained(save_directory = save_directory)
+            add_transformers_4_config_keys(Path(save_directory) / "config.json")
             print(f"Unsloth: Merged 4bit model saved.")
         except Exception as e:
              raise RuntimeError(f"Failed to save merged 4-bit model: {e}")
@@ -6542,24 +6777,6 @@ def merge_and_overwrite_lora(
     pass
 
     # Default handle 16 bit merge and save/push
-    # Config reads at the shard commit: same files as the weights, and answered from the Hub cache.
-    _config_commit = None if is_local_path else _hub_revision
-    # Before Step 1: an in-place export overwrites the source config.json without its quantization config.
-    _ct_packed_format = _compressed_packed_format(model_name, token, _config_commit) if save_method == "merged_16bit" else None
-    if _ct_packed_format is not None and _ct_packed_format not in ("mxfp4-pack-quantized", "pack-quantized"):
-        raise RuntimeError(
-            f"Unsloth: `{model_name}` stores its weights compressed-tensors packed "
-            f"({_ct_packed_format}); a merged_16bit export of it is not supported, since the "
-            "packed tensors would be written unmerged. Nothing was written. Save the adapter "
-            "with `model.save_pretrained(...)` instead."
-        )
-    if upcast_to_float32 and (base_model_is_quantized or _ct_packed_format is not None):
-        raise RuntimeError(
-            f"Unsloth: a float32 merged export needs a 16-bit base checkpoint, but `{model_name}` "
-            f"is stored quantized ({quant_type or _ct_packed_format}). Nothing was merged. Use "
-            f"`output_dtype = None` for the default 16-bit merge."
-        )
-    _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit) if _ct_packed_format == "pack-quantized" else None
     _per_layer_rows = None
     # Step 1: Save base model config/architecture (no weights needed here)
     if save_method == "merged_16bit":
@@ -6602,6 +6819,7 @@ def merge_and_overwrite_lora(
             )
         _remove_quantization_config(config_path = Path(save_directory) / "config.json")
         _remove_transformers_version(config_path = Path(save_directory) / "config.json")
+        add_transformers_4_config_keys(Path(save_directory) / "config.json")
         if upcast_to_float32:
             _mark_config_float32(Path(save_directory) / "config.json")
         _save_remote_code_files(model, save_directory)
@@ -6622,6 +6840,7 @@ def merge_and_overwrite_lora(
             trust_remote_code = False,
         )
         model_config.save_pretrained(save_directory)
+        add_transformers_4_config_keys(Path(save_directory) / "config.json")
         # Remove the quantization_config in the config.json file if it exists,
     # as we are exporting the model in 16-bit format.
 
@@ -6939,6 +7158,7 @@ def merge_and_overwrite_lora(
     _merge_weight_block_size = None
     # DeepSeek-V4.1: expert_dtype "fp4" (int8-packed e2m1 experts), from the base config on disk or in memory.
     _merge_fp4_experts = str(_fp8_disk_quant.get("expert_dtype", None) or "").lower() == "fp4"
+    _drop_kv_scales = _declares_kv_cache_scales(_fp8_disk_quant)
     if base_model_is_quantized and quant_type == "fp8":
         _qc = getattr(_merge_base_model.config, "quantization_config", None)
         _qc_get = (_qc.get if isinstance(_qc, dict) else (lambda k, d = None: getattr(_qc, k, d))) if _qc is not None else None
@@ -6980,14 +7200,19 @@ def merge_and_overwrite_lora(
 
     # Decoded per shard in the merge loop (low-disk upload still streams), folding in stack LoRAs.
     _mxfp4_rewrite = _int_rewrite = _disk_view = None
-    if _ct_int_schemes is not None:
-        _int_rewrite = _plan_compressed_int_rewrite(save_directory, final_safetensors_list, _ct_int_schemes)
+    if _ct_int_schemes:
+        _int_rewrite = _plan_compressed_int_rewrite(
+            save_directory, final_safetensors_list, _ct_int_schemes, nvfp4_beside = _ct_nvfp4_dequant,
+        )
         _disk_view = _compressed_int_disk_view(save_directory, final_safetensors_list, _int_rewrite)
     if _ct_mxfp4_dequant:
         _mxfp4_rewrite = _plan_compressed_mxfp4_rewrite(save_directory, final_safetensors_list, model)
         _disk_view = _compressed_mxfp4_disk_view(save_directory, final_safetensors_list, _mxfp4_rewrite)
         for _wrapper in _mxfp4_rewrite["wrappers"]:
             lora_weights.pop(_wrapper, None)
+
+    if _ct_nvfp4_dequant:
+        _disk_view = _compressed_nvfp4_disk_view(save_directory, final_safetensors_list, _int_rewrite)
 
     # Refuse a silently partial merge before any staged shard is mutated: the FP8 pre-rewrite
     # below dequantizes EVERY shard, so refusing after it rewrites the whole checkpoint first.
@@ -7012,6 +7237,12 @@ def merge_and_overwrite_lora(
             spools = base_model_is_quantized and quant_type == "mxfp4",
         )
 
+    if _ct_nvfp4_dequant and _int_rewrite is not None:
+        # INT layers beside NVFP4 (the per-layer embedding of unsloth/gemma-4-E2B-it-NVFP4) go first: the FP8 rewrite reads what is left.
+        for _fn in final_safetensors_list:
+            _rewrite_compressed_int_shard(save_directory, _fn, _int_rewrite, output_dtype)
+        _int_rewrite = None
+
     # FP8 MoE-expert LoRA + merged_16bit: the dense FP8 rewrite cannot fuse per-expert
     # adapters, so dequantize the whole model to 16bit first (dense rewrite with no LoRA +
     # cross-shard scale cleanup), then merge the expert adapters with the standard 16bit MoE
@@ -7030,6 +7261,7 @@ def merge_and_overwrite_lora(
                 header_cache = _prerewrite_header_cache,
                 shard_files = final_safetensors_list,
                 fp4_experts = _merge_fp4_experts,
+                drop_kv_scales = _drop_kv_scales,
             )
         _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _prerewrite_fp8_keys)
         # Model is now 16bit on disk; merge expert LoRA via the standard (non-quantized) path.
@@ -7079,7 +7311,7 @@ def merge_and_overwrite_lora(
     peft_config = getattr(model, "peft_config", {})
     bias_modes = {
         getattr(peft_config.get(adapter), "bias", "none")
-        for adapter in getattr(model, "active_adapters", ["default"])
+        for adapter in ([] if without_adapter else getattr(model, "active_adapters", ["default"]))
     }
     bias_modules = {
         key for key, stats in lora_weights.items()
@@ -7125,6 +7357,7 @@ def merge_and_overwrite_lora(
             source_path = _deferred_sources.pop(filename, None),
             fp8_shard_files = final_safetensors_list,
             fp8_fp4_experts = _merge_fp4_experts,
+            fp8_drop_kv_scales = _drop_kv_scales,
         )
         n_saved_modules += merged_count
         safetensor_keys_seen.update(shard_keys)
@@ -7167,6 +7400,10 @@ def merge_and_overwrite_lora(
                 except FileNotFoundError:
                     pass
     pass
+
+    if save_method == "merged_16bit":
+        # ModelOpt's marker would make the 16-bit weights load as FP8 / NVFP4. Kept until they are written: a refused in-place merge still needs it.
+        (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok = True)
 
     # A copied index still carries the 16-bit base's total_size.
     if upcast_to_float32 and not regenerate_index:
@@ -7701,7 +7938,7 @@ def merge_and_dequantize_lora(
                 W = dequantize_module_weight(x.module)
             if x.fan_in_fan_out and not isinstance(x.module, Conv1D): W = W.t()
             W = _merge_lora(W, x, name)
-            x = W.to(device = 'cpu', dtype = {str(output_dtype)})
+            x = _store_merged(W, {str(output_dtype)}, name).to('cpu')
         # Remove memory leak
         state_dict[name] = None
         return x
@@ -8595,6 +8832,13 @@ def _disk_module_shapes(save_directory, safetensors_list, sources = None):
 pass
 
 
+def _lora_adds_nothing(lora_stats):
+    """True if merging this adapter changes nothing: lora_B is all zeros, with no DoRA magnitude or lora_B bias (not no-ops even at zero)."""
+    if lora_stats.magnitude is not None or lora_stats.lora_B_bias is not None: return False
+    return lora_stats.lora_B.device.type != "meta" and not bool(lora_stats.lora_B.any())
+pass
+
+
 def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                              tie_word_embeddings = False, count_packed_mxfp4 = True):
     """LoRA-bearing modules the merge cannot place even though this export holds their weight
@@ -8625,6 +8869,7 @@ def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_
             if disk_shape is None or tuple(disk_shape) != shape: continue
             # Already a resolved module's target: a dimension coincidence, not a missed bridge.
             if candidate in backed: continue
+            if _lora_adds_nothing(lora_stats): break
             groups[(lora_prefix, disk_prefix)][key] = candidate
             break       # one vote per module, at its smallest deletion
     # A rewrite aliasing two modules onto one tensor is a coincidence, not a missed bridge.
@@ -8678,7 +8923,7 @@ def _renamed_lora_counterparts(lora_weights, disk_keys, disk_module_shapes, mode
                 if sh == shape and _tower_words(m.split(".")[: len(m.split(".")) - len(parts) + i]) == towers
             ), None)
             if match is not None:
-                found[key] = match
+                if not _lora_adds_nothing(lora_stats): found[key] = match
                 break
     return found
 pass
@@ -9490,6 +9735,13 @@ pass
 
 def _fp8_block_size_of(quant):
     block = quant.get("weight_block_size")
+    if block is None:
+        # compressed-tensors names it per group; the loaded config object does not expose the groups.
+        for group in (quant.get("config_groups") or {}).values():
+            weights = group.get("weights") if isinstance(group, dict) else None
+            block = weights.get("block_structure") if isinstance(weights, dict) else None
+            if block:
+                break
     if isinstance(block, (list, tuple)) and len(block) == 2:
         try:
             return tuple(int(x) for x in block)
@@ -9499,29 +9751,25 @@ def _fp8_block_size_of(quant):
 pass
 
 def _fp8_quant_config_on_disk(model_name_or_path, token = None):
-    """The base config.json's fp8 quantization_config dict, else {}."""
+    """The base config.json's fp8 quantization_config dict, else ModelOpt's hf_quant_config.json, else {}."""
     try:
         is_quantized, quant_type = check_model_quantization_status(model_name_or_path, token)
     except Exception:
         return {}
     if not is_quantized or quant_type != "fp8":
         return {}
-    config = None
-    try:
+    def _read(filename):
         if os.path.isdir(str(model_name_or_path)):
-            config = _load_quant_config_or_raise(
-                os.path.join(model_name_or_path, "config.json"), model_name_or_path
-            )
+            path = os.path.join(model_name_or_path, filename)
         else:
             from huggingface_hub import hf_hub_download
             repo_id, revision = _hub_repo_and_revision(model_name_or_path)
-            config = _load_quant_config_or_raise(
-                hf_hub_download(repo_id = repo_id, filename = "config.json", token = token, revision = revision),
-                model_name_or_path,
-            )
+            path = hf_hub_download(repo_id = repo_id, filename = filename, token = token, revision = revision)
+        return _load_quant_config_or_raise(path, model_name_or_path) or {}
+    try:
+        quant = _read("config.json").get("quantization_config") or _read("hf_quant_config.json")
     except Exception:
         return {}
-    quant = (config or {}).get("quantization_config") or {}
     return quant if isinstance(quant, dict) else {}
 pass
 

@@ -20,6 +20,7 @@ from .fla_vendor import *
 from .hub_kernel_export_check import *
 from .gdn_causal_conv1d import *
 from .gemma import *
+from .gemma3_text_rows import *
 from .misc import *
 from .t5 import *
 from .granitemoehybrid import *
@@ -75,6 +76,8 @@ from .moe_grouped_modulelist import *
 from .moe_utils_fp8 import *
 from .fp8_uncontained_weights import *
 from .fp8_partial_block_dequant import *
+from .fp8_unscaled_guard import *
+from .nvfp4_expert_global_scale import *
 from .flex_attention_bwd import *
 from .inductor_stride_guard import *
 from .grouped_mm_fallback_backward import *

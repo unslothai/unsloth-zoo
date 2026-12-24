@@ -541,6 +541,7 @@ def _mlx_declared_iterable_length(dataset):
     return int(length)
 
 
+from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
     _config_get,
     is_mlx_norm_parameter_path,
@@ -2872,6 +2873,7 @@ class MLXTrainer:
     ):
         # A caller-built model skips from_pretrained, which installs zoo's gelu_approx; training traces it first.
         apply_gelu_approx_finite_grad()
+        patch_datasets_missing_video_reader()
         self.model = model
         self.tokenizer = tokenizer
         self.processor = processor
@@ -4136,9 +4138,13 @@ class MLXTrainer:
             "vision_tower", "vision_model", "vision_encoder",
         )
         adapter_keys = set(adapter_tensors)
+        # A reloaded PEFT adapter's modules_to_save norms are a choice, not an accident.
+        full_state = getattr(model, "_unsloth_full_state_modules", None) or {}
+        saved = tuple(f"{path}." for path, origin in full_state.items() if origin == "modules_to_save")
         suspect = [
             k for k in trainable
             if k not in adapter_keys
+            and not k.startswith(saved)
             and any(frag in k for frag in _NORM_FRAGMENTS)
             and not any(comp in k for comp in _INTENTIONAL_COMPONENTS)
         ]
@@ -11001,6 +11007,7 @@ class MLXDecisionTrainer:
         compute_metrics = None,
         preprocess_logits_for_metrics = None,
     ):
+        patch_datasets_missing_video_reader()
         self.compute_metrics, self.preprocess_logits_for_metrics = compute_metrics, preprocess_logits_for_metrics
         self.model = model
         self._reference = None
