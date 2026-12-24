@@ -809,6 +809,18 @@ def _checkpoint_interval_supported():
     return False
 
 
+def _optimizer_bytes(model):
+    """Not yet allocated: a gradient plus autocast copy and two fp32 AdamW moments per trainable weight."""
+    return sum(p.numel() * (2 * p.element_size() + 8) for p in model.parameters() if p.requires_grad)
+
+
+def _local_ranks():
+    try:
+        return max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+    except ValueError:
+        return 1
+
+
 def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False, shape = None, chunked = None):
     """use_gradient_checkpointing = "unsloth" on CPU means offloading to host RAM, which is where activations already
     live, so it is plain recomputation (one more forward per step). When the activations of a full micro-batch fit in
@@ -868,16 +880,8 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False, 
     available = available_ram()
     if estimate is None or available is None:
         return None
-    ranks = 1
-    try:
-        ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
-    except ValueError:
-        pass
-    # Not yet allocated: a gradient plus autocast copy and two fp32 AdamW moments per trainable weight.
-    states = 0
-    for parameter in model.parameters():
-        if parameter.requires_grad:
-            states += parameter.numel() * (2 * parameter.element_size() + 8)
+    ranks = _local_ranks()
+    states = _optimizer_bytes(model)
     if chunked and ce_floor is None and shape is None:
         # Checkpointing cannot shrink the loss: when 1024-row fp32 chunks would not fit even with every layer
         # recomputed, keep the small (~64 MB) chunks.
@@ -910,7 +914,7 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False, 
     return True
 
 
-def _checkpointed_decoder_layers(model, count):
+def _decoder_layers(model, count):
     """The decoder layers that checkpoint themselves (transformers GradientCheckpointingLayer), in order, or None
     when they are not exactly the text config's num_hidden_layers (vision towers, custom loops, older models)."""
     try:
@@ -918,7 +922,13 @@ def _checkpointed_decoder_layers(model, count):
     except Exception:
         return None
     found = [module for module in model.modules() if isinstance(module, GradientCheckpointingLayer)]
-    if len(found) != count or not all(getattr(module, "gradient_checkpointing", False) for module in found):
+    return found if len(found) == count else None
+
+
+def _checkpointed_decoder_layers(model, count):
+    """_decoder_layers when checkpointing is on for every one of them, else None."""
+    found = _decoder_layers(model, count)
+    if found is None or not all(getattr(module, "gradient_checkpointing", False) for module in found):
         return None
     return found
 
@@ -944,6 +954,16 @@ def restore_partial_checkpointing(model):
             module.gradient_checkpointing = True
 
 
+def _eager_layers(estimate, budget):
+    """How many decoder layers can keep their activations within budget; the others recompute them."""
+    needed, loss, layers, kept_input, per_layer = estimate
+    if needed <= budget:
+        return layers
+    if layers < 2 or budget <= 0 or per_layer <= kept_input:
+        return 0
+    return max(0, min(layers - 1, int((budget - loss - layers * kept_input - per_layer) // (per_layer - kept_input))))
+
+
 def _partial_cpu_gradient_checkpointing(model, training_args, estimate, budget):
     """Not every layer's activations fit: recompute only as many decoder layers as needed instead of all of them.
     Each layer left out of checkpointing keeps its activations (the per-layer share of the estimate) and saves its
@@ -952,16 +972,11 @@ def _partial_cpu_gradient_checkpointing(model, training_args, estimate, budget):
     UNSLOTH_CPU_PARTIAL_GC=0 checkpoints every layer."""
     if os.environ.get("UNSLOTH_CPU_PARTIAL_GC", "1").strip().lower() in ("0", "false", "no", "off"):
         return False
-    needed, loss, layers, kept_input, per_layer = estimate
-    if layers < 2 or budget <= 0:
-        return False
+    needed, _, layers, _, _ = estimate
     from .loader import _non_reentrant_checkpointing_on
     if not _non_reentrant_checkpointing_on(model):
         return False  # reentrant checkpointing needs the trainer's input require-grads setup: leave it alone
-    if per_layer <= kept_input:
-        return False
-    room = budget - loss - layers * kept_input - per_layer
-    eager = min(layers - 1, int(room // (per_layer - kept_input)))
+    eager = _eager_layers(estimate, budget)
     if eager < 1:
         return False
     found = _checkpointed_decoder_layers(model, layers)
@@ -1138,7 +1153,7 @@ def _patch_cpu_heap_reuse(trainer_cls):
     def train(self, *args, **kwargs):
         from .runtime import cpu_heap_reuse, trim_heap_when_freed
         _auto_preference_gradient_checkpointing(self)
-        with cpu_heap_reuse() as (engaged, _):
+        with _checkpointing_by_batch(self), cpu_heap_reuse() as (engaged, _):
             try:
                 return original(self, *args, **kwargs)
             finally:
@@ -1902,6 +1917,125 @@ def _auto_preference_gradient_checkpointing(trainer):
     return _auto_cpu_gradient_checkpointing(
         model, training_args, shape = (_AUTO_GC_ROWS[name] * batch, length), chunked = bool(chunked),
     )
+
+
+class _checkpointing_by_batch:
+    """While a TRL RL or preference trainer trains with use_gradient_checkpointing = "unsloth": each policy forward
+    recomputes only the decoder layers whose activations do not fit, from the batch's real shape. GRPO and RLOO know
+    their row length only then, and TRL checkpoints every layer again after a no-grad forward, so a choice made
+    before training would not last. Half of the RAM left free at the first such forward is the limit for all of them.
+    The flags matter during the forward only (backward follows the recorded graph) and are back when it returns.
+    UNSLOTH_CPU_AUTO_GC=0 and UNSLOTH_CPU_PARTIAL_GC=0 turn it off, wholly or for a part of the layers."""
+
+    def __init__(self, trainer):
+        self.trainer, self.handles, self.budget = trainer, [], None
+        self.off, self.call, self.said = [], {}, False
+
+    def __enter__(self):
+        try:
+            self._install()
+        except Exception:
+            self.__exit__()
+        return self
+
+    def __exit__(self, *exc):
+        for handle in self.handles:
+            handle.remove()
+        self.handles = []
+        self._after()
+        return False
+
+    def _install(self):
+        import sys
+        trainer, model = self.trainer, getattr(self.trainer, "model", None)
+        owner = next((klass for klass in type(trainer).__mro__ if klass.__module__.startswith("trl.")), None)
+        name = owner.__module__.rsplit(".", 1)[-1] if owner is not None else ""
+        if name not in _AUTO_GC_ROWS and name not in ("grpo_trainer", "rloo_trainer"):
+            return
+        if not isinstance(model, torch.nn.Module) or getattr(trainer, "is_encoder_decoder", False) \
+                or getattr(model, "_unsloth_cpu_gradient_checkpointing", None) != "unsloth" \
+                or not _args_checkpointing(trainer.args) \
+                or (getattr(trainer.args, "gradient_checkpointing_kwargs", None) or {}).get("selective") \
+                or os.environ.get("UNSLOTH_CPU_AUTO_GC", "1").strip().lower() in ("0", "false", "no", "off"):
+            return
+        config = getattr(model, "config", None)
+        text = getattr(config, "get_text_config", lambda: config)()
+        # Trainer.train switches checkpointing on later, so the flags are read at each forward.
+        layers = _decoder_layers(model, getattr(text, "num_hidden_layers", None))
+        if not layers:
+            return
+        inner = {id(layer) for layer in layers}
+        backbone = next((m for m in model.modules() if any(
+            isinstance(child, torch.nn.ModuleList) and any(id(layer) in inner for layer in child) for child in m.children())), None)
+        if backbone is None:
+            return
+        self.model, self.layers = model, layers
+        self.headless = name == "reward_trainer"
+        for module in model.modules():
+            if module is not backbone and callable(getattr(module, "get_output_embeddings", None)) \
+                    and any(child is backbone for child in module.children()):
+                self.handles.append(module.register_forward_pre_hook(self._note_call, with_kwargs = True))
+                self.owner = module
+                break
+        self.handles.append(backbone.register_forward_pre_hook(self._before, with_kwargs = True))
+        self.handles.append(backbone.register_forward_hook(self._after, always_call = True))
+
+    def _note_call(self, module, args, kwargs):
+        self.call = kwargs
+
+    def _loss_rows(self, length):
+        """(length the logits cover, whether they come in chunks) for this forward."""
+        owner = vars(getattr(self, "owner", None) or self.model)
+        chunked = self.headless or self.call.get("fused_lm_head") is True or any(
+            owner.get(key) is not None for key in ("_unsloth_cpu_logps_targets", "_unsloth_cpu_logps_rollout"))
+        keep = self.call.get("logits_to_keep")
+        return (min(keep, length) if isinstance(keep, int) and not isinstance(keep, bool) and keep > 0 else length), chunked
+
+    def _before(self, module, args, kwargs):
+        self._restore()
+        if not torch.is_grad_enabled() or not module.training \
+                or not all(getattr(layer, "gradient_checkpointing", False) for layer in self.layers):
+            return
+        rows = kwargs.get("input_ids", args[0] if args else None)
+        rows = rows if rows is not None else kwargs.get("inputs_embeds")
+        if not isinstance(rows, torch.Tensor) or rows.dim() < 2:
+            return
+        batch, length = rows.shape[:2]
+        kept, chunked = self._loss_rows(length)
+        estimate = _activation_bytes_without_checkpointing(self.model, batch, length, chunked, parts = True)
+        if estimate is None:
+            return
+        needed, loss, count, kept_input, widest = estimate
+        if not chunked and kept < length:
+            needed, loss = needed - loss + loss * kept // length, loss * kept // length
+        if self.budget is None:
+            available, ranks = available_ram(), _local_ranks()
+            self.budget = 0 if available is None else (available - _optimizer_bytes(self.model) * ranks) // 2 // ranks
+        eager = _eager_layers((needed, loss, count, kept_input, widest), self.budget)
+        if eager < count:
+            from .loader import _non_reentrant_checkpointing_on
+            if os.environ.get("UNSLOTH_CPU_PARTIAL_GC", "1").strip().lower() in ("0", "false", "no", "off") \
+                    or not _non_reentrant_checkpointing_on(self.model):
+                eager = 0
+        if eager < 1:
+            return
+        self.off = self.layers[count - eager:]
+        for layer in self.off:
+            layer.gradient_checkpointing = False
+        if not self.said:
+            self.said = True
+            print(f"Unsloth (CPU): activations for {batch} x {length} tokens take ~{needed / 1024 ** 3:.2f} GB, so gradient "
+                  f"checkpointing recomputes {count - eager} of {count} layers (decided for each batch). "
+                  "Pass use_gradient_checkpointing = True or set UNSLOTH_CPU_AUTO_GC=0 to recompute all of them.")
+
+    def _restore(self):
+        for layer in self.off:
+            layer.gradient_checkpointing = True
+        self.off = []
+
+    def _after(self, *args):
+        self._restore()
+        self.call = {}
 
 
 def _patch_cpu_preference_trainers(trainer_cls):
