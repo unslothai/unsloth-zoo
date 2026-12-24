@@ -4890,15 +4890,13 @@ pass
 
 
 def grpo_packing_reference_forward(model, **inputs):
-    """One row alone, the reference a packed batch is checked against. Unsloth runs it uncompiled: it runs once."""
+    """One row alone, the reference a packed batch is checked against: Unsloth's uncompiled forward, else the model."""
     forward = getattr(sys.modules.get("unsloth.utils.packing"), "packing_reference_forward", None)
     return model(**inputs) if forward is None else forward(model, **inputs)
 pass
 
 
 def grpo_first_packed_batch_diff(model, rows, targets, row_logps):
-    """Largest log-prob difference of an uncompiled packed forward against the rows alone; None without Unsloth or
-    where it cannot run. `rows` is a callable: without Unsloth no row is read."""
     diff = getattr(sys.modules.get("unsloth.utils.packing"), "first_packed_batch_diff", None)
     return None if diff is None else diff(model, rows(), targets, row_logps)
 pass
@@ -6059,8 +6057,7 @@ def grpo_accumulated_loss(
                 _pack_T = sum(_pack_nz_cpu)
                 _pack_W = logits_to_keep + max_left_pad
                 _pack_maxseg = max(_pack_nz_cpu) if _pack_nz_cpu else 0
-                # Rows longer than a sliding window pack only where unsloth checked that the packed row keeps it, or
-                # the model splits packed rows into one row per document itself (Unsloth's DeepSeek-V4.1).
+                # Rows longer than the sliding window pack only if the model splits them per document (DeepSeek-V4.1) or unsloth checked the window is kept by the current attention impl.
                 _pack_sw = getattr(getattr(unwrapped_model, "config", None), "sliding_window", None)
                 _pack_sw_ok = (
                     getattr(unwrapped_model, "_unsloth_packed_rows_per_document", False) is True
@@ -6096,7 +6093,6 @@ def grpo_accumulated_loss(
                         )
 
                 def _pack_row_logps(hidden_states, ids):
-                    # Same width dispatch as the packed call below: raw logits, or hidden states of the Unsloth forward.
                     _refresh_lm_head()
                     if hidden_states.shape[-1] == lm_head.shape[1]:
                         _fp32_bind()
@@ -6110,8 +6106,7 @@ def grpo_accumulated_loss(
                     )[0]
 
                 def _pack_first_batch_ok():
-                    # A packed batch that fails the comparison below would have compiled its blocks for nothing: compare
-                    # the first one uncompiled. Where that cannot run, the comparison below decides alone.
+                    # Compare the first packed batch uncompiled: a refused one would have compiled its blocks for nothing.
                     if _sampling_support is not None:
                         return True
                     lo, hi = max(_pack_bins, key = lambda b: sum(1 for c in _pack_ccount_cpu[b[0]:b[1]] if c > 0))

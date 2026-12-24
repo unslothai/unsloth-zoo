@@ -15,8 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """GRPO packed logp keeps its sliding-window length cap, except for models that split packed rows into one row per
-document themselves (Unsloth's DeepSeek-V4.1 sets _unsloth_packed_rows_per_document) and models whose packed rows
-unsloth has checked to keep the window (_unsloth_packed_rows_keep_window)."""
+document themselves and models unsloth has checked to keep the window."""
 
 import ast
 import inspect
@@ -72,7 +71,7 @@ def test_checked_models_skip_the_cap():
     assert _gate()(model, 300) is False
     model._unsloth_packed_rows_keep_window = "sdpa"
     assert _gate()(model, 300) is True
-    model.config._attn_implementation = "eager"  # switched after the check
+    model.config._attn_implementation = "eager"
     assert _gate()(model, 300) is False
 
 
@@ -81,7 +80,7 @@ def test_reference_rows_run_through_unsloths_uncompiled_forward(monkeypatch):
     model = lambda **inputs: calls.append(("plain", inputs)) or "plain"
     monkeypatch.delitem(sys.modules, "unsloth.utils.packing", raising = False)
     assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "plain"
-    assert rr.grpo_first_packed_batch_diff(model, None, None, None) is None  # `rows` is never called
+    assert rr.grpo_first_packed_batch_diff(model, None, None, None) is None
     packing = SimpleNamespace(packing_reference_forward = lambda model, **inputs: calls.append(("once", inputs)) or "once")
     monkeypatch.setitem(sys.modules, "unsloth.utils.packing", packing)
     assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "once"
