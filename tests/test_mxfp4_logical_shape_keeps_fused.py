@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""``mxfp4_transposed`` names the logical shape of a packed MXFP4 stack, not its bytes: a stack that carries
-(experts, out, in) takes the fused kernel like one that carries (experts, in, out)."""
-
 from types import SimpleNamespace
 
 import pytest

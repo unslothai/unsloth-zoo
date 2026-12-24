@@ -450,8 +450,7 @@ def _merged_16bit_dtype(model):
 
 
 def _kept_fp32(model):
-    """Matches the parameters a 16-bit save leaves in fp32, as on GPU (_cast_state_dict_16bit): what transformers always
-    loads in fp32, e.g. a MoE router's e_score_correction_bias, where 16 bits change which experts are picked."""
+    """Predicate for params a 16-bit save keeps in fp32, as on GPU (_cast_state_dict_16bit): 16-bit rounding can change MoE expert picks."""
     names = {name for module in model.modules() for name in getattr(module, "_keep_in_fp32_modules_strict", None) or ()}
     pattern = "|".join(rf"(^|\.){re.escape(name)}($|\.)" for name in sorted(names))
     return re.compile(pattern).search if names else (lambda name: None)
@@ -4790,7 +4789,7 @@ def _patched_converter(converter):
 
 def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     refuse = getattr(self, "unsloth_refuse_merged_gguf", None)
-    if callable(refuse):  # a model llama.cpp's converter cannot read: before the merge is written
+    if callable(refuse):
         refuse()
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
