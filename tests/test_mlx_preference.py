@@ -4153,6 +4153,9 @@ def test_grpo_scalerl_weights_follow_unsloth_cuda(monkeypatch):
     assert np.allclose(rescore(excluded)[1], 2 * score(rest)[1], rtol=1e-6) and plan.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5  # noqa: E501
     (plain, score, _), (varied, rescore, _) = run([0.0, 1.0, 3.0, 1.0], None), run([0.0, 1.0, 3.0, 1.0], (True, False))
     assert all(np.allclose(got, want, rtol=1e-6) for got, want in zip(rescore(varied)[:2], score(plain)[:2]))  # no degenerate group: dapo  # noqa: E501
+    # An unscored completion gives its group no variance: the first group agrees on 1 and is dropped.
+    unscored = _grpo_window(monkeypatch, GRPOObjective("dapo", 0.0, max_completion_length=60), [1.0, 1.0, 1.0, None, 0.0, 1.0, 3.0, 1.0], num_generations=4, batch_size=4, sample_weighting=(True, False))[2]  # noqa: E501
+    assert unscored.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5
     batches = run([0.0, 1.0, 3.0, 1.0], (False, True), sizes=(4, 17, 30, 43))[0]  # group tokens 21 and 73, two groups
     assert all(np.allclose(np.array(batch[8]), [1 / (2 * (21 if prompt == 130 else 73)) for prompt, _ in batch[1].tolist()]) for batch in batches)  # noqa: E501
 
@@ -4538,11 +4541,11 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
         )
     assert seen["answer"] == ["4"] * 4 and seen["state"] == "state" and seen["extra"] == {"level": [0, 1, 2, 3]}
     advantages, stats = group_advantages(rewards, [1.0, 2.0], 2, "group")
-    assert np.allclose(advantages, np.array([0.5, -0.5, 0.5, -0.5]) / (np.sqrt(0.5) + 1e-4), rtol=1e-6)
-    assert stats == pytest.approx({"reward": 1.0, "reward_std": 0.7071, "frac_reward_zero_std": 0.0}, rel=1e-3)
+    assert np.allclose(advantages, np.array([0.0, 0.0, 0.5, -0.5]) / (np.sqrt(0.5) + 1e-4), rtol=1e-6)
+    assert stats == pytest.approx({"reward": 4 / 3, "reward_std": 0.7071, "frac_reward_zero_std": 0.0}, rel=1e-3)
     assert group_advantages(np.ones((4, 1), np.float32), [1.0], 2, "group")[1]["frac_reward_zero_std"] == 1.0
-    assert np.allclose(group_advantages(rewards, [1.0, 2.0], 2, "none")[0], [0.5, -0.5, 0.5, -0.5])
-    assert np.allclose(group_advantages(rewards, [1.0, 2.0], 2, "batch")[0], np.array([0.5, -0.5, 0.5, -0.5]) / (np.sqrt(2 / 3) + 1e-4), rtol=1e-6)  # noqa: E501
+    assert np.allclose(group_advantages(rewards, [1.0, 2.0], 2, "none")[0], [0.0, 0.0, 0.5, -0.5])
+    assert np.allclose(group_advantages(rewards, [1.0, 2.0], 2, "batch")[0], np.array([0.0, 0.0, 0.5, -0.5]) / (np.sqrt(1 / 3) + 1e-4), rtol=1e-6)  # noqa: E501
     with pytest.raises(ValueError, match="returned 1 rewards for 4"):
         calculate_rewards([lambda **_: [0.0]], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None)  # noqa: E501
     assert cut_completion([5, 9, 7], "stop", eos_id=9, pad_id=0) == ([5, 9], False)
@@ -4552,6 +4555,42 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
     assert GRPOObjective(epsilon=0.3).epsilon_high == 0.3
     with pytest.raises(ValueError, match="TRL 0.24 supports"):
         GRPOObjective(loss_type="cispo")
+
+
+@pytest.mark.parametrize("scale_rewards", ["group", "batch", "none"])
+def test_grpo_leaves_an_unscored_completion_out(scale_rewards):
+    # Summed to 0 it would beat every wrong answer of a -1 / +1 reward and pull the policy to what the grader cannot read.
+    import numpy as np
+    from unsloth_zoo.mlx.grpo import group_advantages
+
+    def advantages(*rewards):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            return group_advantages(np.array(rewards, np.float32)[:, None], [1.0], 4, scale_rewards)
+
+    nan = np.nan
+    for alike in ((-1, -1, -1, nan), (1, 1, 1, nan), (1, nan, nan, nan), (nan, nan, nan, nan)):
+        assert not advantages(*alike)[0].any()
+    mixed, stats = advantages(1, -1, 1, nan)
+    assert np.allclose(mixed, np.array([2, -4, 2, 0]) / 3 / (1 if scale_rewards == "none" else np.sqrt(4 / 3) + 1e-4), rtol=1e-6)  # noqa: E501
+    assert stats == pytest.approx({"reward": 1 / 3, "reward_std": np.sqrt(4 / 3), "frac_reward_zero_std": 0.0})
+    assert np.allclose(advantages(11, 9, 11, nan)[0], mixed, rtol=1e-6)  # adding a constant to a reward changes nothing
+
+
+def test_grpo_logs_the_reward_of_the_generations_that_were_scored(monkeypatch):
+    # One generation the grader could not read must not turn the window's reward, or an eval_reward, into NaN.
+    from unsloth_zoo.mlx.grpo import GRPOObjective
+
+    rewards = [None] * 4
+    plan = _grpo_window(monkeypatch, GRPOObjective("grpo", 0.0), rewards)[2]
+    rewards[:] = [0.0, 1.0, 2.0, 5.0]
+    plan.materialize(2)
+    metrics = plan.pop_metrics()
+    assert metrics["reward"] == metrics["rewards/<lambda>/mean"] == 2.0
+    assert metrics["reward_std"] == pytest.approx(2 ** 0.5)
+    rewards[:] = [None] * 4
+    plan.materialize(4)
+    assert math.isnan(plan.pop_metrics()["reward"])
 
 
 @pytest.mark.parametrize("settings", [
