@@ -837,15 +837,21 @@ def _frozen_patch_embeddings(module):
     return found
 
 
+def _flag_input(x):
+    if not x.requires_grad:
+        x.requires_grad_(True)
+        x._unsloth_flagged_input = True
+
+
 def _patch_embedding_hook(module, args, kwargs, output):
     # The pre-hook on the tower flags the raw pixels so that its checkpointed layers get gradients. Autograd then also
     # computes the gradient of those pixels: one convolution backward that nobody reads (72 ms of a 615 ms step,
     # Qwen3-VL-2B on an RTX 4060 Ti). Start the graph at the output of the frozen embedding instead.
     if torch.compiler.is_compiling() or _VISION_PIXEL_GRAD[0] or not torch.is_grad_enabled():
         return None
-    # Only behind a leaf: an input that comes out of trainable layers keeps its graph.
-    inputs = [x for x in (*args, *kwargs.values()) if isinstance(x, torch.Tensor)]
-    if any(x.grad_fn is not None for x in inputs) or any(p.requires_grad for p in module.parameters()):
+    # Only behind an input flagged here: one from trainable layers, or flagged by the caller, keeps its graph.
+    inputs = [x for x in (*args, *kwargs.values()) if isinstance(x, torch.Tensor) and x.requires_grad]
+    if not all(getattr(x, "_unsloth_flagged_input", False) for x in inputs) or any(p.requires_grad for p in module.parameters()):
         return None
 
     def restart(x):
@@ -930,7 +936,7 @@ def requires_grad_for_gradient_checkpointing(model):
             first = args[0]
             if type(first) is torch.Tensor:
                 if torch.is_floating_point(first):
-                    first.requires_grad_(True)
+                    _flag_input(first)
                 return
             pass
         pass
@@ -941,14 +947,14 @@ def requires_grad_for_gradient_checkpointing(model):
             tensor = kwargs.get(key)
             if tensor is not None and type(tensor) is torch.Tensor:
                 if torch.is_floating_point(tensor):
-                    tensor.requires_grad_(True)
+                    _flag_input(tensor)
                 return
             pass
         pass
         # Fallback: scan kwargs for any float tensor
         for key, val in kwargs.items():
             if type(val) is torch.Tensor and torch.is_floating_point(val):
-                val.requires_grad_(True)
+                _flag_input(val)
                 return
             pass
     pass

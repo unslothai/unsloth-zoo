@@ -226,3 +226,20 @@ def test_input_from_trainable_layers_keeps_its_graph():
     before = nn.Conv2d(3, 3, 1)
     tower(before(torch.randn(2, 3, 8, 8))).sum().backward()
     assert before.weight.grad is not None
+
+
+def test_pixels_flagged_by_the_caller_keep_their_gradient():
+    tower = _InPlace()
+    P.requires_grad_for_gradient_checkpointing(_Model(tower))
+    x = torch.randn(2, 3, 8, 8, requires_grad=True)
+    tower(x).sum().backward()
+    assert x.grad is not None
+
+
+def test_same_pixels_twice():
+    tower = _InPlace()
+    P.requires_grad_for_gradient_checkpointing(_Model(tower))
+    x = torch.randn(2, 3, 8, 8)
+    for _ in range(2):
+        tower(x).sum().backward()
+        assert x.grad is None
