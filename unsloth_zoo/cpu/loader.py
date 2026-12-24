@@ -3620,7 +3620,7 @@ def _split_saved_vocab(model):
     return originals[0] is originals[1] and weights[0].data_ptr() != weights[1].data_ptr()
 
 
-def _merged_copy(model, save_method):
+def _merged_copy(model, save_method, grid = None):
     if save_method == "lora":
         return model, True
     has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
@@ -3660,37 +3660,55 @@ def _merged_copy(model, save_method):
             module.weight.data = module.weight.data.float()
     target = _merged_16bit_dtype(model)
     split_vocab = _split_saved_vocab(merged)
-    merged = merged.merge_and_unload()
+    narrow = save_method == "merged_16bit" and _model_dtype(merged.get_base_model()) == torch.float32
+    if save_method == "merged_16bit" or grid is not None:
+        _merge_rounded(merged, grid or (target if narrow else None))
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message = "All adapters are already merged")
+        merged = merged.merge_and_unload()
     # Older PEFT leaves the base config unchanged. A reload would discard one trained table.
     if (split_vocab and merged.get_input_embeddings().weight.data_ptr()
             != merged.get_output_embeddings().weight.data_ptr()):
         merged.config.tie_word_embeddings = False
-    if save_method == "merged_16bit":
-        if merged.dtype == torch.float32:
-            merged = merged.to(target)
-        _round_merged_copy(model, merged)
-    else:
+    if save_method == "merged_float32":
         merged = merged.to(torch.float32)
+    elif narrow or merged.dtype == torch.float32:
+        merged = merged.to(target)
     return merged, False
 
 
-def _round_merged_copy(model, merged):
-    """The 16-bit LoRA weights of the merged copy, rounded as the streamed save rounds them."""
+def _merge_rounded(merged, dtype):
+    """Merge each LoRA of this copy in float32 and round it as the streamed save does, to `dtype` or its own 16 bits."""
     from peft.tuners.lora import LoraLayer
-    for name, module in model.get_base_model().named_modules():
-        if not isinstance(module, LoraLayer):
+    from unsloth_zoo.saving_utils import _sample_rows, _store_merged, _with_base_rows
+    for name, module in merged.get_base_model().named_modules():
+        if not isinstance(module, LoraLayer) or set(module.active_adapters) <= set(module.merged_adapters):
             continue
-        weight = getattr(merged.get_submodule(name), "weight", None)
-        if weight is not None and weight.ndim == 2 and weight.dtype in (torch.bfloat16, torch.float16):
-            weight.data = _merged_weight_16bit(module, weight.dtype, f"{name}.weight")
+        base, field = module.get_base_layer(), getattr(module, "parameter_name", "weight")
+        param = getattr(base, field, None)
+        if (not isinstance(param, torch.Tensor) or param.ndim < 2 or getattr(base, "weight_packed", None) is not None
+                or param.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
+            continue
+        rounded = dtype or param.dtype
+        if rounded == torch.float32:
+            continue
+        param.data = param.data.float()
+        for key, factor in module.named_parameters():
+            if not key.startswith("base_layer") and factor.is_floating_point():
+                factor.data = factor.data.float()
+        before = _sample_rows(param.data)
+        module.merge()
+        key = f"{name.replace('.base_layer', '')}.{field}"
+        param.data = _store_merged(_with_base_rows(param.data, before), rounded, key)
 
 
 class _EmbeddingLoraSource:
     """Write the PEFT embedding delta in vocabulary blocks, without touching the live base."""
-    def __init__(self, layer):
-        self.layer = layer
+    def __init__(self, layer, rounded, key):
+        self.layer, self.rounded, self.key = layer, rounded, key
 
     def write_blocks(self, f, shape, dtype):
+        from unsloth_zoo.saving_utils import _sample_rows, _store_merged, _with_base_rows
         layer = self.layer
         name = layer.active_adapters[0]
         weight = layer.base_layer.weight.detach()
@@ -3698,7 +3716,9 @@ class _EmbeddingLoraSource:
         step = max(1, _WRITE_CAST_ELEMENTS // shape[1])
         for start in range(0, shape[0], step):
             delta = a[:, start:start + step].T.float() @ b.T
-            block = delta.mul_(layer.scaling[name]).add_(weight[start:start + step])
+            before = _sample_rows(weight[start:start + step])
+            block = _with_base_rows(delta.mul_(layer.scaling[name]).add_(weight[start:start + step]), before)
+            block = _store_merged(block, self.rounded, f"{self.key}.{start}")
             f.write(memoryview(block.to(dtype).contiguous().view(torch.uint8).numpy()))
         return True
 
@@ -4502,7 +4522,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         elif out in token_tables:
             make, dtype = token_tables[out], tensor.dtype
         elif packed and owner in lora and key.endswith(".base_layer.weight") and type(lora[owner]).__name__ == "Embedding":
-            make, dtype = _EmbeddingLoraSource(lora[owner]), tensor.dtype
+            make, dtype = _EmbeddingLoraSource(lora[owner], grid or target or tensor.dtype, out), tensor.dtype
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
             dtype = torch.float32 if to_float else tensor.dtype
@@ -4586,7 +4606,7 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
         model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
         return
-    merged, _ = _merged_copy(model, save_method)
+    merged, _ = _merged_copy(model, save_method, grid)
     before = _weight_file_stats(save_directory)
     merged.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     del merged

@@ -445,3 +445,85 @@ def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
     for name, tensor in staged.items():
         assert tensor.dtype == torch.float32 and torch.equal(tensor.to(torch.bfloat16), plain[name]), name
         assert torch.equal(tensor, plain[name].float()), name
+
+
+def _light_lora(kind):
+    import transformers
+    from peft import LoraConfig, get_peft_model
+
+    torch.manual_seed(0)
+    sizes = dict(hidden_size = 256, intermediate_size = 512, num_hidden_layers = 1, num_attention_heads = 4,
+                 num_key_value_heads = 2, vocab_size = 512)
+    options = dict(r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj"], init_lora_weights = False)
+    if kind == "experts":
+        model = transformers.Qwen3MoeForCausalLM(transformers.Qwen3MoeConfig(
+            moe_intermediate_size = 128, num_experts = 4, num_experts_per_tok = 2, **sizes))
+        names = sorted(".".join(n.split(".")[-3:]) for n, p in model.named_parameters() if ".experts." in n and p.ndim == 3)
+        if len(names) < 2:
+            pytest.skip("this transformers keeps one linear per expert")
+        options["target_parameters"] = names
+    else:
+        model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+            tie_word_embeddings = kind == "tied", attention_bias = kind == "bias", **sizes))
+        if kind == "tied":
+            options["target_modules"] = ["embed_tokens", "lm_head"]
+        options["lora_bias"] = kind == "bias"
+    model = model.to(torch.bfloat16)
+    base = {n: p.detach().float() for n, p in model.named_parameters()}
+    model = get_peft_model(model, LoraConfig(**options))
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_B" in name or "lora_embedding_B" in name:
+                param *= 1e-3
+    if kind == "merged":
+        model.base_model.merge_adapter()
+    return model, base
+
+
+@pytest.mark.parametrize("grid", [None, torch.bfloat16])
+@pytest.mark.parametrize("kind", ["plain", "bias", "tied", "merged", "experts"])
+def test_the_copying_path_keeps_a_light_lora_and_the_live_model(kind, grid):
+    import copy
+    from peft.tuners.lora import LoraLayer
+    from unsloth_zoo.cpu import loader
+
+    model, base = _light_lora(kind)
+    exact = dict(copy.deepcopy(model).float().merge_and_unload().named_parameters())
+    live = {k: v.clone() for k, v in model.state_dict().items()}
+    flags = [list(m.merged_adapters) for m in model.modules() if isinstance(m, LoraLayer)]
+    merged, _ = loader._merged_copy(model, "merged_float32" if grid else "merged_16bit", grid)
+    checked = 0
+    for name, tensor in merged.named_parameters():
+        assert tensor.dtype == (torch.float32 if grid else torch.bfloat16), name
+        delta = exact[name] - base[name]
+        if tensor.ndim < 2 or not delta.any():
+            continue
+        checked += 1
+        assert torch.equal(tensor.float(), tensor.to(torch.bfloat16).float()), name
+        share = float(((tensor.float() - base[name]) * delta).sum() / delta.square().sum())
+        assert 0.9 < share < 1.1, (name, share)
+    assert checked
+    assert all(torch.equal(v, live[k]) for k, v in model.state_dict().items())
+    assert flags == [list(m.merged_adapters) for m in model.modules() if isinstance(m, LoraLayer)]
+
+
+def test_a_light_embedding_lora_survives_the_block_writer():
+    import io
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu import loader
+
+    torch.manual_seed(0)
+    model = _tiny_llama().to(torch.bfloat16)
+    base = model.get_input_embeddings().weight.detach().float()
+    model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["embed_tokens"], init_lora_weights = False))
+    layer = model.get_input_embeddings()
+    with torch.no_grad():
+        layer.lora_embedding_B["default"].mul_(4e-6)
+        delta = layer.get_delta_weight("default").float()
+    kept = {}
+    for rounded in (torch.bfloat16, torch.float32):
+        out = io.BytesIO()
+        loader._EmbeddingLoraSource(layer, rounded, "embed.weight").write_blocks(out, base.shape, torch.bfloat16)
+        saved = torch.frombuffer(bytearray(out.getvalue()), dtype = torch.bfloat16).view(base.shape).float()
+        kept[rounded] = float(((saved - base) * delta).sum() / delta.square().sum())
+    assert 0.9 < kept[torch.bfloat16] < 1.1 and kept[torch.float32] < 0.8, kept
