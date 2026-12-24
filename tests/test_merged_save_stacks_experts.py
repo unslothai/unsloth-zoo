@@ -224,8 +224,9 @@ def test_other_models_load_what_is_written(tmp_path, family):
 
 
 @pytest.mark.parametrize("transposed", [False, True])
-def test_a_stack_is_copied_expert_by_expert(tmp_path, transposed):
+def test_a_stack_is_copied_expert_by_expert(tmp_path, monkeypatch, transposed):
     """gpt-oss's (experts, columns, rows) as well as the usual (experts, rows, columns), over two shards."""
+    from unsloth_zoo import expert_stacks
     from unsloth_zoo.expert_stacks import stack_per_expert_weights
 
     class Experts(torch.nn.Module):
@@ -248,6 +249,13 @@ def test_a_stack_is_copied_expert_by_expert(tmp_path, transposed):
     first = dict(list(weights.items())[:17])
     save_file(first, str(tmp_path / files[0]))
     save_file({**{k: v for k, v in weights.items() if k not in first}, **other}, str(tmp_path / files[1]))
+    write = expert_stacks._write
+
+    def one_shard_at_a_time(*args):
+        assert sorted(os.listdir(tmp_path)) == files
+        return write(*args)
+
+    monkeypatch.setattr(expert_stacks, "_write", one_shard_at_a_time)
     keys = stack_per_expert_weights(str(tmp_path), files, Model())
     assert set(keys) == set(files) and sorted(os.listdir(tmp_path)) == files
     got = {**load_file(str(tmp_path / files[0])), **load_file(str(tmp_path / files[1]))}

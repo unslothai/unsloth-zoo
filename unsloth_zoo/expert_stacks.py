@@ -204,28 +204,25 @@ def stack_per_expert_weights(save_directory, filenames, model):
     """Rewrite the shards `filenames` of a 16-bit save so that per-expert tensors are the stacks `model` loads.
 
     Does nothing when the model reads per-expert names itself. Bytes are copied, so it needs almost no RAM, and disk
-    for the shards that change. Returns {filename: its keys} of the rewritten shards."""
+    for one more shard. Returns {filename: its keys} of the rewritten shards."""
     headers = {f: _header(os.path.join(save_directory, f)) for f in filenames
                if os.path.exists(os.path.join(save_directory, f))}
     plan = _plan(headers, model)
     if not plan:
         return {}
     changed = [f for f in headers if any(_KEY.fullmatch(key) for key in headers[f][0])]
-    written, handles = {}, {}
+    handles = {}
     try:
-        for filename in {source[0] for *_, sources in plan.values() for source in sources} | set(changed):
+        for filename in changed:
             handles[filename] = open(os.path.join(save_directory, filename), "rb")
         for filename in changed:
             stacks = [(name, item) for name, item in plan.items() if item[0] == filename]
-            written[filename] = _write(save_directory, filename, headers, stacks, handles)
-    except BaseException:
-        for path in written.values():
-            os.remove(path)
-        raise
+            written = _write(save_directory, filename, headers, stacks, handles)
+            # A stack goes to the first shard with a part of it, so no later shard reads this one.
+            handles.pop(filename).close()
+            os.replace(written, os.path.join(save_directory, filename))
     finally:
         for handle in handles.values():
             handle.close()
-    for filename, path in written.items():
-        os.replace(path, os.path.join(save_directory, filename))
     _update_index(save_directory, plan)
-    return {f: list(_header(os.path.join(save_directory, f))[0]) for f in written}
+    return {f: list(_header(os.path.join(save_directory, f))[0]) for f in changed}
