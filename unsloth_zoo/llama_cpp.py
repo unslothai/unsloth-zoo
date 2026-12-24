@@ -8298,6 +8298,11 @@ def _model_tensor_shapes(model):
         return {}
 
 
+def _without_leading_ones(shape):
+    first = next((i for i, dim in enumerate(shape) if dim != 1), len(shape))
+    return shape[first:]
+
+
 def _gguf_shape_problems(model, readers, sample_size):
     """Sampled GGUF tensors whose shape contradicts the model's, as strings.
 
@@ -8366,7 +8371,9 @@ def _gguf_shape_problems(model, readers, sample_size):
             # GGUF stores dimensions in reverse order.
             gguf_shape = tuple(int(x) for x in reversed(list(tensor.shape)))
             model_shape = shapes[hf_name]
-            if gguf_shape != model_shape:
+            # ggml has no rank: llama-quantize stores (32, 64) as (1, 1, 32, 64) since December 2026, and stored a
+            # (1, 64) weight as (64,) before.
+            if _without_leading_ones(gguf_shape) != _without_leading_ones(model_shape):
                 problems.append(
                     f"`{tensor.name}` has shape {gguf_shape} but the model's "
                     f"`{hf_name}` has shape {model_shape}"
