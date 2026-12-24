@@ -1878,7 +1878,6 @@ class BlockSwap:
             _begin_host_session()
             _end_host_session()
             return
-        # Every way to offload layers comes here, also the load itself: before any layer is compiled.
         try:
             from .kept_outputs import layers_offloaded
             layers_offloaded()

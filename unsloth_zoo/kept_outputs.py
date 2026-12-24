@@ -15,17 +15,10 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Outputs of expensive frozen ops, kept in free host RAM from a checkpointed layer's first pass for its replay.
 
-Gradient checkpointing runs every layer again in backward. An op with frozen weights, such as a MoE layer's quantized
-experts, gives the bytes it gave before, and its backward does not read its output. So the first pass copies the output to
-page-locked RAM on a side stream while the next layers run, the replay takes it back instead of running the op, and it
-is loaded one layer ahead. Gradients are the ones of a full replay: the values are the same bytes.
-
-`keep(kind, tensors)` in the first pass, `take(kind, shapes)` in the replay, called from custom ops at run time, so
-compiled layers keep their graphs. It is off until training_step calls `step_begin`: a few steps run without it and are
-timed, then as much is kept as free host RAM holds beside the system reserve and a margin, in the order of _KINDS (most
-time saved per byte first). The last kinds are dropped again while that makes steps faster (a slow PCIe link has no room
-for their copies), and it stays on only when steps got faster than without it. UNSLOTH_GC_KEEP_OUTPUTS=0 turns it off, =1 skips
-the timing (the RAM and VRAM checks stay)."""
+A frozen op gives the same bytes in the replay and its backward does not read its output, so gradients are those of a full
+replay. `keep` in the first pass, `take` in the replay, both from custom ops at run time, so compiled layers keep their
+graphs. Off until training_step calls `step_begin`; stays on only when timed steps got faster.
+UNSLOTH_GC_KEEP_OUTPUTS=0 turns it off, =1 skips the timing (the RAM and VRAM checks stay)."""
 
 __all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
 
@@ -40,7 +33,7 @@ import torch
 KEPT_OUTPUT_STATS = collections.Counter()
 # Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
 _KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention")
-LINEARS = [False]                        # layers_offloaded()
+LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
 _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
 _VRAM_MARGIN = 256 << 20
@@ -55,8 +48,6 @@ def _setting():
 
 
 class _Cuda:
-    """Device seam; the CPU tests replace it."""
-
     def __init__(self):
         self._streams = {}
 
@@ -132,7 +123,6 @@ _DEVICE = _Cuda()
 
 
 class _Saved:
-    """One output in host RAM, and on the card while a replay is about to read it."""
     __slots__ = ("host", "block", "epoch", "event", "device", "x", "ready", "source", "__weakref__")
 
     def __init__(self, t, taken):
@@ -143,7 +133,7 @@ class _Saved:
         self.source = t
 
     def retire(self):
-        """Its copy out is done as far as the compute stream is concerned: the source's memory may be reused."""
+        """Orders the compute stream after the copy out, so the source's memory may be reused."""
         if self.source is not None:
             _DEVICE.wait(self.device, self.event)
             self.source = None
@@ -175,7 +165,6 @@ class _Saved:
 
 
 class _Kept:
-    """What one checkpointed call kept: each kind's calls in order."""
     __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "__weakref__")
 
     def __init__(self, previous):
@@ -198,14 +187,13 @@ class _Kept:
             try:
                 saved.load()
             except torch.cuda.OutOfMemoryError:
-                # Speculative: read() loads what is missing when the replay gets there.
+                # Speculative: read() loads what is missing.
                 KEPT_OUTPUT_STATS["load_oom"] += 1
                 _STATE.load_oom = True
                 return
 
 
 def _frame():
-    """(this checkpointed call's routing frame, whether it replays), or (None, False) outside a checkpoint."""
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     frame = gc._current_routing_frame(create = True) if gc is not None else None
     return (None, False) if frame is None else (frame, frame.replaying)
@@ -230,7 +218,7 @@ class _State:
         self.pending.clear()
         self.limit = {}
         if self.tokens > 1.05 * self.sized_for:
-            # A step longer than those before runs without kept outputs: its peak then says what fits beside it.
+            # Runs without kept outputs once: its peak then says what fits beside it.
             self.sized_for, self.kinds = self.tokens, None
         elif self.phase in ("fill", "kept", "on"):
             self.limit = self._limits(device)
@@ -251,10 +239,10 @@ class _State:
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
             room -= limits[kind] * 9 // 8
         if not any(limits.values()):
-            self.kinds = ()   # no room at all: the next step turns it off
+            self.kinds = ()   # the next step turns it off
         elif sum(limits[k] for k in limits) < sum(self.want.get(k, 0) for k in limits) \
                 and _DEVICE.idle_pool() > sum(limits.values()) * 5 // 4:
-            # Something else needs the RAM now: idle blocks past the new limit stay page-locked until freed.
+            # Idle blocks past the new limit stay page-locked until freed.
             KEPT_OUTPUT_STATS["ram_returned"] += 1
             _free_pool()
         return limits
@@ -335,7 +323,6 @@ def replaying():
 
 
 def layers_offloaded():
-    """Layers stream from host RAM: steps are long, so packed linears may run as ops that keep and take their outputs."""
     LINEARS[0] = _setting() != "off"
 
 
@@ -344,9 +331,8 @@ def linear_kind(outputs, inputs):
 
 
 def keep(kind, tensors, returned = True):
-    """First pass of a checkpoint: copies the op's outputs to host RAM where the plan has room for them. `returned`: the
-    op hands them to its caller, which may write into them (a compiled layer adds the LoRA product in place) before the
-    side stream has read them, so a snapshot is copied."""
+    """`returned`: the caller may write into the outputs (a compiled layer adds the LoRA product in place) before the side
+    stream has read them, so a snapshot is copied."""
     state = _STATE
     if state.phase == "off" or _setting() == "off":
         return
@@ -399,7 +385,7 @@ def take(kind, shapes, dtype):
     if kept is None or _DEVICE.capturing():
         return None
     if not _STATE.fresh:
-        # Backward has begun: nothing more waits to be copied out, and the next first pass is a new forward.
+        # Backward has begun: the next first pass is a new forward.
         _STATE.fresh = True
         while _STATE.pending:
             waiting = _STATE.pending.popleft()()

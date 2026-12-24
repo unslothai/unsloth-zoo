@@ -7047,7 +7047,6 @@ def forward_native_grouped_mm(
         elif _stack is not None and _stack.dtype != torch.float32:
             hidden_states = hidden_states.to(moe_compute_dtype(hidden_states))
 
-    # Frozen packed experts under a checkpoint: one op, whose replay can reuse the first pass's output.
     _whole = _frozen_experts(self, hidden_states, top_k_index, top_k_weights, getattr(self, "_unsloth_model_type", None))
     if _whole is not None:
         return _whole if is_2d_input else _whole.view(batch_size, sequence_length, hidden_dim)

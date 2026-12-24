@@ -15,13 +15,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """One op for a MoE layer's frozen packed experts under gradient checkpointing.
 
-The experts' weights take no gradient, so their backward needs only the layer's input, its routing and the gate_up output;
-the values between them can be computed again there. As one op a compiled layer saves just the input and the routing, and
-a checkpoint replay can take the output (and the gate_up output backward wants) that the first pass left in host RAM
-(kept_outputs), so it neither decodes nor multiplies the experts. Without kept outputs it does the work the separate ops
-do: gate_up stays on the card from the replay to the backward that follows it.
-
-Values are those of forward_native_grouped_mm's eager path. UNSLOTH_MOE_FROZEN_EXPERTS_OP=0 turns it off."""
+Backward needs only the layer's input, its routing and the gate_up output, so a compiled layer saves just the first two,
+and a replay can take the outputs the first pass left in host RAM (kept_outputs). Values are those of
+forward_native_grouped_mm's eager path. UNSLOTH_MOE_FROZEN_EXPERTS_OP=0 turns it off."""
 
 __all__ = ["FROZEN_EXPERTS_STATS", "frozen_experts"]
 
@@ -105,7 +101,7 @@ def _forward(hidden, index, weights, gate_up, down, transposed):
     kept_outputs.keep("experts", [y])
     kept_outputs.keep("expert_gate_up", [gu], returned = False)
     if kept_outputs.replaying():
-        _TLS.gate_up = (_key(hidden, index, gate_up), gu)   # this replay's backward comes next on this thread
+        _TLS.gate_up = (_key(hidden, index, gate_up), gu)   # for this replay's backward
     return y
 
 
@@ -134,7 +130,6 @@ def _backward(grad, hidden, index, weights, gate_up, down, transposed):
 
 
 def _scaled_rows(grad, order, w, k):
-    """w[i] * grad[order[i] // k], the combine's backward."""
     from . import moe_triton_kernels as tk
     if tk.moe_triton_kernels_available(grad.device):
         try:
