@@ -42,7 +42,7 @@ from unsloth_zoo.mlx import reward  # noqa: E402
 from unsloth_zoo.mlx.loader import linear_to_lora_layers  # noqa: E402
 from unsloth_zoo.mlx.utils import mlx_training_patches_active  # noqa: E402
 from unsloth_zoo.mlx.reward import (  # noqa: E402
-    MLXRewardConfig, MLXRewardModel, MLXRewardTrainer, _sequence_ends, load_reward_model, prepare_reward_dataset, reward_loss,
+    MLXRewardConfig, MLXRewardModel, MLXRewardTrainer, _sequence_ends, load_reward_model, prepare_reward_dataset, report_scalars, reward_loss,
 )
 from unsloth_zoo.mlx.trainer import SUPPORTED_MLX_OPTIMIZERS  # noqa: E402
 
@@ -146,6 +146,10 @@ def test_trainer_logs_trl_metrics_saves_and_resumes_to_the_same_weights(tmp_path
     class Record(TrainerCallback):
         on_log = lambda self, args, state, control, logs = None, **kwargs: seen.append(dict(logs))
 
+    from types import SimpleNamespace
+    charted, points = {}, []
+    writer = SimpleNamespace(add_scalar = lambda name, value, step: points.append((name, step)) or charted.setdefault(name, value), close = lambda: None)
+    monkeypatch.setattr("unsloth_zoo.mlx.trainer.MLXTrainer._setup_report_to_callbacks", lambda reporters: setattr(reporters, "_report_to_handles", (None, writer)) or setattr(reporters, "_report_to_callbacks", (lambda *a: points.append(("callback", a[0])),) * 2))
     trainer = _trainer(tmp_path / "full")
     reseeded = _trainer(tmp_path / "reseeded", seed = 4)
     orders = [sum(run._epoch_batches(epoch), []) for run, epoch in ((trainer, 0), (trainer, 0), (trainer, 1), (reseeded, 0))]
@@ -159,6 +163,9 @@ def test_trainer_logs_trl_metrics_saves_and_resumes_to_the_same_weights(tmp_path
     train_logs, eval_logs = ([log for log in seen if key in log] for key in ("learning_rate", "eval_loss"))
     assert len(train_logs) == 4 and {"accuracy", "margin", "mean_reward", "num_tokens"} <= set(train_logs[0])
     assert len(eval_logs) == 2 and {"eval_accuracy", "eval_margin"} <= set(eval_logs[-1])
+    assert charted["train/accuracy"] == train_logs[0]["accuracy"] and charted["eval/margin"] == eval_logs[0]["eval_margin"], "report_to charts every scalar"
+    assert report_scalars((None, writer), {"f1": np.float32(0.5), "t": torch.tensor(0.25)}, 99) is None and all(name != "callback" for name, _ in points), "not the base reporter"
+    assert {("train/f1", 99), ("train/t", 99)} <= set(points) and points.count(("train/loss", 2)) == 1, "charted once, NumPy and torch scalars too"
     score = lambda key: np.array([trainer.model(mx.array([row[key]])).item() for row in _pairs(8, 1)])
     assert (score("chosen_ids") > score("rejected_ids")).mean() > 0.5
     assert (tmp_path / "full" / "checkpoint-4" / "trainable.safetensors").is_file() and True in active and not mlx_training_patches_active()
@@ -173,14 +180,15 @@ def test_trainer_logs_trl_metrics_saves_and_resumes_to_the_same_weights(tmp_path
     assert np.array_equal(np.array(still.model.score.weight), head), "the head trains at args.learning_rate as set before train()"
 
 
-def test_evaluate_tokenizes_raw_rows_and_reads_rewards_before_the_metrics_hook(tmp_path):
+def test_evaluate_tokenizes_raw_rows_and_reads_rewards_before_the_metrics_hook(tmp_path, monkeypatch):
+    monkeypatch.setattr("unsloth_zoo.mlx.reward._trl_softmaxes_predictions", lambda: False)
     decoder = _decoder()
     decoder._tokenizer = _Tokenizer()
     rows = [{"chosen": "t5 t7", "rejected": "t5 t8"}, {"prompt": "t3 ", "chosen": "t9", "rejected": "t4 t4"},
             {"chosen": "t6", "rejected": "t11 t12 t13"}, {"chosen": "t20 t21", "rejected": "t22"}]
     trainer = MLXRewardTrainer(decoder, args = MLXRewardConfig(output_dir = str(tmp_path), max_length = 32, per_device_eval_batch_size = 4),
-        eval_dataset = {"held": rows}, compute_metrics = lambda prediction: {"picked": float((prediction.predictions == 0).mean())},
-        preprocess_logits_for_metrics = lambda logits, labels: logits.argmax(axis = 1))
+        eval_dataset = {"held": rows}, compute_metrics = lambda p: {"picked": float(p.label_ids == () and (p.predictions[:4] > p.predictions[4:]).mean())},
+        preprocess_logits_for_metrics = lambda logits, labels: logits[:, 0] if labels == () else None)
     metrics = trainer.evaluate(eval_dataset = rows, ignore_keys = ["past_key_values"])
     assert metrics["eval_accuracy"] == metrics["eval_picked"] and metrics["eval_num_tokens"] == 0
     held = trainer.evaluate()
@@ -200,9 +208,12 @@ def test_evaluate_tokenizes_raw_rows_and_reads_rewards_before_the_metrics_hook(t
     trainer.compute_metrics = trainer.preprocess_logits_for_metrics = None
     trainer.args.per_device_eval_batch_size = 3
     output = trainer.predict(rows)
-    batches = output.predictions[:3], output.predictions[3:]
+    batches = [np.concatenate(np.split(b, 2), axis = 1) for b in (output.predictions[:6], output.predictions[6:])]
     for key, stat in (("accuracy", lambda b: (b[:, 0] > b[:, 1]).mean()), ("max_reward", np.max), ("min_reward", np.min)):
         assert output.metrics[f"test_{key}"] == pytest.approx(np.mean([stat(b) for b in batches]), rel = 1e-5), "TRL averages per batch"
+    assert output.predictions.shape == (8, 1) and output.label_ids == (), "TRL 1.x: per batch chosen then rejected, no labels"
+    monkeypatch.setattr("unsloth_zoo.mlx.reward._trl_softmaxes_predictions", lambda: True)
+    assert np.allclose(trainer.predict(rows).predictions, torch.tensor(np.concatenate(batches)).softmax(dim = 1).numpy(), atol = 1e-6), "TRL 0.23: softmaxed (chosen, rejected) pairs"
     trainer.args.max_length = 1
     with pytest.raises(ValueError, match = "max_length=1"):
         trainer.evaluate(eval_dataset = rows)

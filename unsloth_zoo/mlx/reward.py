@@ -19,6 +19,7 @@
 import contextlib
 import inspect
 import json
+import numbers
 import os
 import sys
 from collections import defaultdict
@@ -1000,6 +1001,41 @@ def build_optimizer(args, weight_decay):
     return optimizer
 
 
+def report_scalars(handles, logs, step):
+    """Every numeric log to W&B and TensorBoard under transformers' names (train/, eval/, test/)."""
+    wandb_run, tb_writer = handles or (None, None)
+    scalars = {
+        (f"{name[:4]}/{name[5:]}" if name.startswith(("eval_", "test_")) else f"train/{name}"): value
+        for name, value in ((name, _scalar(value)) for name, value in logs.items()) if value is not None
+    }
+    if wandb_run is not None:
+        with contextlib.suppress(Exception):
+            wandb_run.log(scalars, step=step)
+    if tb_writer is not None:
+        with contextlib.suppress(Exception):
+            for name, value in scalars.items():
+                tb_writer.add_scalar(name, value, step)
+
+
+def _scalar(value):
+    if not isinstance(value, numbers.Real) and hasattr(value, "item"):
+        with contextlib.suppress(Exception):
+            value = value.item()
+    return float(value) if isinstance(value, numbers.Real) else None
+
+
+def _trl_softmaxes_predictions():
+    """TRL before 0.24 hands compute_metrics and predict the softmax over each (chosen, rejected) pair."""
+    from importlib.metadata import version
+
+    from packaging.version import Version
+
+    try:
+        return Version(version("trl")) < Version("0.24")
+    except Exception:
+        return False
+
+
 class _RewardStep:
 
     def __init__(self, model, pad_token_id, center_rewards_coefficient, metrics=None, rewards=None, collator=None,
@@ -1056,7 +1092,9 @@ class _RewardStep:
             self.rewards.append(np.array(pairs.astype(mx.float32)))
         if not outputs:
             return loss * count, count
-        return loss * count, count, pairs, mx.zeros((count,), mx.int32)
+        if _trl_softmaxes_predictions():
+            return loss * count, count, mx.softmax(pairs, axis=1), mx.zeros((count,), mx.int32)
+        return loss * count, count, mx.concatenate([chosen, rejected])[:, None], None
 
 
 class MLXRewardTrainer(_MLXStepTrainer):
@@ -1065,8 +1103,8 @@ class MLXRewardTrainer(_MLXStepTrainer):
 
     `model` is a language model, which gets a fresh head, an `MLXRewardModel`, or a name or path loaded as TRL loads
     it (`model_init` builds one, as in TRL 0.23); `peft_config` adds LoRA. Logs and evaluation report TRL's
-    accuracy, margin and min/mean/max reward; `compute_metrics` receives each pair's (chosen, rejected) rewards with
-    label 0. `save_model` writes the adapters (or merged weights) and the head, which `load_reward_model` reads back.
+    accuracy, margin and min/mean/max reward; `compute_metrics` and `predict` get the installed TRL's layout (softmaxed
+    pairs with label 0 before 0.24, then per batch [chosen; rejected] with label_ids ()). `save_model` writes the adapters (or merged weights) and the head, which `load_reward_model` reads back.
     """
 
     def __init__(
@@ -1171,6 +1209,10 @@ class MLXRewardTrainer(_MLXStepTrainer):
             logs["num_tokens"] = self._num_tokens
             self._train_metrics.clear()
         super()._log(logs)
+
+    def _report(self, logs):
+        # The shared reporter charts only the loss and learning rate.
+        report_scalars(self._report_handles, logs, self.state.global_step)
 
     def _evaluation(self, items, prefix, keep=False, builtin_prefix=None):
         # Read the rewards themselves: preprocess_logits_for_metrics reshapes only what compute_metrics sees.
