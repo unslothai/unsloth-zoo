@@ -17,6 +17,7 @@
 """The rows a later batch looks up in a frozen table are read in the background, ahead of the lookup. CPU only."""
 
 import importlib.util
+import itertools
 import os
 import threading
 
@@ -136,6 +137,13 @@ def test_a_slow_drive_never_blocks_or_breaks_training(tmp_path, monkeypatch):
     gate.set()
     _wait()
     assert 1 <= len(calls) <= 65
+    tokens = torch.zeros(1, 4, dtype=torch.long)
+    for _ in range(100):
+        hint({"input_ids": tokens, "packed_seq_lengths": [[1], [2, 3]]})
+    done = len(calls)
+    hint({"input_ids": tokens})
+    _wait()
+    assert len(calls) == done + 1
 
 
 def test_a_lookup_takes_the_rows_read_ahead_and_reads_only_the_rest(tmp_path, monkeypatch):
@@ -184,3 +192,17 @@ def test_kept_rows_stay_within_their_limit(tmp_path, monkeypatch):
     assert [int(batch.ids[0]) for batch in store._ahead] == [900, 800]
     store.read_ahead(torch.arange(0, 300))
     assert len(store._ahead) == 2
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_few_rows_are_split_over_threads_only_when_the_drive_is_read(tmp_path, monkeypatch, cold):
+    full = torch.arange(4000 * 16, dtype=torch.float32).view(4000, 16)
+    index, names = base._write_sharded(tmp_path, [full])
+    store = fts.FrozenTableStore.from_checkpoint(index, {"weight": names}, mode="disk")
+    pools, pool = [], fts._read_pool
+    monkeypatch.setattr(fts, "_read_pool", lambda threads: pools.append(threads) or pool(threads))
+    monkeypatch.setattr(fts.time, "perf_counter", itertools.count().__next__ if cold else lambda: 0.0)
+    ids = torch.arange(0, 4000, 80)
+    out = store.gather(ids)
+    monkeypatch.undo()
+    assert torch.equal(out, full[ids]) and bool(pools) == cold

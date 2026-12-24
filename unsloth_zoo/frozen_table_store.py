@@ -1315,11 +1315,21 @@ class FrozenTableStore:
             if b > a:
                 yield s, uniq[a:b] - s.row_start, a, b
 
+    @staticmethod
+    def _drive_is_read(segments) -> bool:
+        """Whether rows spread over ``segments`` come from the drive: threads only slow down cached ones."""
+        some = segments[::-(-len(segments) // 8)]
+        t0 = time.perf_counter()
+        for s, local, a, b in some:
+            np.take(s.view.numpy(), local[::-(-(b - a) * len(some) // 8)].numpy(), axis=0)
+        return time.perf_counter() - t0 > 1e-4
+
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
-        if self.mode == "disk":
-            step = min(step, max(8, uniq.numel() // self.read_threads))  # few rows: still one read per thread at once
         segments = list(self._segments(plane, uniq))
+        few = max(8, uniq.numel() // self.read_threads)
+        if self.mode == "disk" and few < step and self._drive_is_read(segments):
+            step = few  # still one read per thread at once
         n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
         # Every caller of this store shares read_threads readers (two gathers at once would otherwise double them).
         # Keyed by pid: a forked child must not inherit slots (or the semaphore's lock) held by parent threads.
@@ -1444,7 +1454,7 @@ class FrozenTableStore:
     def read_ahead(self, ids: torch.Tensor):
         """Read the rows of these CPU ids, so the lookup that needs them later does not wait for the drive. Any thread;
         it never takes the slots a lookup reads through."""
-        if self._device_planes or getattr(self, "_closed", False):
+        if self._device_planes:
             return
         warm = getattr(self, "warm_stats", None)
         if warm is not None and warm["seconds"] is not None and "error" not in warm:
@@ -2008,8 +2018,8 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
     """A function that takes a batch the model will see later (its CPU ``input_ids``, or a mapping with them) and reads
     the table rows it looks up in the background, or None when no table of ``model`` is read from host memory or disk.
 
-    A table module with ``_unsloth_ids_of_tokens`` (input_ids, packed_seq_lengths or None -> row ids) takes part. Only a hint: a row it misses is
-    read by the lookup, as without it. ``UNSLOTH_FROZEN_TABLE_READ_AHEAD=0`` turns it off."""
+    A table module with ``_unsloth_ids_of_tokens`` (input_ids, packed_seq_lengths or None -> row ids) takes part. Only
+    a hint: a row it misses is read by the lookup, as without it. ``UNSLOTH_FROZEN_TABLE_READ_AHEAD=0`` turns it off."""
     if os.environ.get("UNSLOTH_FROZEN_TABLE_READ_AHEAD", "1").strip().lower() in ("0", "false", "no", "off"):
         return None
     tables = []
@@ -2042,8 +2052,9 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
             return
         if waiting.acquire(blocking=False):  # reads that fall this far behind help nobody
             try:
-                _ahead_pool(readers=False).submit(read, tokens.clone(), None if lengths is None else torch.as_tensor(lengths).tolist())
-            except RuntimeError:
+                lengths = None if lengths is None else torch.as_tensor(lengths).tolist()
+                _ahead_pool(readers=False).submit(read, tokens.clone(), lengths)
+            except Exception:
                 waiting.release()
 
     return hint
