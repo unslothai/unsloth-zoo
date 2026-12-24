@@ -2555,8 +2555,9 @@ def build_meta_model(
     ``rewritten_quantization_config`` replaces the serialized block (ModelOpt FP8 ->
     ``fp8``), sized as pre-quantized.
     """
-    from accelerate import init_empty_weights
     from transformers import AutoConfig
+
+    from .meta_init import init_empty_weights_no_alloc
 
     rewritten_qcfg = from_pretrained_kwargs.pop("rewritten_quantization_config", None)
     runtime_qcfg = _runtime_quantization_config(from_pretrained_kwargs)
@@ -2591,7 +2592,7 @@ def build_meta_model(
             merge = getattr(AutoHfQuantizer, "merge_quantization_configs", None)
             qcfg = merge(serialized_qcfg, runtime_qcfg) if callable(merge) else serialized_qcfg
             hf_quantizer = AutoHfQuantizer.from_config(qcfg)
-    with init_empty_weights():
+    with init_empty_weights_no_alloc():
         # `trust_remote_code` has to travel to `from_config` too. AutoConfig can
         # resolve a dynamic config on its own, but the model class then lives in
         # the same Hub repo and `from_config` only fetches it when it is allowed

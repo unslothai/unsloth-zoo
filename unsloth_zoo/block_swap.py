@@ -20,8 +20,10 @@ Host copy is authoritative (frozen under LoRA), so eviction never copies back.
 The recompute sweep runs in reverse, so prefetch direction follows grad mode.
 Slots come from a depth + 1 pool, not per-fetch allocation; prefetch_depth = "auto" grows or shrinks it.
 """
+import ctypes
 import os
 import sys
+import numpy as np
 import torch
 from contextlib import contextmanager, nullcontext
 import functools
@@ -328,11 +330,61 @@ def _discrete_host():
         return False
 
 
-def _registration_budget(used):
+def _mincore_resident(address, nbytes):
+    """Bytes of [address, address + nbytes) in physical memory (Linux mincore); None when the kernel does not say."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    start = address // page * page
+    pages = -(-(address + nbytes - start) // page)
+    libc = ctypes.CDLL(None, use_errno = True)
+    libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+    held = np.empty(pages, dtype = np.uint8)
+    if libc.mincore(start, pages * page, held.ctypes.data) != 0:
+        return None
+    return min(nbytes, int(np.count_nonzero(held & 1)) * page)
+
+
+def _working_set_resident(address, nbytes):
+    """As _mincore_resident, from Windows' working set."""
+    page = 4096
+    start = address // page * page
+    pages = -(-(address + nbytes - start) // page)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error = True)
+    query = kernel32.K32QueryWorkingSetEx
+    query.argtypes, query.restype = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32), ctypes.c_int
+    resident = 0
+    for first in range(0, pages, 1 << 20):
+        info = np.zeros((min(1 << 20, pages - first), 2), dtype = np.uint64)
+        info[:, 0] = np.arange(first, first + len(info), dtype = np.uint64) * np.uint64(page) + np.uint64(start)
+        if not query(ctypes.c_void_p(-1), info.ctypes.data, info.nbytes):
+            return None
+        resident += int(np.count_nonzero(info[:, 1] & np.uint64(1)))
+    return min(nbytes, resident * page)
+
+
+def _resident_bytes(buf, nbytes):
+    """Bytes of `buf[:nbytes]` that are in physical memory now; 0 when it cannot be told (then nothing is credited)."""
+    if nbytes <= 0 or os.environ.get("UNSLOTH_OFFLOAD_PIN_RESIDENT", "1") == "0":
+        return 0
+    try:
+        probe = _working_set_resident if os.name == "nt" else _mincore_resident
+        return probe(buf.data_ptr(), nbytes) or 0
+    except Exception:
+        return 0
+
+
+def _registration_budget(used, bufs = ()):
+    """Bytes of the packed layers (`used`, in `bufs`: (buffer, bytes) pairs) that may be page-locked in place.
+
+    Free RAM was read after packing, so locking a page that is in RAM costs none: those are credited, and swapped-out
+    pages are charged. The reserve stays free or swappable. UNSLOTH_OFFLOAD_PIN_RESIDENT=0 credits nothing beside swap."""
     budget = _pin_budget()
     if not _host_swaps():
         return budget + used
-    if os.name != "nt" or budget <= 0 or budget >= used or not _discrete_host():
+    if budget >= used:
+        return budget
+    if os.name != "nt":
+        return budget + min(used, sum(_resident_bytes(buf, n) for buf, n in bufs))
+    if not _discrete_host():
         return budget
     try:
         from unsloth_zoo.integrated_device import _windows_memory_status
@@ -342,8 +394,9 @@ def _registration_budget(used):
         reserve = _host_reserve(status.ullTotalPhys)
         if status.ullAvailPageFile <= reserve:
             return 0
-        # The buffer is committed. Budget physical RAM even if every page has to be faulted back in.
-        return min(used, max(0, status.ullAvailPhys - reserve))
+        # The buffer is committed. Budget physical RAM, less what the buffer already holds of it.
+        resident = min(used, sum(_resident_bytes(buf, n) for buf, n in bufs))
+        return min(used, max(0, status.ullAvailPhys + resident - reserve))
     except Exception:
         return budget
 
@@ -3002,7 +3055,7 @@ class BlockSwap:
 
     def _pin_blocks(self, bufs):
         global _PINNED_MEMORY_AVAILABLE
-        budget = _registration_budget(sum(buf.numel() for buf in bufs))
+        budget = _registration_budget(sum(buf.numel() for buf in bufs), [(buf, buf.numel()) for buf in bufs])
         for buf in bufs:
             if buf.numel() == 0:
                 continue
@@ -3063,7 +3116,7 @@ class BlockSwap:
                 self._to_disk(k, b)
         if self._compress and self._disk_tier is not None:
             used = self._promote(arena, used, ends)
-        budget = _registration_budget(used)
+        budget = _registration_budget(used, [(arena, used)])
         pin = max([e for e in ends if e <= budget], default = 0)
         self._chunks.append(arena)
         if pin > 0:

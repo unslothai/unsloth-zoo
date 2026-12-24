@@ -521,7 +521,7 @@ def test_partial_pinning_is_announced(capsys):
         print("[SKIP] CUDA not available")
         return
     budget, swaps = _mod._pin_budget, _mod._host_swaps
-    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: True)
+    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: True)
     try:
         sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
@@ -531,8 +531,9 @@ def test_partial_pinning_is_announced(capsys):
     sw.remove()
 
 
-def test_resident_arena_is_pinned_without_swap(capsys):
-    # No swap: the packed arena is already counted as used, so a host with no spare RAM still pins every block.
+@pytest.mark.parametrize("swap", [False, True])
+def test_resident_arena_is_pinned(swap, capsys):
+    # The packed arena is already counted as used, so a host with no spare RAM still pins every block.
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
         return
@@ -540,7 +541,7 @@ def test_resident_arena_is_pinned_without_swap(capsys):
         print("[SKIP] pinned memory disabled")
         return
     budget, swaps = _mod._pin_budget, _mod._host_swaps
-    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: False)
+    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: swap)
     try:
         sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
@@ -548,7 +549,7 @@ def test_resident_arena_is_pinned_without_swap(capsys):
     assert sw.pinned_bytes == sw.host_bytes() > 0
     assert all(b.host[0].is_pinned() for b in sw.blocks)
     assert "offload_layers pinned" not in capsys.readouterr().out
-    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: False)
+    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: swap)
     try:
         sw2 = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
