@@ -3256,6 +3256,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                 else:
                     # Per-expert Linear expert LoRA (gpt-oss bnb-4bit): the fused-name
                     # lookup above misses it, so fold each delta into its slice of W.
+                    if output_dtype is torch.float32: W = W.to(output_dtype)  # each merged slice is stored in the dtype of W
                     _folded = _fold_perexpert_lora_into_fused(W, base_name, converted_lora_weights)
                     count += _folded
                     if UNSLOTH_ENABLE_LOGGING:

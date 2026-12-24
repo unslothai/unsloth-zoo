@@ -171,6 +171,30 @@ def test_a_gpt_oss_mxfp4_checkpoint_merges_to_float32(tmp_path):
     _check("gpt_oss", plain, out, decoded, H.extract_adapted(peft))
 
 
+def test_per_expert_loras_on_gpt_oss_mxfp4_merge_in_float32(tmp_path, monkeypatch):
+    """A 4-bit gpt-oss holds one Linear per expert, and Unsloth's own MXFP4 decoder returns bf16."""
+    from collections import defaultdict
+
+    import transformers.integrations.mxfp4 as hf_mxfp4
+    from unsloth_zoo import saving_utils as S
+
+    def decode(blocks, scales, rows_per_chunk = None):
+        return mxfp4_dequantize_torch(blocks, scales, dtype = torch.bfloat16).view(*blocks.shape[:2], -1)
+
+    monkeypatch.setattr(hf_mxfp4, "convert_moe_packed_tensors", decode)
+    monkeypatch.setattr(hf_mxfp4, "convert_moe_packed_tensors_cpu", decode, raising = False)
+    torch.manual_seed(0)
+    state, plain = _mxfp4(torch.randn(2 * 48, 64) * 0.05)
+    name = "model.layers.0.mlp.experts.down_proj"
+    path = str(tmp_path / "model.safetensors")
+    save_file({name + "_blocks": state["weight_packed"].view(2, 48, -1, 16), name + "_scales": state["weight_scale"].view(2, 48, -1)}, path)
+    loras = [(torch.randn(4, 64) * 0.05, torch.randn(48, 4) * 0.05) for _ in range(2)]
+    stats = {f"{name}s.{i}": S.LoraStats(module = None, lora_A = a, lora_B = b, alpha = 1.0) for i, (a, b) in enumerate(loras)}
+    S._merge_and_overwrite_lora_mxfp4(str(tmp_path), "model.safetensors", defaultdict(lambda: None, stats), torch.float32, "GptOssForCausalLM")
+    want = torch.stack([w + b @ a for w, (a, b) in zip(plain.view(2, 48, 64), loras)]).transpose(1, 2)
+    torch.testing.assert_close(H.read_safetensors_dir(str(tmp_path))[name], want, rtol = 0, atol = 1e-6)
+
+
 def test_the_disk_check_counts_the_16_bit_tensors_a_float32_export_widens(tmp_path):
     from unsloth_zoo.saving_utils import _dequantized_shard_bytes
 
