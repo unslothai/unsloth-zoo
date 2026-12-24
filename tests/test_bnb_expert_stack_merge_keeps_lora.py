@@ -50,6 +50,7 @@ def test_merge_and_unload_keeps_a_small_expert_lora(monkeypatch, mode):
     if not hasattr(lora_merge, "merge_nf4_stack"):
         pytest.skip("this unsloth quantizes merged expert stacks again")
     monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", mode)
+    M.patch_peft_param_wrapper_4bit_expert_shape()
     M.patch_peft_param_wrapper_merge_4bit()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(0)
