@@ -115,6 +115,20 @@ def test_lengths_that_do_not_fit_are_refused(model):
         _packed(model, _documents(), (90, 90))
 
 
+@pytest.mark.parametrize("implementation", ["sdpa", "flash_attention_2"])
+def test_an_unpacked_batch_with_one_length_per_row_is_left_alone(model, implementation):
+    for module in model.modules():
+        if getattr(module, "config", None) is not None:
+            module.config._attn_implementation_internal = implementation
+    ids = torch.stack([_documents(seed)[1] for seed in (1, 2)])
+    want = model(input_ids = ids, use_cache = False).logits
+    got = model(input_ids = ids, packed_seq_lengths = torch.tensor([33, 33], dtype = torch.int32), use_cache = False)
+    assert torch.equal(got.logits, want)
+    if implementation == "flash_attention_2":
+        with pytest.raises(ValueError, match = "do not fit"):
+            model(input_ids = ids, packed_seq_lengths = torch.tensor([20, 13, 33]), use_cache = False)
+
+
 def test_empty_documents_are_dropped_from_lengths_read_earlier():
     lengths = torch.tensor([3, 0, 2])
     lengths._unsloth_lengths_tuple = (3, 0, 2)

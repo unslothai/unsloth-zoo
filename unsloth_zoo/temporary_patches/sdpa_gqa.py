@@ -161,9 +161,10 @@ def _packed_groups(lengths, device):
     return groups, back.to(device)
 
 
-def has_packed_documents(packed_seq_lengths):
+def has_packed_documents(packed_seq_lengths, rows):
+    # Unpacked batches carry one length per row.
     if packed_seq_lengths is None: return False
-    return (packed_seq_lengths.numel() if isinstance(packed_seq_lengths, torch.Tensor) else len(packed_seq_lengths)) > 1
+    return (packed_seq_lengths.numel() if isinstance(packed_seq_lengths, torch.Tensor) else len(packed_seq_lengths)) > rows
 
 
 def make_packed_sdpa(sdpa, window_mask, padding_mask):

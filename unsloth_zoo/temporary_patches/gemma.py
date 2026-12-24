@@ -1020,7 +1020,7 @@ def patch_Gemma3Attention():
             )
         elif (
             past_key_value is None and getattr(self, "is_causal", True)
-            and has_packed_documents(kwargs.get("packed_seq_lengths"))
+            and has_packed_documents(kwargs.get("packed_seq_lengths"), bsz)
         ):
             # attention_mask, not its per layer cast: the packed mask check is cached on the tensor.
             attn_output_fp32 = packed_sdpa(
@@ -1288,7 +1288,7 @@ def patch_Gemma3Attention_generic():
             )
         elif (
             past_key_value is None and getattr(self, "is_causal", True)
-            and has_packed_documents(kwargs.get("packed_seq_lengths"))
+            and has_packed_documents(kwargs.get("packed_seq_lengths"), bsz)
         ):
             # attention_mask, not its per layer cast: the packed mask check is cached on the tensor.
             attn_output_fp32 = packed_sdpa(
