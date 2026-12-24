@@ -708,6 +708,12 @@ class _RowCache:
         self.lock = threading.Lock()
         self.small_advice = _SmallFieldAdvice()
 
+    def store(self, slots, ids, rows):
+        with self.lock:
+            self.ids[slots] = -1   # an interrupt must not leave these bytes under the ids they replace
+            self.rows[slots] = rows
+            self.ids[slots] = ids
+
 
 _RAM_CHUNK = 512 << 20
 _RAM_HYSTERESIS = 256 << 20
@@ -1159,9 +1165,7 @@ class DiskEmbedding(nn.Module):
                 batch = np.frombuffer(data, np.uint8).reshape(len(miss), ends[-1])
                 for view, start, end in zip(views, [0] + ends, ends):
                     view[miss] = batch[:, start:end]
-                with cache.lock:
-                    cache.rows[slots[miss]] = batch
-                    cache.ids[slots[miss]] = ids[miss]
+                cache.store(slots[miss], ids[miss], batch)
             return collect
         planes = decode and self._advised_decode and len(miss) > _SERIAL_READS
         trial = None
@@ -1206,11 +1210,10 @@ class DiskEmbedding(nn.Module):
         read_ranges(jobs, gather if here else ())
         if miss.size:
             elapsed = time.perf_counter() - start if start is not None else None
-            with cache.lock:
-                if elapsed is not None:
+            if elapsed is not None:
+                with cache.lock:
                     cache.small_advice.observe(trial, planes, elapsed)
-                cache.rows[slots[miss]] = np.concatenate([view[miss] for view in views], axis = 1)
-                cache.ids[slots[miss]] = ids[miss]
+            cache.store(slots[miss], ids[miss], np.concatenate([view[miss] for view in views], axis = 1))
 
     def _rewarm(self, start, settled):
         with self._cache.lock:

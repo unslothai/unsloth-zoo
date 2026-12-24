@@ -1055,6 +1055,20 @@ def test_ple_ram_eviction_during_staged_read(tmp_path, monkeypatch):
     np.testing.assert_array_equal(_bits(out), _bits(module(x)))
 
 
+def test_an_interrupted_ple_row_store_leaves_no_row_under_another_id():
+    class Interrupted(np.ndarray):
+        def __setitem__(self, *args):
+            super().__setitem__(*args)
+            raise KeyboardInterrupt
+
+    cache, slots = zoo_offload._RowCache(72), np.array([3, 5])
+    cache.store(slots, np.array([1, 2]), np.zeros((2, 72), np.uint8))
+    cache.rows = cache.rows.view(Interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cache.store(slots[1:], np.array([9]), np.ones((1, 72), np.uint8))
+    assert cache.ids[slots].tolist() == [1, -1] and not cache.lock.locked()
+
+
 @pytest.mark.parametrize("active", [True, False])
 def test_ple_ram_bulk_misses(tmp_path, monkeypatch, active):
     table, module = _ram_table(tmp_path)
