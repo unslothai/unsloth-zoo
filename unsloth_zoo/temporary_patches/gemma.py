@@ -1022,8 +1022,7 @@ def patch_Gemma3Attention():
             past_key_value is None and getattr(self, "is_causal", True)
             and has_packed_documents(kwargs.get("packed_seq_lengths"))
         ):
-            # flash_attention_2 builds no mask, so the documents of a packed row are only told apart by their lengths.
-            # attention_mask, not its per layer cast: the check that it is the plain packed mask is kept on the tensor.
+            # attention_mask, not its per layer cast: the packed mask check is cached on the tensor.
             attn_output_fp32 = packed_sdpa(
                 query_states_fp32, key_states_fp32, value_states_fp32, attention_mask, kwargs["packed_seq_lengths"],
                 getattr(self, "sliding_window", None), self.attention_dropout if self.training else 0.0,
@@ -1291,8 +1290,7 @@ def patch_Gemma3Attention_generic():
             past_key_value is None and getattr(self, "is_causal", True)
             and has_packed_documents(kwargs.get("packed_seq_lengths"))
         ):
-            # flash_attention_2 builds no mask, so the documents of a packed row are only told apart by their lengths.
-            # attention_mask, not its per layer cast: the check that it is the plain packed mask is kept on the tensor.
+            # attention_mask, not its per layer cast: the packed mask check is cached on the tensor.
             attn_output_fp32 = packed_sdpa(
                 query_states_fp32, key_states_fp32, value_states_fp32, attention_mask, kwargs["packed_seq_lengths"],
                 getattr(self, "sliding_window", None), self.attention_dropout if self.training else 0.0,

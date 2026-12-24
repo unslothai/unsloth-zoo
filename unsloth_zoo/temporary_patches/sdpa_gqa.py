@@ -138,8 +138,8 @@ def _packed_lengths(packed_seq_lengths):
 @functools.lru_cache(maxsize = 4)
 @torch.inference_mode(False)  # kept for training steps, whose backward saves the indices
 def _packed_groups(lengths, device):
-    """[(documents, longest, index of each padded cell)], and where each token of the row ends up in them. Documents of
-    a similar length share a batch (at most a third padding); the causal mask keeps the right padding out."""
+    """[(documents, longest, index of each padded cell)], and each token's place in them. The causal mask keeps the
+    right padding (at most a third) out."""
     starts, total = [], 0
     for length in lengths:
         starts.append(total)
@@ -162,16 +162,13 @@ def _packed_groups(lengths, device):
 
 
 def has_packed_documents(packed_seq_lengths):
-    """More than one document in the row, without a host sync."""
     if packed_seq_lengths is None: return False
     return (packed_seq_lengths.numel() if isinstance(packed_seq_lengths, torch.Tensor) else len(packed_seq_lengths)) > 1
 
 
 def make_packed_sdpa(sdpa, window_mask, padding_mask):
-    """Causal attention inside each document of a packed row, which comes without a mask (flash_attention_2) or with one
-    of the whole row; another mask than the plain packed one is used as it is.
-    sdpa: a make_gqa_sdpa(); window_mask(q_len, kv_len, sliding_window, device): the mask past the sliding window;
-    padding_mask(mask, query, key, sliding_window): the full mask of a 2D one."""
+    """Causal attention inside each document of a packed row, told apart by lengths since flash_attention_2 builds no
+    mask; a mask other than the plain packed one is used as it is."""
 
     from .gemma4_banded_attention import _mask_is_block_causal
 
