@@ -2320,8 +2320,10 @@ def _tokenize_text_batch(batch, tokenizer, field, eos, ends, auto_eos):
 
 
 def _batches_like_rows(tokenizer):
-    """transformers' own fast tokenizers give a list the ids of its texts one by one; slow or custom ones may not."""
-    return bool(getattr(tokenizer, "is_fast", False)) and type(tokenizer).__module__.split(".")[0] == "transformers"
+    """transformers' own fast tokenizers give a list the ids of its texts one by one; slow or custom ones may not, and
+    CodeLlama splits only a single text at its fill_token."""
+    return (bool(getattr(tokenizer, "is_fast", False)) and type(tokenizer).__module__.split(".")[0] == "transformers"
+            and getattr(tokenizer, "fill_token", None) is None)
 
 
 def _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name):

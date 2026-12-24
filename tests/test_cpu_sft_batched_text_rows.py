@@ -17,6 +17,7 @@
 
 """CPU SFT text rows are tokenized in batches, with the ids, columns and errors of one call per row."""
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -90,12 +91,16 @@ def test_a_bad_row_raises_the_same_error():
         _map(Dataset.from_dict({"text": ["a", None, "b"]}), tokenizer)
 
 
-@pytest.mark.parametrize("case", ["custom_tokenizer", "transform", "stream"])
+@pytest.mark.parametrize("case", ["custom_tokenizer", "fill_token", "transform", "stream"])
 def test_rows_that_may_not_batch_stay_row_by_row(case):
     from datasets import Dataset
     tokenizer, calls = _tokenizer(module = "transformers_modules.custom" if case == "custom_tokenizer" else None)
     dataset = Dataset.from_dict({"text": ROWS})
-    if case == "transform":
+    if case == "fill_token":
+        from transformers import CodeLlamaTokenizerFast
+        assert "fill_token" in inspect.signature(CodeLlamaTokenizerFast.__init__).parameters
+        tokenizer.fill_token = "<FILL_ME>"
+    elif case == "transform":
         dataset = dataset.with_transform(lambda batch: {"text": list(batch["text"])})
     elif case == "stream":
         dataset = dataset.to_iterable_dataset()
