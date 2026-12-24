@@ -1772,8 +1772,9 @@ class CheckpointRegion:
         self._plans[key] = plan
         return plan
 
-    def read(self, offset, dst):
-        """Fill uint8 `dst` from region `offset` (any offset and length)."""
+    def read(self, offset, dst, drop = True):
+        """Fill uint8 `dst` from region `offset` (any offset and length). `drop` = False leaves what is read in the page
+        cache (a generate's experts, read again soon)."""
         import bisect
         n = dst.numel()
         end, covered = offset + n, offset
@@ -1788,7 +1789,7 @@ class CheckpointRegion:
                 dst[covered - offset:lo - offset].zero_()
             piece = dst[lo - offset:hi - offset]
             if isinstance(src, _CkptFile):
-                src.read_into(off + lo - v, piece, drop = True)
+                src.read_into(off + lo - v, piece, drop = drop)
             else:
                 buf, owner = read_bytes(src, off + lo - v, hi - lo)
                 piece.copy_(buf)
