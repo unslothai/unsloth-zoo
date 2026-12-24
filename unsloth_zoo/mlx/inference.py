@@ -16022,7 +16022,9 @@ def _build_exact_verify_class(base, name, *cache_key):
                 wide, hidden = input_ids.shape[1], _tree_head_rows(hidden, args[1])
                 if (rows := hidden.shape[1]) < wide:
                     input_ids = input_ids[:, :rows]
-                    args = tuple(a[..., :rows] if isinstance(a, mx.array) and a.shape[-1] == wide else a for a in args)
+                    held = _VERIFY_STATE.tree_head[2]   # one slice for every layer, so what they derive from it is one too
+                    args = tuple(held.setdefault(id(a), (a, a[..., :rows]))[1] if isinstance(a, mx.array) and a.shape[-1] == wide
+                                 else a for a in args)
                     if (taps := getattr(_VERIFY_STATE, "layer_taps", None)) is not None:
                         taps.hidden[:] = [h if h is None or h.shape[1] != wide else h[:, :rows] for h in taps.hidden]
             return (inner_layer or base._layer)(self, layer, hidden, input_ids, *args)
@@ -16066,7 +16068,8 @@ def _build_exact_verify_class(base, name, *cache_key):
             return base._attention(self, attention, x, mask, cache, position_ids, position_embeddings)
         batch, length, _ = x.shape
         causal = causal_lane or isinstance(mask, mx.array) and family.causal_mask is not None and family.causal_mask(attention, cache, length)
-        q_proj_output, keys, values = self._linears((attention.q_proj, attention.k_proj, attention.v_proj), x)
+        q_proj_output, keys, values = (self._linears((attention.q_proj, attention.k_proj, attention.v_proj), x)
+                                       if selection is None else selection.projected)
         if tree is not None:
             if position_embeddings is not None or not isinstance(cache.offset, int):
                 raise RuntimeError("a draft tree attends with one row's rotary positions")
@@ -16083,10 +16086,15 @@ def _build_exact_verify_class(base, name, *cache_key):
         if padded:
             mask = None
         if tree is not None:
+            gated = prepared is not None and getattr(selection, "split", False)
+            if gated:
+                selection.gate = q_proj_output
             output = (_tree_attention(queries, keys, values, attention.scale, tree, invariant,
                                       getattr(attention, "indexer", None) is not None) if selection is None
                       else _qsa_tree_attention(queries, keys, values, attention.scale, selection))
             _VERIFY_STATE.tree_layers.add(id(cache))
+            if gated:
+                return self._linear(attention.o_proj, output)
             if prepared is None:
                 return self._linear(attention.o_proj, output.transpose(0, 2, 1, 3).reshape(batch, length, -1) * mx.sigmoid(gate))
             gate = q_proj_output.reshape(batch, length, attention.num_attention_heads, 2, -1)[:, :, :, 1]
@@ -16129,7 +16137,10 @@ def _build_exact_verify_class(base, name, *cache_key):
             if sparse:
                 at = (mx.full((1, 1), cache.offset, mx.int32) + tree.depth if position_ids is None
                       else _tree_position_ids(tree.depth, cache.offset, position_ids))
-                selection = _qsa_tree_select(indexer, self._linear(indexer.index_qk_proj, x), cache, at, tree)
+                projected = self._linears((attention.q_proj, attention.k_proj, attention.v_proj), x)
+                # The select waits for all four projections, so they launch side by side.
+                selection = _qsa_tree_select(indexer, mx.depends(self._linear(indexer.index_qk_proj, x), projected), cache, at, tree)
+                selection.projected = projected
                 geometry = _qsa_tree_geometry(attention, cache.keys.dtype)
                 want_nax = _QSA_ATTN_MODULE._split_attention_uses_nax(attention.head_dim, cache.keys.dtype, nax_ok = _verify_nax_available())
                 if want_nax and _QSA_TREE_SPLIT.get((geometry, length, True), False):
@@ -19199,7 +19210,7 @@ def tree_verify(block, size = None):
     """Verify `block` as a tree; `size()` is asked once the first `_TREE_HEAD_LAYERS` layers are submitted."""
     outer = getattr(_VERIFY_STATE, "tree", None), getattr(_VERIFY_STATE, "tree_head", None)
     outer_cached = tuple(getattr(_VERIFY_STATE, name, None) for name in ("tree_positions", "tree_mask", "tree_layers"))
-    _VERIFY_STATE.tree, _VERIFY_STATE.tree_head = block, None if size is None else [_TREE_HEAD_LAYERS, size]
+    _VERIFY_STATE.tree, _VERIFY_STATE.tree_head = block, None if size is None else [_TREE_HEAD_LAYERS, size, {}]
     _VERIFY_STATE.tree_positions, _VERIFY_STATE.tree_mask, _VERIFY_STATE.tree_layers = None, None, set()
     try:
         yield
@@ -20007,9 +20018,8 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     history.open = (new, positions)
     _qsa_history_publish(cache, history)
     fused = _qsa_tree_fused()
-    meta = _qsa_tree_meta(tree, past, rows, ratio)
-    extra = 0 if meta.gather is None else meta.gather.shape[1] // ratio
-    gather = meta.gather if meta.gather is None or not start else meta.gather - start
+    meta = _qsa_tree_meta(tree, past, rows, ratio, start)
+    gather, extra = meta.gather, 0 if meta.gather is None else meta.gather.shape[1] // ratio
     prepared = _qsa_index_prep(indexer, projected, *joined, positions, gather, extra, prefix) if fused else None
     prior, fresh = blocks, None
     if shared > first:   # complete prefix blocks no select pooled yet, as after a commit completed one
@@ -20028,7 +20038,8 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
         query, path = prepared
     scores, own = query @ blocks32.transpose(0, 1, 3, 2), None
     if extra:
-        own = query.transpose(2, 1, 0, 3) @ path.transpose(0, 1, 3, 2)
+        # `query.transpose(2, 1, 0, 3)` with its one-row axis strided by `width`: MLX's matmul copies the transpose itself first.
+        own = mx.as_strided(query, (rows, heads, 1, width), (width, rows * width, width, 1)) @ path.transpose(0, 1, 3, 2)
     complete, topk = meta.complete, indexer.block_topk
     kernel = _qsa_tree_kernel_picks(indexer) if kernel is None else kernel
     if extra and not (fused and kernel):
@@ -20043,9 +20054,9 @@ def _qsa_tree_select(indexer, qk, cache, positions, tree, kernel = None):
     return SimpleNamespace(selected_blocks = picks, query_ends = meta.ends, rows = meta.table, past = meta.past, block_size = ratio)
 
 
-def _qsa_tree_meta(tree, past, rows, ratio):
+def _qsa_tree_meta(tree, past, rows, ratio, start):
     held = getattr(_VERIFY_STATE, "qsa_tree_meta", None)
-    if held is not None and held[0] is tree and held[1] == (past, rows, ratio):
+    if held is not None and held[0] is tree and held[1] == (past, rows, ratio, start):
         return held[2]
     shared = past // ratio
     extra = (past + rows) // ratio - shared
@@ -20053,14 +20064,14 @@ def _qsa_tree_meta(tree, past, rows, ratio):
     if extra:
         tokens = shared * ratio + mx.arange(extra * ratio)
         depth = mx.minimum(mx.maximum(tokens - past, 0)[None], tree.depth[:, None])
-        gather = mx.where(tokens[None] < past, tokens[None], past + mx.take_along_axis(tree.path, depth, axis = 1))
+        gather = mx.where(tokens[None] < past, tokens[None], past + mx.take_along_axis(tree.path, depth, axis = 1)) - start
     ends = (past + tree.depth + 1)[None]
     table = tree.path[:, :rows].astype(mx.int32)
     if table.shape[1] < rows:
         table = mx.pad(table, [(0, 0), (0, rows - table.shape[1])])
     meta = SimpleNamespace(gather = gather, ends = ends, complete = ends // ratio, table = mx.contiguous(table),
                            past = mx.array([past], mx.int32))
-    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio), meta)
+    _VERIFY_STATE.qsa_tree_meta = (tree, (past, rows, ratio, start), meta)
     return meta
 
 
@@ -20072,7 +20083,7 @@ def _qsa_tree_attention(queries, keys, values, scale, selection):
     if getattr(selection, "split", False):
         return attention.split_attention(queries, keys, values, selection.selected_blocks, selection.query_ends, scale,
                                          selection.rows, selection.past, ascending = True,
-                                         use_nax = getattr(selection, "split_nax", None))
+                                         use_nax = getattr(selection, "split_nax", None), gate = getattr(selection, "gate", None))
     return _qsa_tree_kernel(kernels._QSA_SPARSE_ATTENTION_SOURCE)(
         inputs = [mx.contiguous(queries), keys, values, mx.contiguous(selection.selected_blocks),
                   mx.contiguous(selection.query_ends.astype(mx.int32)),
@@ -20123,6 +20134,7 @@ def _qsa_tree_checked(attention, dtype, rows, routes, *, check_nax = False):
         queries = mx.random.normal((1, heads, rows, dim), key = parts[2]).astype(dtype) * (1 if past == start + 2 else 8)
         held = mx.random.normal((2, 1, kv, past + rows + ratio, dim), key = parts[3]).astype(dtype)
         keys, values = held[0, :, :, : past + rows], held[1, :, :, : past + rows]   # strided, as a cache's buffer
+        projected = mx.random.normal((1, rows, 2 * heads * dim), key = parts[1]).astype(dtype)   # each head's query, then its gate
         # Every block a row's path completes, and prefix blocks to fill the budget.
         complete = (past + depths + 1) // ratio
         picks = np.stack([np.sort(np.concatenate([rng.choice(past // ratio, topk - (n - past // ratio), replace = False),
@@ -20141,7 +20153,12 @@ def _qsa_tree_checked(attention, dtype, rows, routes, *, check_nax = False):
         def _check_split(use_nax):
             selection.split, selection.split_nax = True, use_nax
             try:
+                selection.gate = None
                 fast = _qsa_tree_attention(queries, keys, values, attention.scale, selection)
+                selection.gate = projected
+                gated = _gated_rows(fast, projected.reshape(1, rows, heads, 2, dim)[:, :, :, 1])
+                if not same(_qsa_tree_attention(queries, keys, values, attention.scale, selection).reshape(gated.shape), gated):
+                    return False
                 return all(same(split_attention(*inputs, attention.scale, use_nax = use_nax)[:, :, -1], fast[:, :, row])
                            and rounding_close(fast[:, :, row], _fp32_prefill(*inputs, attention.scale)[:, :, -1])
                            for row, inputs in enumerate(chains))

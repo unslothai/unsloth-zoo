@@ -691,8 +691,8 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
         raise ValueError(f"Unsloth: QSA path block scores {own.shape} do not fit {scores.shape}")
     threads = _select_threads()
     out, _ = (_select_kernel() if own is None else _select_kernel(True))(
-        inputs = [mx.contiguous(scores), mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [mx.contiguous(own)])],
+        inputs = [scores, mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
+                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [own])],
         template = [("H", H), ("TOPK", topk), ("TG", threads)],
         grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
         output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
@@ -1710,6 +1710,12 @@ _SPLIT_MERGE_SOURCE = """
     const int r = at / H, head = at - r * H;
     out[(size_t(head) * L + r) * D_SIZE + d] = static_cast<T>(den == 0.0f ? 0.0f : num / den);"""
 
+# The rows side by side for the output projection, each value times MLX's sigmoid of its gate, after it in `gate`.
+_SPLIT_MERGE_GATED_SOURCE = _SPLIT_MERGE_SOURCE.replace("out[(size_t(head) * L + r) * D_SIZE + d] =", """const size_t row = size_t(at) * D_SIZE;
+    const T g = gate[2 * row + D_SIZE + d];
+    const auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+    out[row + d] = static_cast<T>(g < 0 ? y : 1 - y) *""")
+
 SPLIT_BLOCKS = 16  # enough simdgroups to hide latency at 3 to 8 rows, few enough partials to merge
 
 
@@ -1724,7 +1730,10 @@ def _split_kernels():
                 ensure_row_contiguous = False),
             mx.fast.metal_kernel(
                 name = "unsloth_qsa_split_merge", input_names = ["part_o", "part_m", "part_l"], output_names = ["out"],
-                source = _SPLIT_MERGE_SOURCE))
+                source = _SPLIT_MERGE_SOURCE),
+            mx.fast.metal_kernel(
+                name = "unsloth_qsa_split_merge_gated", input_names = ["part_o", "part_m", "part_l", "gate"], output_names = ["out"],
+                source = _SPLIT_MERGE_GATED_SOURCE))
 
 
 def split_attention_supported(queries, keys, values, block_size):
@@ -2023,8 +2032,9 @@ def _split_attention_uses_nax(head_dim, dtype, *, nax_ok = None):
     return nax.nax_available() if nax_ok is None else (bool(nax_ok) and nax._nax_gpu() and nax._stock_nax_kernels())
 
 
-def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None):
-    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks."""
+def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None, gate = None):
+    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks.
+    With `gate` ([1, L, 2 * H * D] from the query projection), returns the gated rows as [1, L, H * D]."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
     if rows is None:
@@ -2033,7 +2043,7 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
     qends = mx.contiguous(query_ends.astype(mx.int32))
     trows = mx.contiguous(rows.astype(mx.int32))
     scale_arr = mx.array([scale], dtype = mx.float32)
-    first, merge = _split_kernels()
+    first, merge, gated = _split_kernels()
     if _split_attention_uses_nax(D, queries.dtype, nax_ok = use_nax) and (nax_k := _nax_split_kernel()) is not None:
         split_blocks = 32
         splits = max(1, (topk + split_blocks - 1) // split_blocks)
@@ -2052,8 +2062,9 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
             template = [("T", queries.dtype), ("D_SIZE", D), ("GQA", H // kv), ("TOPK", topk), ("SPLIT_BLOCKS", SPLIT_BLOCKS), ("DC", dc)],
             grid = (32 * splits, L, kv), threadgroup = (32, 1, 1),
             output_shapes = [(splits, L, H, D), (splits, L, H), (splits, L, H)], output_dtypes = [mx.float32] * 3)
-    return merge(inputs = [o, m, l], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
-                 threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+    kernel, extra, shape = (merge, [], queries.shape) if gate is None else (gated, [gate], (1, L, H * D))
+    return kernel(inputs = [o, m, l, *extra], template = [("T", queries.dtype), ("D_SIZE", D), ("SPLITS", splits)], grid = (D, L * H, 1),
+                  threadgroup = (D, 1, 1), output_shapes = [shape], output_dtypes = [queries.dtype])[0]
 
 
 # One threadgroup per (8 rows, prefix split, KV head); padded rows keep a fragment's lanes on distinct banks.

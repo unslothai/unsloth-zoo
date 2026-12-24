@@ -3441,6 +3441,7 @@ def test_qwen4_tree_rows_verify_and_commit_as_their_paths_chains(qwen4, monkeypa
                 patch.setattr(inference, "_verify_gdn_tree_kernel", spy)
                 logits, transaction = _qwen4_verified(lm, _clone(cache), tokens, block)
             assert built and all(built) and (sparse.call_count > called) == (split.call_count > split_called) == (prompt > 2048), width
+            assert all(call.kwargs["gate"] is not None for call in split.call_args_list[split_called:]), width
             assert (dense.call_count > dense_called) == (prompt < 2048), width
             transaction.abort()
             assert inference._PLE_HASH_VERDICTS[next(key for key in inference._PLE_HASH_VERDICTS if key[0] == (width, 1))], width
@@ -3896,7 +3897,8 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
             patch.setattr(attention, "split_attention", failing)
             inference._qsa_tree_admit(lm, cache, 8)
             assert all(inference._QSA_TREE_VERDICTS.values()) and all(inference._QSA_TREE_SPLIT.values())
-        for broken in (lambda *args, **kwargs: split(*args, **kwargs) * 1.1, nudged, failing):
+        gate_only = lambda *args, **kwargs: split(*args, **kwargs) * (1 if kwargs.get("gate") is None else 1.1)
+        for broken in (lambda *args, **kwargs: split(*args, **kwargs) * 1.1, nudged, failing, gate_only):
             with monkeypatch.context() as patch:
                 patch.setattr(attention, "split_attention", spy := Mock(side_effect = broken))
                 patch.setattr(inference, "_QSA_TREE_VERDICTS", {})
@@ -4019,9 +4021,18 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
         with monkeypatch.context() as patch:
             patch.setenv("UNSLOTH_MLX_QSA_TREE_FUSED", "0")
             want = _qwen4_verified(lm, _clone(run), tokens, block)[0]
+        bare = _clone(run)
+        for entry in bare:   # as `run`, with no block pooled yet
+            if hasattr(entry, "index_block_keys"):
+                entry.index_block_keys = None
+        starts = lambda: [(kw["inputs"][2][0, 0].item(), kw["inputs"][1].shape[1]) for kw in launches if dict(kw["template"])["H"]]
         blocks.clear(), launches.clear()
         assert _bits(_qwen4_verified(lm, run, tokens, block)[0], want) and blocks == [(past + 1) // indexer.compress_ratio] * picks
         assert sum(dict(kw["template"])["H"] == 0 for kw in launches) == layers
+        assert starts() == [(4, 4)] * layers
+        launches.clear()
+        assert _bits(_qwen4_verified(lm, bare, tokens, block)[0], want) and starts() == [(past + 1, past + 1)] * layers
+        launches.clear()
         # Warm-up leaves no tree width or prefix length a pipeline of its own.
         def built():
             pipelines = {(tuple(kw["template"]), *((x.dtype, x.size < 8) for x in kw["inputs"])) for kw in launches + selected}

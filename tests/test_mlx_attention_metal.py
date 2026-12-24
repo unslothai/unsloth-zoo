@@ -1623,6 +1623,20 @@ def test_qsa_split_attention_wide_rows_match_individual_rows(dim):
         assert mx.array_equal(out[:, :, i], single[:, :, 0]).item()
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_qsa_split_attention_gates_its_rows_as_the_ops_do(dtype):
+    q, k, v = (mx.random.normal(shape, key = mx.random.key(i)).astype(dtype)
+               for i, shape in enumerate(((1, 16, 16, 256), (1, 2, 64, 256), (1, 2, 64, 256))))
+    args = q, k, v, mx.broadcast_to(mx.arange(16), (1, 16, 16)), mx.full((1, 16), 64, mx.int32), 256 ** -0.5
+    gates = mx.arange(65536).astype(mx.uint16).view(dtype).reshape(1, 16, 16, 256)   # every value
+    rows = split_attention(*args).transpose(0, 2, 1, 3)
+    got = split_attention(*args, gate = mx.stack([rows, gates], axis = 3).reshape(1, 16, -1))
+    assert got.shape == (1, 16, 16 * 256)   # as the output projection reads it
+    got = got.reshape(gates.shape)
+    same = mx.contiguous(got).view(mx.uint16) == mx.contiguous(rows * mx.sigmoid(gates)).view(mx.uint16)
+    assert mx.all(mx.where(mx.isnan(gates), mx.isnan(got), same)).item()
+
+
 def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
     past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
     q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
