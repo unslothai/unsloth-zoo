@@ -112,7 +112,9 @@ def test_a_grown_swap_trains_like_one_built_that_size(device, depth, wide):
     assert _same([v.cpu() for v in state.values()], [v.cpu() for v in layers.state_dict().values()])
     fresh_layers = _layers(device, wide)
     fresh = BlockSwap(fresh_layers, [0, 1, 3, 5, 7], prefetch_depth = depth, device = device)
-    assert swap.pool_bytes() == fresh.pool_bytes() and swap.ram_bytes() == fresh.ram_bytes()
+    # "auto" adds GPU slots once it has timed real steps, which only `swap` has run: compare the size per slot.
+    assert swap.pool_bytes() * (fresh.depth + 1) == fresh.pool_bytes() * (swap.depth + 1)
+    assert swap.ram_bytes() == fresh.ram_bytes()
     assert len(swap.handles) == len(fresh.handles)
     fresh.remove()
     swap.remove()
