@@ -16,9 +16,11 @@
 
 """Disk-backed frozen tables; a tiny Qwen4Exp load never reads n-gram shards yet matches normal load."""
 
+import gc
 import json
 import mmap
 import os
+import shutil
 import sys
 import threading
 
@@ -809,6 +811,29 @@ def test_tiny_qwen4_fp8_disk_load_matches_fp8_embedding(tiny_qwen4_fp8, monkeypa
         for mode in ("gpu", "disk"):
             got = _load(str(out), mode, monkeypatch, torch.bfloat16)(input_ids=x).logits
             assert torch.equal(got, want), mode
+
+
+@needs_qwen4
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids = ["bf16", "fp32"])
+def test_an_fp8_table_loaded_as_an_ordinary_embedding_is_scaled(tiny_qwen4_fp8, monkeypatch, tmp_path, dtype):
+    """A checkpoint quantized otherwise (bitsandbytes 4-bit) or not at all keeps the table as fp8 shards and one
+    weight_scale: transformers then casts the rows and drops the scale."""
+    path, shard_keys, prefix = tiny_qwen4_fp8
+    src = tmp_path / "plain"
+    shutil.copytree(path, src)
+    cfg = json.loads((src / "config.json").read_text())
+    del cfg["quantization_config"]
+    (src / "config.json").write_text(json.dumps(cfg))
+    stored = _load(str(src), "disk", monkeypatch, dtype)
+    plain = _load(str(src), "gpu", monkeypatch, dtype)
+    emb = plain.model.language_model.layers[1].ple.ple_embedding.ngram_embedding
+    assert type(emb) is torch.nn.Embedding and emb.weight.dtype == dtype
+    ids = torch.arange(0, emb.num_embeddings, 97).unsqueeze(0)
+    x = torch.randint(3, 1000, (1, 24))
+    with torch.no_grad():
+        want = stored.model.language_model.layers[1].ple.ple_embedding.ngram_embedding(ids)
+        assert want.abs().max() < 100 and torch.equal(emb(ids).to(want.dtype), want)
+        assert torch.equal(plain(input_ids = x).logits, stored(input_ids = x).logits)
 
 
 def test_resident_table_gathers_without_unique_or_memo(bf16_table):
@@ -1661,3 +1686,47 @@ def test_forked_child_does_not_inherit_held_read_slots(tmp_path, monkeypatch):
         for _ in range(store.read_threads):
             slots.release()
     store.close()
+
+
+def test_a_table_larger_than_the_ram_is_decoded_into_a_file(tmp_path, monkeypatch):
+    """A full save on a PC with less RAM than the decoded table: the same rows, held by a file beside the save."""
+    monkeypatch.setattr(fts, "_available_host_bytes", lambda: 10_000)
+    monkeypatch.setattr(fts, "_SMALL_TABLE_BYTES", 0)
+    assert fts._decoded_table_folder(1 << 20) is None  # not inside a save
+    folder = tmp_path / "saved"
+    with fts.decoded_tables_beside(folder):
+        assert fts._decoded_table_folder(4_000) is None  # fits
+        table = fts.decoded_table_buffer((1000, 64), torch.bfloat16)
+        assert folder.is_dir()
+        if os.name != "nt":  # already deleted; Windows deletes it with the last tensor on it
+            assert not any(folder.iterdir())
+        table.copy_(torch.arange(1000)[:, None].expand(1000, 64))
+        assert torch.equal(table[:, 7], torch.arange(1000).to(torch.bfloat16))
+        monkeypatch.setattr(fts.shutil, "disk_usage", lambda _: type("U", (), {"free": 200_000}))
+        with pytest.raises(RuntimeError, match = "free disk space"):
+            fts.decoded_table_buffer((1000, 64), torch.bfloat16)
+    assert fts._SAVE_FOLDER.get() is None
+    del table
+    gc.collect()
+    assert not any(folder.iterdir())
+
+
+def test_a_full_save_with_little_ram_leaves_only_the_checkpoint(tmp_path, monkeypatch):
+    """The table goes through the file into a safetensors file, and the space is free again afterwards."""
+    from safetensors.torch import load_file, save_file
+
+    monkeypatch.setattr(fts, "_available_host_bytes", lambda: 10_000)
+    monkeypatch.setattr(fts, "_SMALL_TABLE_BYTES", 0)
+    want = torch.randn(3000, 64, generator = torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    folder = tmp_path / "saved"
+    files, temporary = [], fts.tempfile.TemporaryFile
+    monkeypatch.setattr(fts.tempfile, "TemporaryFile", lambda **kw: files.append(kw["dir"]) or temporary(**kw))
+    with fts.decoded_tables_beside(folder):
+        table = fts.decoded_table_buffer(want.shape, want.dtype)
+        table.copy_(want)
+        save_file({"weight": table}, str(folder / "model.safetensors"))
+    assert files == [str(folder)]
+    del table
+    gc.collect()
+    assert [p.name for p in folder.iterdir()] == ["model.safetensors"]
+    assert torch.equal(load_file(str(folder / "model.safetensors"))["weight"], want)

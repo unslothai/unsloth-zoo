@@ -1040,7 +1040,7 @@ class CheckpointRoutingFrame:
     at each replay, so a second backward (retain_graph) replays the same routing."""
     __slots__ = (
         "entries", "cursor", "replaying", "current", "kept", "dequant_chunks", "selections", "selection_cursor",
-        "grad_forward", "pass_key", "__weakref__",
+        "grad_forward", "pass_key", "outputs", "__weakref__",
     )
 
     def __init__(self):
@@ -1055,6 +1055,7 @@ class CheckpointRoutingFrame:
         # True: torch's non-reentrant checkpoint (grad-on forward). False: Unsloth's (no-grad first pass).
         self.grad_forward = False
         self.pass_key = None
+        self.outputs = None        # first-pass outputs in host RAM (kept_outputs)
 
 
 def _new_checkpoint_routing_frame(tensors):

@@ -80,7 +80,7 @@ def _lora(model, targets = None, **kwargs):
 
 
 def _in_tower(name):
-    return any(part in name for part in ("visual", "vision", "projector"))
+    return any(part in name for part in ("visual", "vision", "audio", "projector"))
 
 
 def _logits(model):
@@ -177,6 +177,31 @@ def test_vision_layers_on_request(tmp_path):
     _save("qwen3_vl", tmp_path)
     model = _lora(_load(tmp_path), "all-linear", finetune_vision_layers = True)
     assert [n for n, p in model.named_parameters() if p.requires_grad and _in_tower(n)]
+
+
+@pytest.mark.parametrize("shared", [0, 1])
+def test_gemma4_vision_layers_off_keeps_lora_out_of_the_towers(shared):
+    # The towers wrap their Linears (`q_proj.linear`), and without shared KV layers the text config is a proxy.
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Gemma4Config"):
+        pytest.skip(reason = "this transformers has no gemma4")
+    text = dict(vocab_size = 256, hidden_size = 32, intermediate_size = 32, num_hidden_layers = 3, num_attention_heads = 2,
+                num_key_value_heads = 1, head_dim = 16, global_head_dim = 16, num_kv_shared_layers = shared,
+                layer_types = ["full_attention"] * 3, hidden_size_per_layer_input = 8, vocab_size_per_layer_input = 256)
+    vision = dict(hidden_size = 32, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2, head_dim = 16,
+                  num_key_value_heads = 2, use_clipped_linears = True)
+    audio = dict(hidden_size = 32, num_hidden_layers = 1, num_attention_heads = 2, output_proj_dims = 32)
+    config = transformers.Gemma4Config(text_config = text, vision_config = vision, audio_config = audio)
+
+    def targets(**kwargs):
+        model = transformers.Gemma4ForConditionalGeneration._from_config(config, dtype = torch.float32)
+        return [n for n, m in _lora(model, **kwargs).named_modules() if len(getattr(m, "lora_A", ()))]
+
+    off = targets(finetune_vision_layers = False)
+    assert off and not [n for n in off if _in_tower(n)]
+    on = targets(finetune_vision_layers = True)
+    assert all(any(tower in n for n in on) for tower in ("vision_tower", "audio_tower"))
+    assert targets() == on
 
 
 _LINEAR4BIT = """
