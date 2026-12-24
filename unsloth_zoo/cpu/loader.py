@@ -3711,6 +3711,13 @@ def _merged_copy(model, save_method, grid = None):
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None or any(
         type(m).__name__ == "Linear4bit" for m in model.modules()
     ):
+        method = _quant_method_of(model.config)
+        if method not in (None, "bitsandbytes"):
+            raise NotImplementedError(
+                f"Unsloth (CPU): a LoRA cannot be merged into the packed weights of a {method} checkpoint. Nothing was "
+                "written. Save the adapter with model.save_pretrained(...): it loads again on top of the same model. For a "
+                "merged or GGUF export, train from the 16-bit model."
+            )
         raise NotImplementedError(
             "Unsloth (CPU): merging LoRA into a 4-bit model is not supported on CPU yet. "
             "Load with load_in_4bit = False to save merged 16-bit weights, or save_method = 'lora'. "
