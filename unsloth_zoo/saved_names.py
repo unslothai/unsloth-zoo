@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import torch
 
-from .temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
+from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
 
 __all__ = ["names_transformers_cannot_read"]
 
