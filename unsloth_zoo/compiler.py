@@ -3274,6 +3274,41 @@ def _def_parameter_names(source, variadic = False):
 pass
 
 
+def constant_topk_counts(source):
+    """`torch.topk(probs, self.top_k)` -> `torch.topk(probs, len(range(self.top_k)))` in a forward that is compiled.
+
+    With allow_unspec_int_on_nn_module (patching_utils) a module's int is a symbolic size while Dynamo traces. A
+    router then normalizes its top 8 weights with a reduction of unknown width, for which Inductor builds up to
+    64 x 256 values per thread block: two kernels took 108 s to compile instead of 1 s. len(range(n)) is n in plain
+    Python and a guarded constant in Dynamo, so another top_k compiles again."""
+    if ".topk(" not in source or os.environ.get("UNSLOTH_CONSTANT_TOPK", "1").strip() == "0":
+        return source
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    spans = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "topk"):
+            continue
+        on_torch = isinstance(node.func.value, ast.Name) and node.func.value.id == "torch"
+        counts = [keyword.value for keyword in node.keywords if keyword.arg == "k"] or node.args[on_torch:][:1]
+        for count in counts:
+            root = count
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if root is not count and isinstance(root, ast.Name) and root.id == "self":
+                spans.append((count.lineno, count.col_offset, count.end_lineno, count.end_col_offset))
+    lines = source.encode("utf-8").split(b"\n")   # ast counts bytes
+    for first, start, last, end in sorted(spans, reverse = True):
+        if first != last:
+            continue
+        line = lines[first - 1]
+        lines[first - 1] = line[:start] + b"len(range(" + line[start:end] + b"))" + line[end:]
+    return b"\n".join(lines).decode("utf-8")
+pass
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -3635,6 +3670,9 @@ def create_standalone_class(
     if "_unsloth_gemma4_ple_cast_input(" in source and \
         "def _unsloth_gemma4_ple_cast_input" not in source:
         source += _GEMMA4_PLE_CAST_HELPER
+    if not disable:
+        # The whole text: DeepSeek style routers call topk in a method that forward calls.
+        source = constant_topk_counts(source)
     return source
 
 
