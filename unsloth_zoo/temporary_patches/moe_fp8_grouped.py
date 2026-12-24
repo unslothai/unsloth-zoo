@@ -54,7 +54,7 @@ except Exception:  # pragma: no cover
 # calls that fell back to dequantize + grouped GEMM, launches with the expert LoRA folded in.
 FP8_FUSED_STATS = {"fwd": 0, "dx": 0, "kept": 0, "fallback": 0, "lora_fold": 0}
 FAILED_SHAPES = {}
-FP8_ROW_SCALES = True
+FP8_ROW_SCALES = True  # read by unsloth's loader: stacks with block (1, K) run here
 
 _FP8_DTYPE = getattr(torch, "float8_e4m3fn", None)
 
