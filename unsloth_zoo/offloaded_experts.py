@@ -166,7 +166,7 @@ class OffloadedExperts:
         for b, s in zip(blocks, stacks):
             need = sum(-(-_spec(b, k)[2] // 256) * 256 for ks in s.values() for k in ks)
             whole[b.home] = max(whole.get(b.home, 0), need)
-        self.per_slot = {}
+        self.per_slot = {}   # a card with only dense layers is not in it
         for b, s in zip(blocks, stacks):
             for m, ks in s.items():
                 self.per_slot[b.home] = self.per_slot.get(b.home, 0) + sum(
@@ -235,7 +235,7 @@ class OffloadedExperts:
         for d in self.slots:
             self.prompt_peak = max(self.prompt_peak, torch.cuda.max_memory_allocated(d))
         torch.cuda.empty_cache()
-        for d in self.slots:
+        for d in self.per_slot:
             mine = [e for entry in self.layers for e in entry if e.home == d]
             slots = max(0, int(self.spare(d) // self.per_slot[d]))
             while slots:
@@ -438,7 +438,8 @@ class OffloadedExperts:
         room = _disk()._round_up(nbytes)
         if self.staging is None or room > self.staging[1].numel():
             self._drain()
-            self.staging, self.staged = _disk()._aligned_empty(max(_STAGING_BYTES, nbytes), pin = True), 0
+            with torch.inference_mode(False):   # the reader threads write it, outside inference mode
+                self.staging, self.staged = _disk()._aligned_empty(max(_STAGING_BYTES, nbytes), pin = True), 0
         if self.staged + room > self.staging[1].numel():
             self._drain()
             self.staged = 0

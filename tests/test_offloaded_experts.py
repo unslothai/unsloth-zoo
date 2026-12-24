@@ -277,6 +277,31 @@ class Dense(torch.nn.Module):
         return x + self.up(x).tanh()
 
 
+def test_a_card_with_only_dense_layers_gets_no_cache(card):
+    other = torch.device("cuda:1")
+    layers = [Dense(0), Layer(1)]
+    sw = _swap(layers)
+    sw.blocks[0].home, sw.blocks[0].streams = other, {other: _Event()}
+    with torch.no_grad():
+        stacks = [oe.expert_stacks(b) for b in sw.blocks]
+        ex = oe.OffloadedExperts(sw.blocks, {_CARD: 1 << 20, other: 1 << 20}, stacks)
+        ex.make_cache()
+    assert ex.slots[other] == 0 and ex.slots[_CARD] > 0
+    ex.close()
+
+
+def test_reader_threads_can_write_the_staging_buffer_of_an_inference_mode_generate(monkeypatch):
+    ex = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    ex.streams, ex.staging, ex.staged, ex.readers = {}, None, 0, None
+    aligned = oe._disk()._aligned_empty
+    monkeypatch.setattr(oe._disk(), "_aligned_empty", lambda n, pin: aligned(n, False))
+    with torch.inference_mode():
+        buf = ex._stage(64)
+        ex._pool().submit(buf.zero_).result()
+    ex.readers.shutdown()
+    assert not buf.any()
+
+
 @pytest.mark.parametrize("dense", [(0,), (1, 2), (0, 2, 4)])
 def test_layers_without_experts_move_whole(card, dense):
     layers = [Dense(s) if s in dense else Layer(s) for s in range(5)]
