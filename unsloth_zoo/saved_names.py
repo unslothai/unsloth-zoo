@@ -20,6 +20,7 @@ It only warns about a weight that is not there and leaves it random. This maps t
 and compares them with a fresh model without data, so no weight is read."""
 
 import copy
+from types import SimpleNamespace
 
 import torch
 
@@ -29,62 +30,79 @@ __all__ = ["names_transformers_cannot_read"]
 
 
 def _fresh(model):
-    """The parameters of a new model of this class without data, less the modules Unsloth replaces with its own layout."""
+    """A new model of this class without data."""
     config = copy.deepcopy(model.config)
     for part in (config, getattr(config, "text_config", None)):
         if part is not None and getattr(part, "quantization_config", None) is not None:
             del part.quantization_config
     with torch.device("meta"):
-        fresh = type(model)(config)
-    own = tuple(name + "." for name, module in fresh.named_modules()
-                if type(module).__module__.split(".")[0] in ("unsloth", "unsloth_zoo"))
-    tied = set(getattr(fresh, "all_tied_weights_keys", None) or getattr(fresh, "_tied_weights_keys", None) or ())
-    return fresh, {name for name, _ in fresh.named_parameters() if not (own and name.startswith(own)) and name not in tied}
+        return type(model)(config)
 
 
-def _as_loaded(names, fresh, expected):
-    """{name in the file: name in the model}, as from_pretrained maps them."""
+def _missing_and_unread(names, fresh):
+    """The missing and unexpected keys of from_pretrained, as {name in the model} and {name as loaded: name in the file}."""
     from transformers.conversion_mapping import get_model_conversion_mapping
     from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
     transforms = get_model_conversion_mapping(fresh)
     renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
     converters = [t for t in transforms if isinstance(t, WeightConverter)]
-    meta, prefix, mapped = fresh.state_dict(), fresh.base_model_prefix, {}
+    by_pattern = {pattern: c for c in converters for pattern in c.source_patterns}
+    meta, loaded, unread = fresh.state_dict(), set(), {}
     for name in sorted(names):
-        renamed, _ = rename_source_key(name, renamings, converters, prefix, meta)
+        renamed, pattern = rename_source_key(name, renamings, converters, fresh.base_model_prefix, meta)
         if renamed not in meta and name in meta:
-            renamed = name
-        mapped[name] = renamed
-    return mapped
+            renamed, pattern = name, None
+        if renamed not in meta:
+            unread[renamed] = name
+            continue
+        loaded.add(renamed)
+        if pattern is not None:  # one tensor may be split into several weights
+            first, *others = by_pattern[pattern].target_patterns
+            loaded.update(renamed.replace(first, other) for other in others)
+    for target, source in fresh.all_tied_weights_keys.items():
+        if target in loaded or source in loaded:
+            loaded.update((target, source))
+    own = tuple(name + "." for name, module in fresh.named_modules()
+                if type(module).__module__.split(".")[0] in ("unsloth", "unsloth_zoo"))
+    missing = {name for name, _ in fresh.named_parameters() if name not in loaded and not name.startswith(own)}
+    report = SimpleNamespace(missing_keys = missing, unexpected_keys = set(unread))
+    fresh._adjust_missing_and_unexpected_keys(report)  # what the model says may be absent or left over
+    return report.missing_keys, {name: unread[name] for name in report.unexpected_keys}
+
+
+def _same_weight(missing, unread):
+    """experts.gate_up_proj and experts.0.gate_proj.weight, or proj.weight and proj.weight_packed. Not proj.bias and
+    proj.weight_scale: that bias may never have been in the checkpoint."""
+    parent, _, leaf = missing.rpartition(".")
+    if not unread.startswith(parent + "."):
+        return False
+    first, _, rest = unread[len(parent) + 1:].partition(".")
+    return first.isdigit() if rest else first.startswith(leaf)
 
 
 def names_transformers_cannot_read(names, model):
-    """(weights that would be random, names in the save that nothing reads) for modules where both occur: the weights
-    are in the save, under names that Transformers does not know. ([], []) when it cannot be told.
+    """(weights that would be random, names in the save that nothing reads) where both are the same weight: it is in the
+    save, under a name that Transformers does not know. ([], []) when it cannot be told.
 
     A part the checkpoint never had, for example a vision tower, has no unread names and is not reported."""
     try:
-        fresh, expected = _fresh(model)
-        mapped = _as_loaded(names, fresh, expected)
-    except Exception as error:  # Transformers 4, remote code, or a loader that changed: no check
+        if model.is_custom_code():
+            return [], []
+        missing, unread = _missing_and_unread(names, _fresh(model))
+    except Exception as error:  # Transformers 4, or a loader that changed: no check
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: the names of the merged save were not checked ({type(error).__name__}: {error}).")
         return [], []
-    known = expected | set(fresh.state_dict())
-    missing = expected - set(mapped.values())
-    unread = [name for name, target in mapped.items() if target not in known]
-    if not missing or not unread:
-        return [], []
-    # experts.gate_up_proj is missing and experts.0.gate_proj.weight is not read: the same module, "...experts".
-    parents = {name.rpartition(".")[0] for name in missing}
-    found = {}
-    for name in unread:
-        parts = mapped[name].split(".")
-        for i in range(len(parts) - 1, 0, -1):
-            parent = ".".join(parts[:i])
-            if parent in parents:
-                found.setdefault(parent, []).append(name)
-                break
-    return (sorted(n for n in missing if n.rpartition(".")[0] in found),
-            sorted(name for unread_names in found.values() for name in unread_names))
+    by_parent = {}
+    for name in missing:
+        by_parent.setdefault(name.rpartition(".")[0], []).append(name)
+    random, unknown = set(), set()
+    for name, in_file in unread.items():
+        parts = name.split(".")
+        for i in range(1, len(parts)):
+            for weight in by_parent.get(".".join(parts[:i]), ()):
+                if _same_weight(weight, name):
+                    random.add(weight)
+                    unknown.add(in_file)
+    return sorted(random), sorted(unknown)

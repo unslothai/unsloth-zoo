@@ -325,3 +325,33 @@ def test_a_part_the_checkpoint_never_had_is_no_reason_to_stop():
     names = set(model.state_dict())
     assert names_transformers_cannot_read(names, model) == ([], [])
     assert names_transformers_cannot_read({n for n in names if not n.startswith("lm_head")}, model) == ([], [])
+
+
+@needs_v5
+def test_doubtful_names_do_not_stop_a_save(monkeypatch):
+    from transformers import conversion_mapping
+    from transformers.core_model_loading import Chunk, WeightConverter
+    from unsloth_zoo.saved_names import names_transformers_cannot_read as check
+
+    H.set_offline_cpu_env()
+    model = _build("qwen3_moe")
+    names = set(model.state_dict())
+    norm, attention = "model.layers.0.input_layernorm.weight", "model.layers.0.self_attn"
+    # absent, beside leftovers of other weights
+    assert check(names - {norm} | {f"{attention}.rotary_emb.inv_freq", "model.layers.0.input_layernorm.kv_scale"}, model) == ([], [])
+    # the same weight under another name
+    assert check(names - {norm} | {f"{norm}_packed"}, model) == ([norm], [f"{norm}_packed"])
+    # what the model itself says may be absent
+    with monkeypatch.context() as m:
+        m.setattr(type(model), "_keys_to_ignore_on_load_missing", ["input_layernorm"])
+        assert check(names - {norm} | {f"{norm}_packed"}, model) == ([], [])
+    # one tensor that is split into several weights
+    with monkeypatch.context() as m:
+        split = WeightConverter("self_attn.kv.weight", ["self_attn.k_proj.weight", "self_attn.v_proj.weight"], [Chunk(dim = 0)])
+        m.setattr(conversion_mapping, "get_model_conversion_mapping", lambda *args, **kwargs: [split])
+        stored = {f"{attention}.kv.weight", f"{attention}.v_proj.weight_scale"}
+        own = names - {f"{attention}.k_proj.weight", f"{attention}.v_proj.weight"}
+        assert not check(own | stored, model)[0]
+    # remote code
+    monkeypatch.setattr(type(model), "is_custom_code", lambda self: True)
+    assert check(names - {norm} | {f"{norm}_packed"}, model) == ([], [])
