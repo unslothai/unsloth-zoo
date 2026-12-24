@@ -3456,8 +3456,7 @@ def _unpack_encoding_generate(generate):
             fp32_copy = False
             if decode16 is None and isinstance(self, torch.nn.Module) and self.training:
                 fp32_copy = _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
-                # Native bf16, or no fp16 packs in this torch build (Windows): oneDNN's packed weights. Packs of only
-                # some layers would keep the others from the fp32 copy.
+                # Packs of only some layers would keep the others from the fp32 copy.
                 decode16 = onednn_decode(self, rows, whole = fp32_copy).__enter__()
                 if not decode16.active:
                     decode16 = None

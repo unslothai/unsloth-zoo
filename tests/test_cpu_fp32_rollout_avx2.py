@@ -27,8 +27,6 @@ import torch
 def avx2_host(monkeypatch):
     """Runs as on an AVX2-only x86 host without native bf16 (not Apple Silicon)."""
     from unsloth_zoo.cpu import loader, runtime
-    # The fp32 copy is the path when both kinds of decode packs are off or unavailable (test_cpu_fp16_decode and
-    # test_cpu_onednn_decode cover those).
     monkeypatch.setenv("UNSLOTH_CPU_FP16_DECODE", "0")
     monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     monkeypatch.setattr(loader, "_slow_bf16_upcast", lambda: False)

@@ -212,7 +212,7 @@ def test_disabled_adapter_unmerged_mid_rollout_uses_the_unmerged_weight(no_bf16)
 @needs_fbgemm
 def test_rollout_without_packs_keeps_the_fp32_copy(no_bf16, monkeypatch):
     """No packs (RAM short for them): a wide rollout on an AVX2 host still decodes through the fp32 copy."""
-    monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")  # these packs would come next, before the copy
+    monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     from unsloth_zoo.cpu import loader
     model = _tiny_llama()
     monkeypatch.setattr(no_bf16, "_prepare", lambda model: None)
@@ -232,7 +232,7 @@ def test_rollout_without_packs_keeps_the_fp32_copy(no_bf16, monkeypatch):
 @needs_fbgemm
 def test_rollout_wider_than_the_pack_limit_keeps_the_fp32_copy(no_bf16, monkeypatch):
     """More rows per decoded token than the packs serve: no packs, the fp32 copy (AVX2 hosts) as before."""
-    monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")  # these packs would come next, before the copy
+    monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(no_bf16, "_MAX_ROWS", 4)
     monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda model, rows = None, new_tokens = None: rows == 8)

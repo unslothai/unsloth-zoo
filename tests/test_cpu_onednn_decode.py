@@ -13,8 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""CPU train-mode rollouts decode through oneDNN packed weights: same greedy tokens, packs kept while a weight is
-unchanged, stock path for one row, long prefills, gradients, eval mode and UNSLOTH_CPU_ONEDNN_DECODE=0."""
 
 import pytest
 import torch
@@ -74,7 +72,7 @@ def test_same_rollout_from_packs_built_once(dtype, monkeypatch):
         assert torch.equal(logits, logits2)
     else:
         torch.testing.assert_close(logits, logits2, rtol = 1e-4, atol = 1e-4)
-    assert onednn_decode.ENGAGED[0] >= 15 * 7 and len(_packs(model)) == 15  # 14 projections and the LM head
+    assert onednn_decode.ENGAGED[0] >= 15 * 7 and len(_packs(model)) == 15
     assert not any("forward" in m.__dict__ for m in model.modules())
     monkeypatch.setattr(onednn_decode, "_pack", lambda *a: pytest.fail("packed again"))
     assert torch.equal(_generate(model)[0], tokens)

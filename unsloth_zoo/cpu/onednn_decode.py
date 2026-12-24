@@ -14,11 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU rollouts (generate in train mode): decode through weights kept in oneDNN's packed layout.
-
-torch.mm reorders the whole weight for every decoded token. Packs are bf16 where the CPU multiplies bf16 itself and
-fp32 elsewhere, built once per weight and dropped by for_inference; training forwards, gradients and the loss never
-read them. UNSLOTH_CPU_ONEDNN_DECODE=0 turns this off."""
+"""Decode through oneDNN-packed weights: torch.mm would reorder the whole weight for every decoded token."""
 
 import functools
 import os
@@ -32,11 +28,9 @@ from .fp16_decode import _MAX_ROWS, _candidates, _key
 
 __all__ = ["onednn_decode", "release_onednn_decode", "ENGAGED"]
 
-# Decode calls answered from a pack.
 ENGAGED = [0]
 
 _RAM_SHARE = 0.25
-# module -> (weight key, dtype, rows, pack); weak, so a deepcopy or a freed model carries no packs.
 _PACKS = weakref.WeakKeyDictionary()
 
 
@@ -55,14 +49,13 @@ def _multiply(x, packed, bias):
 def _amx():
     try:
         return torch.cpu._is_amx_tile_supported()
-    except Exception:  # torch < 2.6
+    except Exception:
         from .runtime import cpu_flags
         return "amx_tile" in cpu_flags()
 
 
 @functools.cache
 def _available(dtype):
-    """Whether this torch build and CPU run oneDNN's packed inner product and it agrees with F.linear."""
     if platform.system() == "Darwin" or not torch.backends.mkldnn.is_available():
         return False  # macOS multiplies through Accelerate, not measured against oneDNN
     if dtype == torch.bfloat16 and _amx():
@@ -83,15 +76,14 @@ def _available(dtype):
 def _autocast_dtype():
     try:
         return torch.get_autocast_dtype("cpu") if torch.is_autocast_enabled("cpu") else None
-    except (TypeError, AttributeError):  # torch < 2.4
+    except (TypeError, AttributeError):
         return torch.get_autocast_cpu_dtype() if torch.is_autocast_cpu_enabled() else None
 
 
 def _decode_forward(module, owner, key, dtype, packed, forward):
     def wrapped(x, *args, **kwargs):
         rows = x.numel() // x.shape[-1] if x.dim() and x.shape[-1] else 0
-        # The dtype F.linear computes in here. The key again per call: PEFT unmerges a disabled adapter inside its
-        # forward, right before this call.
+        # Key checked per call: PEFT unmerges a disabled adapter inside its forward, right before this call.
         if args or kwargs or not 2 <= rows <= _MAX_ROWS or torch.is_grad_enabled() or x.device.type != "cpu" \
                 or (_autocast_dtype() or x.dtype) != dtype or _key(module, owner) != key:
             return forward(x, *args, **kwargs)
@@ -103,7 +95,6 @@ def _decode_forward(module, owner, key, dtype, packed, forward):
 
 
 def release_onednn_decode(model):
-    """Drops the packs of ``model``'s modules (for_inference: eval-mode generate never reads them)."""
     dropped = 0
     for module in model.modules() if isinstance(model, torch.nn.Module) else ():
         if _PACKS.pop(module, None) is not None:
@@ -118,9 +109,6 @@ def _has_packed_layers(model):
 
 
 class onednn_decode:
-    """Context manager: inside, frozen projections and the LM head of a train-mode ``model`` answer no-grad calls of 2
-    to _MAX_ROWS rows from their packs. ``active`` counts them; on exit each module's own forward is back. ``whole``:
-    no packs at all unless every weight fits."""
 
     def __init__(self, model, rows = None, whole = False):
         self.model, self.rows, self.whole = model, rows, whole
@@ -140,7 +128,6 @@ class onednn_decode:
         autocast = _autocast_dtype()
         ready, todo = [], []
         for module, _, owner in _candidates(model):
-            # A projection computing in another dtype would never read its pack.
             if (autocast or (torch.float32 if type(module) is Bf16StoredLinear else module.weight.dtype)) != dtype:
                 continue
             key = _key(module, owner)
@@ -148,14 +135,13 @@ class onednn_decode:
             if cached is not None and cached[:3] == (key, dtype, rows):
                 ready.append((module, owner, key, dtype, cached[3]))
                 continue
-            if cached is not None:  # another weight (merged, reloaded, edited in place) or batch: pack it again
+            if cached is not None:
                 del _PACKS[module]
             todo.append((module, owner, key))
         available = available_ram() if todo else None
         if available is None:
             return ready
-        # Every training process on this host reads the same free RAM and builds its own packs.
-        # The share covers the packs kept from earlier rollouts too, or each rollout would take a share of what is left.
+        # Local training processes share the free RAM; the share also counts packs kept from earlier rollouts.
         world = _local_world_size()
         held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
         room = _RAM_SHARE * (available / world + held) - held
