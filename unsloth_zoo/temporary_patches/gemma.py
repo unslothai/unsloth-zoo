@@ -65,12 +65,26 @@ pass
 _STORAGE_ONLY_FLOAT_DTYPES = _storage_only_float_dtypes()
 
 
+def _packed_compute_dtype(linear):
+    """Dtype of a packed (GGUF, MXFP4) base's `weight`, which decodes the whole matrix per read and, compiled, guards on
+    the block type: one more graph per type. None when `weight` is a stored tensor."""
+    base = linear
+    while base is not None:
+        if "weight_packed" in getattr(base, "_parameters", ()):
+            return getattr(base, "compute_dtype", None)
+        base = getattr(base, "_modules", {}).get("base_layer")
+    return None
+pass
+
+
 def _linear_boundary_dtype(module, *attr_names):
     """Projection dtype from the first float weight (hard-coded fp16 breaks fp32); quant_state
     weights skipped (dtype is only bnb_4bit_quant_storage); None means no cast, not fp16."""
     for name in attr_names:
         module_or_param = getattr(module, name, None)
         if module_or_param is None: continue
+        dtype = _packed_compute_dtype(module_or_param)
+        if dtype is not None: return dtype
         weight = getattr(module_or_param, "weight", module_or_param)
         # Quantized weights describe storage, not the activation dtype; test quant_state before the dtype checks, since a float quant_storage passes them.
         if getattr(weight, "quant_state", None) is not None: continue
