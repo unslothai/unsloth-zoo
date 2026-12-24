@@ -300,7 +300,8 @@ def test_generation_runs_on_rocblas_and_training_gets_hipblaslt_back(monkeypatch
 def test_generation_leaves_an_explicit_choice_alone(monkeypatch):
     torch, calls = _gfx1151(monkeypatch)
     monkeypatch.setenv("UNSLOTH_ROCM_PREFER_ROCBLAS", "0")
-    rb.apply_training_blas_backend(torch)
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    rb.apply_training_blas_backend(torch, model = q)
     with rb.generation_blas():
         pass
     assert calls == ["cublaslt"]
