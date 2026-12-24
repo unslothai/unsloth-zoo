@@ -449,6 +449,24 @@ def _merged_16bit_dtype(model):
     return torch.bfloat16 if cpu_bf16_supported() else torch.float16
 
 
+def _kept_fp32(model):
+    """Predicate for params a 16-bit save keeps in fp32, as on GPU (_cast_state_dict_16bit): 16-bit rounding can change MoE expert picks."""
+    names = {name for module in model.modules() for name in getattr(module, "_keep_in_fp32_modules_strict", None) or ()}
+    pattern = "|".join(rf"(^|\.){re.escape(name)}($|\.)" for name in sorted(names))
+    return re.compile(pattern).search if names else (lambda name: None)
+
+
+def _cast_16bit(model, target):
+    kept = _kept_fp32(model)
+    tensors = lambda: itertools.chain(model.named_parameters(), model.named_buffers())
+    fp32 = {name: t.data for name, t in tensors() if t.dtype == torch.float32 and kept(name)}
+    model = model.to(target)
+    for name, t in tensors():
+        if name in fp32:
+            t.data = fp32[name]
+    return model
+
+
 def _fp32_weights_fit(model_name, token, revision, trust_remote_code, **kwargs):
     """(bytes, free RAM) when float32 frozen storage pays on this host (``_fp32_frozen_storage_pays``) and the whole
     model in float32 takes at most a quarter of the free RAM, else None (also when either is unknown). Then the frozen
@@ -1959,6 +1977,14 @@ class FastCPUModel:
             if remapped is not target_modules:
                 target_modules = remapped
                 remapped_targets = True
+                frozen_experts_note = getattr(model, "unsloth_frozen_experts_note", None)
+                if callable(frozen_experts_note):
+                    # As on GPU: plain MLP names leave these expert stacks frozen, only target_parameters trains them.
+                    named = {requested_targets} if isinstance(requested_targets, str) else set(requested_targets)
+                    if kwargs.get("target_parameters") is None and kwargs.get("finetune_mlp_modules", True) and \
+                            named & {"all-linear", *_MOE_MLP_LEAVES}:
+                        print(frozen_experts_note(r))
+                    requested_targets = []
             # Trained in full whatever the remapper returned (it may hand back the list it was given).
             if embeddings:
                 modules_to_save = list(dict.fromkeys([*(modules_to_save or []), *embeddings]))
@@ -2490,7 +2516,11 @@ def _is_bnb_expert_stack(param):
 def _is_packed_expert_stack(param):
     # Left out, PEFT's v4 conversion fuses bare gate_proj / up_proj onto gate_up_proj at rank 2r (or freezes it).
     shape = getattr(param, "_original_shape", None)
-    return getattr(param, "packed_format", None) is not None and shape is not None and len(shape) == 3
+    # An MXFP4 stack takes one only where its model gives PEFT the logical shape as `ds_shape` (NemoChonk).
+    packed = getattr(param, "packed_format", None) is not None or (
+        getattr(param, "mxfp4_scales", None) is not None and getattr(param, "ds_shape", None) is not None
+    )
+    return packed and shape is not None and len(shape) == 3
 
 
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None,
@@ -3649,7 +3679,7 @@ def _merged_copy(model, save_method, grid = None):
             # Before .to(): it would cast the fp8 codes without their scale.
             _dequantize_fp8_tables(model)
             if save_method == "merged_16bit" and model.dtype == torch.float32:
-                model = model.to(_merged_16bit_dtype(model))
+                model = _cast_16bit(model, _merged_16bit_dtype(model))
             elif save_method == "merged_float32":
                 model = model.to(torch.float32)
         return model, False
@@ -3675,7 +3705,8 @@ def _merged_copy(model, save_method, grid = None):
     split_vocab = _split_saved_vocab(merged)
     narrow = save_method == "merged_16bit" and _model_dtype(merged.get_base_model()) == torch.float32
     if save_method == "merged_16bit" or grid is not None:
-        _merge_rounded(merged, grid or (target if narrow else None))
+        _merge_rounded(merged, grid or (target if narrow else None),
+                       _kept_fp32(merged) if save_method == "merged_16bit" else None)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message = "All adapters are already merged")
         merged = merged.merge_and_unload()
@@ -3686,11 +3717,11 @@ def _merged_copy(model, save_method, grid = None):
     if save_method == "merged_float32":
         merged = merged.to(torch.float32)
     elif narrow or merged.dtype == torch.float32:
-        merged = merged.to(target)
+        merged = _cast_16bit(merged, target)
     return merged, False
 
 
-def _merge_rounded(merged, dtype):
+def _merge_rounded(merged, dtype, kept = None):
     """Merge each LoRA of this copy in float32 and round it as the streamed save does, to `dtype` or its own 16 bits."""
     from peft.tuners.lora import LoraLayer
     from unsloth_zoo.saving_utils import _sample_rows, _store_merged, _with_base_rows
@@ -3702,16 +3733,16 @@ def _merge_rounded(merged, dtype):
         if (not isinstance(param, torch.Tensor) or param.ndim < 2 or getattr(base, "weight_packed", None) is not None
                 or param.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
             continue
+        key = f"{name.replace('.base_layer', '')}.{field}"
         rounded = dtype or param.dtype
-        if rounded == torch.float32:
+        if rounded == torch.float32 or (kept is not None and param.dtype == torch.float32 and kept(key)):
             continue
         param.data = param.data.float()
-        for key, factor in module.named_parameters():
-            if not key.startswith("base_layer") and factor.is_floating_point():
+        for part, factor in module.named_parameters():
+            if not part.startswith("base_layer") and factor.is_floating_point():
                 factor.data = factor.data.float()
         before = _sample_rows(param.data)
         module.merge()
-        key = f"{name.replace('.base_layer', '')}.{field}"
         param.data = _store_merged(_with_base_rows(param.data, before), rounded, key)
 
 
@@ -4434,6 +4465,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     if save_method == "merged_float32":
         target = torch.float32
+    kept_fp32 = _kept_fp32(hf) if save_method == "merged_16bit" else (lambda name: None)
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
@@ -4513,7 +4545,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
             dtype = torch.float32 if to_float else tensor.dtype
-            rounded = grid or target or dtype
+            rounded = dtype if dtype == torch.float32 and kept_fp32(out) else grid or target or dtype
             if tensor.ndim == 2 and rounded in (torch.bfloat16, torch.float16):
                 make = functools.partial(_merged_weight_16bit, lora[owner], rounded, out)
                 dtype = rounded
@@ -4523,7 +4555,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
             make, dtype = (lambda t = tensor: t.detach()), tensor.dtype
-        if target is not None and dtype.is_floating_point:
+        if target is not None and dtype.is_floating_point and not (dtype == torch.float32 and kept_fp32(out)):
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
     entries = fuse_per_expert_entries(entries)
@@ -4804,6 +4836,9 @@ def _patched_converter(converter):
 
 
 def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
+    refuse = getattr(self, "unsloth_refuse_merged_gguf", None)
+    if callable(refuse):
+        refuse()
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
