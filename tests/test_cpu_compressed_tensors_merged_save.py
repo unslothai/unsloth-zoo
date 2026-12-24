@@ -252,3 +252,39 @@ def test_nvfp4_experts_without_their_global_scale_stop_the_load():
     assert [float(scale) for scale in _global_scales(experts, key)] == [2.0, 3.0]
     experts[key] = [torch.zeros(4, 4, dtype = torch.int32)] * 2
     assert _global_scales(experts, key) is None  # an int4 pack has no global scale
+
+
+def test_a_packed_embedding_is_decoded():
+    """The int8 `embed_tokens_per_layer` of the Gemma 4 E2B / E4B NVFP4 releases: its class scales the embeddings."""
+    from compressed_tensors.compressors import compress_module
+    from compressed_tensors.quantization import QuantizationConfig, apply_quantization_config
+    from unsloth_zoo.cpu.loader import _dequantize_compressed_linears
+
+    class Scaled(torch.nn.Embedding):
+        def forward(self, ids):
+            return super().forward(ids) * 4
+
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.table = Scaled(8, 16)
+    model.proj = torch.nn.Linear(16, 16, bias = False)
+    dense = {"table": model.table.weight.detach().clone(), "proj": model.proj.weight.detach().clone()}
+    quant = {"config_groups": {
+        "table": {"targets": ["re:table$"], "format": "pack-quantized",
+                  "weights": {"num_bits": 8, "type": "int", "strategy": "channel", "symmetric": True}},
+        "proj": {"targets": ["re:proj$"], "format": "float-quantized", "weights": _FP8},
+    }, "format": "mixed-precision", "quantization_status": "compressed", "quant_method": "compressed-tensors"}
+    apply_quantization_config(model, QuantizationConfig.model_validate(quant))
+    for name, top in (("table", 127.5), ("proj", 448)):
+        module = getattr(model, name)
+        module.weight_scale.data.copy_(dense[name].abs().amax(1, keepdim = True) / top)
+        compress_module(module)
+    assert "weight" not in model.table._parameters
+    model.config = type("Config", (), {"quantization_config": quant, "dtype": torch.float32, "torch_dtype": torch.float32})()
+    assert _dequantize_compressed_linears(model)
+    assert type(model.table) is Scaled and list(model.table._parameters) == ["weight"]
+    for name, want in dense.items():
+        got = getattr(model, name).weight.float()
+        assert (got - want).norm() <= 0.05 * want.norm(), name
+    ids = torch.arange(8)
+    assert torch.equal(model.table(ids), 4 * model.table.weight[ids])
