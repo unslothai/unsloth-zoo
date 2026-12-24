@@ -44,7 +44,6 @@ def test_bitnet_online_quantization_config_is_kept(tmp_path):
     {"quant_method": "compressed-tensors", "format": "pack-quantized"},
     {"quant_method": "mxfp4"},
     {"quant_method": "torchao", "quant_type": {"default": {}}},
-    # Packed BitNet weights are unpacked on merge, so the offline config must still go.
     {"quant_method": "bitnet", "linear_class": "autobitlinear", "quantization_mode": "offline"},
     {"quant_method": "bitnet", "linear_class": "bitlinear"},
     # Only AutoBitLinear quantizes online; BitLinear (the default class) expects packed weights.
