@@ -283,6 +283,10 @@ def test_generation_runs_on_rocblas_and_training_gets_hipblaslt_back(monkeypatch
         assert calls == []  # nothing was switched for training: nothing to do
     rb.apply_training_blas_backend(torch)
     with rb.generation_blas():
+        assert calls == ["cublaslt"]  # a 16-bit model generates on the library it trains on
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    rb.apply_training_blas_backend(torch, model = q)
+    with rb.generation_blas():
         with rb.generation_blas():
             assert pref().endswith("Cublas")
         assert pref().endswith("Cublas")  # the inner scope does not end the outer one
@@ -290,7 +294,7 @@ def test_generation_runs_on_rocblas_and_training_gets_hipblaslt_back(monkeypatch
     with pytest.raises(ValueError), rb.generation_blas():
         raise ValueError
     assert pref().endswith("Cublaslt")
-    assert calls == ["cublaslt", "cublas", "cublaslt", "cublas", "cublaslt"]
+    assert calls == ["cublaslt", "cublaslt", "cublas", "cublaslt", "cublas", "cublaslt"]
 
 
 def test_generation_leaves_an_explicit_choice_alone(monkeypatch):
