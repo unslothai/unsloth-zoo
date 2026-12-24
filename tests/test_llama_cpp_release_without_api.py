@@ -14,11 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""llama.cpp releases without api.github.com, and installs older than the model being exported.
-
-The API allows 60 unauthenticated calls an hour per address, which Colab machines share. A 403 there used to end in a
-build of the fork's default branch, whose converter lacks new architectures."""
-
 import hashlib
 import io
 import json
@@ -50,8 +45,6 @@ def _source_archive():
 
 
 class GitHub:
-    """Serves the fork's web pages and downloads; the API answers `api_status`."""
-
     def __init__(self):
         self.api_status, self.page_ok, self.feed_ok = 403, True, True
         self.urls, self.archive = [], _source_archive()
@@ -68,7 +61,7 @@ class GitHub:
         if url == f"{FORK}/releases/latest" and self.page_ok:
             return self._response(f"{FORK}/releases/tag/{TAG}")
         if url == f"{FORK}/releases.atom" and self.feed_ok:
-            entries = ((OLDER, "2026-01-01"), (TAG, "2026-01-02"), (NEWER_UNLISTED, "2026-01-03"))  # not by date
+            entries = ((OLDER, "2026-01-01"), (TAG, "2026-01-02"), (NEWER_UNLISTED, "2026-01-03"))
             ids = "".join(f"<entry>\n<id>tag:github.com,2008:Repository/1/{t}</id>\n    <updated>{d}T00:00:00Z</updated></entry>"
                           for t, d in entries)
             return self._response(url, body = f"<id>tag:github.com,2008:{FORK}/releases</id>{ids}".encode())
@@ -165,7 +158,6 @@ def test_the_default_branch_is_the_last_resort_and_says_so(github, shell, tmp_pa
 
 
 def _converter(folder, archs):
-    """A package-layout converter whose map holds `archs`."""
     (folder / "conversion").mkdir(parents = True)
     entries = ", ".join(f'"{a}": "m"' for a in archs)
     (folder / "conversion/__init__.py").write_text(f"TEXT_MODEL_MAP = {{{entries}}}\nMMPROJ_MODEL_MAP = {{}}\n")

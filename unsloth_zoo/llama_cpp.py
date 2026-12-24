@@ -1180,7 +1180,6 @@ _RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _release_tags_from_feed():
-    """Tags of the newest unslothai/llama.cpp releases, last published first, from the Atom feed (not the API)."""
     text = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases.atom", max_attempts = 2).text
     # The feed does not list the releases of one build by date; <updated> is the API's published_at.
     entries = re.findall(r"<id>tag:github\.com,\d+:Repository/\d+/([^<]+)</id>\s*<updated>([^<]+)</updated>", text)
@@ -1189,10 +1188,7 @@ def _release_tags_from_feed():
 
 
 def _latest_release_tags_without_api():
-    """Candidates for the latest unslothai/llama.cpp release tag, best first, without api.github.com.
-
-    github.com/<repo>/releases/latest redirects to the release the API calls latest. The feed does not say which one
-    that is, so it is only asked when the page fails."""
+    """Latest release tags without the API: the releases/latest redirect, then the feed, which does not mark the latest."""
     try:
         url = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases/latest", stream = True, max_attempts = 2).url
         tag = url.partition("/releases/tag/")[2]
@@ -1207,8 +1203,6 @@ def _latest_release_tags_without_api():
 
 
 def _release_assets_without_api(tag):
-    """{asset_name: download_url} of a published fork release, from the asset list its llama-prebuilt-sha256.json
-    holds. None when the release has no such file."""
     if not _RELEASE_TAG.fullmatch(tag or ""):
         return None
     base = f"{LLAMA_CPP_FORK_GIT_URL}/releases/download/{tag}"
@@ -1224,7 +1218,6 @@ def _release_assets_without_api(tag):
 
 
 def _resolve_release_without_api(tag = None):
-    """(tag, assets) of the release `tag`, else the latest one, without api.github.com. None when that fails too."""
     for candidate in itertools.islice([tag] if tag else _latest_release_tags_without_api(), 3):
         assets = _release_assets_without_api(candidate)
         if assets:
@@ -2017,7 +2010,6 @@ def _unsupported_arch_message(arch, converter_location):
 
 
 def _user_pinned_llama_cpp():
-    """Whether the user chose the llama.cpp revision; only an unpinned export may move to a newer release."""
     scripts_dir = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", "").strip()
     if scripts_dir and os.path.abspath(os.path.expanduser(scripts_dir)) != _internal_scripts_dir_pin:
         return True
@@ -2025,11 +2017,7 @@ def _user_pinned_llama_cpp():
 
 
 def _newer_converter_for(architecture, converter_location, supported_types = None):
-    """(converter, text archs, vision archs) of the latest release when the converter at hand does not know
-    `architecture` and that one does, else None.
-
-    An installed llama.cpp is kept as it is for good, so one older than the model cannot convert it. Its folder is
-    left alone (Unsloth Studio may be running from it): the newer converter comes from the staging cache."""
+    """Never changes the install (Unsloth Studio may run from it); the newer converter is staged separately."""
     if not architecture:
         return None
     if _converter_maps_architecture(converter_location, architecture) and (
@@ -2056,8 +2044,6 @@ def _newer_converter_for(architecture, converter_location, supported_types = Non
 
 
 def _newer_quantizer(quantizer_location):
-    """llama-quantize of the latest release, kept beside the staged converters, or None. For a GGUF whose
-    architecture the installed llama-quantize is too old to read."""
     if (_user_pinned_llama_cpp() or _force_compile_requested()
             or not _auto_install_enabled() or not _converter_network_allowed()):
         return None
@@ -4482,8 +4468,7 @@ def _resolve_staged_convert_script(staged_tag = None):
 
     Same shape as the two resolvers above, so _get_llama_cpp_dir points at the stage
     and every later patch lands beside the trees the child actually imports. None
-    means "could not stage" and the caller falls back to the single-file download.
-    `staged_tag` names the fork release instead of the one matching the install."""
+    means "could not stage"."""
     if not _converter_staging_enabled():
         logger.info(
             "Unsloth: UNSLOTH_CONVERTER_STAGE is off, so co-versioned converter "
@@ -5016,7 +5001,6 @@ def _converter_is_trusted_local(script_path):
 
 
 def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag = None):
-    # staged_tag: use that release's converter, whatever is installed (_newer_converter_for).
     # Resolve env vars + sibling mtimes each call; both feed the @lru_cache key
     # so re-pulled checkouts re-run the patcher. Anchor conversion/ to the
     # converter being patched (matters when UNSLOTH_LLAMA_CPP_SCRIPTS_DIR points
@@ -7746,7 +7730,6 @@ def quantize_gguf(
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 print(result.stdout)
             else:
-                # Capture so llama-quantize's output can be surfaced on failure.
                 subprocess.run(command, shell=True, check=True,
                                encoding="utf-8", errors="replace",
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
