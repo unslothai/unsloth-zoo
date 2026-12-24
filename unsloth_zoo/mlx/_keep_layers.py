@@ -143,7 +143,7 @@ class KeepLayers:
         if shape[1] > seen[1]:
             return ratio * (value + min(value, scores(*seen[:2])) * (shape[1] / seen[1] - 1))
         if seen[1] >= _FUSED_WIDTH > shape[1]:
-            return min(value * ratio + scores(*shape[:2]), value * max(ratio, 1.0))
+            return value * ratio + scores(*shape[:2])
         return value * ratio
 
     def _rest_at(self, value, seen, shape):
