@@ -4998,12 +4998,12 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     funcs[1](prompts=[chat[:1]], completions=[chat[1:]])
 
 
-def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
+def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     import asyncio
     import functools
     import numpy as np
     import torch
-    from unsloth_zoo.mlx.grpo import GRPOObjective, calculate_rewards, cut_completion, group_advantages, reward_prompts_and_completions  # noqa: E501
+    from unsloth_zoo.mlx.grpo import GRPOObjective, GRPOSampling, calculate_rewards, create_grpo_batch_plan, cut_completion, group_advantages, reward_prompts_and_completions  # noqa: E501
 
     seen = {}
 
@@ -5071,6 +5071,32 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
     assert cut_completion([5, 7, 9], "length", eos_id=(9, 7), pad_id=0) == ([5, 7], False)
     assert cut_completion([5, 6], "stop", eos_id=(9, 7), pad_id=0, stop_id=7) == ([5, 6, 7], False)
     assert cut_completion([9, 5], None, eos_id=(9, 7), pad_id=0, whole=True) == ([9, 5], True)
+    class TurnTokenizer(DecodingTokenizer):  # turns end in added "~" (43), the run's kwarg "|" (41), then a blank (13); "^" (11) opens one
+        apply_chat_template = lambda self, messages, **kwargs: "".join(f"<{m['role']}>{m['content']}~{kwargs.get('end', '')}\n" for m in messages) + "^\n" * self.opens(messages[-1]["role"], kwargs["add_generation_prompt"])  # noqa: E501, E731
+        opens = lambda self, last, asked: asked  # whether a render opens the next turn  # noqa: E731
+        decode = lambda self, ids, **kwargs: "".join(" " if token == 13 else "x" for token in ids)  # noqa: E731
+        get_added_vocab = lambda self: {"~": 43, "|": 41, "^": 11}  # noqa: E731
+    class TurnProcessor:  # ends a turn with "~", and like some takes only structured content
+        tokenizer = TurnTokenizer()
+        apply_chat_template = lambda self, messages, **kwargs: "".join(part["text"] for m in messages for part in m["content"]) + "~" + "^" * kwargs.get("add_generation_prompt", True)  # noqa: E501, E731
+    plan = lambda dataset, **options: create_grpo_batch_plan(dataset, TurnTokenizer(), **options, num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=1, chat_template_kwargs={"end": "|"}).stop_ids_for(None)  # noqa: E501, E731
+    chat = [{"prompt": [{"role": "user", "content": "a"}]}] * 2
+    with pytest.warns(UserWarning, match="end-of-turn token 'x' .id 41."):
+        assert (plan(chat), plan([{"prompt": "a"}] * 2)) == ((2, 41), (2,))  # only conversational datasets add the end-of-turn stop  # noqa: E501
+    assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
+    TurnProcessor.apply_chat_template = lambda self, messages, **kwargs: "".join(m["content"] + "~" for m in messages) + "^" * kwargs["add_generation_prompt"]  # only strings  # noqa: E501
+    assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
+    TurnProcessor.apply_chat_template = None  # Moondream 3's: prompts render with the tokenizer
+    assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 41)
+    for opens, stops in ((lambda self, last, asked: 1 + asked, (2,)),  # Llama 3: the last token opens a turn, so stopping there would cut the reply at its start  # noqa: E501
+                         (lambda self, last, asked: last == "user", (2, 41)), (lambda self, last, asked: asked and last == "user", (2, 41))):
+        TurnTokenizer.opens = opens
+        assert plan(chat) == stops
+    TurnTokenizer.get_added_vocab = lambda self: {"~": 43, "^": 11}
+    assert plan(chat) == (2,)  # "|" is ordinary text now
+    TurnTokenizer.get_added_vocab = lambda self: {"|": 41}
+    monkeypatch.setenv("UNSLOTH_RL_END_OF_TURN_STOP", "0")
+    assert plan(chat) == (2,)
     assert GRPOObjective(epsilon=0.3).epsilon_high == 0.3
     with pytest.raises(ValueError, match="CUDA Unsloth supports"):
         GRPOObjective(loss_type="gspo")

@@ -694,6 +694,30 @@ def cut_completion(token_ids, finish_reason, *, eos_id, pad_id, stop_id=None, wh
     return ids, truncated
 
 
+def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None):
+    """The added token a chat template ends an assistant turn with, else None (CUDA Unsloth's and TRL 1.20's rule)."""
+    renders = callable(getattr(processor, "apply_chat_template", None))  # Moondream 3's processor does not
+    plain = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "dummy reply"}]
+    parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in plain]
+    render = lambda turns, opened: (processor if renders else tokenizer).apply_chat_template(  # noqa: E731
+        turns, tokenize=False, **{**(chat_template_kwargs or {}), "add_generation_prompt": opened})
+
+    def last_token(text):
+        ids = [int(token) for token in encode_mlx_text(tokenizer, text, add_special_tokens=False)]
+        return next((token for token in reversed(ids) if tokenizer.decode([token]).strip()), None)
+
+    for messages in (parts, plain) if renders else (plain,):  # Phi-3-vision's template takes only strings
+        try:
+            text = render(messages, False)
+            token = last_token(text[text.rindex("dummy reply") + len("dummy reply"):])
+            # Llama 3's and ERNIE 4.5 Thinking's templates open the next turn after every reply; what opens one ends none.
+            opener = last_token(render(messages[:1], True))
+            return token if token != opener and token in set(tokenizer.get_added_vocab().values()) else None
+        except Exception:
+            continue
+    return None
+
+
 def reward_prompts_and_completions(prompts, completion_texts):
     """As in TRL, a prompt's trailing assistant turn becomes the opening of the completion."""
     if not prompts or not _is_conversational_prompt(prompts[0]):
@@ -1821,6 +1845,10 @@ class GRPOBatchPlan:
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
+        self._end_of_turn = None
+        if (os.environ.get("UNSLOTH_RL_END_OF_TURN_STOP", "1") != "0" and len(dataset)
+                and _is_conversational_prompt(dataset[0]["prompt"])):
+            self._end_of_turn = chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         self.pad_id = self.eos_id if pad_id is None else int(pad_id)
         self._anchor = 0
@@ -1859,6 +1887,13 @@ class GRPOBatchPlan:
         text = _config_get(getattr(model, "_config", None), "text_config")
         ids.update(_eos_ids(_config_get(text, "eos_token_id")))
         ids.update(_eos_ids(getattr(self._processor, "additional_eos_token_ids", None)))  # LFM3-Omni, Kimi-VL
+        if self._end_of_turn not in ids | {None}:
+            ids.add(self._end_of_turn)
+            warnings.warn(
+                f"Unsloth MLX: rollouts also stop on the chat template's end-of-turn token "
+                f"{self._tokenizer.decode([self._end_of_turn])!r} (id {self._end_of_turn}); "
+                "UNSLOTH_RL_END_OF_TURN_STOP=0 turns this off.", stacklevel=2,
+            )
         # Older generators omit the sampled ID, so keep the tokenizer's default first.
         return (self.eos_id, *sorted(ids - {self.eos_id, None}))
 
