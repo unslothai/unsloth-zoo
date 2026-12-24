@@ -225,7 +225,7 @@ _CACHEABLE_GRAPH_FUNCTIONS = ("unsloth.import_fixes._sdpa_math_only", "unsloth.i
 
 def allow_sdpa_guards_in_aot_cache():
     """torch caches no graph that holds a function it does not know, so every start traced layers with a guarded SDPA
-    call again (Gemma 4's 512 wide heads on Radeon: 22 of 52 s). Declare our guards cacheable. What they do depends on
+    call again (Gemma 4's 512 wide heads on Radeon: 19 of 51 s). Declare our guards cacheable. What they do depends on
     their code, the card, torch and the environment: torch keys the card and itself, the value set here keys the code and
     our SDPA switches. An entry the user set wins; UNSLOTH_CACHE_SDPA_GUARDS=0 turns it off."""
     if os.environ.get("UNSLOTH_CACHE_SDPA_GUARDS", "1").strip() == "0":
