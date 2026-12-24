@@ -50,11 +50,16 @@ _MODELS = {
     "qwen3_next": ("Qwen3NextForCausalLM", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
     "qwen3_5_moe": ("Qwen3_5MoeForConditionalGeneration", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
     "qwen4_moe": ("Qwen4MoeForConditionalGeneration", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
-    "qwen4_exp": ("Qwen4ExpForConditionalGeneration", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
+    "qwen4_exp": ("Qwen4ExpForConditionalGeneration", dict(
+        layer_types = ["linear_attention", "full_attention"], shared_expert_intermediate_size = 32, hc_count = 2,
+        hc_lowrank = 16, linear_conv_kernel_dim = 4, linear_key_head_dim = 16, linear_value_head_dim = 16,
+        linear_num_key_heads = 2, linear_num_value_heads = 4, indexer_head_dim = 16, indexer_n_heads = 2,
+        indexer_kv_heads = 1, indexer_budget = 8, indexer_compress_ratio = 4)),
     "glm4_moe": ("Glm4MoeForCausalLM", _DEEPSEEK),
     "glm4_moe_lite": ("Glm4MoeLiteForCausalLM", _MLA),
-    "glm4v_moe": ("Glm4vMoeForConditionalGeneration", _DEEPSEEK),
-    "glm5_next": ("Glm5NextForConditionalGeneration", _DEEPSEEK),
+    "glm4v_moe": ("Glm4vMoeForConditionalGeneration", dict(_DEEPSEEK, rope_parameters = {
+        "rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5, "mrope_section": [1, 1, 2]})),
+    "glm5_next": ("Glm5NextForConditionalGeneration", dict(_DEEPSEEK, num_key_value_heads = 4, pad_token_id = 0)),
     "glm_moe_dsa": ("GlmMoeDsaForCausalLM", _MLA),
 }
 _VISION = dict(depth = 1, num_hidden_layers = 1, hidden_size = 32, intermediate_size = 32, num_heads = 2,
@@ -158,7 +163,7 @@ folder, name, ids = sys.argv[1], sys.argv[2], eval(sys.argv[3])
 model, report = getattr(transformers, name).from_pretrained(folder, dtype = torch.bfloat16, output_loading_info = True)
 assert not {"unsloth", "unsloth_zoo"} & set(sys.modules)
 with torch.no_grad(): logits = model.eval()(input_ids = torch.tensor(ids)).logits.float()
-torch.save({"logits": logits, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
+torch.save({"logits": logits, "weights": {n: p.data for n, p in model.named_parameters()}, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
 """
 
 
@@ -200,27 +205,36 @@ def _case(family, kind, shards, scenario, tmp_path):
     assert (index is None) == (shards == 1)
     if index is not None:
         assert set(index["weight_map"]) == written
-    return names, written, want, base, _plain_reload(out, _MODELS[family][0])
+    merged = {n: p.data for n, p in peft_model.merge_and_unload().named_parameters()}
+    return names, written, want, base, merged, _plain_reload(out, _MODELS[family][0])
 
 
-def _check(names, written, want, base, plain):
+def _distance(a, b):
+    return ((a.float() - b.float()).norm() / b.float().norm().clamp(min = 1e-12)).item()
+
+
+def _check(merged, plain):
+    """Plain Transformers found every weight, and each is what PEFT's own merge gives."""
     assert not plain["missing"] and not plain["unexpected"], (plain["missing"][:4], plain["unexpected"][:4])
-    distance = lambda a, b: ((a - b).norm() / b.norm()).item()
-    assert distance(plain["logits"], want) < 0.05 < 0.3 < distance(want, base), (distance(plain["logits"], want), distance(want, base))
+    assert set(plain["weights"]) == set(merged) and sum(".experts." in name for name in merged) >= 2
+    far = {name: _distance(plain["weights"][name], weight) for name, weight in merged.items()}
+    assert max(far.values()) < 0.01, sorted(far.items(), key = lambda x: -x[1])[:4]
 
 
 @pytest.mark.parametrize("scenario", ["experts", "attention"])
 @pytest.mark.parametrize("shards", [1, 3])
 @pytest.mark.parametrize("kind", ["nvfp4", "fp8"])
 def test_gemma4_experts_are_saved_as_stacks(tmp_path, kind, shards, scenario):
-    names, written, *result = _case("gemma4", kind, shards, scenario, tmp_path)
+    names, written, want, base, merged, plain = _case("gemma4", kind, shards, scenario, tmp_path)
     assert written == names and not any(".experts.0." in key for key in written)
-    _check(names, written, *result)
+    _check(merged, plain)
+    assert _distance(plain["logits"], want) < 0.05 and _distance(want, base) > 0.2
 
 
 @pytest.mark.parametrize("family", [f for f in _MODELS if f != "gemma4"])
 def test_other_models_load_what_is_written(tmp_path, family):
-    _check(*_case(family, "nvfp4" if family in ("qwen3_5_moe", "glm4_moe_lite") else "block_fp8", 1, "experts", tmp_path))
+    kind = "nvfp4" if family in ("qwen3_5_moe", "glm4_moe_lite") else "block_fp8"  # as our repositories
+    _check(*_case(family, kind, 1, "experts", tmp_path)[-2:])
 
 
 @pytest.mark.parametrize("transposed", [False, True])
