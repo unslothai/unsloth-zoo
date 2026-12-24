@@ -19808,6 +19808,13 @@ def lane_tile_rows(model) -> int:
     return 0 if not any(weight_bits.values()) else 16 if weight_bits[16] > weight_bits[8] else 8
 
 
+def verify_tile_rows(model, lanes = True) -> int:
+    """The row tile of the kernels that verify `model`'s draft rounds: with `lanes` the lane kernels', where they cover it, else MLX's."""
+    if lanes and fast_verify_covers(model):
+        return lane_tile_rows(model)
+    return 16 if nax.nax_available() else 8
+
+
 def _lane_coverage(model, modules):
     if not _lane_kernel_on() or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None):
         return None, None, [], []

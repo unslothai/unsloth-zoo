@@ -3133,18 +3133,19 @@ def test_attention_chain_verifies_an_offered_width_in_one_pass(monkeypatch, widt
 
 
 @pytest.mark.parametrize("trial, offers", [
-    ([9.0, 1.12], True), ([9.0, 5.0, 1.12], True), ([1.0, 1.2, 1.3], False), ([None], False), ([9.0, None], False),
+    ([9.0, 1.12, 1.25, 1.2], True), ([9.0, 5.0, 1.12, 2.0], True), ([1.0, 1.5, 1.4, 1.3], False), ([None], False), ([9.0, None], False),
     ([I._AttentionTreeUnavailable("mask")], False), ([9.0, RuntimeError("refused")], False),
     ([9.0, RuntimeError("[METAL] Command buffer execution failed: Caused GPU Timeout Error")], False),
 ])
 def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatch, trial, offers):
+    monkeypatch.setattr(S, "_round_trip", lambda: 1.0)
     now, rounds, prices = 0.0, [], []
     monkeypatch.setattr(I, "attention_tree_fits", lambda *_: True)
     monkeypatch.setattr(I, "_tree_rows_exact", lambda *_: False)
     monkeypatch.setattr(S, "time", SimpleNamespace(perf_counter=lambda: now))
 
     def warmed(widths, trial):
-        drafter = SimpleNamespace(attention_tree=True, fast_verify=True, sized_trees=True, trained_depth=15, tree_widths=widths)
+        drafter = SimpleNamespace(attention_tree=True, fast_verify=True, sized_trees=True, trained_depth=15, tree_widths=widths, wide_rows=16 if 16 in widths else 0, copy_work=None)
         engine, outcomes = _attention_steps(drafter), iter(trial)
         engine._cache, engine._rows[0].draft = [], SimpleNamespace(ready=True, tree_rows=0)
 
@@ -3153,7 +3154,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
             sized = drafter.tree_budget.size([(0.01, 1)] * (plan.tree - 1))
             rounds.append((plan.tree, sized, engine._rows[0].draft.tree_rows, len(drafter.tree_budget.calibration.alpha)))
             drafter.tree_budget.calibration.alpha = drafter.tree_budget.calibration.alpha + 1
-            cost = next(outcomes) if plan.tree == 16 else (1.0, 1.25)[len(rounds) - 1]   # a slow 8-row round does not admit 16
+            cost = next(outcomes) if sized == 16 else 1.0 if len(rounds) > 1 else 3.0
             if isinstance(cost, Exception):
                 raise cost
             now += 0.1 * (cost or 0)
@@ -3172,13 +3173,13 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         return budget.prior_work, budget._prices, budget._plain_prior, budget.calibration.alpha.tolist(), list(rounds)
     narrow, tried = warmed((3, 8), []), warmed((3, 8, 16), trial)
     assert narrow[4] == [(8, 3, 8, 7), (8, 8, 8, 7), "plain", "plain"]
-    assert tried[4] == narrow[4] + [(16, 16, 16, 15)] * len(trial)
+    assert tried[4] == narrow[4] + [(16, n, 16, 15) for n in ([16, 8] * 4)[:8 if len(trial) == 4 else 2 * len(trial) - 1]]
     if offers:
         assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
     else:
         assert tried[:4] == narrow[:4] and narrow[3] == S.TreeCalibration(7).alpha.tolist()
-        timed = [cost for cost in trial[1:] if isinstance(cost, float)]   # refused as a tree, it still prices a copy
-        assert prices == [None, pytest.approx(min(timed) / 1.25) if timed else None]
+        timed = trial[1:] if len(trial) == 4 else []
+        assert prices == [None, pytest.approx(min(timed)) if timed else None]
 
 
 @pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])

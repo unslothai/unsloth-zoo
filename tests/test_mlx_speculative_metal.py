@@ -1752,7 +1752,8 @@ def test_load_warms_pending_and_empty_sliding_history(context_rows, contexts, mo
     assert seen[3:] == ([(n, pending) for n in range(1, 4) for pending in (True, False)] if context_rows else [])
 
 
-def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch):
+@pytest.mark.parametrize("limit, offered", [(0, [8]), (float("inf"), [8, 16])])
+def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch, limit, offered):
     from unsloth_zoo.mlx import inference, speculative as S
     model, _, _ = qwen_4bit
     gdn_qkv = [layer.linear_attn.in_proj_qkv for layer in model.language_model.layers if getattr(layer, "is_linear", False)]
@@ -1762,6 +1763,8 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", None)
     _tree_mode(model, monkeypatch)
     drafter = _tree_drafter(model)
+    monkeypatch.setattr(S, "_WIDE_ROUND_LIMIT", limit)
+    monkeypatch.setattr(S, "_round_trip", lambda: 1.0)
     drafter.tree_widths, drafts, draft = (8,), [], drafter.draft
     drafter.draft = lambda *args: drafts.append(draft(*args)) or drafts[-1]
     fresh_depths, block = [], drafter._block
@@ -1777,15 +1780,16 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     widths.clear()
     S.warm_speculative_rounds(model)
     assert fresh_depths[:7] == list(range(1, 8))
+    assert drafter.extended_depth == offered[-1] - 1
     assert 1 not in widths and set(range(2, drafter.extended_depth + 2)) <= set(widths)
     assert not any("_fused_decode_linears" in vars(qkv) for qkv in gdn_qkv)
     budget = drafter.tree_budget
     # A chain round after a block drafted ahead as a tree, as these are, still proposes.
     assert budget and drafts and all(mx.any(block != 0).item() for block in drafts)
-    assert list(budget.tree_work) == list(budget.chain_work) == [8] and min(budget.tree_work[8], budget.chain_work[8]) > 0
+    assert list(budget.tree_work) == offered and list(budget.chain_work) == [8] and min(budget.tree_work[8], budget.chain_work[8]) > 0
     fit = budget.calibration
-    assert fit.parameters.shape == (2, 7) and fit._rounds == 0 and not any(fit._seen)
-    drafter.tree_budget, drafter.sized_trees, drafter.tree_widths = None, True, (4, 8)
+    assert fit.parameters.shape == (2, offered[-1] - 1) and fit._rounds == 0 and not any(fit._seen)
+    drafter.tree_budget, drafter.sized_trees, drafter.tree_widths, drafter.wide_rows = None, True, (4, 8), 0
     warmed, observe = [], S.SizedTreeBudget.observe
     monkeypatch.setattr(S.SizedTreeBudget, "observe", lambda self, rows, *args: warmed.append((self.pinned, rows)) or observe(self, rows, *args))
     monkeypatch.setattr(model, "_unsloth_speculates", True, raising = False)
@@ -8172,8 +8176,12 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             follow = mx.array([[53, 23]])
             assert mx.allclose(lm(follow, cache=engine._cache).logits,
                                lm(follow, cache=reference).logits, atol=tol, rtol=tol).item()
-            for size, offered in ((5, (3, 4, 5)), (16, (3, 4, 5, 6, 7, 8, 16))):
-                companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
-                with patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())):
-                    loaded = S._built(S.ContextDrafter, companion, lm)
-                assert loaded.attention_tree and loaded.trained_depth == size - 1 and loaded.tree_widths == offered
+            for tensor, fast, covers, tile, wide in ((False, False, True, 16, False), (True, False, True, 8, True), (False, True, True, 16, True),
+                                                     (True, True, True, 8, False), (True, True, False, 0, True), (False, True, False, 0, False)):
+                for size, offered, tried in ((5, (3, 4, 5), 0), (16, (3, 4, 5, 6, 7, 8, *([16] if wide else [])), 16)):
+                    companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
+                    with (patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())),
+                          patch.object(I.nax, "nax_available", lambda: tensor), patch.object(I, "fast_verify_requested", lambda _: fast),
+                          patch.object(I, "fast_verify_covers", lambda _: covers), patch.object(I, "lane_tile_rows", lambda _: tile)):
+                        loaded = S._built(S.ContextDrafter, companion, lm, lazy=True)
+                    assert loaded.attention_tree and loaded.trained_depth == size - 1 and (loaded.tree_widths, loaded.wide_rows) == (offered, tried)
