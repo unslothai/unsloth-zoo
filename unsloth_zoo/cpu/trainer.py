@@ -1925,70 +1925,86 @@ class _checkpointing_by_batch:
     their row length only then, and TRL checkpoints every layer again after a no-grad forward, so a choice made
     before training would not last. Half of the RAM left free at the first such forward is the limit for all of them.
     The flags matter during the forward only (backward follows the recorded graph) and are back when it returns.
+    The hooks are on the model during compute_loss only: with hooks, generating took 3 to 11% longer on x86 without
+    native bf16 (8 x 128 tokens touched 0.3 GB of fresh pages more).
     UNSLOTH_CPU_AUTO_GC=0 and UNSLOTH_CPU_PARTIAL_GC=0 turn it off, wholly or for a part of the layers."""
 
     def __init__(self, trainer):
-        self.trainer, self.handles, self.budget = trainer, [], None
-        self.off, self.call, self.said = [], {}, False
+        self.trainer, self.budget = trainer, None
+        self.off, self.call, self.said, self.installed = [], {}, False, False
 
     def __enter__(self):
         try:
-            self._install()
+            found = self._find()
         except Exception:
-            self.__exit__()
+            found = None
+        if found is not None:
+            self._wrap_compute_loss(*found)
         return self
 
     def __exit__(self, *exc):
-        for handle in self.handles:
-            handle.remove()
-        self.handles = []
-        self._after()
+        if self.installed:
+            self.installed = False
+            if self.own is None:
+                vars(self.trainer).pop("compute_loss", None)
+            else:
+                self.trainer.compute_loss = self.own
         return False
 
-    def _install(self):
-        import sys
+    def _wrap_compute_loss(self, owner, backbone):
+        original, self.own, self.owner = self.trainer.compute_loss, vars(self.trainer).get("compute_loss"), owner
+
+        @functools.wraps(original)
+        def compute_loss(*args, **kwargs):
+            handles = [backbone.register_forward_pre_hook(self._before, with_kwargs = True),
+                       backbone.register_forward_hook(self._after, always_call = True)]
+            if owner is not None:
+                handles.append(owner.register_forward_pre_hook(self._note_call, with_kwargs = True))
+            try:
+                return original(*args, **kwargs)
+            finally:
+                for handle in handles:
+                    handle.remove()
+                self._after()
+        self.trainer.compute_loss, self.installed = compute_loss, True
+
+    def _find(self):
+        """(causal LM or None, module that runs the decoder layers) when the choice applies to this trainer."""
         trainer, model = self.trainer, getattr(self.trainer, "model", None)
         owner = next((klass for klass in type(trainer).__mro__ if klass.__module__.startswith("trl.")), None)
         name = owner.__module__.rsplit(".", 1)[-1] if owner is not None else ""
         if name in _AUTO_GC_ROWS:
             if os.environ.get("UNSLOTH_CPU_PREFERENCE_AUTO_GC", "1").strip().lower() in ("0", "false", "no", "off"):
-                return
+                return None
         elif name not in ("grpo_trainer", "rloo_trainer"):
-            return
+            return None
         if not isinstance(model, torch.nn.Module) or getattr(trainer, "is_encoder_decoder", False) \
                 or getattr(model, "_unsloth_cpu_gradient_checkpointing", None) != "unsloth" \
                 or not _args_checkpointing(trainer.args) \
                 or (getattr(trainer.args, "gradient_checkpointing_kwargs", None) or {}).get("selective") \
                 or os.environ.get("UNSLOTH_CPU_AUTO_GC", "1").strip().lower() in ("0", "false", "no", "off"):
-            return
+            return None
         config = getattr(model, "config", None)
         text = getattr(config, "get_text_config", lambda: config)()
         # Trainer.train switches checkpointing on later, so the flags are read at each forward.
         layers = _decoder_layers(model, getattr(text, "num_hidden_layers", None))
         if not layers:
-            return
+            return None
         inner = {id(layer) for layer in layers}
         backbone = next((m for m in model.modules() if any(
             isinstance(child, torch.nn.ModuleList) and any(id(layer) in inner for layer in child) for child in m.children())), None)
         if backbone is None:
-            return
-        self.model, self.layers = model, layers
-        self.headless = name == "reward_trainer"
-        for module in model.modules():
-            if module is not backbone and callable(getattr(module, "get_output_embeddings", None)) \
-                    and any(child is backbone for child in module.children()):
-                self.handles.append(module.register_forward_pre_hook(self._note_call, with_kwargs = True))
-                self.owner = module
-                break
-        self.handles.append(backbone.register_forward_pre_hook(self._before, with_kwargs = True))
-        self.handles.append(backbone.register_forward_hook(self._after, always_call = True))
+            return None
+        self.model, self.layers, self.headless = model, layers, name == "reward_trainer"
+        return next((m for m in model.modules() if m is not backbone and callable(getattr(m, "get_output_embeddings", None))
+                     and any(child is backbone for child in m.children())), None), backbone
 
     def _note_call(self, module, args, kwargs):
         self.call = kwargs
 
     def _loss_rows(self, length):
         """(length the logits cover, whether they come in chunks) for this forward."""
-        owner = vars(getattr(self, "owner", None) or self.model)
+        owner = vars(self.owner if self.owner is not None else self.model)
         chunked = self.headless or self.call.get("fused_lm_head") is True or any(
             owner.get(key) is not None for key in ("_unsloth_cpu_logps_targets", "_unsloth_cpu_logps_rollout"))
         keep = self.call.get("logits_to_keep")

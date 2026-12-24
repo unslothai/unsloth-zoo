@@ -87,6 +87,30 @@ def test_nothing_is_recomputed_when_it_fits(tmp_path, monkeypatch, capsys, task)
     assert all(layer.gradient_checkpointing for layer in layers) and trainer.args.gradient_checkpointing
     hooks = [h for m in model.modules() for h in (*m._forward_pre_hooks.values(), *m._forward_hooks.values())]
     assert not any(type(getattr(hook, "__self__", None)).__name__ == "_checkpointing_by_batch" for hook in hooks)
+    assert "compute_loss" not in vars(trainer)
+
+
+@pytest.mark.parametrize("task", ["GRPO", "RLOO"])
+def test_generation_runs_without_the_hooks(tmp_path, monkeypatch, task):
+    """Hooks on the model made every generated token slower on some CPUs."""
+    _skip_legacy(task)
+    from unsloth_zoo.cpu import trainer as cpu_trainer
+    seen = []
+    original = cpu_trainer._checkpointing_by_batch._find
+
+    def find(self):
+        found = original(self)
+        generate = self.trainer.model.generate
+
+        def watched(*args, **kwargs):
+            seen.append([hook for m in found for hooks in (m._forward_pre_hooks, m._forward_hooks) for hook in hooks.values()
+                         if getattr(hook, "__self__", None) is self])
+            return generate(*args, **kwargs)
+        self.trainer.model.generate = watched
+        return found
+    monkeypatch.setattr(cpu_trainer._checkpointing_by_batch, "_find", find)
+    calls, _, _, _ = _train(tmp_path, monkeypatch, task)
+    assert seen and not any(seen) and calls[0] == 2
 
 
 @pytest.mark.parametrize("env", [None, "UNSLOTH_CPU_PARTIAL_GC"])
