@@ -1127,7 +1127,9 @@ def test_detokenizer_buffers_partial_characters_and_emits_once():
     for token in (1, 2, 3):
         state.append(tokenizer, token, -0.1)
     state.finish(tokenizer, "length")
-    assert state.result(tokenizer).text == "hi ok"
+    assert state.result(tokenizer).text == "hi ok" and state.result(tokenizer).stop_token_id is None
+    state.finish(tokenizer, "stop", 7)  # the id that stopped the row is reported, not appended
+    assert (state.result(tokenizer).stop_token_id, state.result(tokenizer).token_ids) == (7, [1, 2, 3])
 
 
 def test_detokenizer_never_re_emits_after_a_shortening_decode():

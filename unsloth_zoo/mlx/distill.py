@@ -449,6 +449,19 @@ def preflight_memory(batch_size, sequence_length, vocab_size, resident_bytes,
     )
 
 
+def gkd_stop_ids(tokenizer, model = None):
+    """Every id generation stops on, as TRL's GKD and GRPO stop on each of generation_config.eos_token_id."""
+    from .generate import _eos_stop_tokens
+
+    # generation_config's ids, which mlx-vlm merges into model.config and mlx-lm into the config kept as model._config;
+    # a tokenizer loaded on its own, or mlx-vlm's, holds one of them.
+    declared = getattr(getattr(model, "config", None), "eos_token_id", None)
+    if declared is None:
+        declared = (getattr(model, "_config", None) or {}).get("eos_token_id")
+    declared = () if declared is None else (declared,) if isinstance(declared, int) else declared
+    return tuple(sorted({int(tokenizer.eos_token_id), *(token for token, in _eos_stop_tokens(tokenizer)), *declared}))
+
+
 def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
     if not (0.0 <= gkd_beta <= 1.0):
         raise ValueError(

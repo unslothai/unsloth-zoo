@@ -33,6 +33,7 @@ import numpy as np
 from mlx.utils import tree_flatten
 
 from . import generate as generate_module
+from .distill import gkd_stop_ids
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
@@ -125,6 +126,7 @@ class _VLLMRollout:
     """A vLLM completion for cut_completion: vLLM keeps its stop token in token_ids, so only an EOS ends it untruncated."""
 
     finish_reason = None
+    whole = True  # ignore_eos and the caller's own stops may run past an EOS
 
     def __init__(self, completion):
         self.token_ids = list(completion.token_ids)
@@ -139,9 +141,11 @@ def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
     (``_set_kwargs``, else what differs from vLLM's defaults) except those GRPOConfig owns."""
     import inspect
 
+    eos_ids = [int(eos_id)] if isinstance(eos_id, (int, np.integer)) else [int(t) for t in eos_id]
+
     params = dict(
         temperature=sampling.temperature, top_p=sampling.top_p, top_k=sampling.top_k or -1,
-        min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty, stop_token_ids=[eos_id],
+        min_p=sampling.min_p or 0.0, repetition_penalty=sampling.repetition_penalty, stop_token_ids=eos_ids,
     )
     if vllm_sampling_params is not None:
         kind = type(vllm_sampling_params)
@@ -156,19 +160,24 @@ def vllm_rollout_params(sampling, eos_id, vllm_sampling_params=None):
             }
         params.update((name, value) for name, value in overrides.items()
                       if name in names and name not in _VLLM_CONFIG_OWNED)
+        if not params.get("ignore_eos"):  # stops beside the trainer's, as on CUDA Unsloth
+            own = params["stop_token_ids"] or ()
+            params["stop_token_ids"] = [*eos_ids, *(token for token in own if token not in eos_ids)]
     if params["top_p"] == 0:  # keeps only the most likely token (HF's min_tokens_to_keep=1); vLLM wants 0 < top_p <= 1
         params.update(top_p=1.0, top_k=1)
     return params
 
 
-def cut_completion(token_ids, finish_reason, *, eos_id, pad_id):
-    """TRL's completion runs through the first EOS and reports whether it was truncated; the generation engine leaves the stopping id out of token_ids."""
+def cut_completion(token_ids, finish_reason, *, eos_id, pad_id, stop_id=None, whole=False):
+    """TRL's completion runs through its first EOS (any of ``eos_id``) and reports whether it was truncated; the generation engine leaves the stopping id (``stop_id``, else the first EOS) out of token_ids."""
+    eos = () if eos_id is None else (int(eos_id),) if isinstance(eos_id, (int, np.integer)) else tuple(eos_id)
     ids = [int(token) for token in token_ids]
-    if finish_reason == "stop" and eos_id is not None:
-        ids.append(int(eos_id))
-    if eos_id is not None and eos_id in ids:
-        ids = ids[:ids.index(eos_id) + 1]
-    truncated = not ids or ids[-1] not in (eos_id, pad_id)
+    if finish_reason == "stop" and eos:
+        ids.append(int(eos[0] if stop_id is None else stop_id))
+    first = next((index for index, token in enumerate(ids) if token in eos), None)
+    if first is not None and not whole:
+        ids = ids[:first + 1]
+    truncated = not ids or ids[-1] not in (*eos, pad_id)
     return ids, truncated
 
 
@@ -926,7 +935,7 @@ class GRPOBatchPlan:
         num_generations, batch_size, steps_per_generation, num_iterations,
         sampling, score_temperature, scale_rewards, mask_truncated_completions,
         with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
-        processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
+        processor=None, model_config=None, model=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, sample_weighting=None, media_signatures=None, prefix_grouping=False,
         first_pass_slots=0,
     ):
@@ -962,6 +971,7 @@ class GRPOBatchPlan:
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
+        self.stop_ids = gkd_stop_ids(tokenizer, model)  # TRL GRPO stops on every generation_config EOS id
         pad_id = getattr(tokenizer, "pad_token_id", None)
         self.pad_id = self.eos_id if pad_id is None else int(pad_id)
         self._anchor = 0
@@ -1324,7 +1334,7 @@ class GRPOBatchPlan:
         native = engine is self._model and isinstance(self._model, nn.Module)
         share = rows >= len(requests) and not (native and _length_dependent_ropes(self._model))
         defaults = GenerationDefaults(
-            max_tokens=self.sampling.max_tokens, stop_token_ids=(self.eos_id,),
+            max_tokens=self.sampling.max_tokens, stop_token_ids=self.stop_ids,
             logits_warp=_rollout_sampling(self.sampling, (), self.rollout_old)[1], batched_draws=True,
             logprob_arrays=self.rollout_old,
             token_ids_only=True,  # completions are decoded once, after the cut
@@ -1366,7 +1376,8 @@ class GRPOBatchPlan:
 
     def _finish_generation(self, visit, prompts, read, encoded, results):
         cut = [
-            cut_completion(result.token_ids, result.finish_reason, eos_id=self.eos_id, pad_id=self.pad_id)
+            cut_completion(result.token_ids, result.finish_reason, eos_id=self.stop_ids, pad_id=self.pad_id,
+                           stop_id=getattr(result, "stop_token_id", None), whole=getattr(result, "whole", False))
             for result in results
         ]
         completion_ids = [ids for ids, _ in cut]
@@ -1697,7 +1708,7 @@ def create_grpo_batch_plan(
     dataset, tokenizer, *, num_generations, batch_size, steps_per_generation,
     num_iterations, grad_accum, sampling, max_seq_length, score_temperature=None, scale_rewards="group",
     mask_truncated_completions=False, with_reference=False, max_prompt_length=None,
-    shuffle=True, seed=None, num_batches=None, num_epochs=None, processor=None, model_config=None,
+    shuffle=True, seed=None, num_batches=None, num_epochs=None, processor=None, model_config=None, model=None,
     group_by_length=False, skip_zero_advantage=False, sample_weighting=None, prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False,
@@ -1760,7 +1771,7 @@ def create_grpo_batch_plan(
         mask_truncated_completions=mask_truncated_completions,
         with_old_logps=with_old_logps, with_reference=with_reference,
         max_seq_length=max_seq_length, seed=_normalize_seed(seed),
-        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
+        processor=processor, model_config=model_config, model=model, vision=vision, rollout_old=rollout_old,
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
@@ -1771,7 +1782,7 @@ def create_grpo_batch_plan(
 def create_grpo_eval_plan(
     dataset, tokenizer, *, num_generations, batch_size, sampling, max_seq_length,
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
-    with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
+    with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, model=None, sample_weighting=None,
 ):
     """TRL's eval RepeatSampler order, one generation per batch_size completions (last batch may be short), on its own
     seed stream without advancing num_input_tokens_seen; sample_weighting is training's, so eval_loss scores it."""
@@ -1793,7 +1804,7 @@ def create_grpo_eval_plan(
         scale_rewards=scale_rewards, mask_truncated_completions=mask_truncated_completions,
         with_old_logps=False, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
-        processor=processor, model_config=model_config, vision=vision,
+        processor=processor, model_config=model_config, model=model, vision=vision,
     )
 
 _GENERATION_KWARGS = (
