@@ -18,8 +18,8 @@
 
 A decoded token multiplies a few rows (one per sequence) with every frozen weight. torch.mm packs or reorders the whole
 weight for each such call; oneDNN's inner product can keep the weight in its own layout and only read it. On the 84
-projections of 12 Qwen3-0.6B layers, 4 rows ran 1.6 to 1.7 times faster in bf16 (EPYC 9V74 and 9V45) with bit-equal
-results, and 2.6 to 3.8 times faster in fp32 (EPYC 7763, 9V74, 9V45). One row gains nothing, so one-sequence rollouts
+projections of 12 Qwen3-0.6B layers, 4 rows ran 1.5 to 1.7 times faster in bf16 (EPYC 9V74 and 9V45, Neoverse N2) with
+bit-equal results, and 2.6 to 3.8 times faster in fp32 (EPYC 7763, 9V74, 9V45). One row gains nothing, so one-sequence rollouts
 keep the stock path.
 
 Packs are bf16 where the CPU multiplies bf16 itself and fp32 elsewhere (there fp16_decode, 2 bytes per weight, comes
@@ -59,11 +59,21 @@ def _multiply(x, packed, bias):
     return torch.ops.mkldnn._linear_pointwise(x, packed, bias, "none", [], "")
 
 
+def _amx():
+    try:
+        return torch.cpu._is_amx_tile_supported()
+    except Exception:  # torch < 2.6
+        from .runtime import cpu_flags
+        return "amx_tile" in cpu_flags()
+
+
 @functools.cache
 def _available(dtype):
     """Whether this torch build and CPU run oneDNN's packed inner product and it agrees with F.linear."""
     if platform.system() == "Darwin" or not torch.backends.mkldnn.is_available():
         return False  # macOS multiplies through Accelerate, not measured against oneDNN
+    if dtype == torch.bfloat16 and _amx():
+        return False  # 5 to 8% of a GRPO step on a Xeon 6973P-C, not worth a second copy of the weights
     try:
         generator = torch.Generator().manual_seed(0)
         weight = torch.randn(48, 40, generator = generator).to(dtype)
