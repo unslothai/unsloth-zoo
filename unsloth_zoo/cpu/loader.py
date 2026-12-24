@@ -42,7 +42,7 @@ from .runtime import (
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
-from ..quantization_skip_names import (
+from unsloth_zoo.quantization_skip_names import (
     patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
 )
 from .ops import (
