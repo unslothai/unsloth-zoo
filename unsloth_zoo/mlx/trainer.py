@@ -1165,7 +1165,7 @@ def _resolve_mlx_grad_clipping(args):
     return 0.0, 0.0, 1.0, "leaf_norm"
 
 
-_CACHE_SHARE = 0.1  # of RAM: freed buffers a run may always keep
+_CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image steps took 4% longer on an M1
 
 
 class _Float16LossScaler:
@@ -1609,7 +1609,7 @@ class MLXTrainingConfig:
     dataset_order: str = "default"  # "default", "sequential", or "torch_randperm"
     preserve_dataset_order: bool = False  # Match Unsloth CUDA SequentialSampler order
     memory_limit_gb: float | None = None  # None = auto Metal guard (~85% of recommended working set); <= 0 disables
-    cache_limit_gb: float | None = None  # Freed Metal buffers to keep; None = what a step needs, at least 10% of RAM; <= 0 = MLX's own
+    cache_limit_gb: float | None = None  # Freed Metal buffers to keep; None = what a step needs, at least 20% of RAM; <= 0 = MLX's own
     wired_limit_gb: float | None = None  # None = min(recommended working set, memory limit); <= 0 disables
     disable_memory_limits: bool = False
     cast_norm_output_to_input_dtype: bool = True  # fp32 norm storage/math, bf16/fp16 downstream activations

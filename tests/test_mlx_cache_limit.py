@@ -28,7 +28,7 @@ GB = 10**9
 
 @pytest.fixture
 def machine(monkeypatch):
-    state = types.SimpleNamespace(cache=int(5.5 * GB), active=GB, peak=2 * GB)
+    state = types.SimpleNamespace(cache=int(5.5 * GB), active=GB, peak=3 * GB)
 
     def set_cache_limit(limit):
         before, state.cache = state.cache, limit
@@ -56,21 +56,21 @@ def test_the_cache_follows_the_step_and_is_restored(machine):
     trainer = _trainer()
     assert machine.cache == int(5.5 * GB)  # nothing is known before the first step
     trainer._limit_buffer_cache()
-    assert machine.cache == GB  # what the step added
-    machine.peak = 3 * GB
+    assert machine.cache == 2 * GB  # what the step added
+    machine.peak = 4 * GB
     trainer._limit_buffer_cache()
-    assert machine.cache == 2 * GB
+    assert machine.cache == 3 * GB
     machine.active = 2 * GB
     trainer._limit_buffer_cache()
-    assert machine.cache == 2 * GB  # never lower again: a longer batch may come back
+    assert machine.cache == 3 * GB  # never lower again: a longer batch may come back
     trainer._restore_memory_limits()
     assert machine.cache == int(5.5 * GB)
 
 
-def test_small_steps_keep_a_tenth_of_the_ram(machine):
+def test_small_steps_keep_a_fifth_of_the_ram(machine):
     machine.peak = machine.active + 1000
     _trainer()._limit_buffer_cache()
-    assert machine.cache == int(0.8 * GB)
+    assert machine.cache == int(1.6 * GB)
 
 
 @pytest.mark.parametrize("args, kept", [
