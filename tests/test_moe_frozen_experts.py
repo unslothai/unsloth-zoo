@@ -467,3 +467,12 @@ def test_a_layer_compiled_before_any_eager_call_follows_the_platform(switch, ran
         env["UNSLOTH_MOE_FROZEN_EXPERTS_OP"] = switch
     done = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 300)
     assert done.stdout.strip().endswith(f"ran {ran}"), done.stdout + done.stderr[-2000:]
+
+
+def test_freed_blocks_go_back_to_the_system(monkeypatch):
+    from unsloth_zoo import gradient_checkpointing as gc, saved_attention
+    calls = []
+    monkeypatch.setattr(saved_attention, "release_saved_attention_host_pool", lambda: calls.append("pool"))
+    monkeypatch.setattr(gc, "_empty_host_cache", lambda: calls.append("torch's cache"))
+    KO._free_pool()
+    assert calls == ["pool", "torch's cache"]

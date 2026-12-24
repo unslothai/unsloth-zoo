@@ -759,6 +759,7 @@ def _creditable_host_storages(swapped, layers, owner):
     else:
         everything = (q for layer in layers for q in itertools.chain(layer.parameters(), layer.buffers()))
     for q in everything:
+        q = _held(q)
         if q.device.type == "cpu" and id(q) not in swapped_ids:
             ptr = q.data.untyped_storage().data_ptr()
             if ptr in users:
@@ -941,13 +942,26 @@ def _place_buffers(layer, device):
                 module._buffers[name] = _moved(b, device)
 
 
+def _held(p):
+    """The tensor that owns p's bytes on this rank: the local shard of a DTensor (tensor parallel), else p itself."""
+    local = getattr(p, "_local_tensor", None)
+    return p if local is None else local
+
+
+def _as_held(p, value):
+    """`value`, a host copy of _held(p), as the kind of tensor p is: a DTensor's shard goes back into a DTensor."""
+    if _held(p) is p:
+        return value
+    return type(p)(value, p._spec, requires_grad = False)
+
+
 def _swappable(module):
     kept = {id(p) for m in module.modules() if getattr(m, "_unsloth_host_kept", False) for p in m.parameters()}
     out = []
     for name, p in module.named_parameters(recurse = True):
         if p.requires_grad or "lora_" in name or id(p) in kept:
             continue
-        out.append((name, p))
+        out.append((name, _held(p)))
     return out
 
 
@@ -1022,8 +1036,8 @@ class _Block:
             self.params.append(p)
             self.devices.append(device if p.data.device.type in ("cpu", "meta") else p.data.device)
         self.index = index
-        self.where = [(m, name, index[id(p)]) for m in layer.modules() for name, p in m._parameters.items()
-                      if p is not None and id(p) in index]
+        self.where = [(m, name, index[id(_held(p))]) for m in layer.modules() for name, p in m._parameters.items()
+                      if p is not None and id(_held(p)) in index]
         refs = [_disk().disk_ref(p) if getattr(p, "_unsloth_disk", None) is not None else None for p in self.params]
         # Small 1-D weights (norms, biases) go last, in every block alike so identical layers share one slot
         # signature: a layer spilled at load kept them in RAM (refs None), and they fill the tail its spill reserved.
@@ -1648,7 +1662,7 @@ def offload_active():
 
 
 def _swapped_blocks_of(params):
-    ids = {id(p) for p in params}
+    ids = {id(_held(p)) for p in params}
     if not ids:
         return []
     return [(sw, b) for sw in list(_LIVE_SWAPS) for b in list(sw.blocks) if any(id(p) in ids for p in b.params)]
@@ -2080,7 +2094,7 @@ class BlockSwap:
         self.layer_device = next(iter(homes)) if len(homes) == 1 else None
         for layer, b in zip(swapped, self.blocks):
             for name, p in layer.named_parameters():
-                if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(p) in shared):
+                if (p.device.type == "cpu") and (p.requires_grad or "lora_" in name or id(_held(p)) in shared):
                     p.data = p.data.to(self.device)
             # The block's home, not self.device: _move sends a block on another card its inputs there.
             _place_buffers(layer, torch.device(b.home) if b.home is not None else self.device)
@@ -3161,16 +3175,17 @@ class BlockSwap:
         if not where:
             return
         for module, name, k in where:
-            cur = module._parameters.get(name)
+            whole = module._parameters.get(name)
             old = b.params[k]
+            cur = whole if whole is None or whole is old else _held(whole)
             if cur is None or cur is old:
                 continue
             shape, dt = torch.Size(b.sig[k][0]), b.sig[k][1]
             li = self.indices[self.blocks.index(b)] if b in self.blocks else "?"
-            if cur.requires_grad or cur.shape != shape or cur.dtype != dt or cur.device.type == "meta":
+            if whole.requires_grad or cur.shape != shape or cur.dtype != dt or cur.device.type == "meta":
                 raise ValueError(
                     f"Unsloth: offload_layers swaps {name} of layer {li} to host memory, but it was replaced "
-                    f"by a {'trainable ' if cur.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
+                    f"by a {'trainable ' if whole.requires_grad else ''}{tuple(cur.shape)} {cur.dtype} weight on "
                     f"{cur.device} (was {tuple(shape)} {dt}). Replace swapped weights only in place, with the same "
                     "shape and dtype, or turn offload_layers off for this model.")
             # A raw layer on its card (promote_host_to_vram) takes the value like a host RAM one; a reversible disk
@@ -3198,8 +3213,8 @@ class BlockSwap:
                 elif not b.resident:
                     cur.data = b.empties[k]
             for m, n, j in where:
-                if j == k and m._parameters.get(n) is old:
-                    m._parameters[n] = cur
+                if j == k and _held(m._parameters.get(n)) is old:
+                    m._parameters[n] = whole
             del b.index[id(old)]
             b.index[id(cur)] = k
             b.params[k] = cur
@@ -3674,7 +3689,7 @@ class BlockSwap:
     def _hook_state(self, i, layer):
         self.handles.append(layer._register_state_dict_hook(self._state_dict(i)))
         for m in layer.modules():
-            if any(p is not None and id(p) in self.blocks[i].index for p in m._parameters.values()):
+            if any(p is not None and id(_held(p)) in self.blocks[i].index for p in m._parameters.values()):
                 self.handles.append(m._register_load_state_dict_pre_hook(self._load_state_dict(i), with_module = True))
 
     def _state_dict(self, i):
@@ -3692,7 +3707,7 @@ class BlockSwap:
             def host_value(p, idx, packed):
                 nonlocal host
                 if use_placeholders and deferred is not None:
-                    stand_in = torch.empty(b.sig[idx][0], dtype = p.dtype, device = "meta")
+                    stand_in = torch.empty(b.sig[idx][0] if _held(p) is p else p.shape, dtype = p.dtype, device = "meta")
                     deferred[id(stand_in)] = (stand_in, b, p, packed)
                     return stand_in
                 if use_placeholders:
@@ -3703,20 +3718,20 @@ class BlockSwap:
                     if host is None:
                         host = b.host_views()
                     if not packed:
-                        return _own_storage(host[idx])
+                        return _as_held(p, _own_storage(host[idx]))
                     value = own.get(idx)
                     if value is None:
-                        value = own[idx] = _packed_value(p, _own_storage(host[idx]))
+                        value = own[idx] = _as_held(p, _packed_value(_held(p), _own_storage(host[idx])))
                     return value
 
             for name, p in module.named_parameters(remove_duplicate = False):
-                idx = b.index.get(id(p))
+                idx = b.index.get(id(_held(p)))
                 if idx is None:
                     continue
                 if prefix + name in state_dict:
                     state_dict[prefix + name] = host_value(p, idx, True)
                 else:
-                    renamed.append((p.data, p, idx))
+                    renamed.append((_held(p).data, p, idx))
             if not renamed:
                 return
             # A child's own state_dict hook ran first and saved p's data under another key (DeepSeek-V4.1's packed
@@ -3725,7 +3740,7 @@ class BlockSwap:
                 if not key.startswith(prefix) or not isinstance(v, torch.Tensor) or v.is_meta:
                     continue
                 for data, p, idx in renamed:
-                    if v.is_set_to(data):
+                    if _held(v).is_set_to(data):
                         state_dict[key] = host_value(p, idx, type(v) is type(p))
                         break
         return hook
@@ -3736,8 +3751,8 @@ class BlockSwap:
             if i >= len(self.blocks):
                 return
             b = self.blocks[i]
-            found = [(prefix + name, p, b.index[id(p)]) for name, p in module._parameters.items()
-                     if p is not None and id(p) in b.index and prefix + name in state_dict]
+            found = [(prefix + name, p, b.index[id(_held(p))]) for name, p in module._parameters.items()
+                     if p is not None and id(_held(p)) in b.index and prefix + name in state_dict]
             if not found:
                 return
             host = b.host if (b.disk is None and not b.compressed() and len(b.host) == len(b.params)) else None
@@ -3746,13 +3761,23 @@ class BlockSwap:
                 value = state_dict[key]
                 if not isinstance(value, torch.Tensor):
                     continue
+                whole, p = p, _held(p)
                 shape = torch.Size(b.sig[idx][0])
+                if p is not whole and _held(value) is not value:
+                    if value.shape != whole.shape:
+                        error_msgs.append(f"size mismatch for {key}: copying a param with shape {value.shape} from "
+                                          f"checkpoint, the shape in current model is {whole.shape}.")
+                        state_dict[key] = whole
+                        continue
+                    if value.placements != whole.placements:
+                        value = value.redistribute(placements = whole.placements)
+                value = _held(value)
                 # A packed stack's scales live on p, not in the host copy: checked here, set once the bytes are.
                 bad, companions = _companion_load(p, value, key) if value.shape == shape else (None, None)
                 if bad is not None:
                     # `p` so torch's own copy_ (laxer on scale dtype) cannot write a resident stack.
                     error_msgs.append(bad)
-                    state_dict[key] = p
+                    state_dict[key] = whole
                     continue
                 errors = len(error_msgs)
                 if value.shape != shape:
@@ -3781,7 +3806,7 @@ class BlockSwap:
                                            ", or set UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep host RAM layers raw") + ".")
                 if companions is not None and len(error_msgs) == errors:
                     companions()
-                state_dict[key] = p
+                state_dict[key] = whole
         return hook
 
     @_opaque
