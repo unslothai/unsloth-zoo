@@ -657,6 +657,15 @@ def has_data_dependent_call(source):
     )
 
 
+def splits_tokens_by_expert(cls):
+    """Reads the whole class: JetMoeMoA routes in helper methods."""
+    try:
+        source = inspect.getsource(cls)
+    except (OSError, TypeError):
+        return False
+    return "self.router(" in source and "expert_size" in source
+
+
 def loops_over_checkpointed_layers(modeling_file, init, forward):
     """A forward looping over `GradientCheckpointingLayer`s (Wav2Vec2FeatureEncoder's conv
     layers) graph breaks once per layer under gradient checkpointing: Dynamo skips the
@@ -3274,6 +3283,36 @@ def _def_parameter_names(source, variadic = False):
 pass
 
 
+def constant_topk_counts(source):
+    """Wrap self-rooted topk counts in len(range(...)) so Dynamo traces them as a guarded constant, not a symbolic size (108 s vs 1 s to compile)."""
+    if ".topk(" not in source or os.environ.get("UNSLOTH_CONSTANT_TOPK", "1").strip() == "0":
+        return source
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    spans = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "topk"):
+            continue
+        on_torch = isinstance(node.func.value, ast.Name) and node.func.value.id == "torch"
+        counts = [keyword.value for keyword in node.keywords if keyword.arg == "k"] or node.args[on_torch:][:1]
+        for count in counts:
+            root = count
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if root is not count and isinstance(root, ast.Name) and root.id == "self":
+                spans.append((count.lineno, count.col_offset, count.end_lineno, count.end_col_offset))
+    lines = source.encode("utf-8").split(b"\n")   # ast counts bytes
+    for first, start, last, end in sorted(spans, reverse = True):
+        if first != last:
+            continue
+        line = lines[first - 1]
+        lines[first - 1] = line[:start] + b"len(range(" + line[start:end] + b"))" + line[end:]
+    return b"\n".join(lines).decode("utf-8")
+pass
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -3635,6 +3674,9 @@ def create_standalone_class(
     if "_unsloth_gemma4_ple_cast_input(" in source and \
         "def _unsloth_gemma4_ple_cast_input" not in source:
         source += _GEMMA4_PLE_CAST_HELPER
+    if not disable:
+        # Whole text: DeepSeek routers call topk in a method that forward calls.
+        source = constant_topk_counts(source)
     return source
 
 
@@ -7622,6 +7664,12 @@ def unsloth_compile_transformers(
         elif "torch.where(" in source and ".index_add" in source:
             print(
                 f"Unsloth: Will not compile {module} since data-dependent routing is done."
+            )
+            bad_torch_modules.add(module)
+        elif splits_tokens_by_expert(getattr(modeling_file, module, None)):
+            # Compiling it makes torch recompile the experts' forward for every new set of experts with 0 or 1 token.
+            print(
+                f"Unsloth: Will not compile {module} since it splits tokens by per-expert counts."
             )
             bad_torch_modules.add(module)
         pass

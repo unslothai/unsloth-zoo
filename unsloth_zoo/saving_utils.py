@@ -32,6 +32,7 @@ from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
 from .expert_stacks import stack_per_expert_weights
+from .saved_names import names_transformers_cannot_read
 from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
 from collections import defaultdict
 
@@ -3255,6 +3256,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                 else:
                     # Per-expert Linear expert LoRA (gpt-oss bnb-4bit): the fused-name
                     # lookup above misses it, so fold each delta into its slice of W.
+                    if output_dtype is torch.float32: W = W.to(output_dtype)  # each merged slice is stored in the dtype of W
                     _folded = _fold_perexpert_lora_into_fused(W, base_name, converted_lora_weights)
                     count += _folded
                     if UNSLOTH_ENABLE_LOGGING:
@@ -3543,7 +3545,7 @@ def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = No
     return scale if scale is not None and scale.numel() == 1 else None
 pass
 
-def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size = None, extra_scale_lookup = None):
+def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size = None, extra_scale_lookup = None, output_dtype = None):
     """Dequantize one FP8 weight; return (W_real, [scale_keys to drop]).
 
     Raises if FP8 with no usable scale (never silent). Handles every dense scale layout
@@ -3585,6 +3587,8 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
             "weight_scale_inv; cannot dequantize to 16bit. The merged model would be "
             "corrupted. Please file a bug at https://github.com/unslothai/unsloth/issues."
         )
+    if output_dtype is torch.float32 and scale_inv.dtype in (torch.bfloat16, torch.float16):
+        scale_inv = scale_inv.to(torch.float32)  # the product is rounded to the dtype of the scale
     # Drop every companion scale for this weight (input_scale too on static FP8).
     scale_keys = [base + s for s in _FP8_SCALE_SUFFIXES if base + s in header_metadata]
     if base + ".scale" in scale_keys and not _dot_scale_is_companion(base, lambda k: k in header_metadata or (
@@ -3940,7 +3944,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                 was_fp8 = True
             else:
                 was_fp8 = key in llm_int8_keys or header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES
-                W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale)
+                W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale, output_dtype = output_dtype)
             merged = False
 
             lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
@@ -5351,6 +5355,8 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
             values = 2 * numel
         elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
             values = (32 // int_pack_bits) * numel
+        elif output_element_size > 2 and dtype in ("BF16", "F16"):
+            values = numel  # a float32 export widens these too
         else:
             values = 0
         total += max(stored, values * output_element_size)
@@ -5611,7 +5617,7 @@ def _export_index_atomically(source_path, destination, payload, mode_from = None
 pass
 
 
-# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded to 16-bit, other packed formats refuse.
+# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded, other packed formats refuse.
 
 def _find_quantization_config(config):
     if not isinstance(config, dict):
@@ -5923,6 +5929,8 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
                 elif name in keys:
                     state[companion] = f.get_tensor(name)
             state["weight_shape"] = torch.tensor(plan["logical"][base])
+            if dtype is torch.float32:
+                state["weight_scale"] = state["weight_scale"].to(dtype)  # the decode is rounded to the dtype of the scale
             state = {k: v.to(device) for k, v in state.items()}
             weight = _decompress_int_packed(state, bases[base])
             tensors[base + ".weight"] = weight.to(dtype).cpu().contiguous()
@@ -6340,6 +6348,29 @@ def _merge_source_name(model_name, save_method):
 pass
 
 
+_PACKED_QUANT_METHODS = frozenset((
+    "gptq", "awq", "aqlm", "vptq", "hqq", "eetq", "higgs", "spqr", "quanto", "quark", "sinq", "fouroversix", "fp-quant",
+    "metal", "gemma", "auto-round", "torchao", "bitnet",
+))
+_PEFT_MERGES_LOADED = frozenset(("hqq", "torchao", "bitnet"))
+
+
+def _refuse_packed_quant_base(quant, model_name, save_method):
+    quant = quant if isinstance(quant, dict) else getattr(quant, "__dict__", {})
+    method = quant.get("quant_method")
+    method = str(getattr(method, "value", method)).lower().replace("_", "-").removeprefix("intel/")
+    if method not in _PACKED_QUANT_METHODS or (method in _PEFT_MERGES_LOADED and save_method in _MERGES_FROM_LOADED_WEIGHTS):
+        return
+    if method == "bitnet" and quant.get("quantization_mode") == "online":
+        return  # 16-bit weights, ternarized at run time
+    raise RuntimeError(
+        f"Unsloth: `{model_name}` is a checkpoint packed with {method.upper()}, and a LoRA cannot be merged into its packed weights "
+        f"(save_method = \"{save_method}\"). Nothing was written. Save the adapter with `model.save_pretrained(...)`: it "
+        "loads again on top of the same model. For a merged or GGUF export, train from the 16-bit model."
+    )
+pass
+
+
 @torch.inference_mode
 def merge_and_overwrite_lora(
     get_model_name,
@@ -6389,6 +6420,8 @@ def merge_and_overwrite_lora(
     config = model.config
 
     without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
+    if save_method in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel):
+        _refuse_packed_quant_base(getattr(config, "quantization_config", None), getattr(config, "_name_or_path", ""), save_method)
 
     for loop_iteration in range(2):
         if not isinstance(model, PeftModel) and not without_adapter:
@@ -6614,6 +6647,12 @@ def merge_and_overwrite_lora(
              raise RuntimeError(f"No '.safetensors' files found for the base model: {model_name}")
         assert(max_size_in_bytes != 0 and total_size_in_bytes != 0)
 
+        # Before prepare_saving, which creates the folder or the Hub repository.
+        _config_commit = None if is_local_path else _hub_revision
+        if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
+            _source_config = _source_config_dict(model_name, token, _config_commit)
+            _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
+
         (
             username, repo_id, hf_api, token,
             output_dtype, element_size,
@@ -6688,12 +6727,6 @@ def merge_and_overwrite_lora(
         # The FP8 rewrite decodes NVFP4 and the FP8 layers beside it, also when only text_config names the format.
         _ct_nvfp4_dequant = True
         base_model_is_quantized, quant_type = True, "fp8"
-    if upcast_to_float32 and (base_model_is_quantized or _ct_packed_format is not None):
-        raise RuntimeError(
-            f"Unsloth: a float32 merged export needs a 16-bit base checkpoint, but `{model_name}` "
-            f"is stored quantized ({quant_type or _ct_packed_format}). Nothing was merged. Use "
-            f"`output_dtype = None` for the default 16-bit merge."
-        )
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
@@ -7442,6 +7475,20 @@ def merge_and_overwrite_lora(
         for filename, _stacked_keys in stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model).items():
             weight_map = {key: name for key, name in weight_map.items() if name != filename}
             weight_map.update(dict.fromkeys(_stacked_keys, filename))
+    _written_files = [os.path.join(save_directory, f) for f in final_safetensors_list]
+    if save_method == "merged_16bit" and all(os.path.exists(f) for f in _written_files):
+        _written_names = set()
+        for _file in _written_files:
+            with safe_open(_file, framework = "pt", device = "cpu") as f:
+                _written_names.update(f.keys())
+        _random, _unread = names_transformers_cannot_read(_written_names, _merge_base_model)
+        if _random:
+            raise RuntimeError(
+                f"Unsloth: do not use the merged model in `{save_directory}`. Transformers would load {len(_random)} of its "
+                f"weights as random numbers, for example {_random[0]}, because the files name them differently, for example "
+                f"{_unread[0]}. Save the LoRA adapter with `save_pretrained` instead, it is not affected. Please report this at "
+                "https://github.com/unslothai/unsloth/issues."
+            )
     if _fp8_post_cleanup:
         if regenerate_index:
             for filename in final_safetensors_list:

@@ -224,15 +224,30 @@ def test_it_keeps_the_set_that_makes_steps_fastest(host, monkeypatch, both_ms, o
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
     layers, x = _model(2)
     now, sets = [0.0], []
-    for _ in range(14):
+    for _ in range(17):
         KO.step_begin(1000, clock = lambda: now[0])
         before = dict(KO.KEPT_OUTPUT_STATS)
         _run(layers, x)
         sets.append(tuple(k for k in KO._KINDS if KO.KEPT_OUTPUT_STATS["taken_" + k] > before.get("taken_" + k, 0)))
         now[0] += {0: 10, 1: one_ms, 2: both_ms}[len(sets[-1])] / 1000
-    assert sets[:7] == [()] * 4 + [("experts", "expert_gate_up")] * 3
-    assert sets[7:10] == [("experts",)] * 3
-    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[11:]) == {kinds or ()}
+    assert sets[:9] == [()] * 5 + [("experts", "expert_gate_up")] * 4
+    assert sets[9:13] == [("experts",)] * 4
+    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[14:]) == {kinds or ()}
+
+
+@pytest.mark.parametrize("gain, phase", [(0.0, "off"), (0.3, "on")])
+def test_steps_that_vary_by_themselves_must_gain_more_than_that(host, monkeypatch, gain, phase):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    layers, x = _model(2)
+    # Two quick steps right after two slow ones looked like a gain of 23%.
+    times = [370, 340, 370, 350, 360, 270, 275, 365, 340, 350, 330] + [370, 270, 275, 370, 340, 360, 350, 330, 345] * 3
+    now = [0.0]
+    for ms in times:
+        KO.step_begin(1000, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
+    assert KO._STATE.phase == phase
 
 
 def test_little_vram_turns_it_off(host):
@@ -410,7 +425,7 @@ def test_without_room_nothing_is_timed(host, monkeypatch):
     host.ram = 0
     layers, x = _model(2)
     now = [0.0]
-    for _ in range(6):
+    for _ in range(7):
         KO.step_begin(1000, clock = lambda: now[0])
         _run(layers, x)
         now[0] += 1

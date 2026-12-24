@@ -271,6 +271,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     from unsloth_zoo.temporary_patches.common import allow_inductor_pool_aliasing
     allow_inductor_pool_aliasing()
     use_one_triton_cache_dir()
+    from unsloth_zoo.faster_tracing import patch_faster_tracing
+    patch_faster_tracing()
 
     if debug:
         DEBUGGING = " with debugging"

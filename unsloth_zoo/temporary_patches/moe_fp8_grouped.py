@@ -54,6 +54,7 @@ except Exception:  # pragma: no cover
 # calls that fell back to dequantize + grouped GEMM, launches with the expert LoRA folded in.
 FP8_FUSED_STATS = {"fwd": 0, "dx": 0, "kept": 0, "fallback": 0, "lora_fold": 0}
 FAILED_SHAPES = {}
+FP8_ROW_SCALES = True  # read by unsloth's loader: stacks with block (1, K) run here
 
 _FP8_DTYPE = getattr(torch, "float8_e4m3fn", None)
 
@@ -220,6 +221,21 @@ def _logical(w, s, transpose_b):
     return (w.shape[2], w.shape[1], (w.stride(0), w.stride(1), w.stride(2)), (s.stride(0), s.stride(1), s.stride(2)))
 
 
+def _row_scales_to_input(x, w, s, counts, transpose_b, block):
+    """One scale per K index would force a K tile of 1: scale x by s / top per expert, in bf16 (fp16 would underflow).
+    top is the power of two at or below max(s): the kernel's bf16 tile then holds codes * top without rounding them."""
+    E, R, C = w.shape
+    K, per_k, per_n = (C, s.shape[2], s.shape[1]) if transpose_b else (R, s.shape[1], s.shape[2])
+    if per_k != K or per_n != 1:
+        return x, s, block
+    rows = s.reshape(E, K).to(torch.float32)
+    top = rows.amax(1, keepdim = True).clamp(min = torch.finfo(torch.float32).tiny)
+    top = (top.view(torch.int32) & 0x7F800000).view(torch.float32)
+    expert = torch.repeat_interleave(counts, output_size = x.shape[0])
+    x = (x * (rows / top)[expert]).to(torch.bfloat16)
+    return x, top[:, :, None].expand(E, -(-R // 128), -(-C // 128)).contiguous(), (128, 128)
+
+
 def _launch(x, w, s, counts, out, transpose_b, block, launcher, lora_in = None, lora_w = None, scale = 1.0):
     """out = x @ W[e]^T (transpose_b) or x @ W[e] (+ scale * lora_in @ lora_w[e]), rows sorted by expert;
     w (E, R, C) e4m3, s (E, R / br, C / bc) fp32, lora_in (M, r), lora_w logical (E, r, N), any strides."""
@@ -302,6 +318,10 @@ def _failure_key(x, w, s, transpose_b, block, lora_in):
     )
 
 
+def _on_cuda(x):
+    return x.is_cuda
+
+
 def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0):
     x = x.contiguous()
     if lora_in is not None:
@@ -309,13 +329,17 @@ def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w =
     out = x.new_empty((x.shape[0], _out_cols(w, transpose_b)))
     if x.shape[0] == 0:
         return out
-    key = _failure_key(x, w, s, transpose_b, block, lora_in)
+    if not _on_cuda(x):
+        FP8_FUSED_STATS["fallback"] += 1
+        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
+    kx, ks, kblock = _row_scales_to_input(x, w, s, counts, transpose_b, block)
+    key = _failure_key(kx, w, ks, transpose_b, kblock, lora_in)
     if key in FAILED_SHAPES:
         FP8_FUSED_STATS["fallback"] += 1
         return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
     try:
         with torch.cuda.device(x.device):
-            _launch(x, w, s, counts, out, transpose_b, block, lambda kernel: kernel, lora_in, lora_w, scale)
+            _launch(kx, w, ks, counts, out, transpose_b, kblock, lambda kernel: kernel, lora_in, lora_w, scale)
     except Exception as exc:
         if isinstance(exc, _passthrough_errors()):
             raise
@@ -340,9 +364,9 @@ if triton is not None:
             x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, counts: torch.Tensor,
             transpose_b: bool, block_r: int, block_c: int,
         ) -> torch.Tensor:
-            x = x.contiguous()
             out = torch.empty((x.shape[0], _out_cols(w, transpose_b)), dtype = x.dtype, device = x.device)
-            return _launch(x, w, s, counts, out, transpose_b, (block_r, block_c), _wrap_triton)
+            x, s, block = _row_scales_to_input(x.contiguous(), w, s, counts, transpose_b, (block_r, block_c))
+            return _launch(x, w, s, counts, out, transpose_b, block, _wrap_triton)
 
         def _op_setup(ctx, inputs, output):
             _, w, s, counts, transpose_b, block_r, block_c = inputs
@@ -385,7 +409,7 @@ class _Fp8BlockGroupedMM(torch.autograd.Function):
 def fp8_block_grouped_mm(x, w, s, counts, transpose_b = True, block = (128, 128)):
     """``x @ W[e]^T`` (``transpose_b``) or ``x @ W[e]`` for a frozen block-FP8 stack ``w`` (E, R, C) e4m3 with fp32
     scales ``s`` (E, ceil(R / block[0]), ceil(C / block[1])); rows of ``x`` sorted by expert, ``counts`` int32 (E,)."""
-    if torch.compiler.is_compiling() and _OP is not None:
+    if torch.compiler.is_compiling() and _OP is not None and x.is_cuda:
         return _OP(x, w, s, counts, bool(transpose_b), int(block[0]), int(block[1]))
     if torch.is_grad_enabled() and x.requires_grad:
         return _Fp8BlockGroupedMM.apply(x, w, s, counts, bool(transpose_b), tuple(block))

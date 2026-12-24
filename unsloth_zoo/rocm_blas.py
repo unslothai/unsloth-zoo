@@ -17,9 +17,11 @@
 """ROCm RDNA GEMM backend choice (rocBLAS vs hipBLASLt).
 
 UNSLOTH_ROCM_PREFER_ROCBLAS: ``1`` rocBLAS, ``0`` hipBLASLt, unset = rocBLAS at import, then hipBLASLt for training
-only where measured faster (gfx1151, Linux, HIP >= 7.13, 16-bit LoRA; not full finetuning, ROCm 7.12 or Windows).
+only where measured faster (gfx1151, Linux, HIP >= 7.13, LoRA on 16-bit or quantized models; not full finetuning,
+ROCm 7.12 or Windows). generate() of a quantized model runs on rocBLAS again, it is slower on hipBLASLt.
 A TORCH_BLAS_PREFER_HIPBLASLT / TORCH_BLAS_PREFER_CUBLASLT pin always wins."""
 
+import contextlib
 import os
 import sys
 
@@ -44,6 +46,7 @@ __all__ = [
     "training_backend",
     "set_blas_backend",
     "apply_training_blas_backend",
+    "generation_blas",
     "ROCM_BLAS_STATE",
 ]
 
@@ -183,9 +186,12 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
             return None
     if "arch" not in ROCM_BLAS_STATE:
         ROCM_BLAS_STATE["arch"] = rocm_arch(torch_module)
+    quantized = ROCM_BLAS_STATE["quantized"] = _is_quantized(model)
     backend = training_backend(ROCM_BLAS_STATE["arch"], user_pinned = ROCM_BLAS_STATE.get("user_pinned"),
                                hip_version = rocm_version(torch_module),
-                               full_finetuning = full_finetuning, quantized = _is_quantized(model))
+                               full_finetuning = full_finetuning,
+                               # An older unsloth does not enter generation_blas: its GRPO would generate slower.
+                               quantized = quantized and not generation_blas.wired)
     ROCM_BLAS_STATE["training"] = backend
     if backend is None:
         # The default switch is process-wide: undo it for out-of-scope training.
@@ -202,3 +208,31 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
         print(f"Unsloth: ROCm {ROCM_BLAS_STATE['arch']} training GEMMs use {backend} "
               f"(set {ENV}=1 for rocBLAS).")
     return backend if applied else None
+
+
+_GENERATING = [0]
+
+
+@contextlib.contextmanager
+def _rocblas_for_generation():
+    torch_module = sys.modules.get("torch")
+    _GENERATING[0] += 1
+    try:
+        if _GENERATING[0] == 1:
+            set_blas_backend(torch_module, "rocblas")
+        yield
+    finally:
+        _GENERATING[0] -= 1
+        if _GENERATING[0] == 0 and ROCM_BLAS_STATE.get("auto_switched"):
+            set_blas_backend(torch_module, "hipblaslt")
+
+
+def generation_blas():
+    """Scope of one generate(): rocBLAS if our default moved a quantized model to hipBLASLt, else nothing changes."""
+    if _GENERATING[0] or (ROCM_BLAS_STATE.get("auto_switched") and ROCM_BLAS_STATE.get("quantized")):
+        return _rocblas_for_generation()
+    return contextlib.nullcontext()
+
+
+# Set by unsloth when its generate enters the scope.
+generation_blas.wired = False

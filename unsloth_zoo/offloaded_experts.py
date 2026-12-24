@@ -23,12 +23,14 @@ stacks, the next layer's while this one runs. A prompt needs the most memory, so
 forward after it, in what is free then."""
 
 import inspect
+import itertools
 import time
 
 import torch
 
 __all__ = ["OffloadedExperts", "expert_stacks"]
 
+_SERIAL = itertools.count(1)
 # Names of the experts forward's (tokens, k) expert ids. An experts module without one keeps whole layers streaming.
 _ID_ARGS = ("top_k_index", "router_indices", "selected_experts", "topk_indices")
 # Smaller per-expert weights (biases, norms) stay on the card with the rest of the layer.
@@ -156,6 +158,8 @@ class OffloadedExperts:
         self.stats = dict.fromkeys(("forwards", "whole", "hits", "misses", "bytes", "admitted", "ids_s", "copy_s"), 0)
         self.staging, self.staged, self.readers = None, 0, None
         self.top_k = 0   # known once a forward ran
+        self.serial = next(_SERIAL)
+        self.cut = None   # set while a decode step is captured
         self.views = []
         left = dict(room)
         rest = {}
@@ -178,7 +182,7 @@ class OffloadedExperts:
         self.spare = left.get
         self.slots, self.cached, self.prompt_peak = dict.fromkeys(whole, 0), False, 0
         scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(2)] for d, n in whole.items()}
-        self.following, turn = {}, 0   # layer with experts -> the next one
+        self.following, turn, last = {}, 0, None   # layer with experts -> the next one
         for i, (b, s) in enumerate(zip(blocks, stacks)):
             if s:
                 if turn:
@@ -266,6 +270,9 @@ class OffloadedExperts:
             p.__dict__.pop("_unsloth_routed_rows_only", None)
         if self.readers is not None:
             self.readers.shutdown(wait = True)
+        for entry in self.layers:
+            for e in entry:
+                e.cache, e.scratch, e.source = [], [], []   # a kept decode graph still refers to the layer
         self.hooks, self.layers, self.views, self.staging, self.readers = [], [], [], None, None
 
     def _hook(self, e):
@@ -321,9 +328,17 @@ class OffloadedExperts:
         """Whether layer i's experts were asked for before they ran."""
         return all(e.filled for e in self.layers[i])
 
-    @torch.no_grad()
     def fill(self, e, ids):
         """Copy the experts in `ids` to their rows of the scratch stack."""
+        cut = self.cut
+        if cut is None or not torch.cuda.is_current_stream_capturing():
+            return self._fill(e, ids)
+        # A decode step being captured: its graph ends here, and every replay copies the experts it routes to before
+        # the next graph. `ids` stays referenced, so the graphs' memory keeps it.
+        cut(lambda: self._fill(e, ids))
+
+    @torch.no_grad()
+    def _fill(self, e, ids):
         np = self.np
         if e is self.first and not self.cached and self.top_k and not self.many(ids.numel() // self.top_k):
             self.make_cache()
