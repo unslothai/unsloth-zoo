@@ -4255,7 +4255,7 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     from unsloth_zoo.mlx.trainer import MLXGRPOConfig
     monkeypatch.delenv("UNSLOTH_GRPO_PREFIX_GROUPER", raising=False)
     config = lambda **kw: MLXGRPOConfig(**{"loss_type": "dapo", "num_generations": 2, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 2, "prefix_grouper": True, **kw})  # noqa: E501, E731
-    assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is False and grpo_prefix_grouping(config()) and grpo_prefix_grouping(config(num_iterations=2))  # noqa: E501
+    assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is None and grpo_prefix_grouping(config()) and grpo_prefix_grouping(config(num_iterations=2))  # noqa: E501
     refused = [config(loss_type="bnpo"), config(num_generations=4, steps_per_generation=2), config(steps_per_generation=4), config(neftune_noise_alpha=5.0)]  # noqa: E501
     with pytest.warns(UserWarning, match="prefix_grouper is off"):
         assert not any(grpo_prefix_grouping(c) for c in refused) and not grpo_prefix_grouping(config(), distributed=True)
@@ -4263,6 +4263,8 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "1")
     with pytest.warns(UserWarning, match="UNSLOTH_GRPO_PREFIX_GROUPER=1 sets"):
         assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is True
+    monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
+    assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is False
     layers = lambda sliding: [SimpleNamespace(use_sliding=sliding)] * 2  # noqa: E731
     lora = lambda keep: [("q_proj", SimpleNamespace(lora_a=0, lora_b=0, dropout=SimpleNamespace(_p_1=keep)))]  # noqa: E731
     ropes = lambda *names: lambda: [(name, type(name, (), {})()) for name in names]  # noqa: E731
@@ -4280,17 +4282,36 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     assert grpo_prefix_problem(vlm("gemma4"), print, 512) is None
     assert all(grpo_prefix_problem(m, print, 512) for m in (vlm("qwen2_5_vl"), vlm("gemma4", moe=True), vlm("gemma4", rope="SuScaledRoPE"), model("qwen3_5"), model("gemma4")))  # noqa: E501
     capsys.readouterr()
-    assert not grpo_prefix_grouping(config(prefix_grouper=False), model=vlm("gemma4"))
+    monkeypatch.delenv("UNSLOTH_GRPO_PREFIX_GROUPER")
+    assert not grpo_prefix_grouping(config(prefix_grouper=None), model=vlm("gemma4"))
     assert "each shared prompt and its images once" in capsys.readouterr().out
-    assert not grpo_prefix_grouping(config(prefix_grouper=False), model=vlm("gemma4", moe=True))
+    assert not grpo_prefix_grouping(config(prefix_grouper=None), model=vlm("gemma4", moe=True))
     assert capsys.readouterr().out == ""
     monkeypatch.setattr(mlx_utils, "_shared_kv_slot_count", lambda model: 2)
     assert "own slots" in grpo_prefix_problem(vlm("gemma4"), print, 512)
 
 
-def test_grpo_prefix_grouper_hints_when_admitted_and_gives_each_message_once_per_trainer(monkeypatch, capsys):
-    # Catches hints or refusals lost to an earlier message, the once-per-line warning filter, or
-    # repeats.
+def test_shared_prompts_of_every_length_add_a_bounded_number_of_compiled_shapes():
+    import numpy as np
+    from unsloth_zoo.mlx import grpo
+    from unsloth_zoo.mlx.preference import shared_prompt_rung
+
+    rungs = [shared_prompt_rung(tokens) for tokens in range(-1, 8193)]
+    assert all(rung % 32 == 0 and max(tokens, 0) - rung < max(32, tokens / 4) for tokens, rung in enumerate(rungs, -1))
+    assert rungs == sorted(rungs) and len(set(rungs) - {0}) == 28
+    # GRPO learns its widths only while sampling: past the limit a new pair falls back to a shape already seen.
+    plan = object.__new__(grpo.GRPOBatchPlan)
+    plan._prefix, plan._prefix_shapes, plan._prefix_tokr, plan._processor, plan.num_generations = True, set(), 1.0, None, 2
+    ids = lambda prompt, width: plan._prefix_ids(np.zeros((2, width), np.int32), np.array([[prompt, width]] * 2))  # noqa: E731
+    assert ids(129, 200).shape == (1, 128) and plan._prefix_shapes == {(128, 200)}
+    plan._prefix_shapes.update((32, width) for width in range(1000, 1000 + grpo._PREFIX_MAX_SHAPES))
+    assert ids(193, 200).shape == (1, 128) and ids(129, 200).shape == (1, 128) and ids(97, 200) is None
+    assert ids(193, 300) is None and (192, 200) not in plan._prefix_shapes
+
+
+def test_grpo_prefix_grouper_is_on_for_text_models_it_fits_and_gives_each_message_once_per_trainer(monkeypatch, capsys):
+    # Catches the default left off (or on for a vision model), a default refusal that warns, and hints or refusals lost
+    # to an earlier message, the once-per-line warning filter, or repeats.
     import warnings
     from types import SimpleNamespace
     from unsloth_zoo.mlx import grpo
@@ -4301,30 +4322,34 @@ def test_grpo_prefix_grouper_hints_when_admitted_and_gives_each_message_once_per
     config = lambda **kw: MLXGRPOConfig(**{"loss_type": "dapo", "num_generations": 2, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 2, **kw})  # noqa: E501, E731
     backbone = SimpleNamespace(layers=[SimpleNamespace(use_sliding=False)] * 2, named_modules=lambda: [])
     model = lambda kind: SimpleNamespace(model_type=kind, model=backbone, named_modules=lambda: [])  # noqa: E731
-    hint = "would run each shared prompt once for its 2 completions"
+    vision = SimpleNamespace(model_type="gemma4", language_model=SimpleNamespace(model=backbone), vision_tower=None, named_modules=lambda: [])  # noqa: E501
+    hint = "would run each shared prompt and its images once for its 2 completions"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("default")
         refusals = lambda: [w.category for w in caught if "prefix_grouper is off" in str(w.message)]  # noqa: E731
+        assert grpo.grpo_prefix_grouping(config(), model=model("qwen3"))
+        assert not grpo.grpo_prefix_grouping(config(prefix_grouper=False), model=model("qwen3"))
+        assert not grpo.grpo_prefix_grouping(config(prefix_grouper=False), model=vision)
         assert not grpo.grpo_prefix_grouping(config(), model=model("gemma3"))
         assert not grpo.grpo_prefix_grouping(config(loss_type="bnpo"), model=model("qwen3"))
         assert capsys.readouterr().out == "" and refusals() == []
         # One trainer, hint first: the later refusal still warns, and neither repeats.
         announced = set()
         for _ in range(2):
-            assert not grpo.grpo_prefix_grouping(config(), model=model("qwen3"), announced=announced)
+            assert not grpo.grpo_prefix_grouping(config(), model=vision, announced=announced)
             assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True, loss_type="bnpo"), model=model("qwen3"), announced=announced)  # noqa: E501
         assert capsys.readouterr().out.count(hint) == 1 and refusals() == [UserWarning]
         # Another trainer, refusal first: the later hint still prints.
         announced = set()
         assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True, loss_type="bnpo"), model=model("qwen3"), announced=announced)  # noqa: E501
-        assert not grpo.grpo_prefix_grouping(config(), model=model("qwen3"), announced=announced)
+        assert not grpo.grpo_prefix_grouping(config(), model=vision, announced=announced)
         assert capsys.readouterr().out.count(hint) == 1 and refusals() == [UserWarning] * 2
         # Without a set, every call warns; hint=False (a non-main process) still warns but never hints.
         for _ in range(2):
             grpo.grpo_prefix_grouping(config(prefix_grouper=True), model=model("gemma3"))
         assert refusals() == [UserWarning] * 4
         assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True), model=model("gemma3"), hint=False)
-        assert not grpo.grpo_prefix_grouping(config(), model=model("qwen3"), hint=False)
+        assert not grpo.grpo_prefix_grouping(config(), model=vision, hint=False)
         assert refusals() == [UserWarning] * 5 and capsys.readouterr().out == ""
 
 
@@ -4357,7 +4382,7 @@ def test_grpo_shared_prefix_vision_batches_hold_each_groups_images():
     import numpy as np
     from unsloth_zoo.mlx.grpo import GRPOBatchPlan
     calls = []
-    plan = SimpleNamespace(_prefix=True, num_generations=2, _prefix_tokr=1.0, _processor=object(), _model_config={"image_token_id": 9}, _inputs=lambda *args, **_: calls.append(args) or "vision")  # noqa: E501
+    plan = SimpleNamespace(_prefix=True, num_generations=2, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=object(), _model_config={"image_token_id": 9}, _inputs=lambda *args, **_: calls.append(args) or "vision")  # noqa: E501
     batch, lengths = np.repeat(np.arange(256, dtype=np.int32).reshape(2, 128) + 10, 2, axis=0), np.array([[70, 100]] * 4, dtype=np.int32)  # noqa: E501
     batch[:, 3], batch[:, 90] = 9, 9
     media = [("a", ("cat",)), ("a", ("cat",)), ("b", ("dog",)), ("b", ("dog",))]
@@ -4384,7 +4409,7 @@ def test_grpo_shared_prompt_rows_skip_the_processor():
 
     plan = object.__new__(GRPOBatchPlan)
     vars(plan).update(
-        _prefix=True, num_generations=2, _prefix_tokr=1.0, _processor=object(), _model_config={"image_token_id": 9},
+        _prefix=True, num_generations=2, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=object(), _model_config={"image_token_id": 9},
         batch_size=4, steps_per_generation=1, _anchor=0, _repeats=1, _families=None, _shape_plan=None,
         _cce_bounds=None, max_seq_length=512, pad_id=0, _inputs=inputs, _features=None,
     )
@@ -4451,6 +4476,7 @@ def test_the_grpo_trainer_warns_each_refusal_once_on_every_rank_and_hints_on_mai
     for trainer in (main, other):
         assert refusals(trainer, (True,)) == [bnpo] and refusals(trainer, (True,)) == []
     monkeypatch.setattr(grpo, "grpo_prefix_problem", lambda *_, **__: None)
+    monkeypatch.setattr(grpo, "_is_vlm_model", lambda model: True)
     main, other = (trainer_for(loss_type="dapo") for _ in range(2))
     other._distributed_is_main_process = False
     assert other.is_main_process is False

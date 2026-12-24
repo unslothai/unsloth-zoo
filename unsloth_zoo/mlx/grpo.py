@@ -36,7 +36,7 @@ from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
-    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens,
+    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
 from .utils import (
     _RAW_INPUT_IDS_FOR_LABELS,
@@ -958,7 +958,7 @@ class GRPOBatchPlan:
         self.group_by_length = group_by_length
         self.skip_zero_advantage = skip_zero_advantage
         self.sample_weighting = sample_weighting
-        self._prefix = prefix_grouping
+        self._prefix, self._prefix_shapes = prefix_grouping, set()
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
@@ -1203,13 +1203,16 @@ class GRPOBatchPlan:
 
     def _prefix_ids(self, batch, lengths, media=None, features=None):
         """[groups, shared] leading prompt tokens each group's rows share, or None unless that cuts padded tokens by
-        _prefix_tokr; shared, a multiple of 32, stops short of the last prompt token, which predicts the completion.
+        _prefix_tokr; shared, on shared_prompt_rung, stops short of the last prompt token, which predicts the completion.
         A vision model gets a vision batch of them with each group's images, which must all lie within them."""
         if not self._prefix:
             return None
         size = self.num_generations
         rows, width = batch.shape
-        groups, shared = rows // size, (int(lengths[:, 0].min()) - 1) // 32 * 32
+        groups, shared = rows // size, shared_prompt_rung(int(lengths[:, 0].min()) - 1)
+        shapes = self._prefix_shapes  # every (shared, width) is a compiled shape of its own, which no plan counts
+        if (shared, width) not in shapes and len(shapes) >= _PREFIX_MAX_SHAPES:
+            shared = max((s for s, w in shapes if w == width and s < shared), default=0)
         if shared <= 0 or rows % size or (
             batch.reshape(groups, -1, width)[:, :, :shared] != batch[::size, None, :shared]
         ).any():
@@ -1217,6 +1220,7 @@ class GRPOBatchPlan:
         full, split = rows * (width - 1), groups * shared + rows * (width - 1 - shared)
         if full < self._prefix_tokr * split:
             return None
+        shapes.add((shared, width))
         if self._processor is None:
             return mx.array(batch[::size, :shared])
         media = None if media is None else media[::size]
@@ -1844,10 +1848,12 @@ def grpo_layout_options(objective, *, distributed=False):
 
 
 def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=None, hint=True):
-    """Whether whole groups per micro-batch keep every step's gradient, draw no per-row noise, and fit model. Warns, on
-    every rank, why a requested prefix_grouper is refused, or, when off and given hint, prints that model and config
-    would admit it; each message once per announced set (a trainer keeps one), every time without one."""
-    if not config.prefix_grouper and model is None:
+    """Whether whole groups per micro-batch keep every step's gradient, draw no per-row noise, and fit model.
+    prefix_grouper=None turns it on for the text models it fits and says nothing about the others; for a vision model it
+    prints, given hint, that the option would apply. True warns, on every rank, why it is refused. Each message comes
+    once per announced set (a trainer keeps one), every time without one."""
+    asked = config.prefix_grouper
+    if asked is False or (not asked and model is None):
         return False
     batch_size, size = config.per_device_train_batch_size, config.num_generations
     checks = (
@@ -1862,13 +1868,15 @@ def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=Non
     if problem is None and model is not None:
         scorer = _make_preference_cce_scorer(model, temperature=config.temperature) if config.use_cce else None
         problem = grpo_prefix_problem(model, scorer, config.max_seq_length, dropout_disabled=config.disable_dropout)
-    if config.prefix_grouper:
+    # A vision model gives up its compiled step for the shared prompt, so that trade stays the caller's.
+    vision = not asked and problem is None and _is_vlm_model(model)
+    message = None
+    if asked:
         message = problem and f"Unsloth MLX GRPO: prefix_grouper is off, since {problem}."
-    else:
-        text = _PREFIX_VLM_HINT if _is_vlm_model(model) else _PREFIX_HINT
-        message = None if problem or not hint else text.format(size)
+    elif vision and hint:
+        message = _PREFIX_VLM_HINT.format(size)
     if message and message not in (announced or ()):
-        if not config.prefix_grouper:
+        if not asked:
             print(message)
         else:
             # A fresh registry leaves deduplication to announced, filled only once delivered (an "error" filter raises).
@@ -1880,19 +1888,15 @@ def grpo_prefix_grouping(config, *, distributed=False, model=None, announced=Non
             )
         if announced is not None:
             announced.add(message)
-    return bool(config.prefix_grouper) and problem is None
+    return problem is None and not vision
 
 
-_PREFIX_HINT = (
-    "Unsloth: prefix_grouper=True would run each shared prompt once for its {} completions, in micro-batches whose "
-    "prompts share enough tokens; measured at num_generations=8 on Qwen3 text: 19% (short prompts) to 59% (long "
-    "prompts) less GRPO training time."
-)
 _PREFIX_VLM_HINT = (
     "Unsloth: prefix_grouper=True would run each shared prompt and its images once for its {} completions, in "
     "micro-batches whose prompts share enough tokens; measured at num_generations=8: 12% (Qwen3.5) to 47% (Gemma 4) "
     "less GRPO training time on image prompts."
 )
+_PREFIX_MAX_SHAPES = 64
 # mlx-lm stacks whose attention applies RoPE at cache.offset and masks through cache.make_mask on every layer.
 _PREFIX_MODEL_TYPES = ("llama", "qwen2", "qwen3")
 # mlx-vlm stacks whose caches the shared-prompt forward covers: qwen3_5's linear attention, gemma4's windows, K/V.
@@ -2063,10 +2067,11 @@ def _resolve_scalerl_options(config):
 
 
 def _resolve_prefix_grouper(config):
-    """CUDA Unsloth's UNSLOTH_GRPO_PREFIX_GROUPER is the field's default, which stays off when it is unset (CUDA's is on)."""
-    if config.prefix_grouper is None:
-        value = os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "0").strip().lower()
-        config.prefix_grouper = value not in ("", "0", "false", "no", "off")
+    """CUDA Unsloth's UNSLOTH_GRPO_PREFIX_GROUPER sets the field where it is None; unset too, as on CUDA, None stays and
+    the option is on wherever grpo_prefix_grouping admits the run."""
+    value = os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER", "").strip().lower()
+    if config.prefix_grouper is None and value:
+        config.prefix_grouper = value not in ("0", "false", "no", "off")
         if config.prefix_grouper:
             warnings.warn(
                 f"Unsloth MLX GRPO: UNSLOTH_GRPO_PREFIX_GROUPER={value} sets prefix_grouper=True, as on CUDA Unsloth; "
