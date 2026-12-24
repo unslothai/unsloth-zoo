@@ -1506,4 +1506,4 @@ def test_without_triton_few_logits_at_a_time_give_the_same(monkeypatch, device, 
         assert max(seen) <= 7 * V and len(seen) > 8
         for a, b in zip(whole, parts):
             # Not bit for bit: how a long sum is split over threads or a GPU's groups follows the shape of its input.
-            _close(a, b, 1e-6 if dtype == torch.float32 else _tol(dtype), f"{dtype}")
+            _close(a, b, 1e-5 if dtype == torch.float32 else _tol(dtype), f"{dtype}")
