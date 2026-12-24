@@ -1021,6 +1021,23 @@ class _BiasCorrectedAdamax(optim.Adamax):
         return parameter - clr * m / (v + self.eps)
 
 
+class _PerExpertMuon(optim.Muon):
+    """MoE experts train as one [experts, out, in] array. mx.optim.Muon flattens it to one row per expert, which
+    orthogonalizes the experts against each other. Step every expert as its own matrix, as CUDA's Muon does."""
+
+    def apply_single(self, gradient, parameter, state):
+        step = super().apply_single
+        if gradient.ndim != 3:
+            return step(gradient, parameter, state)
+
+        def one_expert(gradient, parameter, v):
+            state = {"v": v}
+            return step(gradient, parameter, state), state["v"]
+
+        updated, state["v"] = mx.vmap(one_expert)(gradient, parameter, state["v"])
+        return updated
+
+
 _part_is_norm = _mlx_norm_path_part_is_norm
 _iter_norm_output_cast_classes = iter_mlx_norm_output_cast_classes
 _set_norm_output_cast_to_input_dtype = set_mlx_norm_output_cast_to_input_dtype
@@ -4451,7 +4468,7 @@ class MLXTrainer:
             optimizer = optim.SGD(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "muon":
             self._manual_weight_decay = float(wd or 0.0)
-            optimizer = optim.Muon(learning_rate=initial_lr, weight_decay=0.0)
+            optimizer = _PerExpertMuon(learning_rate=initial_lr, weight_decay=0.0)
         elif opt_name == "lion":
             self._manual_weight_decay = float(wd or 0.0)
             # Unset betas keep MLX's Lion default (0.9, 0.99).

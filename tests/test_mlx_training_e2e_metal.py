@@ -91,6 +91,31 @@ def test_gemma3_left_padding_reaches_the_cce_stack_as_it_reaches_the_model_call(
 
 
 @metal_only
+def test_muon_steps_every_moe_expert_as_its_own_matrix():
+    mx.random.seed(0)
+    start = {"experts": mx.random.normal((4, 32, 6)), "dense": mx.random.normal((32, 6))}
+    grads = [{k: mx.random.normal(v.shape) for k, v in start.items()} for _ in range(2)]
+    trainer = MLXTrainer.__new__(MLXTrainer)
+    trainer.model = types.SimpleNamespace(trainable_parameters=lambda: start)
+    trainer.args = MLXTrainingConfig(optim="muon", learning_rate=0.1, weight_decay=0.0,
+                                     lr_scheduler_type="constant", warmup_steps=0)
+
+    def train(optimizer, pick):
+        params = pick(start)
+        for grad in grads:
+            params = optimizer.apply_gradients(pick(grad), params)
+        return params
+
+    def muon():
+        return optim.Muon(learning_rate=0.1, weight_decay=0.0)
+
+    trained = train(trainer._build_optimizer(total_steps=2), dict)
+    alone = mx.stack([train(muon(), lambda tree: {"w": tree["experts"][i]})["w"] for i in range(4)])
+    assert mx.allclose(trained["experts"], alone, atol=1e-5)
+    assert mx.allclose(trained["dense"], train(muon(), dict)["dense"], atol=1e-5)
+
+
+@metal_only
 @pytest.mark.parametrize("family", ["qwen2_vl", "glm4v"])
 def test_cacheless_text_positions_match_language_wrapper(family):
     import importlib

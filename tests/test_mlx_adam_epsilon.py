@@ -48,7 +48,7 @@ def _trainer(model=None, **config_kwargs):
 _OPTIMIZER_CONSTRUCTORS = {
     "unsloth_zoo.mlx.trainer": (
         "optim",
-        ("Adafactor", "AdamW", "Adam", "SGD", "Muon", "Lion"),
+        ("Adafactor", "AdamW", "Adam", "SGD", "Lion"),
     ),
     "unsloth_zoo.mlx.optimizers_quantized": (
         None,
@@ -77,6 +77,7 @@ def _forwarded(monkeypatch, optim_name, model=None, **config_kwargs):
     for target, constructors in targets:
         for constructor in constructors:
             monkeypatch.setattr(target, constructor, _recorder(constructor))
+    monkeypatch.setattr("unsloth_zoo.mlx.trainer._PerExpertMuon", _recorder("Muon"))
 
     _trainer(
         model=model, optim=optim_name, **config_kwargs,
