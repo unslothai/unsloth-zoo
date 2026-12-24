@@ -376,14 +376,14 @@ def test_ram_that_runs_short_is_given_back(host, monkeypatch):
     host.pool = host.ram = 0
     KO.step_begin(24)
     _run(layers, x)
-    assert len(freed) == 2   # in the same step, not the next
+    assert len(freed) == 2
     KO.step_begin(24)
     _run(layers, x)
     assert state.phase == "off"
 
 
 def test_memory_pushed_to_swap_is_not_free_ram(host, monkeypatch):
-    freed, swapped = [], [100]   # 100 bytes were in swap before training
+    freed, swapped = [], [100]
     monkeypatch.setattr(KO, "_free_pool", lambda: freed.append(1))
     monkeypatch.setattr(KO, "_swap_used", lambda: swapped[0])
     layers, x = _model(2)
@@ -398,7 +398,7 @@ def test_memory_pushed_to_swap_is_not_free_ram(host, monkeypatch):
     KO.step_begin(24)
     _run(layers, x)
     assert sum(state.limit.values()) >= need and not freed
-    swapped[0] += 2 * need   # another program's memory went to swap, and free RAM reads as before
+    swapped[0] += 2 * need
     KO.step_begin(24)
     got = _run(layers, x)
     assert not any(state.limit.values()) and freed == [1]

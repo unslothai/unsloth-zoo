@@ -233,7 +233,7 @@ class _State:
         self.kinds = None                # those the card has room for, once sized
         self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
         self.fresh, self.load_oom = True, False
-        self.swap_low = None             # least swap in use since the first step
+        self.swap_low = None
         self.newest, self.pending = None, collections.deque()
 
     def forward_begins(self, device):
