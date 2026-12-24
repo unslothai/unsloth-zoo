@@ -4322,12 +4322,32 @@ class _GenerationLora:
         return (base.to(torch.promote_types(base.dtype, delta.dtype)) + delta * scaling).to(inputs.dtype)
 
 
-def _lora_by_routed_rows(lora, rows, num_experts, checkpoint_call = None):
-    """True when fewer rows are routed than there are experts, so their factors are smaller than the stacks'. Not in the
-    first pass of a checkpoint: its replay adds the stacks, and both have to round alike."""
+@_assume_constant_result
+def _in_graph_decode_step():
+    """Inside a one-token step that generate() replays as a CUDA graph. A traced region keeps the answer of its trace."""
+    try:
+        from unsloth_zoo.decode_graph_state import in_graph_decode_step
+    except ImportError:
+        return False
+    return in_graph_decode_step()
+
+
+def _lora_by_routed_rows(lora, rows, experts_module, name, checkpoint_call = None):
+    """Whether to read the LoRA factors of the routed rows alone. It saves GPU work and costs launches: in a CUDA graph
+    those are free, so any batch that routes fewer rows than the layer has experts takes it. Outside only a packed stack
+    with rows for at most a third of its experts does. Not in the first pass of a checkpoint: its replay adds the stacks,
+    and both have to round alike."""
     # One row is one expert, which the extractors read as a plain matrix.
     # hasattr, not the class: the compile cache's copy of this file has its own.
-    return checkpoint_call is None and hasattr(lora, "add_rows") and isinstance(rows, int) and 1 < rows < num_experts
+    num_experts = experts_module.num_experts
+    if checkpoint_call is not None or not hasattr(lora, "add_rows") or not isinstance(rows, int) or not 1 < rows < num_experts:
+        return False
+    if _in_graph_decode_step():
+        return True
+    param = getattr(experts_module, name)
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    return 3 * rows <= num_experts and is_packed_expert_param(param)
 
 
 def _extract_lora_from_wrapper(
@@ -7207,7 +7227,7 @@ def forward_native_grouped_mm(
     # Prefer LoRA injected by the patched ParamWrapper; fall back to the parameter.
     _stashed_gate_up_lora = take_moe_lora_stash(self, "gate_up_proj")
     routed_experts = None
-    if _lora_by_routed_rows(_stashed_gate_up_lora, permuted_input.shape[0], self.num_experts, checkpoint_call):
+    if _lora_by_routed_rows(_stashed_gate_up_lora, permuted_input.shape[0], self, "gate_up_proj", checkpoint_call):
         routed_experts = flat_top_k[sorted_indices]
     elif _stashed_gate_up_lora is not None:
         gate_up_lora = _stashed_gate_up_lora[:3]  # (first, second, scaling)
@@ -7424,7 +7444,7 @@ def forward_native_grouped_mm(
 
     # Prefer LoRA injected by the patched ParamWrapper; fall back to the parameter.
     _stashed_down_lora = take_moe_lora_stash(self, "down_proj")
-    down_by_rows = _lora_by_routed_rows(_stashed_down_lora, inter.shape[0], self.num_experts, checkpoint_call)
+    down_by_rows = _lora_by_routed_rows(_stashed_down_lora, inter.shape[0], self, "down_proj", checkpoint_call)
     if down_by_rows:
         pass
     elif _stashed_down_lora is not None:

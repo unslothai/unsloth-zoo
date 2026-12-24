@@ -85,6 +85,13 @@ def native_forward(monkeypatch):
 
 
 @pytest.fixture
+def graph_step():
+    from unsloth_zoo.decode_graph_state import graph_decode_step, graph_generate
+    with graph_generate(), graph_decode_step():
+        yield
+
+
+@pytest.fixture
 def built(monkeypatch):
     """How many experts' factors each extraction builds."""
     seen, real = [], mu.extract_moe_lora_weights_for_grouped_mm
@@ -100,7 +107,7 @@ def built(monkeypatch):
 @pytest.mark.parametrize("impl", [pytest.param("forward_native_grouped_mm", marks = grouped), "forward_native_moe_loop"])
 @pytest.mark.parametrize("layout", ["rank_major", "grouped_by_expert"])
 @pytest.mark.parametrize("transposed", [False, True])
-def test_a_token_gets_the_output_of_the_whole_stacks(monkeypatch, built, impl, layout, transposed):
+def test_a_token_gets_the_output_of_the_whole_stacks(monkeypatch, graph_step, built, impl, layout, transposed):
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", layout)
     monkeypatch.setattr(Experts, "forward_impl", staticmethod(getattr(mu, impl)))
     model = _peft_model(transposed)
@@ -120,7 +127,7 @@ def test_a_token_gets_the_output_of_the_whole_stacks(monkeypatch, built, impl, l
 
 
 @grouped
-def test_long_prompts_single_rows_and_other_readers_see_the_whole_stacks(built):
+def test_long_prompts_single_rows_and_other_readers_see_the_whole_stacks(graph_step, built):
     model = _peft_model()
     for tokens, k in ((E, K), (1, 1)):
         batch = _batch(tokens, k)
@@ -131,8 +138,21 @@ def test_long_prompts_single_rows_and_other_readers_see_the_whole_stacks(built):
             assert built == [E] * 2
 
 
+def test_outside_a_cuda_graph_only_small_batches_of_packed_stacks_read_the_routed_rows():
+    from types import SimpleNamespace as N
+    from unsloth_zoo.decode_graph_state import graph_decode_step, graph_generate
+    from unsloth_zoo.packed_experts import quantize_experts_nvfp4
+    rows, lora = torch.randn(E, 32, 32), N(add_rows = None)
+    dense, packed = (N(num_experts = E, down_proj = N(base_layer = p)) for p in (nn.Parameter(rows), quantize_experts_nvfp4(rows)))
+    ask = lambda stack, n, **kw: mu._lora_by_routed_rows(lora, n, stack, "down_proj", **kw)
+    assert [n for n in range(2 * E) if ask(packed, n)] == list(range(2, E // 3 + 1)) and not any(ask(dense, n) for n in range(2 * E))
+    with graph_generate(), graph_decode_step():
+        assert all([n for n in range(2 * E) if ask(stack, n)] == list(range(2, E)) for stack in (dense, packed))
+        assert not ask(packed, 4, checkpoint_call = object())
+
+
 @grouped
-def test_two_active_adapters_add_up():
+def test_two_active_adapters_add_up(graph_step):
     model = _peft_model()
     try:
         model.add_adapter("second", peft.LoraConfig(r = R, lora_alpha = R, target_modules = [], target_parameters = [
@@ -151,7 +171,7 @@ def test_two_active_adapters_add_up():
 
 
 @grouped
-def test_the_compiled_token(built):
+def test_the_compiled_token(graph_step, built):
     # bf16: some torch releases trace torch._grouped_mm for 16-bit operands only.
     model = _peft_model().to(torch.bfloat16)
     batch, other = ((x.to(torch.bfloat16), index, w.to(torch.bfloat16)) for x, index, w in (_batch(3), _batch(3, seed = 5)))
