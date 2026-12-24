@@ -992,7 +992,9 @@ def patch_model_and_tokenizer(
         pass
     pass
 
-    if is_torch_embedding and not partitioned:
+    # accelerate keeps weights that do not fit the card in RAM or on disk (meta here), and only the module's own hook
+    # can load them: a module rebuilt around the empty weight could never run.
+    if is_torch_embedding and not partitioned and old_input_embedding.device.type != "meta":
         model.set_input_embeddings(
             torch.nn.Embedding.from_pretrained(
                 old_input_embedding,
@@ -1002,7 +1004,7 @@ def patch_model_and_tokenizer(
     pass
 
     # We also do this for the lm_head
-    if old_output_embedding.numel() != 0 and not partitioned:
+    if old_output_embedding.numel() != 0 and not partitioned and old_output_embedding.device.type != "meta":
 
         requires_grad = old_output_embedding.requires_grad
         lm_head = torch.nn.Linear(1, 1, bias = None)
