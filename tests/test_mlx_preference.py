@@ -5852,6 +5852,7 @@ def test_grpo_config_resolves_as_cuda_unsloth(overrides, expected, warns):
     assert [str(w.message) for w in caught if warns and warns in str(w.message)] or not warns
     assert not caught or warns and not [w for w in caught for name in overrides if f"sets {name}=" in str(w.message)]
     assert {name: getattr(config, name) for name in expected} == expected
+    assert grpo_sampling(MLXGRPOConfig(top_k=-1)).top_k is None and not grpo_sampling(MLXGRPOConfig(top_k=-1)).warps
     config = MLXGRPOConfig(temperature=0.7, generation_kwargs={"max_new_tokens": 5, "top_k": 3})
     assert (grpo_sampling(config).max_tokens, grpo_sampling(config).top_k,
             grpo_sampling(config).temperature) == (5, 3, 0.7)
