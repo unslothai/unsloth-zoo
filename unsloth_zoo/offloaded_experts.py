@@ -281,10 +281,12 @@ class OffloadedExperts:
         for e in entry:
             e.filled = False
         if i == 0:
-            # Stacks an interrupted forward asked for are gone: other layers used the scratch since.
-            for layer in self.layers:
+            # An interrupted forward's stacks are stale, and their copies may still be writing the scratch.
+            for b, layer in zip(self.blocks, self.layers):
                 for e in layer:
-                    e.whole = None
+                    if e.whole is not None:
+                        torch.cuda.current_stream(b.home).wait_event(e.whole)
+                        e.whole = None
         tokens = x.shape[:-1].numel() if isinstance(x, torch.Tensor) and x.dim() > 1 else 0
         if not entry or not self.top_k:
             return   # the first layer of the first forward tells
@@ -400,7 +402,7 @@ class OffloadedExperts:
             else:
                 row = source.rows.shape[1]
                 for part in np.array_split(miss, -(-len(miss) * row // (_STAGING_BYTES // 2))):
-                    buf = self._stage(len(part) * row, card.device).view(len(part), row)
+                    buf = self._stage(len(part) * row).view(len(part), row)
                     torch.index_select(source.rows, 0, torch.from_numpy(part), out = buf)
                     for j, x in enumerate(part.tolist()):
                         card[x].copy_(buf[j], non_blocking = True)
@@ -411,7 +413,7 @@ class OffloadedExperts:
                 lo, n, skip = source.window(x)
                 batch.append((source, card, x, lo, n, skip))
                 used += n
-            buf, at, queued = self._stage(used, batch[0][1].device), 0, []
+            buf, at, queued = self._stage(used), 0, []
             for source, card, x, lo, n, skip in batch:
                 part = buf[at:at + n]
                 at += n
@@ -426,18 +428,19 @@ class OffloadedExperts:
             self.readers = ThreadPoolExecutor(max_workers = _READERS, thread_name_prefix = "unsloth_experts")
         return self.readers
 
-    def _drain(self, device):
-        """The copies queued from the staging buffer are done."""
-        torch.cuda.current_stream(device).synchronize()
-        self.streams[device].synchronize()
+    def _drain(self):
+        """The copies queued from the staging buffer, which all cards share, are done."""
+        for device, stream in self.streams.items():
+            torch.cuda.current_stream(device).synchronize()
+            stream.synchronize()
 
-    def _stage(self, nbytes, device):
+    def _stage(self, nbytes):
         room = _disk()._round_up(nbytes)
         if self.staging is None or room > self.staging[1].numel():
-            self._drain(device)
+            self._drain()
             self.staging, self.staged = _disk()._aligned_empty(max(_STAGING_BYTES, nbytes), pin = True), 0
         if self.staged + room > self.staging[1].numel():
-            self._drain(device)
+            self._drain()
             self.staged = 0
         a, self.staged = self.staged, self.staged + room
         return self.staging[1][a:a + nbytes]

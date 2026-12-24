@@ -92,7 +92,7 @@ def card(monkeypatch):
         monkeypatch.setattr(torch.cuda, name, lambda *a, **k: _Event())
     monkeypatch.setattr(torch.cuda, "Event", lambda **k: _Event())
     monkeypatch.setattr(oe, "_MIN_STACK_BYTES", 256)
-    monkeypatch.setattr(oe.OffloadedExperts, "_stage", lambda self, n, device: emulated(n, dtype = torch.uint8))
+    monkeypatch.setattr(oe.OffloadedExperts, "_stage", lambda self, n: emulated(n, dtype = torch.uint8))
 
 
 def _swap(layers):
@@ -230,6 +230,40 @@ def test_a_stack_asked_for_by_an_interrupted_prompt_is_read_again(card):
         sw._enter(0, (long,), {})
         for row in _run(sw, layers, long), _run(sw, layers, long):
             assert torch.equal(row, want)
+
+
+def test_an_interrupted_prompts_copy_is_waited_for(card, monkeypatch):
+    layers = [Layer(s) for s in range(3)]
+    sw = _swap(layers)
+    sw.lift_experts({_CARD: _room(sw, 0)})
+    with torch.no_grad():
+        _run(sw, layers, torch.ones(2, _HIDDEN))
+        sw._enter(0, (torch.ones(40, _HIDDEN),), {})
+        asked = [e.whole for (e,) in sw._experts.layers if e.whole is not None]
+        waited = []
+        monkeypatch.setattr(_Event, "wait_event", lambda self, other: waited.append(other))
+        sw._enter(0, (torch.ones(2, _HIDDEN),), {})
+    assert len(asked) == 2 and waited == asked
+    assert all(e.whole is None for (e,) in sw._experts.layers)
+
+
+def test_reusing_the_staging_buffer_waits_for_every_card(monkeypatch):
+    done = []
+
+    class Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def synchronize(self):
+            done.append(self.name)
+
+    ex = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    cards = [torch.device("cuda", i) for i in range(2)]
+    ex.streams = {d: Stream(("copy", d)) for d in cards}
+    ex.staging, ex.staged = (None, torch.zeros(1 << 16, dtype = torch.uint8)), 1 << 16
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d: Stream(("run", d)))
+    assert ex._stage(100).numel() == 100
+    assert set(done) == {(kind, d) for kind in ("copy", "run") for d in cards}
 
 
 class Dense(torch.nn.Module):
