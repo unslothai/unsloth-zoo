@@ -64,14 +64,17 @@ __all__ = [
 ]
 
 from contextlib import contextmanager
+import contextvars
 import copy
 import functools
 import hashlib
 import json
 import mmap
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -779,6 +782,54 @@ def _available_host_bytes() -> int:
         return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError, AttributeError):
         return 0
+
+
+_SAVE_FOLDER = contextvars.ContextVar("_unsloth_frozen_table_save_folder", default=None)
+
+
+@contextmanager
+def decoded_tables_beside(folder):
+    token = _SAVE_FOLDER.set(os.fspath(folder) if folder else None)
+    try:
+        yield
+    finally:
+        _SAVE_FOLDER.reset(token)
+
+
+def _decoded_table_folder(nbytes: int) -> Optional[str]:
+    folder, available = _SAVE_FOLDER.get(), _available_host_bytes()
+    if nbytes <= _SMALL_TABLE_BYTES or folder is None or not available or nbytes <= 0.5 * available:
+        return None
+    os.makedirs(folder, exist_ok=True)
+    free = shutil.disk_usage(folder).free
+    if free < 2 * nbytes:
+        if nbytes <= 0.9 * available:
+            return None
+        raise RuntimeError(
+            f"Unsloth: saving this model decodes a lookup table of {nbytes / 2**30:.0f} GiB. That needs "
+            f"{2 * nbytes / 2**30:.0f} GiB of free disk space in {folder} (half of it only during the save), and "
+            f"{free / 2**30:.0f} GiB are free. Save the LoRA adapter instead, or save to a larger disk.")
+    return folder
+
+
+def decoded_table_buffer(shape, dtype) -> torch.Tensor:
+    """Uninitialized CPU tensor; if over half the free RAM, a mapped and already-deleted file (its pages can leave RAM)."""
+    shape = tuple(int(d) for d in shape)
+    nbytes = int(np.prod(shape, dtype=np.int64)) * torch.empty((), dtype=dtype).element_size()
+    folder = _decoded_table_folder(nbytes)
+    if folder is None:
+        return torch.empty(shape, dtype=dtype)
+    try:
+        with tempfile.TemporaryFile(dir=folder, prefix=".unsloth_table_") as f:
+            f.truncate(nbytes)
+            mapped = mmap.mmap(f.fileno(), nbytes)
+    except OSError as e:  # some network / FUSE folders cannot be mapped
+        if nbytes > 0.9 * _available_host_bytes():
+            raise RuntimeError(
+                f"Unsloth: a lookup table of {nbytes / 2**30:.0f} GiB does not fit in the RAM and {folder} cannot hold "
+                f"it in a mapped file ({e}). Save to a local disk instead.") from e
+        return torch.empty(shape, dtype=dtype)
+    return torch.frombuffer(mapped, dtype=dtype).view(shape)
 
 
 _SMALL_TABLE_BYTES = 256 << 20
@@ -1630,7 +1681,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
 
     def _decode_all(self, chunk_rows: int = 1 << 20) -> torch.Tensor:
         store = self.frozen_table_store
-        out = torch.empty((self.num_embeddings, *self.row_shape), dtype=self.table_dtype)
+        out = decoded_table_buffer((self.num_embeddings, *self.row_shape), self.table_dtype)
         for lo in range(0, self.num_embeddings, chunk_rows):
             ids = torch.arange(lo, min(lo + chunk_rows, self.num_embeddings))
             out[lo:lo + ids.numel()] = store.gather(ids, dtype=self.table_dtype).cpu()
@@ -2401,10 +2452,11 @@ def _install_save_guard(PreTrainedModel):
     @functools.wraps(original)
     def save_pretrained(self, save_directory, *args, **kwargs):
         _check_save_target(self, save_directory)
-        if not _prepare_full_table_save(self, args, kwargs):
-            return original(self, save_directory, *args, **kwargs)
-        with full_table_export():
-            return original(self, save_directory, *args, **kwargs)
+        with decoded_tables_beside(save_directory):
+            if not _prepare_full_table_save(self, args, kwargs):
+                return original(self, save_directory, *args, **kwargs)
+            with full_table_export():
+                return original(self, save_directory, *args, **kwargs)
 
     save_pretrained._unsloth_frozen_table_guard = True
     PreTrainedModel.save_pretrained = save_pretrained

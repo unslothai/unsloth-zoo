@@ -44,6 +44,7 @@ import sys
 import os
 import time
 import functools
+import itertools
 import re
 import ast
 import requests
@@ -1164,9 +1165,64 @@ def _requests_get_with_retries(url, timeout = (10, 120), headers = None, stream 
             return response
         except requests.exceptions.RequestException as e:
             last_error = e
+            if _github_api_refused(url, e): break  # the quota resets hourly: seconds later is the same answer
             if attempt + 1 < max_attempts:
                 time.sleep(2 ** attempt)
     raise last_error
+
+
+def _github_api_refused(url, error):
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return str(url).startswith("https://api.github.com/") and status in (403, 429)
+
+
+_RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _release_tags_from_feed():
+    text = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases.atom", max_attempts = 2).text
+    # The feed does not list the releases of one build by date; <updated> is the API's published_at.
+    entries = re.findall(r"<id>tag:github\.com,\d+:Repository/\d+/([^<]+)</id>\s*<updated>([^<]+)</updated>", text)
+    entries.sort(key = lambda entry: entry[1], reverse = True)
+    return [t for t, _ in entries if "-mix-" in t and _RELEASE_TAG.fullmatch(t)]
+
+
+def _latest_release_tags_without_api():
+    """Latest release tags without the API: the releases/latest redirect, then the feed, which does not mark the latest."""
+    try:
+        url = _requests_get_with_retries(f"{LLAMA_CPP_FORK_GIT_URL}/releases/latest", stream = True, max_attempts = 2).url
+        tag = url.partition("/releases/tag/")[2]
+        if _RELEASE_TAG.fullmatch(tag):
+            yield tag
+    except Exception as e:
+        logger.info("Unsloth: Could not read the %s releases page (%s).", LLAMA_CPP_FORK_REPO, e)
+    try:
+        yield from _release_tags_from_feed()
+    except Exception as e:
+        logger.info("Unsloth: Could not read the %s releases feed (%s).", LLAMA_CPP_FORK_REPO, e)
+
+
+def _release_assets_without_api(tag):
+    if not _RELEASE_TAG.fullmatch(tag or ""):
+        return None
+    base = f"{LLAMA_CPP_FORK_GIT_URL}/releases/download/{tag}"
+    try:
+        published = _requests_get_with_retries(f"{base}/{LLAMA_CPP_PREBUILT_SHA256_ASSET}", max_attempts = 2).json()
+        names = [n for n in published["artifacts"] if _RELEASE_TAG.fullmatch(n)]
+    except Exception as e:
+        logger.info("Unsloth: Could not read the assets of %s %s (%s).", LLAMA_CPP_FORK_REPO, tag, e)
+        return None
+    if not names:
+        return None
+    return {name: f"{base}/{name}" for name in names + [LLAMA_CPP_PREBUILT_SHA256_ASSET]}
+
+
+def _resolve_release_without_api(tag = None):
+    for candidate in itertools.islice([tag] if tag else _latest_release_tags_without_api(), 3):
+        assets = _release_assets_without_api(candidate)
+        if assets:
+            return candidate, assets
+    return None
 
 
 def _resolve_llama_cpp_release(releases_api = LLAMA_CPP_RELEASES_API):
@@ -1182,6 +1238,12 @@ def _resolve_llama_cpp_release(releases_api = LLAMA_CPP_RELEASES_API):
         assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
         return release["tag_name"], assets
     except Exception as e:
+        # Unauthenticated API calls are limited to 60 an hour per address, which Colab machines share.
+        if releases_api == LLAMA_CPP_PUBLISHED_RELEASES_API:
+            release = _resolve_release_without_api(tag)
+            if release is not None:
+                logger.info("Unsloth: Using llama.cpp release %s, found without the GitHub API (%s).", release[0], e)
+                return release
         logger.warning("Unsloth: Could not resolve a llama.cpp release (%s).", e)
         return None
 
@@ -1702,12 +1764,17 @@ def _fork_release_source_assets(tag, source_assets = None):
     otherwise reads the release by tag. Raises on failure."""
     assets = dict(source_assets or {})
     if _fork_source_asset_name(tag) not in assets or LLAMA_CPP_PREBUILT_SHA256_ASSET not in assets:
-        release = _requests_get_with_retries(
-            f"{LLAMA_CPP_PUBLISHED_RELEASES_API}/tags/{tag}", headers = _github_auth_headers(),
-        ).json()
-        if not isinstance(release, dict) or release.get("draft"):
-            raise RuntimeError(f"Unsloth: {LLAMA_CPP_FORK_REPO} has no published release {tag}.")
-        assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
+        try:
+            release = _requests_get_with_retries(
+                f"{LLAMA_CPP_PUBLISHED_RELEASES_API}/tags/{tag}", headers = _github_auth_headers(),
+            ).json()
+        except Exception:
+            assets = _release_assets_without_api(tag)
+            if assets is None: raise
+        else:
+            if not isinstance(release, dict) or release.get("draft"):
+                raise RuntimeError(f"Unsloth: {LLAMA_CPP_FORK_REPO} has no published release {tag}.")
+            assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
     published = _fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}
     artifacts = published.get("artifacts") if isinstance(published, dict) else None
     return assets, (artifacts if isinstance(artifacts, dict) else {})
@@ -1940,6 +2007,72 @@ def _unsupported_arch_message(arch, converter_location):
         f"UNSLOTH_LLAMA_CPP_SCRIPTS_DIR at a llama.cpp checkout that has "
         f"convert_hf_to_gguf.py, conversion/ and gguf-py/ together."
     )
+
+
+def _user_pinned_llama_cpp():
+    scripts_dir = os.environ.get("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", "").strip()
+    if scripts_dir and os.path.abspath(os.path.expanduser(scripts_dir)) != _internal_scripts_dir_pin:
+        return True
+    return any(os.environ.get(n, "").strip() for n in ("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "UNSLOTH_LLAMA_TAG"))
+
+
+def _newer_converter_for(architecture, converter_location, supported_types = None):
+    """Never changes the install (Unsloth Studio may run from it); the newer converter is staged separately."""
+    if not architecture:
+        return None
+    if _converter_maps_architecture(converter_location, architecture) and (
+        not supported_types or architecture in supported_types
+    ):
+        return None
+    if _user_pinned_llama_cpp() or not _converter_staging_enabled() or not _converter_network_allowed():
+        return None
+    try:
+        tag = _latest_converter_release_tag("")
+        installed = _staged_converter_tag(converter_location) or \
+            _read_prebuilt_marker(os.path.dirname(os.path.abspath(converter_location)))[1]
+        if not tag or tag == installed:
+            return None
+        location, text_archs, vision_archs = _download_convert_hf_to_gguf(staged_tag = tag)
+    except Exception as e:
+        logger.warning("Unsloth: Could not get a newer GGUF converter for %s (%s).", architecture, e)
+        return None
+    if architecture not in (set(text_archs or ()) | set(vision_archs or ())):
+        return None
+    print(f"Unsloth: The installed llama.cpp cannot convert `{architecture}` yet. Using the converter of "
+          f"release {tag} for this export.")
+    return location, text_archs, vision_archs
+
+
+def _newer_quantizer(quantizer_location):
+    if (_user_pinned_llama_cpp() or _force_compile_requested()
+            or not _auto_install_enabled() or not _converter_network_allowed()):
+        return None
+    try:
+        release = _resolve_llama_cpp_release(LLAMA_CPP_PUBLISHED_RELEASES_API)
+        if release is None:
+            return None
+        tag, assets = release
+        folder = os.path.join(_converter_cache_root(), f"llama-quantize-{tag}")
+        if os.path.abspath(quantizer_location).startswith(os.path.abspath(folder) + os.sep):
+            return None
+        try:
+            return check_llama_cpp(llama_cpp_folder = folder)[0]
+        except Exception:
+            pass
+        manifest = _fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_MANIFEST_ASSET)
+        checksums = (_fetch_release_json_asset(assets, LLAMA_CPP_PREBUILT_SHA256_ASSET) or {}).get("artifacts", {})
+        for name, url in _select_cpu_assets(tag, assets, manifest):
+            sha256 = (checksums.get(name) or {}).get("sha256")
+            if not sha256:
+                continue
+            print(f"Unsloth: The installed llama-quantize is too old for this model. Downloading the one of "
+                  f"release {tag}.")
+            return _stage_prebuilt_install(
+                folder, tag, name, url, expected_sha256 = sha256, source_assets = assets, checksums = checksums,
+            )[0]
+    except Exception as e:
+        logger.warning("Unsloth: Could not get a newer llama-quantize (%s).", e)
+    return None
 
 
 def _extract_converter_sources_into(tag, dest_folder, source_assets = None, archive_dir = None,
@@ -2236,6 +2369,11 @@ def _fork_release_tag_for(tag):
                 break
     except Exception as e:
         logger.warning("Unsloth: Could not list %s releases (%s).", LLAMA_CPP_FORK_REPO, e)
+        if not found:
+            try:
+                found = next((t for t in _release_tags_from_feed() if _upstream_tag_of(t) == tag), None)
+            except Exception:
+                pass
         return found or _staged_fork_release_tag_for(tag)
     if found:
         _FORK_RELEASE_TAGS[tag] = found
@@ -2549,11 +2687,15 @@ def _install_fork_release_source(llama_cpp_folder):
     return tag
 
 
+def _force_compile_requested():
+    return os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on")
+
+
 def _maybe_install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = False, print_output = False):
     """Gate for the prebuilt path; UNSLOTH_LLAMA_FORCE_COMPILE=1 always
     compiles. No exception ever propagates to install_llama_cpp."""
     try:
-        if os.environ.get("UNSLOTH_LLAMA_FORCE_COMPILE", "0").lower() in ("1", "true", "yes", "on"):
+        if _force_compile_requested():
             return None
         return _install_llama_cpp_prebuilt(llama_cpp_folder, gpu_support = gpu_support, print_output = print_output)
     except Exception as e:
@@ -2722,6 +2864,12 @@ def install_llama_cpp(
         if source_tag is not None:
             print(f"Unsloth: Using the {LLAMA_CPP_FORK_REPO} {source_tag} source.")
         else:
+            print(
+                f"Unsloth: No {LLAMA_CPP_FORK_REPO} release could be downloaded, so its default branch is cloned and "
+                f"built instead. That branch can be older than the releases: exporting a new model may fail with "
+                f"'Model ... is not supported'. If it does, check the connection to github.com or set GH_TOKEN, "
+                f"move `{llama_cpp_folder}` away and export again."
+            )
             print(f"Unsloth: Cloning {LLAMA_CPP_FORK_REPO}...")
             # H2: Quote path to handle spaces in directory names
             quoted_folder = shlex.quote(llama_cpp_folder) if not IS_WINDOWS else f'"{llama_cpp_folder}"'
@@ -4314,20 +4462,20 @@ def _qwen_already_handles_expert_aliases(conv_qwen_path):
 pass
 
 
-def _resolve_staged_convert_script():
+def _resolve_staged_convert_script(staged_tag = None):
     """Stage convert_hf_to_gguf.py, conversion/ and gguf-py/ from one llama.cpp
     revision and return (path, mtime_ns, size) for the staged entrypoint, or None.
 
     Same shape as the two resolvers above, so _get_llama_cpp_dir points at the stage
     and every later patch lands beside the trees the child actually imports. None
-    means "could not stage" and the caller falls back to the single-file download."""
+    means "could not stage"."""
     if not _converter_staging_enabled():
         logger.info(
             "Unsloth: UNSLOTH_CONVERTER_STAGE is off, so co-versioned converter "
             "sources will not be staged."
         )
         return None
-    repo, tag = _resolve_converter_revision(LLAMA_CPP_DEFAULT_DIR)
+    repo, tag = (LLAMA_CPP_FORK_REPO, staged_tag) if staged_tag else _resolve_converter_revision(LLAMA_CPP_DEFAULT_DIR)
     if not tag:
         return None
     stage_dir = _stage_converter_sources(tag, repo = repo or LLAMA_CPP_FORK_REPO)
@@ -4852,12 +5000,16 @@ def _converter_is_trusted_local(script_path):
         return False
 
 
-def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf"):
+def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag = None):
     # Resolve env vars + sibling mtimes each call; both feed the @lru_cache key
     # so re-pulled checkouts re-run the patcher. Anchor conversion/ to the
     # converter being patched (matters when UNSLOTH_LLAMA_CPP_SCRIPTS_DIR points
     # at a different checkout), not always LLAMA_CPP_DEFAULT_DIR.
-    local_script_info = _resolve_local_convert_script()
+    local_script_info = _resolve_local_convert_script() if staged_tag is None else None
+    if staged_tag is not None:
+        local_script_info = _resolve_staged_convert_script(staged_tag)
+        if local_script_info is None:
+            raise _ConverterSourcesIncomplete(f"Unsloth: The converter of llama.cpp {staged_tag} could not be staged.")
     # An explicit revision pin outranks everything discovered on disk, since it is
     # what the unsupported-architecture message tells people to set.
     # UNSLOTH_LLAMA_CPP_SCRIPTS_DIR still outranks the pin, being more specific.
@@ -6918,6 +7070,16 @@ def convert_to_gguf(
 
     _require_safe_bin_checkpoint_load(input_folder)
 
+    _architectures = config_file.get("architectures") or ()
+    _architecture = _architectures[0] if _architectures else None
+    _newer = _newer_converter_for(
+        _architecture, converter_location, (supported_vision_archs or set()) | (supported_text_archs or set()),
+    )
+    if _newer is not None:
+        converter_location, _newer_text_archs, _newer_vision_archs = _newer
+        if supported_text_archs is not None: supported_text_archs = _newer_text_archs
+        if supported_vision_archs is not None: supported_vision_archs = _newer_vision_archs
+
     # Decided BEFORE resolving the converter, so the resolution is scoped to the
     # halves this call really converts.
     if is_vlm and supported_vision_archs is not None:
@@ -6931,8 +7093,6 @@ def convert_to_gguf(
 
     # Resolve, once, which converter and which `gguf` the child will run with; a
     # consistent install is left untouched. See _resolve_converter_and_gguf.
-    _architectures = config_file.get("architectures") or ()
-    _architecture = _architectures[0] if _architectures else None
     converter_location, _gguf_py_pin, _gguf_report = _resolve_converter_and_gguf(
         converter_location, sys.executable, _architecture, is_vlm,
     )
@@ -7269,7 +7429,11 @@ def convert_to_gguf(
                     skew_note = _gguf_skew_diagnosis(
                         converter_location, command[0], _gguf_report, _architecture,
                     )
-                raise RuntimeError(f"Unsloth: Failed to convert {description} to GGUF with command `{cmd}`: {e}{details}{repair_note}{no_mtp_note}{skew_note}")
+                arch_note = ""
+                unsupported = re.search(r"Model (\S+) is not supported", captured)
+                if unsupported:
+                    arch_note = "\n--- unsloth ---\n" + _unsupported_arch_message(unsupported.group(1), converter_location)
+                raise RuntimeError(f"Unsloth: Failed to convert {description} to GGUF with command `{cmd}`: {e}{details}{repair_note}{no_mtp_note}{skew_note}{arch_note}")
 
         # Its partial output was just removed, so validation would fail for nothing.
         if optional_failed:
@@ -7540,12 +7704,13 @@ def quantize_gguf(
             raise FileNotFoundError(f"Unsloth: imatrix file `{imatrix}` does not exist.")
         _extra_flags = f"--imatrix {_quote(imatrix)} " + _extra_flags
 
-    command = (
-        f"{_quote(quantizer_location)} {_extra_flags}"
+    arguments = (
+        f"{_extra_flags}"
         # Validated above as a bare token, so quoting would only add a pair of
         # quotes that cmd.exe did not see in previous releases.
         f"{_quote(input_gguf)} {_quote(output_gguf)} {quant_type} {n_threads}"
     )
+    command = f"{_quote(quantizer_location)} {arguments}"
 
     if print_output:
         print(f"Unsloth: Quantizing to {_display_quant_type}...")
@@ -7556,29 +7721,43 @@ def quantize_gguf(
                 "output=Q6_K, token_embd=Q6_K)."
             )
 
-    try:
-        if print_output:
-            result = subprocess.run(command, shell=True, check=True,
-                                  encoding="utf-8", errors="replace",
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            print(result.stdout)
-        else:
-            # Capture so llama-quantize's output can be surfaced on failure.
-            subprocess.run(command, shell=True, check=True,
-                           encoding="utf-8", errors="replace",
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    newer_quantizer = None
+    while True:
+        try:
+            if print_output:
+                result = subprocess.run(command, shell=True, check=True,
+                                      encoding="utf-8", errors="replace",
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                print(result.stdout)
+            else:
+                subprocess.run(command, shell=True, check=True,
+                               encoding="utf-8", errors="replace",
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            break
 
-    except subprocess.CalledProcessError as e:
-        if print_output and hasattr(e, 'stdout') and e.stdout:
-            print(e.stdout)
-        details = ""
-        for label, stream in (("stderr", getattr(e, "stderr", None)),
-                              ("stdout", getattr(e, "stdout", None))):
-            if not stream: continue
-            text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
-            text = text.strip()
-            if text: details += f"\n--- llama-quantize {label} ---\n{text}"
-        raise RuntimeError(f"Failed to quantize {input_gguf} to {_display_quant_type}: {e}{details}")
+        except subprocess.CalledProcessError as e:
+            details = ""
+            for label, stream in (("stderr", getattr(e, "stderr", None)),
+                                  ("stdout", getattr(e, "stdout", None))):
+                if not stream: continue
+                text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
+                text = text.strip()
+                if text: details += f"\n--- llama-quantize {label} ---\n{text}"
+            too_old = "unknown model architecture" in details
+            if too_old and newer_quantizer is None:
+                newer_quantizer = _newer_quantizer(quantizer_location)
+                if newer_quantizer is not None:
+                    command = f"{_quote(newer_quantizer)} {arguments}"
+                    continue
+            if print_output and hasattr(e, 'stdout') and e.stdout:
+                print(e.stdout)
+            if too_old:
+                details += (
+                    f"\n--- unsloth ---\nThe llama-quantize at `{newer_quantizer or quantizer_location}` does not know "
+                    f"this model's architecture yet. Update llama.cpp, or export with a type the converter writes "
+                    f"itself (`bf16`, `f16` or `q8_0`)."
+                )
+            raise RuntimeError(f"Failed to quantize {input_gguf} to {_display_quant_type}: {e}{details}")
 
     # Verify output exists and get size using pathlib
     output_path = Path(output_gguf)

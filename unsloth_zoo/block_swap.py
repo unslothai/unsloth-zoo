@@ -1006,6 +1006,11 @@ def _own_slot_weights(b):
     b.slot = None
 
 
+def _card(d):
+    d = torch.device(d)
+    return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
+
+
 class _GraphUse:
     # entered: a backward reached this call's output (else the input-grad hook is a partial backward).
     __slots__ = ("__weakref__", "entered")
@@ -1853,6 +1858,8 @@ class BlockSwap:
     _disk_seen = {}
     _disk_decoders = {}
     _owner = None
+    _experts = None
+    _experts_declined = False
     _ckpt_index = None
 
     def __init__(self, layers, n, prefetch_depth = 2, device = None, placement = "tail", model = None):
@@ -2861,21 +2868,28 @@ class BlockSwap:
         self._host_vram_promoted_bytes = max(0, getattr(self, "_host_vram_promoted_bytes", 0) - nbytes)
         return moved, nbytes
 
+    def _can_lift(self, disk = False):
+        """Every swapped layer is a plain copy in host RAM, in card memory or (`disk`) on disk, each on one card, and none
+        is in use."""
+        if not self.blocks or self.lifted or self._experts is not None or self.__dict__.get("_held") or os.environ.get(
+                "UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in ("0", "false", "no", "off"):
+            return False
+        if getattr(self, "_disk_tier", None) is not None:
+            if not disk:
+                return False
+            self._disk_tier.drain()
+
+        def plain(b):
+            if b.disk_state or b.pending or b.compressed() or len(b.sizes) != 1 or _card(b.home).type != "cuda":
+                return False
+            return disk if b.disk is not None else len(b.host_buf) == 1 and len(b.host) == len(b.params)
+        return all(plain(b) for b in self.blocks)
+
     def lift(self, budgets):
         """Keep every swapped layer in card memory until unlift() (`budgets`: card -> bytes beside the slot pool, may
         be negative). All or nothing: (0, 0) when a layer is not a plain host RAM copy or they do not all fit."""
-        if not self.blocks or self.lifted or os.environ.get("UNSLOTH_OFFLOAD_HOST_TO_VRAM", "1").strip().lower() in (
-                "0", "false", "no", "off"):
-            return 0, 0
-
-        def card(d):
-            d = torch.device(d)
-            return torch.device(d.type, torch.cuda.current_device()) if d.type == "cuda" and d.index is None else d
-
-        if (getattr(self, "_disk_tier", None) is not None or self.__dict__.get("_held")
-                or any(b.disk is not None or b.disk_state or b.pending or b.compressed() or len(b.sizes) != 1
-                       or len(b.host_buf) != 1 or len(b.host) != len(b.params) or card(b.home).type != "cuda"
-                       for b in self.blocks)):
+        card = _card
+        if not self._can_lift():
             return 0, 0
         need, room = {}, {}
         for b in self.blocks:
@@ -2929,13 +2943,58 @@ class BlockSwap:
 
     def unlift(self):
         """Back to layers streamed from host RAM; the frozen host copies never left, so nothing is copied."""
-        if not self.__dict__.pop("_lifted", False):
+        experts = self.__dict__.pop("_experts", None)
+        if not self.__dict__.pop("_lifted", False) and experts is None:
             return 0
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         for b in self.blocks:
             b.evict()
+        if experts is not None:
+            experts.close()
+            torch.cuda.empty_cache()   # its cache took all the free memory, in blocks no training step asks for
         self._refill_pool()
+        return len(self.blocks)
+
+    def lift_experts(self, budgets):
+        """For one generate: every swapped layer's weights but its expert stacks move to the card, and each forward
+        reads only the routed experts, from a cache in the rest of `budgets` (as in `lift`) or from where
+        the layer is stored. A layer without such stacks moves whole. The number of layers; 0 when none has any, one is stored
+        encoded, there is no room, or this model runs its experts past their module. unlift() undoes it."""
+        if self._experts_declined or not self._can_lift(disk = True) or any(b.in_vram() for b in self.blocks):
+            return 0
+        from .offloaded_experts import OffloadedExperts, expert_stacks
+        stacks = [expert_stacks(b) for b in self.blocks]
+        if not any(stacks):
+            return 0
+        room = {}
+        for d, n in (*budgets.items(), *self._pool_sizes()):
+            room[_card(d)] = room.get(_card(d), 0) + int(n)
+        for dev in self.streams:
+            torch.cuda.synchronize(dev)
+        self._harvest()
+        for b in self.blocks:
+            b.evict()
+        self.free, self._slab_views = {}, {}
+        experts = None
+        try:
+            with _no_inference_mode():
+                experts = OffloadedExperts(self.blocks, {b.home: room.get(_card(b.home), 0) for b in self.blocks}, stacks)
+            for dev in self.streams:
+                torch.cuda.synchronize(dev)
+        except (torch.cuda.OutOfMemoryError, MemoryError):
+            pass
+        finally:
+            if experts is None:
+                torch.cuda.empty_cache()
+                self._refill_pool()
+        if experts is None:
+            return 0
+        for b, views in zip(self.blocks, experts.views):
+            for p, t in zip(b.params, views):
+                p.data = t
+            b.resident = True
+        self._experts = experts
         return len(self.blocks)
 
     def _pool_sizes(self):
@@ -3418,6 +3477,8 @@ class BlockSwap:
 
     def _pre(self, i):
         def hook(module, args, kwargs):
+            if self._experts is not None and module.training:
+                self.unlift()   # a checkpointed training forward runs without gradients first
             if _checkpoints_in_forward(module) and self._wrap_checkpoint(module, i):
                 # The swap runs inside the checkpointed function (_wrap_checkpoint); here only the device move.
                 return self._move(i, args, kwargs)
@@ -3460,8 +3521,14 @@ class BlockSwap:
 
     @_opaque
     def _enter(self, i, args, kwargs):
-        if self.lifted:
-            return self._move(i, args, kwargs)
+        if self._experts is not None and torch.is_grad_enabled():
+            self.unlift()   # a backward reads the weights again, after other layers used the shared stack
+        if self.lifted or self._experts is not None:
+            moved = self._move(i, args, kwargs)
+            if self._experts is not None:
+                a, k = (args, kwargs) if moved is None else moved
+                self._experts.enter(i, next((t for t in a if isinstance(t, torch.Tensor)), k.get("hidden_states")))
+            return moved
         b = self.blocks[i]
         self.current = self.indices[i]
         tier = getattr(self, "_disk_tier", None)
@@ -3540,7 +3607,14 @@ class BlockSwap:
 
     @_opaque
     def _leave(self, i, module, output):
-        if self.lifted:
+        if self.lifted or self._experts is not None:
+            if self._experts is not None and not self._experts.served(i):
+                # The layer reached its experts past their module: this output is wrong, whole layers serve it instead.
+                self._experts_declined = True
+                error = RuntimeError("Unsloth: a layer read its offloaded experts without asking for them. Set "
+                                     "UNSLOTH_DECODE_EXPERT_CACHE=0 to stream whole layers instead.")
+                error._unsloth_needs_whole_layers = True
+                raise error
             return output
         b = self.blocks[i]
         use = self.__dict__.get("_open_use", {}).pop(i, None) if self._input_hooked[i] else None
@@ -3812,6 +3886,10 @@ class BlockSwap:
     @_opaque
     def enter(self, idx):
         """Make layer `idx` resident for code that bypasses the forward hooks (fast decode)."""
+        if self._experts is not None:
+            # A decode loop of its own may run the experts past their module: it gets whole layers from here on.
+            self._experts_declined = True
+            self.unlift()
         i = -1 if self.lifted else self.pos.get(idx, -1)
         if 0 <= i < len(self.blocks):
             tier = getattr(self, "_disk_tier", None)
@@ -3843,7 +3921,7 @@ class BlockSwap:
         owner = self._owner() if getattr(self, "_owner", None) is not None else None
         if owner is not None and getattr(self, "_per_block_pack", False):
             owner.__dict__.pop("_unsloth_block_swap_per_block", None)
-        if self.__dict__.get("_lifted", False):
+        if self.__dict__.get("_lifted", False) or self.__dict__.get("_experts") is not None:
             BlockSwap.unlift(self)
         try:
             _LIVE_SWAPS.discard(self)
@@ -4535,19 +4613,25 @@ def _flash_backward_bytes_per_token(text, hidden):
 _MLP_BYTES_PER_TOKEN = 10
 _HIDDEN_BYTES_PER_TOKEN = 18
 _POST_NORM_BYTES_PER_TOKEN = 8
+# The MLP works on one residual stream. Qwen4-35B-A3B (4 streams) on an L4: the peak grows by 178 B/token/hidden over
+# 480 steps of 7,000 to 7,800 tokens. Rows past this length were measured higher (up to 235).
+_STREAM_WIDE_ROW_TOKENS = 16384
 _KNOWN_BATCH_FRAGMENTATION = 1 / 16
 _KNOWN_BATCH_SAFETY_BYTES = 128 << 20
 _KNOWN_BATCH_MARGIN_BYTES = 256 << 20
 
 
-def _known_batch_activations(text, tokens, hidden, flash_attention):
+def _known_batch_activations(text, tokens, hidden, flash_attention, seq_len = 0):
     wide = _config_get(text, "intermediate_size") or 0
     wide = max(int(w) for w in wide) if isinstance(wide, (list, tuple)) and wide else int(wide or 0)
     kind = str(_config_get(text, "model_type") or "")
-    per_token = _MLP_BYTES_PER_TOKEN * (wide or 4 * hidden) + _HIDDEN_BYTES_PER_TOKEN * hidden
+    mlp, streams = _MLP_BYTES_PER_TOKEN * (wide or 4 * hidden), residual_streams(text)
+    per_token = _HIDDEN_BYTES_PER_TOKEN * hidden
     if kind.startswith(("gemma2", "gemma3", "gemma4", "glm4")):
         per_token += _POST_NORM_BYTES_PER_TOKEN * hidden
-    per_token = max(per_token, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden) * residual_streams(text)
+    if seq_len > _STREAM_WIDE_ROW_TOKENS:
+        mlp *= streams
+    per_token = max(mlp + per_token * streams, _ACTIVATION_BYTES_PER_TOKEN_HIDDEN * hidden * streams)
     if flash_attention:
         per_token += _flash_backward_bytes_per_token(text, hidden)
     if os.environ.get("UNSLOTH_FORCE_FLOAT32", "0") == "1":
@@ -4569,7 +4653,7 @@ def training_step_bytes(config, seq_len, batch_size = 1, extra_bytes = 0, flash_
     if logit_rows is None:
         logit_rows = _fused_loss_rows(tokens, hidden, vocab) or 2048
     kernel, states = _linear_attention_bytes(text, seq_len, batch_size)
-    base = max(_known_batch_activations(text, tokens, hidden, flash_attention), min(tokens, logit_rows) * vocab * 4)
+    base = max(_known_batch_activations(text, tokens, hidden, flash_attention, int(seq_len)), min(tokens, logit_rows) * vocab * 4)
     base += int(extra_bytes) + states
     return int(base + base * _KNOWN_BATCH_FRAGMENTATION + _KNOWN_BATCH_SAFETY_BYTES + kernel)
 

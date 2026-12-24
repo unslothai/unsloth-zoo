@@ -41,13 +41,16 @@ from .runtime import (
     available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+from .bnb_experts import (
+    FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
+)
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
 from unsloth_zoo.quantization_skip_names import (
     patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
 )
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
-    patch_cpu_router_aux_ga,
+    patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
     store_frozen_linears_in_bf16,
 )
 
@@ -444,6 +447,24 @@ def _merged_16bit_dtype(model):
     if checkpoint in (torch.bfloat16, torch.float16):
         return checkpoint
     return torch.bfloat16 if cpu_bf16_supported() else torch.float16
+
+
+def _kept_fp32(model):
+    """Predicate for params a 16-bit save keeps in fp32, as on GPU (_cast_state_dict_16bit): 16-bit rounding can change MoE expert picks."""
+    names = {name for module in model.modules() for name in getattr(module, "_keep_in_fp32_modules_strict", None) or ()}
+    pattern = "|".join(rf"(^|\.){re.escape(name)}($|\.)" for name in sorted(names))
+    return re.compile(pattern).search if names else (lambda name: None)
+
+
+def _cast_16bit(model, target):
+    kept = _kept_fp32(model)
+    tensors = lambda: itertools.chain(model.named_parameters(), model.named_buffers())
+    fp32 = {name: t.data for name, t in tensors() if t.dtype == torch.float32 and kept(name)}
+    model = model.to(target)
+    for name, t in tensors():
+        if name in fp32:
+            t.data = fp32[name]
+    return model
 
 
 def _fp32_weights_fit(model_name, token, revision, trust_remote_code, **kwargs):
@@ -1603,6 +1624,7 @@ class FastCPUModel:
 
         # As on GPU: a name in the skip list ("router") also keeps what is below that module in 16-bit.
         patch_should_convert_module()
+        patch_weight_converter_kwargs()
         quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         head_config_built = False
@@ -1679,11 +1701,17 @@ class FastCPUModel:
             trust_remote_code = trust_remote_code,
         )
         decoded_weights = decode_modelopt_weights() if modelopt is not None else contextlib.nullcontext()
+        packed_experts = None
+        if use_4bit and quant_method == "bitsandbytes":
+            packed_experts = load_4bit_experts(_checkpoint_keys(
+                model_name, token = token, revision = revision, variant = kwargs.get("variant"), **probe_kwargs))
         own_matching = transformers_skip_matching(_keeps_transformers_matching(
             model_name, kwargs.get("config"), token, revision, probe_kwargs, kwargs.get("variant")))
-        with warnings.catch_warnings(), decoded_weights, own_matching:
+        with warnings.catch_warnings(), decoded_weights, own_matching, packed_experts or contextlib.nullcontext():
             warnings.simplefilter("ignore")
             model = None
+            if packed_experts is not None and packed_experts.key_mapping:
+                load_kwargs["key_mapping"] = {**packed_experts.key_mapping, **(kwargs.pop("key_mapping", None) or {})}
             try:
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
             except RuntimeError as error:
@@ -1698,6 +1726,8 @@ class FastCPUModel:
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+        if packed_experts is not None and use_4bit:
+            packed_experts.finish(model, None if auto_dtype else dtype)
         if modelopt is not None:
             drop_modelopt_quantization_config(model)
         _dequantize_compressed_linears(model)
@@ -1948,6 +1978,14 @@ class FastCPUModel:
             if remapped is not target_modules:
                 target_modules = remapped
                 remapped_targets = True
+                frozen_experts_note = getattr(model, "unsloth_frozen_experts_note", None)
+                if callable(frozen_experts_note):
+                    # As on GPU: plain MLP names leave these expert stacks frozen, only target_parameters trains them.
+                    named = {requested_targets} if isinstance(requested_targets, str) else set(requested_targets)
+                    if kwargs.get("target_parameters") is None and kwargs.get("finetune_mlp_modules", True) and \
+                            named & {"all-linear", *_MOE_MLP_LEAVES}:
+                        print(frozen_experts_note(r))
+                    requested_targets = []
             # Trained in full whatever the remapper returned (it may hand back the list it was given).
             if embeddings:
                 modules_to_save = list(dict.fromkeys([*(modules_to_save or []), *embeddings]))
@@ -1996,6 +2034,8 @@ class FastCPUModel:
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
+        if mlp and isinstance(target_modules, list):
+            target_modules += [t for t in per_expert_targets(model, requested_targets) if t not in target_modules]
         if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
             layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
                 not isinstance(layers_to_transform, bool) else (layers_to_transform or None)
@@ -2123,6 +2163,7 @@ class FastCPUModel:
             target_modules = _cpu_layer_targets(model, target_modules, layers_to_transform, layers_pattern,
                                                 allow_empty = bool(kwargs.get("target_parameters")))
             layers_to_transform = layers_pattern = None
+        layers_pattern = _outer_layers_pattern(model, layers_to_transform, layers_pattern)
         # FastModel.get_peft_model(task_type = ...) is the caller's, as on GPU; omitted or None picks it from the model.
         task = kwargs.pop("task_type", None) or ("SEQ_CLS" if _is_sequence_classifier(model) else "CAUSAL_LM")
         config = LoraConfig(
@@ -2349,6 +2390,23 @@ def _total_transformer_layers(model):
     return None
 
 
+def _outer_layers_pattern(model, layers_to_transform, layers_pattern = None):
+    """PEFT < 0.20 reads a name's last number as the layer, so name the outer stack ("layers") as the pattern."""
+    if not layers_to_transform or layers_pattern:
+        return layers_pattern
+    from peft import LoraConfig
+    from peft.tuners.tuners_utils import check_target_module_exists
+
+    probe = LoraConfig(target_modules = ["proj"], layers_to_transform = [1])
+    if check_target_module_exists(probe, "model.layers.1.experts.0.proj"):
+        return layers_pattern
+    names = [name.split(".") for name, _ in model.named_modules()]
+    numbered = [(name, [i for i in range(2, len(name) - 1) if name[i].isdigit()]) for name in names]
+    if not any(len(at) > 1 for _, at in numbered):
+        return layers_pattern
+    return sorted({name[at[0] - 1] for name, at in numbered if at})
+
+
 def _cpu_layer_targets(model, targets, layers, pattern, allow_empty = False):
     if targets.lower() == "all-linear":
         from peft import LoraConfig
@@ -2477,7 +2535,11 @@ def _is_bnb_expert_stack(param):
 def _is_packed_expert_stack(param):
     # Left out, PEFT's v4 conversion fuses bare gate_proj / up_proj onto gate_up_proj at rank 2r (or freezes it).
     shape = getattr(param, "_original_shape", None)
-    return getattr(param, "packed_format", None) is not None and shape is not None and len(shape) == 3
+    # An MXFP4 stack takes one only where its model gives PEFT the logical shape as `ds_shape` (NemoChonk).
+    packed = getattr(param, "packed_format", None) is not None or (
+        getattr(param, "mxfp4_scales", None) is not None and getattr(param, "ds_shape", None) is not None
+    )
+    return packed and shape is not None and len(shape) == 3
 
 
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None,
@@ -3620,7 +3682,7 @@ def _split_saved_vocab(model):
     return originals[0] is originals[1] and weights[0].data_ptr() != weights[1].data_ptr()
 
 
-def _merged_copy(model, save_method):
+def _merged_copy(model, save_method, grid = None):
     if save_method == "lora":
         return model, True
     has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
@@ -3636,7 +3698,7 @@ def _merged_copy(model, save_method):
             # Before .to(): it would cast the fp8 codes without their scale.
             _dequantize_fp8_tables(model)
             if save_method == "merged_16bit" and model.dtype == torch.float32:
-                model = model.to(_merged_16bit_dtype(model))
+                model = _cast_16bit(model, _merged_16bit_dtype(model))
             elif save_method == "merged_float32":
                 model = model.to(torch.float32)
         return model, False
@@ -3660,24 +3722,56 @@ def _merged_copy(model, save_method):
             module.weight.data = module.weight.data.float()
     target = _merged_16bit_dtype(model)
     split_vocab = _split_saved_vocab(merged)
-    merged = merged.merge_and_unload()
+    narrow = save_method == "merged_16bit" and _model_dtype(merged.get_base_model()) == torch.float32
+    if save_method == "merged_16bit" or grid is not None:
+        _merge_rounded(merged, grid or (target if narrow else None),
+                       _kept_fp32(merged) if save_method == "merged_16bit" else None)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message = "All adapters are already merged")
+        merged = merged.merge_and_unload()
     # Older PEFT leaves the base config unchanged. A reload would discard one trained table.
     if (split_vocab and merged.get_input_embeddings().weight.data_ptr()
             != merged.get_output_embeddings().weight.data_ptr()):
         merged.config.tie_word_embeddings = False
-    if save_method == "merged_16bit" and merged.dtype == torch.float32:
-        merged = merged.to(target)
-    elif save_method == "merged_float32":
+    if save_method == "merged_float32":
         merged = merged.to(torch.float32)
+    elif narrow or merged.dtype == torch.float32:
+        merged = _cast_16bit(merged, target)
     return merged, False
+
+
+def _merge_rounded(merged, dtype, kept = None):
+    """Merge each LoRA of this copy in float32 and round it as the streamed save does, to `dtype` or its own 16 bits."""
+    from peft.tuners.lora import LoraLayer
+    from unsloth_zoo.saving_utils import _sample_rows, _store_merged, _with_base_rows
+    for name, module in merged.get_base_model().named_modules():
+        if not isinstance(module, LoraLayer) or set(module.active_adapters) <= set(module.merged_adapters):
+            continue
+        base, field = module.get_base_layer(), getattr(module, "parameter_name", "weight")
+        param = getattr(base, field, None)
+        if (not isinstance(param, torch.Tensor) or param.ndim < 2 or getattr(base, "weight_packed", None) is not None
+                or param.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
+            continue
+        key = f"{name.replace('.base_layer', '')}.{field}"
+        rounded = dtype or param.dtype
+        if rounded == torch.float32 or (kept is not None and param.dtype == torch.float32 and kept(key)):
+            continue
+        param.data = param.data.float()
+        for part, factor in module.named_parameters():
+            if not part.startswith("base_layer") and factor.is_floating_point():
+                factor.data = factor.data.float()
+        before = _sample_rows(param.data)
+        module.merge()
+        param.data = _store_merged(_with_base_rows(param.data, before), rounded, key)
 
 
 class _EmbeddingLoraSource:
     """Write the PEFT embedding delta in vocabulary blocks, without touching the live base."""
-    def __init__(self, layer):
-        self.layer = layer
+    def __init__(self, layer, rounded, key):
+        self.layer, self.rounded, self.key = layer, rounded, key
 
     def write_blocks(self, f, shape, dtype):
+        from unsloth_zoo.saving_utils import _sample_rows, _store_merged, _with_base_rows
         layer = self.layer
         name = layer.active_adapters[0]
         weight = layer.base_layer.weight.detach()
@@ -3685,7 +3779,9 @@ class _EmbeddingLoraSource:
         step = max(1, _WRITE_CAST_ELEMENTS // shape[1])
         for start in range(0, shape[0], step):
             delta = a[:, start:start + step].T.float() @ b.T
-            block = delta.mul_(layer.scaling[name]).add_(weight[start:start + step])
+            before = _sample_rows(weight[start:start + step])
+            block = _with_base_rows(delta.mul_(layer.scaling[name]).add_(weight[start:start + step]), before)
+            block = _store_merged(block, self.rounded, f"{self.key}.{start}")
             f.write(memoryview(block.to(dtype).contiguous().view(torch.uint8).numpy()))
         return True
 
@@ -4009,32 +4105,6 @@ def _expert_bank_shape(param, quantized_only = False):
     return tuple(param.shape)
 
 
-def _dequantized_expert(weight, expert):
-    """One expert of a 4-bit stack, bit-identical to dequantizing the whole stack."""
-    import bitsandbytes as bnb
-    from bitsandbytes.functional import QuantState
-
-    state = weight.quant_state
-    shape = tuple(weight._original_shape)
-    per_expert = shape[1] * shape[2]
-    flat = weight.data.reshape(-1)
-    per_element = 2 * flat.element_size()
-    if per_expert % state.blocksize or per_expert % per_element:
-        # Experts not on a block boundary: dequantize the stack once and take the slice.
-        return bnb.functional.dequantize_4bit(weight.data, state).reshape(shape)[expert]
-    absmax = state.absmax
-    if getattr(state, "nested", False):
-        absmax = bnb.functional.dequantize_blockwise(state.absmax, state.state2) + state.offset
-    blocks = per_expert // state.blocksize
-    sub = QuantState(
-        absmax = absmax.float()[expert * blocks : (expert + 1) * blocks].contiguous(),
-        shape = torch.Size(shape[1:]), code = state.code, blocksize = state.blocksize,
-        quant_type = state.quant_type, dtype = state.dtype,
-    )
-    count = per_expert // per_element
-    return bnb.functional.dequantize_4bit(flat[expert * count : (expert + 1) * count].unsqueeze(-1), sub)
-
-
 class _ExpertSource:
     """One dense expert of an (experts, out, in) bank at a time. PEFT packs A by expert and B by rank then expert."""
     def __init__(self, weight, wrapper):
@@ -4044,7 +4114,7 @@ class _ExpertSource:
 
     def expert(self, index):
         if type(self.weight).__name__ == "Params4bit":
-            return _dequantized_expert(self.weight, index)
+            return decode_expert(self.weight, index)
         return self.weight[index]
 
     @torch.no_grad()
@@ -4178,7 +4248,7 @@ def _merged_weight(module, to_float, float_adapters = False):
     float_adapters: 16-bit adapter factors join on fp32 scratch too (PEFT returns the delta in the adapter dtype)."""
     base = module.get_base_layer()
     live = base.weight.data
-    scratch = live.float() if to_float else live.clone()
+    scratch = live.float() if to_float and live.dtype != torch.float32 else live.clone()
     adapters = [(p, p.data) for n, p in module.named_parameters() if float_adapters and not n.startswith("base_layer")
                 and p.dtype in (torch.bfloat16, torch.float16)]
     base.weight.data = scratch
@@ -4192,6 +4262,14 @@ def _merged_weight(module, to_float, float_adapters = False):
             p.data = data
         module.merged_adapters.clear()
     return scratch
+
+
+def _merged_weight_16bit(module, dtype, key):
+    """The merge as the GPU save rounds it: in float32, then once to `dtype`, to nearest unless that drops more than 2%
+    of the LoRA (UNSLOTH_MERGE_ROUNDING). `key`: the tensor's name, which makes the random rounding reproducible."""
+    from unsloth_zoo.saving_utils import _sample_rows, _store_merged, _with_base_rows
+    before = _sample_rows(module.get_base_layer().weight.data)
+    return _store_merged(_with_base_rows(_merged_weight(module, True, True), before), dtype, key)
 
 
 def _shard_bytes(size):
@@ -4284,7 +4362,7 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
-            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _EmbeddingLoraSource, _ExpertSource)) and make.write_blocks(f, shape, dtype):
+            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _EmbeddingLoraSource, _ExpertSource, FusedExpertsSource)) and make.write_blocks(f, shape, dtype):
                 continue
             value = make()
             if tuple(value.shape) != shape:
@@ -4379,10 +4457,11 @@ def _weight_file_stats(save_directory):
     return stats
 
 
-def _stream_merged_save(model, save_directory, save_method, max_shard_size = None):
+def _stream_merged_save(model, save_directory, save_method, max_shard_size = None, grid = None):
     """Writes the merged checkpoint shard by shard from the live model (peak RSS about the model plus one shard,
     instead of a full deepcopy). Same tensors, names, dtypes and config as merge_and_unload().save_pretrained().
-    Returns False when the model needs the copying path."""
+    `grid`: 16-bit dtype a later step casts the weights to; merged ones are rounded to its values already here, so that
+    the cast keeps the LoRA. Returns False when the model needs the copying path."""
     # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
         if (save_method not in ("merged_16bit", "merged_float32")
@@ -4405,6 +4484,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     if save_method == "merged_float32":
         target = torch.float32
+    kept_fp32 = _kept_fp32(hf) if save_method == "merged_16bit" else (lambda name: None)
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
@@ -4480,18 +4560,24 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         elif out in token_tables:
             make, dtype = token_tables[out], tensor.dtype
         elif packed and owner in lora and key.endswith(".base_layer.weight") and type(lora[owner]).__name__ == "Embedding":
-            make, dtype = _EmbeddingLoraSource(lora[owner]), tensor.dtype
+            make, dtype = _EmbeddingLoraSource(lora[owner], grid or target or tensor.dtype, out), tensor.dtype
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
-            make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
             dtype = torch.float32 if to_float else tensor.dtype
+            rounded = dtype if dtype == torch.float32 and kept_fp32(out) else grid or target or dtype
+            if tensor.ndim == 2 and rounded in (torch.bfloat16, torch.float16):
+                make = functools.partial(_merged_weight_16bit, lora[owner], rounded, out)
+                dtype = rounded
+            else:
+                make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
         elif stored:
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
             make, dtype = (lambda t = tensor: t.detach()), tensor.dtype
-        if target is not None and dtype.is_floating_point:
+        if target is not None and dtype.is_floating_point and not (dtype == torch.float32 and kept_fp32(out)):
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
+    entries = fuse_per_expert_entries(entries)
     if expert_adapters or not _prepare_stream_save_layout(hf, entries, allow_rename = bool(packed)):
         return False
 
@@ -4550,16 +4636,16 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     return True
 
 
-def _save_merged(model, save_directory, save_method, **kwargs):
-    """Streamed merge when the model allows it, else the full merged copy."""
+def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
+    """Streamed merge when the model allows it, else the full merged copy. `grid`: see _stream_merged_save."""
     if save_method not in ("lora", "merged_16bit", "merged_float32"):
         # An unknown name would fall through every dtype branch and silently save the model's native dtype.
         raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
-        model, save_directory, save_method, kwargs.get("max_shard_size"),
+        model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
         return
-    merged, _ = _merged_copy(model, save_method)
+    merged, _ = _merged_copy(model, save_method, grid)
     before = _weight_file_stats(save_directory)
     merged.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     del merged
@@ -4769,12 +4855,19 @@ def _patched_converter(converter):
 
 
 def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
+    refuse = getattr(self, "unsloth_refuse_merged_gguf", None)
+    if callable(refuse):
+        refuse()
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
     unrounded = [m for m in methods if m in ("f32", "f16")]
-    _save_merged(self, merged_directory, "merged_float32")
+    direct = {"bf16", "f16", "q8_0", "f32"}
+    # llama-quantize refuses to requantize from q8_0, so k-quants are made from a bf16 GGUF.
+    first = "bf16" if len(methods) > 1 or any(m not in direct for m in methods) else methods[0]
+    grid = torch.bfloat16 if first == "bf16" and not unrounded else None
+    _save_merged(self, merged_directory, "merged_float32", grid = grid)
     if tokenizer is not None:
         with _left_padding_side(tokenizer, self):
             tokenizer.save_pretrained(merged_directory)
@@ -4783,9 +4876,6 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     quantizer, converter = install_llama_cpp(print_output = False)
     converter = _patched_converter(converter)
     base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
-    direct = {"bf16", "f16", "q8_0", "f32"}
-    # llama-quantize refuses to requantize from q8_0, so k-quants are made from a bf16 GGUF.
-    first = "bf16" if len(methods) > 1 or any(m not in direct for m in methods) else methods[0]
     approved = getattr(self, "_unsloth_trust_remote_code", False) is True or _loaded_remote_code(self, tokenizer)
     with _converter_remote_code(approved):
         outputs, _ = convert_to_gguf(
