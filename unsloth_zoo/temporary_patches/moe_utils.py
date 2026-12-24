@@ -4274,9 +4274,7 @@ def _routed_lora_factors(weight_A, weight_B, num_experts, experts):
 
 
 class _GenerationLora:
-    """What the patched ParamWrapper stashes on the CPU while no gradient is recorded: the LoRA of (first [E, in, r],
-    second [E, r, out], scaling, num_experts), built on the first read. A generated token visits top_k experts of a layer,
-    so the per-expert loop asks for those alone."""
+    """CPU stash while no gradient is recorded: reads as _extract_lora_from_wrapper's tuple, built on the first read."""
 
     def __init__(self, wrapper, adapter_name):
         self.wrapper, self.adapter_name, self.whole = wrapper, adapter_name, None
@@ -7894,8 +7892,7 @@ def forward_triton_grouped_gemm(
 
 
 def _loop_lora(lora, routed, every, device):
-    """The stashed (first, second, scaling) and where in it each expert stands: while generating, a batch that visits at
-    most a third of the experts gets theirs alone."""
+    """The stashed (first, second, scaling) and each expert's row in it."""
     # This Unsloth Zoo code section is licensed under AGPL3
     # One expert reads as a plain matrix, and from about half of the experts on the whole stacks are faster.
     if hasattr(lora, "factors") and 1 < len(routed) <= len(every) // 3:

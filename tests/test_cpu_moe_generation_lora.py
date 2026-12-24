@@ -53,17 +53,16 @@ class Model(nn.Module):
         return self.experts(x, index, weights)
 
 
-def _peft_model(transposed = False, adapters = ("default",), B = True):
+def _peft_model(transposed = False):
     torch.manual_seed(0)
     model = Model(transposed)
     config = peft.LoraConfig(r = R, lora_alpha = 2 * R, target_modules = [], target_parameters = [
         "experts.gate_up_proj", "experts.down_proj"])
     model = peft.get_peft_model(model, config)
-    if B:
-        with torch.no_grad():
-            for n, p in model.named_parameters():
-                if "lora_" in n:
-                    p.normal_(0, 0.1)
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "lora_" in n:
+                p.normal_(0, 0.1)
     return model
 
 
