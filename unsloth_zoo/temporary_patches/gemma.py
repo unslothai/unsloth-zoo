@@ -66,8 +66,7 @@ _STORAGE_ONLY_FLOAT_DTYPES = _storage_only_float_dtypes()
 
 
 def _packed_compute_dtype(linear):
-    """Dtype of a packed (GGUF, MXFP4) base's `weight`, which decodes the whole matrix per read and, compiled, guards on
-    the block type: one more graph per type. None when `weight` is a stored tensor."""
+    """Dtype of a packed (GGUF, MXFP4) base, else None. Its `weight` decodes the whole matrix per read and, compiled, guards on the block type."""
     base = linear
     while base is not None:
         if "weight_packed" in getattr(base, "_parameters", ()):

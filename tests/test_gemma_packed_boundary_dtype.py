@@ -24,8 +24,6 @@ from unsloth_zoo.temporary_patches.gemma import _linear_boundary_dtype, _to_boun
 
 
 class PackedLinear(nn.Module):
-    """The packed base's surface: codes, a type, and a `weight` that decodes on every read."""
-
     decoded = 0
 
     def __init__(self, ggml_type, dtype=torch.bfloat16):
@@ -43,8 +41,6 @@ class PackedLinear(nn.Module):
 
 
 class LoraLinear(nn.Module):
-    """PEFT's layer: `weight` is a property that reads the base's."""
-
     def __init__(self, base):
         super().__init__()
         self.base_layer = base
@@ -102,7 +98,6 @@ def test_other_weights_are_read_as_before():
     other.compute_dtype = None
     other.__class__ = type("Compressed", (nn.Module,), {"weight": torch.zeros(1, dtype=torch.bfloat16)})
     assert _linear_boundary_dtype(MLP(other), "gate_proj") == torch.bfloat16
-    # A bare Parameter, as Gemma 3's vision projector passes.
     holder = nn.Module()
     holder.projection = nn.Parameter(torch.zeros(2, dtype=torch.float16))
     assert _linear_boundary_dtype(holder, "projection") == torch.float16
