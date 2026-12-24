@@ -1,0 +1,101 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""A merged MLX save into a folder an earlier save used: only the new model is left to load."""
+
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ADAPTER = {
+    name: name.encode() for name in (
+        "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
+        "unsloth_gguf.json", "mtp_head.safetensors",
+    )
+}
+
+
+@pytest.fixture(autouse = True, scope = "module")
+def _install_mlx_torch_shim():
+    pytest.importorskip("torch")
+    from mlx_simulation import simulate_mlx_on_torch
+    simulate_mlx_on_torch()
+
+
+@pytest.fixture
+def save(monkeypatch):
+    """save_merged_model with its weight writer replaced by one that writes the named files."""
+    import unsloth_zoo.mlx.utils as mutils
+
+    def run(folder, weights = ("model.safetensors",), source = None, error = None):
+        def save_model_files(path, model, blocks):
+            if error: raise error
+            for name in weights:
+                (path / name).write_text("new")
+            index = {"weight_map": {str(i): name for i, name in enumerate(weights)}}
+            (path / "model.safetensors.index.json").write_text(json.dumps(index))
+
+        monkeypatch.setattr(mutils, "_save_model_files", save_model_files)
+        fake = types.ModuleType("mlx_lm.utils")
+        fake.dequantize_model = lambda model: model
+        fake.save_config = lambda config, path: Path(path).write_text(json.dumps(config))
+        fake.create_model_card = lambda path, repo: None
+        monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake)
+        model = types.SimpleNamespace(
+            _config = {"model_type": "llama"}, _src_path = source, eval = lambda: None, named_modules = list,
+        )
+        tokenizer = types.SimpleNamespace(save_pretrained = lambda path: None)
+        mutils.save_merged_model(model, tokenizer, folder)
+
+    return run
+
+
+def _write(folder, files):
+    folder.mkdir(parents = True, exist_ok = True)
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+
+
+def _read(folder):
+    return {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+
+
+def test_an_earlier_adapter_is_moved_aside_each_time(save, tmp_path):
+    for moved_to in ("lora_adapter_before_merge", "lora_adapter_before_merge_2"):
+        _write(tmp_path, {**ADAPTER, "notes.txt": b"mine"})
+        save(tmp_path)
+        assert _read(tmp_path / moved_to) == ADAPTER
+        assert not ADAPTER.keys() & _read(tmp_path).keys()
+    assert _read(tmp_path)["notes.txt"] == b"mine"
+    save(tmp_path)
+    assert not (tmp_path / "lora_adapter_before_merge_3").exists()
+
+
+def test_a_failed_save_leaves_the_adapter_in_place(save, tmp_path):
+    _write(tmp_path, ADAPTER)
+    with pytest.raises(OSError, match = "disk full"):
+        save(tmp_path, error = OSError("disk full"))
+    assert _read(tmp_path) == ADAPTER and not (tmp_path / "lora_adapter_before_merge").exists()
+
+
+def test_an_adapter_in_the_source_folder_is_not_copied(save, tmp_path):
+    _write(tmp_path / "base", {**ADAPTER, "generation_config.json": b"{}"})
+    save(tmp_path / "out", source = str(tmp_path / "base"))
+    assert "generation_config.json" in _read(tmp_path / "out")
+    assert "adapter_config.json" not in _read(tmp_path / "out")

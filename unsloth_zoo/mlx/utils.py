@@ -18505,7 +18505,7 @@ def _copy_source_sidecars(src_path, path):
         if not source.is_file():
             continue
         name = source.name
-        if name in _CORE_SAVE_FILENAMES:
+        if name in _CORE_SAVE_FILENAMES or name == "adapter_config.json":
             continue
         if name in _PACKED_QUANT_SIDECARS:
             continue
@@ -19022,6 +19022,32 @@ def _save_model_files(path, model, blocks=None):
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
 
 
+# unsloth's _move_aside_lora_adapter list plus MLX's adapters.safetensors; the last two are sidecars an adapter reload reads.
+_LORA_ADAPTER_FILES = (
+    "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
+    "unsloth_gguf.json", "mtp_head.safetensors",
+)
+
+
+def _move_aside_lora_adapter(directory):
+    """Move an earlier LoRA adapter into a subfolder: a reload would take it and ignore the merged weights. Never
+    deleted, since it may be the only copy."""
+    if not (directory / "adapter_config.json").is_file():
+        return
+    target, suffix = directory / "lora_adapter_before_merge", 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = directory / f"lora_adapter_before_merge_{suffix}"
+    target.mkdir()
+    moved = [name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
+    for name in moved:
+        os.replace(directory / name, target / name)
+    print(
+        f"Unsloth: {directory} held a LoRA adapter ({', '.join(moved)}), which a reload would use instead of the "
+        f"merged weights. Moved it to {target}."
+    )
+
+
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
@@ -19097,6 +19123,9 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
 
     _save_model_files(path, model, blocks)
     config = _get_model_config(model)
+
+    # Only once the weights are written, so a failed save leaves the adapter in place.
+    _move_aside_lora_adapter(path)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
