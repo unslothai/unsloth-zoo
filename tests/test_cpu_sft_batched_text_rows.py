@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""CPU SFT text rows are tokenized in batches, with the ids, columns and errors of one call per row."""
-
 import inspect
 from types import SimpleNamespace
 
@@ -56,7 +54,6 @@ def _map(dataset, tokenizer):
 
 
 def _by_row(texts, auto_eos):
-    """What the row by row map gave: no second BOS, no EOS behind a trailing special token."""
     tokenizer, _ = _tokenizer(auto_eos)
     out = []
     for text in texts:

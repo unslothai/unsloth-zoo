@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""One CPU load asks the Hub once per repo which commit a revision names, and a pin never reaches another repo."""
-
 import json
 
 import pytest
@@ -28,7 +26,6 @@ SHAS = {"org/tiny": "a" * 40, "org/tiny-bnb-4bit": "b" * 40, "org/words": "c" * 
 
 @pytest.fixture
 def hub(monkeypatch, tmp_path):
-    """A cache holding SHAS' repos at main, and a Hub that knows their commits and has no other file."""
     try:
         from transformers.utils.hub import resolve_revision  # noqa: F401
     except ImportError:

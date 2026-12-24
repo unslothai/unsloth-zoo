@@ -2285,12 +2285,11 @@ def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
 
 
-# About 250k tokens per tokenizer call: a batch of long documents would hold every row's offsets and strings at once.
+# Flush at 1M characters: a bigger batch of long documents would hold every row's offsets and strings at once.
 _TEXT_BATCH_CHARS = 1_000_000
 
 
 def _tokenize_text_batch(batch, tokenizer, field, eos, ends, auto_eos):
-    """_tokenize_text_row for a batched map: one tokenizer call per add_special_tokens choice."""
     texts, bos = batch[field], tokenizer.bos_token
     rows = [None] * len(texts)
 
@@ -2320,8 +2319,7 @@ def _tokenize_text_batch(batch, tokenizer, field, eos, ends, auto_eos):
 
 
 def _batches_like_rows(tokenizer):
-    """transformers' own fast tokenizers give a list the ids of its texts one by one; slow or custom ones may not, and
-    CodeLlama splits only a single text at its fill_token."""
+    """Only fast transformers tokenizers without fill_token map a list row by row (CodeLlama splits a lone text at fill_token)."""
     return (bool(getattr(tokenizer, "is_fast", False)) and type(tokenizer).__module__.split(".")[0] == "transformers"
             and getattr(tokenizer, "fill_token", None) is None)
 

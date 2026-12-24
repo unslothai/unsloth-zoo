@@ -1506,8 +1506,7 @@ class FastCPUModel:
         adapter_name = adapter_revision = None
         hub_kwargs = {k: kwargs[k] for k in ("cache_dir", "local_files_only") if k in kwargs}
         adapter_kwargs = dict(hub_kwargs, **({"subfolder": kwargs["subfolder"]} if kwargs.get("subfolder") else {}))
-        # One Hub round trip per repo, not one per file and config read below. Pins hold for their own repo only, so
-        # asked_revision (what the caller or the adapter named) goes with every other one.
+        # A pin holds only for its own repo, so each repo is pinned from the revision asked of it.
         pins, asked_revision, not_on_hub = {}, revision, set()
 
         def pinned(repo, asked):
@@ -3097,8 +3096,7 @@ def _text_weights_under_language_model(info):
 
 
 def _nested_text_names(model_name, text, load_kwargs, kwargs):
-    """The checkpoint's tensor names when they show that a load without _TEXT_KEY_MAPPING would find no text weights,
-    so that model is not built only to be thrown away. None when unsure: the load itself then decides."""
+    """Tensor names when a load without _TEXT_KEY_MAPPING would find no text weights; None when unsure, and the load decides."""
     if any(kwargs.get(k) for k in ("gguf_file", "state_dict", "variant", "force_download")) \
             or kwargs.get("use_safetensors") is False or getattr(text, "transformers_weights", None):
         return None
@@ -3111,7 +3109,7 @@ def _nested_text_names(model_name, text, load_kwargs, kwargs):
             return None
         try:
             from transformers.conversion_mapping import get_checkpoint_conversion_mapping
-        except ImportError:  # transformers 4
+        except ImportError:
             pass
         else:
             # transformers may rename this text model's keys itself.
@@ -3120,7 +3118,6 @@ def _nested_text_names(model_name, text, load_kwargs, kwargs):
         hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder") and v is not None}
         hub.update(token = load_kwargs.get("token"), revision = load_kwargs.get("revision"),
                    _raise_exceptions_for_missing_entries = False)
-        # The load reads the same files in the same order, so this downloads nothing extra.
         path = cached_file(model_name, "model.safetensors", **hub)
         if path is not None:
             with safe_open(path, framework = "pt") as f:
@@ -3172,9 +3169,7 @@ def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder
 
 
 def _pin_revision(model_name, revision, token, cache_dir = None, local_files_only = False):
-    """`revision` with its current commit attached (it still reads as the name asked for), so cached files, and files
-    known to be missing, need no Hub call. Unchanged offline, for local folders, on a failed lookup (the load then
-    reports it) and on a transformers without resolve_revision. LookupError: the Hub has no such repo or revision."""
+    """Pin revision to the Hub's current commit; LookupError if the Hub lacks the repo or revision, else revision unchanged."""
     try:
         from huggingface_hub import constants
         from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError

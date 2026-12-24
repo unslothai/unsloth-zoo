@@ -15,8 +15,6 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""A Llava-style checkpoint whose tensor names show nested text weights is loaded once, with the names mapped."""
-
 import pytest
 import torch
 
