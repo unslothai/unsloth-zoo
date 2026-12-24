@@ -441,13 +441,12 @@ def test_f8_e4m3_blocks_decode_without_a_float8_cast(tmp_path, monkeypatch):
 
 
 def test_a_table_larger_than_the_ram_is_decoded_into_a_file(tmp_path, monkeypatch):
-    """A full save on a PC with less RAM than the decoded table: the same rows, held by a file beside the save."""
     monkeypatch.setattr(fts, "_available_host_bytes", lambda: 10_000)
     monkeypatch.setattr(fts, "_SMALL_TABLE_BYTES", 0)
-    assert fts._decoded_table_folder(1 << 20) is None  # not inside a save
+    assert fts._decoded_table_folder(1 << 20) is None
     folder = tmp_path / "saved"
     with fts.decoded_tables_beside(folder):
-        assert fts._decoded_table_folder(4_000) is None  # fits
+        assert fts._decoded_table_folder(4_000) is None
         table = fts.decoded_table_buffer((1000, 64), torch.bfloat16)
         assert folder.is_dir() and not any(folder.iterdir())  # already deleted: nothing left behind
         table.copy_(torch.arange(1000)[:, None].expand(1000, 64))
@@ -456,7 +455,7 @@ def test_a_table_larger_than_the_ram_is_decoded_into_a_file(tmp_path, monkeypatc
         with pytest.raises(RuntimeError, match = "free disk space"):
             fts.decoded_table_buffer((1000, 64), torch.bfloat16)
         monkeypatch.setattr(fts, "_available_host_bytes", lambda: 200_000)
-        assert fts._decoded_table_folder(128_000) is None  # too little disk, but it still fits in the RAM
+        assert fts._decoded_table_folder(128_000) is None  # too little disk, but it fits in RAM
     assert fts._SAVE_FOLDER.get() is None
 
 

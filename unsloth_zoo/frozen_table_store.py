@@ -778,13 +778,11 @@ def _available_host_bytes() -> int:
         return 0
 
 
-# The folder a save writes to, for `decoded_table_buffer`.
 _SAVE_FOLDER = contextvars.ContextVar("_unsloth_frozen_table_save_folder", default=None)
 
 
 @contextmanager
 def decoded_tables_beside(folder):
-    """While a model is saved into `folder`, decoded tables too large for the RAM are kept in a file there."""
     token = _SAVE_FOLDER.set(os.fspath(folder) if folder else None)
     try:
         yield
@@ -793,7 +791,6 @@ def decoded_tables_beside(folder):
 
 
 def _decoded_table_folder(nbytes: int) -> Optional[str]:
-    """The folder a decoded table of `nbytes` goes to, or None to keep it in RAM. Raises when the disk is too small."""
     folder, available = _SAVE_FOLDER.get(), _available_host_bytes()
     if nbytes <= _SMALL_TABLE_BYTES or folder is None or not available or nbytes <= 0.5 * available:
         return None
@@ -810,8 +807,7 @@ def _decoded_table_folder(nbytes: int) -> Optional[str]:
 
 
 def decoded_table_buffer(shape, dtype) -> torch.Tensor:
-    """An uninitialized CPU tensor for a decoded table. One that would take more than half of the free RAM is a mapped,
-    already deleted file in the folder being saved to: its pages can leave the RAM, and the space is freed with it."""
+    """Uninitialized CPU tensor; if over half the free RAM, a mapped and already-deleted file (its pages can leave RAM)."""
     shape = tuple(int(d) for d in shape)
     nbytes = int(np.prod(shape, dtype=np.int64)) * torch.empty((), dtype=dtype).element_size()
     folder = _decoded_table_folder(nbytes)
