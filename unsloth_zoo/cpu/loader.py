@@ -51,6 +51,7 @@ from unsloth_zoo.quantization_skip_names import (
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
+    keep_tables_in_bf16,
     store_frozen_linears_in_bf16,
 )
 
@@ -1325,6 +1326,51 @@ def _emulated_dtype(dtype):
     return dtype == torch.bfloat16 or (dtype == torch.float16 and not cpu_fp16_supported())
 
 
+def _has_per_layer_table(model_name, config = None, **kwargs):
+    """Gemma 3n / 4 E2B and E4B: an embedding table with a vector per token and layer, larger than all other weights."""
+    try:
+        if config is None:
+            from transformers import AutoConfig
+            config = AutoConfig.from_pretrained(model_name, **kwargs)
+        text = getattr(config, "get_text_config", lambda: config)()
+        return bool(getattr(text, "vocab_size_per_layer_input", None) and getattr(text, "hidden_size_per_layer_input", None))
+    except Exception:
+        return False
+
+
+def _refine_rounded_buffers(model):
+    """fp32 values of the buffers a model computes at init and a bf16 load rounded (Gemma's embedding scale, position
+    tables), so that widening the model gives what an fp32 load gives. A value that does not round to the loaded one
+    is left alone."""
+    saved = set(model.state_dict().keys())
+    refined = 0
+    for prefix, module in model.named_modules():
+        loaded = {name: value for name, value in module._buffers.items()
+                  if value is not None and value.dtype == torch.bfloat16 and f"{prefix}.{name}" not in saved}
+        if not loaded:
+            continue
+        wide = {}
+        if isinstance(module, torch.nn.Embedding):
+            scale = getattr(module, "scalar_embed_scale", None) or module.embedding_dim ** 0.5
+            wide = {name: torch.tensor(scale) for name, value in loaded.items() if value.dim() == 0}
+        elif not module._parameters and hasattr(model, "_init_weights"):
+            try:
+                for name, value in loaded.items():
+                    module._buffers[name] = value.float()
+                with torch.no_grad():
+                    model._init_weights(module)
+                wide = {name: module._buffers[name] for name in loaded}
+            except Exception:
+                wide = {}
+            module._buffers.update(loaded)
+        for name, value in wide.items():
+            if value.dtype == torch.float32 and value.shape == loaded[name].shape \
+                    and torch.equal(value.bfloat16(), loaded[name]):
+                module._buffers[name] = value
+                refined += 1
+    return refined
+
+
 def _compute_4bit_model_in(model, dtype):
     """Run a bitsandbytes 4-bit model in `dtype` where the CPU emulates its own: a -bnb-4bit checkpoint brings a bfloat16
     compute dtype, and transformers 5 keeps its unquantized weights in the stored dtype whatever dtype was asked for."""
@@ -1340,7 +1386,10 @@ def _compute_4bit_model_in(model, dtype):
             if _emulated_dtype(getattr(owner, name, None)):
                 setattr(owner, name, dtype)
                 count += 1
+    tables = keep_tables_in_bf16(model) if dtype == torch.float32 else ()
     for tensor in itertools.chain(model.parameters(), model.buffers()):
+        if id(tensor) in tables:
+            continue
         # Not the packed weights: bnb_4bit_quant_storage = bfloat16 keeps their bytes in a 16-bit float tensor.
         if tensor.dtype != dtype and _emulated_dtype(tensor.dtype) and type(tensor).__name__ != "Params4bit":
             tensor.data = tensor.data.to(dtype)  # same Parameter object, so a tied lm_head stays tied
@@ -1693,8 +1742,18 @@ class FastCPUModel:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", FutureWarning)
                 setattr(kwargs["config"], "rope_scaling", kwargs.pop("rope_scaling"))
+        # A float32 load widens Gemma 4 E2B's 4.7 GB per-layer table to 9.4 GB and holds both copies at its peak: 21 GB for
+        # a 4-bit model. In bf16 the 4-bit codes are the same, and _compute_4bit_model_in widens what computes in fp32.
+        upcast_4bit = (
+            use_4bit and dtype == torch.float32 and not cpu_bf16_supported() and not auto_dtype and not full_finetuning
+            and _checkpoint_dtype(model_name, token = token, revision = revision,
+                                  trust_remote_code = trust_remote_code, **probe_kwargs) == torch.bfloat16
+            and _has_per_layer_table(model_name, config = kwargs.get("config"), token = token, revision = revision,
+                                     trust_remote_code = trust_remote_code, **probe_kwargs)
+        )
         load_kwargs = dict(
-            **{_DTYPE_KWARG: "auto" if auto_dtype else (torch.bfloat16 if frozen_bf16 or frozen_fp32 else dtype)},
+            **{_DTYPE_KWARG: "auto" if auto_dtype
+               else (torch.bfloat16 if frozen_bf16 or frozen_fp32 or upcast_4bit else dtype)},
             device_map = "cpu",
             token = token,
             revision = revision,
@@ -1725,6 +1784,8 @@ class FastCPUModel:
                 gc.collect()
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
+                if upcast_4bit:
+                    load_kwargs[_DTYPE_KWARG] = dtype
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         if packed_experts is not None and use_4bit:
             packed_experts.finish(model, None if auto_dtype else dtype)
@@ -1746,6 +1807,8 @@ class FastCPUModel:
             elif use_4bit and _emulated_dtype(dtype):
                 dtype = _resolve_dtype(None)
         if use_4bit:
+            if upcast_4bit:
+                _refine_rounded_buffers(model)
             _compute_4bit_model_in(model, dtype)
         if full_finetuning:
             _print_full_finetuning_precision(dtype, master_choice, master_fit)
@@ -1801,8 +1864,9 @@ class FastCPUModel:
             model.config.pad_token_id = tokenizer.pad_token_id
 
         if frozen_fp32:
+            tables = keep_tables_in_bf16(model)
             for tensor in itertools.chain(model.parameters(), model.buffers()):
-                if tensor.dtype == torch.bfloat16:
+                if tensor.dtype == torch.bfloat16 and id(tensor) not in tables:
                     tensor.data = tensor.data.float()
         # Quantizing (or upcasting) read the whole checkpoint through its mmap; the pages no tensor uses stay in RSS.
         from .runtime import _trim_if_idle, release_checkpoint_pages

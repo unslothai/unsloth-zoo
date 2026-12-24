@@ -1607,6 +1607,49 @@ _BF16_STORED_PROJECTIONS = frozenset((
 ))
 
 
+# Embedding tables of at least this many values (512 MB of extra RAM in fp32) keep their bf16 storage.
+_BF16_TABLE_MIN_NUMEL = 1 << 28
+
+
+@functools.cache
+def _bf16_table_class(base):
+    class Bf16StoredTable(base):
+        """An embedding whose frozen weight stays in bf16 while its output is fp32: base's forward runs in fp32 on the
+        rows a batch reads, so a scale inside it (Gemma's) rounds as in an fp32 model."""
+
+        def forward(self, input_ids, *args, **kwargs):
+            weight = self.weight
+            if weight.dtype != torch.bfloat16 or weight.requires_grad or not isinstance(input_ids, torch.Tensor):
+                return super().forward(input_ids, *args, **kwargs)
+            ids, index = torch.unique(input_ids, return_inverse = True)
+            padding_idx, self.padding_idx = self.padding_idx, None  # an index into the whole table
+            try:
+                return torch.func.functional_call(self, {"weight": weight[ids].float()}, (index, *args), kwargs)
+            finally:
+                self.padding_idx = padding_idx
+
+    Bf16StoredTable.__name__, Bf16StoredTable.__qualname__ = base.__name__, base.__qualname__
+    Bf16StoredTable.__module__ = base.__module__
+    return Bf16StoredTable
+
+
+def keep_tables_in_bf16(model):
+    """fp32 training of a bf16 checkpoint: large frozen embedding tables that are not the LM head's weight stay bf16.
+    Gemma 4 E2B's per-layer table alone is 4.7 GB in bf16 and 9.4 GB in fp32. Returns the ids of their weights."""
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    head_weight = getattr(head, "weight", None)
+    kept = set()
+    for module in model.modules():
+        weight = module._parameters.get("weight", None) if isinstance(module, torch.nn.Embedding) else None
+        if weight is None or weight is head_weight or weight.dtype != torch.bfloat16 or weight.device.type != "cpu" \
+                or weight.numel() < _BF16_TABLE_MIN_NUMEL or module.max_norm is not None or "forward" in module.__dict__:
+            continue
+        module.__class__ = _bf16_table_class(type(module))
+        weight.requires_grad_(False)
+        kept.add(id(weight))
+    return kept
+
+
 def store_frozen_linears_in_bf16(model):
     """fp32 training of a bf16 checkpoint: frozen attention / MLP projections stay bf16 (lossless), the rest fp32."""
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
@@ -1616,8 +1659,9 @@ def store_frozen_linears_in_bf16(model):
                 and name.rsplit(".", 1)[-1] in _BF16_STORED_PROJECTIONS:
             module.__class__ = Bf16StoredLinear
             stored.add(id(module.weight))
+    tables = keep_tables_in_bf16(model)
     for param in model.parameters():
-        if id(param) not in stored and param.dtype == torch.bfloat16:
+        if id(param) not in stored and id(param) not in tables and param.dtype == torch.bfloat16:
             param.data = param.data.float()
     for buffer in model.buffers():
         if buffer.dtype == torch.bfloat16:

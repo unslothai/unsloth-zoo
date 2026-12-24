@@ -1,0 +1,112 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""fp32 CPU training of a bf16 checkpoint keeps large frozen embedding tables in bf16, with an fp32 model's output."""
+
+import copy
+import math
+
+import pytest
+import torch
+
+pytest.importorskip("transformers")
+
+from unsloth_zoo.cpu import loader, ops  # noqa: E402
+
+
+class ScaledEmbedding(torch.nn.Embedding):
+    """Gemma's: the scale takes the weight's dtype, so in bf16 it would round."""
+
+    def __init__(self, rows, width, scale):
+        super().__init__(rows, width, padding_idx = rows - 1)
+        self.register_buffer("scale", torch.tensor(scale), persistent = False)
+
+    def forward(self, input_ids):
+        return super().forward(input_ids) * self.scale.to(self.weight.dtype)
+
+
+class Model(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.table = ScaledEmbedding(50, 12, math.sqrt(7))
+        self.embed = torch.nn.Embedding(50, 8)
+        self.lm_head = torch.nn.Linear(8, 50, bias = False)
+        self.lm_head.weight = self.embed.weight
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+
+@pytest.fixture
+def model(monkeypatch):
+    monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 100)
+    torch.manual_seed(0)
+    return Model().bfloat16()
+
+
+def test_output_is_the_fp32_model_s(model):
+    want = copy.deepcopy(model).float()
+    assert ops.keep_tables_in_bf16(model) == {id(model.table.weight)}
+    ids = torch.tensor([[3, 49, 3], [7, 0, 49]])
+    out = model.table(ids)
+    assert out.dtype == torch.float32 and torch.equal(out, want.table(ids))
+    assert model.table.weight.dtype == torch.bfloat16 and model.table.padding_idx == 49
+    assert isinstance(model.table, ScaledEmbedding) and type(model.table).__name__ == "ScaledEmbedding"
+    assert torch.equal(copy.deepcopy(model).table(ids), out)
+    # A trainable copy (modules_to_save) and a widened table run their own forward.
+    model.table.float()
+    assert torch.equal(model.table(ids), want.table(ids))
+
+
+def test_the_head_s_table_small_tables_and_max_norm_are_left_alone(model, monkeypatch):
+    model.table.max_norm = 1.0
+    assert ops.keep_tables_in_bf16(model) == set()
+    model.table.max_norm = None
+    monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 601)
+    assert ops.keep_tables_in_bf16(model) == set() and type(model.table) is ScaledEmbedding
+
+
+def test_every_fp32_load_path_keeps_the_table(model, monkeypatch):
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
+    other = copy.deepcopy(model)
+    loader._compute_4bit_model_in(model, torch.float32)
+    ops.store_frozen_linears_in_bf16(other)
+    for m in (model, other):
+        assert m.table.weight.dtype == torch.bfloat16
+        assert m.embed.weight.dtype == m.lm_head.weight.dtype == torch.float32 and m.embed.weight is m.lm_head.weight
+
+
+def test_buffers_rounded_by_a_bf16_load_are_refined():
+    class Positions(torch.nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.register_buffer("freqs", value, persistent = False)
+
+    class Net(Model):
+        def __init__(self):
+            super().__init__()
+            self.positions = Positions(torch.tensor([1.0, 0.1]).bfloat16())
+            self.other = Positions(torch.tensor([5.0]).bfloat16())  # not what _init_weights computes
+            self.table.scale = torch.tensor(12 ** 0.5).bfloat16()
+
+        def _init_weights(self, module):
+            if isinstance(module, Positions):
+                module.freqs.copy_(torch.tensor([1.0, 0.1])[:module.freqs.numel()])
+
+    net = Net()
+    assert loader._refine_rounded_buffers(net) == 2
+    assert torch.equal(net.positions.freqs, torch.tensor([1.0, 0.1]))
+    assert torch.equal(net.table.scale, torch.tensor(12 ** 0.5))
+    assert net.other.freqs.dtype == torch.bfloat16 and float(net.other.freqs) == 5.0
