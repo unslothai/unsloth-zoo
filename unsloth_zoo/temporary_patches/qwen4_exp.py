@@ -676,6 +676,52 @@ def patch_qwen4_exp_ple_dynamic_conv(modeling=None, prefix="Qwen4Exp"):
     return True
 
 
+class _NgramIds:
+    """input_ids (CPU) -> the n-gram table rows they look up, as TextNGramEmbedding.forward hashes them. Used to read rows
+    ahead; ``packed_seq_lengths`` are the documents of one packed row, each hashed as if it stood alone."""
+
+    @classmethod
+    def of(cls, module):
+        try:
+            self = cls()
+            self.eos = int(module.eos_token_id)
+            self.size, self.heads = int(module.ngram_size), int(module.heads_per_ngram)
+            self.vocab = [int(n) for n in module.head_vocab_sizes]
+            self.offsets = [int(n) for n in module.head_offsets]
+            build = getattr(sys.modules[type(module).__module__], "_build_layer_multipliers")
+            with torch.device("cpu"):
+                self.multipliers = [int(m) for m in build(
+                    module.unigram_vocab_size, module.ngram_size, module.ple_layer_index, module.seed)]
+            return self
+        except Exception as e:
+            logger.info(f"Unsloth: n-gram rows are not read ahead ({type(e).__name__}: {e})")
+            return None
+
+    def __call__(self, input_ids, packed_seq_lengths=None):
+        ids = input_ids.long()
+        shifted, ended = [ids], torch.zeros_like(ids, dtype=torch.bool)
+        place = None  # of each token in its document
+        if packed_seq_lengths is not None and ids.shape[0] == 1:
+            starts = torch.tensor(packed_seq_lengths, dtype=torch.long).cumsum(0)
+            place = torch.arange(ids.shape[1])
+            first = torch.zeros_like(place)
+            starts = starts[starts < ids.shape[1]]
+            first[starts] = starts
+            place = place - first.cummax(0).values
+        for shift in range(1, self.size):
+            previous = torch.nn.functional.pad(ids, (shift, 0), value=self.eos)[:, :ids.shape[1]]
+            ended = ended | (previous == self.eos)  # nothing before an end of text counts
+            if place is not None:
+                ended = ended | (place < shift)
+            shifted.append(torch.where(ended, self.eos, previous))
+        mixed, rows = shifted[0] * self.multipliers[0], []
+        for n in range(1, self.size):
+            mixed = mixed ^ (shifted[n] * self.multipliers[n])
+            for head in range((n - 1) * self.heads, n * self.heads):
+                rows.append(torch.remainder(mixed, self.vocab[head]) + self.offsets[head])
+        return torch.stack(rows, dim=-1)
+
+
 def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
     """Build the PLE n-gram table as a parameter-free UnslothFrozenTableEmbedding, so the load never reads
     (or concatenates on CPU) the 128 ``ngram_embedding.shard_*`` tensors; they are bound from the checkpoint
@@ -705,6 +751,7 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
                     emb.num_embeddings, emb.embedding_dim, dtype=emb.weight.dtype,
                     table_name=f"{family} ple layer {getattr(self, 'layer_idx', '?')}",
                 )
+                self.ngram_embedding._unsloth_ids_of_tokens = _NgramIds.of(self)
 
         __init__._unsloth_frozen_table = True
         __init__.__wrapped__ = original_init

@@ -60,6 +60,7 @@ __all__ = [
     "bind_frozen_tables",
     "install_frozen_table_load_hook",
     "iter_frozen_table_modules",
+    "frozen_table_read_ahead",
 ]
 
 from contextlib import contextmanager
@@ -92,6 +93,8 @@ FROZEN_TABLE_STATS = {
     "bytes_read_est": 0,
     "resident_gathers": 0,
     "promoted_to_ram": 0,
+    "read_ahead_rows": 0,
+    "read_ahead_used": 0,
 }
 _STATS_LOCK = threading.Lock()
 _STEP = [0]
@@ -816,6 +819,39 @@ _RAM_STORES = weakref.WeakSet()
 _PROMOTE_LOCK = threading.Lock()
 
 
+# Rows per read-ahead task, and tasks at a time: the drive sees this many reads at once.
+_AHEAD_ROWS = 128
+_AHEAD_THREADS = 32
+# Rows read ahead are kept until this many newer bytes were: the page cache drops 4 KB pages first when RAM is short.
+_AHEAD_KEEP_BYTES = 256 << 20
+_AHEAD_POOLS: list = [None, None]
+
+
+def _reset_ahead_pools_in_child():
+    _AHEAD_POOLS[:] = [None, None]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_ahead_pools_in_child)
+
+
+class _ReadAhead:
+    """The rows of one later batch: sorted unique ids, and per plane their bytes once ``done``."""
+
+    def __init__(self, ids):
+        self.ids, self.rows, self.done, self.pid = ids, None, threading.Event(), os.getpid()
+
+
+def _ahead_pool(readers: bool = True) -> ThreadPoolExecutor:
+    """The read-ahead's readers, or the one thread that hashes a batch's ids and waits for them."""
+    with _READ_POOL_LOCK:
+        i = 0 if readers else 1
+        if _AHEAD_POOLS[i] is None:
+            _AHEAD_POOLS[i] = ThreadPoolExecutor(
+                max_workers=_AHEAD_THREADS if readers else 1, thread_name_prefix="unsloth_frozen_ahead")
+        return _AHEAD_POOLS[i]
+
+
 def _host_claims() -> Optional[int]:
     """Host RAM already promised: bound "ram" tables, plus layers an offload_layers load has still to move to host
     RAM. None while such a load has not sized itself yet."""
@@ -951,6 +987,7 @@ class FrozenTableStore:
         self._staging_event = None
         self._staging_lock = threading.Lock()
         self._device_planes: Dict[str, torch.Tensor] = {}
+        self._ahead: Tuple[_ReadAhead, ...] = ()
         self.madvise_calls: List[Tuple[str, int, int, int]] = []
 
         paths, files = [], []
@@ -1024,6 +1061,7 @@ class FrozenTableStore:
                 s.view = None
         self._device_planes.clear()
         self._staging.clear()
+        self._ahead = ()
         if self._pool is not None:
             self._pool.shutdown(wait=True)   # no worker may still read a descriptor released below
             self._pool = None
@@ -1225,6 +1263,8 @@ class FrozenTableStore:
 
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
+        if self.mode == "disk":
+            step = min(step, max(8, uniq.numel() // self.read_threads))  # few rows: still one read per thread at once
         segments = list(self._segments(plane, uniq))
         n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
         # Every caller of this store shares read_threads readers (two gathers at once would otherwise double them).
@@ -1347,6 +1387,56 @@ class FrozenTableStore:
         step = (len(jobs) + n - 1) // n
         _run_all(self._pool, work, [jobs[i: i + step] for i in range(0, len(jobs), step)])
 
+    def read_ahead(self, ids: torch.Tensor):
+        """Read the rows of these CPU ids, so the lookup that needs them later does not wait for the drive. Any thread;
+        it never takes the slots a lookup reads through."""
+        if self._device_planes or getattr(self, "_closed", False):
+            return
+        warm = getattr(self, "warm_stats", None)
+        if warm is not None and warm["seconds"] is not None and "error" not in warm:
+            return  # the whole table was read already
+        uniq = torch.unique(ids.reshape(-1).long(), sorted=True)
+        if uniq.numel() == 0 or int(uniq[0]) < 0 or int(uniq[-1]) >= self.num_rows:
+            return
+        size = uniq.numel() * self.row_bytes
+        batch = _ReadAhead(uniq)
+        if size <= _AHEAD_KEEP_BYTES:
+            kept, room = [batch], _AHEAD_KEEP_BYTES - size
+            for old in self._ahead:  # newest first
+                room -= old.ids.numel() * self.row_bytes
+                if room < 0:
+                    break
+                kept.append(old)
+            self._ahead = tuple(kept)  # replaced, never changed: a lookup walks it without a lock
+        try:
+            rows, tasks = {}, []
+            for name, plane in self.planes.items():
+                out = rows[name] = torch.empty((uniq.numel(), plane.row_bytes), dtype=torch.uint8)
+                for s, local, a, b in self._segments(plane, uniq):
+                    tasks += [(s.view, *part) for part in zip(local.split(_AHEAD_ROWS), out[a:b].split(_AHEAD_ROWS))]
+            # numpy.take as in _read_mmap: GIL-free, and the faults of each thread are one more read in the drive's queue.
+            _run_all(_ahead_pool(), lambda task: np.take(
+                task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy()), tasks)
+            batch.rows = rows
+            _bump(read_ahead_rows=uniq.numel())
+        finally:
+            batch.done.set()
+
+    def _rows_read_ahead(self, uniq: torch.Tensor):
+        """(rows by plane, where each id of ``uniq`` is in them, which ids they lack) from the batch read ahead that
+        holds most of ``uniq``, or None. A read of these rows still under way is waited for, not repeated."""
+        for batch in self._ahead:
+            if batch.pid != os.getpid():
+                continue
+            at = torch.searchsorted(batch.ids, uniq).clamp_(max=batch.ids.numel() - 1)
+            lacks = batch.ids[at] != uniq
+            if int(lacks.sum()) * 2 > uniq.numel():
+                continue
+            batch.done.wait()
+            if batch.rows is not None:
+                return batch.rows, at, lacks
+        return None
+
     def gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device) -> Dict[str, torch.Tensor]:
         """Raw uint8 rows for sorted unique int64 CPU ids, on ``device``."""
         pin = device.type == "cuda" and torch.cuda.is_available()
@@ -1358,16 +1448,26 @@ class FrozenTableStore:
 
     def _gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device, pin: bool) -> Dict[str, torch.Tensor]:
         out = {}
+        ahead = self._rows_read_ahead(uniq_cpu) if self._ahead and not self._device_planes else None
+        if ahead is not None:
+            held, at, lacks = ahead
+            missing = uniq_cpu[lacks]
+            _bump(read_ahead_used=uniq_cpu.numel() - missing.numel())
         for name, plane in self.planes.items():
             if name in self._device_planes:
                 dev_plane = self._device_planes[name]
                 out[name] = dev_plane.index_select(0, uniq_cpu.to(dev_plane.device, non_blocking=True)).to(device)
                 continue
             buf = self._staging_buffer(plane, uniq_cpu.numel(), pin)
-            if self.reader == "pread":
-                self._read_pread(plane, uniq_cpu, buf)
+            read = self._read_pread if self.reader == "pread" else self._read_mmap
+            if ahead is None:
+                read(plane, uniq_cpu, buf)
             else:
-                self._read_mmap(plane, uniq_cpu, buf)
+                np.take(held[name].numpy(), at.numpy(), axis=0, out=buf.numpy())
+                if missing.numel():
+                    rest = torch.empty((missing.numel(), plane.row_bytes), dtype=torch.uint8)
+                    read(plane, missing, rest)
+                    buf.numpy()[lacks.numpy()] = rest.numpy()
             out[name] = buf.to(device, non_blocking=True) if pin else (buf if device.type == "cpu" else buf.to(device))
         if pin:
             # Record on the destination card's stream; the current device may be another card.
@@ -1848,6 +1948,51 @@ def iter_frozen_table_modules(model: nn.Module):
     for name, module in model.named_modules():
         if isinstance(module, UnslothFrozenTableEmbedding):
             yield name, module
+
+
+def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], None]]:
+    """A function that takes a batch the model will see later (its CPU ``input_ids``, or a mapping with them) and reads
+    the table rows it looks up in the background, or None when no table of ``model`` is read from host memory or disk.
+
+    A table module with ``_unsloth_ids_of_tokens`` (input_ids, packed_seq_lengths or None -> row ids) takes part. Only a hint: a row it misses is
+    read by the lookup, as without it. ``UNSLOTH_FROZEN_TABLE_READ_AHEAD=0`` turns it off."""
+    if os.environ.get("UNSLOTH_FROZEN_TABLE_READ_AHEAD", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    tables = []
+    for _, module in iter_frozen_table_modules(model):
+        store, ids_of = module.frozen_table_store, getattr(module, "_unsloth_ids_of_tokens", None)
+        if hasattr(store, "read_ahead") and ids_of is not None and store.mode != "gpu":
+            tables.append((weakref.ref(store), ids_of))
+    if not tables:
+        return None
+    waiting = threading.BoundedSemaphore(64)  # gradient accumulation collates all its micro-batches at once
+
+    def read(tokens, lengths):
+        try:
+            for ref, ids_of in tables:
+                store = ref()
+                if store is not None:
+                    store.read_ahead(ids_of(tokens, lengths))
+        except Exception:
+            pass
+        finally:
+            waiting.release()
+
+    def hint(batch):
+        try:
+            tokens, lengths = (batch, None) if isinstance(batch, torch.Tensor) else (
+                batch["input_ids"], batch.get("packed_seq_lengths"))
+            if not isinstance(tokens, torch.Tensor) or tokens.device.type != "cpu" or tokens.dim() != 2:
+                return
+        except Exception:
+            return
+        if waiting.acquire(blocking=False):  # reads that fall this far behind help nobody
+            try:
+                _ahead_pool(readers=False).submit(read, tokens.clone(), None if lengths is None else torch.as_tensor(lengths).tolist())
+            except RuntimeError:
+                waiting.release()
+
+    return hint
 
 
 # ----------------------------------------------------------------------------------------------
