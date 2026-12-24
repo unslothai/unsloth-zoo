@@ -3665,11 +3665,24 @@ def _merged_copy(model, save_method):
     if (split_vocab and merged.get_input_embeddings().weight.data_ptr()
             != merged.get_output_embeddings().weight.data_ptr()):
         merged.config.tie_word_embeddings = False
-    if save_method == "merged_16bit" and merged.dtype == torch.float32:
-        merged = merged.to(target)
-    elif save_method == "merged_float32":
+    if save_method == "merged_16bit":
+        if merged.dtype == torch.float32:
+            merged = merged.to(target)
+        _round_merged_copy(model, merged)
+    else:
         merged = merged.to(torch.float32)
     return merged, False
+
+
+def _round_merged_copy(model, merged):
+    """The 16-bit LoRA weights of the merged copy, rounded as the streamed save rounds them."""
+    from peft.tuners.lora import LoraLayer
+    for name, module in model.get_base_model().named_modules():
+        if not isinstance(module, LoraLayer):
+            continue
+        weight = getattr(merged.get_submodule(name), "weight", None)
+        if weight is not None and weight.ndim == 2 and weight.dtype in (torch.bfloat16, torch.float16):
+            weight.data = _merged_weight_16bit(module, weight.dtype, f"{name}.weight")
 
 
 class _EmbeddingLoraSource:
@@ -4178,7 +4191,7 @@ def _merged_weight(module, to_float, float_adapters = False):
     float_adapters: 16-bit adapter factors join on fp32 scratch too (PEFT returns the delta in the adapter dtype)."""
     base = module.get_base_layer()
     live = base.weight.data
-    scratch = live.float() if to_float else live.clone()
+    scratch = live.float() if to_float and live.dtype != torch.float32 else live.clone()
     adapters = [(p, p.data) for n, p in module.named_parameters() if float_adapters and not n.startswith("base_layer")
                 and p.dtype in (torch.bfloat16, torch.float16)]
     base.weight.data = scratch
@@ -4192,6 +4205,14 @@ def _merged_weight(module, to_float, float_adapters = False):
             p.data = data
         module.merged_adapters.clear()
     return scratch
+
+
+def _merged_weight_16bit(module, dtype, key):
+    """The merge as the GPU save rounds it: in float32, then once to `dtype`, to nearest unless that drops more than 2%
+    of the LoRA (UNSLOTH_MERGE_ROUNDING). `key`: the tensor's name, which makes the random rounding reproducible."""
+    from unsloth_zoo.saving_utils import _sample_rows, _store_merged, _with_base_rows
+    before = _sample_rows(module.get_base_layer().weight.data)
+    return _store_merged(_with_base_rows(_merged_weight(module, True, True), before), dtype, key)
 
 
 def _shard_bytes(size):
@@ -4379,10 +4400,11 @@ def _weight_file_stats(save_directory):
     return stats
 
 
-def _stream_merged_save(model, save_directory, save_method, max_shard_size = None):
+def _stream_merged_save(model, save_directory, save_method, max_shard_size = None, grid = None):
     """Writes the merged checkpoint shard by shard from the live model (peak RSS about the model plus one shard,
     instead of a full deepcopy). Same tensors, names, dtypes and config as merge_and_unload().save_pretrained().
-    Returns False when the model needs the copying path."""
+    `grid`: 16-bit dtype a later step casts the weights to; merged ones are rounded to its values already here, so that
+    the cast keeps the LoRA. Returns False when the model needs the copying path."""
     # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
         if (save_method not in ("merged_16bit", "merged_float32")
@@ -4483,8 +4505,13 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             make, dtype = _EmbeddingLoraSource(lora[owner]), tensor.dtype
         elif owner in lora and key.endswith(".base_layer.weight"):
             to_float = stored or (target == torch.float32 and tensor.dtype in (torch.bfloat16, torch.float16))
-            make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
             dtype = torch.float32 if to_float else tensor.dtype
+            rounded = grid or target or dtype
+            if tensor.ndim == 2 and rounded in (torch.bfloat16, torch.float16):
+                make = functools.partial(_merged_weight_16bit, lora[owner], rounded, out)
+                dtype = rounded
+            else:
+                make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
         elif stored:
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
@@ -4550,13 +4577,13 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     return True
 
 
-def _save_merged(model, save_directory, save_method, **kwargs):
-    """Streamed merge when the model allows it, else the full merged copy."""
+def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
+    """Streamed merge when the model allows it, else the full merged copy. `grid`: see _stream_merged_save."""
     if save_method not in ("lora", "merged_16bit", "merged_float32"):
         # An unknown name would fall through every dtype branch and silently save the model's native dtype.
         raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
-        model, save_directory, save_method, kwargs.get("max_shard_size"),
+        model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
         return
     merged, _ = _merged_copy(model, save_method)
@@ -4774,7 +4801,11 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so converter casts once; fp16 (no native bf16) clips bf16 range.
     unrounded = [m for m in methods if m in ("f32", "f16")]
-    _save_merged(self, merged_directory, "merged_float32")
+    direct = {"bf16", "f16", "q8_0", "f32"}
+    # llama-quantize refuses to requantize from q8_0, so k-quants are made from a bf16 GGUF.
+    first = "bf16" if len(methods) > 1 or any(m not in direct for m in methods) else methods[0]
+    grid = torch.bfloat16 if first == "bf16" and not unrounded else None
+    _save_merged(self, merged_directory, "merged_float32", grid = grid)
     if tokenizer is not None:
         with _left_padding_side(tokenizer, self):
             tokenizer.save_pretrained(merged_directory)
@@ -4783,9 +4814,6 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     quantizer, converter = install_llama_cpp(print_output = False)
     converter = _patched_converter(converter)
     base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
-    direct = {"bf16", "f16", "q8_0", "f32"}
-    # llama-quantize refuses to requantize from q8_0, so k-quants are made from a bf16 GGUF.
-    first = "bf16" if len(methods) > 1 or any(m not in direct for m in methods) else methods[0]
     approved = getattr(self, "_unsloth_trust_remote_code", False) is True or _loaded_remote_code(self, tokenizer)
     with _converter_remote_code(approved):
         outputs, _ = convert_to_gguf(

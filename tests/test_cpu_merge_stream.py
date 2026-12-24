@@ -394,3 +394,54 @@ def test_save_merged_refuses_unknown_method(tmp_path):
     with pytest.raises(ValueError, match = "merged_32bit"):
         loader._save_merged(_tiny_llama(), str(tmp_path / "x"), "merged_32bit")
     assert not (tmp_path / "x").exists()
+
+
+@pytest.mark.parametrize("mode", ["auto", "nearest"])
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_light_lora_survives_the_16bit_save(tmp_path, monkeypatch, stream, mode):
+    """An update below half a bfloat16 step was rounded away (57% of it was left at 0.1% of the weight)."""
+    from peft.tuners.lora import LoraLayer
+    from safetensors.torch import load_file
+    from unsloth_zoo.cpu import loader
+
+    monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", mode)
+    if not stream:
+        monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
+    model = _lora_llama(vocab = 512, hidden = 256).to(torch.bfloat16)
+    want = {}
+    with torch.no_grad():
+        for name, module in model.get_base_model().named_modules():
+            if isinstance(module, LoraLayer):
+                base, B, A = module.get_base_layer().weight.float(), module.lora_B["default"].weight, module.lora_A["default"].weight
+                B.normal_()
+                B *= 1e-3 * base.norm() / (B.float() @ A.float() * module.scaling["default"]).norm()
+                want[f"{name}.weight"] = base, B.float() @ A.float() * module.scaling["default"]
+    live = {k: v.clone() for k, v in model.state_dict().items()}
+    files = []
+    for folder in ("a", "b"):
+        loader.save_pretrained_merged(model, str(tmp_path / folder), save_method = "merged_16bit")
+        files.append(load_file(tmp_path / folder / "model.safetensors"))
+    assert all(torch.equal(files[0][k], files[1][k]) for k in files[0])
+    assert all(torch.equal(v, live[k]) for k, v in model.state_dict().items())
+    assert want
+    for name, tensor in files[0].items():
+        assert tensor.dtype == torch.bfloat16
+        if name in want:
+            base, delta = want[name]
+            share = float(((tensor.float() - base) * delta).sum() / delta.square().sum())
+            assert share < 0.8 if mode == "nearest" else 0.9 < share < 1.1, (name, share)
+
+
+def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
+    """`grid`: float32 files whose merged weights the converter's cast to bfloat16 leaves alone."""
+    from safetensors.torch import load_file
+    from unsloth_zoo.cpu import loader
+
+    model = _lora_llama(vocab = 512, hidden = 256).to(torch.bfloat16)
+    loader._save_merged(model, str(tmp_path / "16bit"), "merged_16bit")
+    loader._save_merged(model, str(tmp_path / "gguf"), "merged_float32", grid = torch.bfloat16)
+    plain, staged = (load_file(tmp_path / d / "model.safetensors") for d in ("16bit", "gguf"))
+    assert set(plain) == set(staged)
+    for name, tensor in staged.items():
+        assert tensor.dtype == torch.float32 and torch.equal(tensor.to(torch.bfloat16), plain[name]), name
+        assert torch.equal(tensor, plain[name].float()), name
