@@ -48,6 +48,9 @@ class Model(torch.nn.Module):
     def get_output_embeddings(self):
         return self.lm_head
 
+    def get_input_embeddings(self):
+        return self.embed
+
 
 @pytest.fixture
 def model(monkeypatch):
@@ -76,6 +79,25 @@ def test_the_head_s_table_small_tables_and_max_norm_are_left_alone(model, monkey
     model.table.max_norm = None
     monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 601)
     assert ops.keep_tables_in_bf16(model) == set() and type(model.table) is ScaledEmbedding
+
+
+def test_token_embeddings_stay_out_and_the_switch(model, monkeypatch):
+    monkeypatch.setattr(model, "get_input_embeddings", lambda: model.table)
+    assert ops.keep_tables_in_bf16(model) == set()
+    monkeypatch.undo()
+    monkeypatch.setattr(ops, "_BF16_TABLE_MIN_NUMEL", 100)
+    monkeypatch.setenv("UNSLOTH_CPU_BF16_TABLES", "0")
+    assert ops.keep_tables_in_bf16(model) == set() and type(model.table) is ScaledEmbedding
+
+
+def test_a_trained_copy_is_fp32(model):
+    ops.keep_tables_in_bf16(model)
+    model.copy = copy.deepcopy(model.table)
+    model.copy.weight.requires_grad_(True)
+    assert ops.widen_trainable_tables(model) == 1
+    assert model.copy.weight.dtype == torch.float32 and model.table.weight.dtype == torch.bfloat16
+    model.copy(torch.tensor([1, 2])).sum().backward()
+    assert model.copy.weight.grad.dtype == torch.float32
 
 
 def test_every_fp32_load_path_keeps_the_table(model, monkeypatch):

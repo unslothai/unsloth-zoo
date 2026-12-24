@@ -51,8 +51,7 @@ from unsloth_zoo.quantization_skip_names import (
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
-    keep_tables_in_bf16,
-    store_frozen_linears_in_bf16,
+    bf16_tables_wanted, keep_tables_in_bf16, store_frozen_linears_in_bf16, widen_trainable_tables,
 )
 
 _DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -1746,6 +1745,7 @@ class FastCPUModel:
         # a 4-bit model. In bf16 the 4-bit codes are the same, and _compute_4bit_model_in widens what computes in fp32.
         upcast_4bit = (
             use_4bit and dtype == torch.float32 and not cpu_bf16_supported() and not auto_dtype and not full_finetuning
+            and bf16_tables_wanted()
             and _checkpoint_dtype(model_name, token = token, revision = revision,
                                   trust_remote_code = trust_remote_code, **probe_kwargs) == torch.bfloat16
             and _has_per_layer_table(model_name, config = kwargs.get("config"), token = token, revision = revision,
@@ -2267,6 +2267,7 @@ class FastCPUModel:
         if mlp:
             _warn_frozen_expert_stacks(peft_model, requested_targets)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
+        widen_trainable_tables(peft_model)
         _apply_cpu_lora_dtype(peft_model, lora_dtype)
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length

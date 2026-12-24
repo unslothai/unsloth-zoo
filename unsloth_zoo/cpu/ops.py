@@ -1616,6 +1616,7 @@ def _bf16_table_class(base):
     class Bf16StoredTable(base):
         """An embedding whose frozen weight stays in bf16 while its output is fp32: base's forward runs in fp32 on the
         rows a batch reads, so a scale inside it (Gemma's) rounds as in an fp32 model."""
+        _unsloth_bf16_table = True
 
         def forward(self, input_ids, *args, **kwargs):
             weight = self.weight
@@ -1633,15 +1634,37 @@ def _bf16_table_class(base):
     return Bf16StoredTable
 
 
+def bf16_tables_wanted():
+    return os.environ.get("UNSLOTH_CPU_BF16_TABLES", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def widen_trainable_tables(model):
+    """A copy of a bf16 table that trains (modules_to_save = ["embed_tokens"]) is fp32, as without the bf16 storage."""
+    widened = 0
+    for module in model.modules():
+        weight = module._parameters.get("weight", None) if getattr(module, "_unsloth_bf16_table", False) else None
+        if weight is not None and weight.requires_grad and weight.dtype == torch.bfloat16:
+            weight.data = weight.data.float()
+            widened += 1
+    return widened
+
+
 def keep_tables_in_bf16(model):
-    """fp32 training of a bf16 checkpoint: large frozen embedding tables that are not the LM head's weight stay bf16.
-    Gemma 4 E2B's per-layer table alone is 4.7 GB in bf16 and 9.4 GB in fp32. Returns the ids of their weights."""
+    """fp32 training of a bf16 checkpoint: large frozen embedding tables other than the token embeddings and LM head stay bf16.
+    Gemma 4 E2B's per-layer table alone is 4.7 GB in bf16 and 9.4 GB in fp32. Returns the ids of their weights.
+    UNSLOTH_CPU_BF16_TABLES=0 widens them like the rest."""
+    if not bf16_tables_wanted():
+        return set()
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
-    head_weight = getattr(head, "weight", None)
+    try:  # its dtype is what transformers reports as the model's
+        inputs = model.get_input_embeddings()
+    except Exception:
+        inputs = None
+    skipped = {id(getattr(m, "weight", None)) for m in (head, inputs)}
     kept = set()
     for module in model.modules():
         weight = module._parameters.get("weight", None) if isinstance(module, torch.nn.Embedding) else None
-        if weight is None or weight is head_weight or weight.dtype != torch.bfloat16 or weight.device.type != "cpu" \
+        if weight is None or id(weight) in skipped or weight.dtype != torch.bfloat16 or weight.device.type != "cpu" \
                 or weight.numel() < _BF16_TABLE_MIN_NUMEL or module.max_norm is not None or "forward" in module.__dict__:
             continue
         module.__class__ = _bf16_table_class(type(module))
