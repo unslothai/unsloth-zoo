@@ -52,7 +52,6 @@ def text_batch():
     return dict(input_ids = ids, attention_mask = mask)
 
 
-# The compiled model test runs the same two functions in a child process.
 _MODEL = inspect.getsource(tiny) + inspect.getsource(text_batch)
 
 
