@@ -106,3 +106,70 @@ def test_compiled_regions_run_eager_only_inside_eager_decode():
         print("OK")
     """)
     assert "OK" in out
+
+
+def test_a_compiled_patch_runs_eager_only_inside_eager_decode():
+    # Gemma 4's MLP is compiled by patch_function: compiled during decode, its 4-bit layers would miss the eager kernels.
+    out = _run("""
+        import torch
+        from unsloth_zoo.temporary_patches.utils import patch_function, unsloth_eager_decode
+
+        seen = []
+        class Inner(torch.nn.Module):
+            def forward(self, x):
+                seen.append(torch.compiler.is_compiling())
+                return x * 2
+        class MLP(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = Inner()
+            def forward(self, x): return self.inner(x)
+
+        def forward(self, x): return self.inner(x) + 1
+        for fullgraph in (True, False):
+            assert patch_function(MLP, "forward", forward, fullgraph = fullgraph)
+            torch._dynamo.reset(); seen.clear()
+            m, x = MLP(), torch.ones(3)
+            with torch.no_grad(), unsloth_eager_decode():
+                y = m(x)
+            assert seen == [False], (fullgraph, seen)
+            seen.clear()
+            with torch.no_grad():
+                assert torch.equal(m(x), y)
+            assert True in seen, (fullgraph, seen)
+        print("OK")
+    """)
+    assert "OK" in out
+
+
+def test_a_hook_can_send_one_module_to_its_eager_forward():
+    # Models that keep their compiled regions in decode: only the MLPs that hold 4-bit layers step aside.
+    out = _run("""
+        import torch
+        from unsloth_zoo.temporary_patches.utils import (
+            EAGER_FORWARD_HOOK, patch_function, torch_compile_with_fallback)
+
+        seen = []
+        class A(torch.nn.Module):
+            def forward(self, x): return x
+        def forward(self, x):
+            seen.append(torch.compiler.is_compiling())
+            return x + 1
+        assert patch_function(A, "forward", forward, fullgraph = False)
+        generated = torch_compile_with_fallback(fullgraph = False, dynamic = True)(forward)
+        a, b, x = A(), A(), torch.ones(3)
+        EAGER_FORWARD_HOOK[0] = lambda args, kwargs: args[0] is a
+        with torch.no_grad():
+            for call in (A.forward, generated):
+                torch._dynamo.reset(); seen.clear()
+                call(a, x)
+                assert seen == [False], seen
+                seen.clear()
+                call(b, x)
+                assert True in seen, seen
+            # An enclosing compile never asks the hook.
+            EAGER_FORWARD_HOOK[0] = lambda args, kwargs: 1 / 0
+            torch.compile(lambda m, x: m(x), backend = "eager")(a, x)
+        print("OK")
+    """)
+    assert "OK" in out
