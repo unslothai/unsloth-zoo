@@ -403,10 +403,11 @@ def test_compile_fullgraph_no_breaks():
 @cuda
 @pytest.mark.skipif(not gguf_ops._TRACED, reason = "traced dequantize is off (torch < 2.14 or UNSLOTH_GGUF_TRACED=0)")
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q6_K, T.Q8_0, T.IQ4_XS], ids = _id)
-def test_compiled_graph_launches_the_dequant_kernel(ggml_type):
+def test_compiled_graph_launches_the_dequant_kernel(ggml_type, monkeypatch):
     # Under torch.compile (symbolic row count) dequantize / linear / dX launch the Triton dequantize kernel from the
-    # graph (no custom-op call per use): bitwise dequantize + aten matmul at every row count, the dense product.
-    # A single row keeps the fused GEMV custom op, bitwise its eager run.
+    # graph (no custom-op call per use): bitwise dequantize + aten matmul, the dense product, above the fused row limit.
+    # Up to that limit the linear keeps the fused custom op, bitwise its eager run, as a single row keeps the GEMV.
+    monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", 0)
     dtype = _half()
     N, K = 48, _row_length(ggml_type, 4)
     packed = random_packed(ggml_type, N, K, special = False).cuda()
@@ -426,15 +427,22 @@ def test_compiled_graph_launches_the_dequant_kernel(ggml_type):
     torch._dynamo.reset()
     compiled = torch.compile(fn, backend = backend, fullgraph = True, dynamic = True)
     w = dequantize_gguf(packed, ggml_type, (N, K), dtype)
-    for M in (5, 37, 130):
+    limit = gguf_ops._linear_fused_rows(torch.empty(1, K, device = "cuda", dtype = dtype), ggml_type, (N, K), compiled = True)
+    for M in (limit + 3, limit + 40, 5, 2):
         x = (torch.randn(M, K, device = "cuda") * 1e-2).to(dtype)
         g = (torch.randn(M, N, device = "cuda") * 1e-2).to(dtype)
-        got, want = compiled(x, g), (torch.nn.functional.linear(x, w), g @ w, w)
+        fused = M <= limit
+        targets.clear()
+        got = compiled(x, g)
+        want = (gguf_linear(x, packed, ggml_type, (N, K)) if fused else torch.nn.functional.linear(x, w), g @ w, w)
+        dense = torch.nn.functional.linear(x.float(), dequantize_gguf(packed, ggml_type, (N, K), torch.float32))
+        assert (got[0].float() - dense).norm() <= 2e-2 * dense.norm(), M
+        # targets is empty when an earlier graph serves this row count
+        assert not targets or any("unsloth_zoo.gguf_linear" in t for t in targets) == fused, (M, targets)
+        assert not targets or any("triton_kernel_wrapper" in t for t in targets), targets
         for name, a, b in zip(("linear", "dX", "dequant"), got, want):
             assert torch.isfinite(b).all(), name
-            assert torch.equal(a, b), f"compiled {name} differs from dequantize + matmul at M = {M}"
-    assert not [t for t in targets if "unsloth_zoo" in t], targets
-    assert any("triton_kernel_wrapper" in t for t in targets), targets
+            assert torch.equal(a, b), f"compiled {name} differs from its eager product at M = {M}"
     targets.clear()
     torch._dynamo.reset()
     x1 = (torch.randn(1, K, device = "cuda") * 1e-2).to(dtype)
