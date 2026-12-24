@@ -3912,6 +3912,51 @@ def _batched_columns(dataset):
 pass
 
 
+def _rows_with_target(*masks):
+    """Per row of a batch: does any token have every mask set? Arrow mask columns in, a list of bools out."""
+    import numpy as np
+    import pyarrow as pa
+    offsets = target = None
+    for mask in masks:
+        column = mask.combine_chunks() if isinstance(mask, pa.ChunkedArray) else mask
+        if isinstance(column, pa.ChunkedArray): break
+        if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)): break
+        if not pa.types.is_integer(column.type.value_type): break
+        if column.null_count or column.values.null_count: break
+        ends = np.asarray(column.offsets, dtype = np.int64)
+        kept = np.asarray(column.values.slice(ends[0], ends[-1] - ends[0])) != 0
+        ends = ends - ends[0]
+        if target is None:
+            offsets, target = ends, kept
+        elif np.array_equal(offsets, ends):
+            target = target & kept
+        else: break
+    else:
+        rows = np.zeros(len(offsets) - 1, dtype = bool)
+        # reduceat over non-empty rows only: an empty segment would return its start element.
+        nonempty = offsets[1:] != offsets[:-1]
+        if target.size:
+            rows[nonempty] = np.logical_or.reduceat(target, offsets[:-1][nonempty])
+        return rows.tolist()
+    # Nulls, other types or masks of unequal length: row by row.
+    return [any(all(token) for token in zip(*row)) for row in zip(*(mask.to_pylist() for mask in masks))]
+pass
+
+
+def _drop_rows_without_target(dataset, mask_columns):
+    """Drop the rows where no token has all of `mask_columns` set. The same dataset comes back when none is: the
+    indices mapping of a filter that drops nothing makes every later map, packing above all, gather row by row."""
+    if not _batched_columns(dataset):
+        if len(mask_columns) == 1:
+            column = mask_columns[0]
+            return dataset.filter(lambda row: any(row[column]))
+        return dataset.filter(lambda row: any(all(token) for token in zip(*(row[x] for x in mask_columns))))
+    kept = dataset.with_format("arrow").filter(_rows_with_target, batched = True, input_columns = mask_columns)
+    if len(kept) == len(dataset): return dataset
+    return kept.with_format(None, columns = dataset._format_columns, output_all_columns = dataset._output_all_columns)
+pass
+
+
 # Prompt ids that must continue pc_ids after a skipped span; a shorter unmatched tail counts as a merge.
 _PROMPT_COMPLETION_ANCHOR = 4
 
@@ -4325,7 +4370,7 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
-    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
@@ -4742,27 +4787,9 @@ def sft_prepare_dataset(
             if pc_completion_only is None:
                 pc_completion_only = getattr(args, "completion_only_loss", None)
             pc_completion_only = pc_completion_only is None or pc_completion_only
-            if assistant_only_loss and pc_completion_only:
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda assistant_masks, completion_mask: [
-                            any(a and c for a, c in zip(row_a, row_c))
-                            for row_a, row_c in zip(assistant_masks, completion_mask)
-                        ],
-                        batched = True, input_columns = ["assistant_masks", "completion_mask"],
-                    )
-                else:
-                    dataset = dataset.filter(
-                        lambda row: any(a and c for a, c in zip(row["assistant_masks"], row["completion_mask"]))
-                    )
-            elif assistant_only_loss or pc_completion_only:
-                target_mask = "assistant_masks" if assistant_only_loss else "completion_mask"
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda masks: [any(row) for row in masks], batched = True, input_columns = [target_mask],
-                    )
-                else:
-                    dataset = dataset.filter(lambda row: any(row[target_mask]))
+            target_masks = ["assistant_masks"] if assistant_only_loss else []
+            if pc_completion_only: target_masks.append("completion_mask")
+            if target_masks: dataset = _drop_rows_without_target(dataset, target_masks)
         elif do_messages:
             truncate_messages = do_truncation and isinstance(max_seq_length, int) and max_seq_length > 0 and \
                 not locals().get("_unsloth_wrapped_packing", False)
@@ -4850,13 +4877,7 @@ def sft_prepare_dataset(
                     )
             if assistant_only_loss:
                 # Truncation can drop every assistant token; such a row has no target.
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda assistant_masks: [any(row) for row in assistant_masks],
-                        batched = True, input_columns = ["assistant_masks"],
-                    )
-                else:
-                    dataset = dataset.filter(lambda row: any(row["assistant_masks"]))
+                dataset = _drop_rows_without_target(dataset, ["assistant_masks"])
         else:
             if use_desc: _tokenize_map_kwargs["desc"] = f'Unsloth: Tokenizing ["{dataset_text_field}"]'
             import warnings as _w
