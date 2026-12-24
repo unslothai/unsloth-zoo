@@ -171,6 +171,12 @@ def test_lora_trains_and_merges(load, tmp_path, monkeypatch, family, kind, froze
     monkeypatch.setenv("UNSLOTH_CPU_FROZEN_BF16", str(int(frozen_bf16)))
     model = load(tmp_path / "base", dtype = torch.float32 if frozen_bf16 else torch.bfloat16)
     model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["o_proj"])
+    try:
+        from transformers.trainer_utils import validate_quantization_for_training
+    except ImportError:  # transformers 4.x checks this inside Trainer
+        assert not getattr(model, "is_quantized", False)
+    else:
+        validate_quantization_for_training(model)  # what every Trainer calls first
     ids = torch.arange(1, 17).view(2, 8)
     optimizer = torch.optim.SGD([param for param in model.parameters() if param.requires_grad], lr = 1.0)
     for _ in range(2):

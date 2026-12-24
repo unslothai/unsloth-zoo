@@ -3557,6 +3557,8 @@ def _dequantize_compressed_linears(model):
     if hook is not None:
         hook.remove()
     model.hf_quantizer = None
+    # Trainer reads hf_quantizer of a model marked as quantized.
+    model.is_quantized = False
     for config in (model.config, getattr(model.config, "text_config", None)):
         for name in ("quantization_config", "_pre_quantization_dtype"):
             if config is not None:
