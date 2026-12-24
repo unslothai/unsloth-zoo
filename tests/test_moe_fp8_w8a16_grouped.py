@@ -268,6 +268,7 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
     q, s = _quantize(4, 256, 256)
     counts = torch.tensor([4, 4, 4, 4], dtype = torch.int32)
     monkeypatch.setattr(F, "FAILED_SHAPES", {})
+    monkeypatch.setattr(F, "_on_cuda", lambda x: True)
     monkeypatch.setitem(F._CAPABILITY, None, (12, 0))
     monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
     calls = {"launch": 0, "fallback": 0}
