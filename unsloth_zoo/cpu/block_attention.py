@@ -13,13 +13,19 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Causal training attention on Arm CPUs from cache-sized blocks of batched matmuls.
+"""Causal training attention on the CPU from cache-sized blocks of batched matmuls.
 
-Same arithmetic as torch's float32 CPU attention kernel (which ops.patch_cpu_bf16_sdpa_fp32 picks on Arm): scores,
-softmax and all gradients in float32, probabilities recomputed in backward. Here the matmuls are torch.bmm calls over
-a few heads and 128 query rows, so the scores stay in the cache. Forward + backward of one Qwen3-0.6B layer, 2 x 512
-tokens, on a 4-core Neoverse N2: 78 ms against 108 ms; Llama 3.2 1B 88 against 122 ms. Below about 200 tokens and
-from 2048 on torch's kernel is the faster one, and on x86 there is no clear gain.
+Same arithmetic as torch's float32 CPU attention kernel: scores, softmax and all gradients in float32, probabilities
+recomputed in backward. Here the matmuls are torch.bmm calls over a few heads and 64 or 128 query rows, so the scores
+stay in the cache. Forward + backward of one layer, 2 x 512 tokens, torch's kernel (what training used) against this:
+
+    Arm Neoverse N2, Linux            Qwen3-0.6B 108 / 78 ms    Llama 3.2 1B 122 / 88 ms
+    AVX2 (EPYC 7763), Linux           106 / 82                  121 / 93
+    AVX2 (EPYC 7763), Windows         118 / 89                  159 / 100
+    Zen 4 (EPYC 9V74), Windows, bf16  117 / 80                  183 / 89
+    Zen 5 (EPYC 9V45), Windows, bf16  86 / 63                   120 / 70
+
+No clear gain, or a loss, with AVX-512 or AMX on Linux, on Windows on Arm, below about 200 and from about 1000 tokens.
 """
 import functools
 import os
@@ -30,9 +36,8 @@ from torch.autograd.function import once_differentiable
 
 ENGAGED = [0]
 # Query rows per block and bytes of scores per block of heads.
-ROWS = 128
-SCORE_BYTES = 16 << 20
-MIN_LENGTH, MAX_LENGTH = 192, 1024
+ROWS, SCORE_BYTES = (128, 16 << 20) if platform.machine().lower() in ("aarch64", "arm64") else (64, 2 << 20)
+MIN_LENGTH, MAX_LENGTH = 192, 768
 
 
 class _Blocks:
@@ -130,13 +135,25 @@ def _setting():
 
 
 def block_attention_pays():
-    """Arm outside macOS, which multiplies through Accelerate. UNSLOTH_CPU_BLOCK_ATTENTION=0 / 1 turns it off / on
-    anywhere."""
+    """Where it was measured faster (see above): Linux on Arm, x86 without AVX-512, and Windows on x86 with bf16 but no
+    AMX. UNSLOTH_CPU_BLOCK_ATTENTION=0 / 1 turns it off / on anywhere."""
     if _setting() in ("0", "false", "no", "off"):
         return False
     if _setting() in ("1", "true", "yes", "on"):
         return True
-    return platform.system() != "Darwin" and platform.machine().lower() in ("aarch64", "arm64")
+    system, machine = platform.system(), platform.machine().lower()
+    if machine in ("aarch64", "arm64"):
+        return system == "Linux"
+    if machine not in ("x86_64", "amd64") or system not in ("Linux", "Windows"):
+        return False
+    try:
+        capability = torch.backends.cpu.get_cpu_capability()
+        if capability == "AVX2" or system == "Linux":
+            return capability == "AVX2"
+        from .runtime import cpu_bf16_supported
+        return cpu_bf16_supported() and not torch.cpu._is_amx_tile_supported()
+    except Exception:
+        return False
 
 
 def _causal_bool_mask(mask, batch, length):

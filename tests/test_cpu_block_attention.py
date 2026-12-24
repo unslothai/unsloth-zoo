@@ -185,15 +185,26 @@ def test_training_step_of_a_model(table):
     assert abs(block_loss - loss) < 0.03 and _error(block_grad, grad.double()) < 0.1
 
 
-def test_which_cpus_take_it(monkeypatch):
+@pytest.mark.parametrize("system, machine, capability, bf16, amx, want", [
+    ("Linux", "aarch64", "DEFAULT", True, False, True),
+    ("Windows", "ARM64", "DEFAULT", True, False, False),
+    ("Darwin", "arm64", "DEFAULT", True, False, False),
+    ("Linux", "x86_64", "AVX2", False, False, True),
+    ("Windows", "AMD64", "AVX2", False, False, True),
+    ("Linux", "x86_64", "AVX512", True, False, False),
+    ("Windows", "AMD64", "AVX512", True, False, True),
+    ("Windows", "AMD64", "AVX512", True, True, False),
+    ("Windows", "AMD64", "AVX512", False, False, False),
+])
+def test_which_cpus_take_it(monkeypatch, system, machine, capability, bf16, amx, want):
     import platform
+    from unsloth_zoo.cpu import runtime
     monkeypatch.delenv("UNSLOTH_CPU_BLOCK_ATTENTION", raising = False)
-    for system, machine, want in (("Linux", "aarch64", True), ("Windows", "ARM64", True), ("Darwin", "arm64", False),
-                                  ("Linux", "x86_64", False), ("Windows", "AMD64", False)):
-        monkeypatch.setattr(platform, "system", lambda s = system: s)
-        monkeypatch.setattr(platform, "machine", lambda m = machine: m)
-        assert ba.block_attention_pays() is want, (system, machine)
+    monkeypatch.setattr(platform, "system", lambda: system)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: bf16)
+    monkeypatch.setattr(torch.backends.cpu, "get_cpu_capability", lambda: capability)
+    monkeypatch.setattr(torch.cpu, "_is_amx_tile_supported", lambda: amx, raising = False)
+    assert ba.block_attention_pays() is want
     monkeypatch.setenv("UNSLOTH_CPU_BLOCK_ATTENTION", "0")
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
-    monkeypatch.setattr(platform, "machine", lambda: "aarch64")
     assert ba.block_attention_pays() is False
