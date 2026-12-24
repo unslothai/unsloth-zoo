@@ -178,7 +178,7 @@ class OffloadedExperts:
         self.spare = left.get
         self.slots, self.cached, self.prompt_peak = dict.fromkeys(whole, 0), False, 0
         scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(2)] for d, n in whole.items()}
-        self.following, turn = {}, 0   # layer with experts -> the next one
+        self.following, turn, last = {}, 0, None   # layer with experts -> the next one
         for i, (b, s) in enumerate(zip(blocks, stacks)):
             if s:
                 if turn:

@@ -1669,6 +1669,25 @@ def cpu_causal_conv1d(hidden_states, weight, bias = None, activation = None, **k
     return out.to(hidden_states.dtype)
 
 
+def patch_weight_converter_kwargs():
+    """The CPU twin of patch_transformers_weight_converter_kwargs: drops the arguments only peft 0.19 passes."""
+    try:
+        from transformers.core_model_loading import WeightConverter
+    except ImportError:
+        return
+    original = WeightConverter.__init__
+    if getattr(original, "_unsloth_kwargs_patched", False):
+        return
+    known = set(inspect.signature(original).parameters)
+
+    @functools.wraps(original)
+    def init(self, *args, **kwargs):
+        return original(self, *args, **{k: v for k, v in kwargs.items() if k in known})
+
+    init._unsloth_kwargs_patched = True
+    WeightConverter.__init__ = init
+
+
 def patch_cpu_router_aux_ga(model):
     """Weight the MoE router aux loss a stock transformers forward adds in full (router_aux_loss_coef x aux_loss)
     by each micro-batch's token share, local / num_items_in_batch, as zoo's GPU forwards do
