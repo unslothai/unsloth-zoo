@@ -45,7 +45,7 @@ from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
 )
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
-from ..quantization_skip_names import (
+from unsloth_zoo.quantization_skip_names import (
     patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
 )
 from .ops import (

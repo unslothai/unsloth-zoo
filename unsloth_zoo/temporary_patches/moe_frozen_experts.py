@@ -28,8 +28,8 @@ import threading
 
 import torch
 
-from .. import kept_outputs
-from .. import packed_experts as pe
+from unsloth_zoo import kept_outputs
+from unsloth_zoo import packed_experts as pe
 
 FROZEN_EXPERTS_STATS = collections.Counter()
 _TLS = threading.local()
