@@ -16,6 +16,11 @@
 
 """CPU loader: models whose text part has no class of its own (Qwen3-VL, Mistral-Large-4, GLM-5.3-Flash) load whole through
 the image-text class, as on GPU, and train on text. They stopped with "Unrecognized configuration class"."""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -54,7 +59,7 @@ def _save(name, path):
     from tokenizers import Tokenizer, models
     needed = {"qwen3_vl": "Qwen3VLConfig", "minimax_m3": "MiniMaxM3VLConfig"}[name]
     if not hasattr(transformers, needed):
-        pytest.skip(f"this transformers has no {name}")
+        pytest.skip(reason = f"this transformers has no {name}")
     cls, config = MODELS[name](transformers)
     torch.manual_seed(0)
     model = cls._from_config(config, dtype = torch.float32)
@@ -166,14 +171,28 @@ def test_vision_layers_on_request(tmp_path):
     assert [n for n, p in model.named_parameters() if p.requires_grad and _in_tower(n)]
 
 
-def test_4bit_keeps_the_tower_in_full_precision(tmp_path):
+_LINEAR4BIT = """
+import sys, torch
+from unsloth_zoo.cpu.loader import FastCPUModel
+model = FastCPUModel.from_pretrained(sys.argv[1], max_seq_length = 64, load_in_4bit = True, dtype = None)[0]
+print("LINEAR4BIT", *[n for n, m in model.named_modules() if type(m).__name__ == "Linear4bit"])
+"""
+
+
+@pytest.mark.parametrize("name", MODELS)
+def test_4bit_keeps_the_tower_in_full_precision(tmp_path, name):
     pytest.importorskip("bitsandbytes")
-    _save("minimax_m3", tmp_path)
-    model = _load(tmp_path, load_in_4bit = True, dtype = None)
-    quantized = [n for n, m in model.named_modules() if type(m).__name__ == "Linear4bit"]
-    if not quantized:
-        pytest.skip("bitsandbytes 4-bit does not run on this CPU")
-    assert not [n for n in quantized if _in_tower(n)]
+    from unsloth_zoo.cpu.runtime import cpu_bnb_4bit_supported
+    if not cpu_bnb_4bit_supported():
+        pytest.skip(reason = "bitsandbytes 4-bit does not run on this CPU")
+    _save(name, tmp_path)
+    # A fresh process: other tests import the GPU patches, which change how skip names match.
+    env = {**os.environ, "UNSLOTH_CPU_LOAD_IN_4BIT": "1",
+           "PYTHONPATH": os.pathsep.join([str(Path(__file__).parents[1]), os.environ.get("PYTHONPATH", "")])}
+    run = subprocess.run([sys.executable, "-c", _LINEAR4BIT, str(tmp_path)], env = env, capture_output = True, text = True)
+    assert run.returncode == 0, run.stderr
+    quantized = next(line for line in run.stdout.splitlines() if line.startswith("LINEAR4BIT")).split()[1:]
+    assert quantized and not [n for n in quantized if _in_tower(n)]
 
 
 def test_a_config_without_any_class_still_raises(tmp_path):

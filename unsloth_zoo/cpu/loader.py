@@ -2817,17 +2817,18 @@ def _image_text_from_pretrained(model_name, config, load_kwargs, kwargs):
     """The whole model, for text: Qwen3-VL, GLM-5.3-Flash or Mistral-Large-4 have no class for their text model alone.
     The GPU route picks the same class. get_peft_model keeps LoRA on the text layers."""
     from transformers import AutoModelForImageTextToText
-    import gc
     gc.collect()
     _print(f"{type(config).__name__} has no text-only class; loading the full model. Only text is supported on CPU.")
     quantization = kwargs.get("quantization_config")
     if hasattr(quantization, "llm_int8_skip_modules"):
-        # The towers stay in full precision, as on GPU: nothing here trains them, and a merged save writes them back.
+        # The towers stay in full precision, as on GPU. transformers 5.x matches a skip name only at the start or end of
+        # the module path, so "visual" alone misses model.visual.blocks.
         import copy
         from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
         quantization = copy.deepcopy(quantization)
         quantization.llm_int8_skip_modules = sorted({*(quantization.llm_int8_skip_modules or ()),
-                                                     *SKIP_QUANTIZATION_MODULES})
+                                                     *SKIP_QUANTIZATION_MODULES,
+                                                     *(f"model.{name}" for name in SKIP_QUANTIZATION_MODULES)})
         kwargs = {**kwargs, "quantization_config": quantization}
     model = _load_with_its_weights(AutoModelForImageTextToText, model_name, **load_kwargs, config = config, **kwargs)
     model._unsloth_cpu_image_text = True
@@ -2858,7 +2859,6 @@ def _kept_processor_files(model):
 
 
 def _copy_processor_files(model, save_directory):
-    import shutil
     for path in _kept_processor_files(model):
         target = os.path.join(save_directory, os.path.basename(path))
         if not os.path.exists(target):
