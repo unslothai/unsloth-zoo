@@ -93,7 +93,8 @@ def test_gemma3_left_padding_reaches_the_cce_stack_as_it_reaches_the_model_call(
 @metal_only
 def test_muon_steps_every_moe_expert_as_its_own_matrix():
     mx.random.seed(0)
-    start = {"experts": mx.random.normal((4, 32, 6)), "dense": mx.random.normal((32, 6))}
+    start = {"experts": mx.random.normal((4, 32, 6)), "dense": mx.random.normal((32, 6)),
+             "depthwise_conv": mx.random.normal((32, 4, 1))}
     grads = [{k: mx.random.normal(v.shape) for k, v in start.items()} for _ in range(2)]
     trainer = MLXTrainer.__new__(MLXTrainer)
     trainer.model = types.SimpleNamespace(trainable_parameters=lambda: start)
@@ -112,7 +113,9 @@ def test_muon_steps_every_moe_expert_as_its_own_matrix():
     trained = train(trainer._build_optimizer(total_steps=2), dict)
     alone = mx.stack([train(muon(), lambda tree: {"w": tree["experts"][i]})["w"] for i in range(4)])
     assert mx.allclose(trained["experts"], alone, atol=1e-5)
-    assert mx.allclose(trained["dense"], train(muon(), dict)["dense"], atol=1e-5)
+    plain = train(muon(), dict)
+    for name in ("dense", "depthwise_conv"):
+        assert mx.allclose(trained[name], plain[name], atol=1e-5), name
 
 
 @metal_only

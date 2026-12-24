@@ -1023,11 +1023,12 @@ class _BiasCorrectedAdamax(optim.Adamax):
 
 class _PerExpertMuon(optim.Muon):
     """MoE experts train as one [experts, out, in] array. mx.optim.Muon flattens it to one row per expert, which
-    orthogonalizes the experts against each other. Step every expert as its own matrix, as CUDA's Muon does."""
+    orthogonalizes the experts against each other. Step every expert as its own matrix, as CUDA's Muon does.
+    A depthwise Conv1d weight, [channels, kernel, 1], keeps the flattened step."""
 
     def apply_single(self, gradient, parameter, state):
         step = super().apply_single
-        if gradient.ndim != 3:
+        if gradient.ndim != 3 or gradient.shape[-1] == 1:
             return step(gradient, parameter, state)
 
         def one_expert(gradient, parameter, v):
