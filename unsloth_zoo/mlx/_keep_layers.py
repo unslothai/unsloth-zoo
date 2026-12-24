@@ -94,7 +94,7 @@ _PEAK.get, _PEAK.reset = _PEAK.get, _PEAK.reset  # one object each, so restart c
 
 
 def layer_sizes(config):
-    """(hidden size, heads, query width, key/value width, MLP width) of a dense text model, or None: the layers of other
+    """(hidden size, heads, query width, key/value width, bytes the MLP holds per token) of a dense text model, or None: the layers of other
     models (experts, linear attention, a vision tower beside them) are measured, not estimated."""
     config = dict(config or {})
     if any(config.get(name) for name in ("text_config", "vision_config", "num_experts", "num_local_experts",
@@ -105,7 +105,8 @@ def layer_sizes(config):
     try:
         hidden, heads, inner = (int(config[name]) for name in ("hidden_size", "num_attention_heads", "intermediate_size"))
         head = int(config.get("head_dim") or hidden // heads)
-        return hidden, heads, heads * head, int(config.get("num_key_value_heads") or heads) * head, inner
+        held = 22 if config["model_type"].startswith("gemma") else 12  # Gemma's tanh GELU keeps more steps than SiLU
+        return hidden, heads, heads * head, int(config.get("num_key_value_heads") or heads) * head, held * inner
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -132,8 +133,9 @@ class KeepLayers:
 
     def _estimate(self, shape):
         hidden, heads, query, key_value, inner = self.sizes
-        # fp32 norms and rotated queries / keys, bf16 projections and MLP products, and stored scores of short rows.
-        per_token = 4 * (4 * hidden + query + 2 * key_value) + 2 * (4 * hidden + 3 * query + 2 * key_value + 6 * inner)
+        # fp32 norms and rotated queries / keys, bf16 projections and MLP products, and stored scores of short rows:
+        # 1.0 to 2.3 times what Llama, Qwen3 and Gemma 3 layers held on an M1.
+        per_token = 4 * (4 * hidden + query + 2 * key_value) + 2 * (4 * hidden + 3 * query + 2 * key_value) + inner
         if shape[1] < _FUSED_WIDTH:
             per_token += 4 * heads * shape[1]
         tokens = shape[0] * shape[1]

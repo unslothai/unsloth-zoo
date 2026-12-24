@@ -24,7 +24,7 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 keep = pytest.importorskip("unsloth_zoo.mlx._keep_layers")
 
-SIZES = (1024, 16, 2048, 1024, 3072)
+SIZES = (1024, 16, 2048, 1024, 12 * 3072)
 
 
 @pytest.fixture
@@ -104,6 +104,18 @@ def test_only_dense_text_models_are_estimated():
     assert keep.layer_sizes(dense) == SIZES
     assert keep.layer_sizes({**dense, "num_experts": 8}) is keep.layer_sizes({"text_config": dense}) is None
     assert keep.layer_sizes({**dense, "model_type": "mamba"}) is keep.layer_sizes({"model_type": "llama"}) is keep.layer_sizes(None) is None
+
+
+@pytest.mark.parametrize("config, rows, width, held", [  # bytes one kept layer held on an M1, per token
+    (dict(model_type="qwen3", hidden_size=1024, num_attention_heads=16, num_key_value_heads=8, head_dim=128, intermediate_size=3072), 2, 500, 78_280),
+    (dict(model_type="llama", hidden_size=2048, num_attention_heads=32, num_key_value_heads=8, intermediate_size=8192), 2, 500, 183_700),
+    (dict(model_type="gemma3_text", hidden_size=1152, num_attention_heads=4, num_key_value_heads=1, head_dim=256, intermediate_size=6912), 2, 500, 182_660),
+    (dict(model_type="qwen3", hidden_size=2560, num_attention_heads=32, num_key_value_heads=8, head_dim=128, intermediate_size=9728), 2, 500, 219_450),
+])
+def test_the_estimate_is_above_what_layers_held(config, rows, width, held):
+    planner = keep.KeepLayers(28, "auto", 12e9, None, keep.layer_sizes(config))
+    planner._estimate((rows, width, 0))
+    assert held < planner.layer / (rows * width) < 2 * held
 
 
 def test_media_needs_its_own_measurement(machine):
