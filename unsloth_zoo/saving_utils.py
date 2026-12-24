@@ -6341,7 +6341,7 @@ def _merge_source_name(model_name, save_method):
 pass
 
 
-# Stored as codes no merge here decodes, mostly under other names (GPTQ and AWQ: `qweight`): the export would hold no training.
+# Stored as codes that a merge from the checkpoint files cannot decode.
 _PACKED_QUANT_METHODS = frozenset((
     "gptq", "awq", "aqlm", "vptq", "hqq", "eetq", "higgs", "spqr", "quanto", "quark", "sinq", "fouroversix", "fp-quant",
     "metal", "gemma", "auto-round", "torchao", "bitnet",

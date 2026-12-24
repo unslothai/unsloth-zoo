@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A merged or GGUF export of a LoRA trained on a GPTQ / AWQ (or otherwise packed) checkpoint is refused before anything is
-written. Its weights are codes under other names, so the export said it was complete and held no training."""
 from __future__ import annotations
 
 import json
