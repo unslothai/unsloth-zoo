@@ -26,7 +26,7 @@ import os
 import torch
 from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing, _config_get
 
-from .runtime import available_ram, cpu_bf16_supported, cpu_fp16_supported
+from .runtime import available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_fp16_supported
 
 # bitsandbytes 8-bit / paged optimizers have no CPU kernels; AdamW states for LoRA are tiny anyway.
 _GPU_ONLY_OPTIMIZERS = (
@@ -126,6 +126,8 @@ def normalize_cpu_training_arguments(args):
     elif getattr(args, "bf16", None) and not cpu_bf16_supported():
         # bf16 autocast without AMX / AVX512-BF16 / Arm BF16 is emulated and several times slower.
         args.bf16 = False
+    if getattr(args, "bf16_full_eval", False) and cpu_bf16_crashes():
+        args.bf16_full_eval = False
     optim = str(_name(getattr(args, "optim", "")) or "").lower()
     cpu_8bit = os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1"
     if cpu_8bit and optim in _CPU_8BIT_ADAMW and _cpu_8bit_adamw_works():
@@ -2272,14 +2274,56 @@ def _count_items_for_sft_loss(trainer):
     return True
 
 
-def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
-    text = example[field]
-    bos = tokenizer.bos_token
+def _text_row_input(text, bos, eos, ends, auto_eos):
     add_special_tokens = not (bos and text.startswith(bos))
     # A tokenizer appending EOS itself only does so with add_special_tokens on.
     if eos and not (auto_eos and add_special_tokens) and not text.rstrip().endswith(ends):
         text = text + eos
+    return text, add_special_tokens
+
+
+def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
+    text, add_special_tokens = _text_row_input(example[field], tokenizer.bos_token, eos, ends, auto_eos)
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
+
+
+# Flush at 1M characters: a bigger batch of long documents would hold every row's offsets and strings at once.
+_TEXT_BATCH_CHARS = 1_000_000
+
+
+def _tokenize_text_batch(batch, tokenizer, field, eos, ends, auto_eos):
+    texts, bos = batch[field], tokenizer.bos_token
+    rows = [None] * len(texts)
+
+    def flush(group, add_special_tokens):
+        ids = tokenizer([text for _, text in group], add_special_tokens = add_special_tokens)["input_ids"]
+        if len(ids) != len(group):
+            raise ValueError("the tokenizer returned a different number of rows")
+        for (i, _), row in zip(group, ids):
+            rows[i] = row
+
+    try:
+        groups, chars = {True: [], False: []}, {True: 0, False: 0}
+        for i, text in enumerate(texts):
+            text, add_special_tokens = _text_row_input(text, bos, eos, ends, auto_eos)
+            groups[add_special_tokens].append((i, text))
+            chars[add_special_tokens] += len(text)
+            if chars[add_special_tokens] >= _TEXT_BATCH_CHARS:
+                flush(groups[add_special_tokens], add_special_tokens)
+                groups[add_special_tokens], chars[add_special_tokens] = [], 0
+        for add_special_tokens, group in groups.items():
+            if group:
+                flush(group, add_special_tokens)
+    except Exception:
+        # Row by row, so a bad row raises the error it always did.
+        rows = [_tokenize_text_row({field: text}, tokenizer, field, eos, ends, auto_eos)["input_ids"] for text in texts]
+    return {"input_ids": rows}
+
+
+def _batches_like_rows(tokenizer):
+    """Only fast transformers tokenizers without fill_token map a list row by row (CodeLlama splits a lone text at fill_token)."""
+    return (bool(getattr(tokenizer, "is_fast", False)) and type(tokenizer).__module__.split(".")[0] == "transformers"
+            and getattr(tokenizer, "fill_token", None) is None)
 
 
 def _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name):
@@ -2414,9 +2458,14 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packin
         auto_eos = processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
     fn_kwargs = {"tokenizer": processing_class, "field": field, "eos": eos, "ends": ends, "auto_eos": auto_eos}
     map_kwargs = {"fn_kwargs": fn_kwargs}
-    if isinstance(dataset, Dataset):
-        map_kwargs["num_proc"] = args.dataset_num_proc
-    return dataset.map(_tokenize_text_row, **map_kwargs)
+    if not isinstance(dataset, Dataset):
+        return dataset.map(_tokenize_text_row, **map_kwargs)
+    from unsloth_zoo.dataset_utils import _batched_columns, _tokenizer_threads
+    map_kwargs["num_proc"] = args.dataset_num_proc
+    if not (_batched_columns(dataset) and _batches_like_rows(processing_class)):
+        return dataset.map(_tokenize_text_row, **map_kwargs)
+    with _tokenizer_threads(args.dataset_num_proc):
+        return dataset.map(_tokenize_text_batch, batched = True, **map_kwargs)
 
 
 def _append_completion_eos(example, eos):
@@ -2777,8 +2826,10 @@ def install_cpu_training_defaults():
     if os.environ.get("UNSLOTH_CPU_SDPA_GQA", "1") != "0":
         from .ops import patch_cpu_sdpa_gqa
         patch_cpu_sdpa_gqa()
+    from .block_attention import patch_cpu_block_attention
     from .ops import patch_cpu_bf16_sdpa_fp32, patch_cpu_sdpa_causal_right_pad, patch_cpu_sdpa_packed_documents
     patch_cpu_bf16_sdpa_fp32()
+    patch_cpu_block_attention()  # what it does not take falls through to the wrapper above
     patch_cpu_sdpa_causal_right_pad()  # drops the mask before the fp32 wrapper upcasts the call
     patch_cpu_sdpa_packed_documents()  # outermost: splits a packed row into per-document causal calls
     if os.environ.get("UNSLOTH_CPU_GRAD_NORM", "1") != "0":

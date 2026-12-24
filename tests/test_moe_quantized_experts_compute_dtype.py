@@ -153,20 +153,37 @@ def test_fp8_experts_take_the_fused_gemm_in_bf16_for_float32_activations(monkeyp
     _run_fp8("cuda", monkeypatch, "grouped_mm", autocast, fused = "auto")
 
 
+def _grouped_product_dtypes(monkeypatch, triton):
+    """The operand dtypes of every grouped product, whichever kernel runs it. triton: "0" keeps torch._grouped_mm, "1" asks for
+    Unsloth's Triton kernel."""
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", triton)
+    moe_grouped_fp16.triton_grouped_available(torch.device("cuda", torch.cuda.current_device()))     # its self-check runs fp16 too
+    calls = []
+
+    def spy(owner, name, kernel):
+        real = getattr(owner, name)
+
+        def call(a, b, *args, **kwargs):
+            if kernel == triton:
+                calls.append((a.dtype, b.dtype))
+            return real(a, b, *args, **kwargs)
+
+        monkeypatch.setattr(owner, name, call)
+
+    spy(torch, "_grouped_mm", "0")
+    spy(moe_grouped_fp16, "grouped_gemm", "1")
+    return calls
+
+
 @pytest.mark.gpu
 @needs_cuda_bf16
+@pytest.mark.parametrize("triton", ["0", "1"])
 @pytest.mark.parametrize("autocast", [True, False])
-def test_fp8_experts_use_bf16_grouped_mm_for_float32_activations(monkeypatch, autocast):
+def test_fp8_experts_use_bf16_grouped_mm_for_float32_activations(monkeypatch, autocast, triton):
     if not moe_utils._check_torch_grouped_mm_supported():
         pytest.skip(reason = "torch._grouped_mm needs sm >= 8.0 and torch >= 2.8")
-    calls = []
-    real = torch._grouped_mm
-
-    def spy(a, b, *args, **kwargs):
-        calls.append((a.dtype, b.dtype))
-        return real(a, b, *args, **kwargs)
-
-    monkeypatch.setattr(torch, "_grouped_mm", spy)
+    calls = _grouped_product_dtypes(monkeypatch, triton)
     _run_fp8("cuda", monkeypatch, "grouped_mm", autocast)
     assert calls and all(c == (torch.bfloat16, torch.bfloat16) for c in calls), calls
 
@@ -251,7 +268,8 @@ def test_qwen4_exp_ple_keeps_bf16_under_cuda_autocast():
 
 @pytest.mark.gpu
 @needs_cuda_bf16
-def test_half_stack_float32_activation_keeps_the_stack_dtype(monkeypatch):
+@pytest.mark.parametrize("triton", ["0", "1"])
+def test_half_stack_float32_activation_keeps_the_stack_dtype(monkeypatch, triton):
     # Plain half stacks are not cast by the provider: fp16 weights under bf16 autocast need fp16 inputs.
     if not moe_utils._check_torch_grouped_mm_supported():
         pytest.skip(reason = "torch._grouped_mm needs sm >= 8.0 and torch >= 2.8")
@@ -268,14 +286,7 @@ def test_half_stack_float32_activation_keeps_the_stack_dtype(monkeypatch):
     hidden = torch.randn(T, FB, generator = g).cuda()
     top_k_index = torch.stack([torch.randperm(E, generator = g)[:K] for _ in range(T)]).cuda()
     top_k_weights = torch.rand(T, K, generator = g).cuda()
-    calls = []
-    real = torch._grouped_mm
-
-    def spy(a, b, *args, **kwargs):
-        calls.append((a.dtype, b.dtype))
-        return real(a, b, *args, **kwargs)
-
-    monkeypatch.setattr(torch, "_grouped_mm", spy)
+    calls = _grouped_product_dtypes(monkeypatch, triton)
     with torch.no_grad(), torch.autocast("cuda", dtype = torch.bfloat16):
         out = moe_utils.forward_native_grouped_mm(experts, hidden, top_k_index, top_k_weights)
     assert calls and all(c == (torch.float16, torch.float16) for c in calls), calls
