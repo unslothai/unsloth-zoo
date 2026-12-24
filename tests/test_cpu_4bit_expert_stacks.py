@@ -250,6 +250,21 @@ def test_lora_on_the_experts_matches_16bit_training(checkpoint, layout, checkpoi
 
 
 @_plain
+def test_default_targets_reach_the_experts(checkpoint, layout):
+    def trained(**kwargs):
+        model = FastCPUModel.get_peft_model(_load(checkpoint[0]), r = 4, lora_alpha = 8,
+                                            use_gradient_checkpointing = False, **kwargs)
+        return {n for n, p in model.named_parameters() if p.requires_grad}
+
+    default = trained()
+    assert any(".experts." in n for n in default)
+    assert default == trained(target_modules = list(_ALL))
+    assert not any(".experts." in n for n in trained(finetune_mlp_modules = False))
+    one_layer = trained(layers_to_transform = [1])
+    assert any(".experts." in n for n in one_layer) and not any(".layers.0." in n for n in one_layer)
+
+
+@_plain
 def test_gpt_oss_expert_gradients_match_the_dense_layer(tmp_path):
     packed, dense = _write("gpt_oss", tmp_path)
     ours = _load(packed).model.layers[0].mlp

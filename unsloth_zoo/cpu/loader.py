@@ -2005,9 +2005,10 @@ class FastCPUModel:
                 target_modules = [m for m in target_modules if m not in embeddings]
                 modules_to_save = list(dict.fromkeys([*(modules_to_save or []), *embeddings]))
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
-            target_modules += [t for t in per_expert_targets(model, target_modules) if t not in target_modules]
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
+        if mlp and isinstance(target_modules, list):
+            target_modules += [t for t in per_expert_targets(model, requested_targets) if t not in target_modules]
         if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
             layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
                 not isinstance(layers_to_transform, bool) else (layers_to_transform or None)
