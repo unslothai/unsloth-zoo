@@ -42,6 +42,7 @@ from .runtime import (
 )
 from .dense_decode import dense_decode
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
 )
@@ -2251,6 +2252,7 @@ class FastCPUModel:
     def for_inference(model):
         model.eval()
         release_fp16_decode(model)  # rollout packs: eval-mode generate decodes through the model's own weights
+        release_onednn_decode(model)
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
@@ -3534,8 +3536,14 @@ def _unpack_encoding_generate(generate):
                 decode16 = fp16_decode(self).__enter__()
                 if not decode16.active:
                     decode16 = None
-            if decode16 is None and isinstance(self, torch.nn.Module) and self.training and \
-                    _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens):
+            fp32_copy = False
+            if decode16 is None and isinstance(self, torch.nn.Module) and self.training:
+                fp32_copy = _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
+                # Packs of only some layers would keep the others from the fp32 copy.
+                decode16 = onednn_decode(self, rows, whole = fp32_copy).__enter__()
+                if not decode16.active:
+                    decode16 = None
+            if decode16 is None and fp32_copy:
                 # Generating mid-training (GRPO / online DPO rollouts, train mode) without packs: decode with fp32
                 # frozen weights too, as upcasting every projection per token made a CPU GRPO step 1.6x slower on
                 # Apple Silicon (and wide AVX2 rollouts slower), then store bf16.
