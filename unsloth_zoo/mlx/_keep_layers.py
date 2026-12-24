@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""How many language layers a checkpointed training step can leave uncheckpointed in the memory that is free."""
-
 import os
 import warnings
 from collections.abc import Mapping
@@ -24,17 +22,16 @@ import mlx.core as mx
 from mlx.utils import tree_flatten
 
 
-_LIMIT_SHARE = 0.8  # of the trainer's memory limit
-_FREE_SHARE = 0.6  # of what macOS can hand out without compressing, when the run starts
+_LIMIT_SHARE = 0.8
+_FREE_SHARE = 0.6
 _MIN_STEPS = 12  # fewer remaining micro-steps do not pay for compiling the step again
-_MAX_CHANGES = 3  # per batch shape
+_MAX_CHANGES = 3
 _HEAD_BYTES = 1.25e9  # what the head's chunks add; 0.5 to 1.1 GB measured
 _DENSE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "gemma2", "gemma3_text", "phi3", "granite", "smollm3"))
 _FUSED_WIDTH = 2047  # attention stores its scores below this many queries only
 
 
 def keep_layers_setting():
-    """UNSLOTH_GC_KEEP_LAYERS as on CUDA: a layer count, "max", or "auto", the default."""
     value = os.environ.get("UNSLOTH_GC_KEEP_LAYERS", "").strip().lower()
     if value in ("", "auto", "max"):
         return value or "auto"
@@ -46,7 +43,6 @@ def keep_layers_setting():
 
 
 def memory_budget(memory_limit):
-    """Bytes a step may peak at, or None where they cannot be read."""
     if not mx.metal.is_available():
         return None
     from ._memory import _available
@@ -57,7 +53,6 @@ def memory_budget(memory_limit):
 
 
 def batch_shape(batch):
-    """(rows, width, media elements) of a training batch."""
     parts = [batch] if isinstance(batch, Mapping) else batch
     ids = parts[0]["input_ids"] if isinstance(parts[0], Mapping) else parts[0]
     # A shared prompt carries a preference or GRPO batch's images in a later part.
@@ -67,8 +62,7 @@ def batch_shape(batch):
 
 
 class _Peak:
-    """The peak of one step. MLX has a single peak counter, so while a run resets it for every step, mx.get_peak_memory
-    and mx.reset_peak_memory keep answering as if it had not."""
+    """MLX has one peak counter. restart() resets it per step; mx.get_peak_memory and reset_peak_memory keep the user's view."""
 
     def __init__(self):
         self.before = 0
@@ -93,8 +87,6 @@ _PEAK.get, _PEAK.reset = _PEAK.get, _PEAK.reset  # one object each, so restart c
 
 
 def layer_sizes(config):
-    """(hidden size, heads, query width, key/value width, bytes the MLP holds per token) of a dense text model, or None: the layers of other
-    models (experts, linear attention, a vision tower beside them) are measured, not estimated."""
     config = dict(config or {})
     if any(config.get(name) for name in ("text_config", "vision_config", "num_experts", "num_local_experts",
                                          "n_routed_experts", "audio_config")):
@@ -111,24 +103,16 @@ def layer_sizes(config):
 
 
 def trained_bytes(model):
-    """Gradients, two of them while accumulating, and fp32 Adam moments."""
     return sum(p.size * (2 * p.itemsize + 8) for _, p in tree_flatten(model.trainable_parameters()))
 
 
 def computes_in_fp32(layer):
-    """The estimate counts bf16 projections; fp32 norms and LoRA weights do not change them."""
     return any(p.dtype == mx.float32 and p.ndim > 1 and "lora" not in name for name, p in tree_flatten(layer.parameters()))
 
 
 class KeepLayers:
-    """Picks how many layers keep their activations, for each batch shape, before the step that compiles it.
-
-    A step peaks at most at `active + rest + kept * layer`: `layer` is what one kept layer holds until its backward and
-    `rest` what a fully checkpointed step adds. A dense text model's sizes give a first estimate of both; other models
-    checkpoint every layer in their first step, whose backward recomputes one, so `layer <= rest`. Each step's peak then
-    corrects them: one that kept k layers held them all at once, so `layer <= (peak - active) / k`, and one above its
-    bound raises both.
-    """
+    """Layers to keep per batch shape under the peak `active + rest + kept * layer`: `layer` is what a kept layer holds
+    until its backward, `rest` what a fully checkpointed step adds. Without sizes, `layer <= rest`."""
 
     def __init__(self, num_layers, setting="auto", budget=None, heads=None, sizes=None, trained=0):
         self.sizes, self.trained = sizes, trained
@@ -138,13 +122,13 @@ class KeepLayers:
         elif budget is None:
             self.fixed = 0
         self.budget = budget
-        self.rest = self.layer = self.seen = self.active = None  # the bounds, and the largest batch shape they hold for
+        self.rest = self.layer = self.seen = self.active = None
         self.kept, self.changes, self.announced = {}, {}, False
 
     def _estimate(self, shape):
         hidden, heads, query, key_value, inner = self.sizes
-        # fp32 norms and rotated queries / keys, bf16 projections and MLP products, and stored scores of short rows:
-        # 1.0 to 2.3 times what Llama, Qwen3 and Gemma 3 layers held on an M1.
+        # 1.0 to 2.3x what Llama, Qwen3 and Gemma 3 layers held on an M1: fp32 norms, rotated q/k,
+        # bf16 projections and MLP products, scores of short rows.
         per_token = 4 * (4 * hidden + query + 2 * key_value) + 2 * (4 * hidden + 3 * query + 2 * key_value) + inner
         if shape[1] < _FUSED_WIDTH:
             per_token += 4 * heads * shape[1]
@@ -154,8 +138,6 @@ class KeepLayers:
         self.seen = shape
 
     def _layer_at(self, value, seen, shape):
-        """An upper bound for batch `shape` of a layer's bound for `seen`: activations grow with the tokens, attention
-        scores, at most two fp32 values per query and key, also with the width."""
         ratio = shape[0] * shape[1] / (seen[0] * seen[1])
         scores = lambda rows, width: float("inf") if self.heads is None else 8 * self.heads * rows * width ** 2  # noqa: E731
         if shape[1] > seen[1]:
@@ -165,12 +147,10 @@ class KeepLayers:
         return value * ratio
 
     def _rest_at(self, value, seen, shape):
-        """The same for `rest`: the head's chunks do not shrink, and a vision tower grows with its input."""
         media = float("inf") if shape[2] and not seen[2] else shape[2] / max(seen[2], 1)
         return max(value, self._layer_at(value, seen, shape), value * media)
 
     def choose(self, shape, remaining):
-        """Layers to keep in the next step on `shape`, with `remaining` micro-steps left to run."""
         if self.fixed is not None:
             return self.fixed
         _PEAK.restart()
@@ -183,7 +163,6 @@ class KeepLayers:
         layer = max(1.0, self._layer_at(self.layer, self.seen, shape))
         room = max(0.0, self.budget - self.active - self._rest_at(self.rest, self.seen, shape))
         fits = min(self.num_layers, int(room / layer))
-        # Fewer only once memory went elsewhere, more only when it pays for compiling this shape again.
         if current is None or current * layer > room + 0.1 * self.budget or (
             fits - current >= max(1, self.num_layers // 8)
             and remaining >= _MIN_STEPS and self.changes[shape] < _MAX_CHANGES
@@ -193,7 +172,6 @@ class KeepLayers:
         return self.kept[shape]
 
     def observe(self, shape):
-        """Take in the finished step on `shape`, the one `choose` was last asked for."""
         if self.fixed is not None:
             return
         added = max(1, _get_peak_memory() - self.active)

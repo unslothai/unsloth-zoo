@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Layers left uncheckpointed in free memory: how many, and that they change no loss or gradient."""
-
 import random
 import types
 
@@ -29,7 +27,6 @@ SIZES = (1024, 16, 2048, 1024, 12 * 3072)
 
 @pytest.fixture
 def machine(monkeypatch):
-    """A Mac whose step peak is the model the planner bounds, with true sizes it does not know."""
     state = types.SimpleNamespace(active=2.0e9, peak=2.0e9)
     monkeypatch.setattr(keep.mx, "get_active_memory", lambda: state.active)
     monkeypatch.setattr(keep, "_get_peak_memory", lambda: state.peak)
@@ -40,7 +37,6 @@ def machine(monkeypatch):
 
 
 def _run(state, planner, shapes, layer_bytes, rest=8e8, extra=0.0):
-    """Kept layers per step, and how far any step went past the budget a fully checkpointed one respects."""
     kept, over = [], 0.0
     for step, shape in enumerate(shapes):
         layer = shape[0] * shape[1] * layer_bytes
@@ -54,7 +50,7 @@ def _run(state, planner, shapes, layer_bytes, rest=8e8, extra=0.0):
 
 def test_a_dense_text_model_keeps_layers_from_its_first_step(machine):
     kept, over = _run(machine, keep.KeepLayers(28, "auto", 12e9, 16, SIZES), [(2, 601, 0)] * 40, 6e4)
-    assert kept == [28] * 40 and over <= 0  # one compiled step, no other
+    assert kept == [28] * 40 and over <= 0
     kept, over = _run(machine, keep.KeepLayers(28, "auto", 3.0e9, 16, SIZES), [(2, 601, 0)] * 40, 6e4)
     assert max(kept) < 14 and over <= 0
 
@@ -105,8 +101,8 @@ def test_settings_and_short_runs(machine, monkeypatch):
     with pytest.warns(UserWarning, match="ignored"):
         assert keep.keep_layers_setting() == "auto"
     assert keep.KeepLayers(28, "max").choose((2, 9, 0), 1) == 28 and keep.KeepLayers(2, 3).choose((2, 9, 0), 1) == 2
-    assert keep.KeepLayers(28, "auto", None).fixed == 0  # the free memory is unknown
-    assert keep.KeepLayers(28, "auto", 12e9, 16, SIZES).choose((2, 601, 0), 3) == 0  # too few steps to pay for compiling
+    assert keep.KeepLayers(28, "auto", None).fixed == 0
+    assert keep.KeepLayers(28, "auto", 12e9, 16, SIZES).choose((2, 601, 0), 3) == 0
 
 
 def test_a_step_peak_leaves_the_users_peak_counter_as_it_was(machine):
@@ -177,7 +173,6 @@ def test_kept_layers_change_no_loss_or_gradient(compiled):
             calls.clear()
             loss, grads = run(kept)
             mx.eval(loss, grads)
-            # A checkpointed layer runs again in the backward; the last layers are the kept ones.
             assert sorted(calls) == sorted([*range(4), *range(4 - kept)])
             results[kept] = [loss, *(value for _, value in tree_flatten(grads))]
     finally:

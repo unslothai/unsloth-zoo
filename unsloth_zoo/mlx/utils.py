@@ -947,7 +947,6 @@ def gradient_checkpointing_bypassed():
         _GC_BYPASS_DEPTH.set(depth)
 
 
-# The language layers from this index on keep their activations for the backward instead of running again in it.
 _CHECKPOINTED_LAYERS = contextvars.ContextVar("unsloth_mlx_checkpointed_layers", default=float("inf"))
 
 
