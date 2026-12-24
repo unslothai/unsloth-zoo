@@ -467,6 +467,8 @@ def _body_lines(fn):
     lines = [re.sub(r"\s+#.*$", "", x).strip() for x in src.splitlines()]
     while lines and not lines[0].startswith("def "):   # decorators
         lines.pop(0)
+    # compiler.constant_topk_counts wraps the counts of a compiled forward.
+    lines = [re.sub(r"len\(range\((self\.[\w.]+)\)\)", r"\1", x) for x in lines]
     return tuple(x for x in lines[1:] if x and not x.startswith("#"))
 
 

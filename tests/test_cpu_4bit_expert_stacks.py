@@ -202,12 +202,12 @@ def _expert_bytes(model):
                if ".experts." in n and ".lora_" not in n and p.dim() == 2)
 
 
-def _randomize(model):
+def _randomize(model, std = 0.02):
     torch.manual_seed(1)
     with torch.no_grad():
         for name, p in model.named_parameters():
             if ".lora_" in name:
-                p.normal_(std = 0.02)
+                p.normal_(std = std)
 
 
 @_plain
@@ -304,6 +304,19 @@ def test_training_lowers_the_loss_and_the_adapter_reloads(checkpoint, tmp_path):
     with again.disable_adapter():
         base = _logits(again)
     assert torch.allclose(base, _logits(_load(packed)), atol = 1e-5) and not torch.allclose(base, want, atol = 1e-3)
+
+
+@_plain
+def test_a_16bit_model_reloads_its_expert_adapter(tmp_path):
+    from peft import PeftModel
+    _, dense = _write("per_expert", tmp_path)
+    model = _peft(_load(dense, load_in_4bit = False), target_modules = ["gate_proj", "up_proj", "down_proj"])
+    _randomize(model, std = 0.2)
+    want = _logits(model)
+    model.save_pretrained(str(tmp_path / "adapter"))
+    base = _load(dense, load_in_4bit = False)
+    assert not torch.allclose(_logits(base), want, atol = 1e-3)
+    assert torch.allclose(_logits(PeftModel.from_pretrained(base, str(tmp_path / "adapter"))), want, atol = 1e-5)
 
 
 @_plain
