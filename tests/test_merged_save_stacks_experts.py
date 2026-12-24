@@ -1,0 +1,277 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""A 16-bit merged save of a MoE repository that stores one tensor per expert in FP8 or NVFP4. Plain Transformers must
+load it with every weight in place. Gemma 4 has no converter for per-expert names, so its save must hold stacks."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+import pytest
+import torch
+import transformers
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+
+import _merge_e2e_helpers as H
+from test_cpu_compressed_tensors_merged_save import _KINDS
+
+IDS = [[5, 9, 33, 70, 2, 11, 64, 8, 19, 77, 45, 6]]
+_TEXT = dict(vocab_size = 96, hidden_size = 64, intermediate_size = 64, moe_intermediate_size = 32, num_hidden_layers = 2,
+             num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, max_position_embeddings = 64,
+             num_experts_per_tok = 2, num_experts = 12, tie_word_embeddings = False, initializer_range = 0.1)
+_DEEPSEEK = dict(n_routed_experts = 12, n_shared_experts = 1, n_group = 1, topk_group = 1, first_k_dense_replace = 0)
+_MLA = dict(_DEEPSEEK, num_key_value_heads = 4, q_lora_rank = 32, kv_lora_rank = 32, qk_rope_head_dim = 8,
+            v_head_dim = 16, qk_nope_head_dim = 8)
+_FULL = ["full_attention"] * 2
+# The models of our MoE repositories with one tensor per expert: model_type, class, config of the text part.
+_MODELS = {
+    "gemma4": ("Gemma4ForConditionalGeneration", dict(
+        enable_moe_block = True, top_k_experts = 2, layer_types = ["sliding_attention", "full_attention"],
+        global_head_dim = 16, num_global_key_value_heads = 2, hidden_size_per_layer_input = 0, num_kv_shared_layers = 0,
+        final_logit_softcapping = None, per_layer_config = None)),
+    "qwen3_moe": ("Qwen3MoeForCausalLM", {}),
+    "qwen3_next": ("Qwen3NextForCausalLM", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
+    "qwen3_5_moe": ("Qwen3_5MoeForConditionalGeneration", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
+    "qwen4_moe": ("Qwen4MoeForConditionalGeneration", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
+    "qwen4_exp": ("Qwen4ExpForConditionalGeneration", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
+    "glm4_moe": ("Glm4MoeForCausalLM", _DEEPSEEK),
+    "glm4_moe_lite": ("Glm4MoeLiteForCausalLM", _MLA),
+    "glm4v_moe": ("Glm4vMoeForConditionalGeneration", _DEEPSEEK),
+    "glm5_next": ("Glm5NextForConditionalGeneration", _DEEPSEEK),
+    "glm_moe_dsa": ("GlmMoeDsaForCausalLM", _MLA),
+}
+_VISION = dict(depth = 1, num_hidden_layers = 1, hidden_size = 32, intermediate_size = 32, num_heads = 2,
+               num_attention_heads = 2, num_key_value_heads = 2, head_dim = 16, out_hidden_size = 64,
+               deepstack_visual_indexes = [])
+
+
+def _pack_block_fp8(weight):
+    """DeepSeek's and Qwen's own FP8: the scale of a 128 x 128 block is named weight_scale_inv and multiplies."""
+    scale = (weight.abs().max() / 448).reshape(1, 1)
+    codes = (weight / scale).to(torch.float8_e4m3fn)
+    return {"weight": codes, "weight_scale_inv": scale}, codes.float() * scale
+
+
+def _build(family):
+    name, text = _MODELS[family]
+    try:
+        config = transformers.AutoConfig.for_model(family)
+        model_class = getattr(transformers, name)
+    except (ValueError, KeyError, AttributeError):
+        pytest.skip(f"this transformers has no {family}")
+    text = {**_TEXT, **text}
+    if family == "gemma4":
+        text["num_experts_per_tok"] = 2
+    if hasattr(config, "text_config"):
+        parts = {"text_config": dict(text, model_type = config.text_config.model_type)}
+        if getattr(config, "vision_config", None) is not None:
+            known = config.vision_config.to_dict()
+            parts["vision_config"] = {**known, **{k: v for k, v in _VISION.items() if k in known}}
+        for part in ("audio_config",):
+            if hasattr(config, part):
+                parts[part] = None
+        config = type(config)(**parts, tie_word_embeddings = False)
+    else:
+        config = type(config)(**text)
+    torch.manual_seed(0)
+    model = model_class(config).to(torch.bfloat16).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if ".experts." in name:
+                param.normal_(std = 0.1)
+    return model
+
+
+def _quantized(model, folder, kind, shards):
+    """`model` in the layout of our repositories, one FP8 or NVFP4 tensor per expert. The model gets the decoded weights;
+    returns the names of its 16-bit save."""
+    dense = f"{folder}/dense"
+    model.save_pretrained(dense)
+    with open(f"{dense}/config.json") as f:
+        config = json.load(f)
+    if kind == "block_fp8":
+        pack = _pack_block_fp8
+        quant = {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128], "activation_scheme": "dynamic"}
+    else:
+        pack, fmt, weights = _KINDS[kind]
+        quant = {"quant_method": "compressed-tensors", "format": fmt, "quantization_status": "compressed", "ignore": ["lm_head"],
+                 "config_groups": {"group_0": {"format": fmt, "targets": ["Linear"], "weights": weights}}}
+    config["quantization_config"] = quant
+    folder = f"{folder}/quantized"
+    os.makedirs(folder)
+    with open(f"{folder}/config.json", "w") as f:
+        json.dump(config, f)
+
+    params, stored = dict(model.named_parameters()), {}
+
+    def add(name, weight):
+        state, plain = pack(weight.float().contiguous())
+        stored.update({f"{name}.{k}": v.contiguous() for k, v in state.items()})
+        return plain
+
+    with torch.no_grad():
+        for key, value in H.read_safetensors_dir(dense).items():
+            if ".experts." not in key:
+                stored[key] = value
+        for name, param in params.items():
+            stack = re.fullmatch(r"(.+\.experts)\.(gate_up_proj|down_proj)", name)
+            if stack is not None:
+                projs = ("gate_proj", "up_proj") if stack[2] == "gate_up_proj" else ("down_proj",)
+                for e in range(param.shape[0]):
+                    param[e] = torch.cat([add(f"{stack[1]}.{e}.{proj}", w) for proj, w in zip(projs, param[e].chunk(len(projs)))])
+            elif re.search(r"\.experts\.\d+\.\w+_proj\.weight$", name):
+                param.copy_(add(name[: -len(".weight")], param))
+    assert any(".experts.11." in key for key in stored)
+    keys, metadata = sorted(stored), {"format": "pt"}
+    if shards == 1:
+        save_file(stored, f"{folder}/model.safetensors", metadata = metadata)
+        return set(H.read_safetensors_dir(dense))
+    names = [f"model-{i + 1:05}-of-{shards:05}.safetensors" for i in range(shards)]
+    where = {key: names[i * shards // len(keys)] for i, key in enumerate(keys)}
+    for name in names:
+        save_file({k: stored[k] for k in keys if where[k] == name}, f"{folder}/{name}", metadata = metadata)
+    with open(f"{folder}/model.safetensors.index.json", "w") as f:
+        json.dump({"metadata": {}, "weight_map": where}, f)
+    return set(H.read_safetensors_dir(dense))
+
+
+_PLAIN = """
+import sys, torch, transformers
+folder, name, ids = sys.argv[1], sys.argv[2], eval(sys.argv[3])
+model, report = getattr(transformers, name).from_pretrained(folder, dtype = torch.bfloat16, output_loading_info = True)
+assert "unsloth" not in "".join(m for m in sys.modules)
+with torch.no_grad(): logits = model.eval()(input_ids = torch.tensor(ids)).logits.float()
+torch.save({"logits": logits, "missing": sorted(report["missing_keys"]), "unexpected": sorted(report["unexpected_keys"])}, folder + "/plain.pt")
+"""
+
+
+def _plain_reload(folder, name):
+    """Loading report and logits of the saved folder in Transformers without Unsloth."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    extra = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and not os.path.isdir(f"{p}/unsloth_zoo") and not os.path.isdir(f"{p}/unsloth")]
+    env["PYTHONPATH"] = os.pathsep.join(extra)
+    run = subprocess.run([sys.executable, "-c", _PLAIN, folder, name, repr(IDS)], env = env, cwd = folder, text = True,
+                         stdout = subprocess.PIPE, stderr = subprocess.STDOUT)
+    assert run.returncode == 0, run.stdout[-3000:]
+    return torch.load(f"{folder}/plain.pt")
+
+
+def _case(family, kind, shards, scenario, tmp_path):
+    H.set_offline_cpu_env()
+    model = _build(family)
+    names = _quantized(model, str(tmp_path), kind, shards)
+    from peft import LoraConfig, get_peft_model
+    stacks = [n for n, p in model.named_parameters() if re.search(r"\.experts\.(gate_up_proj|down_proj)$", n)]
+    linears = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and re.search(r"\.experts\.\d+\.\w+_proj$", n)]
+    attention = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and re.search(r"layers\.\d+\.self_attn\.\w+_proj$", n)
+                 and "vision" not in n and "visual" not in n]
+    kwargs = {"target_modules": attention if scenario == "attention" else attention + linears}
+    if scenario == "experts" and stacks:
+        kwargs["target_parameters"] = stacks
+    peft_model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, **kwargs))
+    torch.manual_seed(1)
+    with torch.no_grad():
+        for name, param in peft_model.named_parameters():
+            if ".lora_" in name:
+                param.normal_(std = 0.05)
+        want = peft_model.eval()(input_ids = torch.tensor(IDS)).logits.float()
+        with peft_model.disable_adapter():
+            base = peft_model(input_ids = torch.tensor(IDS)).logits.float()
+    out = str(tmp_path / "merged")
+    H.run_merge(peft_model, str(tmp_path / "quantized"), out, save_dtype = torch.bfloat16)
+    written, index = set(H.read_safetensors_dir(out)), H.read_index(out)
+    assert (index is None) == (shards == 1)
+    if index is not None:
+        assert set(index["weight_map"]) == written
+    return names, written, want, base, _plain_reload(out, _MODELS[family][0])
+
+
+def _check(names, written, want, base, plain):
+    assert not plain["missing"] and not plain["unexpected"], (plain["missing"][:4], plain["unexpected"][:4])
+    distance = lambda a, b: ((a - b).norm() / b.norm()).item()
+    assert distance(plain["logits"], want) < 0.1 < 0.3 < distance(want, base), (distance(plain["logits"], want), distance(want, base))
+
+
+@pytest.mark.parametrize("scenario", ["experts", "attention"])
+@pytest.mark.parametrize("shards", [1, 3])
+@pytest.mark.parametrize("kind", ["nvfp4", "fp8"])
+def test_gemma4_experts_are_saved_as_stacks(tmp_path, kind, shards, scenario):
+    names, written, *result = _case("gemma4", kind, shards, scenario, tmp_path)
+    assert written == names and not any(".experts.0." in key for key in written)
+    _check(names, written, *result)
+
+
+@pytest.mark.parametrize("family", [f for f in _MODELS if f != "gemma4"])
+def test_other_models_load_what_is_written(tmp_path, family):
+    _check(*_case(family, "nvfp4" if family in ("qwen3_5_moe", "glm4_moe_lite") else "block_fp8", 1, "experts", tmp_path))
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_a_stack_is_copied_expert_by_expert(tmp_path, transposed):
+    """gpt-oss's (experts, columns, rows) as well as the usual (experts, rows, columns), over two shards."""
+    from unsloth_zoo.expert_stacks import stack_per_expert_weights
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            shapes = {"gate_up_proj": (12, 6, 10), "down_proj": (12, 10, 3)}
+            for name, (e, rows, columns) in shapes.items():
+                self.register_parameter(name, torch.nn.Parameter(
+                    torch.empty(e, columns, rows) if transposed else torch.empty(e, rows, columns)))
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = Experts()
+
+    shape = {"gate_proj": (3, 10), "up_proj": (3, 10), "down_proj": (10, 3)}
+    weights = {f"layers.0.experts.{e}.{proj}.weight": torch.randn(s).to(torch.bfloat16)
+               for e in range(12) for proj, s in shape.items()}
+    other, files = {"norm.weight": torch.arange(5)}, ["a.safetensors", "b.safetensors"]
+    first = dict(list(weights.items())[:17])
+    save_file(first, str(tmp_path / files[0]))
+    save_file({**{k: v for k, v in weights.items() if k not in first}, **other}, str(tmp_path / files[1]))
+    keys = stack_per_expert_weights(str(tmp_path), files, Model())
+    assert set(keys) == set(files) and sorted(os.listdir(tmp_path)) == files
+    got = {**load_file(str(tmp_path / files[0])), **load_file(str(tmp_path / files[1]))}
+    assert set(got) == {"layers.0.experts.gate_up_proj", "layers.0.experts.down_proj", "norm.weight"}
+    pick = lambda e, proj: weights[f"layers.0.experts.{e}.{proj}.weight"]
+    gate_up = torch.stack([torch.cat([pick(e, "gate_proj"), pick(e, "up_proj")]) for e in range(12)])
+    down = torch.stack([pick(e, "down_proj") for e in range(12)])
+    assert torch.equal(got["layers.0.experts.gate_up_proj"], gate_up.transpose(1, 2) if transposed else gate_up)
+    assert torch.equal(got["layers.0.experts.down_proj"], down.transpose(1, 2) if transposed else down)
+    assert torch.equal(got["norm.weight"], other["norm.weight"])
+
+    missing = {k: v for k, v in weights.items() if k != "layers.0.experts.4.up_proj.weight"}
+    save_file(missing, str(tmp_path / "c.safetensors"))
+    with pytest.raises(RuntimeError, match = "not all there"):
+        stack_per_expert_weights(str(tmp_path), ["c.safetensors"], Model())
+    with safe_open(str(tmp_path / "c.safetensors"), framework = "pt") as f:
+        assert set(f.keys()) == set(missing)
+
+
+def test_models_that_read_per_expert_names_keep_them(tmp_path):
+    from unsloth_zoo.expert_stacks import stack_per_expert_weights
+
+    H.set_offline_cpu_env()
+    model = H.build_and_save_base(H.make_spec("qwen3_moe"), str(tmp_path), dtype = torch.bfloat16)
+    keys = set(load_file(str(tmp_path / "model.safetensors")))
+    assert any(".experts.0." in key for key in keys)
+    assert stack_per_expert_weights(str(tmp_path), ["model.safetensors"], model) == {}

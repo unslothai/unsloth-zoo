@@ -31,6 +31,7 @@ from .utils import _get_dtype, Version
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
+from .expert_stacks import stack_per_expert_weights
 from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
 from collections import defaultdict
 
@@ -7269,6 +7270,8 @@ def merge_and_overwrite_lora(
                 drop_kv_scales = _drop_kv_scales,
             )
         _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _prerewrite_fp8_keys)
+        # One tensor per expert on disk, but the model loads stacks (Gemma 4): stack them, as in its 16bit checkpoint.
+        stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model)
         # Model is now 16bit on disk; merge expert LoRA via the standard (non-quantized) path.
         base_model_is_quantized = False
         quant_type = None
@@ -7389,6 +7392,11 @@ def merge_and_overwrite_lora(
     if _fp8_post_cleanup:
         for _removed_key in _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _fp8_prerewrite_keys):
             safetensor_keys_seen.discard(_removed_key)
+    if save_method == "merged_16bit":
+        for filename, _stacked_keys in stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model).items():
+            weight_map = {key: name for key, name in weight_map.items() if name != filename}
+            weight_map.update(dict.fromkeys(_stacked_keys, filename))
+    if _fp8_post_cleanup:
         if regenerate_index:
             for filename in final_safetensors_list:
                 file_path = os.path.join(save_directory, filename)
