@@ -307,6 +307,34 @@ def test_merged_save_reloads_in_16bit(checkpoint, layout, tmp_path, monkeypatch)
 
 
 @_plain
+def test_dense_4bit_checkpoint_merges(tmp_path, monkeypatch):
+    """No experts at all: transformers 5 keeps bitsandbytes' load operation as a conversion to reverse at the save, and it
+    has no reverse, so the merged save of every -bnb-4bit repo was refused."""
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    config = transformers.LlamaConfig(**_COMMON, intermediate_size = 64)
+    torch.manual_seed(0)
+    transformers.LlamaForCausalLM(config).save_pretrained(str(tmp_path / "packed"))
+    path, out = str(tmp_path / "packed" / "model.safetensors"), {}
+    for name, value in load_file(path).items():
+        if not name.endswith("_proj.weight"):
+            out[name] = value
+            continue
+        data, state = bnb.functional.quantize_4bit(value.contiguous(), quant_type = "nf4", compress_statistics = True)
+        out[name] = data.contiguous().clone()
+        out.update({f"{name}.{k}": v.contiguous().clone() for k, v in state.as_dict(packed = True).items()})
+    save_file(out, path, metadata = {"format": "pt"})
+    with open(str(tmp_path / "packed" / "config.json")) as f:
+        fields = json.load(f)
+    with open(str(tmp_path / "packed" / "config.json"), "w") as f:
+        json.dump({**fields, "quantization_config": _QUANT}, f)
+    model = _peft(_load(str(tmp_path / "packed")))
+    _randomize(model)
+    want = _logits(model)
+    model.save_pretrained_merged(str(tmp_path / "merged"), _Tokenizer(), dtype = torch.float32)
+    torch.testing.assert_close(_logits(_load(str(tmp_path / "merged"), load_in_4bit = False)), want, atol = 1e-4, rtol = 0)
+
+
+@_plain
 def test_one_expert_decodes_as_in_the_stack():
     from unsloth_zoo.cpu.bnb_experts import decode_expert
     torch.manual_seed(0)
