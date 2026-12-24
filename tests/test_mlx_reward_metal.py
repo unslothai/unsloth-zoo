@@ -30,14 +30,17 @@ if mlx_is_simulated():
     pytest.skip("needs real MLX", allow_module_level = True)
 
 import mlx.nn as nn  # noqa: E402
+import mlx.optimizers as optim  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 from mlx_lm.models import gpt2, gpt_neox, qwen3  # noqa: E402
 
+from unsloth_zoo.mlx import reward  # noqa: E402
 from unsloth_zoo.mlx.loader import linear_to_lora_layers  # noqa: E402
 from unsloth_zoo.mlx.utils import mlx_training_patches_active  # noqa: E402
 from unsloth_zoo.mlx.reward import (  # noqa: E402
     MLXRewardConfig, MLXRewardModel, MLXRewardTrainer, _sequence_ends, load_reward_model, prepare_reward_dataset, reward_loss,
 )
+from unsloth_zoo.mlx.trainer import SUPPORTED_MLX_OPTIMIZERS  # noqa: E402
 
 PAD, EOS, VOCAB = 0, 1, 64
 
@@ -222,3 +225,166 @@ def test_head_saves_and_refuses_a_model_of_another_width(tmp_path, monkeypatch):
     other.score = nn.Linear(16, 1, bias = False)
     with pytest.raises(ValueError, match = "hidden_size"):
         other.load_head(tmp_path)
+
+
+def _checkpoint(folder):
+    import json
+    from dataclasses import asdict
+
+    model = qwen3.Model(qwen3.ModelArgs(model_type = "qwen3", hidden_size = 64, num_hidden_layers = 1, intermediate_size = 128,
+        num_attention_heads = 2, num_key_value_heads = 1, head_dim = 32, rms_norm_eps = 1e-6, vocab_size = VOCAB,
+        max_position_embeddings = 128, rope_theta = 10000.0, tie_word_embeddings = True))
+    folder.mkdir()
+    model.save_weights(str(folder / "model.safetensors"))
+    (folder / "config.json").write_text(json.dumps(asdict(model.args)))
+    _Tokenizer().save_pretrained(folder)
+    return str(folder)
+
+
+def test_trainer_builds_the_model_from_trls_options(tmp_path, monkeypatch):
+    from peft import LoraConfig, PromptTuningConfig
+    from transformers import BitsAndBytesConfig
+
+    from unsloth_zoo.mlx import loader
+
+    base, rows = _checkpoint(tmp_path / "base"), _pairs(4, 0)
+    args = MLXRewardConfig(output_dir = str(tmp_path / "o"), max_steps = 1, save_steps = 0, model_init_kwargs = {"torch_dtype": "float32", "device_map": "auto"})
+    names = lambda trainer: {k for k, _ in tree_flatten(trainer.model.trainable_parameters())}
+    full = MLXRewardTrainer(base, args = args, train_dataset = rows)
+    assert names(full) == {k for k, _ in tree_flatten(full.model.parameters())}, "a name with no peft_config trains every weight"
+    assert full.model.model.model.embed_tokens.weight.dtype == mx.float32 and full.model.model._unsloth_full_finetuning
+    lora = LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"], task_type = "SEQ_CLS", modules_to_save = ["score"])
+    adapted = MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = lora, quantization_config = BitsAndBytesConfig(load_in_4bit = True))
+    assert names(adapted) == {"score.weight"} | {k for k in names(adapted) if ".lora_" in k} and len(names(adapted)) == 3
+    assert isinstance(adapted.model.model.model.layers[0].mlp.up_proj, nn.QuantizedLinear)
+    adapted.train()
+    adapted.save_model()
+    again = MLXRewardTrainer(str(tmp_path / "o"), args = args, train_dataset = rows)
+    assert np.allclose(*(np.array(m(mx.array([rows[0]["chosen_ids"]]))) for m in (again.model, adapted.model)), atol = 1e-5), "a saved reward model loads by name"
+    built = MLXRewardTrainer("org/unused", args = args, train_dataset = rows, processing_class = _Tokenizer(), model_init = lambda trial: _decoder())
+    assert isinstance(built.model, MLXRewardModel)
+    with pytest.raises(ValueError, match = "through adapters"):
+        MLXRewardTrainer(base, args = args, train_dataset = rows, quantization_config = BitsAndBytesConfig(load_in_8bit = True))
+    with pytest.raises(ValueError, match = "either on the trainer"):
+        MLXRewardTrainer(base, args = MLXRewardConfig(output_dir = "o", model_init_kwargs = {"quantization_config": {}}), train_dataset = rows, quantization_config = BitsAndBytesConfig(load_in_4bit = True), peft_config = lora)
+    with pytest.raises(NotImplementedError, match = "layers_to_transform, bias"):
+        MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = LoraConfig(r = 4, layers_to_transform = [0], bias = "all"))
+    default = MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = LoraConfig(r = 4))
+    assert {k.split(".")[-2] for k in names(default) if ".lora_" in k} == {"q_proj", "v_proj"}, "PEFT's own default targets"
+    pattern = MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = LoraConfig(r = 4, target_modules = r".*\.(q|o)_proj"))
+    assert {k.split(".")[-2] for k in names(pattern) if ".lora_" in k} == {"q_proj", "o_proj"}, "a target_modules regex, as PEFT"
+    with pytest.raises(NotImplementedError, match = "picks only some"):
+        MLXRewardTrainer(_decoder(lora = False), args = args, train_dataset = rows, processing_class = _Tokenizer(), peft_config = LoraConfig(r = 4, target_modules = r".*layers\.0\..*q_proj"))
+    with pytest.raises(NotImplementedError, match = "PROMPT_TUNING"):
+        MLXRewardTrainer(_decoder(lora = False), args = args, train_dataset = rows, processing_class = _Tokenizer(),
+                         peft_config = PromptTuningConfig(task_type = "SEQ_CLS", num_virtual_tokens = 2))
+    with pytest.raises(ValueError, match = "already has LoRA"):
+        MLXRewardTrainer(_decoder(), args = args, train_dataset = rows, processing_class = _Tokenizer(), peft_config = lora)
+    plain, attach = _decoder(lora = False), loader.FastMLXModel.get_peft_model
+    trained = [k for k, _ in tree_flatten(plain.trainable_parameters())]
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt(attach(*args, **kwargs))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loader.FastMLXModel, "get_peft_model", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            reward._apply_peft_config(plain, lora)
+    assert [k for k, _ in tree_flatten(plain.trainable_parameters())] == trained, "a failed attach leaves the model as it was"
+
+
+def test_custom_collators_and_pad_multiples_train_as_native_batches(tmp_path):
+    def left_pad(layout):
+        def collate(features):
+            sides = [[f["input_ids_chosen"] for f in features], [f["input_ids_rejected"] for f in features]]
+            width = max(len(ids) for side in sides for ids in side)
+            pad = lambda side: (np.array([[PAD] * (width - len(x)) + x for x in side]), np.array([[0] * (width - len(x)) + [1] * len(x) for x in side]))
+            (chosen, chosen_mask), (rejected, rejected_mask) = map(pad, sides)
+            if layout == "0.23":
+                return {"input_ids_chosen": chosen, "attention_mask_chosen": chosen_mask, "input_ids_rejected": rejected,
+                        "attention_mask_rejected": rejected_mask, "return_loss": True}
+            return {"input_ids": np.concatenate([chosen, rejected]), "attention_mask": np.concatenate([chosen_mask, rejected_mask])}
+        return collate
+
+    def losses(name, collator = None, **overrides):
+        trainer = _trainer(tmp_path / name, max_steps = 2, logging_steps = 1, save_steps = 0, eval_steps = 0, **overrides)
+        trainer.data_collator = collator
+        trainer.train()
+        return [log["loss"] for log in trainer.state.log_history if "loss" in log]
+
+    from trl.trainer import utils as trl_utils
+
+    native = losses("native")
+    assert np.allclose(losses("multiple", pad_to_multiple_of = 16), native, atol = 1e-5)
+    assert _trainer(tmp_path / "m", pad_to_multiple_of = 16)._step().collate(_pairs(2, 0))["input_ids"].shape[1] % 16 == 0
+    width = lambda name, **k: _trainer(tmp_path / name, **k)._step().collate(_pairs(2, 0))["input_ids"].shape
+    assert width("auto", pad_to_multiple_of = "auto") == width("plain"), "TRL's auto pads nothing here"
+    own = getattr(trl_utils, "RewardDataCollatorWithPadding", None)  # newer TRL has none
+    for name, collator in (("0.23", left_pad("0.23")), ("1.x", left_pad("1.x")), *([("trl", own(_Tokenizer()))] if own else [])):
+        assert np.allclose(losses(name, collator), native, atol = 1e-5), name
+    weights = []
+    MLXRewardTrainer(_decoder(), args = MLXRewardConfig(output_dir = str(tmp_path / "w"), max_steps = 1, save_steps = 0, remove_unused_columns = False), processing_class = _Tokenizer(),
+                     train_dataset = [dict(row, weight = 2.0) for row in _pairs(4, 0)], data_collator = lambda fs: weights.extend(f["weight"] for f in fs) or left_pad("1.x")(fs)).train()
+    assert weights == [2.0] * 4, "as TRL with remove_unused_columns=False, the collator sees the dataset's columns"
+    constant = lambda features: {"input_ids": np.full((2 * len(features), 3), 5)}
+    assert not np.allclose(losses("constant", constant), native, atol = 1e-3), "the collator's tokens are the ones scored"
+
+
+def test_chat_template_path_sets_or_clones_the_template(tmp_path):
+    (tmp_path / "t.jinja").write_text("{{ messages[0]['content'] }}")
+    assert _trainer(tmp_path / "a", chat_template_path = str(tmp_path / "t.jinja")).processing_class.chat_template == "{{ messages[0]['content'] }}"
+    source = _Tokenizer()
+    source.add_special_tokens({"additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
+    source.eos_token, source.chat_template = "<|im_end|>", "{{ messages[1]['content'] }}"
+    source.save_pretrained(tmp_path / "source")
+    trainer = _trainer(tmp_path / "b", chat_template_path = str(tmp_path / "source"))
+    tokenizer, embed = trainer.processing_class, np.array(trainer.model.model.model.embed_tokens.weight)
+    assert (tokenizer.chat_template, tokenizer.eos_token, len(tokenizer.get_vocab()), embed.shape[0]) == (source.chat_template, "<|im_end|>", 128, 128)
+    assert np.allclose(embed[VOCAB:], embed[:VOCAB].mean(axis = 0), atol = 1e-6), "new rows start at the mean row"
+    from peft import LoraConfig
+
+    half = _decoder(lora = False)
+    half.set_dtype(mx.float16)
+    half = reward._apply_peft_config(half, LoraConfig(r = 4, target_modules = ["q_proj"], modules_to_save = ["embed_tokens"]))
+    reward._resize_token_embeddings(half, 128)
+    embed = half.model.embed_tokens
+    assert (embed.weight.shape[0], embed.weight.dtype, embed(mx.array([[3]])).dtype) == (128, mx.float32, mx.float16), \
+        "the grown table still trains in float32 and feeds a float16 decoder"
+    assert MLXRewardModel(half)._head_config()["dtype"] == "float16", "the model reloads in its own dtype"
+    adapted = MLXRewardTrainer(_decoder(lora = False), args = MLXRewardConfig(output_dir = "o", chat_template_path = str(tmp_path / "source")),
+                               train_dataset = _pairs(4, 0), processing_class = _Tokenizer(), peft_config = LoraConfig(r = 4, target_modules = ["q_proj"]))
+    assert "model.model.embed_tokens.weight" in dict(tree_flatten(adapted.model.trainable_parameters())), "TRL trains the added rows"
+
+
+@pytest.mark.parametrize("name", SUPPORTED_MLX_OPTIMIZERS)
+def test_every_mlx_optimizer_decays_as_torch_and_updates_float16(name):
+    from unsloth_zoo.mlx.reward import build_optimizer
+
+    weight, grad = np.array([[0.5, -1.0], [2.0, 0.25]], np.float32), np.array([[0.1, 0.0], [-0.3, 0.2]], np.float32)
+    optimizer = build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
+    optimizer.learning_rate, params = 0.1, {"w": mx.array(weight)}
+    assert ("8bit" in name) == hasattr(optimizer, "is_quantizable"), "8-bit options keep packed moments"
+    for _ in range(2):
+        params = optimizer.apply_gradients({"w": mx.array(grad)}, params)
+    reference = {"adamw": torch.optim.AdamW, "adam": torch.optim.Adam, "sgd": torch.optim.SGD, "rmsprop": torch.optim.RMSprop, "adamax": torch.optim.Adamax, "adadelta": torch.optim.Adadelta, "adagrad": lambda *a, **k: torch.optim.Adagrad(*a, eps = 1e-10, **k)}
+    if name in reference:
+        expected = reference[name]([tensor := torch.tensor(weight, requires_grad = True)], lr = 0.1, weight_decay = 0.5)
+        for _ in range(2):
+            tensor.grad = torch.tensor(grad)
+            expected.step()
+        assert np.allclose(np.array(params["w"]), tensor.detach().numpy(), atol = 1e-5), name
+    if name == "muon":
+        plain, expected = optim.Muon(0.1, weight_decay = 0.0), mx.array(weight)
+        for _ in range(2): expected = plain.apply_gradients({"w": mx.array(grad)}, {"w": expected * 0.95})["w"]  # noqa: E701
+        assert np.allclose(np.array(params["w"]), np.array(expected), atol = 1e-5), "Muon decays decoupled, as MLX SFT"
+    half = build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
+    half.learning_rate = 0.1
+    updated = half.apply_gradients({"w": mx.zeros((2, 2), mx.float16)}, {"w": mx.array(weight).astype(mx.float16)})["w"]
+    assert updated.dtype == mx.float16 and np.isfinite(np.array(updated)).all(), "a zero float16 gradient stays finite"
+
+
+def test_reward_trainer_builds_the_configured_optimizer_without_decaying_norms(tmp_path):
+    trainer = _trainer(tmp_path, optim = "lion", weight_decay = 0.5, max_steps = 1, save_steps = 0, eval_steps = 0)
+    trainer.train()
+    trainer.model.model.model.norm.unfreeze()
+    assert {decay: (type(optimizer), optimizer.weight_decay) for (_, decay), (_, optimizer) in trainer._optimizers().items()} == {True: (optim.Lion, 0.5), False: (optim.Lion, 0.0)}
