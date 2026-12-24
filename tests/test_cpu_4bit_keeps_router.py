@@ -78,7 +78,7 @@ def plain_transformers(monkeypatch):
     plain = fresh(utils)
     for holder in (utils, integration):
         monkeypatch.setattr(holder, "should_convert_module", plain.should_convert_module)
-    # The GPU patches also put the expert stacks in 4-bit, which no CPU load does.
+    # GPU patches also put expert stacks in 4-bit, which no CPU load does.
     plain = fresh(quantizer).Bnb4BitHfQuantizer
     for name in [name for name in vars(quantizer.Bnb4BitHfQuantizer) if not name.startswith("__")]:
         if name in vars(plain):

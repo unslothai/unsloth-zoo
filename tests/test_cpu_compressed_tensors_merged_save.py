@@ -176,7 +176,7 @@ def test_lora_trains_and_merges(load, tmp_path, monkeypatch, family, kind, froze
     except ImportError:  # transformers 4.x checks this inside Trainer
         assert not getattr(model, "is_quantized", False)
     else:
-        validate_quantization_for_training(model)  # what every Trainer calls first
+        validate_quantization_for_training(model)
     ids = torch.arange(1, 17).view(2, 8)
     optimizer = torch.optim.SGD([param for param in model.parameters() if param.requires_grad], lr = 1.0)
     for _ in range(2):
@@ -255,7 +255,6 @@ def test_nvfp4_experts_without_their_global_scale_stop_the_load():
 
 
 def test_a_packed_embedding_is_decoded():
-    """The int8 `embed_tokens_per_layer` of the Gemma 4 E2B / E4B NVFP4 releases: its class scales the embeddings."""
     from compressed_tensors.compressors import compress_module
     from compressed_tensors.quantization import QuantizationConfig, apply_quantization_config
     from unsloth_zoo.cpu.loader import _dequantize_compressed_linears

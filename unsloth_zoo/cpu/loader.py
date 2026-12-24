@@ -3512,7 +3512,6 @@ def _check_experts_were_decoded(model, quant):
 
 
 def _is_packed_embedding(module):
-    """An embedding stored as packed integers (Gemma 4 E2B / E4B `embed_tokens_per_layer` of the NVFP4 releases)."""
     scheme = getattr(getattr(module, "quantization_scheme", None), "weights", None)
     kind = getattr(scheme, "type", None)
     return (isinstance(module, torch.nn.Embedding) and getattr(module, "weight_packed", None) is not None
