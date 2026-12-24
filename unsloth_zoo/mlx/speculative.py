@@ -1762,35 +1762,37 @@ class SizedTreeBudget:
 
     def size(self, nodes: Sequence[tuple[float, int]]) -> int:
         """The rows to verify, from each node after the anchor, best first: its path probability and depth."""
-        self._retesting = 0
+        self._retesting, offered = 0, len(nodes) + 1
         if self.pinned:
-            return min(self.pinned, len(nodes) + 1)
+            return min(self.pinned, offered)
+        widths = [rows for rows in self.prior_work if rows <= offered]
+        if self.compare_chain:
+            # 8 rows cost an attention-only target little more than 3: it runs fewer only where fewer are offered.
+            least = max((rows for rows in widths if rows <= _NARROW_TREE_ROWS), default = 0)
+            widths = [rows for rows in widths if rows >= least]
         rate = self._rate()
         tokens, best, most = 1.0, min(self.prior_work), -math.inf
         for rows, (probability, _) in enumerate(nodes, 2):
             tokens += probability
-            if rows in self.prior_work:
+            if rows in widths:
                 cost = self._cost(rows)
                 value = tokens / cost if rate is None else tokens - rate * cost
                 if value > most:
                     best, most = rows, value
         if self.compare_chain:
             ceiling = self._cost(best) * (1 + self.PRICE_CHANGE)
-            best = max((rows for rows in self.prior_work
-                        if best < rows <= len(nodes) + 1 and self._cost(rows) <= ceiling), default = best)
+            best = max((rows for rows in widths if best < rows and self._cost(rows) <= ceiling), default = best)
         self._rounds += 1
         probe_round = self._rounds
-        offered = len(nodes) + 1
         self._best = best
         unpriced, self._unpriced = self._unpriced, None
-        if unpriced is not None and unpriced[0] <= offered:
+        if unpriced is not None and unpriced[0] in widths:
             self._retesting = unpriced[1]
             return unpriced[0]
-        frontier = self.samples
         due = probe_round % self.PROBE_EVERY == 0
         if due and self._retest_at:
             for width, ready in list(self._retest_at.items()):
-                if ready <= probe_round and width <= offered:
+                if ready <= probe_round and width in widths:
                     self._retest_at.pop(width, None)
                     if probe_round - self._last_sample_round[width] >= self.PROBE_EVERY:
                         self._retesting = width
@@ -1802,11 +1804,10 @@ class SizedTreeBudget:
             if not self._probe_due:
                 return best
             probe_round = self._probe_due
-            frontier = [rows for rows in self._prices if rows <= offered]
         elif not due:
             return best
         stale = min(
-            frontier,
+            widths,
             key = lambda w: (0, self.samples[w], 0) if self.samples[w] < self.PROBE_SAMPLES else (1, self._last_sample_round[w], self.samples[w]),
             default = best,
         )
@@ -2806,7 +2807,7 @@ class SpeculativeEngine:
         widest = min(longest + 1, _SPLIT_VERIFY_MAX_ROWS)
         wide_cost = None
         if budget.wide_price and self._one_pass(1, widest):
-            wide_cost = min(map(budget._cost, budget.prior_work)) * budget.wide_price
+            wide_cost = budget._cost(min(rows, DECODE_BLOCK_SIZE)) * budget.wide_price
         best, best_rate = None, tree_rate * self.controller.hysteresis if plain is None else 1 / plain
         for count in range(1, longest + 1):
             copy = RowPlan("copy", count)
@@ -4971,8 +4972,9 @@ def _tree_budgets(kind, work, **options):
     return greedy
 
 
-def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, wide: int, narrow_seconds: float) -> None:
-    """Adds `wide` to the warmed budget at its measured price; too dear or failed, it leaves the narrow setup alone."""
+def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, wide: int, narrow_seconds: float, widest_seconds: float) -> None:
+    """Adds `wide` to the warmed budget at its price over the fastest narrow round; too dear or failed, it leaves the narrow
+    setup alone. A copy's price, over the widest narrow round, stays with that setup."""
     from .inference import _unless_failed_buffer
 
     row, budget = engine._rows[0], drafter.tree_budget
@@ -4987,9 +4989,10 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, wide: i
             if engine._round(plan, engine._states()) is None:
                 return
             mx.synchronize(engine._stream)
-            price = (time.perf_counter() - started) / narrow_seconds
+            seconds = time.perf_counter() - started
+            price = seconds / narrow_seconds
             if attempt:
-                budget.wide_price = budget.sampled.wide_price = min(price, budget.wide_price or price)
+                budget.wide_price = budget.sampled.wide_price = min(seconds / widest_seconds, budget.wide_price or math.inf)
             if attempt and price <= _WIDE_ROUND_PRICE:
                 work = {**budget.prior_work, wide: budget.prior_work[budget.widest] * price}
                 budget = _tree_budgets(SizedTreeBudget, work, frontier = True, plain_prior = budget._plain_prior, compare_chain = True)
@@ -5075,7 +5078,7 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         drafter.tree_budget = _tree_budgets(SizedTreeBudget, prior_work, frontier = True, settle_each_reply = not attention_only,
                                             plain_prior = plain_prior, compare_chain = attention_only)
         if widest > max(widths):
-            _offer_wide_tree(engine, drafter, widest, min(seconds))
+            _offer_wide_tree(engine, drafter, widest, min(seconds), seconds[-1])
     else:
         drafter.tree_budget = _tree_budgets(TreeBudget, prior_work, chain_work = chain_work, trained_rows = trained + 1)
 

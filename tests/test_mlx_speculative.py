@@ -3036,18 +3036,18 @@ def test_attention_tree_prices_a_wide_copy_without_wide_trees(monkeypatch, serve
         assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
 
 
-def test_attention_tree_prices_a_wide_copy_over_the_fastest_narrow_round(monkeypatch):
+def test_attention_tree_prices_a_wide_copy_over_an_8_row_round(monkeypatch):
     budget = SizedTreeBudget({3: 0.040, 5: 0.065, 8: 0.085}, frontier=True, compare_chain=True)
     engine = _attention_steps(SimpleNamespace(tree_budget=budget))
     monkeypatch.setattr(engine, "_one_pass", lambda *_: True)
-    state, budget.wide_price = engine._rows[0].state, 2.5
+    state, budget.wide_price = engine._rows[0].state, 1.5
     state.remaining, state.stats.copy, state.copy_available = 64, _Ema(0.99), 15
     for _ in range(budget.RATE_ROUNDS):
         for rows, seconds in budget.prior_work.items():
             budget.observe(rows, {1}, seconds)
         budget.observe_copyable(8, 1)
     assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 15),)
-    budget.wide_price = 5.0
+    budget.wide_price = 2.5
     assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
 
 
@@ -3153,7 +3153,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
             sized = drafter.tree_budget.size([(0.01, 1)] * (plan.tree - 1))
             rounds.append((plan.tree, sized, engine._rows[0].draft.tree_rows, len(drafter.tree_budget.calibration.alpha)))
             drafter.tree_budget.calibration.alpha = drafter.tree_budget.calibration.alpha + 1
-            cost = next(outcomes) if plan.tree == 16 else 1.0 if len(rounds) > 1 else 3.0
+            cost = next(outcomes) if plan.tree == 16 else (1.0, 1.25)[len(rounds) - 1]   # a slow 8-row round does not admit 16
             if isinstance(cost, Exception):
                 raise cost
             now += 0.1 * (cost or 0)
@@ -3177,8 +3177,8 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
     else:
         assert tried[:4] == narrow[:4] and narrow[3] == S.TreeCalibration(7).alpha.tolist()
-        timed = [cost for cost in trial[1:] if isinstance(cost, float)]
-        assert prices == [None, pytest.approx(min(timed)) if timed else None]
+        timed = [cost for cost in trial[1:] if isinstance(cost, float)]   # refused as a tree, it still prices a copy
+        assert prices == [None, pytest.approx(min(timed) / 1.25) if timed else None]
 
 
 @pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])
@@ -3268,14 +3268,14 @@ def test_attention_tree_switches_routes_on_the_prefetched_lattice(monkeypatch):
 
 
 @pytest.mark.parametrize("compare_chain, prices, offered, expected", [
-    (True, {4: 0.070, 8: 0.072}, 8, 8),
-    (True, {4: 0.070, 8: 0.070 * (1 + SizedTreeBudget.PRICE_CHANGE)}, 8, 8),
-    (True, {4: 0.070, 8: 0.090}, 8, 4),
-    (True, {4: 0.070, 8: 0.072}, 7, 4),
-    (True, {5: 0.068, 7: 0.070, 8: 0.072}, 8, 7),
+    (True, {4: 0.070, 8: 0.090}, 8, 8),
+    (True, {4: 0.070, 8: 0.090}, 7, 4),
+    (True, {3: 0.060, 5: 0.070, 7: 0.080, 8: 0.090}, 7, 7),
+    (True, {4: 0.060, 8: 0.070, 16: 0.070 * (1 + SizedTreeBudget.PRICE_CHANGE)}, 16, 16),
+    (True, {4: 0.060, 8: 0.070, 16: 0.090}, 16, 8),
     (False, {4: 0.070, 8: 0.072}, 8, 4),
 ])
-def test_attention_tree_prefers_the_widest_comparable_price(compare_chain, prices, offered, expected):
+def test_attention_tree_runs_under_8_rows_only_where_fewer_are_offered(compare_chain, prices, offered, expected):
     budget = SizedTreeBudget(prices, frontier=True, compare_chain=compare_chain)
     nodes = [(0.40, 1), (0.18, 2), (0.08, 3), *[(0.001, 4)] * (offered - 4)]
     assert budget.size(nodes) == expected
