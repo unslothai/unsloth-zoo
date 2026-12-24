@@ -808,8 +808,9 @@ def _decoded_table_folder(nbytes: int) -> Optional[str]:
 
 
 def decoded_table_buffer(shape, dtype) -> torch.Tensor:
-    """An uninitialized CPU tensor for a decoded table. One that would take more than half of the free RAM is a mapped,
-    already deleted file in the folder being saved to: its pages can leave the RAM, and the space is freed with it."""
+    """An uninitialized CPU tensor for a decoded table. One that would take more than half of the free RAM is a mapped
+    file in the folder being saved to: its pages can leave the RAM, and the file goes away with the tensor (Linux and macOS
+    delete it at once, Windows when nothing uses it any more)."""
     shape = tuple(int(d) for d in shape)
     nbytes = int(np.prod(shape, dtype=np.int64)) * torch.empty((), dtype=dtype).element_size()
     folder = _decoded_table_folder(nbytes)

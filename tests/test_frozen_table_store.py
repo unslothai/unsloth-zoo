@@ -1673,13 +1673,18 @@ def test_a_table_larger_than_the_ram_is_decoded_into_a_file(tmp_path, monkeypatc
     with fts.decoded_tables_beside(folder):
         assert fts._decoded_table_folder(4_000) is None  # fits
         table = fts.decoded_table_buffer((1000, 64), torch.bfloat16)
-        assert folder.is_dir() and not any(folder.iterdir())  # already deleted: nothing left behind
+        assert folder.is_dir()
+        if os.name != "nt":  # already deleted; Windows deletes it with the last tensor on it
+            assert not any(folder.iterdir())
         table.copy_(torch.arange(1000)[:, None].expand(1000, 64))
         assert torch.equal(table[:, 7], torch.arange(1000).to(torch.bfloat16))
         monkeypatch.setattr(fts.shutil, "disk_usage", lambda _: type("U", (), {"free": 200_000}))
         with pytest.raises(RuntimeError, match = "free disk space"):
             fts.decoded_table_buffer((1000, 64), torch.bfloat16)
     assert fts._SAVE_FOLDER.get() is None
+    del table
+    gc.collect()
+    assert not any(folder.iterdir())
 
 
 def test_a_full_save_with_little_ram_leaves_only_the_checkpoint(tmp_path, monkeypatch):
