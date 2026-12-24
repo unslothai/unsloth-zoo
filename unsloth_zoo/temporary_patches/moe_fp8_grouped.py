@@ -223,18 +223,17 @@ def _logical(w, s, transpose_b):
 
 
 def _row_scales_to_input(x, w, s, counts, transpose_b, block):
-    """(x, s, block) for the kernel. The dX of a stack with one scale per row reduces over the rows, so every K step
-    would have its own scale and the kernel's tiles need one per 16 or more. x @ (diag(s) W) = (x diag(s)) @ W: scale
-    the input instead, by s over its largest value per expert (no fp16 underflow), which stays as the block scale."""
-    if (block[1] if transpose_b else block[0]) >= 16:
-        return x, s, block
+    """(x, s, block) for the kernel. The dX of a stack with one scale per row would load one scale per K step, and the
+    tiles need one per 16 or more. x @ (diag(s) W) = (x diag(s)) @ W: scale the input instead, by s over its largest
+    value per expert, which stays as the block scale. In bf16: an all-zero row has scale 1, and fp16 would underflow."""
     E, R, C = w.shape
-    rows = s.reshape(E, -1).to(torch.float32)
-    if rows.shape[1] != (C if transpose_b else R):
-        raise ValueError(f"Unsloth: no FP8 grouped GEMM for scale blocks {tuple(block)}")
+    K, per_k, per_n = (C, s.shape[2], s.shape[1]) if transpose_b else (R, s.shape[1], s.shape[2])
+    if per_k != K or per_n != 1:
+        return x, s, block
+    rows = s.reshape(E, K).to(torch.float32)
     top = rows.amax(1, keepdim = True).clamp(min = torch.finfo(torch.float32).tiny)
     expert = torch.repeat_interleave(counts, output_size = x.shape[0])
-    x = (x * (rows / top)[expert]).to(x.dtype)
+    x = (x * (rows / top)[expert]).to(torch.bfloat16)
     return x, top[:, :, None].expand(E, -(-R // 128), -(-C // 128)).contiguous(), (128, 128)
 
 
@@ -334,14 +333,14 @@ def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w =
     if not _on_cuda(x):
         FP8_FUSED_STATS["fallback"] += 1
         return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
-    x, s, block = _row_scales_to_input(x, w, s, counts, transpose_b, block)
-    key = _failure_key(x, w, s, transpose_b, block, lora_in)
+    kx, ks, kblock = _row_scales_to_input(x, w, s, counts, transpose_b, block)
+    key = _failure_key(kx, w, ks, transpose_b, kblock, lora_in)
     if key in FAILED_SHAPES:
         FP8_FUSED_STATS["fallback"] += 1
         return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
     try:
         with torch.cuda.device(x.device):
-            _launch(x, w, s, counts, out, transpose_b, block, lambda kernel: kernel, lora_in, lora_w, scale)
+            _launch(kx, w, ks, counts, out, transpose_b, kblock, lambda kernel: kernel, lora_in, lora_w, scale)
     except Exception as exc:
         if isinstance(exc, _passthrough_errors()):
             raise
@@ -366,8 +365,8 @@ if triton is not None:
             x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, counts: torch.Tensor,
             transpose_b: bool, block_r: int, block_c: int,
         ) -> torch.Tensor:
-            x, s, block = _row_scales_to_input(x.contiguous(), w, s, counts, transpose_b, (block_r, block_c))
             out = torch.empty((x.shape[0], _out_cols(w, transpose_b)), dtype = x.dtype, device = x.device)
+            x, s, block = _row_scales_to_input(x.contiguous(), w, s, counts, transpose_b, (block_r, block_c))
             return _launch(x, w, s, counts, out, transpose_b, block, _wrap_triton)
 
         def _op_setup(ctx, inputs, output):
