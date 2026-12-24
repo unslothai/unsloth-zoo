@@ -1599,6 +1599,154 @@ def test_text_conversational_prompt_completion_uses_generation_boundary():
     assert labels.tolist() == [[-100, -100, -100, -100, -100, -100, 3, 4]]
 
 
+class _RewritingTemplateTokenizer:
+    """One token per character, and a BOS the template lacks. As Qwen3.5's template, reasoning is rendered only after
+    the last user message, and a generation prompt with thinking off opens with an empty one."""
+
+    chat_template = "{{ messages }}"
+    eos_token_id, pad_token_id = 1, 0
+
+    def __init__(self, round_trips=True):
+        self.round_trips = round_trips
+
+    def encode(self, text, add_special_tokens=True):
+        return [2] * add_special_tokens + [ord(char) + (not self.round_trips) for char in text]
+
+    def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, return_dict=False, tools=None,
+                            return_assistant_tokens_mask=False, system="", opening="<think></think>"):
+        last = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        text = "".join(
+            f"<|{message['role']}|>"
+            + ("" if message["role"] != "assistant" or i < last
+               else f"<think>{message['thinking']}</think>" if "thinking" in message else opening)
+            + message["content"] + "<|end|>" for i, message in enumerate(messages)
+        ) + (f"<|assistant|>{opening}" if add_generation_prompt else "")
+        text = system + "".join(tool["name"] for tool in tools or []) + text
+        if not tokenize:
+            return text
+        ids = [ord(char) for char in text]
+        return {"input_ids": ids} if return_dict else ids
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(("tool_history", "repeated", "opening"), [
+    (False, False, "<think></think>"), (True, False, "<think></think>"), (True, True, ""),
+])
+def test_prompt_completion_masks_a_prompt_the_template_rewrites(streaming, tool_history, repeated, opening):
+    from unsloth_zoo.mlx.utils import create_batches
+
+    history = [
+        {"role": "assistant", "content": "lookup(city = 'Paris')", "thinking": "I should look it up."},
+        {"role": "tool", "content": "It is 42 degrees."},
+    ]
+    question = {"role": "user", "content": "Is it hot in Paris?"}
+    row = {
+        "prompt": [question] + history * tool_history,
+        "completion": [{"role": "assistant", "content": "It is hot."}, question] + history * repeated + [
+            {"role": "assistant", "content": "I do not know."}],
+        "tools": [{"name": "lookup"}], "chat_template_kwargs": {"system": "Be brief.", "opening": opening},
+    }
+    kwargs = dict(tokenizer=_RewritingTemplateTokenizer(), max_seq_length=512, append_eos=False)
+    batch, _, labels = (
+        next(_streaming_text_batches(iter([row]), **kwargs)) if streaming
+        else create_batches([row], batch_size=1, seed=0, **kwargs)[0]
+    )
+
+    full, trained = ("".join(chr(token) for token in ids.tolist()[0] if token > 0) for ids in (batch, labels))
+    exchange = ("<|assistant|><think>I should look it up.</think>lookup(city = 'Paris')<|end|>"
+                "<|tool|>It is 42 degrees.<|end|>") * repeated
+    assert full.count("I should look it up.") == repeated and ("It is 42 degrees." in full) is tool_history
+    assert trained == ("It is hot.<|end|><|user|>Is it hot in Paris?<|end|>" + exchange
+                       + f"<|assistant|>{opening}I do not know.<|end|>")
+
+
+def _tool_call(content=None, arguments="Rome"):
+    call = {"id": "1", "type": "function", "function": {"name": "lookup", "arguments": {"city": arguments}}}
+    return {"role": "assistant", "content": content, "tool_calls": [call]}
+
+
+_ANSWER, _RESULT = {"role": "assistant", "content": "Yes."}, {"role": "tool", "content": "42"}
+
+
+@pytest.mark.parametrize(("template", "turns", "completion", "trained"), [
+    # Reasoning where the prompt opens an empty one, and a call whose tag starts as the opening's does.
+    ("", [], [{**_ANSWER, "thinking": "Hm."}], "Hm.</think>Yes.<|end|>"),
+    ("", [_tool_call(), _RESULT], [_tool_call()], "<tool_call>lookupRome<|end|>"),
+    # Qwen3.5 takes a wrapped user turn for a tool result, and the turns before it stay as they are.
+    ("", [_tool_call()], [{"role": "user", "content": "<result>42</result>"}], "<|user|><result>42</result><|end|>"),
+    # The text beside a call is dropped once an answer follows, or moved after the result.
+    ("gpt-oss", [_tool_call("Let me see.")], [_RESULT, _ANSWER], "<|tool|>42<|end|><|assistant|>Yes.<|end|>"),
+    # The result repeats the call's argument.
+    ("echo", [_tool_call()], [_RESULT], "<|tool|>Rome:42<|end|>"),
+    # Only the first of two calls is shown.
+    ("gpt-oss", [{**_tool_call("Let me see."), "tool_calls": 2 * _tool_call()["tool_calls"]}], [_RESULT, _ANSWER],
+     "<|tool|>42<|end|><|assistant|>Yes.<|end|>"),
+    ("gemma", [_tool_call("Let me see.", 5)], [_RESULT], "<|tool|>lookup:42Let me see.<|end|>"),
+    # A template may show only a message's first part.
+    ("gpt-oss", [_tool_call("Let me see."), {**_RESULT, "content": [{"type": "text", "text": "42"},
+                                                                    {"type": "image", "image": "a.png"}]}], [_ANSWER], "Yes.<|end|>"),
+    ("refuses", [_tool_call("Let me see."), _RESULT], [_ANSWER], "Yes.<|end|>"),
+    # The prompt has no text, as one with only an image, and a later turn opens as it ends.
+    ("", [{"role": "user", "content": ""}],
+     [{**_ANSWER, "thinking": "Hm."}, _ANSWER, {**_ANSWER, "thinking": ""}],
+     "Hm.</think>Yes.<|end|><|assistant|>Yes.<|end|><|assistant|><think></think>Yes.<|end|>"),
+])
+def test_prompt_completion_splits_where_the_completion_departs(template, turns, completion, trained):
+    from unsloth_zoo.mlx.utils import _split_rendered_chat
+
+    def render(messages, add_generation_prompt=False):
+        last = max(i for i, message in enumerate(messages) if message["role"] == "user"
+                   and not (message["content"].startswith("<result>") and message["content"].endswith("</result>")))
+        answered = messages[-1]["role"] == "assistant" and "tool_calls" not in messages[-1]
+        text = moved = ""
+        for i, message in enumerate(messages):
+            text += f"<|{message['role']}|>" + (f"<think>{message['thinking']}</think>" if "thinking" in message and i > last else "")
+            if template in ("gemma", "echo") and message["role"] == "tool":
+                call = messages[i - 1]["tool_calls"][0]["function"]
+                text += (call["name"] if template == "gemma" else "".join(call["arguments"].values())) + ":"
+            if "tool_calls" not in message:
+                content = message["content"]
+                content = content if isinstance(content, str) else content[0]["text"]
+                text, moved = text + content + moved, ""
+            else:
+                call, content = message["tool_calls"][0]["function"], message["content"] or ""
+                if template == "gemma" and messages[i + 1:]:
+                    content, moved = "", content
+                elif answered:
+                    content = ""
+                text += f"{content}<tool_call>{call['name']}" + "".join(map(str, call["arguments"].values()))
+            text += "<|end|>"
+        text += "<|assistant|><think></think>" * add_generation_prompt
+        if template == "refuses" and "\ue000" in text:
+            raise ValueError("unknown text")
+        return text
+
+    prompt = turns if turns and turns[0]["role"] == "user" else [{"role": "user", "content": "Is it hot?"}, *turns]
+    full, end = _split_rendered_chat(render, render(prompt, True), prompt, completion)
+    assert full[end:] == trained
+
+
+def test_prompt_completion_keeps_a_bracket_of_the_prompts_own_text():
+    from unsloth_zoo.mlx.utils import _split_rendered_chat
+
+    def render(messages, add_generation_prompt=False):
+        return "".join(message["content"] for message in messages) + "[go]" * add_generation_prompt
+
+    prompt = [{"role": "assistant", "content": "So x<y"}]
+    assert _split_rendered_chat(render, render(prompt, True), prompt, [{"role": "assistant", "content": ", yes."}]) == ("So x<y, yes.", 6)
+
+
+def test_prompt_completion_matches_ids_when_the_text_encodes_to_others():
+    from unsloth_zoo.mlx.utils import _tokenize_mlx_conversational_prompt_completion as tokenize
+
+    # The empty reasoning of the prompt's opening is gone once a user turn follows, so the prompt alone is longer.
+    _, labels = tokenize(
+        _RewritingTemplateTokenizer(round_trips=False), [{"role": "user", "content": "Is it hot in Paris?"}],
+        [{"role": "assistant", "content": "It is hot."}, {"role": "user", "content": "And in Rome?"}],
+    )
+    assert "".join(chr(label) for label in labels if label > 0) == "It is hot.<|end|><|user|>And in Rome?<|end|>"
+
+
 class _TextChatTemplateTokenizer:
     """9 is the template's default system turn, 30 the tool schema."""
 

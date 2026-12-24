@@ -48,6 +48,7 @@ from packaging.version import Version as _Version
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.prompt_completion_boundary import _prompt_completion_boundary
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
 
@@ -5858,9 +5859,20 @@ def _tokenize_mlx_conversational_prompt_completion(
         _validate_mlx_assistant_mask(
             input_ids, [0] * len(input_ids), source="conversational"
         )
+    prompt_length = len(prompt_ids)
+    if input_ids[:prompt_length] != prompt_ids:
+        render = partial(tokenizer.apply_chat_template, tokenize=False, tools=tools, **template_kwargs)
+        prompt_text = render(prompt_messages, add_generation_prompt=True)
+        full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+        try:
+            prompt_length = _mlx_prompt_completion_boundary(
+                encode_mlx_text(tokenizer, full_text[:end], state=state, add_special_tokens=False), input_ids,
+            )
+        except ValueError:  # the text encodes to other ids than the template returned
+            prompt_length = _prompt_completion_boundary(prompt_ids, input_ids)
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        prompt_ids,
+        prompt_length,
         input_ids,
         append_eos=False,
         completion_only_loss=completion_only_loss,
@@ -5882,7 +5894,7 @@ def _tokenize_mlx_prompt_completion(
     )
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        list(encoded.input_ids[:encoded.prompt_length]),
+        encoded.prompt_length,
         list(encoded.input_ids),
         append_eos=append_eos,
         completion_only_loss=completion_only_loss,
@@ -5921,6 +5933,61 @@ def _mlx_prompt_completion_boundary(
     return prompt_length
 
 
+def _chats_with_a_changed_text(messages):
+    """Copies of a chat with one text changed, the last one first; an image or an empty message gets one."""
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        changes, content, calls = [], message.get("content"), message.get("tool_calls")
+        # Gemma 4 moves the content beside a call to after its result, so calls go first. Their names stay, since a
+        # result in the completion may repeat them. GPT-OSS shows only the first call.
+        for i in reversed(range(len(calls) if isinstance(calls, list) else 0)):
+            if not isinstance(calls[i], Mapping):
+                continue
+            function = calls[i].get("function") or calls[i]
+            changed = {"\ue000": "\ue000"}
+            changed = {**function, "arguments": json.dumps(changed) if isinstance(function.get("arguments"), str) else changed}
+            changed = {**calls[i], "function": changed} if "function" in calls[i] else changed
+            changes.append({"tool_calls": [*calls[:i], changed, *calls[i + 1:]]})
+        changes.append({"content": [*content, {"type": "text", "text": "\ue000"}] if isinstance(content, list) else "\ue000"})
+        for change in changes:
+            yield [*messages[:index], {**message, **change}, *messages[index + 1:]]
+
+
+def _split_at_changed_text(text, changed):
+    """The part of text that differs from changed, and what follows it."""
+    start = len(_common_text_prefix(text, changed))
+    tail = len(_common_text_prefix(text[start:][::-1], changed[start:][::-1]))
+    return text[start:len(text) - tail], text[len(text) - tail:]
+
+
+def _split_rendered_chat(render, prompt_text, prompt, completion):
+    """The full chat's text and where the prompt ends in it. A template may drop or rewrite earlier turns once the
+    completion follows, so only what comes after the prompt's last text is compared, found by changing that text."""
+    full_text, start = render(prompt + completion), 0
+    if full_text.startswith(prompt_text):
+        return full_text, len(prompt_text)
+    for changed in _chats_with_a_changed_text(prompt):
+        try:
+            others = render(changed, add_generation_prompt=True), render(changed + completion)
+        except Exception:  # noqa: BLE001 - a template may refuse the changed text
+            continue
+        (prompt_span, prompt_tail), (full_span, full_tail) = map(_split_at_changed_text, (prompt_text, full_text), others)
+        # GPT-OSS drops some texts from the full chat, and a template may repeat one in the completion.
+        if others[0] != prompt_text and others[1] != full_text and full_span in prompt_span:
+            start = len(full_text) - len(full_tail)
+            end = start + len(_common_text_prefix(prompt_tail, full_tail))
+            break
+    else:
+        warnings.warn(
+            "Unsloth MLX: the chat template rewrites this prompt once its completion follows, and none of its texts shows "
+            "where it ends. The loss mask was matched instead and may be off; check the labels.",
+            stacklevel=2,
+        )
+        end = _prompt_completion_boundary(list(prompt_text), list(full_text))
+    # <think> and <tool_call> differ inside one token.
+    return full_text, start + len(re.sub(r"[<\[][^<>\[\]\s]*$", "", full_text[start:end]))
+
+
 def _encode_mlx_prompt_completion(
     tokenizer, prompt_text, full_text, *, append_eos=True, state=None,
     step_back=False,
@@ -5950,20 +6017,13 @@ def _encode_mlx_prompt_completion(
 
 def _mask_mlx_prompt_completion_labels(
     tokenizer,
-    prompt_ids,
+    prompt_length,
     input_ids,
     *,
     append_eos=True,
     completion_only_loss=None,
     assistant_mask=None,
 ):
-    if input_ids[:len(prompt_ids)] != prompt_ids:
-        warnings.warn(
-            "Mismatch between tokenized prompt and tokenized prompt+completion; "
-            "completion_only_loss masking will use the prompt token length.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
     eos_id = getattr(tokenizer, "eos_token_id", None) if append_eos else None
     if eos_id is not None and (not input_ids or input_ids[-1] != eos_id):
         input_ids.append(int(eos_id))
@@ -5971,7 +6031,7 @@ def _mask_mlx_prompt_completion_labels(
             assistant_mask.append(0)
     completion_mask = None
     if completion_only_loss is not False:
-        completion_mask = [0] * min(len(prompt_ids), len(input_ids))
+        completion_mask = [0] * min(prompt_length, len(input_ids))
         completion_mask.extend([1] * (len(input_ids) - len(completion_mask)))
     labels = _apply_mlx_text_label_masks(
         input_ids,
