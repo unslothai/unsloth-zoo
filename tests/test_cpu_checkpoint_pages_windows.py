@@ -48,3 +48,20 @@ def test_mapped_checkpoint_leaves_the_working_set(tmp_path):
         model.table[5] = 7
     release_checkpoint_pages(model)
     assert bool((model.table[5] == 7).all()) and torch.equal(model.table[6], want.view(1024, -1)[6])
+
+
+def test_the_checkpointing_decision_counts_the_mapped_file_as_free(tmp_path, monkeypatch):
+    """The automatic gradient checkpointing choice releases the mapping right before it reads the free RAM."""
+    import transformers
+    from unsloth_zoo.cpu import runtime, trainer
+    order = []
+    monkeypatch.setattr(runtime, "release_checkpoint_pages", lambda model: order.append("release"))
+    monkeypatch.setattr(trainer, "available_ram", lambda: order.append("read"))
+    config = transformers.LlamaConfig(vocab_size = 64, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1,
+                                      num_attention_heads = 2, num_key_value_heads = 2, max_position_embeddings = 64)
+    model = transformers.LlamaForCausalLM(config)
+    args = transformers.TrainingArguments(output_dir = str(tmp_path), use_cpu = True, per_device_train_batch_size = 1,
+                                          gradient_checkpointing = True)
+    model.max_seq_length, model._unsloth_cpu_gradient_checkpointing = 32, "unsloth"
+    trainer._auto_cpu_gradient_checkpointing(model, args)
+    assert order == ["release", "read"]

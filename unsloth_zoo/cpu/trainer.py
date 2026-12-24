@@ -22,6 +22,7 @@ import functools
 import json
 import math
 import os
+import sys
 
 import torch
 from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing, _config_get
@@ -858,6 +859,10 @@ def _auto_cpu_gradient_checkpointing(model, training_args, custom_loss = False, 
     amp = bool(getattr(training_args, "bf16", False) or getattr(training_args, "fp16", False))
     ce_floor = False if amp or _plain_head_weight(head) is None else None
     estimate = _activation_bytes_without_checkpointing(model, batch, length, chunked, parts = True, ce_floor = ce_floor)
+    if sys.platform == "win32":
+        # A checkpoint that is still mapped counts as used there, though Windows can take its pages back at any time.
+        from .runtime import release_checkpoint_pages
+        release_checkpoint_pages(model)
     available = available_ram()
     if estimate is None or available is None:
         return None
