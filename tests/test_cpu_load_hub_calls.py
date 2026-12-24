@@ -23,7 +23,6 @@ import pytest
 
 from test_cpu_tokenizer_subfolder import _save_tiny, _save_tokenizer
 
-httpx = pytest.importorskip("httpx")
 SHAS = {"org/tiny": "a" * 40, "org/tiny-bnb-4bit": "b" * 40, "org/words": "c" * 40}
 
 
@@ -32,11 +31,11 @@ def hub(monkeypatch, tmp_path):
     """A cache holding SHAS' repos at main, and a Hub that knows their commits and has no other file."""
     try:
         from transformers.utils.hub import resolve_revision  # noqa: F401
-        from huggingface_hub import set_client_factory
-        from huggingface_hub.utils._http import default_client_factory
     except ImportError:
-        pytest.skip("this transformers does not resolve revisions")
-    from huggingface_hub import constants
+        pytest.skip(reason = "transformers without resolve_revision: nothing is pinned")
+    from huggingface_hub import constants, set_client_factory
+    from huggingface_hub.utils import _http
+    httpx = getattr(_http, "httpx2", None) or _http.httpx  # huggingface_hub 2 moved to httpx2
     monkeypatch.setattr(constants, "HF_HUB_OFFLINE", False)
     for repo, sha in SHAS.items():
         root = tmp_path / ("models--" + repo.replace("/", "--"))
@@ -59,7 +58,7 @@ def hub(monkeypatch, tmp_path):
 
     set_client_factory(lambda: httpx.Client(transport = httpx.MockTransport(answer)))
     yield tmp_path, requests
-    set_client_factory(default_client_factory)
+    set_client_factory(_http.default_client_factory)
 
 
 def _load(hub, name, **kwargs):
