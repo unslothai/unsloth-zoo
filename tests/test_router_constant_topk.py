@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""compiler.constant_topk_counts: a router's top_k is a constant in the compiled forward, not a symbolic size."""
-
 import ast
 
 import pytest
@@ -34,7 +32,7 @@ def test_a_call_over_several_lines():
 
 @pytest.mark.parametrize("source", [
     "x = torch.topk(p, 2)", "x = torch.topk(p, k)", "x = p.topk(k = k)", "x = torch.topk(self.p, 3)", "x = self.top_k",
-    "x = torch.topk(p, self.top_k",   # not Python: left as it is
+    "x = torch.topk(p, self.top_k",
 ])
 def test_leaves_the_rest(source):
     assert compiler.constant_topk_counts(source) == source
@@ -59,7 +57,7 @@ def test_generated_routers(name, router):
         pytest.skip(f"no {router} in this transformers")
     if ".topk(" not in compiler._class_source(getattr(module, router)):
         pytest.skip("this class does not call topk")
-    import transformers  # noqa: F401  create_standalone_class evaluates the dotted name
+    import transformers
 
     old = getattr(compiler, "transformers", None)
     compiler.transformers = transformers
@@ -112,7 +110,7 @@ def test_constant_while_tracing_and_guarded(monkeypatch):
         got = compiled(probs)
         assert torch.equal(got[0], want / want.sum(-1, keepdim = True)) and torch.equal(got[1], index)
     assert widths == [[8]] and type(widths[0][0]) is int
-    router.top_k = 4   # guarded: compiled again, not the old count
+    router.top_k = 4
     assert compiled(torch.rand(32, 64))[0].shape == (32, 4)
     assert widths == [[8], [4]]
     torch._dynamo.reset()

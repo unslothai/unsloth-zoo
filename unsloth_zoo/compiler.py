@@ -3275,12 +3275,7 @@ pass
 
 
 def constant_topk_counts(source):
-    """`torch.topk(probs, self.top_k)` -> `torch.topk(probs, len(range(self.top_k)))` in a forward that is compiled.
-
-    With allow_unspec_int_on_nn_module (patching_utils) a module's int is a symbolic size while Dynamo traces. A
-    router then normalizes its top 8 weights with a reduction of unknown width, for which Inductor builds up to
-    64 x 256 values per thread block: two kernels took 108 s to compile instead of 1 s. len(range(n)) is n in plain
-    Python and a guarded constant in Dynamo, so another top_k compiles again."""
+    """Wrap self-rooted topk counts in len(range(...)) so Dynamo traces them as a guarded constant, not a symbolic size (108 s vs 1 s to compile)."""
     if ".topk(" not in source or os.environ.get("UNSLOTH_CONSTANT_TOPK", "1").strip() == "0":
         return source
     try:
@@ -3671,7 +3666,7 @@ def create_standalone_class(
         "def _unsloth_gemma4_ple_cast_input" not in source:
         source += _GEMMA4_PLE_CAST_HELPER
     if not disable:
-        # The whole text: DeepSeek style routers call topk in a method that forward calls.
+        # Whole text: DeepSeek routers call topk in a method that forward calls.
         source = constant_topk_counts(source)
     return source
 
