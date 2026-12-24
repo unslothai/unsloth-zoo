@@ -2348,8 +2348,18 @@ def _evaluate_with_shape_limit(func, compiled, state, args, kwargs):
     return out
 
 
+# Set by Unsloth: (args, kwargs) of a compiled forward outside tracing -> True where its eager original is faster,
+# because the layers it holds have a kernel only eager code can call (4-bit layers, one token per row).
+EAGER_FORWARD_HOOK = [None]
+
+
+def _hook_wants_eager(args, kwargs):
+    hook = EAGER_FORWARD_HOOK[0]
+    return hook is not None and hook(args, kwargs)
+
+
 def _eager_during_decode(func, compiled):
-    """`compiled`, except inside `unsloth_eager_decode()` where `func` runs directly. Carries
+    """`compiled`, except inside `unsloth_eager_decode()` or where EAGER_FORWARD_HOOK says so: there `func` runs. Carries
     the compiled markers so "is this compiled?" checks and `unwrap_already_compiled` behave
     exactly as they did on `compiled`. An enclosing compile traces `func`, so its graph-break
     policy governs: a nested fullgraph region made accelerate >= 1.13's disabled hooks fatal."""
@@ -2358,7 +2368,8 @@ def _eager_during_decode(func, compiled):
 
     @functools.wraps(compiled)
     def dispatch(*args, **kwargs):
-        if torch.compiler.is_compiling() or eager_decode_active() or zero3_partitioned_training():
+        if (torch.compiler.is_compiling() or eager_decode_active() or zero3_partitioned_training()
+                or _hook_wants_eager(args, kwargs)):
             return func(*args, **kwargs)
         if limit and _in_evaluation(args):
             return _evaluate_with_shape_limit(func, compiled, state, args, kwargs)
@@ -2680,7 +2691,7 @@ def patch_function(
                     new_func, _eager_func,
                     f"{getattr(target_obj, '__name__', target_obj)}.{attr_name}",
                 )
-            new_func = eager_under_zero3(_eager_func, new_func)
+            new_func = _eager_during_decode(_eager_func, new_func)
     pass
 
     _old_cache_name = _renamed_cache_param(original_func, new_func)
