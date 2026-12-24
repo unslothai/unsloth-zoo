@@ -71,10 +71,11 @@ def _checkpoint(root, spec, sharded):
 
 @pytest.mark.parametrize("scenario", ["attn_only", "full"])
 @pytest.mark.parametrize("sharded", [False, True])
-def test_the_codes_are_decoded_before_the_merge(sharded, scenario, tmp_path):
+@pytest.mark.parametrize("family", ["llama", "qwen3_moe"])
+def test_the_codes_are_decoded_before_the_merge(family, sharded, scenario, tmp_path):
     from transformers import AutoModelForCausalLM
 
-    spec = H.make_spec("llama")
+    spec = H.make_spec(family)
     packed, decoded_dir = _checkpoint(str(tmp_path), spec, sharded)
     model = AutoModelForCausalLM.from_pretrained(decoded_dir, torch_dtype = torch.bfloat16)
     model.config._name_or_path = packed
@@ -90,5 +91,5 @@ def test_the_codes_are_decoded_before_the_merge(sharded, scenario, tmp_path):
         with open(os.path.join(out, "model.safetensors.index.json")) as f:
             assert set(json.load(f)["weight_map"]) == set(decoded)
     H.assert_merge_correct(
-        family = "llama", base_tensors = decoded, out_dir = out, save_dtype = torch.bfloat16, adapted = adapted, base_dir = decoded_dir,
+        family = family, base_tensors = decoded, out_dir = out, save_dtype = torch.bfloat16, adapted = adapted, base_dir = decoded_dir,
     )

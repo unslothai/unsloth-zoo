@@ -3377,15 +3377,16 @@ _FP8_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", ".input_scale", ".a
                        "_input_scale", "_activation_scale", "_scale_inv", "_scale", ".scale")
 # safetensors header dtype tags for FP8 weights (used to find genuine scale companions).
 _FP8_HEADER_DTYPES = ("F8_E4M3", "F8_E5M2")
-# bitsandbytes LLM.int8 (load_in_8bit): int8 codes in <base>.weight, row absmax in <base>.SCB, beside <base>.weight_format.
-_LLM_INT8_COMPANION_SUFFIXES = (".SCB", ".weight_format")
-
-def _is_llm_int8_weight(key, dtype_of, has_key):
-    return key.endswith(".weight") and dtype_of(key) == "I8" and has_key(key[: -len(".weight")] + ".SCB")
 _FP8_CANONICAL_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale")
 # DeepSeek-V4.1 fp4 experts: int8 bytes hold two e2m1 codes (low nibble first), one e8m0 scale per 32 values.
 _FP4_PACKED_HEADER_DTYPES = ("I8", "U8")
 _FP4_SCALE_HEADER_DTYPE = "F8_E8M0"
+# bitsandbytes LLM.int8 (load_in_8bit): int8 codes in <base>.weight, row absmax in <base>.SCB, beside <base>.weight_format.
+_LLM_INT8_COMPANION_SUFFIXES = (".SCB", ".weight_format")
+
+
+def _is_llm_int8_weight(key, dtype_of, has_key):
+    return key.endswith(".weight") and dtype_of(key) == "I8" and has_key(key[: -len(".weight")] + ".SCB")
 
 
 def _dot_scale_is_companion(base, has_key):
@@ -3883,7 +3884,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                 key[: -len(".weight")] + s for s in _LLM_INT8_COMPANION_SUFFIXES if key[: -len(".weight")] + s in header_metadata
             )
         for key in safetensor_keys:
-            if _fp4_expert_missing_scale(key, _dtype_anywhere, _has_key_anywhere, fp4_experts):
+            if key not in llm_int8_keys and _fp4_expert_missing_scale(key, _dtype_anywhere, _has_key_anywhere, fp4_experts):
                 raise RuntimeError(
                     f"Unsloth: fp4-packed expert weight '{key}' has no e8m0 scale in this export's shards; "
                     "cannot dequantize to 16bit. The merged model would be corrupted."
