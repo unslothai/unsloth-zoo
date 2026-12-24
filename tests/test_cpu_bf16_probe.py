@@ -88,14 +88,13 @@ def test_probe_result_and_failures(runtime, monkeypatch, result, expected):
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("dtype", ["bfloat16", "auto", "torch.bfloat16"])
 def test_a_crashing_cpu_never_loads_bf16(runtime, monkeypatch, tmp_path, dtype, cached):
-    """An explicit dtype = bfloat16 (or a bfloat16 checkpoint with "auto") used to be emulated: there it would end the
-    process in the first matmul. The verdict of an earlier process counts too."""
     import torch
     transformers = pytest.importorskip("transformers")
     from unsloth_zoo.cpu import loader
     config = transformers.LlamaConfig(vocab_size = 64, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1,
                                       num_attention_heads = 2, num_key_value_heads = 2, max_position_embeddings = 64)
-    transformers.LlamaForCausalLM(config).bfloat16().save_pretrained(tmp_path / "model")
+    model = transformers.LlamaForCausalLM(config)
+    (model.bfloat16() if dtype == "auto" else model).save_pretrained(tmp_path / "model")
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *args, **kwargs: types.SimpleNamespace(
         pad_token = "<pad>", eos_token = "</s>", pad_token_id = 0, eos_token_id = 1, padding_side = "right"))
     monkeypatch.setattr(runtime, "_BF16_CRASHES", [False])
@@ -106,11 +105,23 @@ def test_a_crashing_cpu_never_loads_bf16(runtime, monkeypatch, tmp_path, dtype, 
             assert runtime.cpu_bf16_crashes() is True
             runtime.cpu_bf16_supported.cache_clear()
             runtime._BF16_CRASHES[0] = False
-        assert loader._resolve_dtype("bfloat16" if dtype == "auto" else dtype) is torch.float32
-        assert runtime.cpu_bf16_crashes() is True and len(calls) == 1
         model = loader.FastCPUModel.from_pretrained(
             str(tmp_path / "model"), dtype = dtype, load_in_4bit = False, full_finetuning = True)[0]
+    assert runtime.cpu_bf16_crashes() is True and len(calls) == 1
     assert {p.dtype for p in model.parameters()} == {torch.float32}
+    assert loader._merged_16bit_dtype(model) is torch.bfloat16
+
+
+@pytest.mark.parametrize("result, kept", [((0xC000001D, ""), False), ((0, "UNSLOTH_BF16_FAST=0\n"), True)])
+def test_full_eval_leaves_bf16_only_on_a_crashing_cpu(runtime, monkeypatch, result, kept):
+    from unsloth_zoo.cpu.trainer import normalize_cpu_training_arguments
+    monkeypatch.setattr(runtime, "_BF16_CRASHES", [False])
+    _spoof(monkeypatch, result)
+    args = types.SimpleNamespace(bf16_full_eval = True, optim = "sgd")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        normalize_cpu_training_arguments(args)
+    assert args.bf16_full_eval is kept
 
 
 def test_a_slow_or_forced_cpu_keeps_an_explicit_bf16(runtime, monkeypatch):

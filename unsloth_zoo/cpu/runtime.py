@@ -118,8 +118,8 @@ def cpu_bf16_supported():
 
 
 def cpu_bf16_crashes():
-    """bf16 matmuls end the process here: the probe's child died with an illegal instruction (seen on some Windows
-    machines). Such a CPU must not even emulate bf16. False under UNSLOTH_CPU_BF16, which skips the probe."""
+    """The bf16 probe died with an illegal instruction, so not even emulated bf16 may run. False under
+    UNSLOTH_CPU_BF16, which skips the probe."""
     return not cpu_bf16_supported() and _BF16_CRASHES[0]
 
 
