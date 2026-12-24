@@ -626,6 +626,22 @@ def _and_over_ranks(mask, split):
     return out.to(device = mask.device, dtype = torch.bool)
 
 
+def _undecorated(module):
+    while getattr(module, "base_layer", None) is not None: module = module.base_layer
+    return module
+
+
+@contextlib.contextmanager
+def _loaded_offloaded_weights(modules):
+    """The modules hold their real weights in RAM inside, and accelerate's empty ones again after; yields False if not."""
+    from accelerate.utils import align_module_device, has_offloaded_params
+    # Outside inference mode: the parameters put back afterwards take part in training.
+    with torch.inference_mode(False), contextlib.ExitStack() as stack:
+        for module in modules:
+            if has_offloaded_params(module): stack.enter_context(align_module_device(module, "cpu"))
+        yield all(module.weight.device.type != "meta" for module in modules)
+
+
 @_maybe_inference_mode
 def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES = [], eps = 1e-16):
     """
@@ -676,6 +692,16 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
     if sharded:
         with _gathered_dtensor_weights(model, sharded):
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
+    offloaded = [_undecorated(m) for m in (embeddings, lm_head) if not getattr(m, "_unsloth_packed_lm_head", False)
+                 and m.weight.device.type == "meta"]
+    if offloaded:
+        # accelerate keeps them in RAM or on disk and leaves an empty weight in the module.
+        with _loaded_offloaded_weights(offloaded) as loaded:
+            if loaded:
+                with torch.inference_mode():
+                    return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
+        logger.warning("Unsloth: Skipping the untrained token fix: the embedding or lm_head has no weights to read.")
+        return
     embedding_matrix = embeddings.weight
     if packed_head:
         meta = lm_head.unsloth_weight_meta()
