@@ -19,8 +19,8 @@
 A decoded token multiplies a few rows (one per sequence) with every frozen weight. torch.mm packs or reorders the whole
 weight for each such call; oneDNN's inner product can keep the weight in its own layout and only read it. On the 84
 projections of 12 Qwen3-0.6B layers, 4 rows ran 1.5 to 1.7 times faster in bf16 (EPYC 9V74 and 9V45, Neoverse N2) with
-bit-equal results, and 2.6 to 3.8 times faster in fp32 (EPYC 7763, 9V74, 9V45). One row gains nothing, so one-sequence rollouts
-keep the stock path.
+bit-equal results, and 2.6 to 3.8 times faster in fp32 (EPYC 7763, 9V74, 9V45). One row gains nothing, so one-sequence
+rollouts keep the stock path. So do packed GGUF and 4-bit models, where free RAM is better spent on unpacked weights.
 
 Packs are bf16 where the CPU multiplies bf16 itself and fp32 elsewhere (there fp16_decode, 2 bytes per weight, comes
 first where the torch build has it). They are built once per weight, kept while it is unchanged and use at most
@@ -118,6 +118,12 @@ def release_onednn_decode(model):
     return dropped
 
 
+def _has_packed_layers(model):
+    """Packed GGUF or bitsandbytes 4-bit layers: free RAM is worth more there for their unpacked weights."""
+    return any(getattr(m, "_unsloth_gguf_packed_linear", False) or type(m).__name__ == "Linear4bit"
+               for m in model.modules())
+
+
 class onednn_decode:
     """Context manager: inside, frozen projections and the LM head of a train-mode ``model`` answer no-grad calls of 2
     to _MAX_ROWS rows from their packs. ``active`` counts them; on exit each module's own forward is back."""
@@ -130,7 +136,7 @@ class onednn_decode:
     def _prepare(self):
         model, rows = self.model, self.rows
         if not _enabled() or not isinstance(model, torch.nn.Module) or not model.training \
-                or rows is None or not 2 <= rows <= _MAX_ROWS:
+                or rows is None or not 2 <= rows <= _MAX_ROWS or _has_packed_layers(model):
             return []
         from .runtime import _local_world_size, available_ram, cpu_bf16_supported
         dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32

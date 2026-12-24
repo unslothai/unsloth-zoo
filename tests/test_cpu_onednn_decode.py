@@ -127,3 +127,15 @@ def test_gradients_and_other_dtypes_use_the_weight(dtype):
             q(x)
             assert onednn_decode.ENGAGED[0] == 1
     assert loader.FastCPUModel.for_inference(model) is model and not _packs(model)
+
+
+@pytest.mark.parametrize("kind", ["gguf", "bnb"])
+def test_models_with_packed_layers_take_no_ram(dtype, kind):
+    model = _model(dtype)
+    layer = model.model.layers[0].mlp.down_proj
+    if kind == "gguf":
+        layer._unsloth_gguf_packed_linear = True
+    else:
+        layer.__class__ = type("Linear4bit", (torch.nn.Linear,), {})
+    _generate(model)
+    assert onednn_decode.ENGAGED[0] == 0 and not _packs(model)
