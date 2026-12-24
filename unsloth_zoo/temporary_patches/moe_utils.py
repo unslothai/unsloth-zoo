@@ -4274,7 +4274,7 @@ def _routed_lora_factors(weight_A, weight_B, num_experts, experts):
 
 
 class _GenerationLora:
-    """CPU stash while no gradient is recorded: reads as _extract_lora_from_wrapper's tuple, built on the first read."""
+    """Stash while no gradient is recorded: reads as _extract_lora_from_wrapper's tuple, built on the first read."""
 
     def __init__(self, wrapper, adapter_name):
         self.wrapper, self.adapter_name, self.whole = wrapper, adapter_name, None
@@ -4290,6 +4290,29 @@ class _GenerationLora:
     def factors(self, experts):
         """(first [M, in, r], second [M, r, out], scaling) of the M listed experts."""
         return _extract_lora_from_wrapper(self.wrapper, self.adapter_name, experts = experts)[:3]
+
+    def add_rows(self, base, inputs, experts):
+        """base [M, out] plus the LoRA's output for inputs [M, in], row m on expert experts[m], in the inputs' dtype."""
+        name, wrapper = self.adapter_name, self.wrapper
+        if _ROUTED_LORA_ADD is not None:
+            out = _ROUTED_LORA_ADD(
+                base, inputs, experts, wrapper.lora_A[name].weight, wrapper.lora_B[name].weight, wrapper.num_experts,
+                wrapper.scaling[name], _resolve_moe_lora_b_layout(None) == LORA_B_LAYOUT_RANK_MAJOR,
+            )
+            if out is not None:
+                return out
+        first, second, scaling = self.factors(experts)
+        inner = torch.bmm(inputs.unsqueeze(1), first.to(inputs.dtype))
+        delta = torch.bmm(inner, second.to(inputs.dtype)).squeeze(1)
+        return (base.to(torch.promote_types(base.dtype, delta.dtype)) + delta * scaling).to(inputs.dtype)
+
+
+def _lora_by_routed_rows(lora, rows, num_experts, checkpoint_call = None):
+    """True when fewer rows are routed than there are experts, so their factors are smaller than the stacks'. Not in the
+    first pass of a checkpoint: its replay adds the stacks, and both have to round alike."""
+    # One row is one expert, which the extractors read as a plain matrix.
+    # hasattr, not the class: the compile cache's copy of this file has its own.
+    return checkpoint_call is None and hasattr(lora, "add_rows") and isinstance(rows, int) and 1 < rows < num_experts
 
 
 def _extract_lora_from_wrapper(
@@ -5847,7 +5870,7 @@ def _patched_param_wrapper_forward(
         # Extract LoRA for this parameter and stash on the experts module
         # (not base_layer): _unsloth_lora_gate_up_proj / _unsloth_lora_down_proj.
         adapter_name = active[0] if active is not None and len(active) == 1 else None
-        if x.device.type != "cpu" or torch.is_grad_enabled() or not _reads_generation_lora(self, adapter_name):
+        if torch.is_grad_enabled() or not _reads_generation_lora(self, adapter_name):
             lora_data = _extract_lora_from_wrapper(self, adapter_name)
         else:
             lora_data = _GenerationLora(self, adapter_name)
@@ -7168,7 +7191,10 @@ def forward_native_grouped_mm(
 
     # Prefer LoRA injected by the patched ParamWrapper; fall back to the parameter.
     _stashed_gate_up_lora = take_moe_lora_stash(self, "gate_up_proj")
-    if _stashed_gate_up_lora is not None:
+    routed_experts = None
+    if _lora_by_routed_rows(_stashed_gate_up_lora, permuted_input.shape[0], self.num_experts, checkpoint_call):
+        routed_experts = flat_top_k[sorted_indices]
+    elif _stashed_gate_up_lora is not None:
         gate_up_lora = _stashed_gate_up_lora[:3]  # (first, second, scaling)
     elif (
         use_separated_lora
@@ -7191,7 +7217,12 @@ def forward_native_grouped_mm(
         def _gate_up_provider(experts=None, _src=_gate_up_src, _mt=model_type, _h=hidden_dim, _dt=hidden_states.dtype, _mod=self, _n=num_tokens_per_expert):
             return preprocess_weight(_get_base_weight(_src, _dt, _n, experts), "gate_up", _h, _mt, experts_module=_mod)
         _gate_up_layout = _mxfp4_expert_layout(_gate_up_src, "gate_up", hidden_dim, model_type, self)
-        if _is_fp8_block_layout(_gate_up_layout):
+        mm1_out = None
+        if routed_experts is not None and _gate_up_layout is not None and _ROUTED_BASE is not None:
+            mm1_out = _ROUTED_BASE(permuted_input, offsets, num_tokens_per_expert, _gate_up_layout)
+        if mm1_out is not None:
+            pass
+        elif _is_fp8_block_layout(_gate_up_layout):
             mm1_out, gate_up_lora = _fp8_block_base_mm(
                 permuted_input, offsets, num_tokens_per_expert, _gate_up_layout, gate_up_lora, keep_slot, "gate_up",
             )
@@ -7212,10 +7243,13 @@ def forward_native_grouped_mm(
                 )
             # LoRA folded into the base GEMM (moe_lora_fold) and the first pass's base output reused by the checkpoint
             # replay (moe_gc_keep_base); a LoRA left over is added by the separated path below.
-            mm1_out, gate_up_lora = _moe_base_and_lora(
-                permuted_input, offsets, _gate_up_provider, _recompute, selective_plan, gate_up_lora, _gate_up_src,
-                keep_slot, "gate_up",
-            )
+            if routed_experts is not None and _ROUTED_BASE is not None and selective_plan is None:
+                mm1_out = _ROUTED_BASE(permuted_input, offsets, num_tokens_per_expert, source = _gate_up_src, weight_provider = _gate_up_provider)
+            if mm1_out is None:
+                mm1_out, gate_up_lora = _moe_base_and_lora(
+                    permuted_input, offsets, _gate_up_provider, _recompute, selective_plan, gate_up_lora, _gate_up_src,
+                    keep_slot, "gate_up",
+                )
 
         # Separated LoRA: + ((X @ first) @ second) * scaling.
         if gate_up_lora is not None:
@@ -7264,6 +7298,9 @@ def forward_native_grouped_mm(
                     prev_offset = end
 
             mm1_out = mm1_out + lora_delta * scaling
+
+        if routed_experts is not None:
+            mm1_out = _stashed_gate_up_lora.add_rows(mm1_out, permuted_input, routed_experts)
 
         if hasattr(self, "gate_up_proj_bias") and self.gate_up_proj_bias is not None:
             # repeat_interleave without output_size= forces a D2H sync; sorted_indices is already in expert order, so
@@ -7372,7 +7409,10 @@ def forward_native_grouped_mm(
 
     # Prefer LoRA injected by the patched ParamWrapper; fall back to the parameter.
     _stashed_down_lora = take_moe_lora_stash(self, "down_proj")
-    if _stashed_down_lora is not None:
+    down_by_rows = _lora_by_routed_rows(_stashed_down_lora, inter.shape[0], self.num_experts, checkpoint_call)
+    if down_by_rows:
+        pass
+    elif _stashed_down_lora is not None:
         down_lora = _stashed_down_lora[:3]  # (first, second, scaling)
     elif (
         use_separated_lora
@@ -7387,7 +7427,12 @@ def forward_native_grouped_mm(
         def _down_provider(experts=None, _src=_down_src, _mt=model_type, _h=hidden_dim, _dt=hidden_states.dtype, _mod=self, _n=num_tokens_per_expert):
             return preprocess_weight(_get_base_weight(_src, _dt, _n, experts), "down", _h, _mt, experts_module=_mod)
         _down_layout = _mxfp4_expert_layout(_down_src, "down", hidden_dim, model_type, self)
-        if _is_fp8_block_layout(_down_layout):
+        mm2_out = None
+        if down_by_rows and _down_layout is not None and _ROUTED_BASE is not None:
+            mm2_out = _ROUTED_BASE(inter, offsets, num_tokens_per_expert, _down_layout)
+        if mm2_out is not None:
+            pass
+        elif _is_fp8_block_layout(_down_layout):
             mm2_out, down_lora = _fp8_block_base_mm(
                 inter, offsets, num_tokens_per_expert, _down_layout, down_lora, keep_slot, "down",
             )
@@ -7406,10 +7451,13 @@ def forward_native_grouped_mm(
                     (_down_src,), num_tokens_per_expert, inter.shape[0], experts_module = self,
                     checkpoint_call = checkpoint_call,
                 )
-            mm2_out, down_lora = _moe_base_and_lora(
-                inter, offsets, _down_provider, _recompute, selective_plan if _recompute else None, down_lora,
-                _down_src, keep_slot, "down",
-            )
+            if down_by_rows and _ROUTED_BASE is not None and (selective_plan if _recompute else None) is None:
+                mm2_out = _ROUTED_BASE(inter, offsets, num_tokens_per_expert, source = _down_src, weight_provider = _down_provider)
+            if mm2_out is None:
+                mm2_out, down_lora = _moe_base_and_lora(
+                    inter, offsets, _down_provider, _recompute, selective_plan if _recompute else None, down_lora,
+                    _down_src, keep_slot, "down",
+                )
 
         if down_lora is not None:
             first_weight, second_weight, scaling = down_lora
@@ -7441,6 +7489,10 @@ def forward_native_grouped_mm(
                     prev_offset = end
 
             mm2_out = mm2_out + lora_delta * scaling
+
+        if down_by_rows:
+            routed_experts = flat_top_k[sorted_indices] if routed_experts is None else routed_experts
+            mm2_out = _stashed_down_lora.add_rows(mm2_out, inter, routed_experts)
 
         if hasattr(self, "down_proj_bias") and self.down_proj_bias is not None:
             # Capture-safe gather; see gate_up_proj_bias above.
@@ -8059,7 +8111,12 @@ def forward_native_moe_loop(
     return final_hidden_states.to(hidden_states.dtype) if fp32_reference else final_hidden_states
 
 
-# Absolute import: the copy of this file in the compile cache runs outside the package.
+# Absolute imports: the copy of this file in the compile cache runs outside the package.
+try:
+    from unsloth_zoo.temporary_patches.moe_routed_lora import routed_base_fp32 as _ROUTED_BASE, routed_lora_add as _ROUTED_LORA_ADD
+except Exception:
+    _ROUTED_BASE = _ROUTED_LORA_ADD = None
+
 try:
     from unsloth_zoo.temporary_patches.moe_frozen_experts import frozen_experts as _FROZEN_EXPERTS
 except Exception:

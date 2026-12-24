@@ -322,21 +322,21 @@ def _on_cuda(x):
     return x.is_cuda
 
 
-def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0):
+def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w = None, scale = 1.0, out_dtype = None):
     x = x.contiguous()
     if lora_in is not None:
         lora_in = lora_in.contiguous()
-    out = x.new_empty((x.shape[0], _out_cols(w, transpose_b)))
+    out = x.new_empty((x.shape[0], _out_cols(w, transpose_b)), dtype = out_dtype or x.dtype)
     if x.shape[0] == 0:
         return out
     if not _on_cuda(x):
         FP8_FUSED_STATS["fallback"] += 1
-        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
+        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale).to(out.dtype)
     kx, ks, kblock = _row_scales_to_input(x, w, s, counts, transpose_b, block)
     key = _failure_key(kx, w, ks, transpose_b, kblock, lora_in)
     if key in FAILED_SHAPES:
         FP8_FUSED_STATS["fallback"] += 1
-        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
+        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale).to(out.dtype)
     try:
         with torch.cuda.device(x.device):
             _launch(kx, w, ks, counts, out, transpose_b, kblock, lambda kernel: kernel, lora_in, lora_w, scale)
@@ -346,7 +346,7 @@ def _grouped_eager(x, w, s, counts, transpose_b, block, lora_in = None, lora_w =
         FAILED_SHAPES[key] = f"{type(exc).__name__}: {exc}"[:800]
         logger.warning(f"Unsloth: the FP8 W8A16 grouped GEMM failed for {key}; dequantizing instead: {FAILED_SHAPES[key]}")
         FP8_FUSED_STATS["fallback"] += 1
-        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
+        return _fallback(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale).to(out.dtype)
     FP8_FUSED_STATS["fwd" if transpose_b else "dx"] += 1
     if lora_in is not None:
         FP8_FUSED_STATS["lora_fold"] += 1
