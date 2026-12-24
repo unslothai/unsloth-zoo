@@ -222,13 +222,15 @@ def _logical(w, s, transpose_b):
 
 
 def _row_scales_to_input(x, w, s, counts, transpose_b, block):
-    """One scale per K index would force a K tile of 1: scale x by s / max(s) per expert, in bf16 (fp16 would underflow)."""
+    """One scale per K index would force a K tile of 1: scale x by s / top per expert, in bf16 (fp16 would underflow).
+    top is the power of two at or below max(s): the kernel's bf16 tile then holds codes * top without rounding them."""
     E, R, C = w.shape
     K, per_k, per_n = (C, s.shape[2], s.shape[1]) if transpose_b else (R, s.shape[1], s.shape[2])
     if per_k != K or per_n != 1:
         return x, s, block
     rows = s.reshape(E, K).to(torch.float32)
     top = rows.amax(1, keepdim = True).clamp(min = torch.finfo(torch.float32).tiny)
+    top = (top.view(torch.int32) & 0x7F800000).view(torch.float32)
     expert = torch.repeat_interleave(counts, output_size = x.shape[0])
     x = (x * (rows / top)[expert]).to(torch.bfloat16)
     return x, top[:, :, None].expand(E, -(-R // 128), -(-C // 128)).contiguous(), (128, 128)

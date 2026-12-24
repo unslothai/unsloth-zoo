@@ -4259,10 +4259,44 @@ def extract_moe_lora_weights_for_grouped_mm(
     return first_weight, second_weight, scaling, num_experts
 
 
+def _routed_lora_factors(weight_A, weight_B, num_experts, experts):
+    """The factors of the listed experts alone, in PEFT's packing: a LoRA of len(experts) experts, one per routed row."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    rank, rows = weight_A.shape[0] // num_experts, experts.shape[0]
+    weight_A = weight_A.view(num_experts, rank, -1).index_select(0, experts).reshape(rows * rank, -1)
+    # Whole output rows are copied: index_select on the last dimension took up to ten times as long on a CPU.
+    if _resolve_moe_lora_b_layout(None) == LORA_B_LAYOUT_RANK_MAJOR:
+        weight_B = weight_B.view(-1, rank, num_experts).permute(1, 2, 0)[:, experts]
+    else:
+        weight_B = weight_B.view(-1, num_experts, rank).permute(1, 2, 0)[experts]
+    return weight_A, weight_B.reshape(rows * rank, -1).t()
+
+
+class _GenerationLora:
+    """CPU stash while no gradient is recorded: reads as _extract_lora_from_wrapper's tuple, built on the first read."""
+
+    def __init__(self, wrapper, adapter_name):
+        self.wrapper, self.adapter_name, self.whole = wrapper, adapter_name, None
+
+    def __getitem__(self, item):
+        if self.whole is None:
+            self.whole = _extract_lora_from_wrapper(self.wrapper, self.adapter_name)
+        return self.whole[item]
+
+    def __len__(self):
+        return 4
+
+    def factors(self, experts):
+        """(first [M, in, r], second [M, r, out], scaling) of the M listed experts."""
+        return _extract_lora_from_wrapper(self.wrapper, self.adapter_name, experts = experts)[:3]
+
+
 def _extract_lora_from_wrapper(
-    wrapper, adapter_name: Optional[str] = None, experts_module=None
+    wrapper, adapter_name: Optional[str] = None, experts_module=None, experts=None
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, float, int]]:
-    """Returns (first_weight, second_weight, scaling, num_experts) or None. adapter_name None = the active adapters."""
+    """Returns (first_weight, second_weight, scaling, num_experts) or None. adapter_name None = the active adapters.
+    `experts`: only the factors of these experts, in this order."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
     try:
@@ -4289,7 +4323,7 @@ def _extract_lora_from_wrapper(
             else:
                 terms = []
                 for name in active:
-                    term = _extract_lora_from_wrapper(wrapper, name, experts_module=experts_module)
+                    term = _extract_lora_from_wrapper(wrapper, name, experts_module=experts_module, experts=experts)
                     if term is None:
                         return None
                     terms.append(term)
@@ -4305,6 +4339,9 @@ def _extract_lora_from_wrapper(
         weight_B = lora_B_module.weight  # (dim2, E*R)
         scaling = wrapper.scaling[adapter_name]
         num_experts = getattr(wrapper, "num_experts", 1)
+        if experts is not None:
+            weight_A, weight_B = _routed_lora_factors(weight_A, weight_B, num_experts, experts)
+            num_experts = experts.shape[0]
 
         if experts_module is None:
             experts_module = wrapper.get_base_layer() if hasattr(wrapper, "get_base_layer") else None
@@ -5809,9 +5846,11 @@ def _patched_param_wrapper_forward(
 
         # Extract LoRA for this parameter and stash on the experts module
         # (not base_layer): _unsloth_lora_gate_up_proj / _unsloth_lora_down_proj.
-        lora_data = _extract_lora_from_wrapper(
-            self, active[0] if active is not None and len(active) == 1 else None
-        )
+        adapter_name = active[0] if active is not None and len(active) == 1 else None
+        if x.device.type != "cpu" or torch.is_grad_enabled() or not _reads_generation_lora(self, adapter_name):
+            lora_data = _extract_lora_from_wrapper(self, adapter_name)
+        else:
+            lora_data = _GenerationLora(self, adapter_name)
 
         if lora_data is not None and param_name:
             lora_attr = moe_lora_stash_name(param_name)
@@ -5845,6 +5884,19 @@ def _patched_param_wrapper_forward(
 
     # Non-MoE: original PEFT forward with _activate_lora.
     return _original_param_wrapper_forward(self, x, *args, **kwargs)
+
+
+def _reads_generation_lora(wrapper, adapter_name):
+    """Whether this wrapper holds per-expert factors for the adapter, whose extraction cannot come back empty."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    lora_A = getattr(wrapper, "lora_A", None)
+    if adapter_name is None or lora_A is None or adapter_name not in lora_A:
+        return False
+    num_experts = getattr(wrapper, "num_experts", 1)
+    A, B = lora_A[adapter_name].weight, wrapper.lora_B[adapter_name].weight
+    return num_experts > 1 and A.dim() == B.dim() == 2 and A.shape[0] == B.shape[1] and A.shape[0] % num_experts == 0 \
+        and A.shape[0] > 0
 
 
 # Store original ParamWrapper.get_delta_weight for fallback
@@ -7839,6 +7891,15 @@ def forward_triton_grouped_gemm(
     return final_hidden_states
 
 
+def _loop_lora(lora, routed, every, device):
+    """The stashed (first, second, scaling) and each expert's row in it."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+    # One expert reads as a plain matrix, and from about half of the experts on the whole stacks are faster.
+    if hasattr(lora, "factors") and 1 < len(routed) <= len(every) // 3:
+        return lora.factors(torch.tensor(routed, device = device)), {e: place for place, e in enumerate(routed)}
+    return lora[:3], every
+
+
 @torch.compiler.disable
 def forward_native_moe_loop(
     self,
@@ -7852,11 +7913,24 @@ def forward_native_moe_loop(
     final_hidden_states = torch.zeros_like(
         hidden_states, dtype = torch.float32 if fp32_reference else hidden_states.dtype
     )
+    # Stable sort keeps torch.where(one_hot)'s (slot, token) row order: bit-identical results.
+    with torch.no_grad():
+        n_tokens = top_k_index.shape[0]
+        slot_major = top_k_index.t().reshape(-1)   # position = top_k_pos * n_tokens + token
+        expert_counts, order, _ = moe_routing_sort(slot_major, self.num_experts)
+        routed_token_idx = order % n_tokens
+        routed_top_k_pos = order // n_tokens
+        expert_counts = expert_counts.tolist()
+
+    every = range(self.num_experts)
+    routed = [e for e in every if expert_counts[e]]
+
     use_separated_lora = _should_use_separated_lora()
 
     gate_up_lora = take_moe_lora_stash(self, "gate_up_proj")
+    gate_up_at = every
     if gate_up_lora is not None:
-        gate_up_lora = gate_up_lora[:3]
+        gate_up_lora, gate_up_at = _loop_lora(gate_up_lora, routed, every, hidden_states.device)
     elif (
         use_separated_lora
         and hasattr(self, "gate_up_proj")
@@ -7876,8 +7950,9 @@ def forward_native_moe_loop(
         )
 
     down_lora = take_moe_lora_stash(self, "down_proj")
+    down_at = every
     if down_lora is not None:
-        down_lora = down_lora[:3]
+        down_lora, down_at = _loop_lora(down_lora, routed, every, hidden_states.device)
     elif (
         use_separated_lora
         and hasattr(self, "down_proj")
@@ -7893,15 +7968,6 @@ def forward_native_moe_loop(
             _down_second.to(hidden_states.dtype),
             _down_scaling,
         )
-
-    # Stable sort keeps torch.where(one_hot)'s (slot, token) row order: bit-identical results.
-    with torch.no_grad():
-        n_tokens = top_k_index.shape[0]
-        slot_major = top_k_index.t().reshape(-1)   # position = top_k_pos * n_tokens + token
-        expert_counts, order, _ = moe_routing_sort(slot_major, self.num_experts)
-        routed_token_idx = order % n_tokens
-        routed_top_k_pos = order // n_tokens
-        expert_counts = expert_counts.tolist()
 
     # A declared (E, in, out) layout (_unsloth_grouped_mm_format) wins over the shape test, which a square stack defeats.
     grouped_mm_format = bool(_module_flag(self, "_unsloth_grouped_mm_format", False)) or (
@@ -7930,8 +7996,8 @@ def forward_native_moe_loop(
             gate_up = F.linear(current_state, gate_up_weight)
             if gate_up_lora is not None:
                 first_weight, second_weight, scaling = gate_up_lora
-                lora_delta = current_state @ first_weight[expert_idx]
-                lora_delta = lora_delta @ second_weight[expert_idx]
+                lora_delta = current_state @ first_weight[gate_up_at[expert_idx]]
+                lora_delta = lora_delta @ second_weight[gate_up_at[expert_idx]]
                 gate_up = gate_up + lora_delta * scaling
             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
             if gate_up_bias is not None:
@@ -7970,8 +8036,8 @@ def forward_native_moe_loop(
             down = F.linear(current_hidden_states, down_weight)
             if down_lora is not None:
                 first_weight, second_weight, scaling = down_lora
-                lora_delta = current_hidden_states @ first_weight[expert_idx]
-                lora_delta = lora_delta @ second_weight[expert_idx]
+                lora_delta = current_hidden_states @ first_weight[down_at[expert_idx]]
+                lora_delta = lora_delta @ second_weight[down_at[expert_idx]]
                 down = down + lora_delta * scaling
             down_bias = getattr(self, "down_proj_bias", None)
             if down_bias is not None:
