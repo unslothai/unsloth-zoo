@@ -2,8 +2,8 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
@@ -45,7 +45,7 @@ _MODELS = {
     "gemma4": ("Gemma4ForConditionalGeneration", dict(
         enable_moe_block = True, top_k_experts = 2, layer_types = ["sliding_attention", "full_attention"],
         global_head_dim = 16, num_global_key_value_heads = 2, hidden_size_per_layer_input = 0, num_kv_shared_layers = 0,
-        final_logit_softcapping = None, per_layer_config = None)),
+        final_logit_softcapping = None)),
     "qwen3_moe": ("Qwen3MoeForCausalLM", {}),
     "qwen3_next": ("Qwen3NextForCausalLM", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
     "qwen3_5_moe": ("Qwen3_5MoeForConditionalGeneration", dict(layer_types = _FULL, shared_expert_intermediate_size = 32)),
