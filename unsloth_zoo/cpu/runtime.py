@@ -1468,10 +1468,53 @@ def _file_page_runs(pagemap, start, end, page):
         yield run, end
 
 
+def _release_mapped_files_windows(pointers):
+    """Drops the file mappings that hold one of ``pointers`` from the working set; returns their bytes. The pages stay in
+    the system's file cache, which counts as free RAM, and come back on the next read. VirtualUnlock on memory that is
+    not locked does exactly this; it fails with ERROR_NOT_LOCKED, and the contents never change."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Region(ctypes.Structure):
+        _fields_ = [("base", ctypes.c_void_p), ("allocation", ctypes.c_void_p), ("allocation_protect", wintypes.DWORD),
+                    ("partition", wintypes.WORD), ("size", ctypes.c_size_t), ("state", wintypes.DWORD),
+                    ("protect", wintypes.DWORD), ("type", wintypes.DWORD)]
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.VirtualQuery.argtypes = (ctypes.c_void_p, ctypes.POINTER(Region), ctypes.c_size_t)
+    kernel32.VirtualQuery.restype = ctypes.c_size_t
+    kernel32.VirtualUnlock.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+
+    def query(address):
+        region = Region()
+        return region if kernel32.VirtualQuery(address, ctypes.byref(region), ctypes.sizeof(region)) else None
+    committed, mapped, released = 0x1000, 0x40000, 0  # MEM_COMMIT, MEM_MAPPED
+    files = set()
+    for pointer in pointers:
+        region = query(pointer)
+        if region is not None and region.type == mapped:
+            files.add(region.allocation)
+    for start in files:
+        region = query(start)
+        while region is not None and region.allocation == start:
+            if region.state == committed:
+                kernel32.VirtualUnlock(region.base, region.size)
+                released += region.size
+            region = query(region.base + region.size)
+    return released
+
+
 def release_checkpoint_pages(model):
     """Linux: MADV_DONTNEED the clean safetensors mmap pages no tensor of ``model`` still covers; returns the bytes
     released. A 4-bit load reads the whole file to quantize it, and the 16-bit embeddings keep the mapping alive.
-    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes."""
+    Copy-on-write pages are skipped, so no reader of the mapping sees different bytes. Windows: the whole mapping leaves
+    the working set (_release_mapped_files_windows)."""
+    if sys.platform == "win32":
+        try:
+            return _release_mapped_files_windows({
+                tensor.untyped_storage().data_ptr() for tensor in itertools.chain(model.parameters(), model.buffers())
+                if tensor.device.type == "cpu" and tensor.numel()})
+        except Exception:
+            return 0
     if not sys.platform.startswith("linux"):
         return 0
     try:
