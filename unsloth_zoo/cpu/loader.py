@@ -1894,6 +1894,14 @@ class FastCPUModel:
             if remapped is not target_modules:
                 target_modules = remapped
                 remapped_targets = True
+                opt_in_note = getattr(model, "unsloth_expert_lora_opt_in", None)
+                if opt_in_note:
+                    # As on GPU: plain MLP names leave these expert stacks frozen, only target_parameters trains them.
+                    named = {requested_targets} if isinstance(requested_targets, str) else set(requested_targets)
+                    if kwargs.get("target_parameters") is None and kwargs.get("finetune_mlp_modules", True) and \
+                            named & {"all-linear", *_MOE_MLP_LEAVES}:
+                        print(opt_in_note)
+                    requested_targets = []
             # Trained in full whatever the remapper returned (it may hand back the list it was given).
             if embeddings:
                 modules_to_save = list(dict.fromkeys([*(modules_to_save or []), *embeddings]))
