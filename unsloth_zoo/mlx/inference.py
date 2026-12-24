@@ -20652,8 +20652,8 @@ class _SparseDrafter:
             else:
                 self.sparse_calls += 1
                 lattice = _sparse_proposal_lattice(selector, proposed, anchor, *shortlist, model.config.output_multiplier)
-                if retain is not None:
-                    retain(lattice)
+            if retain is not None:
+                retain(lattice)
             return lattice.tree(selector, rows, taken, calibration, attention_only,
                                 **({} if noise is None else {"noise": noise}))
         finally:
