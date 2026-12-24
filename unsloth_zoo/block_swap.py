@@ -375,10 +375,8 @@ def _resident_bytes(buf, nbytes):
 def _registration_budget(used, bufs = ()):
     """Bytes of the packed layers (`used`, in `bufs`: (buffer, bytes) pairs) that may be page-locked in place.
 
-    Free RAM was read after packing, so it already counts them as taken: locking a page that is in RAM costs no RAM, it
-    only keeps the kernel from swapping that page out. So the pages found in RAM are credited, and the reserve stays
-    free or swappable. Pages the host swapped out meanwhile are charged: locking them brings them back.
-    UNSLOTH_OFFLOAD_PIN_RESIDENT=0 credits nothing on a host with swap."""
+    Free RAM was read after packing, so locking a page that is in RAM costs none: those are credited, and swapped-out
+    pages are charged. The reserve stays free or swappable. UNSLOTH_OFFLOAD_PIN_RESIDENT=0 credits nothing beside swap."""
     budget = _pin_budget()
     if not _host_swaps():
         return budget + used
@@ -386,7 +384,7 @@ def _registration_budget(used, bufs = ()):
         return budget
     if os.name != "nt":
         return budget + min(used, sum(_resident_bytes(buf, n) for buf, n in bufs))
-    if budget <= 0 or not _discrete_host():
+    if not _discrete_host():
         return budget
     try:
         from unsloth_zoo.integrated_device import _windows_memory_status

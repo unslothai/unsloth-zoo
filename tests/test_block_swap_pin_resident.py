@@ -135,5 +135,10 @@ def test_windows_credits_the_working_set(monkeypatch):
     for resident, want in ((14, 14), (4, 8.2), (0, 4.2)):
         monkeypatch.setattr(_mod, "_resident_bytes", lambda buf, n: resident * GiB)
         assert _mod._registration_budget(14 * GiB, [(None, 14 * GiB)]) / GiB == pytest.approx(want, abs = 1e-6)
+    status.ullAvailPhys = 2 * GiB
+    _host(monkeypatch, status.ullTotalPhys, status.ullAvailPhys)
+    for resident, want in ((14, 11.2), (0, 0)):
+        monkeypatch.setattr(_mod, "_resident_bytes", lambda buf, n: resident * GiB)
+        assert _mod._registration_budget(14 * GiB, [(None, 14 * GiB)]) / GiB == pytest.approx(want, abs = 1e-6)
     status.ullAvailPageFile = 4 * GiB
     assert _mod._registration_budget(14 * GiB, [(None, 14 * GiB)]) == 0
