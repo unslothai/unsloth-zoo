@@ -42,6 +42,9 @@ from .runtime import (
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
+from unsloth_zoo.quantization_skip_names import (
+    patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
+)
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga,
@@ -508,9 +511,9 @@ def _config_dtype(config):
 _SUB_CONFIG_KEYS = ("text_config", "language_config", "llm_config", "decoder", "generator")
 
 
-def _quant_method_of(config):
-    """quant_method of the quantization_config in ``config`` (a dict or a PretrainedConfig), at its root or in a
-    language-model sub-config, else None."""
+def _quant_config_of(config):
+    """The quantization_config in ``config`` (a dict or a PretrainedConfig) as a dict, from its root or a language-model
+    sub-config, else None."""
     def field(holder, name):
         return holder.get(name) if isinstance(holder, dict) else getattr(holder, name, None)
 
@@ -524,22 +527,69 @@ def _quant_method_of(config):
             quant = quant.to_dict() if hasattr(quant, "to_dict") else {"quant_method": getattr(quant, "quant_method", None)}
         method = quant.get("quant_method") if isinstance(quant, dict) else None
         if method:
-            return str(getattr(method, "value", method)).lower()
+            return quant
     return None
 
 
+def _quant_method_of(config):
+    method = (_quant_config_of(config) or {}).get("quant_method")
+    return str(getattr(method, "value", method)).lower() if method else None
+
+
 def _checkpoint_quant_method(model_name, config = None, **kwargs):
-    """quant_method of a quantization_config the checkpoint ships, else None. An explicit ``config`` is what the
+    return _quant_method_of({"quantization_config": _checkpoint_quant_config(model_name, config, **kwargs)})
+
+
+def _checkpoint_quant_config(model_name, config = None, **kwargs):
+    """The quantization_config the checkpoint ships as a dict, else None. An explicit ``config`` is what the
     model load uses, so it decides; ``kwargs`` carry the hub arguments (``subfolder`` included)."""
     if config is not None and not isinstance(config, (str, os.PathLike)):
-        return _quant_method_of(config)
+        return _quant_config_of(config)
     try:
         from transformers import PretrainedConfig
 
         config_dict, _ = PretrainedConfig.get_config_dict(config or model_name, **kwargs)
     except Exception:
         return None
-    return _quant_method_of(config_dict) if isinstance(config_dict, dict) else None
+    return _quant_config_of(config_dict) if isinstance(config_dict, dict) else None
+
+
+def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None, variant = None, **hub_kwargs):
+    from safetensors import safe_open
+    from transformers.utils import cached_file
+
+    def resolve(filename):
+        return cached_file(model_name, filename, subfolder = subfolder or "", token = token, revision = revision,
+                           _raise_exceptions_for_missing_entries = False, **hub_kwargs)
+
+    suffix = f".{variant}" if variant else ""
+    try:
+        index = resolve(f"model.safetensors.index{suffix}.json")
+        if index:
+            with open(index) as f:
+                return list(json.load(f)["weight_map"])
+        with safe_open(resolve(f"model{suffix}.safetensors"), framework = "pt") as f:
+            return list(f.keys())
+    except Exception:
+        return []
+
+
+_BNB_STATE_KEY = re.compile(r"(.+)\.(?:weight\.quant_state\.bitsandbytes__\w+|SCB)$")
+
+
+def _keeps_transformers_matching(model_name, config, token, revision, probe_kwargs, variant = None):
+    """A quantized checkpoint is rebuilt with the matching it was saved with. CPU saves made before
+    patch_should_convert_module hold routers and vision towers in 4-bit."""
+    quant = _checkpoint_quant_config(model_name, config = config, token = token, revision = revision, **probe_kwargs)
+    if quant is None:
+        return False
+    if _quant_method_of({"quantization_config": quant}) != "bitsandbytes":
+        return True
+    skips = quant.get("llm_int8_skip_modules")
+    if not skips:
+        return False
+    keys = _checkpoint_keys(model_name, token = token, revision = revision, variant = variant, **probe_kwargs)
+    return stored_with_transformers_matching([m[1] for m in map(_BNB_STATE_KEY.match, keys) if m], skips)
 
 
 def _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs):
@@ -1551,6 +1601,8 @@ class FastCPUModel:
                        "and can be 100x slower. Reload with full_finetuning = False for LoRA (get_peft_model), "
                        "or use a smaller model.")
 
+        # As on GPU: a name in the skip list ("router") also keeps what is below that module in 16-bit.
+        patch_should_convert_module()
         quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         head_config_built = False
@@ -1627,7 +1679,9 @@ class FastCPUModel:
             trust_remote_code = trust_remote_code,
         )
         decoded_weights = decode_modelopt_weights() if modelopt is not None else contextlib.nullcontext()
-        with warnings.catch_warnings(), decoded_weights:
+        own_matching = transformers_skip_matching(_keeps_transformers_matching(
+            model_name, kwargs.get("config"), token, revision, probe_kwargs, kwargs.get("variant")))
+        with warnings.catch_warnings(), decoded_weights, own_matching:
             warnings.simplefilter("ignore")
             model = None
             try:
@@ -3457,6 +3511,28 @@ def _check_experts_were_decoded(model, quant):
             )
 
 
+def _is_packed_embedding(module):
+    """An embedding stored as packed integers (Gemma 4 E2B / E4B `embed_tokens_per_layer` of the NVFP4 releases)."""
+    scheme = getattr(getattr(module, "quantization_scheme", None), "weights", None)
+    kind = getattr(scheme, "type", None)
+    return (isinstance(module, torch.nn.Embedding) and getattr(module, "weight_packed", None) is not None
+            and getattr(kind, "value", kind) == "int")
+
+
+def _decode_packed_embedding(module, dtype):
+    """In place: the class (Gemma scales its embeddings) and its buffers stay."""
+    from compressed_tensors.compressors import decompress_module
+
+    with torch.no_grad():
+        decompress_module(module)
+    weight = module.weight.detach().to(dtype)
+    for name in [name for name in module._parameters if name.startswith("weight")]:
+        del module._parameters[name]
+    module.weight = torch.nn.Parameter(weight, requires_grad = False)
+    for name in ("quantization_scheme", "quantization_status", "quantization_enabled", "forward"):
+        vars(module).pop(name, None)
+
+
 def _dequantize_compressed_linears(model):
     """Decode the FP8 / NVFP4 layers of a compressed-tensors model to its own dtype and make it a plain model.
     compressed-tensors itself decodes them in the first forward, so this takes no more memory. PEFT, full finetuning and
@@ -3468,6 +3544,8 @@ def _dequantize_compressed_linears(model):
 
     layers = [(name, module) for name, module in model.named_modules()
               if getattr(module, "weight_scale", None) is not None]
+    embeddings = [module for _, module in layers if _is_packed_embedding(module)]
+    layers = [(name, module) for name, module in layers if not _is_packed_embedding(module)]
     for _, module in layers:
         packed = getattr(module, "weight_packed", None)
         if not isinstance(module, torch.nn.Linear) or (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
@@ -3484,6 +3562,8 @@ def _dequantize_compressed_linears(model):
     class _Tensors(dict):
         get_tensor = dict.__getitem__
 
+    for module in embeddings:
+        _decode_packed_embedding(module, dtype)
     block_size = _fp8_block_size_of(quant)
     while layers:  # popped, so each layer is freed once decoded
         name, module = layers.pop()
@@ -3503,6 +3583,8 @@ def _dequantize_compressed_linears(model):
     if hook is not None:
         hook.remove()
     model.hf_quantizer = None
+    # Trainer reads hf_quantizer of a model marked as quantized.
+    model.is_quantized = False
     for config in (model.config, getattr(model.config, "text_config", None)):
         for name in ("quantization_config", "_pre_quantization_dtype"):
             if config is not None:

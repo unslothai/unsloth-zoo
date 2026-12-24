@@ -1326,6 +1326,11 @@ except:
     }
 pass
 
+# safetensors reads and writes these, but its own table leaves them out.
+SAFETENSORS_DTYPES = dict(SAFETENSORS_DTYPES)
+for _name, _attr in (("F8_E8M0", "float8_e8m0fnu"), ("U64", "uint64"), ("U32", "uint32"), ("U16", "uint16")):
+    if hasattr(torch, _attr): SAFETENSORS_DTYPES.setdefault(_name, getattr(torch, _attr))
+
 # Reverse of the table above, so the names cannot drift; labels a tensor appended to a shard that has no header entry to copy from.
 _SAFETENSORS_DTYPE_NAMES = {v : k for k, v in SAFETENSORS_DTYPES.items()}
 

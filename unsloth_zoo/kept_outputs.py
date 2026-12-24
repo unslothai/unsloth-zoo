@@ -63,6 +63,14 @@ def _setting():
     return "auto" if measured_platform() else "off"
 
 
+def _swap_used():
+    try:
+        import psutil
+        return psutil.swap_memory().used
+    except Exception:
+        return 0
+
+
 class _Cuda:
     def __init__(self):
         self._streams = {}
@@ -225,6 +233,7 @@ class _State:
         self.kinds = None                # those the card has room for, once sized
         self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
         self.fresh, self.load_oom = True, False
+        self.swap_low = None
         self.newest, self.pending = None, collections.deque()
 
     def forward_begins(self, device):
@@ -249,13 +258,19 @@ class _State:
                 self.kinds = self.kinds[:-1]
         if self.load_oom:
             self.kinds, self.load_oom = self.kinds[:-1], False
-        room, limits = int(_DEVICE.free_ram()), {}
+        # Page-locked blocks cannot be swapped out, other memory is instead, and then counts as free RAM: it is not.
+        swapped = _swap_used()
+        self.swap_low = swapped if self.swap_low is None else min(self.swap_low, swapped)
+        if swapped > self.swap_low:
+            KEPT_OUTPUT_STATS["swapped_most"] = max(KEPT_OUTPUT_STATS["swapped_most"], swapped - self.swap_low)
+        room, limits = int(_DEVICE.free_ram()) - (swapped - self.swap_low), {}
         for kind in self.kinds:
             # A longer batch may take a quarter more than the last one; pooled blocks are an eighth larger at most.
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
             room -= limits[kind] * 9 // 8
         if not any(limits.values()):
             self.kinds = ()   # the next step turns it off
+            _free_pool()
         elif sum(limits[k] for k in limits) < sum(self.want.get(k, 0) for k in limits) \
                 and _DEVICE.idle_pool() > sum(limits.values()) * 5 // 4:
             # Idle blocks past the new limit stay page-locked until freed.
@@ -265,6 +280,8 @@ class _State:
 
     def step_begins(self, seconds):
         self.steps += 1
+        if self.swap_low is None:
+            self.swap_low = _swap_used()
         forced = _setting() == "on"
         if self.phase == "off" and self.steps == 1:
             self.phase = "warmup"
@@ -307,8 +324,11 @@ class _State:
 
 def _free_pool():
     try:
+        from . import gradient_checkpointing as gc
         from .saved_attention import release_saved_attention_host_pool
         release_saved_attention_host_pool()
+        with gc._PINNED_LOCK:
+            gc._empty_host_cache()   # torch keeps released blocks page-locked: without this no RAM comes back
     except Exception:
         pass
 
