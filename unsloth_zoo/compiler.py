@@ -657,6 +657,15 @@ def has_data_dependent_call(source):
     )
 
 
+def splits_tokens_by_expert(cls):
+    """Reads the whole class: JetMoeMoA routes in helper methods."""
+    try:
+        source = inspect.getsource(cls)
+    except (OSError, TypeError):
+        return False
+    return "self.router(" in source and "expert_size" in source
+
+
 def loops_over_checkpointed_layers(modeling_file, init, forward):
     """A forward looping over `GradientCheckpointingLayer`s (Wav2Vec2FeatureEncoder's conv
     layers) graph breaks once per layer under gradient checkpointing: Dynamo skips the
@@ -7622,6 +7631,12 @@ def unsloth_compile_transformers(
         elif "torch.where(" in source and ".index_add" in source:
             print(
                 f"Unsloth: Will not compile {module} since data-dependent routing is done."
+            )
+            bad_torch_modules.add(module)
+        elif splits_tokens_by_expert(getattr(modeling_file, module, None)):
+            # Compiling it makes torch recompile the experts' forward for every new set of experts with 0 or 1 token.
+            print(
+                f"Unsloth: Will not compile {module} since it splits tokens by per-expert counts."
             )
             bad_torch_modules.add(module)
         pass

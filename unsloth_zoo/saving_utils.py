@@ -6341,6 +6341,29 @@ def _merge_source_name(model_name, save_method):
 pass
 
 
+_PACKED_QUANT_METHODS = frozenset((
+    "gptq", "awq", "aqlm", "vptq", "hqq", "eetq", "higgs", "spqr", "quanto", "quark", "sinq", "fouroversix", "fp-quant",
+    "metal", "gemma", "auto-round", "torchao", "bitnet",
+))
+_PEFT_MERGES_LOADED = frozenset(("hqq", "torchao", "bitnet"))
+
+
+def _refuse_packed_quant_base(quant, model_name, save_method):
+    quant = quant if isinstance(quant, dict) else getattr(quant, "__dict__", {})
+    method = quant.get("quant_method")
+    method = str(getattr(method, "value", method)).lower().replace("_", "-").removeprefix("intel/")
+    if method not in _PACKED_QUANT_METHODS or (method in _PEFT_MERGES_LOADED and save_method in _MERGES_FROM_LOADED_WEIGHTS):
+        return
+    if method == "bitnet" and quant.get("quantization_mode") == "online":
+        return  # 16-bit weights, ternarized at run time
+    raise RuntimeError(
+        f"Unsloth: `{model_name}` is a checkpoint packed with {method.upper()}, and a LoRA cannot be merged into its packed weights "
+        f"(save_method = \"{save_method}\"). Nothing was written. Save the adapter with `model.save_pretrained(...)`: it "
+        "loads again on top of the same model. For a merged or GGUF export, train from the 16-bit model."
+    )
+pass
+
+
 @torch.inference_mode
 def merge_and_overwrite_lora(
     get_model_name,
@@ -6390,6 +6413,8 @@ def merge_and_overwrite_lora(
     config = model.config
 
     without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
+    if save_method in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel):
+        _refuse_packed_quant_base(getattr(config, "quantization_config", None), getattr(config, "_name_or_path", ""), save_method)
 
     for loop_iteration in range(2):
         if not isinstance(model, PeftModel) and not without_adapter:
@@ -6614,6 +6639,12 @@ def merge_and_overwrite_lora(
         if not safetensors_list:
              raise RuntimeError(f"No '.safetensors' files found for the base model: {model_name}")
         assert(max_size_in_bytes != 0 and total_size_in_bytes != 0)
+
+        # Before prepare_saving, which creates the folder or the Hub repository.
+        _config_commit = None if is_local_path else _hub_revision
+        if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
+            _source_config = _source_config_dict(model_name, token, _config_commit)
+            _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
 
         (
             username, repo_id, hf_api, token,
