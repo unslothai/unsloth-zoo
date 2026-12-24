@@ -1454,7 +1454,7 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
                 if _WIRED_USERS:
                     _GENERATION_LIMIT_SNAPSHOT["wired"] = _WIRED_BEFORE
         from .inference import _RESIDENT_SCOPES, _fusion_modules, inference_scopes
-        from .utils import gradient_checkpointing_bypassed
+        from .utils import gradient_checkpointing_bypassed, lean_lora_calls
         switch = _require_evaluable(model)
         modules = None
         if getattr(model, "__dict__", {}).get(_RESIDENT_SCOPES) is None or getattr(model, "training", True):
@@ -1465,7 +1465,7 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
         _GENERATION_MODE_DEPTH += 1
         entered = True
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,
-                              _modules = modules), gradient_checkpointing_bypassed():
+                              _modules = modules), gradient_checkpointing_bypassed(), lean_lora_calls():
             yield model
     except BaseException as exc:
         active_error = exc
