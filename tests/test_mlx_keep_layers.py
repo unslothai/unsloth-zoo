@@ -180,3 +180,31 @@ def test_kept_layers_change_no_loss_or_gradient(compiled):
         layer_class.__call__ = original
     for kept in (1, 4):
         assert all(mx.allclose(a, b, rtol=1e-5, atol=1e-7).item() for a, b in zip(results[0], results[kept]))
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Apple Silicon Metal")
+@pytest.mark.parametrize("use_cce", [True, False])
+def test_the_trainer_keeps_layers_within_the_budget(monkeypatch, tmp_path, use_cce):
+    pytest.importorskip("mlx_lm")
+    from unsloth_zoo.mlx import trainer as trainer_module
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    budget, losses = 3e9, []
+    monkeypatch.setattr(trainer_module, "memory_budget", lambda limit: budget)
+    for setting in ("0", "auto"):
+        monkeypatch.setenv("UNSLOTH_GC_KEEP_LAYERS", setting)
+        model, tokenizer = FastMLXModel.from_pretrained("mlx-community/SmolLM-135M-Instruct-4bit", max_seq_length=256)
+        model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0, random_state=3407,
+                                            use_gradient_checkpointing="unsloth")
+        trainer = trainer_module.MLXTrainer(
+            model=model, tokenizer=tokenizer, train_dataset=[{"text": "one two three four " * 40}] * 32,
+            args=trainer_module.MLXTrainingConfig(
+                per_device_train_batch_size=2, max_steps=16, learning_rate=5e-4, logging_steps=1, seed=3407,
+                output_dir=str(tmp_path / setting), report_to="none", use_cce=use_cce, gradient_checkpointing=True))
+        mx.reset_peak_memory()
+        trainer.train()
+        losses.append(trainer._train_loss_history)
+    planner = trainer._keep_layers
+    assert (planner.sizes is not None) == use_cce
+    assert max(planner.kept.values()) > 0 and mx.get_peak_memory() < budget
+    assert losses[0] == pytest.approx(losses[1], rel=1e-3)
