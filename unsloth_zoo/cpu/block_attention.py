@@ -25,7 +25,7 @@ stay in the cache. Forward + backward of one layer, 2 x 512 tokens, torch's kern
     Zen 4 (EPYC 9V74), Windows, bf16  117 / 80                  183 / 89
     Zen 5 (EPYC 9V45), Windows, bf16  86 / 63                   120 / 70
 
-No clear gain, or a loss, with AVX-512 or AMX on Linux, on Windows on Arm, below about 200 and from about 1000 tokens.
+No clear gain, or a loss, with AVX-512 or AMX on Linux, on Windows on Arm, below 256 and from about 1000 tokens.
 """
 import functools
 import os
@@ -37,7 +37,7 @@ from torch.autograd.function import once_differentiable
 ENGAGED = [0]
 # Query rows per block and bytes of scores per block of heads.
 ROWS, SCORE_BYTES = (128, 16 << 20) if platform.machine().lower() in ("aarch64", "arm64") else (64, 2 << 20)
-MIN_LENGTH, MAX_LENGTH = 192, 768
+MIN_LENGTH, MAX_LENGTH = 256, 768
 
 
 class _Blocks:
