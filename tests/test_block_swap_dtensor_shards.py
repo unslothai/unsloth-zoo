@@ -75,6 +75,24 @@ def test_the_local_shard_moves_and_the_dtensor_stays(layer):
     sw._rekey(b)  # the same weight is no replacement
 
 
+def test_moving_the_model_keeps_the_swapped_shard(layer):
+    # Trainer.train() calls model.to(device): a DTensor then gets a new local tensor.
+    layer.other = torch.nn.Linear(3, 2, bias = False)
+    model = torch.nn.Sequential(layer)
+    sw, b = _swap(layer)
+    local = layer.weight._local_tensor
+    model.to("cpu")
+    assert layer.weight._local_tensor is local is b.params[0]
+    sw._rekey(b)
+    assert torch.equal(model.state_dict()["0.weight"].full_tensor(), torch.arange(6.0).view(2, 3))
+    model.to(torch.float64)
+    assert layer.weight._local_tensor is local
+    for handle in sw.handles:
+        handle.remove()
+    model.to("cpu")
+    assert layer.weight._local_tensor is not local and "_apply" not in layer.__dict__
+
+
 def test_state_dict_and_load_go_through_the_host_copy(layer):
     from torch.distributed.tensor import DTensor
 
