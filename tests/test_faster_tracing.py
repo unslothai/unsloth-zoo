@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+"""unsloth_zoo/faster_tracing.py: less Python work per compiled graph, the same graph."""
+
+import gc
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+import unsloth_zoo.faster_tracing as faster_tracing
+
+
+@pytest.fixture(autouse = True)
+def _patched():
+    faster_tracing.patch_faster_tracing()
+    yield
+    torch._dynamo.reset()
+
+
+def _layer(x, w):
+    b, s, d = x.shape
+    y = (x @ w).view(b, s, -1, 8).transpose(1, 2)
+    y = torch.nn.functional.scaled_dot_product_attention(y, y, y, is_causal = True)
+    return y.transpose(1, 2).reshape(b, s, d) + x
+
+
+def _compile(function = _layer, fail = False):
+    seen = {}
+
+    def backend(gm, example_inputs):
+        seen["threshold"], seen["code"] = gc.get_threshold(), gm.code
+        seen["stacks"] = [n.meta["stack_trace"] for n in gm.graph.nodes if "stack_trace" in n.meta]
+        if fail:
+            raise ValueError("backend")
+        return gm
+
+    x = torch.randn(3, 5, 32)
+    torch._dynamo.maybe_mark_dynamic(x, 1)
+    seen["out"] = torch.compile(function, backend = backend)(x, torch.eye(32))
+    return seen
+
+
+def test_fewer_collections_only_while_compiling():
+    before = gc.get_threshold()
+    seen = _compile()
+    assert seen["threshold"] == (faster_tracing._GC_THRESHOLD, *before[1:])
+    assert gc.get_threshold() == before
+
+
+def test_threshold_returns_after_a_failed_compile():
+    before, suppress = gc.get_threshold(), torch._dynamo.config.suppress_errors
+    torch._dynamo.config.suppress_errors = False
+    try:
+        with pytest.raises(Exception, match = "backend"):
+            _compile(fail = True)
+    finally:
+        torch._dynamo.config.suppress_errors = suppress
+    assert gc.get_threshold() == before
+
+
+def test_a_disabled_collector_stays_disabled():
+    before = gc.get_threshold()
+    gc.disable()
+    try:
+        assert _compile()["threshold"] == before
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_stack_texts_keep_file_line_and_source():
+    stacks = _compile()["stacks"]
+    assert stacks
+    text = "".join(stacks)
+    assert "test_faster_tracing.py" in text and "scaled_dot_product_attention(y, y, y" in text
+    if sys.version_info >= (3, 13):
+        assert "^^^" not in text
+
+
+def test_sympy_functions_have_the_larger_cache_and_the_same_results():
+    import sympy
+    import sympy.core.cache as cache
+
+    if "SYMPY_CACHE_SIZE" in os.environ or "SYMPY_USE_CACHE" in os.environ:
+        pytest.skip("set by the user")
+    assert cache.SYMPY_CACHE_SIZE == faster_tracing._SYMPY_CACHE_SIZE
+    sizes = {wrapper.cache_info().maxsize for wrapper in cache.CACHE}
+    assert sizes == {faster_tracing._SYMPY_CACHE_SIZE}
+    x, y = sympy.symbols("x y", integer = True, positive = True)
+    assert sympy.simplify((x**2 - y**2) / (x - y)) == x + y
+    assert sympy.expand((x + y) ** 3) == x**3 + 3 * x**2 * y + 3 * x * y**2 + y**3
+    cache.clear_cache()
+    assert all(wrapper.cache_info().currsize == 0 for wrapper in cache.CACHE)
+
+
+_RUN = """
+import json, os, sys, torch, sympy
+import unsloth_zoo.faster_tracing as f
+sys.path.insert(0, {tests!r})
+import test_faster_tracing as t
+f.patch_faster_tracing()
+torch.manual_seed(0); s = t._compile()
+import sympy.core.cache as c, torch._dynamo.output_graph as o, traceback
+print("RUN", json.dumps(dict(code = s["code"], out = s["out"].tolist(), size = c.SYMPY_CACHE_SIZE, plain = o.traceback is traceback, first = s["threshold"][0])))
+"""
+
+
+def _run(**env):
+    env = dict({k: v for k, v in os.environ.items() if k != "SYMPY_CACHE_SIZE"}, UNSLOTH_IS_PRESENT = "1", **env)
+    code = _RUN.format(tests = os.path.dirname(os.path.abspath(__file__)))
+    run = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True)
+    assert run.returncode == 0, run.stderr[-3000:]
+    return json.loads(run.stdout.rsplit("RUN ", 1)[1])
+
+
+def test_off_switch_user_size_and_the_same_graph():
+    on, off, user = _run(), _run(UNSLOTH_FASTER_TRACING = "0"), _run(SYMPY_CACHE_SIZE = "2000")
+    assert on["code"] == off["code"] == user["code"]
+    assert on["out"] == off["out"] == user["out"]
+    assert (on["size"], off["size"], user["size"]) == (faster_tracing._SYMPY_CACHE_SIZE, 1000, 2000)
+    assert off["plain"] and off["first"] < faster_tracing._GC_THRESHOLD == on["first"]
