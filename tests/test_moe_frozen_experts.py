@@ -127,6 +127,7 @@ def host(monkeypatch):
     h = _Host()
     monkeypatch.setattr(KO, "_DEVICE", h)
     monkeypatch.setattr(KO, "_free_pool", lambda: None)
+    monkeypatch.setattr(KO, "_swap_used", lambda: 0, raising = False)
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
     monkeypatch.setenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "1")
     monkeypatch.setattr(KO, "measured_platform", lambda: True)
@@ -373,10 +374,35 @@ def test_ram_that_runs_short_is_given_back(host, monkeypatch):
     _run(layers, x)
     assert freed == [host.pool] and KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"] == before
     host.pool = host.ram = 0
-    for _ in range(2):
+    KO.step_begin(24)
+    _run(layers, x)
+    assert len(freed) == 2   # in the same step, not the next
+    KO.step_begin(24)
+    _run(layers, x)
+    assert state.phase == "off"
+
+
+def test_memory_pushed_to_swap_is_not_free_ram(host, monkeypatch):
+    freed, swapped = [], [100]   # 100 bytes were in swap before training
+    monkeypatch.setattr(KO, "_free_pool", lambda: freed.append(1))
+    monkeypatch.setattr(KO, "_swap_used", lambda: swapped[0])
+    layers, x = _model(2)
+    want = _run(layers, x)
+    for _ in range(3):
         KO.step_begin(24)
         _run(layers, x)
-    assert state.phase == "off" and len(freed) == 2
+    state = KO._STATE
+    need = sum(state.used.values())
+    assert sum(state.limit.values()) >= need and not freed
+    host.ram, host.pool = 2 * need, need
+    KO.step_begin(24)
+    _run(layers, x)
+    assert sum(state.limit.values()) >= need and not freed
+    swapped[0] += 2 * need   # another program's memory went to swap, and free RAM reads as before
+    KO.step_begin(24)
+    got = _run(layers, x)
+    assert not any(state.limit.values()) and freed == [1]
+    assert torch.equal(got[0], want[0]) and _close(got[1], want[1])
 
 
 def test_without_room_nothing_is_timed(host, monkeypatch):
