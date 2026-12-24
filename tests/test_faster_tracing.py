@@ -98,6 +98,30 @@ def test_sympy_functions_have_the_larger_cache_and_the_same_results():
     assert all(wrapper.cache_info().currsize == 0 for wrapper in cache.CACHE)
 
 
+def test_an_unknown_sympy_cache_is_left_alone(monkeypatch):
+    import sympy.core.cache as cache
+
+    for name in ("SYMPY_CACHE_SIZE", "SYMPY_USE_CACHE"):
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setattr(cache, "SYMPY_CACHE_SIZE", 1000)
+    monkeypatch.setattr(faster_tracing, "_KNOWN_CACHEIT", ("another",))
+    before = [wrapper.cache_info for wrapper in cache.CACHE]
+    assert faster_tracing.raise_sympy_cache() == 0
+    assert [wrapper.cache_info for wrapper in cache.CACHE] == before
+
+
+@pytest.mark.skipif(sys.version_info < (3, 13), reason = "the marks cost time from Python 3.13 on")
+def test_another_use_of_the_stack_summary_is_left_alone(monkeypatch):
+    import traceback
+
+    import torch._dynamo.output_graph as output_graph
+
+    monkeypatch.setattr(output_graph, "traceback", traceback)
+    monkeypatch.setattr("inspect.getsource", lambda _: "x = traceback.StackSummary.from_list(a).other()")
+    assert not faster_tracing.plain_stack_texts()
+    assert output_graph.traceback is traceback
+
+
 _RUN = """
 import json, os, sys, torch, sympy
 import unsloth_zoo.faster_tracing as f

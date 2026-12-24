@@ -32,6 +32,8 @@ _SYMPY_CACHE_SIZE = 16384
 _GC_THRESHOLD = 50000
 _FLAG = "_unsloth_faster_tracing"
 _STATE = {"threshold": None}
+# sha256 of sympy.core.cache's private __cacheit in 1.13.1 and 1.14.0; another text is left alone.
+_KNOWN_CACHEIT = ("352447deeada",)
 
 
 def _enabled():
@@ -44,9 +46,15 @@ def raise_sympy_cache():
     if "SYMPY_CACHE_SIZE" in os.environ or "SYMPY_USE_CACHE" in os.environ:
         return 0
     import functools
+    import hashlib
+    import inspect
 
     import sympy.core.cache as cache
 
+    make = getattr(cache, "__cacheit", None)
+    source = inspect.getsource(make) if make is not None else ""
+    if hashlib.sha256(source.encode()).hexdigest()[:12] not in _KNOWN_CACHEIT:
+        return 0
     size = getattr(cache, "SYMPY_CACHE_SIZE", None)
     if not isinstance(size, int) or not 0 < size < _SYMPY_CACHE_SIZE:
         return 0
@@ -66,7 +74,7 @@ def raise_sympy_cache():
     if changed:
         cache.SYMPY_CACHE_SIZE = _SYMPY_CACHE_SIZE
         # Functions of sympy modules imported later.
-        cache.cacheit = getattr(cache, "__cacheit")(_SYMPY_CACHE_SIZE)
+        cache.cacheit = make(_SYMPY_CACHE_SIZE)
     return changed
 
 
@@ -105,6 +113,8 @@ def plain_stack_texts():
     Python 3.13 has no reason to parse the statement for it."""
     if sys.version_info < (3, 13):
         return False
+    import inspect
+    import re
     import traceback
     import types
 
@@ -112,7 +122,10 @@ def plain_stack_texts():
 
     if getattr(output_graph.traceback, _FLAG, False):
         return True
-    if output_graph.traceback is not traceback:
+    # The module has to use it exactly as this shim answers: a text built from_list(frames).format().
+    uses = [u.replace("\n", "").replace(" ", "") for u in re.findall(r"traceback\.StackSummary\.from_list\([^()]*\)\s*\.\w+\(\)", inspect.getsource(output_graph))]
+    calls = inspect.getsource(output_graph).count("StackSummary.from_list")
+    if output_graph.traceback is not traceback or not uses or len(uses) != calls or not all(u.endswith(".format()") for u in uses):
         return False
     summary = traceback.FrameSummary
 
