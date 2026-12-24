@@ -1,0 +1,427 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""Outputs of expensive frozen ops, kept in free host RAM from a checkpointed layer's first pass for its replay.
+
+Gradient checkpointing runs every layer again in backward. An op with frozen weights, such as a MoE layer's quantized
+experts, gives the bytes it gave before, and its backward does not read its output. So the first pass copies the output to
+page-locked RAM on a side stream while the next layers run, the replay takes it back instead of running the op, and it
+is loaded one layer ahead. Gradients are the ones of a full replay: the values are the same bytes.
+
+`keep(kind, tensors)` in the first pass, `take(kind, shapes)` in the replay, called from custom ops at run time, so
+compiled layers keep their graphs. It is off until training_step calls `step_begin`: a few steps run without it and are
+timed, then as much is kept as free host RAM holds beside the system reserve and a margin, in the order of _KINDS (most
+time saved per byte first). The last kinds are dropped again while that makes steps faster (a slow PCIe link has no room
+for their copies), and it stays on only when steps got faster than without it. UNSLOTH_GC_KEEP_OUTPUTS=0 turns it off, =1 skips
+the timing (the RAM and VRAM checks stay)."""
+
+__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
+
+import collections
+import os
+import sys
+import time
+import weakref
+
+import torch
+
+KEPT_OUTPUT_STATS = collections.Counter()
+# Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
+_KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention")
+LINEARS = [False]                        # layers_offloaded()
+LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
+_RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
+_VRAM_MARGIN = 256 << 20
+_TIMED_STEPS = 2
+
+
+def _setting():
+    value = os.environ.get("UNSLOTH_GC_KEEP_OUTPUTS", "auto").strip().lower()
+    if value in ("0", "false", "no", "off"):
+        return "off"
+    return "on" if value in ("1", "true", "yes", "on") else "auto"
+
+
+class _Cuda:
+    """Device seam; the CPU tests replace it."""
+
+    def __init__(self):
+        self._streams = {}
+
+    def usable(self, t):
+        return t.is_cuda and t.is_contiguous()
+
+    def capturing(self):
+        """A captured CUDA graph would replay one step's copies for ever."""
+        return torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
+
+    def _stream(self, device, way):
+        stream = self._streams.get((device.index, way))
+        if stream is None:
+            stream = self._streams[(device.index, way)] = torch.cuda.Stream(device = device)
+        return stream
+
+    def take(self, t):
+        from .saved_attention import _take_block
+        block, ready, epoch = _take_block(t.device.index, t.numel() * t.element_size(), True)
+        return None if block is None else (block, ready, epoch)
+
+    def give(self, device, block, event, epoch):
+        from .saved_attention import _give_block
+        _give_block(device.index, block, event, epoch)
+
+    def to_host(self, t, host, ready):
+        stream = self._stream(t.device, "out")
+        stream.wait_stream(torch.cuda.current_stream(t.device))
+        if ready is not None:
+            stream.wait_event(ready)   # the block's last reader
+        with torch.cuda.stream(stream):
+            host.copy_(t, non_blocking = True)
+            event = torch.cuda.Event()
+            event.record(stream)
+        return event
+
+    def to_card(self, host, device, after):
+        # Allocated on the compute stream, which reads it; the copy waits for that stream's earlier users of the block.
+        x = torch.empty(host.shape, dtype = host.dtype, device = device)
+        stream = self._stream(device, "in")
+        stream.wait_stream(torch.cuda.current_stream(device))
+        if after is not None:
+            stream.wait_event(after)
+        with torch.cuda.stream(stream):
+            x.copy_(host, non_blocking = True)
+            event = torch.cuda.Event()
+            event.record(stream)
+        return x, event
+
+    def wait(self, device, event):
+        if event is not None:
+            torch.cuda.current_stream(device).wait_event(event)
+
+    def free_vram(self, device):
+        free, _ = torch.cuda.mem_get_info(device)
+        return free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+
+    def peak_over_now(self, device):
+        return torch.cuda.max_memory_allocated(device) - torch.cuda.memory_allocated(device)
+
+    def free_ram(self):
+        from .block_swap import _host_free, _local_world_size
+        from .saved_attention import host_pool_bytes
+        return (_host_free()[1] - _RAM_MARGIN) // _local_world_size() + host_pool_bytes()
+
+    def idle_pool(self):
+        from .saved_attention import host_pool_bytes
+        return host_pool_bytes()
+
+
+_DEVICE = _Cuda()
+
+
+class _Saved:
+    """One output in host RAM, and on the card while a replay is about to read it."""
+    __slots__ = ("host", "block", "epoch", "event", "device", "x", "ready", "source", "__weakref__")
+
+    def __init__(self, t, taken):
+        self.block, ready, self.epoch = taken
+        self.host = self.block[:t.numel() * t.element_size()].view(t.dtype).view(t.shape)
+        self.device, self.x, self.ready = t.device, None, None
+        self.event = _DEVICE.to_host(t, self.host, ready)
+        self.source = t
+
+    def retire(self):
+        """Its copy out is done as far as the compute stream is concerned: the source's memory may be reused."""
+        if self.source is not None:
+            _DEVICE.wait(self.device, self.event)
+            self.source = None
+
+    def load(self):
+        if self.x is None:
+            self.x, self.ready = _DEVICE.to_card(self.host, self.device, self.event)
+            self.event = self.ready
+
+    def read(self):
+        self.load()
+        _DEVICE.wait(self.device, self.ready)
+        x, self.x, self.ready = self.x, None, None   # a retained graph's next backward loads it again
+        return x
+
+    def __del__(self):
+        if sys.is_finalizing():
+            return   # CUDA may be gone
+        try:
+            if self.source is not None:
+                self.retire()
+            if self.x is not None:
+                _DEVICE.wait(self.device, self.ready)   # never read: its memory is still being written
+            block, self.block, self.host = self.block, None, None
+            if block is not None:
+                _DEVICE.give(self.device, block, self.event, self.epoch)
+        except Exception:
+            pass
+
+
+class _Kept:
+    """What one checkpointed call kept: each kind's calls in order."""
+    __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "__weakref__")
+
+    def __init__(self, previous):
+        self.entries, self.cursor, self.pass_key = {}, collections.Counter(), None
+        self.loaded, self.nbytes = False, collections.Counter()
+        self.previous = previous if previous is not None else lambda: None
+
+    def tensors(self):
+        return [s for calls in self.entries.values() for _, saved in calls for s in saved or ()]
+
+    def retire(self):
+        for saved in self.tensors():
+            saved.retire()
+
+    def load(self):
+        if self.loaded:
+            return
+        self.loaded = True
+        for saved in self.tensors():
+            try:
+                saved.load()
+            except torch.OutOfMemoryError:
+                # Speculative: read() loads what is missing when the replay gets there.
+                KEPT_OUTPUT_STATS["load_oom"] += 1
+                _STATE.load_oom = True
+                return
+
+
+def _frame():
+    """(this checkpointed call's routing frame, whether it replays), or (None, False) outside a checkpoint."""
+    gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
+    frame = gc._current_routing_frame(create = True) if gc is not None else None
+    return (None, False) if frame is None else (frame, frame.replaying)
+
+
+class _State:
+    def __init__(self):
+        self.phase, self.steps, self.last = "off", 0, None
+        self.plain_s, self.kept_s = [], []
+        self.allowed, self.best = _KINDS, None   # best: (seconds per token, kinds) of the sets timed so far
+        self.want, self.limit, self.used = {}, {}, collections.Counter()
+        self.layer = collections.Counter()   # most bytes of each kind in one layer
+        self.kinds = None                # those the card has room for, once sized
+        self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
+        self.fresh, self.load_oom = True, False
+        self.newest, self.pending = None, collections.deque()
+
+    def forward_begins(self, device):
+        self.fresh = False
+        self.want, self.used = dict(self.used), collections.Counter()
+        self.newest = None
+        self.pending.clear()
+        self.limit = {}
+        if self.tokens > 1.05 * self.sized_for:
+            # A step longer than those before runs without kept outputs: its peak then says what fits beside it.
+            self.sized_for, self.kinds = self.tokens, None
+        elif self.phase in ("fill", "kept", "on"):
+            self.limit = self._limits(device)
+
+    def _limits(self, device):
+        if self.load_oom:
+            self.kinds, self.load_oom = self.kinds[:-1], False
+        if self.kinds is None:
+            # Beside a step's own peak: two layers' outputs, waiting for their copy in forward, loaded in backward.
+            room = _DEVICE.free_vram(device) - _DEVICE.peak_over_now(device) - _VRAM_MARGIN
+            self.kinds = tuple(k for k in self.allowed if self.layer[k])
+            while self.kinds and 2 * sum(self.layer[k] for k in self.kinds) > room:
+                KEPT_OUTPUT_STATS["vram_short"] += 1
+                self.kinds = self.kinds[:-1]
+        room, limits = int(_DEVICE.free_ram()), {}
+        for kind in self.kinds:
+            # A longer batch may take a quarter more than the last one; pooled blocks are an eighth larger at most.
+            limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
+            room -= limits[kind] * 9 // 8
+        if not any(limits.values()):
+            self.kinds = ()   # no room at all: the next step turns it off
+        elif sum(limits[k] for k in limits) < sum(self.want.get(k, 0) for k in limits) \
+                and _DEVICE.idle_pool() > sum(limits.values()) * 5 // 4:
+            # Something else needs the RAM now: idle blocks past the new limit stay page-locked until freed.
+            KEPT_OUTPUT_STATS["ram_returned"] += 1
+            _free_pool()
+        return limits
+
+    def step_begins(self, seconds):
+        self.steps += 1
+        forced = _setting() == "on"
+        if self.phase == "off" and self.steps == 1:
+            self.phase = "warmup"
+        elif self.phase == "warmup":
+            if forced or self.steps >= 3:
+                self.phase = "fill" if forced else "plain"
+        elif self.phase == "plain":
+            if seconds is not None:
+                self.plain_s.append(seconds)
+            if len(self.plain_s) >= _TIMED_STEPS:
+                self.phase = "fill"
+            elif self.steps > 12:
+                self.phase = "off"   # no token counts to time steps by
+        elif self.phase == "fill" and self.limit:
+            self.phase = "on" if forced else "kept"   # the step before page-locked its blocks: not timed
+        elif self.phase == "kept":
+            if seconds is not None and self.limit:
+                self.kept_s.append(seconds)
+            if len(self.kept_s) >= _TIMED_STEPS:
+                self._timed(min(self.plain_s), min(self.kept_s))
+        if self.kinds == () and self.phase != "off":
+            self.phase = "off"
+            _free_pool()
+
+    def _timed(self, before, after):
+        if self.best is None or after < 0.995 * self.best[0]:
+            self.best, self.kept_s = (after, self.kinds), []
+            if len(self.kinds) > 1:
+                self.kinds = self.kinds[:-1]
+                self.phase = "fill"
+                return
+        after, self.kinds = self.best
+        self.allowed = self.kinds
+        KEPT_OUTPUT_STATS["ns_per_token_before"] = round(before * 1e9)
+        KEPT_OUTPUT_STATS["ns_per_token_kept"] = round(after * 1e9)
+        self.phase = "on" if after < 0.99 * before else "off"
+        if self.phase == "off":
+            _free_pool()
+
+
+def _free_pool():
+    try:
+        from .saved_attention import release_saved_attention_host_pool
+        release_saved_attention_host_pool()
+    except Exception:
+        pass
+
+
+_STATE = _State()
+
+
+def reset_kept_outputs():
+    global _STATE
+    _STATE = _State()
+    KEPT_OUTPUT_STATS.clear()
+
+
+def step_begin(tokens = None, clock = time.perf_counter):
+    """Before each training step, with the tokens it will run."""
+    if _setting() == "off":
+        return
+    now, state, seconds = clock(), _STATE, None
+    if state.last is not None and state.last[1]:
+        seconds = (now - state.last[0]) / state.last[1]
+    state.step_begins(seconds)
+    state.last, state.tokens = (now, tokens), tokens or 0
+    state.fresh = True   # the next op opens a new forward
+
+
+def replaying():
+    return _frame()[1]
+
+
+def layers_offloaded():
+    """Layers stream from host RAM: steps are long, so packed linears may run as ops that keep and take their outputs."""
+    LINEARS[0] = _setting() != "off"
+
+
+def linear_kind(outputs, inputs):
+    return "linear" if outputs <= inputs else "linear_wide"
+
+
+def keep(kind, tensors, returned = True):
+    """First pass of a checkpoint: copies the op's outputs to host RAM where the plan has room for them. `returned`: the
+    op hands them to its caller, which may write into them (a compiled layer adds the LoRA product in place) before the
+    side stream has read them, so a snapshot is copied."""
+    state = _STATE
+    if state.phase == "off" or _setting() == "off":
+        return
+    frame, replaying = _frame()
+    if frame is None or replaying or not all(_DEVICE.usable(t) for t in tensors) or _DEVICE.capturing():
+        return
+    if state.fresh:
+        state.forward_begins(tensors[0].device)
+    kept = frame.outputs
+    if kept is None:
+        kept = frame.outputs = _Kept(state.newest)
+        state.newest = weakref.ref(kept)
+        # Not more than two layers' outputs wait on the card for their copy.
+        while len(state.pending) >= 2:
+            waiting = state.pending.popleft()()
+            if waiting is not None:
+                waiting.retire()
+        state.pending.append(state.newest)
+    nbytes = sum(t.numel() * t.element_size() for t in tensors)
+    state.used[kind] += nbytes
+    kept.nbytes[kind] += nbytes
+    state.layer[kind] = max(state.layer[kind], kept.nbytes[kind])
+    saved = None
+    if state.used[kind] <= state.limit.get(kind, 0):
+        taken = []
+        for t in tensors:
+            block = _DEVICE.take(t)
+            if block is None:
+                break
+            taken.append(block)
+        if len(taken) == len(tensors):
+            saved = [_Saved(t.detach().clone() if returned else t.detach(), block) for t, block in zip(tensors, taken)]
+            KEPT_OUTPUT_STATS["kept_" + kind] += 1
+            KEPT_OUTPUT_STATS["bytes"] += nbytes
+        else:
+            for t, (block, event, epoch) in zip(tensors, taken):
+                _DEVICE.give(t.device, block, event, epoch)
+            taken = None
+            state.limit[kind] = 0
+            KEPT_OUTPUT_STATS["refused"] += 1
+    kept.entries.setdefault(kind, []).append(((tuple(tuple(t.shape) for t in tensors), tensors[0].dtype), saved))
+
+
+def take(kind, shapes, dtype):
+    """Replay of a checkpoint: the first pass's outputs of this op call as `_Saved`s, or None to run the op."""
+    if _STATE.phase == "off" and _STATE.steps == 0:
+        return None
+    frame, replaying = _frame()
+    kept = frame.outputs if frame is not None and replaying else None
+    if kept is None or _DEVICE.capturing():
+        return None
+    if not _STATE.fresh:
+        # Backward has begun: nothing more waits to be copied out, and the next first pass is a new forward.
+        _STATE.fresh = True
+        while _STATE.pending:
+            waiting = _STATE.pending.popleft()()
+            if waiting is not None:
+                waiting.retire()
+    if frame.pass_key is not kept.pass_key:
+        kept.pass_key = frame.pass_key
+        kept.cursor.clear()
+    calls = kept.entries.get(kind)
+    if not calls:
+        return None
+    if kept.cursor[kind] >= len(calls):
+        kept.cursor[kind] = 0
+    key, saved = calls[kept.cursor[kind]]
+    if key != (tuple(tuple(s) for s in shapes), dtype):
+        KEPT_OUTPUT_STATS["mismatch"] += 1
+        calls.clear()   # not the call the first pass made: run the rest of this replay
+        return None
+    kept.cursor[kind] += 1
+    kept.load()
+    previous = kept.previous()
+    if previous is not None:
+        previous.load()
+    if saved is not None:
+        KEPT_OUTPUT_STATS["taken_" + kind] += 1
+    return saved

@@ -1878,6 +1878,12 @@ class BlockSwap:
             _begin_host_session()
             _end_host_session()
             return
+        # Every way to offload layers comes here, also the load itself: before any layer is compiled.
+        try:
+            from .kept_outputs import layers_offloaded
+            layers_offloaded()
+        except ImportError:   # this file loaded on its own
+            pass
         swapped = [layers[i] for i in self.indices]
         # A param shared by two layers stays on the card: evicting it under one empties it for the other.
         owners = {}

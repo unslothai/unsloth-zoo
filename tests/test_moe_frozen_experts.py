@@ -1,0 +1,384 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""A MoE layer's frozen packed experts as one op: the gradients of the separate ops, and a checkpoint replay that takes the
+first pass's output from host RAM instead of running the experts. CPU: a toy packed stack, a device seam of CPU copies."""
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from unsloth_zoo import kept_outputs as KO
+from unsloth_zoo import packed_experts as pe
+from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
+from unsloth_zoo.temporary_patches import moe_frozen_experts as FE
+from unsloth_zoo.temporary_patches import moe_utils as mu
+
+if FE._OP is None or not hasattr(torch._C._autograd, "_top_saved_tensors_default_hooks"):
+    pytest.skip("needs custom ops and a saved-tensor hook getter", allow_module_level = True)
+
+E, H, I, K = 8, 32, 16, 2
+
+
+class _Stack(pe._PackedExpertParam):
+    packed_format = "toy_frozen_experts"
+    runs = 0
+
+    def packed_dims(self):
+        return tuple(self.data.shape)
+
+    def _decode(self, codes, scales, glob, dtype, transpose, token_counts, out = None):
+        dense = (codes.view(torch.int8).to(torch.float32) * scales[..., None]).to(dtype)
+        return dense.transpose(-2, -1).contiguous() if transpose else dense
+
+    def packed_grouped_mm(self, x, counts, transpose_b):
+        type(self).runs += 1
+        w, out, at = self._decode(self.data, self.packed_scales, None, torch.float32, False, None), [], 0
+        for e, n in enumerate(counts.tolist()):
+            out.append(x[at:at + n].float() @ (w[e].t() if transpose_b else w[e]))
+            at += n
+        return torch.cat(out).to(x.dtype)
+
+
+def _stack(n, k, seed):
+    g = torch.Generator().manual_seed(seed)
+    codes = torch.randint(-127, 128, (E, n, k), dtype = torch.int8, generator = g).view(torch.uint8)
+    return _Stack(codes, packed_scales = torch.rand((E, n), generator = g) * 0.004)
+
+
+class _Layer(torch.nn.Module):
+    def __init__(self, seed):
+        super().__init__()
+        self.router = torch.nn.Linear(H, E, bias = False)
+        self.router.requires_grad_(False)
+        self.a, self.b = torch.nn.Parameter(torch.randn(H, 4) * 0.1), torch.nn.Parameter(torch.randn(4, H) * 0.1)
+        self.gate_up_proj, self.down_proj = _stack(2 * I, H, seed), _stack(H, I, seed + 100)
+        self.num_experts, self.hidden_dim, self.act_fn = E, H, F.silu
+
+    def forward(self, x):
+        h = x + x @ self.a @ self.b
+        p = F.softmax(self.router(h), -1, dtype = torch.float32)
+        w, i = torch.topk(p, K, dim = -1)
+        i, w = moe_checkpoint_routing(self, i, (w / w.sum(-1, keepdim = True)).to(h.dtype))
+        return x + mu.forward_native_grouped_mm(self, h, i, w)
+
+
+class _Host:
+    ram = vram = 1 << 40
+    pool = 0
+    taken = given = 0
+
+    def usable(self, t):
+        return True
+
+    def capturing(self):
+        return False
+
+    def take(self, t):
+        self.taken += 1
+        return torch.empty(t.numel() * t.element_size(), dtype = torch.uint8), None, 0
+
+    def give(self, *a):
+        self.given += 1
+
+    def to_host(self, t, host, ready):
+        host.copy_(t)
+        return "out"
+
+    def to_card(self, host, device, after):
+        return host.clone(), "in"
+
+    def wait(self, device, event):
+        pass
+
+    def free_vram(self, device):
+        return self.vram
+
+    def peak_over_now(self, device):
+        return 0
+
+    def free_ram(self):
+        return self.ram
+
+    def idle_pool(self):
+        return self.pool
+
+
+@pytest.fixture
+def host(monkeypatch):
+    h = _Host()
+    monkeypatch.setattr(KO, "_DEVICE", h)
+    monkeypatch.setattr(KO, "_free_pool", lambda: None)
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+    monkeypatch.delenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", raising = False)
+    KO.reset_kept_outputs()
+    FE.FROZEN_EXPERTS_STATS.clear()
+    yield h
+    KO.reset_kept_outputs()
+
+
+def _model(n = 4, dtype = torch.float32):
+    torch.manual_seed(0)
+    return [_Layer(s).to(dtype) for s in range(n)], torch.randn(24, H, dtype = dtype)
+
+
+def _run(layers, x, ckpt = True):
+    for m in layers:
+        m.a.grad = m.b.grad = None
+    x = h = x.clone().requires_grad_()
+    for m in layers:
+        h = checkpoint(m, h, use_reentrant = False) if ckpt else m(h)
+    h.square().mean().backward()
+    return h.detach(), [x.grad] + [g for m in layers for g in (m.a.grad, m.b.grad)]
+
+
+def _close(a, b, tol = 1e-5):
+    return len(a) == len(b) and all(torch.allclose(x, y, rtol = tol, atol = tol * float(y.abs().max())) for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize("dtype, tol", [(torch.float32, 1e-5), (torch.bfloat16, 0.06)])
+def test_gradients_equal_the_separate_ops(host, monkeypatch, dtype, tol):
+    layers, x = _model(dtype = dtype)
+    monkeypatch.setenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "0")
+    y, want = _run(layers, x)
+    assert not FE.FROZEN_EXPERTS_STATS
+    monkeypatch.setenv("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "1")
+    _Stack.runs = 0
+    y2, got = _run(layers, x)
+    assert _close([y2], [y], tol) and _close(got, want, tol)
+    assert FE.FROZEN_EXPERTS_STATS["ran"] == 8 and FE.FROZEN_EXPERTS_STATS["gate_up_reused"] == 4
+    assert _Stack.runs == 24     # first pass 2, replay 2, backward 2 a layer: as the separate ops
+
+
+def test_a_replay_takes_the_kept_output(host):
+    layers, x = _model()
+    KO.step_begin(1)
+    y, want = _run(layers, x)            # nothing kept: learns the sizes
+    KO._STATE.phase = "on"
+    _Stack.runs = 0
+    KO.step_begin(1)
+    y2, got = _run(layers, x)
+    assert torch.equal(y, y2) and all(torch.equal(a, b) for a, b in zip(got, want))
+    assert _Stack.runs == 16             # no expert ran in the replay
+    s = KO.KEPT_OUTPUT_STATS
+    assert s["taken_experts"] == s["taken_expert_gate_up"] == 4 and host.taken == host.given == 8
+
+
+def test_with_little_ram_only_the_small_output_is_kept(host):
+    layers, x = _model()
+    KO.step_begin(1)
+    _, want = _run(layers, x)
+    KO._STATE.phase = "on"
+    host.ram = int(KO._STATE.used["experts"] * 1.5)
+    KO.step_begin(1)
+    _, got = _run(layers, x)
+    assert _close(got, want) and KO.KEPT_OUTPUT_STATS["taken_experts"] == 4
+    assert not KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"] and FE.FROZEN_EXPERTS_STATS["gate_up_recomputed"] == 4
+    host.ram = 0
+    KO.step_begin(1)
+    _, got = _run(layers, x)
+    assert _close(got, want) and KO.KEPT_OUTPUT_STATS["taken_experts"] == 4
+
+
+def test_a_second_backward_and_an_unused_graph(host):
+    layers, x = _model(2)
+    KO.step_begin(1)
+    _run(layers, x)
+    KO._STATE.phase = "on"
+    KO.step_begin(1)
+    leaf = h = x.clone().requires_grad_()
+    for m in layers:
+        h = checkpoint(m, h, use_reentrant = False)
+    loss = h.square().mean()
+    one, = torch.autograd.grad(loss, leaf, retain_graph = True)
+    two, = torch.autograd.grad(loss, leaf)
+    assert torch.equal(one, two)
+    checkpoint(layers[0], x.clone().requires_grad_(), use_reentrant = False)
+    del loss, h
+    assert host.taken == host.given
+
+
+@pytest.mark.parametrize("both_ms, one_ms, kinds", [
+    (5, 7, ("experts", "expert_gate_up")), (8, 6, ("experts",)), (10, 12, None), (12, 10, None)])
+def test_it_keeps_the_set_that_makes_steps_fastest(host, monkeypatch, both_ms, one_ms, kinds):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    layers, x = _model(2)
+    now, sets = [0.0], []
+    for _ in range(14):
+        KO.step_begin(1000, clock = lambda: now[0])
+        before = dict(KO.KEPT_OUTPUT_STATS)
+        _run(layers, x)
+        sets.append(tuple(k for k in KO._KINDS if KO.KEPT_OUTPUT_STATS["taken_" + k] > before.get("taken_" + k, 0)))
+        now[0] += {0: 10, 1: one_ms, 2: both_ms}[len(sets[-1])] / 1000
+    assert sets[:7] == [()] * 4 + [("experts", "expert_gate_up")] * 3
+    assert sets[7:10] == [("experts",)] * 3
+    assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[11:]) == {kinds or ()}
+
+
+def test_little_vram_turns_it_off(host):
+    layers, x = _model(2)
+    KO.step_begin(1)
+    _run(layers, x)
+    host.vram = 0
+    for _ in range(3):
+        KO.step_begin(1)
+        _run(layers, x)
+    assert KO._STATE.phase == "off" and not KO.KEPT_OUTPUT_STATS["taken_experts"]
+
+
+def test_other_layers_and_no_checkpoint_keep_the_separate_ops(host):
+    layers, x = _model(1)
+    _run(layers, x, ckpt = False)
+    layers[0].act_fn = F.gelu
+    _run(layers, x)
+    layers[0].act_fn = F.silu
+    layers[0].eval()
+    _run(layers, x)
+    assert not FE.FROZEN_EXPERTS_STATS
+
+
+def test_compiled_layers(host):
+    layers, x = _model(2)
+    _, want = _run(layers, x)
+    FE.FROZEN_EXPERTS_STATS.clear()
+    for m in layers:
+        m.forward = torch.compile(m.forward, backend = "aot_eager")
+    KO.step_begin(1)
+    _run(layers, x)
+    KO._STATE.phase = "on"
+    KO.step_begin(1)
+    _, got = _run(layers, x)
+    assert _close(got, want) and KO.KEPT_OUTPUT_STATS["taken_experts"] == 2, dict(KO.KEPT_OUTPUT_STATS)
+
+
+def test_the_card_drops_the_least_useful_outputs_first(host):
+    layers, x = _model(2)
+    KO.step_begin(24)
+    _run(layers, x)
+    state = KO._STATE
+    host.vram = KO._VRAM_MARGIN + 2 * state.layer["experts"] + 1
+    for _ in range(2):
+        KO.step_begin(24)
+        _run(layers, x)
+    assert state.kinds == ("experts",) and KO.KEPT_OUTPUT_STATS["taken_experts"] >= 2
+    assert not KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"]
+
+
+def test_a_longer_step_first_runs_without_kept_outputs(host):
+    layers, x = _model(2)
+    taken = []
+    for tokens in (24, 24, 24, 48, 48, 24):
+        KO.step_begin(tokens)
+        before = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        taken.append(KO.KEPT_OUTPUT_STATS["taken_experts"] - before)
+    assert taken == [0, 2, 2, 0, 2, 2]
+
+
+def test_an_op_that_kept_nothing_does_not_drop_what_others_kept(host):
+    layers, x = _model(2)
+    first = _Layer.forward
+
+    def asks_first(self, x):
+        KO.take("linear_attention", [(1, 2)], torch.float32)   # attention runs before the experts and kept nothing
+        return first(self, x)
+
+    for m in layers:
+        m.forward = asks_first.__get__(m)
+    for _ in range(3):
+        KO.step_begin(24)
+        _run(layers, x)
+    assert KO.KEPT_OUTPUT_STATS["taken_experts"] == 4 and not KO.KEPT_OUTPUT_STATS["mismatch"]
+
+
+def test_offloading_layers_turns_the_linears_on(monkeypatch):
+    from unsloth_zoo.block_swap import BlockSwap
+    monkeypatch.setattr(KO, "LINEARS", [False])
+    layers, _ = _model(2)
+    try:
+        BlockSwap(torch.nn.ModuleList(layers), 1).remove()
+    except Exception:
+        pass   # no card here
+    assert KO.LINEARS == [True]
+
+
+def test_a_caller_that_writes_into_the_output_does_not_change_what_is_kept(host, monkeypatch):
+    # A side stream copies some time later: here as late as the waits allow.
+    late = []
+
+    def to_host(t, buffer, ready):
+        late.append((buffer, t))
+        return "out"
+
+    def finish(*_):
+        while late:
+            buffer, t = late.pop()
+            buffer.copy_(t)
+
+    real_to_card = host.to_card
+    monkeypatch.setattr(host, "to_host", to_host)
+    monkeypatch.setattr(host, "wait", finish)
+    monkeypatch.setattr(host, "to_card", lambda *a: (finish(), real_to_card(*a))[1])
+    layers, x = _model(3)
+    first = mu.forward_native_grouped_mm
+
+    def adds_in_place(self, h, i, w):
+        y = first(self, h, i, w)
+        with torch.no_grad():
+            y.data.add_(h.detach(), alpha = 0.5)   # as a compiled layer's in-place addmm
+        return torch.tanh(y)   # so the replay's values reach the gradients
+
+    monkeypatch.setattr(mu, "forward_native_grouped_mm", adds_in_place)
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "0")
+    want = _run(layers, x)
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+    for _ in range(3):
+        KO.step_begin(24)
+        got = _run(layers, x)
+    assert KO.KEPT_OUTPUT_STATS["taken_experts"] == 6
+    assert torch.equal(got[0], want[0]) and _close(got[1], want[1])
+
+
+def test_ram_that_runs_short_is_given_back(host, monkeypatch):
+    freed = []
+    monkeypatch.setattr(KO, "_free_pool", lambda: freed.append(host.pool))
+    layers, x = _model(2)
+    for _ in range(3):
+        KO.step_begin(24)
+        _run(layers, x)
+    state = KO._STATE
+    host.pool, host.ram = sum(state.used.values()), int(state.used["experts"] * 1.5)   # another program took the rest
+    before = KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"]
+    KO.step_begin(24)
+    _run(layers, x)
+    assert freed == [host.pool] and KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"] == before
+    host.pool = host.ram = 0
+    for _ in range(2):
+        KO.step_begin(24)
+        _run(layers, x)
+    assert state.phase == "off" and len(freed) == 2
+
+
+def test_without_room_nothing_is_timed(host, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    host.ram = 0
+    layers, x = _model(2)
+    now = [0.0]
+    for _ in range(6):
+        KO.step_begin(1000, clock = lambda: now[0])
+        _run(layers, x)
+        now[0] += 1
+    assert KO._STATE.phase == "off" and not KO._STATE.kept_s and not host.taken
