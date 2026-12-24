@@ -84,6 +84,43 @@ def test_values_and_gradients(monkeypatch, rows, score_bytes, dtype, tol, masked
         assert _error(got, want) < tol
 
 
+@pytest.mark.parametrize("kv_heads", [1, 2, 4])
+@pytest.mark.parametrize("mask_kind", [None, "shared", "padded", "sliding"])
+@pytest.mark.parametrize("score_bytes", [1, 4 * 3 * 7 * 3, 1 << 20])
+def test_gradcheck_in_float64(monkeypatch, kv_heads, mask_kind, score_bytes):
+    monkeypatch.setattr(ba, "DTYPE", torch.float64)
+    monkeypatch.setattr(ba, "ROWS", 3)
+    monkeypatch.setattr(ba, "SCORE_BYTES", score_bytes)
+    gen = torch.Generator().manual_seed(0)
+    qkv = [torch.randn(2, heads, 7, 3, dtype = torch.float64, generator = gen).requires_grad_()
+           for heads in (4, kv_heads, kv_heads)]
+    mask = {None: None, "shared": _right_padded(7, 5, 1), "padded": _right_padded(7, 5),
+            "sliding": _right_padded(7, 7).triu(-2)}[mask_kind]
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        for scale in (None, 0.7):
+            assert torch.autograd.gradcheck(lambda *x: ba.block_attention(*x, mask, scale), qkv)
+    finally:
+        torch.set_num_threads(threads)
+
+
+def test_default_dtype_and_backward_under_autocast_change_nothing():
+    results = []
+    for changed in (False, True):
+        qkv = _qkv(dtype = torch.float32)
+        default = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.bfloat16 if changed else default)
+            out = ba.block_attention(*qkv)
+            with torch.autocast("cpu", dtype = torch.bfloat16, enabled = changed):
+                out.backward(torch.ones_like(out))
+        finally:
+            torch.set_default_dtype(default)
+        results.append([out.detach()] + [x.grad for x in qkv])
+    assert all(torch.equal(a, b) for a, b in zip(*results))
+
+
 @pytest.mark.parametrize("masked", [False, True])
 def test_registered_call_matches_the_stock_kernel(table, masked):
     original = table["sdpa"]

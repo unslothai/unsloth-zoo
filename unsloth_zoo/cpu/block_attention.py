@@ -13,20 +13,8 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Causal training attention on the CPU from cache-sized blocks of batched matmuls.
-
-Same arithmetic as torch's float32 CPU attention kernel: scores, softmax and all gradients in float32, probabilities
-recomputed in backward. Here the matmuls are torch.bmm calls over a few heads and 64 or 128 query rows, so the scores
-stay in the cache. Forward + backward of one layer, 2 x 512 tokens, torch's kernel (what training used) against this:
-
-    Arm Neoverse N2, Linux            Qwen3-0.6B 108 / 78 ms    Llama 3.2 1B 122 / 88 ms
-    AVX2 (EPYC 7763), Linux           106 / 82                  121 / 93
-    AVX2 (EPYC 7763), Windows         118 / 89                  159 / 100
-    Zen 4 (EPYC 9V74), Windows, bf16  117 / 80                  183 / 89
-    Zen 5 (EPYC 9V45), Windows, bf16  86 / 63                   120 / 70
-
-No clear gain, or a loss, with AVX-512 or AMX on Linux, on Windows on Arm, below 256 and from about 1000 tokens.
-"""
+"""Causal training attention on the CPU: float32 batched matmuls over a few heads and 64 or 128 query rows, so the
+scores stay in the cache. Probabilities are recomputed in backward."""
 import functools
 import os
 import platform
@@ -35,6 +23,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 ENGAGED = [0]
+DTYPE = torch.float32
 # Query rows per block and bytes of scores per block of heads.
 ROWS, SCORE_BYTES = (128, 16 << 20) if platform.machine().lower() in ("aarch64", "arm64") else (64, 2 << 20)
 MIN_LENGTH, MAX_LENGTH = 256, 768
@@ -49,7 +38,7 @@ class _Blocks:
         self.mask, self.scale = mask, scale
         self.rows = min(ROWS, self.L)
         self.heads = max(1, min(self.H, SCORE_BYTES // (4 * self.rows * self.L)))
-        self.scratch = [torch.empty(self.heads * self.rows * self.L) for _ in range(buffers)]
+        self.scratch = [torch.empty(self.heads * self.rows * self.L, dtype = DTYPE) for _ in range(buffers)]
         self.hidden = torch.ones(self.rows, self.rows, dtype = torch.bool).triu_(1)
         self.owner = torch.arange(self.H) // self.repeats
 
@@ -65,7 +54,7 @@ class _Blocks:
     def shared(self, x, b, heads):
         """Key / value heads of a group of query heads, contiguous."""
         x = x[b, heads] if self.repeats == 1 else x[b].index_select(0, self.owner[heads])
-        return x.float()
+        return x.to(DTYPE)
 
     def buffer(self, i, shape):
         return self.scratch[i][:shape[0] * shape[1] * shape[2]].view(shape)
@@ -90,21 +79,23 @@ class _BlockAttention(torch.autograd.Function):
         blocks = _Blocks(query, key, mask, scale, 2)
         out = torch.empty(query.shape, dtype = out_dtype)
         for b, heads in blocks.groups():
-            q, k, v = query[b, heads].float(), blocks.shared(key, b, heads), blocks.shared(value, b, heads)
+            q, k, v = query[b, heads].to(DTYPE), blocks.shared(key, b, heads), blocks.shared(value, b, heads)
             for start, stop in blocks.steps():
                 out[b, heads, start:stop] = torch.bmm(blocks.probabilities(q, k, b, start, stop), v[:, :stop])
         return out
 
     @staticmethod
     @once_differentiable
+    @torch.autocast("cpu", enabled = False)
     def backward(ctx, grad):
         query, key, value = ctx.saved_tensors
         blocks = _Blocks(query, key, *ctx.args, 3)
-        dq, dk, dv = torch.empty(query.shape), torch.zeros(key.shape), torch.zeros(value.shape)
+        dq = torch.empty(query.shape, dtype = DTYPE)
+        dk, dv = (torch.zeros(x.shape, dtype = DTYPE) for x in (key, value))
         for b, heads in blocks.groups():
-            q, k, v = query[b, heads].float(), blocks.shared(key, b, heads), blocks.shared(value, b, heads)
-            g, owner = grad[b, heads].float(), blocks.owner[heads]
-            gk, gv = torch.zeros(k.shape), torch.zeros(v.shape)
+            q, k, v = query[b, heads].to(DTYPE), blocks.shared(key, b, heads), blocks.shared(value, b, heads)
+            g, owner = grad[b, heads].to(DTYPE), blocks.owner[heads]
+            gk, gv = torch.zeros_like(k), torch.zeros_like(v)
             for start, stop in blocks.steps():
                 rows = g[:, start:stop]
                 p = blocks.probabilities(q, k, b, start, stop)
@@ -135,7 +126,7 @@ def _setting():
 
 
 def block_attention_pays():
-    """Where it was measured faster (see above): Linux on Arm, x86 without AVX-512, and Windows on x86 with bf16 but no
+    """Where it was measured faster : Linux on Arm, x86 without AVX-512, and Windows on x86 with bf16 but no
     AMX. UNSLOTH_CPU_BLOCK_ATTENTION=0 / 1 turns it off / on anywhere."""
     if _setting() in ("0", "false", "no", "off"):
         return False
