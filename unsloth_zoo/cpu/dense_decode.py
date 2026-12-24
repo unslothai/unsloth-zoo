@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Unpack packed GGUF and bitsandbytes 4-bit projection weights once per generate() call, not once per token."""
-
 import copy
 import os
 
@@ -122,7 +120,6 @@ class dense_decode:
         self._patched = []
 
     def _eligible(self):
-        """([(module, kind), ...], [bytes the unpacked weights may use])"""
         if not _enabled() or not isinstance(self.model, torch.nn.Module) or \
                 (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS):
             return [], [0]
