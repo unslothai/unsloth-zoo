@@ -33,6 +33,7 @@ def _train(tmp_path, monkeypatch, task, ram = 1 << 40, choice = "unsloth", env =
     if env:
         monkeypatch.setenv(env, "0")
     model, tok = _tiny(tmp_path)
+    tok.model_input_names = ["input_ids", "attention_mask"]  # transformers 4 adds token_type_ids, which generate refuses
     model._unsloth_cpu_load_mode = "float32"
     torch.manual_seed(1)
     model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
