@@ -118,6 +118,7 @@ def test_a_push_creates_no_repository(tmp_path, monkeypatch):
 
 
 def test_a_16_bit_original_is_still_merged(tmp_path):
+    """The base name can resolve to the 16-bit model: that one takes the LoRA."""
     peft_model, _ = _checkpoint(tmp_path, {"quant_method": "gptq", "bits": 4})
     out = str(tmp_path / "out")
     _merge(peft_model, str(tmp_path / "plain"), out, "merged_16bit")
