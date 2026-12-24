@@ -134,11 +134,16 @@ def test_ineligible_keeps_stock_path(monkeypatch, family, prefix, case):
 
 
 @pytest.mark.parametrize("family,prefix", FAMILIES)
-def test_patch_is_idempotent(family, prefix):
+@pytest.mark.parametrize("local", [False, True])
+def test_patch_is_idempotent(monkeypatch, family, prefix, local):
     modeling = _modeling(family)
     if modeling is None:
         pytest.skip(f"transformers without the top-k {family} indexer")
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    stock = lambda *args, **kwargs: None
+    # Earlier test files may leave patched functions; setitem on the registry itself would leave a local override behind.
+    monkeypatch.setattr(ALL_ATTENTION_FUNCTIONS, "_local_mapping", {"sdpa": stock} if local else {})
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS._global_mapping, "sdpa", stock)
     assert q4.patch_qwen4_qsa_dense_causal(modeling, prefix)
     text_forward = getattr(modeling, f"{prefix}TextModel").forward
     sdpa = ALL_ATTENTION_FUNCTIONS["sdpa"]
@@ -147,7 +152,7 @@ def test_patch_is_idempotent(family, prefix):
     assert ALL_ATTENTION_FUNCTIONS["sdpa"] is sdpa
     assert q4._sdpa_unwraps_to_dense(sdpa)
     assert not getattr(text_forward.__wrapped__, "_unsloth_qsa_dense", False)
-    assert not getattr(sdpa.__wrapped__, "_unsloth_qsa_dense", False)
+    assert sdpa.__wrapped__ is stock
     # indexer and mask builder stay stock: Unsloth's compiled copies use them unchanged
     assert not getattr(getattr(modeling, f"{prefix}TextQSAIndexer").forward, "_unsloth_qsa_dense", False)
 

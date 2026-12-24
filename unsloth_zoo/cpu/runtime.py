@@ -16,6 +16,7 @@
 
 __all__ = [
     "cpu_flags",
+    "cpu_bf16_crashes",
     "cpu_bf16_supported",
     "cpu_fp16_supported",
     "cpu_autocast_dtype",
@@ -116,6 +117,13 @@ def cpu_bf16_supported():
     return native
 
 
+def cpu_bf16_crashes():
+    """The bf16 probe died with an illegal instruction, so not even emulated bf16 may run. False under
+    UNSLOTH_CPU_BF16, which skips the probe."""
+    return not cpu_bf16_supported() and _BF16_CRASHES[0]
+
+
+_BF16_CRASHES = [False]
 _ONEDNN_ISA_CAP_VARS = ("ONEDNN_MAX_CPU_ISA", "DNNL_MAX_CPU_ISA")
 
 
@@ -276,6 +284,7 @@ def _bf16_autocast_is_fast():
         cached = _probe_cache_lookup(path, key)
         if cached is not None:
             fast, illegal_instruction = cached
+            _BF16_CRASHES[0] = illegal_instruction
             if illegal_instruction:
                 warnings.warn(_ILLEGAL_INSTRUCTION_WARNING)
             return fast
@@ -283,6 +292,7 @@ def _bf16_autocast_is_fast():
     if verdict is None:
         return False
     fast, illegal_instruction, settled = verdict
+    _BF16_CRASHES[0] = illegal_instruction
     if settled and path is not None:
         _probe_cache_store(path, key, fast, illegal_instruction)
     return fast
