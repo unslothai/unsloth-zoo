@@ -107,6 +107,9 @@ def test_fused_hook_on_a_4bit_base(unsloth_lora_forwards):
     seen, sentinel = [], torch.full((3, 16), 7.0)
     layer.base_layer.__dict__["_unsloth_fused_lora_forward"] = lambda *call: seen.append(call) or sentinel
     assert layer(x) is sentinel and seen[0][0] is layer
+    layer.base_layer.__dict__["_unsloth_fp8_lora"] = object()  # moved to int8 by Unsloth: PEFT's forward
+    assert torch.equal(layer(x), expected) and len(seen) == 1
+    del layer.base_layer.__dict__["_unsloth_fp8_lora"]
     layer.base_layer.__dict__["_unsloth_fused_lora_forward"] = lambda proj, x, args, kwargs: None
     assert torch.equal(layer(x), expected)
     # An integer input reaches the hook as it is; declined, the forward casts it as before.
