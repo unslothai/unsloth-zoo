@@ -42,6 +42,7 @@ from .runtime import (
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
+from ..quantization_skip_names import patch_should_convert_module
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga,
@@ -1551,6 +1552,8 @@ class FastCPUModel:
                        "and can be 100x slower. Reload with full_finetuning = False for LoRA (get_peft_model), "
                        "or use a smaller model.")
 
+        # As on GPU: a name in the skip list ("router") also keeps what is below that module in 16-bit.
+        patch_should_convert_module()
         quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         head_config_built = False

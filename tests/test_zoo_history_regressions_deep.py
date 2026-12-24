@@ -199,7 +199,8 @@ def test_canonicalize_annotation_union_pep604_equivalence():
 
 def test_patching_utils_should_convert_module_uses_substring():
     """PR 491: _unsloth_should_convert_module must use substring component matching, since prefix-anchored re.match on transformers 5.x misses vision_tower."""
-    src = _get_source("unsloth_zoo.patching_utils")
+    assert "patch_should_convert_module(" in _get_source("unsloth_zoo.patching_utils")
+    src = _get_source("unsloth_zoo.quantization_skip_names")
     assert "_unsloth_should_convert_module" in src, (
         "The transformers-5.x should_convert_module patch is missing "
         "-- regression of PR #491."
