@@ -3168,6 +3168,7 @@ def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder
 
 
 def _pin_revision(model_name, revision, token, cache_dir = None, local_files_only = False):
+    """Pin revision to the Hub's current commit; LookupError if the Hub lacks the repo or revision, else revision unchanged."""
     try:
         from huggingface_hub import constants
         from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
