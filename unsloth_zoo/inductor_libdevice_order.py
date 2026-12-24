@@ -14,15 +14,9 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Let a cached start keep its first compiled layer on machines with a CUDA toolkit.
-
-With emulate_precision_casts (Unsloth's decoder layers) Inductor links the toolkit's libdevice instead of Triton's own,
-but it names that file only when it builds a kernel, for the rest of the process. Newer torch also notes the file's hash
-in each cached graph and compares it at lookup. The first such graph of every start is therefore looked up with Triton's
-file named, rejected (torch still counts a hit), traced and built again, and stored with the toolkit's file: the next
-start does the same. Name the file before the lookup instead, by torch's own function and under its own conditions.
-
-UNSLOTH_LIBDEVICE_BEFORE_LOOKUP=0 turns it off."""
+"""With emulate_precision_casts Inductor switches Triton to the CUDA toolkit's libdevice only when it builds a kernel, but
+newer torch compares the libdevice's hash at cache lookup, so every start rejects and rebuilds its first such graph.
+Switch before the lookup instead. UNSLOTH_LIBDEVICE_BEFORE_LOOKUP=0 turns it off."""
 
 __all__ = ["patch_libdevice_before_lookup"]
 
@@ -33,7 +27,7 @@ _FLAG = "_unsloth_libdevice_before_lookup"
 
 
 def _toolkit_has_libdevice():
-    """Otherwise torch's function only warns, which a cached start does not do today."""
+    """Without the file torch's function warns, which a cached start must not start doing."""
     try:
         from torch.utils.cpp_extension import CUDA_HOME
     except Exception:
@@ -49,7 +43,6 @@ def _name_libdevice():
 
 
 def patch_libdevice_before_lookup():
-    """Idempotent. False where torch has nothing to fix or the switch is off."""
     if os.environ.get("UNSLOTH_LIBDEVICE_BEFORE_LOOKUP", "1").strip().lower() in ("0", "off", "false", "no"):
         return False
     try:

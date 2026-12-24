@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""inductor_libdevice_order: Inductor looks a cached graph up with the libdevice it would build it with, so a cached
-start keeps the first graph compiled with emulate_precision_casts."""
-
 import os
 import subprocess
 import sys
@@ -26,7 +23,6 @@ affected = pytest.mark.skipif(not AFFECTED, reason = "this torch does not note l
 
 @pytest.fixture
 def seen(monkeypatch, tmp_path):
-    """Patches a stand-in lookup that records which libdevice Triton would use, on a machine with a toolkit."""
     import triton
 
     if "stub" in getattr(triton, "__name__", "") or "stub" in str(getattr(triton, "__file__", "")):
