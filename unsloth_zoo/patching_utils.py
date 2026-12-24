@@ -219,6 +219,40 @@ def allow_custom_autograd_functions_in_aot_cache():
 pass
 
 
+# Unsloth's own functions that Dynamo keeps as one call (torch._dynamo.allow_in_graph). AOTAutograd traces through them.
+_CACHEABLE_GRAPH_FUNCTIONS = ("unsloth.import_fixes._sdpa_math_only", "unsloth.import_fixes._sdpa_without_cudnn")
+
+
+def allow_sdpa_guards_in_aot_cache():
+    """torch caches no graph that holds a function it does not know, so every start traced layers with a guarded SDPA
+    call again (Gemma 4's 512 wide heads on Radeon: 22 of 52 s). Declare our guards cacheable. What they do depends on
+    their code, the card, torch and the environment: torch keys the card and itself, the value set here keys the code and
+    our SDPA switches. An entry the user set wins; UNSLOTH_CACHE_SDPA_GUARDS=0 turns it off."""
+    if os.environ.get("UNSLOTH_CACHE_SDPA_GUARDS", "1").strip() == "0":
+        return False
+    try:
+        import hashlib
+        import importlib.util
+        import sys
+
+        import torch._inductor.config as inductor_config
+        from unsloth_zoo.torch_config import set_torch_config
+
+        marked = dict(inductor_config.unsafe_marked_cacheable_functions)
+        path = importlib.util.find_spec("unsloth.import_fixes").origin
+        with open(path, "rb") as file:
+            digest = hashlib.sha256(file.read())
+        switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("UNSLOTH_") and "SDPA" in k)
+        digest.update(repr((sys.platform, switches)).encode())
+        for name in _CACHEABLE_GRAPH_FUNCTIONS:
+            marked.setdefault(name, digest.hexdigest())
+        set_torch_config(inductor_config, "unsafe_marked_cacheable_functions", marked)
+    except Exception:
+        return False  # torch < 2.7, or unsloth_zoo without unsloth
+    return True
+pass
+
+
 _DEBUG_ENV_SAVED = {}
 
 
@@ -314,6 +348,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # backward graphs are also cached on disk across process restarts.
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     allow_custom_autograd_functions_in_aot_cache()
+    allow_sdpa_guards_in_aot_cache()
 
     # Torch compile arguments
     torch_compile_arguments = [
