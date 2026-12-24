@@ -134,11 +134,14 @@ def test_ineligible_keeps_stock_path(monkeypatch, family, prefix, case):
 
 
 @pytest.mark.parametrize("family,prefix", FAMILIES)
-def test_patch_is_idempotent(family, prefix):
+def test_patch_is_idempotent(monkeypatch, family, prefix):
     modeling = _modeling(family)
     if modeling is None:
         pytest.skip(f"transformers without the top-k {family} indexer")
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+    # another test file in this process may have left a chain of patched functions
+    monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, "sdpa", sdpa_attention_forward)
     assert q4.patch_qwen4_qsa_dense_causal(modeling, prefix)
     text_forward = getattr(modeling, f"{prefix}TextModel").forward
     sdpa = ALL_ATTENTION_FUNCTIONS["sdpa"]
