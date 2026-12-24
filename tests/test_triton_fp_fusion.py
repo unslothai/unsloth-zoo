@@ -66,6 +66,8 @@ _DELIBERATE_FALSE = {
     "temporary_patches/moe_triton_kernels.py:fwd",
     "temporary_patches/moe_triton_kernels.py:bwd_dy",
     "temporary_patches/moe_triton_kernels.py:bwd_dw",
+    # The same kernel as in moe_triton_kernels.py, launched for a frozen expert stack.
+    "temporary_patches/moe_frozen_experts.py:kernel",
     # aten rounds every multiply before the add that follows it (_NO_FMA in that module).
     "gpt_oss_decode_fused.py:_add_rms_norm_kernel",
     "gpt_oss_decode_fused.py:_sink_scale_kernel",

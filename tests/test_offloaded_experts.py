@@ -1,0 +1,323 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""lift_experts: offloaded MoE layers read only the routed experts, from a cache on the card or the host copy, with the
+results of whole layers. CPU: the card is emulated by host tensors."""
+
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from unsloth_zoo import block_swap as mod, offloaded_experts as oe
+
+_CARD = torch.device("cuda:0")
+_EXPERTS, _HIDDEN, _FFN = 12, 8, 16
+
+
+class _Event:
+    def synchronize(self):
+        pass
+
+    wait_stream = wait_event = lambda self, other: None
+    record_event = lambda self: self
+
+    def __enter__(self):
+        return self
+
+    __exit__ = lambda self, *a: None
+
+
+class Experts(torch.nn.Module):
+    def __init__(self, seed):
+        super().__init__()
+        g = torch.Generator().manual_seed(seed)
+        self.num_experts = _EXPERTS
+        self.up = torch.nn.Parameter(torch.randn(_EXPERTS, _FFN, _HIDDEN, generator = g), requires_grad = False)
+        self.down = torch.nn.Parameter(torch.randn(_EXPERTS, _HIDDEN, _FFN, generator = g).half(), requires_grad = False)
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        out = torch.zeros_like(hidden_states)
+        for t in range(len(hidden_states)):
+            for e, w in zip(top_k_index[t].tolist(), top_k_weights[t]):
+                out[t] += w * (self.down[e].float() @ (self.up[e] @ hidden_states[t]).tanh())
+        return out
+
+
+class Layer(torch.nn.Module):
+    def __init__(self, seed):
+        super().__init__()
+        self.norm = torch.nn.Parameter(torch.full((_HIDDEN,), 1.0 + seed), requires_grad = False)
+        self.gate = torch.nn.Linear(_HIDDEN, _EXPERTS, bias = False).requires_grad_(False)
+        with torch.no_grad():
+            self.gate.weight.copy_(torch.randn(_EXPERTS, _HIDDEN, generator = torch.Generator().manual_seed(100 + seed)))
+        self.experts = Experts(seed)
+
+    def forward(self, x):
+        w, i = torch.topk(self.gate(x).softmax(-1), 2, dim = -1)
+        return x + self.experts(x * self.norm, i, w)
+
+
+@pytest.fixture
+def card(monkeypatch):
+    empty, to = torch.empty, torch.Tensor.to
+
+    def emulated(*args, **kwargs):
+        if torch.device(kwargs.get("device") or "cpu").type == "cuda":
+            kwargs["device"] = "cpu"
+        kwargs.pop("pin_memory", None)
+        return empty(*args, **kwargs)
+
+    def stay(self, *args, **kwargs):
+        if args and isinstance(args[0], torch.device):
+            args = args[1:]
+            return self.clone() if not args and kwargs.pop("copy", False) else (to(self, *args) if args else self)
+        return to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", emulated)
+    monkeypatch.setattr(torch.Tensor, "to", stay)
+    for name in ("synchronize", "empty_cache", "current_stream", "stream"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a, **k: _Event())
+    monkeypatch.setattr(torch.cuda, "Event", lambda **k: _Event())
+    monkeypatch.setattr(oe, "_MIN_STACK_BYTES", 256)
+    monkeypatch.setattr(oe.OffloadedExperts, "_stage", lambda self, n: emulated(n, dtype = torch.uint8))
+
+
+def _swap(layers):
+    sw = mod.BlockSwap.__new__(mod.BlockSwap)
+    sw.depth, sw.free, sw.handles = 1, {}, []
+    sw.streams = {_CARD: _Event()}
+    sw.blocks, sw.indices = [], list(range(len(layers)))
+    sw.pos = {i: i for i in sw.indices}
+    for layer in layers:
+        b = mod._Block(layer, sw.streams, _CARD)
+        b.pack({_CARD: torch.empty(b.nbytes(), dtype = torch.uint8)})
+        b.evict()
+        sw.blocks.append(b)
+    sw._harvest = sw._refill_pool = lambda: None
+    return sw
+
+
+def _run(sw, layers, x):
+    for i, layer in enumerate(layers):
+        sw._enter(i, (x,), {})
+        x = sw._leave(i, layer, layer(x))
+    return x
+
+
+def _room(sw, slots):
+    stacks = [oe.expert_stacks(b) for b in sw.blocks]
+    nbytes = lambda b, k: oe._spec(b, k)[2]
+    taken = [[k for ks in s.values() for k in ks] for s in stacks]
+    rest = sum(nbytes(b, k) + 512 for b, t in zip(sw.blocks, taken) for k in range(len(b.params)) if k not in t)
+    whole = max(sum(-(-nbytes(b, k) // 256) * 256 for k in t) for b, t in zip(sw.blocks, taken))
+    return rest + 2 * whole + slots * sum(nbytes(b, k) for b, t in zip(sw.blocks, taken) for k in t) // _EXPERTS
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+@pytest.mark.parametrize("slots", [0, 1, 3, _EXPERTS])
+@pytest.mark.parametrize("prompt", [4, 40])
+def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pinned):
+    layers = [Layer(s) for s in range(3)]
+    # 40 tokens take whole stacks, 4 the routed experts.
+    xs = [torch.randn(4 if s % 4 else prompt, _HIDDEN, generator = torch.Generator().manual_seed(s)) for s in range(8)]
+    with torch.no_grad():
+        want = []
+        for x in xs:
+            for layer in layers:
+                x = layer(x)
+            want.append(x)
+        sw = _swap(layers)
+        with patch.object(torch.Tensor, "is_pinned", lambda self: pinned):
+            assert sw.lift_experts({_CARD: _room(sw, slots)}) == 3
+        ex = sw._experts
+        for x, y in zip(xs, want):
+            assert torch.equal(_run(sw, layers, x), y)
+        for (e,) in ex.layers:
+            kept = [int(s) for s in e.owner if s >= 0]
+            assert len(kept) == len(set(kept)) and all(e.slot[x] == s for s, x in enumerate(e.owner) if x >= 0)
+            assert sum(e.slot >= 0) == len(kept)
+        report = ex.report()
+        # The first layer of the first forward does not know yet how many experts a token takes.
+        whole = 5 if prompt == 40 else 0
+        assert report["slots"] == slots and (report["hits"] > 0) == (slots > 0) and (report["whole"], report["forwards"]) == (whole, 24 - whole)
+        if slots == _EXPERTS and not whole:
+            # Nothing is read twice, but for the first forward: it runs before the cache is there (4 tokens, 2 each).
+            assert report["misses"] <= sum(int((e.owner >= 0).sum()) for (e,) in ex.layers) + 3 * 8
+        # A long prompt gets the cache's memory, a short one keeps the cache.
+        ex.prepare(4)
+        assert ex.cached and ex.slots[_CARD] == slots
+        ex.prepare(40)
+        assert not ex.cached and not any(e.cache or len(e.owner) or (e.slot >= 0).any() for (e,) in ex.layers)
+        for x, y in zip(xs, want):
+            assert torch.equal(_run(sw, layers, x), y)
+        assert sw.unlift() == 3 and sw._experts is None
+        assert not any(l.experts._forward_pre_hooks for l in layers)
+        assert not any(hasattr(p, "_unsloth_routed_rows_only") for l in layers for p in l.parameters())
+        assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
+
+
+def test_no_room_or_no_stacks_keeps_whole_layers(card):
+    layers = [Layer(0), Layer(1)]
+    sw = _swap(layers)
+    assert sw.lift_experts({_CARD: _room(sw, 0) - 1}) == 0
+    assert sw._experts is None and not any(b.resident for b in sw.blocks)
+    with patch.object(oe, "_ID_ARGS", ("other",)):
+        assert sw.lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_a_forward_that_skips_the_experts_module_is_refused(card):
+    layers = [Layer(0)]
+    sw = _swap(layers)
+    sw.lift_experts({_CARD: 1 << 30})
+    with torch.no_grad():
+        sw._enter(0, (torch.ones(1, _HIDDEN),), {})
+        with pytest.raises(RuntimeError, match = "UNSLOTH_DECODE_EXPERT_CACHE") as error:
+            sw._leave(0, layers[0], torch.ones(1, _HIDDEN))
+    assert error.value._unsloth_needs_whole_layers
+    sw.unlift()
+    assert sw.lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_a_decode_loop_of_its_own_gets_whole_layers(card):
+    layers = [Layer(0), Layer(1)]
+    sw = _swap(layers)
+    sw.lift_experts({_CARD: 1 << 30})
+    fetched = []
+    sw._fetch = lambda b, steal = False: fetched.append(b)
+    for b in sw.blocks:
+        b.streams = {}
+    with patch.object(mod._Block, "wait"):
+        sw.enter(0)
+    assert sw._experts is None and fetched == sw.blocks
+    assert sw.lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_a_forward_with_gradients_takes_whole_layers_again(card):
+    layers = [Layer(0)]
+    sw = _swap(layers)
+    sw.lift_experts({_CARD: 1 << 30})
+    fetched = []
+    sw._fetch = lambda b, steal = False: fetched.append(b)
+    try:
+        sw._enter(0, (torch.ones(1, _HIDDEN),), {})
+    except Exception:
+        pass   # the emulated card has no slot pool
+    assert sw._experts is None and fetched == [sw.blocks[0]]
+
+
+def test_a_stack_asked_for_by_an_interrupted_prompt_is_read_again(card):
+    layers = [Layer(s) for s in range(4)]
+    sw = _swap(layers)
+    sw.lift_experts({_CARD: _room(sw, 0)})
+    long, short = torch.ones(40, _HIDDEN).cumsum(0) / 40, torch.ones(2, _HIDDEN)
+    with torch.no_grad():
+        want = _run(sw, layers, long)
+        sw._enter(0, (long,), {})   # asks for layer 1's stack, then stops
+        _run(sw, layers, short)
+        sw._enter(0, (long,), {})
+        for row in _run(sw, layers, long), _run(sw, layers, long):
+            assert torch.equal(row, want)
+
+
+def test_an_interrupted_prompts_copy_is_waited_for(card, monkeypatch):
+    layers = [Layer(s) for s in range(3)]
+    sw = _swap(layers)
+    sw.lift_experts({_CARD: _room(sw, 0)})
+    with torch.no_grad():
+        _run(sw, layers, torch.ones(2, _HIDDEN))
+        sw._enter(0, (torch.ones(40, _HIDDEN),), {})
+        asked = [e.whole for (e,) in sw._experts.layers if e.whole is not None]
+        waited = []
+        monkeypatch.setattr(_Event, "wait_event", lambda self, other: waited.append(other))
+        sw._enter(0, (torch.ones(2, _HIDDEN),), {})
+    assert len(asked) == 2 and waited == asked
+    assert all(e.whole is None for (e,) in sw._experts.layers)
+
+
+def test_reusing_the_staging_buffer_waits_for_every_card(monkeypatch):
+    done = []
+
+    class Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def synchronize(self):
+            done.append(self.name)
+
+    ex = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    cards = [torch.device("cuda", i) for i in range(2)]
+    ex.streams = {d: Stream(("copy", d)) for d in cards}
+    ex.staging, ex.staged = (None, torch.zeros(1 << 16, dtype = torch.uint8)), 1 << 16
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d: Stream(("run", d)))
+    assert ex._stage(100).numel() == 100
+    assert set(done) == {(kind, d) for kind in ("copy", "run") for d in cards}
+
+
+class Dense(torch.nn.Module):
+    def __init__(self, seed):
+        super().__init__()
+        self.up = torch.nn.Linear(_HIDDEN, _HIDDEN).requires_grad_(False)
+        with torch.no_grad():
+            self.up.weight.copy_(torch.randn(_HIDDEN, _HIDDEN, generator = torch.Generator().manual_seed(seed)))
+
+    def forward(self, x):
+        return x + self.up(x).tanh()
+
+
+def test_a_card_with_only_dense_layers_gets_no_cache(card):
+    other = torch.device("cuda:1")
+    layers = [Dense(0), Layer(1)]
+    sw = _swap(layers)
+    sw.blocks[0].home, sw.blocks[0].streams = other, {other: _Event()}
+    with torch.no_grad():
+        stacks = [oe.expert_stacks(b) for b in sw.blocks]
+        ex = oe.OffloadedExperts(sw.blocks, {_CARD: 1 << 20, other: 1 << 20}, stacks)
+        ex.make_cache()
+    assert ex.slots[other] == 0 and ex.slots[_CARD] > 0
+    ex.close()
+
+
+def test_reader_threads_can_write_the_staging_buffer_of_an_inference_mode_generate(monkeypatch):
+    ex = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    ex.streams, ex.staging, ex.staged, ex.readers = {}, None, 0, None
+    aligned = oe._disk()._aligned_empty
+    monkeypatch.setattr(oe._disk(), "_aligned_empty", lambda n, pin: aligned(n, False))
+    with torch.inference_mode():
+        buf = ex._stage(64)
+        ex._pool().submit(buf.zero_).result()
+    ex.readers.shutdown()
+    assert not buf.any()
+
+
+@pytest.mark.parametrize("dense", [(0,), (1, 2), (0, 2, 4)])
+def test_layers_without_experts_move_whole(card, dense):
+    layers = [Dense(s) if s in dense else Layer(s) for s in range(5)]
+    xs = [torch.randn(n, _HIDDEN, generator = torch.Generator().manual_seed(n)) for n in (40, 3, 41, 2)]
+    with torch.no_grad():
+        want = []
+        for x in xs:
+            for layer in layers:
+                x = layer(x)
+            want.append(x)
+        sw = _swap(layers)
+        assert sw.lift_experts({_CARD: 1 << 20}) == 5
+        for x, y in zip(xs, want):
+            assert torch.equal(_run(sw, layers, x), y)
+        assert sw._experts.report()["whole"] > 0 and sw.unlift() == 5
+
+
+def test_only_dense_layers_keep_streaming(card):
+    assert _swap([Dense(0), Dense(1)]).lift_experts({_CARD: 1 << 30}) == 0

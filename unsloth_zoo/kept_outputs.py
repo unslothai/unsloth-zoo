@@ -40,7 +40,8 @@ LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
 _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
 _VRAM_MARGIN = 256 << 20
-_TIMED_STEPS = 2
+_TIMED_STEPS, _NOISY_STEPS = 3, 8        # noisy: the first differ by more than _QUIET
+_QUIET = 0.05
 
 
 @functools.lru_cache(maxsize = None)
@@ -52,6 +53,27 @@ def measured_platform():
         return False
     from .rocm_build import is_rocm_torch
     return not is_rocm_torch(torch) and torch.cuda.device_count() == 1
+
+
+def _trimmed(seconds):
+    """Without the slowest quarter: pauses of the system."""
+    return sorted(seconds)[:len(seconds) - len(seconds) // 4]
+
+
+def _enough(seconds):
+    if len(seconds) < _TIMED_STEPS:
+        return False
+    return max(seconds) <= (1 + _QUIET) * min(seconds) or len(seconds) >= _NOISY_STEPS
+
+
+def _gain(before, after):
+    """(share of a step saved, how much of that chance alone can explain)."""
+    before, after = _trimmed(before), _trimmed(after)
+    means, share = [], 0.0
+    for seconds in (before, after):
+        means.append(sum(seconds) / len(seconds))
+        share += sum((s / means[-1] - 1) ** 2 for s in seconds) / (len(seconds) - 1) / len(seconds)
+    return 1 - means[1] / means[0], 2.5 * share ** 0.5
 
 
 def _setting():
@@ -227,7 +249,7 @@ class _State:
     def __init__(self):
         self.phase, self.steps, self.last = "off", 0, None
         self.plain_s, self.kept_s = [], []
-        self.allowed, self.best = _KINDS, None   # best: (seconds per token, kinds) of the sets timed so far
+        self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
         self.want, self.limit, self.used = {}, {}, collections.Counter()
         self.layer = collections.Counter()   # most bytes of each kind in one layer
         self.kinds = None                # those the card has room for, once sized
@@ -291,7 +313,7 @@ class _State:
         elif self.phase == "plain":
             if seconds is not None:
                 self.plain_s.append(seconds)
-            if len(self.plain_s) >= _TIMED_STEPS:
+            if _enough(self.plain_s):
                 self.phase = "fill"
             elif self.steps > 12:
                 self.phase = "off"   # no token counts to time steps by
@@ -300,24 +322,29 @@ class _State:
         elif self.phase == "kept":
             if seconds is not None and self.limit:
                 self.kept_s.append(seconds)
-            if len(self.kept_s) >= _TIMED_STEPS:
-                self._timed(min(self.plain_s), min(self.kept_s))
+            if _enough(self.kept_s):
+                self._timed()
         if self.kinds == () and self.phase != "off":
             self.phase = "off"
             _free_pool()
 
-    def _timed(self, before, after):
-        if self.best is None or after < 0.995 * self.best[0]:
-            self.best, self.kept_s = (after, self.kinds), []
+    def _timed(self):
+        better = self.best is None
+        if not better:
+            gain, chance = _gain(self.best[0], self.kept_s)
+            better = gain > max(0.005, chance)
+        if better:
+            self.best, self.kept_s = (self.kept_s, self.kinds), []
             if len(self.kinds) > 1:
                 self.kinds = self.kinds[:-1]
                 self.phase = "fill"
                 return
-        after, self.kinds = self.best
+        seconds, self.kinds = self.best
         self.allowed = self.kinds
-        KEPT_OUTPUT_STATS["ns_per_token_before"] = round(before * 1e9)
-        KEPT_OUTPUT_STATS["ns_per_token_kept"] = round(after * 1e9)
-        self.phase = "on" if after < 0.99 * before else "off"
+        KEPT_OUTPUT_STATS["ns_per_token_before"] = round(min(self.plain_s) * 1e9)
+        KEPT_OUTPUT_STATS["ns_per_token_kept"] = round(min(seconds) * 1e9)
+        gain, chance = _gain(self.plain_s, seconds)
+        self.phase = "on" if gain > max(0.01, chance) else "off"
         if self.phase == "off":
             _free_pool()
 
