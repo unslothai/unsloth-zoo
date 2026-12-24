@@ -147,6 +147,7 @@ def test_dense_qwen4_padded_rows_match_stock(patched, monkeypatch):
 def compiled_owner(patched, monkeypatch):
     """Fake unsloth_compiled_module_qwen4; the compile decorator records and counts instead of compiling."""
     import unsloth_zoo.temporary_patches.utils as zoo_utils
+    monkeypatch.delenv("UNSLOTH_COMPILE_DISABLE", raising = False)  # Core CI sets it
     wrapped, calls = [], [0]
 
     def fake_compile(fullgraph = False, **kwargs):

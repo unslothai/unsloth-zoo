@@ -3353,10 +3353,11 @@ def _dequantize_compressed_linears(model):
     """Decode the FP8 / NVFP4 layers of a compressed-tensors model to its own dtype and make it a plain model.
     compressed-tensors itself decodes them in the first forward, so this takes no more memory. PEFT, full finetuning and
     merged saves need plain weights. False, and nothing changed, for another method or format."""
-    from unsloth_zoo.saving_utils import _FP8_WEIGHT_DTYPES, _fp8_block_size_of, _fp8_dequantize_weight, _nvfp4_dequantize
-
     if not _is_compressed_tensors(model):
         return False
+    # Only now: saving_utils loads the GPU patch modules, which a dense CPU load must not.
+    from unsloth_zoo.saving_utils import _FP8_WEIGHT_DTYPES, _fp8_block_size_of, _fp8_dequantize_weight, _nvfp4_dequantize
+
     layers = [(name, module) for name, module in model.named_modules()
               if getattr(module, "weight_scale", None) is not None]
     for _, module in layers:
