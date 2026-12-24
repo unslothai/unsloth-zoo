@@ -44,10 +44,10 @@ def _documents(seed = 1):
     return [torch.randint(5, 150, (n,), generator = generator) for n in LENGTHS]
 
 
-def _packed(model, documents, lengths = LENGTHS):
+def _packed(model, documents, lengths = LENGTHS, **kwargs):
     return model(
         input_ids = torch.cat(documents)[None], position_ids = torch.cat([torch.arange(len(d)) for d in documents])[None],
-        packed_seq_lengths = torch.tensor(lengths, dtype = torch.int32), use_cache = False,
+        packed_seq_lengths = torch.tensor(lengths, dtype = torch.int32), use_cache = False, **kwargs,
     ).logits[0]
 
 
@@ -105,11 +105,20 @@ def test_a_padded_tail_is_its_own_document(model):
     packed = _packed(model, documents)
     padded = _packed(model, documents + [torch.zeros(7, dtype = torch.long)])
     torch.testing.assert_close(padded[:sum(LENGTHS)], packed, atol = 1e-5, rtol = 1e-5)
+    mask = (torch.arange(sum(LENGTHS) + 7) < sum(LENGTHS)).long()[None]
+    masked = _packed(model, documents + [torch.zeros(7, dtype = torch.long)], attention_mask = mask)
+    assert torch.equal(masked[:sum(LENGTHS)], padded[:sum(LENGTHS)])
 
 
 def test_lengths_that_do_not_fit_are_refused(model):
     with pytest.raises(ValueError, match = "do not fit"):
         _packed(model, _documents(), (90, 90))
+
+
+def test_empty_documents_are_dropped_from_lengths_read_earlier():
+    lengths = torch.tensor([3, 0, 2])
+    lengths._unsloth_lengths_tuple = (3, 0, 2)
+    assert sdpa_gqa._packed_lengths(lengths) == (3, 2)
 
 
 def test_similar_documents_share_a_batch():

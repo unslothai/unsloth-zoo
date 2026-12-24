@@ -127,12 +127,12 @@ def _packed_lengths(packed_seq_lengths):
     cached = getattr(packed_seq_lengths, "_unsloth_lengths_tuple", None)
     if cached is None:
         cached = packed_seq_lengths.reshape(-1).tolist() if torch.is_tensor(packed_seq_lengths) else packed_seq_lengths
-        cached = tuple(int(x) for x in cached if int(x) > 0)
+        cached = tuple(int(x) for x in cached)
         try:
             packed_seq_lengths._unsloth_lengths_tuple = cached
         except Exception:
             pass
-    return cached
+    return tuple(x for x in cached if x > 0)
 
 
 @functools.lru_cache(maxsize = 4)
@@ -178,6 +178,8 @@ def make_packed_sdpa(sdpa, window_mask, padding_mask):
     @torch.compiler.disable(recursive = True)
     def packed_sdpa(query, key, value, mask, packed_seq_lengths, sliding_window, dropout_p, scale, groups):
         lengths, total = _packed_lengths(packed_seq_lengths), query.shape[2]
+        if mask is not None and mask.shape == (1, total) and key.shape[2] == total and bool(mask[0, :sum(lengths)].all()):
+            mask = None  # a 2D mask that hides only the padded tail
         if mask is not None and not (key.shape[2] == total and _mask_is_block_causal(mask, lengths, sliding_window)):
             if mask.dim() == 2: mask = padding_mask(mask, query, key, sliding_window)
             if mask.dtype != torch.bool: mask = mask.to(query.dtype)
