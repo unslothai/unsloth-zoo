@@ -2941,11 +2941,26 @@ def test_evaluation_accepts_a_wrapped_model_output(objective):
 def kto_plan(dataset, **kwargs):
     from unsloth_zoo.mlx.preference import create_kto_batch_plan
     options = dict(
-        batch_size=3, kl_batch_size=3, num_epochs=1, grad_accum=1,
+        batch_size=3, kl_batch_size=3, num_epochs=1, grad_accum=1, dataset_order="sequential",
         length_policy=policy("kto", max_prompt_length=32),
     )
     options.update(kwargs)
     return create_kto_batch_plan(dataset, Tokenizer(), **options)
+
+
+def test_kto_pairs_are_mixed_once_as_trl_does():
+    """Pairs unpair into good answers, then bad ones; a run in that order learns every answer, then unlearns every answer."""
+    datasets = pytest.importorskip("datasets")
+    pairs = [{"prompt": f"p{i}", "chosen": f"c{i}", "rejected": f"r{i}"} for i in range(40)]
+    in_order = kto_plan(pairs).rows
+    assert [row.label for row in in_order] == [True] * 40 + [False] * 40
+    shuffled = datasets.Dataset.from_dict({"row": range(80)}).shuffle(seed=3)["row"]
+    plan = kto_plan(pairs, dataset_order="default", seed=3, num_epochs=2)
+    assert [row.sequence for row in plan.rows] == [in_order[index].sequence for index in shuffled]
+    # KL partners come from the mixed batch, and every epoch reads the same batches.
+    answers = [row.completion_ids for row in plan.rows]
+    assert [row.kl_completion_ids for row in plan.rows[:3]] == [answers[2], answers[0], answers[1]]
+    assert plan.schedule[:27] == plan.schedule[27:] == tuple(tuple(range(80))[i:i + 3] for i in range(0, 80, 3))
 
 
 def test_kto_unpairs_in_trl_blocks_and_pairs_kl_within_each_chunk(monkeypatch):
@@ -3262,7 +3277,7 @@ def test_the_kto_trainer_trains_and_evaluates_against_its_reference(
     _run_generation_trainer(trainer, monkeypatch, calls)
     # The training plan takes the run's order; evaluation keeps dataset order.
     order = ("torch_randperm" if precompute else "default", False, trainer.args.seed)
-    assert [tuple(map(p.get, ("dataset_order", "preserve_dataset_order", "seed"))) for p, _ in plans] == [order, (None,) * 3]
+    assert [tuple(map(p.get, ("dataset_order", "preserve_dataset_order", "seed"))) for p, _ in plans] == [order, (None, True, None)]
     (objective, reference), = built
     assert reference is not None and (objective.loss_types, objective.desirable_weight,
                                       objective.undesirable_weight) == ((loss_type,), 1.25, 2.0)
@@ -3738,7 +3753,7 @@ def test_a_vision_kto_plan_follows_trls_vision_collator():
 
     def plan(dataset, max_length=len(prompt) + 3, **options):
         return create_kto_batch_plan(
-            dataset, None, batch_size=3, kl_batch_size=2, num_epochs=1, grad_accum=1,
+            dataset, None, batch_size=3, kl_batch_size=2, num_epochs=1, grad_accum=1, dataset_order="sequential",
             length_policy=policy("kto", max_length=max_length, max_prompt_length=4, max_seq_length=max_length + 2),
             processor=VisionProcessor(), model_config={}, **options)
 

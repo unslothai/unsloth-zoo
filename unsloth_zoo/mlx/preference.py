@@ -1931,9 +1931,9 @@ def create_kto_batch_plan(
     image_size=None,
     images_from=None,
 ):
-    """KTO plan over TRL's unpaired rows in dataset order; torch_randperm reorders whole batches keeping KL pairs
-    together; KL pairs stay in kl_batch_size chunks; a processor uses TRL's vision collator only if the first row has
-    images; prompt_sink gets each undesirable row's rendered prompt."""
+    """KTO plan over TRL's unpaired rows, mixed once with seed unless dataset_order is sequential; torch_randperm also
+    reorders whole batches keeping KL pairs together; KL pairs stay in kl_batch_size chunks; a processor uses TRL's vision
+    collator only if the first row has images; prompt_sink gets each undesirable row's rendered prompt."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
         image_reader = _dataset_image_reader(
@@ -2012,12 +2012,17 @@ def create_kto_batch_plan(
     order_mode = "sequential" if preserve_dataset_order else dataset_order
     if order_mode not in ("default", "sequential", "torch_randperm"):
         raise ValueError(f"Unsloth MLX KTO: unsupported dataset_order {order_mode!r}.")
+    order = list(range(len(tokenized)))
+    if order_mode != "sequential":
+        # Pairs arrive as up to 1000 good answers, then their bad ones. Trained in that order, a run learns every answer, then
+        # unlearns every answer. Mix the rows once before cutting KL pairs, as TRL 1.20 does: this is datasets' shuffle(seed).
+        order = np.random.default_rng(_normalize_seed(seed)).permutation(len(order)).tolist()
     # TRL's vision collator rolls completions within the batch it collates.
     kl_size = batch_size if vision else kl_batch_size
     row_type = TokenizedKTORow if processor is None else VisionKTORow
     rows = []
-    for start in range(0, len(tokenized), kl_size):
-        chunk = tokenized[start:start + kl_size]
+    for start in range(0, len(order), kl_size):
+        chunk = [tokenized[index] for index in order[start:start + kl_size]]
         for offset, (prompt, answer, _, label, fields) in enumerate(chunk):
             kl_prompt = kl_answer = ()
             if with_kl and vision:
@@ -2034,7 +2039,7 @@ def create_kto_batch_plan(
                 except ValueError as exc:
                     raise ValueError(
                         f"Unsloth MLX KTO: the KL pair of unpaired row "
-                        f"{start + offset} could not be formed. {exc}"
+                        f"{order[start + offset]} could not be formed. {exc}"
                     ) from exc
             rows.append(row_type(prompt, answer, label, kl_prompt, kl_answer, **fields))
     batches = [
