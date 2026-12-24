@@ -50,7 +50,7 @@ from unsloth_zoo.quantization_skip_names import (
 )
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
-    patch_cpu_router_aux_ga,
+    patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
     store_frozen_linears_in_bf16,
 )
 
@@ -1624,6 +1624,7 @@ class FastCPUModel:
 
         # As on GPU: a name in the skip list ("router") also keeps what is below that module in 16-bit.
         patch_should_convert_module()
+        patch_weight_converter_kwargs()
         quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         head_config_built = False
