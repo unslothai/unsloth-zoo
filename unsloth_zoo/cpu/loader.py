@@ -51,7 +51,7 @@ from unsloth_zoo.quantization_skip_names import (
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
-    bf16_tables_wanted, keep_tables_in_bf16, store_frozen_linears_in_bf16, widen_trainable_tables,
+    bf16_tables_wanted, keep_tables_in_bf16, map_tables_from_cache, store_frozen_linears_in_bf16, widen_trainable_tables,
 )
 
 _DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -1337,6 +1337,22 @@ def _has_per_layer_table(model_name, config = None, **kwargs):
         return False
 
 
+def _map_cached_tables(model, model_name, revision, cache_dir = None, **_):
+    """map_tables_from_cache for a Hub model. Not for a local folder: Windows cannot replace or delete a mapped file, and
+    a merged model may be saved over it."""
+    if os.path.isdir(model_name):
+        return 0
+    from huggingface_hub import try_to_load_from_cache
+
+    def resolve(filename):
+        path = try_to_load_from_cache(model_name, filename, cache_dir = cache_dir, revision = revision)
+        return path if isinstance(path, str) else None
+    try:
+        return map_tables_from_cache(model, resolve)
+    except Exception:
+        return 0
+
+
 def _refine_rounded_buffers(model):
     """fp32 values of the buffers a model computes at init and a bf16 load rounded (Gemma's embedding scale, position
     tables), so that widening the model gives what an fp32 load gives. A value that does not round to the loaded one
@@ -1877,6 +1893,8 @@ class FastCPUModel:
             # Generation upcasts them back to fp32 unless UNSLOTH_CPU_FROZEN_BF16=1 forced the storage: the per-call
             # upcast costs decode speed (about 3x per projection at one token), training pays nothing for it.
             model._unsloth_cpu_frozen_bf16 = "forced" if frozen_env in ("1", "true", "yes", "on") else "training"
+        if sys.platform == "win32":
+            _map_cached_tables(model, model_name, revision, **hub_kwargs)
         patch_causal_conv1d_fallback(model)
         # Also for a checkpoint that ships its own 4-bit quantization_config.
         _disable_bnb_cpu_weight_packing(model)

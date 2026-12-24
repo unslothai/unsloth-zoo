@@ -132,3 +132,41 @@ def test_buffers_rounded_by_a_bf16_load_are_refined():
     assert torch.equal(net.positions.freqs, torch.tensor([1.0, 0.1]))
     assert torch.equal(net.table.scale, torch.tensor(12 ** 0.5))
     assert net.other.freqs.dtype == torch.bfloat16 and float(net.other.freqs) == 5.0
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
+    """What Windows does (transformers reads the file into private memory there)."""
+    import json
+    from safetensors.torch import save_file
+    ops.keep_tables_in_bf16(model)
+    state = {f"model.{k}": v.detach().clone() for k, v in model.state_dict().items() if k != "lm_head.weight"}
+    if sharded:
+        save_file({k: v for k, v in state.items() if "table" in k}, tmp_path / "model-00002-of-00002.safetensors")
+        save_file({k: v for k, v in state.items() if "table" not in k}, tmp_path / "model-00001-of-00002.safetensors")
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+            k: f"model-0000{1 + ('table' in k)}-of-00002.safetensors" for k in state}}))
+    else:
+        save_file(state, tmp_path / "model.safetensors")
+
+    def resolve(name):
+        return str(tmp_path / name) if (tmp_path / name).exists() else None
+    ids = torch.tensor([[3, 49, 3], [7, 0, 48]])
+    want, before = model.table(ids), model.table.weight.data_ptr()
+    parameter = model.table.weight
+    assert ops.map_tables_from_cache(model, resolve) == 1
+    assert model.table.weight is parameter and parameter.data_ptr() != before
+    assert torch.equal(model.table(ids), want) and torch.equal(parameter, state["model.table.weight"])
+    # Another table in the file (a fine-tune loaded over it, a local edit) is left alone.
+    model.table.weight = torch.nn.Parameter(parameter.detach() + 1, requires_grad = False)
+    assert ops.map_tables_from_cache(model, resolve) == 0 and ops.map_tables_from_cache(model, lambda name: None) == 0
+    del model.table, parameter  # nothing keeps the file mapped (Windows could not delete it)
+
+
+def test_only_hub_models_are_mapped(monkeypatch, tmp_path):
+    import huggingface_hub
+    asked = []
+    monkeypatch.setattr(loader, "map_tables_from_cache", lambda model, resolve: asked.append(resolve("x")) or 1)
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda repo, name, **kwargs: (repo, name))
+    assert loader._map_cached_tables(None, str(tmp_path), None) == 0 and asked == []
+    assert loader._map_cached_tables(None, "org/model", None, token = 1) == 1 and asked == [None]

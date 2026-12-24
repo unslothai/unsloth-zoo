@@ -1638,6 +1638,62 @@ def bf16_tables_wanted():
     return os.environ.get("UNSLOTH_CPU_BF16_TABLES", "").strip().lower() not in ("0", "false", "no", "off")
 
 
+def map_tables_from_cache(model, resolve):
+    """Windows: transformers reads checkpoints into private memory there, so a kept table takes RAM (4.4 GB for Gemma 4
+    E2B) that nothing can take back. This maps it read-only from the cached checkpoint instead, as every other system
+    loads it: the rows a batch reads come from the file cache, and the rest counts as free. `resolve(filename)` gives the
+    path of a cached checkpoint file or None. Returns how many tables were mapped."""
+    import json
+    import mmap
+    import struct
+    import warnings
+    tables = {name: module for name, module in model.named_modules()
+              if getattr(module, "_unsloth_bf16_table", False) and module.weight.dtype == torch.bfloat16
+              and not module.weight.requires_grad}
+    if not tables:
+        return 0
+    index = resolve("model.safetensors.index.json")
+    if index is not None:
+        with open(index, encoding = "utf-8") as f:
+            files = {key: resolve(name) for key, name in json.load(f)["weight_map"].items()}
+    else:
+        files = None
+    headers, mapped = {}, 0
+
+    def header(path):
+        if path not in headers:
+            with open(path, "rb") as f:
+                size = struct.unpack("<Q", f.read(8))[0]
+                headers[path] = (8 + size, json.loads(f.read(size)))
+        return headers[path]
+    single = resolve("model.safetensors") if files is None else None
+    if files is None:
+        files = {} if single is None else {key: single for key in header(single)[1] if key != "__metadata__"}
+    for name, module in tables.items():
+        leaf = name.rsplit(".", 1)[-1] + ".weight"
+        keys = [key for key in files if key == leaf or key.endswith("." + leaf)]
+        if len(keys) != 1 or files[keys[0]] is None:
+            continue
+        path, weight = files[keys[0]], module.weight
+        start, entries = header(path)
+        entry = entries[keys[0]]
+        if entry["dtype"] != "BF16" or list(entry["shape"]) != list(weight.shape):
+            continue
+        begin = start + entry["data_offsets"][0]
+        base = begin // mmap.ALLOCATIONGRANULARITY * mmap.ALLOCATIONGRANULARITY
+        with open(path, "rb") as f:
+            view = mmap.mmap(f.fileno(), begin - base + 2 * weight.numel(), access = mmap.ACCESS_READ, offset = base)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)  # not writable: the table is frozen
+            table = torch.frombuffer(view, dtype = torch.bfloat16, count = weight.numel(), offset = begin - base)
+        table = table.view(weight.shape)
+        rows = torch.linspace(0, weight.shape[0] - 1, 64).long()
+        if torch.equal(table[rows].view(torch.int16), weight.detach()[rows].view(torch.int16)):
+            weight.data = table
+            mapped += 1
+    return mapped
+
+
 def widen_trainable_tables(model):
     """A copy of a bf16 table that trains (modules_to_save = ["embed_tokens"]) is fp32, as without the bf16 storage."""
     widened = 0
