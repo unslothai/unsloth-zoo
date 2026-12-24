@@ -38,7 +38,8 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import (
-    available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
+    available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
+    patch_bnb_cpu_dequant_4bit,
 )
 from .dense_decode import dense_decode
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
@@ -1489,6 +1490,8 @@ class FastCPUModel:
         # "auto" keeps the checkpoint's own dtype (fp16 checkpoints still move off fp16 after loading).
         asked_auto = isinstance(dtype, str) and dtype.strip().lower() == "auto"
         auto_dtype = asked_auto and not master_fp32
+        if auto_dtype and cpu_bf16_crashes():
+            auto_dtype, dtype = False, None
         # Unsloth's own float32 marker compares the name case-sensitively, so a "Float32" request is marked here.
         user_float32 = not asked_auto and _parse_dtype(dtype) is torch.float32
         # Forced float32 master weights load as float32 straight from the checkpoint, whatever dtype was asked for.
@@ -1555,7 +1558,11 @@ class FastCPUModel:
             # Emulated bf16 matmuls ran a LoRA step ~40x slower than float32 (SmolLM2-135M, AVX2 EPYC 7B12). Full
             # finetuning stays bf16: float32 would double its weights and AdamW states. 4-bit weights stay packed either
             # way (only the embeddings, norms and head widen), so they need no fit check.
-            if use_4bit and cpu_bnb_4bit_supported() or not full_finetuning and _fp32_model_fits(
+            if cpu_bf16_crashes():
+                dtype, requested_dtype = torch.float32, torch.bfloat16
+                _print("bfloat16 matmuls crash Python on this computer (illegal instruction), so the model loads in "
+                       "float32; merged saves stay bfloat16.")
+            elif use_4bit and cpu_bnb_4bit_supported() or not full_finetuning and _fp32_model_fits(
                     model_name, token, revision, trust_remote_code, kwargs.get("resize_model_vocab"),
                     **{k: v for k, v in kwargs.items() if k not in ("resize_model_vocab", "on_model_resolved")}):
                 dtype, requested_dtype = torch.float32, torch.bfloat16
