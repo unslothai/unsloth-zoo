@@ -6860,8 +6860,11 @@ class MLXTrainer:
         _num_layers = len(_get_transformer_layers(model) or ())
         _keep_layers = None
         if _num_layers and distributed_world_size <= 1 and gradient_checkpointing_applied(model):
-            _keep_layers = KeepLayers(_num_layers, keep_layers_setting(), memory_budget(
-                1e9 * getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)), _attention_heads(model), layer_sizes(getattr(model, "_config", None)))
+            _limit_gb = getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)
+            _keep_layers = KeepLayers(
+                _num_layers, keep_layers_setting(), memory_budget(1e9 * _limit_gb), _attention_heads(model),
+                layer_sizes(getattr(model, "_config", None)),
+            )
             if _keep_layers.fixed == 0:
                 _keep_layers = None
         self._keep_layers = _keep_layers
