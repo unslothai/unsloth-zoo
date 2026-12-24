@@ -179,6 +179,28 @@ def test_vision_layers_on_request(tmp_path):
     assert [n for n, p in model.named_parameters() if p.requires_grad and _in_tower(n)]
 
 
+@pytest.mark.parametrize("shared", [0, 1])
+def test_gemma4_vision_layers_off_keeps_lora_out_of_the_towers(shared):
+    # The towers wrap their Linears (`q_proj.linear`), and without shared KV layers the text config is a proxy.
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Gemma4Config"):
+        pytest.skip(reason = "this transformers has no gemma4")
+    text = dict(vocab_size = 256, hidden_size = 32, intermediate_size = 32, num_hidden_layers = 3, num_attention_heads = 2,
+                num_key_value_heads = 1, head_dim = 16, global_head_dim = 16, num_kv_shared_layers = shared,
+                layer_types = ["full_attention"] * 3, hidden_size_per_layer_input = 8, vocab_size_per_layer_input = 256)
+    vision = dict(hidden_size = 32, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2, head_dim = 16,
+                  num_key_value_heads = 2, use_clipped_linears = True)
+    config = transformers.Gemma4Config(text_config = text, vision_config = vision, audio_config = None)
+
+    def targets(**kwargs):
+        model = transformers.Gemma4ForConditionalGeneration._from_config(config, dtype = torch.float32)
+        return [n for n, m in _lora(model, **kwargs).named_modules() if len(getattr(m, "lora_A", ()))]
+
+    off = targets(finetune_vision_layers = False)
+    assert off and not [n for n in off if _in_tower(n)]
+    assert [n for n in targets(finetune_vision_layers = True) if _in_tower(n)]
+
+
 _LINEAR4BIT = """
 import sys, torch
 from unsloth_zoo.cpu.loader import FastCPUModel
