@@ -4291,6 +4291,21 @@ class _GenerationLora:
         """(first [M, in, r], second [M, r, out], scaling) of the M listed experts."""
         return _extract_lora_from_wrapper(self.wrapper, self.adapter_name, experts = experts)[:3]
 
+    def in_place(self, width_in, width_out):
+        """The whole LoRA as strided views of the stored factors, for kernels that read any strides: (first [E, in, r],
+        second [E, r, out], scaling, num_experts). None where the widths do not say which factor comes first."""
+        name, E = self.adapter_name, self.wrapper.num_experts
+        A, B = self.wrapper.lora_A[name].weight, self.wrapper.lora_B[name].weight
+        if width_in == width_out or {A.shape[1], B.shape[0]} != {width_in, width_out}:
+            return None
+        rows = A.view(E, -1, A.shape[1])                                        # [E, r, width]
+        if _resolve_moe_lora_b_layout(None) == LORA_B_LAYOUT_RANK_MAJOR:
+            columns = B.view(B.shape[0], -1, E).permute(2, 1, 0)
+        else:
+            columns = B.view(B.shape[0], E, -1).permute(1, 2, 0)
+        first, second = (rows, columns) if A.shape[1] == width_in else (columns, rows)
+        return first.transpose(1, 2), second, self.wrapper.scaling[name], E
+
     def add_rows(self, base, inputs, experts):
         """base [M, out] plus the LoRA's output for inputs [M, in], row m on expert experts[m], in the inputs' dtype."""
         name, wrapper = self.adapter_name, self.wrapper

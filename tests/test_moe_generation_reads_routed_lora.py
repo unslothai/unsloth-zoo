@@ -191,6 +191,30 @@ def test_the_kernels_read_the_stored_factors(monkeypatch, device, rank_major, re
     assert RL.routed_lora_add(*args) is None        # gradients recorded: not here
 
 
+@pytest.mark.parametrize("layout", ["rank_major", "grouped_by_expert"])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_the_routed_kernels_get_views_of_the_stored_factors(monkeypatch, layout, transposed):
+    from unsloth_zoo.temporary_patches import moe_routed
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", layout)
+    model = _peft_model(transposed)
+    seen = {}
+
+    def read(experts, *batch):
+        seen["views"] = moe_routed._stash_lora(experts, H, 2 * I)
+        return batch[0]
+
+    monkeypatch.setattr(Experts, "forward_impl", staticmethod(read))
+    with torch.no_grad():
+        model(*_batch(3))                   # the first call measures whether the forward applies a LoRA itself
+        model(*_batch(3))
+    stored = {p.untyped_storage().data_ptr() for n, p in model.named_parameters() if "lora_" in n}
+    wrappers = {m.parameter_name: m for m in model.modules() if isinstance(m, ParamWrapper)}
+    for name, (first, second, scaling, experts) in zip(("gate_up_proj", "down_proj"), seen["views"]):
+        whole = mu._extract_lora_from_wrapper(wrappers[name], "default")
+        assert torch.equal(first, whole[0]) and torch.equal(second, whole[1]) and (scaling, experts) == tuple(whole[2:])
+        assert {first.untyped_storage().data_ptr(), second.untyped_storage().data_ptr()} <= stored
+
+
 def _share_kept(fmt, compiled, bf16_base, device):
     """How much of a LoRA of 0.02% of the product is left in the bf16 output, seen along the exact delta."""
     from unsloth_zoo import packed_experts as pe
