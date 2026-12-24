@@ -1511,19 +1511,15 @@ def _merge_and_overwrite_lora(
             _ensure_shard_writable(filename_original)
             # Memory-map for in-place overwrite
             raw_pointer = open(filename_original, "r+b")
-            mm = mmap.mmap(raw_pointer.fileno(), length = 0, access = mmap.ACCESS_WRITE)
-
-            # Parse safetensors header
-            length_of_header = int.from_bytes(mm.read(8), "little")
-            header_metadata = json.loads(mm.read(length_of_header))
-            mm.seek(0)
+            mm = _InPlaceShard(raw_pointer.fileno(), length = 0, access = mmap.ACCESS_WRITE)
+            length_of_header, header_metadata = mm.length_of_header, mm.header_metadata
 
         # only LoRA / bias / vocab targets are read, one at a time, and merged on the GPU: pread where mmap -> GPU is slow
         with safe_open(
             filename_original if source_path is None else source_path, framework = "pt", device = "cpu",
             **pread_backend_kwargs(),
         ) as file:
-            if source_path is not None: file = _SinglePassShardReader(file, mm)
+            file = _MergedShardReader(file, mm)
             safetensor_keys = list(file.keys())
             safetensor_keys_seen.update(safetensor_keys)
             bias_overrides = _get_bias_overrides(biases, safetensor_keys, model_class_name)
@@ -10865,9 +10861,25 @@ class _SinglePassShardWriter:
 pass
 
 
-class _SinglePassShardReader:
-    """The source shard as the merge sees it: a tensor already merged reads back merged, as it does from a
-    copied shard, so a second LoRA on the same tensor adds to the first instead of replacing it."""
+class _InPlaceShard(mmap.mmap):
+    """A copied shard, overwritten in place through a memory map."""
+    def __init__(self, *args, **kwargs):
+        self.length_of_header = int.from_bytes(self[:8], "little")
+        self.header_metadata = json.loads(self[8 : 8 + self.length_of_header])
+        self._written = set()
+
+    def __setitem__(self, index, data):
+        super().__setitem__(index, data)
+        self._written.add((index.start, index.stop))
+
+    def read_back(self, start, stop):
+        return bytearray(self[start:stop]) if (start, stop) in self._written else None
+pass
+
+
+class _MergedShardReader:
+    """The shard as the merge sees it: a tensor already merged reads back merged, so a second LoRA on it adds to the
+    first instead of replacing it. On macOS safetensors does not see what was just written through the memory map."""
     def __init__(self, file, writer):
         self._file = file
         self._writer = writer
@@ -10877,11 +10889,12 @@ class _SinglePassShardReader:
 
     def get_tensor(self, key):
         entry = self._writer.header_metadata.get(key)
-        if entry is not None:
+        dtype = None if entry is None else SAFETENSORS_DTYPES.get(entry["dtype"])
+        if dtype is not None:
             start, stop = (8 + self._writer.length_of_header + offset for offset in entry["data_offsets"])
             data = self._writer.read_back(start, stop)
             if data:
-                return torch.frombuffer(data, dtype = SAFETENSORS_DTYPES[entry["dtype"]]).reshape(entry["shape"])
+                return torch.frombuffer(data, dtype = dtype).reshape(entry["shape"])
         return self._file.get_tensor(key)
 pass
 
