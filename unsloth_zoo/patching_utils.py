@@ -191,6 +191,27 @@ def _drop_inductor_cache_dir_in_compile_location():
 pass
 
 
+def use_one_triton_cache_dir():
+    """Triton keeps kernels and tuning results in ~/.triton/cache, but torch points TRITON_CACHE_DIR at the temporary
+    folder when it builds its first compiled kernel: the same kernel is then built and tuned once per folder, and the
+    second one is gone after a reboot. Name Triton's own folder first. A user's folder, or a home that cannot be
+    written, changes nothing; UNSLOTH_ONE_TRITON_CACHE=0 turns it off."""
+    if "TRITON_CACHE_DIR" in os.environ or os.environ.get("UNSLOTH_ONE_TRITON_CACHE", "1").strip() == "0":
+        return False
+    path = os.path.join(os.environ.get("TRITON_HOME") or os.path.expanduser("~"), ".triton", "cache")
+    try:
+        import tempfile
+
+        os.makedirs(path, exist_ok = True)
+        with tempfile.TemporaryFile(dir = path):
+            pass
+    except OSError:
+        return False
+    os.environ["TRITON_CACHE_DIR"] = path
+    return True
+pass
+
+
 _ALLOW_CUSTOM_AUTOGRAD_ENV = "TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD"
 
 
@@ -249,6 +270,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # config.memory_planning = True below: keep CI runs from failing on Inductor's own pool op.
     from unsloth_zoo.temporary_patches.common import allow_inductor_pool_aliasing
     allow_inductor_pool_aliasing()
+    use_one_triton_cache_dir()
 
     if debug:
         DEBUGGING = " with debugging"
