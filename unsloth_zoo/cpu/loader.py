@@ -41,6 +41,7 @@ from .runtime import (
     available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
 )
@@ -2230,6 +2231,7 @@ class FastCPUModel:
     def for_inference(model):
         model.eval()
         release_fp16_decode(model)  # rollout packs: eval-mode generate decodes through the model's own weights
+        release_onednn_decode(model)
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
@@ -3449,6 +3451,11 @@ def _unpack_encoding_generate(generate):
                 # fp16 packs (2 bytes per weight read, fp32 math), built on the rollout threads, instead of the
                 # per-call bf16 upcast or the fp32 copy below.
                 decode16 = fp16_decode(self).__enter__()
+                if not decode16.active:
+                    decode16 = None
+            if decode16 is None and isinstance(self, torch.nn.Module) and self.training:
+                # Native bf16, or no fp16 packs in this torch build (Windows): oneDNN's packed weights.
+                decode16 = onednn_decode(self, rows).__enter__()
                 if not decode16.active:
                     decode16 = None
             if decode16 is None and isinstance(self, torch.nn.Module) and self.training and \
