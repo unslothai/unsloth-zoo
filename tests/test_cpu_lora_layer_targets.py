@@ -95,3 +95,20 @@ def test_layers_to_transform_wins_over_finetune_last_n_layers():
     peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = "all-linear", layers_to_transform = [0],
                                              finetune_last_n_layers = 1, use_gradient_checkpointing = False)
     assert _lora_modules(peft_model) == _layer(0, ATTENTION | MLP)
+
+
+@pytest.mark.parametrize("request_", [{"layers_to_transform": [1]}, {"finetune_last_n_layers": 2}])
+def test_layer_filter_is_not_read_as_the_expert_index(request_):
+    """transformers 4 has one module per expert, and PEFT < 0.20 trained expert 1 of every layer instead of layer 1."""
+    import torch
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    model = _qwen3()
+    for layer in model.model.layers:
+        layer.mlp.experts = torch.nn.ModuleList(
+            torch.nn.ModuleDict({"up_proj": torch.nn.Linear(32, 32)}) for _ in range(3))
+    peft_model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "up_proj"],
+                                             use_gradient_checkpointing = False, **request_)
+    layers = request_.get("layers_to_transform", [1, 2])
+    assert _lora_modules(peft_model) == set().union(*(
+        _layer(i, {"q_proj", "up_proj"}) | {f"model.layers.{i}.mlp.experts.{e}.up_proj" for e in range(3)}
+        for i in layers))
