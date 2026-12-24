@@ -121,15 +121,15 @@ def test_training_and_its_no_grad_pass_stay_compiled(monkeypatch):
 
 
 @torch.no_grad()
-def test_runs_graph_breaks_and_layers_do_not_count(monkeypatch):
+def test_runs_and_graph_breaks_do_not_count(monkeypatch):
     seen = set()
 
     def first_time(block, x):
-        new = (id(block), tuple(x.shape)) not in seen
-        seen.add((id(block), tuple(x.shape)))
+        new = tuple(x.shape) not in seen
+        seen.add(tuple(x.shape))
         return new
 
-    # 48 layers that each build 5 graphs for the same 3 shapes, evaluated 4 times
+    # 48 layers share the graphs of each shape; a new shape builds 5 graphs (4 breaks); 4 evaluations of 3 shapes
     c = Counted(monkeypatch, first_time, graphs = 5)
     layers = [layer() for _ in range(48)]
     for _ in range(4):
@@ -140,10 +140,9 @@ def test_runs_graph_breaks_and_layers_do_not_count(monkeypatch):
 
 
 @torch.no_grad()
-def test_a_shape_that_changes_inside_counts(monkeypatch):
-    # The arguments always look the same, and the same layer still builds: its tokens per expert changed.
-    c = Counted(monkeypatch, lambda layer, x: True)
-    block = layer()
-    for _ in range(40):
+def test_a_shape_hidden_inside_stops_within_one_text(monkeypatch):
+    # Granite MoE on Windows: one text, the same input shape in 24 layers, new tokens per expert in each of them.
+    c = Counted(monkeypatch, lambda layer, x: True, graphs = 2)
+    for block in [layer() for _ in range(24)]:
         c.forward(block, torch.ones(8))
-    assert (c.compiled, c.eager) == (17, 23)
+    assert (c.compiled, c.eager) == (17, 7)
