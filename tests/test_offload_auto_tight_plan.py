@@ -28,7 +28,6 @@ from unsloth_zoo.device_map_planner import DeviceMapInfeasible, plan_block_swap
 
 GiB = 1 << 30
 LAYERS, HIDDEN, VOCAB = 40, 2048, 248320
-# HEAD_BYTES: every resident weight outside the layers.
 LAYER_BYTES, EMBED_BYTES, HEAD_BYTES = int(0.4456 * GiB), int(0.95 * GiB), int(1.3 * GiB)
 
 
@@ -114,7 +113,6 @@ def test_the_step_estimate_covers_the_measured_growth():
                            num_attention_heads = 16, head_dim = 256)
     per_token = bs._known_batch_activations(text, 7400, HIDDEN, True, 7400) / 7400
     assert 1.0 < per_token / 365344 < 1.35
-    # Longer rows and models with one stream keep their estimate.
     assert bs._known_batch_activations(text, 32768, HIDDEN, False, 32768) == 32768 * 4 * (10 * 8192 + 18 * HIDDEN)
     plain = SimpleNamespace(model_type = "qwen3", hidden_size = HIDDEN, intermediate_size = 8192)
     assert bs._known_batch_activations(plain, 1000, HIDDEN, False, 1000) == 1000 * (10 * 8192 + 18 * HIDDEN)

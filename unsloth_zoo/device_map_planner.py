@@ -2937,7 +2937,7 @@ def _uncounted_embedding_bytes(model: nn.Module, hf_quantizer: Any, sizes: Mappi
         return 0
 
 
-# training_step_bytes came out up to 14% above a measured step (the same share refuses a trainer's batch).
+# training_step_bytes came out up to 14% above a measured step; unsloth refuses a trainer's batch at the same share.
 _STEP_SURELY_TAKES = 0.85
 
 
@@ -3222,9 +3222,8 @@ def plan_block_swap(
             return 0, None, error
 
     def tight(error):
-        # The reserve is an estimate for a batch nobody has seen yet, and it runs high. Refuse only a step that surely
-        # does not fit; otherwise keep one layer on the card and train: the first steps show the real need.
-        nonlocal use_embedding, reserve_bytes, reserve_basis
+        # The reserve estimate runs high: refuse only a step that surely does not fit.
+        nonlocal use_embedding, reserve_bytes
         # A dense model was already planned with the smaller logits charge.
         if (not estimated or dense_reserve is None or len(devices) != 1 or L < 2
                 or os.environ.get("UNSLOTH_OFFLOAD_AUTO_TIGHT", "1").strip().lower() in ("0", "false", "no", "off")):
