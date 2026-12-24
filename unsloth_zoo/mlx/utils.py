@@ -947,6 +947,20 @@ def gradient_checkpointing_bypassed():
         _GC_BYPASS_DEPTH.set(depth)
 
 
+# The language layers from this index on keep their activations for the backward instead of running again in it.
+_CHECKPOINTED_LAYERS = contextvars.ContextVar("unsloth_mlx_checkpointed_layers", default=float("inf"))
+
+
+@contextlib.contextmanager
+def checkpointed_layers(count):
+    """Checkpoint only the first `count` language layers: the last ones are the first the backward frees."""
+    token = _CHECKPOINTED_LAYERS.set(count)
+    try:
+        yield
+    finally:
+        _CHECKPOINTED_LAYERS.reset(token)
+
+
 def exempt_from_gradient_checkpointing(model):
     """Layers of ``model`` skip the class-level checkpoint wrapper, which an inference engine sharing the layer classes
     would otherwise run, re-assigning its parameters, on every forward."""
@@ -998,7 +1012,8 @@ def _patch_layer_class_for_gc(layer_cls):
     fn = layer_cls.__call__
 
     def checkpointed_fn(self, *args, **kwargs):
-        if getattr(self, "_unsloth_no_checkpoint", False) or (_GC_BYPASS_DEPTH.get() and not self.training):
+        if (getattr(self, "_unsloth_no_checkpoint", False) or (_GC_BYPASS_DEPTH.get() and not self.training)
+                or getattr(self, "_unsloth_layer_index", -1) >= _CHECKPOINTED_LAYERS.get()):
             return fn(self, *args, **kwargs)
         slot = next((a for a in args if isinstance(a, (_SharedKVSlot, _PrefixKVSlot, _PrefixStateSlot))), None)
         if slot is None and isinstance(kwargs.get("cache"), (_PrefixKVSlot, _PrefixStateSlot)):
@@ -1088,6 +1103,8 @@ def apply_gradient_checkpointing(model):
     lm_layers = _get_transformer_layers(model)
     if lm_layers is not None and len(lm_layers) > 0:
         _patch_layer_class_for_gc(type(lm_layers[0]))
+        for index, layer in enumerate(lm_layers):
+            layer._unsloth_layer_index = index
 
     vt_layers = _get_vision_encoder_layers(model)
     if vt_layers is not None and len(vt_layers) > 0:
