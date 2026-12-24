@@ -2272,14 +2272,56 @@ def _count_items_for_sft_loss(trainer):
     return True
 
 
-def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
-    text = example[field]
-    bos = tokenizer.bos_token
+def _text_row_input(text, bos, eos, ends, auto_eos):
     add_special_tokens = not (bos and text.startswith(bos))
     # A tokenizer appending EOS itself only does so with add_special_tokens on.
     if eos and not (auto_eos and add_special_tokens) and not text.rstrip().endswith(ends):
         text = text + eos
+    return text, add_special_tokens
+
+
+def _tokenize_text_row(example, tokenizer, field, eos, ends, auto_eos):
+    text, add_special_tokens = _text_row_input(example[field], tokenizer.bos_token, eos, ends, auto_eos)
     return {"input_ids": tokenizer(text, add_special_tokens = add_special_tokens)["input_ids"]}
+
+
+# About 250k tokens per tokenizer call: a batch of long documents would hold every row's offsets and strings at once.
+_TEXT_BATCH_CHARS = 1_000_000
+
+
+def _tokenize_text_batch(batch, tokenizer, field, eos, ends, auto_eos):
+    """_tokenize_text_row for a batched map: one tokenizer call per add_special_tokens choice."""
+    texts, bos = batch[field], tokenizer.bos_token
+    rows = [None] * len(texts)
+
+    def flush(group, add_special_tokens):
+        ids = tokenizer([text for _, text in group], add_special_tokens = add_special_tokens)["input_ids"]
+        if len(ids) != len(group):
+            raise ValueError("the tokenizer returned a different number of rows")
+        for (i, _), row in zip(group, ids):
+            rows[i] = row
+
+    try:
+        groups, chars = {True: [], False: []}, {True: 0, False: 0}
+        for i, text in enumerate(texts):
+            text, add_special_tokens = _text_row_input(text, bos, eos, ends, auto_eos)
+            groups[add_special_tokens].append((i, text))
+            chars[add_special_tokens] += len(text)
+            if chars[add_special_tokens] >= _TEXT_BATCH_CHARS:
+                flush(groups[add_special_tokens], add_special_tokens)
+                groups[add_special_tokens], chars[add_special_tokens] = [], 0
+        for add_special_tokens, group in groups.items():
+            if group:
+                flush(group, add_special_tokens)
+    except Exception:
+        # Row by row, so a bad row raises the error it always did.
+        rows = [_tokenize_text_row({field: text}, tokenizer, field, eos, ends, auto_eos)["input_ids"] for text in texts]
+    return {"input_ids": rows}
+
+
+def _batches_like_rows(tokenizer):
+    """transformers' own fast tokenizers give a list the ids of its texts one by one; slow or custom ones may not."""
+    return bool(getattr(tokenizer, "is_fast", False)) and type(tokenizer).__module__.split(".")[0] == "transformers"
 
 
 def _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name):
@@ -2414,9 +2456,14 @@ def _tokenize_text_rows(dataset, processing_class, args, formatting_func, packin
         auto_eos = processing_class("a")["input_ids"][-1:] == [processing_class.eos_token_id]
     fn_kwargs = {"tokenizer": processing_class, "field": field, "eos": eos, "ends": ends, "auto_eos": auto_eos}
     map_kwargs = {"fn_kwargs": fn_kwargs}
-    if isinstance(dataset, Dataset):
-        map_kwargs["num_proc"] = args.dataset_num_proc
-    return dataset.map(_tokenize_text_row, **map_kwargs)
+    if not isinstance(dataset, Dataset):
+        return dataset.map(_tokenize_text_row, **map_kwargs)
+    from unsloth_zoo.dataset_utils import _batched_columns, _tokenizer_threads
+    map_kwargs["num_proc"] = args.dataset_num_proc
+    if not (_batched_columns(dataset) and _batches_like_rows(processing_class)):
+        return dataset.map(_tokenize_text_row, **map_kwargs)
+    with _tokenizer_threads(args.dataset_num_proc):
+        return dataset.map(_tokenize_text_batch, batched = True, **map_kwargs)
 
 
 def _append_completion_eos(example, eos):
