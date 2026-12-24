@@ -3524,6 +3524,41 @@ def test_a_vision_plan_repeats_the_pixels_for_both_branches():
     assert seen == [True, False]
 
 
+@pytest.mark.parametrize("trainer", ["grpo", "dpo"])
+@pytest.mark.parametrize("key,refused", [
+    ("pixel_values", False), ("image_position_ids", False), ("pixel_attention_mask", False), ("wider_marks", False), ("token_marks", True), ("image_bound", True)])
+def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(trainer, key, refused):
+    import numpy as np
+    from unsloth_zoo.mlx.grpo import _grpo_vision_batch
+    from unsloth_zoo.mlx.preference import create_preference_batch_plan
+
+    class Processor(VisionProcessor):
+        def __call__(self, **kwargs):
+            outputs = super().__call__(**kwargs)
+            rows, width = outputs["input_ids"].shape
+            shape = {"image_bound": (2, 1), "wider_marks": (rows, width + 1)}.get(key, (rows, width))  # spans are refused by name
+            return {**outputs, key: np.arange(np.prod(shape)).reshape(shape)}
+
+    processor = Processor()
+    short, long = vision_row(), vision_row(prompt=[{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "hello"}]}])
+    def batch():
+        if trainer == "dpo":
+            return create_preference_batch_plan([short, long], None, batch_size=2, length_policy=policy(), dataset_order="sequential",
+                                                grad_accum=1, processor=processor, model_config={})[0][0]
+        media = [(processor.apply_chat_template(row["prompt"]), row["images"]) for row in (short, long)]
+        encoded = VisionProcessor.__call__(processor, text=[text for text, _ in media], images=[images for _, images in media])
+        ends = encoded["attention_mask"].sum(axis=1)
+        assert ends[0] < ends[1]
+        return _grpo_vision_batch(processor, {}, np.pad(encoded["input_ids"], ((0, 0), (0, 2))), np.stack([ends, ends + 2], axis=1), media)
+    if refused:
+        with pytest.raises(NotImplementedError, match=f"{key}' aligned with the prompt"):
+            batch()
+        return
+    values = np.array(batch()[key])
+    rows, width = values.shape[0] // (2 if trainer == "dpo" else 1), values.shape[1]
+    assert rows == 2 and (values == np.tile(np.arange(rows * width).reshape(rows, width), (len(values) // rows, 1))).all()
+
+
 def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     import io
     import mlx.core as mx

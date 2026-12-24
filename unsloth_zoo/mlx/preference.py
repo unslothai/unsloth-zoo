@@ -24,6 +24,7 @@ from .utils import (
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
+    _VLM_RAGGED_MEDIA_PAYLOAD_KEYS,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
     _VLM_WIDTH_GENERATED_KEYS,
     _FiniteVisitMixin,
@@ -950,11 +951,23 @@ def _repeated_per_branch(value, branches):
 # Span keys hold positions into the prompt as the processor laid it out; BOS insertion, truncation and padding all move them.
 _VLM_TOKEN_SPAN_KEYS = ("image_bound", "audio_bounds")
 
+# Media data, never per token: an axis of patches or frames can happen to be as long as the prompt.
+_VLM_PATCH_KEYS = (*_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "pixel_attention_mask")
+
 # Their pixels are a [crops, whole images] pair, each batched along its own axis.
 _PIXEL_COMPONENT_MODEL_TYPES = ("deepseekocr", "deepseekocr_2")
 
 # How many times a vision batch's processor outputs repeat, one copy per branch.
 _IMAGE_COPIES = "_unsloth_image_copies"
+
+
+def _follows_prompt_layout(key, value, text_shape):
+    """Whether a processor output is indexed by the prompt's token positions, so re-laying the prompt would misplace it."""
+    shape = getattr(value, "shape", None)
+    return key in _VLM_TOKEN_SPAN_KEYS or (
+        key not in _VLM_PATCH_KEYS and shape is not None and len(shape) >= 2
+        and tuple(shape[:2]) == tuple(text_shape)
+    )
 
 
 def _vision_batch(
@@ -996,11 +1009,7 @@ def _vision_batch(
                 or key.startswith("_unsloth_")
             ):
                 continue
-            shape = getattr(value, "shape", None)
-            if key in _VLM_TOKEN_SPAN_KEYS or (
-                shape is not None and len(shape) >= 2
-                and tuple(shape[:2]) == tuple(text_shape)
-            ):
+            if _follows_prompt_layout(key, value, text_shape):
                 raise NotImplementedError(
                     f"Unsloth MLX preference: {type(processor).__name__} returns "
                     f"{key!r} aligned with the prompt as it laid it out, which "
