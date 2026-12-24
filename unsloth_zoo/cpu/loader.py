@@ -2814,15 +2814,12 @@ def _misses_weights(model, info, model_name):
 
 
 def _image_text_from_pretrained(model_name, config, load_kwargs, kwargs):
-    """The whole model, for text: Qwen3-VL, GLM-5.3-Flash or Mistral-Large-4 have no class for their text model alone.
-    The GPU route picks the same class. get_peft_model keeps LoRA on the text layers."""
     from transformers import AutoModelForImageTextToText
     gc.collect()
     _print(f"{type(config).__name__} has no text-only class; loading the full model. Only text is supported on CPU.")
     quantization = kwargs.get("quantization_config")
     if hasattr(quantization, "llm_int8_skip_modules"):
-        # The towers stay in full precision, as on GPU. transformers 5.x matches a skip name only at the start or end of
-        # the module path, so "visual" alone misses model.visual.blocks.
+        # transformers 5.x matches skip names only at the start or end of the module path: "visual" misses model.visual.blocks.
         import copy
         from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
         quantization = copy.deepcopy(quantization)
@@ -2837,8 +2834,7 @@ def _image_text_from_pretrained(model_name, config, load_kwargs, kwargs):
 
 
 def _processor_files(model_name, load_kwargs, kwargs):
-    """Paths of the checkpoint's image / video processor configs. The CPU backend loads only the tokenizer, so a merged
-    save copies these, else the saved model could not read images anywhere."""
+    """Processor config paths; merged saves must copy them, since the CPU backend loads only the tokenizer."""
     from transformers.utils import cached_file
     hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder") and v is not None}
     found = []
@@ -2866,7 +2862,6 @@ def _copy_processor_files(model, save_directory):
 
 
 def _linears_outside_text_model(model):
-    """Linears of the vision / audio towers and projectors: everything but the text model and the output head."""
     text_config = model.config.get_text_config()
     prefixes = tuple(name + "." for name, module in model.named_modules()
                      if name and type(getattr(module, "config", None)) is type(text_config))

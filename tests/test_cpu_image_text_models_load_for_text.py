@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU loader: models whose text part has no class of its own (Qwen3-VL, Mistral-Large-4, GLM-5.3-Flash) load whole through
-the image-text class, as on GPU, and train on text. They stopped with "Unrecognized configuration class"."""
 import os
 import subprocess
 import sys
