@@ -658,7 +658,7 @@ def has_data_dependent_call(source):
 
 
 def splits_tokens_by_expert(cls):
-    """Granite MoE (before its Experts class) and JetMoe. Reads the whole class: JetMoeMoA routes in helper methods."""
+    """Reads the whole class: JetMoeMoA routes in helper methods."""
     try:
         source = inspect.getsource(cls)
     except (OSError, TypeError):
@@ -7634,8 +7634,7 @@ def unsloth_compile_transformers(
             )
             bad_torch_modules.add(module)
         elif splits_tokens_by_expert(getattr(modeling_file, module, None)):
-            # A compiled block graph breaks at the split, and torch then recompiles the experts' forward for every new
-            # set of experts with 0 or 1 token.
+            # Compiling it makes torch recompile the experts' forward for every new set of experts with 0 or 1 token.
             print(
                 f"Unsloth: Will not compile {module} since it splits tokens by per-expert counts."
             )

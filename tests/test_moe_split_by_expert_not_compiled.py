@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MoE blocks that split the tokens by per-expert counts are not compiled: torch compiled their experts again for
-almost every text in evaluation. Other MoE and MLP blocks keep their compiled forward."""
-
 import importlib
 import inspect
 import json
