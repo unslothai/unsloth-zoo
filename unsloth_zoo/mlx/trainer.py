@@ -627,7 +627,7 @@ from .utils import (
     _distributed_global_batch_size,
     _rank_slice_distributed_batch,
 )
-from ._keep_layers import KeepLayers, batch_shape, keep_layers_setting, layer_sizes, memory_budget
+from ._keep_layers import KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, trained_bytes
 from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
@@ -6857,13 +6857,16 @@ class MLXTrainer:
             toks_f = mx.stop_gradient(toks_f)
             return lvalue, toks, stats, (grad, toks_f)
 
-        _num_layers = len(_get_transformer_layers(model) or ())
+        _layers = _get_transformer_layers(model) or ()
+        _num_layers = len(_layers)
         _keep_layers = None
         if _num_layers and distributed_world_size <= 1 and gradient_checkpointing_applied(model):
             _limit_gb = getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)
+            # Full logits (no chunked cross-entropy) and fp32 activations are measured, not estimated.
+            _estimable = use_cce and _compiled_loss_fn is None and not computes_in_fp32(_layers[0])
             _keep_layers = KeepLayers(
                 _num_layers, keep_layers_setting(), memory_budget(1e9 * _limit_gb), _attention_heads(model),
-                layer_sizes(getattr(model, "_config", None)),
+                layer_sizes(getattr(model, "_config", None)) if _estimable else None, trained_bytes(model),
             )
             if _keep_layers.fixed == 0:
                 _keep_layers = None

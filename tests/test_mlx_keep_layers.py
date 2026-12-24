@@ -75,6 +75,28 @@ def test_an_estimate_too_low_is_corrected_by_the_first_peak(machine):
     assert kept[1] < kept[0] and machine.active + 8e8 + (kept[1] + 1) * 1202 * 3e5 < 6e9 * 1.15
 
 
+def test_a_measured_bound_too_low_is_raised(machine):
+    planner = keep.KeepLayers(28, "auto", 9e9, 16)
+    _run(machine, planner, [(2, 601, 0)] * 40, 4e4)
+    before = planner.kept[(2, 601, 0)]
+    kept, _ = _run(machine, planner, [(2, 601, 0)] * 5, 3e5)
+    assert kept[0] == before > kept[1] and machine.active + 8e8 + (kept[1] + 1) * 1202 * 3e5 < 9e9 * 1.15
+
+
+def test_the_estimate_counts_trained_weights_and_needs_half_precision():
+    import mlx.nn as nn
+
+    first = [keep.KeepLayers(28, "auto", 12e9, 16, SIZES, trained) for trained in (0, 3e9)]
+    for planner in first:
+        planner._estimate((2, 601, 0))
+    assert first[1].rest - first[0].rest == 3e9
+    layer = nn.Linear(4, 8, bias=False)
+    assert keep.trained_bytes(layer) == 32 * 16 and keep.computes_in_fp32(layer)
+    layer.set_dtype(mx.bfloat16)
+    layer.lora_a, layer.norm = mx.zeros((4, 2)), nn.RMSNorm(4)
+    assert not keep.computes_in_fp32(layer)
+
+
 def test_settings_and_short_runs(machine, monkeypatch):
     for value, expected in (("0", 0), ("3", 3), ("max", "max"), ("", "auto"), ("AUTO", "auto")):
         monkeypatch.setenv("UNSLOTH_GC_KEEP_LAYERS", value)
@@ -125,6 +147,7 @@ def test_media_needs_its_own_measurement(machine):
     batch = {"input_ids": mx.zeros((2, 7), mx.int32), "pixel_values": mx.zeros((3, 100)), "attention_mask": mx.zeros((2, 7))}
     assert keep.batch_shape(batch) == keep.batch_shape((batch, None)) == (2, 7, 300)
     assert keep.batch_shape((mx.zeros((2, 7), mx.int32), None)) == (2, 7, 0)
+    assert keep.batch_shape((mx.zeros((2, 7), mx.int32), None, batch)) == (2, 7, 300)
 
 
 @pytest.mark.parametrize("compiled", [False, True])

@@ -58,12 +58,11 @@ def memory_budget(memory_limit):
 
 def batch_shape(batch):
     """(rows, width, media elements) of a training batch."""
-    ids = batch if isinstance(batch, Mapping) else batch[0]
-    media = 0
-    if isinstance(ids, Mapping):
-        fields, ids = ids, ids["input_ids"]
-        media = sum(value.size for _, value in tree_flatten(dict(fields))
-                    if isinstance(value, mx.array) and value.ndim > 1 and value.size > 4 * ids.size)
+    parts = [batch] if isinstance(batch, Mapping) else batch
+    ids = parts[0]["input_ids"] if isinstance(parts[0], Mapping) else parts[0]
+    # A shared prompt carries a preference or GRPO batch's images in a later part.
+    media = sum(value.size for part in parts if isinstance(part, Mapping) for _, value in tree_flatten(dict(part))
+                if isinstance(value, mx.array) and value.ndim > 1 and value.size > 4 * ids.size)
     return (*ids.shape[:2], media)
 
 
@@ -111,17 +110,28 @@ def layer_sizes(config):
         return None
 
 
+def trained_bytes(model):
+    """Gradients, two of them while accumulating, and fp32 Adam moments."""
+    return sum(p.size * (2 * p.itemsize + 8) for _, p in tree_flatten(model.trainable_parameters()))
+
+
+def computes_in_fp32(layer):
+    """The estimate counts bf16 projections; fp32 norms and LoRA weights do not change them."""
+    return any(p.dtype == mx.float32 and p.ndim > 1 and "lora" not in name for name, p in tree_flatten(layer.parameters()))
+
+
 class KeepLayers:
     """Picks how many layers keep their activations, for each batch shape, before the step that compiles it.
 
     A step peaks at most at `active + rest + kept * layer`: `layer` is what one kept layer holds until its backward and
     `rest` what a fully checkpointed step adds. A dense text model's sizes give a first estimate of both; other models
     checkpoint every layer in their first step, whose backward recomputes one, so `layer <= rest`. Each step's peak then
-    corrects them: one that kept k layers held them all at once, so `layer <= (peak - active) / k`.
+    corrects them: one that kept k layers held them all at once, so `layer <= (peak - active) / k`, and one above its
+    bound raises both.
     """
 
-    def __init__(self, num_layers, setting="auto", budget=None, heads=None, sizes=None):
-        self.sizes, self.estimated = sizes, False
+    def __init__(self, num_layers, setting="auto", budget=None, heads=None, sizes=None, trained=0):
+        self.sizes, self.trained = sizes, trained
         self.num_layers, self.heads, self.fixed = num_layers, heads, None
         if setting != "auto":
             self.fixed = num_layers if setting == "max" else min(setting, num_layers)
@@ -140,8 +150,8 @@ class KeepLayers:
             per_token += 4 * heads * shape[1]
         tokens = shape[0] * shape[1]
         self.layer = tokens * per_token
-        self.rest = _HEAD_BYTES + self.layer + 2 * tokens * hidden * self.num_layers
-        self.seen, self.estimated = shape, True
+        self.rest = _HEAD_BYTES + self.trained + self.layer + 2 * tokens * hidden * self.num_layers
+        self.seen = shape
 
     def _layer_at(self, value, seen, shape):
         """An upper bound for batch `shape` of a layer's bound for `seen`: activations grow with the tokens, attention
@@ -192,10 +202,9 @@ class KeepLayers:
             self.rest, self.layer, self.seen = added, added, shape
             return
         rest, kept = self._rest_at(self.rest, self.seen, shape), self.kept[shape]
-        if self.estimated:
-            short = added / (rest + kept * self._layer_at(self.layer, self.seen, shape))
-            if short > 1:  # the estimate was too low
-                self.rest, self.layer, rest = self.rest * short, self.layer * short, rest * short
+        short = added / (rest + kept * self._layer_at(self.layer, self.seen, shape))
+        if short > 1:
+            self.rest, self.layer, rest = self.rest * short, self.layer * short, rest * short
         rest = min(added, rest)
         layer = min(added / max(kept, 1), self._layer_at(self.layer, self.seen, shape))
         if shape[0] * shape[1] >= self.seen[0] * self.seen[1] and shape[2] >= self.seen[2]:
