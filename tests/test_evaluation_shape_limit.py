@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
 """A compiled block whose graph depends on the data stops compiling in evaluation after a few shapes, gives the same
 numbers, and trains compiled as before. The case: a compiled function that gets the
 tokens per expert as a list of ints. Dynamo specializes the sizes 0 and 1, so every new set of experts with no token or
