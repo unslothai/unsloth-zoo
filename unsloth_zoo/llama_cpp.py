@@ -3121,6 +3121,18 @@ IMPORT_ROOTS = (".", "gguf-py")
 # Packages imported by name; only in these is a native file a Python module rather than one of the prebuilt bundle's runtime libraries.
 NAMED_IMPORT_PACKAGES = frozenset(IMPORTED_PACKAGE_SUBDIRS)
 
+# gguf-py's command line tools, which people run by hand. The converter imports none of them, and one that downloads
+# with HF_TOKEN put a CRITICAL warning on every export. A finding there counts once anything that runs can reach the file.
+GGUF_TOOLS_PREFIX = "scripts/"
+# Always count: Unsloth's decision model export imports gguf.scripts.gguf_new_metadata, which runs __init__.py too.
+GGUF_TOOLS_UNSLOTH_IMPORTS = frozenset(("__init__.py", "gguf_new_metadata.py"))
+# Names that run or import code picked by a value. Unless that value is readable, any file could be the one it picks.
+CODE_LOADER_NAMES = frozenset((
+    "__import__", "import_module", "spec_from_file_location", "SourceFileLoader",
+    "exec_module", "load_module", "runpy", "pkgutil", "imp",
+    "exec", "eval", "compile", "builtins", "__builtins__",
+))
+
 # Files Python executes that a source scan cannot read: native extensions are dlopened, and a .pyc with no source beside it runs as a sourceless import.
 NATIVE_MODULE_SUFFIXES = (".so", ".pyd", ".dll", ".dylib")
 BYTECODE_SUFFIXES = (".pyc", ".pyo")
@@ -3441,6 +3453,93 @@ def _scanned_locations(llama_cpp_dir):
                 locations = locations[:MAX_SCAN_LOCATIONS]
                 break
     return ScanPlan(locations, truncated)
+
+
+def _may_load(source, words):
+    """Whether `source` names one of `words`, or loads code whose name cannot be read."""
+    tree, readable = ast.parse(source), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args:
+            called = getattr(node.func, "id", getattr(node.func, "attr", None))
+            target = node.args[0]
+            if called in ("__import__", "import_module"):
+                # conversion/__init__.py picks its model module with __import__(f"conversion.{name}").
+                if isinstance(target, ast.JoinedStr) and target.values:
+                    head = getattr(target.values[0], "value", None)
+                    known = isinstance(head, str) and head.startswith("conversion.")
+                else:
+                    known = isinstance(getattr(target, "value", None), str)
+                if known:
+                    readable.add(id(node.func))         # walked after its call
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            text = node.value
+            if isinstance(text, bytes):
+                text = text.decode("latin-1")
+        elif isinstance(node, ast.Name):
+            text = node.id
+        elif isinstance(node, ast.Attribute):
+            text = "" if node.attr in ("eval", "compile") else node.attr     # model.eval(), re.compile()
+        elif isinstance(node, ast.alias):
+            text = node.name
+        elif isinstance(node, ast.ImportFrom):
+            text = node.module or ""
+        else:
+            continue
+        if text in CODE_LOADER_NAMES and id(node) not in readable:
+            return True
+        text = text.lower()
+        if any(word in text for word in words):
+            return True
+    return False
+
+
+def _is_gguf_tool(name):
+    """Whether a path relative to gguf-py/gguf is a command line tool Unsloth never imports."""
+    tool = name[len(GGUF_TOOLS_PREFIX):]
+    return (
+        name.startswith(GGUF_TOOLS_PREFIX) and "/" not in tool and name.isascii()
+        and tool not in GGUF_TOOLS_UNSLOTH_IMPORTS
+    )
+
+
+def _unreachable_gguf_tools(locations, entrypoint = None):
+    """The files of gguf-py/gguf/scripts that nothing the converter runs can load.
+
+    Reached means named by a module this scan reads or by the entrypoint: the
+    folder or the tool itself, in an import, a name or a string. The answer is
+    "none" whenever a module cannot be read or loads code under a computed name,
+    so any doubt keeps the finding.
+    """
+    tools, sources = [], [] if entrypoint is None else [entrypoint]
+    for location in locations:
+        walk = _conversion_package_modules(
+            location.path,
+            file_limit = MAX_CONVERSION_PACKAGE_FILES + 1,
+            entry_limit = MAX_CONVERSION_PACKAGE_ENTRIES + 1,
+            recursive = location.recursive,
+            skip_names = location.skip,
+        )
+        if not walk.complete:
+            return frozenset()
+        for name in walk.names:
+            if not name.lower().endswith(".py"):
+                continue
+            if location.label == "gguf-py/gguf" and _is_gguf_tool(name):
+                tools.append(name)
+            else:
+                sources.append(os.path.join(location.path, *name.split("/")))
+    words = {GGUF_TOOLS_PREFIX.rstrip("/")}
+    words.update(name[len(GGUF_TOOLS_PREFIX):-len(".py")].lower() for name in tools)
+    try:
+        for source in sources:
+            if isinstance(source, str):
+                with open(source, "rb") as handle:
+                    source = handle.read(MAX_MODULE_BYTES + 1)
+            if len(source) > MAX_MODULE_BYTES or _may_load(source, words):
+                return frozenset()
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return frozenset()
+    return frozenset(tools)
 
 
 def _purge_imported_package_bytecode(llama_cpp_dir, is_local_copy = False):
@@ -4521,14 +4620,15 @@ def _conversion_package_modules(
     return PackageWalk(sorted(found), not unreadable, tuple(unreadable))
 
 
-def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
+def _scan_conversion_package(llama_cpp_dir, is_local_copy = False, entrypoint = None):
     """Scan every package the converter imports, beside an unverified converter.
 
     Same warn-or-raise contract as the entrypoint: these files are imported and
     executed by it, so leaving them unscanned let a clean entrypoint front a
     payload in conversion/__init__.py, or in a nested module below it, or in
     gguf-py/gguf, which arrives in the same undigested tarball and which the
-    entrypoint puts on sys.path itself.
+    entrypoint puts on sys.path itself. `entrypoint` is the converter's bytes,
+    which need not lie in `llama_cpp_dir` when it was downloaded on its own.
     """
     # Scan runs once per process; the cache key rebuilds the scan plan on every export and dominates its cost; memoizing
     # the plan is the cheaper option if needed; re-measure against a real clone before widening the scan.
@@ -4546,6 +4646,10 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
             f"looks in, so the ones past that were not read",
             is_local_copy = is_local_copy,
         )
+    # Parsing every module takes about a second, so only a finding in one of the tools asks for it, and once.
+    unreachable = functools.lru_cache(maxsize = None)(
+        lambda: _unreachable_gguf_tools(plan.locations, entrypoint)
+    )
     for location in plan.locations:
         _scan_imported_package(
             location.path,
@@ -4554,12 +4658,13 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False):
             is_local_copy = is_local_copy,
             skip_names = location.skip,
             boundary = llama_cpp_dir,
+            unreachable = unreachable if location.label == "gguf-py/gguf" else None,
         )
 
 
 def _scan_imported_package(
     package_dir, recursive = True, natives = True, is_local_copy = False,
-    skip_names = (), boundary = None,
+    skip_names = (), boundary = None, unreachable = None,
 ):
     """Read every module in one imported package, or report why it could not be.
 
@@ -4653,8 +4758,11 @@ def _scan_imported_package(
                 f"bytes this scan reads, so only its first part was checked",
                     is_local_copy = is_local_copy,
             )
+        tool = {}
+        if unreachable is not None and _is_gguf_tool(name):
+            tool["never_runs"] = lambda name = name: name in unreachable()
         warn_on_suspicious_converter(
-            content, path, is_local_copy = is_local_copy, log = logger,
+            content, path, is_local_copy = is_local_copy, log = logger, **tool,
         )
 
 
@@ -4919,7 +5027,9 @@ def _download_convert_hf_to_gguf_cached(
         # only the refusal is waived for a pin; skipping the sibling packages
         # entirely meant a stale or tampered conversion/ beside a pinned
         # entrypoint executed without even the advisory warning.
-        _scan_conversion_package(_llama_cpp_dir, is_local_copy = _trusted_local)
+        _scan_conversion_package(
+            _llama_cpp_dir, is_local_copy = _trusted_local, entrypoint = original_content,
+        )
 
         # 2. Detect layout BEFORE importing: the package entrypoint does
         # `from conversion import ...`, which a temp-file import resolves
