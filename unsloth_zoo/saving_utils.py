@@ -6642,8 +6642,9 @@ def merge_and_overwrite_lora(
         assert(max_size_in_bytes != 0 and total_size_in_bytes != 0)
 
         # Before prepare_saving, which creates the folder or the Hub repository.
+        _config_commit = None if is_local_path else _hub_revision
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
-            _source_config = _source_config_dict(model_name, token, None if is_local_path else _hub_revision)
+            _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
 
         (
