@@ -2058,7 +2058,7 @@ def test_layer_ordered_update_frees_gradients_during_backward():
     for (name, left), (_, right) in zip(*results):
         assert mx.array_equal(left, right).item(), name
     layer_grads = 16 * 2048 * 2048 * 2
-    # Measured on an M1 runner: 272 MiB less, or 256 when Metal frees one layer late. Only half the layers in order: 104.
+    # Measured on an M1 runner: 272 MiB less, at times 256 (likely one layer freed late). Only half the layers in order: 104.
     assert peaks[1] <= peaks[0] - 1.5 * layer_grads
 
 
