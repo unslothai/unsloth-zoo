@@ -347,8 +347,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # AOTAutograd cache env override was renamed. Set the current name too so
     # backward graphs are also cached on disk across process restarts.
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
-    allow_custom_autograd_functions_in_aot_cache()
     allow_sdpa_guards_in_aot_cache()
+    allow_custom_autograd_functions_in_aot_cache()
 
     # Torch compile arguments
     torch_compile_arguments = [
