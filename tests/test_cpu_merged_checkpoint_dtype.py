@@ -149,3 +149,29 @@ def test_copied_16bit_save_keeps_the_router_bias_in_float32(kind):
     saved = merged.model.layers[0].mlp.gate.e_score_correction_bias
     assert saved.dtype == torch.float32 and torch.equal(saved, bias)
     assert merged.model.embed_tokens.weight.dtype in (torch.bfloat16, torch.float16)
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_16bit_save_keeps_a_trained_float32_module_in_float32(tmp_path, monkeypatch, streamed):
+    from peft import LoraConfig, get_peft_model
+    from safetensors.torch import load_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", str(int(streamed)))
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 1, head_dim = 16, max_position_embeddings = 64,
+    )).float()
+    model._keep_in_fp32_modules_strict = ["up_proj.weight"]
+    model = get_peft_model(model, LoraConfig(target_modules = ["up_proj", "down_proj"]))
+    for name, p in model.named_parameters():
+        if "lora_B" in name:
+            torch.nn.init.normal_(p, std = 0.1)
+    up = model.base_model.model.model.layers[0].mlp.up_proj
+    want = up.base_layer.weight.detach() + up.get_delta_weight("default").detach()
+    loader._save_merged(model, str(tmp_path), "merged_16bit")
+    saved = load_file(tmp_path / "model.safetensors")
+    got = saved["model.layers.0.mlp.up_proj.weight"]
+    assert got.dtype == torch.float32
+    torch.testing.assert_close(got, want, rtol = 0, atol = 1e-6)
+    assert saved["model.layers.0.mlp.down_proj.weight"].dtype in (torch.bfloat16, torch.float16)

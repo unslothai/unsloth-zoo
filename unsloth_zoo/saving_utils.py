@@ -475,7 +475,7 @@ _MERGE_ROUNDING_DEFAULT = "auto"
 _MERGE_KEEP = 0.98
 _MERGE_SAMPLE_ROWS = 256
 _SR_CHUNK = 1 << 24
-_SR_SEED = 0x2B7E1516
+_SR_POOL = 1 << 20
 
 
 def _merge_rounding_mode():
@@ -492,21 +492,48 @@ def _merge_rounding_mode():
 pass
 
 
+def _hash32(x):
+    # murmur3's 32-bit finalizer in int64: products wrap alike on every device, and the mask keeps their low half.
+    x = (x ^ (x >> 16)) * 0x85EBCA6B & 0xFFFFFFFF
+    x = (x ^ (x >> 13)) * 0xC2B2AE35 & 0xFFFFFFFF
+    return x ^ (x >> 16)
+pass
+
+
+@functools.lru_cache(maxsize = 2)
+def _random_pool(size, bits, device):
+    # `bits` random bits per entry, the same list on every device.
+    return (_hash32(torch.arange(1, size + 1, device = device)) >> (32 - bits)).to(torch.int32)
+pass
+
+
+def _random_rows(key, first, rows, cols, bits, device):
+    """`bits` random bits for each weight of `rows` rows. A row is a piece of one fixed random list, from a place given by the
+    tensor's name and the row: a copy instead of a random number per weight."""
+    import zlib
+    pool = _random_pool(_SR_POOL * max(1, -(-2 * cols // _SR_POOL)), bits, str(device))
+    place = _hash32(torch.arange(first, first + rows, device = device) & 0xFFFFFFFF)
+    place = _hash32(place ^ zlib.crc32(str(key).encode("utf-8"))) % (pool.numel() - cols + 1)
+    return pool.unfold(0, cols, 1).index_select(0, place)
+pass
+
+
 def _stochastic_round(W, dtype, key):
     """Unbiased (E[out] == W) rounding, seeded by `key` so a merge is bit-reproducible."""
-    if dtype not in (torch.bfloat16, torch.float16) or W.dtype != torch.float32:
+    if dtype not in (torch.bfloat16, torch.float16) or W.dtype != torch.float32 or W.numel() == 0:
         return W.to(dtype)
-    import zlib
-    gen = torch.Generator(device = W.device)
-    gen.manual_seed(zlib.crc32(str(key).encode("utf-8")) ^ _SR_SEED)
-    flat = W.reshape(-1)
+    flat = W.reshape(-1, W.shape[-1] if W.dim() else 1)
     out = torch.empty(flat.shape, dtype = dtype, device = flat.device)
-    for start in range(0, flat.numel(), _SR_CHUNK):
-        x = flat[start : start + _SR_CHUNK]
+    # On a CPU the temporaries of a chunk stay in its caches.
+    step = max(1, (_SR_CHUNK if flat.device.type != "cpu" else _SR_CHUNK >> 4) // flat.shape[1])
+    for start in range(0, flat.shape[0], step):
+        x = flat[start : start + step].contiguous()
+        noise = _random_rows(key, start, *x.shape, 16 if dtype == torch.bfloat16 else 24, x.device)
         if dtype == torch.bfloat16:
-            noise = torch.randint(0, 1 << 16, x.shape, device = x.device, dtype = torch.int32, generator = gen)
-            y = ((x.view(torch.int32) + noise) & -65536).view(torch.float32)
-            out[start : start + _SR_CHUNK] = torch.where(torch.isfinite(x), y, x).to(dtype)
+            # 16 random bits below the bfloat16 mantissa, then truncated.
+            y = noise.add_(x.view(torch.int32)).bitwise_and_(-65536).view(torch.float32)
+            finite = torch.isfinite(x)
+            out[start : start + step] = y if finite.all() else torch.where(finite, y, x)
             continue
         r = x.to(dtype)
         err = x - r.float()
@@ -519,9 +546,7 @@ def _stochastic_round(W, dtype, key):
         nb_bits = torch.where(nb_bits >= 0x8000, nb_bits - 0x10000, nb_bits)
         nb = nb_bits.to(torch.int16).view(dtype)
         p = err.abs() / (nb.float() - r.float()).abs()
-        u = torch.randint(0, 1 << 24, x.shape, device = x.device, dtype = torch.int32, generator = gen)
-        take = u.to(torch.float32) * (1.0 / (1 << 24)) < p
-        out[start : start + _SR_CHUNK] = torch.where(take, nb, r)
+        out[start : start + step] = torch.where(noise.to(torch.float32) * (1.0 / (1 << 24)) < p, nb, r)
     return out.view(W.shape)
 pass
 

@@ -5216,6 +5216,43 @@ def _record_moe_lora_forward_verdict(
         store[parameter_name] = (_resolve_experts_forward(experts_module), bool(verdict))
 
 
+def prepare_moe_lora_records(model) -> int:
+    """Create every ParamWrapper's expert LoRA records before its layers are compiled (one first created inside a traced
+    call costs a second graph); returns how many were prepared."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    prepared = 0
+    for wrapper in model.modules():
+        parameter_name = getattr(wrapper, "parameter_name", None)
+        if not isinstance(parameter_name, str) or not _wrapper_uses_separated_moe_lora(wrapper):
+            continue
+        experts_module = wrapper.get_base_layer()
+        read = _moe_module_dict(experts_module, _MOE_LORA_STASH_READ_ATTR)
+        if read is None:
+            continue
+        read.setdefault(parameter_name, False)
+        if moe_lora_forward_applies_stash(experts_module, parameter_name, _MOE_LORA_COMPILED_VERDICT_ATTR) is None:
+            verdict = moe_lora_forward_applies_stash(experts_module, parameter_name)
+            if verdict is None:
+                verdict = _static_moe_lora_stash_verdict(experts_module)
+            if verdict is not None:
+                _record_moe_lora_forward_verdict(
+                    experts_module, parameter_name, verdict, _MOE_LORA_COMPILED_VERDICT_ATTR,
+                )
+        prepared += 1
+    return prepared
+
+
+def _static_moe_lora_stash_verdict(experts_module):
+    """Whether the experts forward can reach the stash, read from its code: True, False, or None without a code object."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    verdict = _forward_statically_reads_stash(experts_module)
+    if not verdict and _interface_route_reads_stash(experts_module):
+        return True
+    return verdict
+
+
 def _reset_moe_lora_stash_read(experts_module, parameter_name: str) -> None:
     """Clear the read record for `parameter_name` before calling the experts forward."""
     # This Unsloth Zoo code section is licensed under AGPL3
@@ -5491,6 +5528,12 @@ def _measure_moe_lora_stash_read(wrapper, experts_module, parameter_name, x, arg
             delattr(experts_module, lora_attr)
     was_read = _moe_lora_stash_was_read(experts_module, parameter_name)
     _record_moe_lora_forward_verdict(experts_module, parameter_name, was_read)
+    compiled = moe_lora_forward_applies_stash(experts_module, parameter_name, _MOE_LORA_COMPILED_VERDICT_ATTR)
+    if compiled is not None and compiled != was_read:
+        # Measured beats read from the code: the changed record makes the compiled layers trace again.
+        _record_moe_lora_forward_verdict(
+            experts_module, parameter_name, was_read, _MOE_LORA_COMPILED_VERDICT_ATTR,
+        )
     return was_read
 
 
@@ -5711,8 +5754,15 @@ def _patched_param_wrapper_forward(
         # wrapper back to PEFT, which folds the delta into the weight instead. Measured once
         # per experts module and parameter, before the call that counts, so the call that
         # counts always runs exactly one experts forward on the path the verdict names.
-        applies_stash = moe_lora_forward_applies_stash(experts_module, param_name)
-        if applies_stash is None and torch.compiler.is_compiling():
+        compiling = torch.compiler.is_compiling()
+        # The measured record first appears at an eager call (generate): reading it here would trace every layer again.
+        applies_stash = (
+            moe_lora_forward_applies_stash(experts_module, param_name, _MOE_LORA_COMPILED_VERDICT_ATTR)
+            if compiling else None
+        )
+        if applies_stash is None:
+            applies_stash = moe_lora_forward_applies_stash(experts_module, param_name)
+        if applies_stash is None and compiling:
             # First invocation is a compiled one, so there is no verdict and no way to
             # measure one: the probe cannot run inside a captured graph without being
             # captured with it and re-run on every call. Answer statically instead, from
@@ -5727,9 +5777,7 @@ def _patched_param_wrapper_forward(
             # for the life of the captured graph. The bytecode says which family this is.
             #
             # Kept apart from the verdict (the first eager call still measures); the marker reads it.
-            applies_stash = _forward_statically_reads_stash(experts_module)
-            if not applies_stash and _interface_route_reads_stash(experts_module):
-                applies_stash = True
+            applies_stash = _static_moe_lora_stash_verdict(experts_module)
             if applies_stash is not None:
                 _record_moe_lora_forward_verdict(
                     experts_module, param_name, applies_stash, _MOE_LORA_COMPILED_VERDICT_ATTR,
