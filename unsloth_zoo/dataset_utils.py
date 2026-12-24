@@ -901,6 +901,18 @@ pass
 # Formats whose rows hand back the stored integers unchanged; anything else uses the per-row scan.
 _ARROW_LABEL_SCAN_FORMATS = (None, "python", "numpy", "np", "torch", "pt")
 
+def _any_per_row(flags, offsets):
+    """`any` of the flat bool array `flags` over each row offsets[i]:offsets[i + 1]."""
+    import numpy as np
+    rows = np.zeros(len(offsets) - 1, dtype = bool)
+    # reduceat over non-empty rows only: an empty segment would return its start element.
+    nonempty = offsets[1:] != offsets[:-1]
+    if flags.size:
+        rows[nonempty] = np.logical_or.reduceat(flags, offsets[:-1][nonempty])
+    return rows
+pass
+
+
 def _fully_masked_rows_from_arrow(dataset, batch_size = 10_000):
     """Fully masked `labels` row indices via Arrow; None unless a flat signed-int list column without null tokens."""
     try:
@@ -925,11 +937,7 @@ def _fully_masked_rows_from_arrow(dataset, batch_size = 10_000):
             offsets = np.asarray(column.offsets, dtype = np.int64)
             first, last = int(offsets[0]), int(offsets[-1])
             kept = np.asarray(values.slice(first, last - first)) != -100
-            # reduceat over non-empty rows only: an empty segment would return its start element.
-            nonempty = offsets[1:] != offsets[:-1]
-            masked = np.ones(n, dtype = bool)
-            if kept.size:
-                masked[nonempty] = ~np.logical_or.reduceat(kept, offsets[:-1][nonempty] - first)
+            masked = ~_any_per_row(kept, offsets - first)
             if column.null_count:
                 masked &= np.asarray(column.is_valid())
             dropped.extend((np.flatnonzero(masked) + start).tolist())
@@ -3918,42 +3926,34 @@ def _rows_with_target(*masks):
     import pyarrow as pa
     offsets = target = None
     for mask in masks:
-        column = mask.combine_chunks() if isinstance(mask, pa.ChunkedArray) else mask
-        if isinstance(column, pa.ChunkedArray): break
+        column = mask.combine_chunks()
         if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)): break
-        if not pa.types.is_integer(column.type.value_type): break
-        if column.null_count or column.values.null_count: break
+        values = column.flatten()
+        if column.null_count or values.null_count or not pa.types.is_integer(values.type): break
         ends = np.asarray(column.offsets, dtype = np.int64)
-        kept = np.asarray(column.values.slice(ends[0], ends[-1] - ends[0])) != 0
         ends = ends - ends[0]
-        if target is None:
-            offsets, target = ends, kept
-        elif np.array_equal(offsets, ends):
-            target = target & kept
-        else: break
+        if offsets is not None and not np.array_equal(offsets, ends): break
+        kept = np.asarray(values) != 0
+        offsets, target = ends, kept if target is None else target & kept
     else:
-        rows = np.zeros(len(offsets) - 1, dtype = bool)
-        # reduceat over non-empty rows only: an empty segment would return its start element.
-        nonempty = offsets[1:] != offsets[:-1]
-        if target.size:
-            rows[nonempty] = np.logical_or.reduceat(target, offsets[:-1][nonempty])
-        return rows.tolist()
-    # Nulls, other types or masks of unequal length: row by row.
-    return [any(all(token) for token in zip(*row)) for row in zip(*(mask.to_pylist() for mask in masks))]
+        return _any_per_row(target, offsets).tolist()
+    # Nulls, other types or masks of unequal length.
+    return [any(map(all, zip(*row))) for row in zip(*(mask.to_pylist() for mask in masks))]
 pass
 
 
 def _drop_rows_without_target(dataset, mask_columns):
     """Drop the rows where no token has all of `mask_columns` set. The same dataset comes back when none is: the
     indices mapping of a filter that drops nothing makes every later map, packing above all, gather row by row."""
-    if not _batched_columns(dataset):
-        if len(mask_columns) == 1:
-            column = mask_columns[0]
-            return dataset.filter(lambda row: any(row[column]))
-        return dataset.filter(lambda row: any(all(token) for token in zip(*(row[x] for x in mask_columns))))
-    kept = dataset.with_format("arrow").filter(_rows_with_target, batched = True, input_columns = mask_columns)
-    if len(kept) == len(dataset): return dataset
-    return kept.with_format(None, columns = dataset._format_columns, output_all_columns = dataset._output_all_columns)
+    if _batched_columns(dataset):
+        kept = dataset.with_format("arrow").filter(_rows_with_target, batched = True, input_columns = mask_columns)
+        kept = kept.with_format(None, columns = dataset._format_columns, output_all_columns = dataset._output_all_columns)
+    elif len(mask_columns) == 1:
+        column = mask_columns[0]
+        kept = dataset.filter(lambda row: any(row[column]))
+    else:
+        kept = dataset.filter(lambda row: any(map(all, zip(*(row[x] for x in mask_columns)))))
+    return dataset if isinstance(dataset, Dataset) and len(kept) == len(dataset) else kept
 pass
 
 

@@ -136,7 +136,9 @@ def _shapes():
     yield "filtered", base.filter(lambda r: r["row"] % 3 != 0)
     yield "chunked", concatenate_datasets([base.select(range(700)), base.select(range(905, 2000))])
     yield "all_dropped", _typed({"row": [0, 1, 2], "assistant_masks": [[0], [], [0, 0]], "completion_mask": [[0], [], [0, 0]]}, pa.list_(pa.int64()))
-    yield "none_dropped", _typed({"row": [0, 1], "assistant_masks": [[1], [0, 1]], "completion_mask": [[1], [0, 1]]}, pa.list_(pa.int64()))
+    none_dropped = _typed({"row": [0, 1], "assistant_masks": [[1], [0, 1]], "completion_mask": [[1], [0, 1]]}, pa.list_(pa.int64()))
+    yield "none_dropped", none_dropped
+    yield "none_dropped_numpy", none_dropped.with_format("numpy")
     yield "empty", base.select([])
     yield "numpy", base.with_format("numpy")
     yield "some_columns", base.with_format(None, columns = BOTH)
@@ -146,11 +148,7 @@ def _shapes():
 @pytest.mark.parametrize("name,dataset", list(_shapes()), ids = [n for n, _ in _shapes()])
 def test_same_rows_as_the_row_by_row_scan(name, dataset, columns):
     keep = _expected(dataset, columns)
-    try:
-        out = dataset_utils._drop_rows_without_target(dataset, columns)
-    except ImportError as error:
-        # datasets 3.x numpy formatter imports torchvision.io.VideoReader, gone from new torchvision.
-        pytest.skip(reason = f"this datasets build cannot read the {name} format here: {error}")
+    out = dataset_utils._drop_rows_without_target(dataset, columns)
     assert out.format == dataset.format and out._format_columns == dataset._format_columns
     assert list(out.with_format(None)) == list(dataset.with_format(None).select(keep))
-    if len(keep) == len(dataset) and name != "numpy": assert out is dataset
+    assert (out is dataset) == (len(keep) == len(dataset))
