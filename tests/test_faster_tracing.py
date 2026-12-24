@@ -159,4 +159,5 @@ def test_off_switch_user_size_and_the_same_graph():
     assert on["code"] == off["code"] == user["code"]
     assert on["out"] == off["out"] == user["out"]
     assert (on["size"], off["size"], user["size"]) == (faster_tracing._SYMPY_CACHE_SIZE, 1000, 2000)
-    assert off["plain"] and off["first"] < faster_tracing._GC_THRESHOLD == on["first"]
+    assert off["plain"] and off["first"] < faster_tracing._GC_THRESHOLD
+    assert on["first"] == (off["first"] if _TORCH_DEFERS else faster_tracing._GC_THRESHOLD)

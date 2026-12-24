@@ -102,11 +102,10 @@ def fewer_collections_while_compiling():
 
     if hasattr(config, "gc_gen2_threshold_during_compile"):
         return False   # torch 2.15 defers full collections itself while it compiles
-    if getattr(callback, _FLAG, False):
-        return True
-    callback.on_compile_start(_compile_started)
-    callback.on_compile_end(_compile_ended)
-    setattr(callback, _FLAG, True)
+    # Not a flag: torch._dynamo.reset() removes all callbacks.
+    if _compile_started not in callback.callback_handler.start_callbacks:
+        callback.on_compile_start(_compile_started)
+        callback.on_compile_end(_compile_ended)
     return True
 
 
