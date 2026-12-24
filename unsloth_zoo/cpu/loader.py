@@ -2422,7 +2422,11 @@ def _is_bnb_expert_stack(param):
 def _is_packed_expert_stack(param):
     # Left out, PEFT's v4 conversion fuses bare gate_proj / up_proj onto gate_up_proj at rank 2r (or freezes it).
     shape = getattr(param, "_original_shape", None)
-    return getattr(param, "packed_format", None) is not None and shape is not None and len(shape) == 3
+    # An MXFP4 stack takes one only where its model gives PEFT the logical shape as `ds_shape` (NemoChonk).
+    packed = getattr(param, "packed_format", None) is not None or (
+        getattr(param, "mxfp4_scales", None) is not None and getattr(param, "ds_shape", None) is not None
+    )
+    return packed and shape is not None and len(shape) == 3
 
 
 def _moe_expert_target_parameters(model, requested, layers = None, pattern = None, exclude_modules = None,
