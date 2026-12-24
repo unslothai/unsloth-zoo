@@ -161,7 +161,7 @@ def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
         parameter[1] += 1
         assert torch.equal(parameter[1], state["model.table.weight"][1] + 1)
         parameter[1] = state["model.table.weight"][1]
-    model.table.weight =torch.nn.Parameter(parameter.detach() + 1, requires_grad = False)
+    model.table.weight = torch.nn.Parameter(parameter.detach() + 1, requires_grad = False)
     assert ops.map_tables_from_cache(model, resolve) == 0 and ops.map_tables_from_cache(model, lambda name: None) == 0
     del model.table, parameter
 

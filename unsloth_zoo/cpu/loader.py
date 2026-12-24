@@ -1378,6 +1378,7 @@ def _release_tables_before_saves():
 
 
 def _refine_rounded_buffers(model):
+    """Recomputes in fp32 the init-time buffers a bf16 load rounded; one that would not round to the loaded value is left alone."""
     saved = set(model.state_dict().keys())
     refined, owners = 0, {}
     for prefix, module in model.named_modules():
