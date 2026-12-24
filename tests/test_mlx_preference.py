@@ -5327,6 +5327,10 @@ def test_grpo_chat_template_kwargs_reach_prompts_and_reward_models(tmp_path, mon
     plan = trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None)
     assert args.chat_template_kwargs == reward_model.chat_template_kwargs == plan.chat_template_kwargs == {"enable_thinking": False}  # noqa: E501
     assert tokenizer.calls and all(kwargs["enable_thinking"] is False for _, kwargs in tokenizer.calls)
+    processor, trainer._is_vlm, trainer._resolve_vlm_processor = CapturingTokenizer(), True, lambda: processor
+    processor.tokenizer, processor.additional_eos_token_ids = tokenizer, [5]
+    model = types.SimpleNamespace(_config={"text_config": {"eos_token_id": [4, None]}}, config=types.SimpleNamespace(text_config=types.SimpleNamespace(eos_token_id=9)))  # noqa: E501
+    assert trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None).stop_ids_for(model) == (2, 4, 5)  # not 9, a class default  # noqa: E501
 
 
 def test_grpo_evaluates_with_num_generations_eval(tmp_path, monkeypatch):

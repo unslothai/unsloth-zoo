@@ -1855,8 +1855,12 @@ class GRPOBatchPlan:
         ids = {token for token, in generate_module._eos_stop_tokens(self._tokenizer)}
         for config in (getattr(model, "config", None), getattr(model, "_config", None)):
             ids.update(_eos_ids(_config_get(config, "eos_token_id")))
+        # Only the checkpoint's own config: a model class's text config can hold a default EOS id it never declared.
+        text = _config_get(getattr(model, "_config", None), "text_config")
+        ids.update(_eos_ids(_config_get(text, "eos_token_id")))
+        ids.update(_eos_ids(getattr(self._processor, "additional_eos_token_ids", None)))  # LFM3-Omni, Kimi-VL
         # Older generators omit the sampled ID, so keep the tokenizer's default first.
-        return (self.eos_id, *sorted(ids - {self.eos_id}))
+        return (self.eos_id, *sorted(ids - {self.eos_id, None}))
 
     def bind(
         self, model, reward_funcs, *, trainer_state, reward_weights=None,
