@@ -21,7 +21,7 @@ of a training step (1024 rows share one decode), but a rollout decodes a few row
 a GRPO step. Inside `dense_decode(model)` every frozen packed projection keeps the weight its first forward decoded,
 in the dtype of that forward, and multiplies with it: the same F.linear on the same values, so the same tokens.
 
-The copies live until the generate call returns and only use RAM that is free: at most _RAM_SHARE of it, and
+The copies live until the generate call returns, which gives their RAM back, and only use RAM that is free: at most _RAM_SHARE of it, and
 _RAM_RESERVE stays free for the KV cache. When not all of them fit, the first projections get one and the others
 decode per token as before. UNSLOTH_CPU_DENSE_DECODE=0 turns it off."""
 
@@ -173,5 +173,8 @@ class dense_decode:
     def __exit__(self, *exc):
         for module in self._patched:
             module.__dict__.pop("forward", None)
+        if self._patched:
+            from .runtime import _trim_if_idle
+            _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
         self._patched = []
         return False
