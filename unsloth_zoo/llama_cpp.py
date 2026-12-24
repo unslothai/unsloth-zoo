@@ -3131,6 +3131,7 @@ CODE_LOADER_NAMES = frozenset((
     "__import__", "import_module", "spec_from_file_location", "SourceFileLoader",
     "exec_module", "load_module", "runpy", "pkgutil", "imp",
     "exec", "eval", "compile", "builtins", "__builtins__",
+    "__path__", "_gcd_import", "get_code", "marshal", "pydoc", "runsource", "subprocess",
 ))
 
 # Files Python executes that a source scan cannot read: native extensions are dlopened, and a .pyc with no source beside it runs as a sourceless import.
@@ -3502,7 +3503,7 @@ def _is_gguf_tool(name):
     )
 
 
-def _unreachable_gguf_tools(locations, entrypoint = None):
+def _unreachable_gguf_tools(plan, entrypoint = None):
     """The files of gguf-py/gguf/scripts that nothing the converter runs can load.
 
     Reached means named by a module this scan reads or by the entrypoint: the
@@ -3510,8 +3511,10 @@ def _unreachable_gguf_tools(locations, entrypoint = None):
     "none" whenever a module cannot be read or loads code under a computed name,
     so any doubt keeps the finding.
     """
+    if plan.truncated:
+        return frozenset()
     tools, sources = [], [] if entrypoint is None else [entrypoint]
-    for location in locations:
+    for location in plan.locations:
         walk = _conversion_package_modules(
             location.path,
             file_limit = MAX_CONVERSION_PACKAGE_FILES + 1,
@@ -3519,7 +3522,9 @@ def _unreachable_gguf_tools(locations, entrypoint = None):
             recursive = location.recursive,
             skip_names = location.skip,
         )
-        if not walk.complete:
+        if not walk.complete or _unscannable_modules(
+            location.path, walk.names, natives = location.natives,
+        ):
             return frozenset()
         for name in walk.names:
             if not name.lower().endswith(".py"):
@@ -4648,7 +4653,7 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False, entrypoint = 
         )
     # Parsing every module takes about a second, so only a finding in one of the tools asks for it, and once.
     unreachable = functools.lru_cache(maxsize = None)(
-        lambda: _unreachable_gguf_tools(plan.locations, entrypoint)
+        lambda: _unreachable_gguf_tools(plan, entrypoint)
     )
     for location in plan.locations:
         _scan_imported_package(

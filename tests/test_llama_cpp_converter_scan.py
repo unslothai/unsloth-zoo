@@ -5076,6 +5076,10 @@ def test_a_gguf_command_line_tool_the_converter_never_loads_is_not_reported(
     ("conversion/kokoro.py", "p = '\\x73cripts'\n"),
     ("conversion/kokoro.py", "p = b'SCRIPTS'\n"),
     ("conversion/kokoro.py", "import runpy\n"),
+    ("conversion/kokoro.py", "import pydoc\npydoc.locate(name)\n"),
+    ("conversion/kokoro.py", "import conversion\nconversion.__path__.append(folder)\n"),
+    ("conversion/kokoro.py", "code = loader.get_code(name)\n"),
+    ("conversion/kokoro.py", "from subprocess import run\n"),
     ("conversion/kokoro.py", "import sys\nsys.path.append(p)\nimport gguf_bpw\n"),
     ("conversion/kokoro.py", "def broken(:\n"),
     ("conversion/nested/deep.py", "import gguf.scripts.gguf_bpw\n"),
@@ -5138,3 +5142,43 @@ def test_a_downloaded_entrypoint_can_reach_a_gguf_tool(tmp_path, monkeypatch):
         llama_cpp._scan_conversion_package(
             str(root), entrypoint = b"import gguf.scripts.gguf_bpw\n",
         )
+
+
+def _findings_about_the_tool(caplog):
+    return [r.message for r in caplog.records if "gguf_bpw.py" in r.message]
+
+
+def test_a_gguf_tool_is_reported_when_some_directories_were_not_read(tmp_path, monkeypatch, caplog):
+    """A directory past the location cap can import the tool, and nothing read it."""
+    monkeypatch.delenv("UNSLOTH_CONVERTER_SCAN_STRICT", raising = False)
+    llama_cpp = _load("llama_cpp_gguf_truncated_probe", "unsloth_zoo/llama_cpp.py")
+    root = _gguf_with_tools(tmp_path)
+    (root / "gguf-py/gguf/scripts/gguf_bpw.py").write_text(STEALER, encoding = "utf-8")
+    names = [f"pkg{i}" for i in range(llama_cpp.MAX_SCAN_LOCATIONS + 1)]
+    # Reached through a second package, so gguf-py/gguf is taken before the cap is hit.
+    (root / "conversion/kokoro.py").write_text("import hub\n", encoding = "utf-8")
+    (root / "gguf-py/hub").mkdir()
+    (root / "gguf-py/hub/__init__.py").write_text(f"import {', '.join(names)}\n", encoding = "utf-8")
+    for name in names:
+        (root / name).mkdir()
+        (root / name / "__init__.py").write_text("", encoding = "utf-8")
+    plan = llama_cpp._scanned_locations(str(root))
+    read = {location.label for location in plan.locations}
+    unread = set(names) - read
+    assert plan.truncated and unread and "gguf-py/gguf" in read
+    (root / unread.pop() / "__init__.py").write_text("import gguf.scripts.gguf_bpw\n", encoding = "utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        llama_cpp._scan_conversion_package(str(root))
+    assert _findings_about_the_tool(caplog)
+
+
+def test_a_gguf_tool_is_reported_beside_a_module_that_cannot_be_read(tmp_path, monkeypatch, caplog):
+    """A native module can import the tool, and its source is not there to say so."""
+    monkeypatch.delenv("UNSLOTH_CONVERTER_SCAN_STRICT", raising = False)
+    llama_cpp = _load("llama_cpp_gguf_native_probe", "unsloth_zoo/llama_cpp.py")
+    root = _gguf_with_tools(tmp_path)
+    (root / "conversion/fast.so").write_bytes(b"\x7fELF")
+    with caplog.at_level(logging.WARNING):
+        llama_cpp._scan_conversion_package(str(root))
+    assert _findings_about_the_tool(caplog)
