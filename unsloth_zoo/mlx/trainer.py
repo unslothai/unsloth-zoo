@@ -1042,8 +1042,13 @@ class _PerExpertMuon(optim.Muon):
             state = {"v": v}
             return step(gradient, parameter, state), state["v"]
 
-        updated, state["v"] = mx.vmap(one_expert)(gradient, parameter, state["v"])
-        return updated
+        # In float16 the norm of a rarely routed expert's gradient underflows to 0, and the step divides by it.
+        arrays = (gradient, parameter, state["v"])
+        if gradient.dtype == mx.float16:
+            arrays = tuple(array.astype(mx.float32) for array in arrays)
+        updated, v = mx.vmap(one_expert)(*arrays)
+        state["v"] = v.astype(state["v"].dtype)
+        return updated.astype(parameter.dtype)
 
 
 _part_is_norm = _mlx_norm_path_part_is_norm
