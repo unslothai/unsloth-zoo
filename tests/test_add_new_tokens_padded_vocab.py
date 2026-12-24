@@ -268,3 +268,18 @@ def test_a_composite_config_without_tie_word_embeddings_grows_untied():
     assert new_embedding.data_ptr() != new_head.data_ptr(), "an untied model must stay untied"
     assert torch.equal(new_embedding[:VOCAB_TOK], embedding) and torch.equal(new_head[:VOCAB_TOK], head)
     assert torch.allclose(new_embedding[VOCAB_TOK], embedding.mean(0), atol=1e-6)
+
+
+@pytest.mark.parametrize("rows, head_rows, expected", [
+    (VOCAB_TOK, VOCAB_TOK, VOCAB_TOK + 1),
+    (PADDED, VOCAB_TOK, PADDED),
+    (PADDED, PADDED, VOCAB_TOK + 1),
+])
+def test_unpadded_vocab_size_covers_the_new_token(rows, head_rows, expected):
+    """A stale value reloads a random lm_head (Inkling-2) or cuts off the new token's logit (Inkling)."""
+    model, tokenizer = _build(VOCAB_TOK, rows)
+    model.config.tie_word_embeddings = False
+    model.lm_head = torch.nn.Linear(model.config.hidden_size, head_rows, bias=False)
+    model.config.unpadded_vocab_size = VOCAB_TOK
+    add_new_tokens(model, tokenizer, new_tokens=["<newA>"])
+    assert model.config.unpadded_vocab_size == expected
