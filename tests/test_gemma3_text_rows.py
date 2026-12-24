@@ -30,10 +30,9 @@ _mapping = getattr(modeling_gemma3, "create_causal_mask_mapping", None)
 _STOCK = getattr(_mapping, "_unsloth_original", _mapping)  # another test may have loaded the patches already
 _REFUSES = _STOCK is not None and "`token_type_ids` is required" in inspect.getsource(_STOCK)
 refusing = pytest.mark.skipif(not _REFUSES, reason = "this Transformers version accepts text rows itself")
+Gemma3Config = modeling_gemma3.Gemma3Config
+Gemma3ForConditionalGeneration = modeling_gemma3.Gemma3ForConditionalGeneration
 
-_MODEL = r'''
-import torch
-from transformers import Gemma3Config, Gemma3ForConditionalGeneration
 
 def tiny():
     size = dict(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 2)
@@ -45,13 +44,15 @@ def tiny():
     torch.manual_seed(0)
     return Gemma3ForConditionalGeneration(config).train()
 
+
 def text_batch():
     ids = (torch.arange(24) * 7 % 49 + 1).view(2, 12)
     mask = torch.ones_like(ids)
     mask[0, :3] = 0
     return dict(input_ids = ids, attention_mask = mask)
-'''
-exec(_MODEL)
+
+
+_MODEL = inspect.getsource(tiny) + inspect.getsource(text_batch)
 
 
 @pytest.fixture
@@ -138,7 +139,9 @@ with contextlib.redirect_stdout(io.StringIO()):
     unsloth_compile_transformers(
         model_type = "gemma3", fast_lora_forwards = False, import_from_cache = False, disable = False, supports_sdpa = [None],
     )
-''' + _MODEL.replace("from transformers import Gemma3Config, Gemma3ForConditionalGeneration", "from transformers import Gemma3Config\nfrom transformers.models.gemma3.modeling_gemma3 import Gemma3ForConditionalGeneration") + r'''
+import torch
+from transformers.models.gemma3.modeling_gemma3 import Gemma3Config, Gemma3ForConditionalGeneration
+''' + _MODEL + r'''
 model = tiny()
 loss = model(**text_batch(), labels = text_batch()["input_ids"]).loss
 loss.backward()

@@ -1907,6 +1907,8 @@ def _packed_head(head):
         getattr(head, name, None) for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
     ):
         return None
+    if not getattr(head, "_unsloth_packed_lm_head", False):
+        return None  # before the import below, which loads the GPU patch modules
     try:
         from unsloth_zoo.fused_losses.packed_head import packed_lm_head
     except Exception:
