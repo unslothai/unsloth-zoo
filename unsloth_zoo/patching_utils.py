@@ -314,6 +314,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # backward graphs are also cached on disk across process restarts.
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     allow_custom_autograd_functions_in_aot_cache()
+    from unsloth_zoo.inductor_libdevice_order import patch_libdevice_before_lookup
+    patch_libdevice_before_lookup()
 
     # Torch compile arguments
     torch_compile_arguments = [
