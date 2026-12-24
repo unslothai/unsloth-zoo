@@ -4701,6 +4701,15 @@ def test_grpo_no_positive_resampling_follows_unsloth_cuda(monkeypatch):
     keys = [_npr_row_key({"prompt": "q", "rubric": value}) for value in (
         {"a": 1, "b": ["x"]}, {"b": ["x"], "a": 1}, {"a": 1, "b": ["y"]}, '{"a":1,"b":["x"]}')]
     assert keys[0] == keys[1] and len(set(keys)) == 3
+    # Tensors, as torch-formatted datasets hold images and numbers, tell rows apart; inside a prompt too.
+    tensors = [torch.zeros(2), torch.ones(2), torch.tensor(1), torch.tensor(2, dtype=torch.bfloat16)]
+    for row in (lambda value: {"prompt": "q", "image": value}, lambda value: {"prompt": [{"content": [value]}]}):
+        assert len({_npr_row_key(row(value)) for value in tensors}) == 4
+        assert _npr_row_key(row(tensors[0])) == _npr_row_key(row(tensors[0].clone().requires_grad_()))
+    one, two = tensors[2:]
+    assert len({_npr_row_key({"prompt": "q", "answer": a, "low": b, "high": c}) for a, b, c in (
+        (one, one, two), (two, one, two), (one, two, one))}) == 3  # which column holds which number counts
+    assert _npr_row_key({"prompt": "q", "images": [one, two]}) != _npr_row_key({"prompt": "q", "images": [two, one]})
 
 
 def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):

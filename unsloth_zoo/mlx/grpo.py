@@ -836,7 +836,7 @@ def _npr_row_key(row):
     """CUDA's row identity: the prompt without media, the other scalar and structured columns, the media hashes."""
     if not isinstance(row, Mapping):
         return hashlib.sha1(repr(row).encode("utf-8", "surrogatepass")).hexdigest()
-    media = set()
+    media = []
 
     def visit(value):
         if isinstance(value, (list, tuple)):
@@ -845,13 +845,14 @@ def _npr_row_key(row):
         elif isinstance(value, Mapping):
             for item in value.values():
                 visit(item)
-        elif hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
+        elif _npr_is_media(value):
             if hasattr(value, "detach"):
-                value = value.detach().cpu().contiguous().numpy()
+                value = value.detach().cpu()
+                value = (value.double() if value.is_floating_point() else value).numpy()  # numpy has no bfloat16
             digest = hashlib.sha1(value.tobytes())
             digest.update(repr((getattr(value, "mode", None), getattr(value, "size", None),
                                 getattr(value, "shape", None))).encode())
-            media.add(digest.hexdigest())
+            media.append((name, digest.hexdigest()))
 
     scalars = []
     for name in sorted(row):
@@ -864,8 +865,13 @@ def _npr_row_key(row):
             except (TypeError, ValueError):
                 pass  # an opaque object has no stable text
         visit(value)
-    text = repr((_npr_text(row.get("prompt")), scalars, sorted(media)))
+    text = repr((_npr_text(row.get("prompt")), scalars, media))
     return hashlib.sha1(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _npr_is_media(value):
+    # A torch tensor has no tobytes; torch-formatted datasets hold numbers as tensors too.
+    return hasattr(value, "detach") or hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape"))
 
 
 def _npr_text(value):
@@ -873,7 +879,7 @@ def _npr_text(value):
         return [_npr_text(item) for item in value]
     if isinstance(value, Mapping):
         return {name: _npr_text(item) for name, item in sorted(value.items())}
-    if hasattr(value, "tobytes") and (hasattr(value, "size") or hasattr(value, "shape")):
+    if _npr_is_media(value):
         return "<media>"
     return value
 
@@ -1010,6 +1016,10 @@ class GRPOBatchPlan:
         self._npr_stats, self._npr_solved, self._npr_keys, self._npr_epochs = {}, set(), {}, {0}
         if no_positive_resampling is not None:
             schedule, self._npr_indexes = list(schedule), no_positive_resampling[2](0)
+            # Any prompt may come later: the shortest, and the longest with its completion, bound every width.
+            rows = range(len(prompt_ids))
+            self._npr_extremes = (min(rows, key=lambda row: len(prompt_ids[row])),
+                                  max(rows, key=lambda row: len(prompt_ids[row]) + max_tokens[row]))
         self._first_pass_slots = first_pass_slots
         self._media_signatures = media_signatures
         self._tokenizer = tokenizer
@@ -1118,7 +1128,7 @@ class GRPOBatchPlan:
         """Every padded width a micro-step of this entry's generation can take."""
         chunk = self._schedule[self._generation_start(index) % len(self._schedule)]
         if self._npr is not None:
-            chunk = range(len(self._prompt_ids))
+            chunk = self._npr_extremes
         low = self._width(min(len(self._prompt_ids[prompt]) for prompt in chunk) + 1)
         high = self._width(max(
             len(self._prompt_ids[prompt]) + self._max_tokens[prompt] for prompt in chunk
