@@ -190,6 +190,24 @@ def test_a_model_without_compressed_tensors_never_imports_the_gpu_patches(monkey
     assert loader._dequantize_compressed_linears(model) is False
 
 
+def test_a_plain_lm_head_never_imports_the_gpu_patches(monkeypatch):
+    """Every CPU generate asks whether the head is packed; fused_losses imports unsloth_zoo.temporary_patches."""
+    import builtins
+
+    from unsloth_zoo.cpu import ops
+
+    asked, real_import = [], builtins.__import__
+
+    def tracking_import(name, *args, **kwargs):
+        if name.startswith("unsloth_zoo.fused_losses"):
+            asked.append(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", tracking_import)
+    assert ops._packed_head(torch.nn.Linear(2, 2)) is None
+    assert asked == []
+
+
 def test_a_plain_checkpoint_loads_16bit_when_the_weights_fit_in_ram(tmp_path, monkeypatch):
     """4-bit only costs CPU time when the 16-bit weights fit: load those (UNSLOTH_CPU_LOAD_IN_4BIT=1 keeps 4-bit)."""
     from unsloth_zoo.cpu import loader
