@@ -402,12 +402,10 @@ def test_a_longer_step_after_a_failed_early_load(host, monkeypatch):
 
     kept = KO._Kept(None)
     kept.entries["experts"] = [(None, [KO._Saved(x, host.take(x))])]
-    monkeypatch.setattr(host, "to_card", no_room)
-    kept.load()
-    monkeypatch.undo()
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "to_card", no_room)
+        kept.load()
     assert KO._STATE.load_oom
-    monkeypatch.setattr(KO, "_DEVICE", host)
-    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
     for tokens in (48, 48):
         KO.step_begin(tokens)
         _run(layers, x)
