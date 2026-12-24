@@ -3511,6 +3511,28 @@ def _check_experts_were_decoded(model, quant):
             )
 
 
+def _is_packed_embedding(module):
+    """An embedding stored as packed integers (Gemma 4 E2B / E4B `embed_tokens_per_layer` of the NVFP4 releases)."""
+    scheme = getattr(getattr(module, "quantization_scheme", None), "weights", None)
+    kind = getattr(scheme, "type", None)
+    return (isinstance(module, torch.nn.Embedding) and getattr(module, "weight_packed", None) is not None
+            and getattr(kind, "value", kind) == "int")
+
+
+def _decode_packed_embedding(module, dtype):
+    """In place: the class (Gemma scales its embeddings) and its buffers stay."""
+    from compressed_tensors.compressors import decompress_module
+
+    with torch.no_grad():
+        decompress_module(module)
+    weight = module.weight.detach().to(dtype)
+    for name in [name for name in module._parameters if name.startswith("weight")]:
+        del module._parameters[name]
+    module.weight = torch.nn.Parameter(weight, requires_grad = False)
+    for name in ("quantization_scheme", "quantization_status", "quantization_enabled", "forward"):
+        vars(module).pop(name, None)
+
+
 def _dequantize_compressed_linears(model):
     """Decode the FP8 / NVFP4 layers of a compressed-tensors model to its own dtype and make it a plain model.
     compressed-tensors itself decodes them in the first forward, so this takes no more memory. PEFT, full finetuning and
@@ -3522,6 +3544,8 @@ def _dequantize_compressed_linears(model):
 
     layers = [(name, module) for name, module in model.named_modules()
               if getattr(module, "weight_scale", None) is not None]
+    embeddings = [module for _, module in layers if _is_packed_embedding(module)]
+    layers = [(name, module) for name, module in layers if not _is_packed_embedding(module)]
     for _, module in layers:
         packed = getattr(module, "weight_packed", None)
         if not isinstance(module, torch.nn.Linear) or (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
@@ -3538,6 +3562,8 @@ def _dequantize_compressed_linears(model):
     class _Tensors(dict):
         get_tensor = dict.__getitem__
 
+    for module in embeddings:
+        _decode_packed_embedding(module, dtype)
     block_size = _fp8_block_size_of(quant)
     while layers:  # popped, so each layer is freed once decoded
         name, module = layers.pop()
@@ -3557,6 +3583,8 @@ def _dequantize_compressed_linears(model):
     if hook is not None:
         hook.remove()
     model.hf_quantizer = None
+    # Trainer reads hf_quantizer of a model marked as quantized.
+    model.is_quantized = False
     for config in (model.config, getattr(model.config, "text_config", None)):
         for name in ("quantization_config", "_pre_quantization_dtype"):
             if config is not None:
