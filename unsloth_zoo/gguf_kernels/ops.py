@@ -188,7 +188,10 @@ def _linear_fused_rows(x, ggml_type, shape, compiled = False):
     The one row limit of eager and compiled code. It is a plain int from the device, the format and the weight's shape,
     never from the row count, so a dynamic graph is compiled once for each side of it and not per batch size.
     One row (the GEMV) is not asked here: it is fused for every format, size and dtype."""
-    if x.dtype == torch.float32 or (compiled and shape[0] * shape[1] <= _COMPILED_DENSE_ELEMS):
+    if x.dtype == torch.float32:
+        return 0
+    # ROCm: compiled code was never timed there, it keeps decode + matmul.
+    if compiled and (shape[0] * shape[1] <= _COMPILED_DENSE_ELEMS or is_rocm_torch()):
         return 0
     if _FUSED_MAX_ROWS is not None:
         return _FUSED_MAX_ROWS

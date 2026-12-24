@@ -37,6 +37,7 @@ def route(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: CAP)
     monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda *a: 0)
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
     monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", 0)
     # The op itself decodes: what is under test is the choice, not the kernels.
     monkeypatch.setattr(gguf_ops, "_linear_impl", lambda x, *a: torch.nn.functional.linear(x, dense))
@@ -94,6 +95,7 @@ def test_small_weights_keep_the_dense_product(route, monkeypatch):
 def test_one_limit_for_eager_and_compiled(monkeypatch):
     x = torch.zeros(1, K, dtype = torch.bfloat16)
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
     monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", N * K)
     monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: 0)
     monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda *a: 8)
@@ -107,3 +109,6 @@ def test_one_limit_for_eager_and_compiled(monkeypatch):
     assert rows(x) == CAP
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", 4)
     assert rows(x) == 4
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: True)
+    assert rows(x) == 4
+    assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N + 1, K), compiled = True) == 0
