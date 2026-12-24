@@ -1950,7 +1950,10 @@ class _checkpointing_by_batch:
         trainer, model = self.trainer, getattr(self.trainer, "model", None)
         owner = next((klass for klass in type(trainer).__mro__ if klass.__module__.startswith("trl.")), None)
         name = owner.__module__.rsplit(".", 1)[-1] if owner is not None else ""
-        if name not in _AUTO_GC_ROWS and name not in ("grpo_trainer", "rloo_trainer"):
+        if name in _AUTO_GC_ROWS:
+            if os.environ.get("UNSLOTH_CPU_PREFERENCE_AUTO_GC", "1").strip().lower() in ("0", "false", "no", "off"):
+                return
+        elif name not in ("grpo_trainer", "rloo_trainer"):
             return
         if not isinstance(model, torch.nn.Module) or getattr(trainer, "is_encoder_decoder", False) \
                 or getattr(model, "_unsloth_cpu_gradient_checkpointing", None) != "unsloth" \
