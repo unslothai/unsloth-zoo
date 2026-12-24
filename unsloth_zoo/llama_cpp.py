@@ -8353,6 +8353,8 @@ def _gguf_shape_problems(model, readers, sample_size):
     problems = []
     for shard, shard_reader in readable:
         tensors = shard_reader.tensors
+        # Since December 2026 llama-quantize pads every tensor to 4 dimensions; one shorter tensor means an unpadded file.
+        padded = all(len(tensor.shape) == 4 for tensor in tensors)
         # Keyed on the shard name too, so equal-sized shards do not sample the
         # same positions and leave the same gaps.
         indices = _gguf_sample_indices(
@@ -8366,7 +8368,8 @@ def _gguf_shape_problems(model, readers, sample_size):
             # GGUF stores dimensions in reverse order.
             gguf_shape = tuple(int(x) for x in reversed(list(tensor.shape)))
             model_shape = shapes[hf_name]
-            if gguf_shape != model_shape:
+            stored_shape = (1,) * (4 - len(model_shape)) + model_shape if padded else model_shape
+            if gguf_shape != stored_shape:
                 problems.append(
                     f"`{tensor.name}` has shape {gguf_shape} but the model's "
                     f"`{hf_name}` has shape {model_shape}"
