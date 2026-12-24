@@ -126,3 +126,26 @@ def test_checkpoint_dtype_probe_runs_no_config_code(tmp_path, monkeypatch):
         raise AssertionError("AutoConfig would run remote config code")
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", refuse)
     assert _stored_checkpoint_dtype(src, local_files_only = True) == torch.bfloat16
+
+
+@pytest.mark.parametrize("kind", ["buffer", "parameter"])
+def test_copied_16bit_save_keeps_the_router_bias_in_float32(kind):
+    from transformers import DeepseekV3Config, DeepseekV3ForCausalLM
+    from unsloth_zoo.cpu import loader
+    model = DeepseekV3ForCausalLM(DeepseekV3Config(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, moe_intermediate_size = 16, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 2, n_routed_experts = 4, num_experts_per_tok = 2, n_group = 1,
+        topk_group = 1, first_k_dense_replace = 0, q_lora_rank = 8, kv_lora_rank = 8, qk_rope_head_dim = 8,
+        v_head_dim = 8, qk_nope_head_dim = 8, max_position_embeddings = 64,
+    )).float()
+    model._keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+    gate, bias = model.model.layers[0].mlp.gate, torch.tensor([0.1234567, 0.2345671, 0.3456712, 0.4567123])
+    del gate.e_score_correction_bias
+    if kind == "buffer":
+        gate.register_buffer("e_score_correction_bias", bias.clone())
+    else:
+        gate.e_score_correction_bias = torch.nn.Parameter(bias.clone())
+    merged, _ = loader._merged_copy(model, "merged_16bit")
+    saved = merged.model.layers[0].mlp.gate.e_score_correction_bias
+    assert saved.dtype == torch.float32 and torch.equal(saved, bias)
+    assert merged.model.embed_tokens.weight.dtype in (torch.bfloat16, torch.float16)

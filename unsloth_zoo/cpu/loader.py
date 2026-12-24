@@ -459,11 +459,12 @@ def _kept_fp32(model):
 
 def _cast_16bit(model, target):
     kept = _kept_fp32(model)
-    fp32 = {name: p.data for name, p in model.named_parameters() if p.dtype == torch.float32 and kept(name)}
+    tensors = lambda: itertools.chain(model.named_parameters(), model.named_buffers())
+    fp32 = {name: t.data for name, t in tensors() if t.dtype == torch.float32 and kept(name)}
     model = model.to(target)
-    for name, p in model.named_parameters():
+    for name, t in tensors():
         if name in fp32:
-            p.data = fp32[name]
+            t.data = fp32[name]
     return model
 
 
