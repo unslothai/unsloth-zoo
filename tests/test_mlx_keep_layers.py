@@ -29,6 +29,7 @@ SIZES = (1024, 16, 2048, 1024, 12 * 3072)
 def machine(monkeypatch):
     state = types.SimpleNamespace(active=2.0e9, peak=2.0e9)
     monkeypatch.setattr(keep.mx, "get_active_memory", lambda: state.active)
+    monkeypatch.setattr(keep._PEAK, "before", 0)
     monkeypatch.setattr(keep, "_get_peak_memory", lambda: state.peak)
     monkeypatch.setattr(keep, "_reset_peak_memory", lambda: setattr(state, "peak", state.active))
     monkeypatch.setattr(keep.mx, "get_peak_memory", keep.mx.get_peak_memory)
