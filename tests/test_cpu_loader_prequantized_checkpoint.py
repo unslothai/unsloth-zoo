@@ -177,6 +177,19 @@ def test_a_model_without_fp8_dequantize_never_imports_the_gpu_model_stack(monkey
     assert attempted == []
 
 
+@pytest.mark.parametrize("quant", [None, FP8], ids = ["dense", "deepseek-fp8"])
+def test_a_model_without_compressed_tensors_never_imports_the_gpu_patches(monkeypatch, quant):
+    """saving_utils imports unsloth_zoo.temporary_patches, the GPU patch modules."""
+    import sys
+
+    from unsloth_zoo.cpu import loader
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.saving_utils", None)  # importing it now raises
+    model = torch.nn.Linear(2, 2)
+    model.config = types.SimpleNamespace(quantization_config = quant)
+    assert loader._dequantize_compressed_linears(model) is False
+
+
 def test_a_plain_checkpoint_loads_16bit_when_the_weights_fit_in_ram(tmp_path, monkeypatch):
     """4-bit only costs CPU time when the 16-bit weights fit: load those (UNSLOTH_CPU_LOAD_IN_4BIT=1 keeps 4-bit)."""
     from unsloth_zoo.cpu import loader
