@@ -6,6 +6,7 @@ hits it, edited guard code or another SDPA switch misses, and UNSLOTH_CACHE_SDPA
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -16,6 +17,8 @@ _inductor_config = pytest.importorskip("torch._inductor.config")
 
 if not hasattr(_inductor_config, "unsafe_marked_cacheable_functions"):
     pytest.skip("this torch cannot declare a function cacheable", allow_module_level = True)
+if sys.platform == "win32" and shutil.which("cl") is None:
+    pytest.skip("torch needs the MSVC compiler (cl) to compile for the CPU", allow_module_level = True)
 
 _CHILD = textwrap.dedent("""
     import json, sys
