@@ -96,3 +96,25 @@ def test_merged_save_over_an_earlier_adapter(base, tmp_path, method):
     _assert_loads_like(tmp_path / "out", tmp_path / "clean", load_in_4bit = method == "merged_4bit")
     moved = _tensors(_load(tmp_path / "out" / "lora_adapter_before_merge")[0])
     assert all(mx.array_equal(moved[name], value).item() for name, value in adapter.items())
+
+
+@pytest.mark.parametrize("sharded_first", [True, False])
+@pytest.mark.parametrize("method", ["merged_16bit", "merged_4bit"])
+def test_merged_save_over_an_earlier_merged_save(base, tmp_path, monkeypatch, method, sharded_first):
+    import mlx_lm.utils as lm
+    one_shard = lm.make_shards
+
+    def two_shards(weights, *args, **kwargs):
+        items = list(weights.items())
+        return [dict(items[::2]), dict(items[1::2])]
+
+    out, clean = tmp_path / "out", tmp_path / "clean"
+    first, second = (two_shards, one_shard) if sharded_first else (one_shard, two_shards)
+    monkeypatch.setattr(lm, "make_shards", first)
+    model, tokenizer = _lora(base)
+    model.save_pretrained_merged(str(out), tokenizer, save_method = "merged_16bit")
+    monkeypatch.setattr(lm, "make_shards", second)
+    model, tokenizer = _lora(base)
+    for folder in (out, clean):
+        model.save_pretrained_merged(str(folder), tokenizer, save_method = method)
+    _assert_loads_like(out, clean, load_in_4bit = method == "merged_4bit")

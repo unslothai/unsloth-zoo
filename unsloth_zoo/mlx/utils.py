@@ -18343,8 +18343,8 @@ _MODEL_WEIGHT_SUFFIXES = (
     ".pth",
 )
 _MODEL_SIDECAR_SUFFIXES = (".json", ".jinja", ".model", ".txt", ".py")
-# Merged saves emit MLX weights: a copied GPTQ/AWQ descriptor would mis-detect the export as packed.
-_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json"})
+# Merged saves emit MLX weights: a copied GPTQ/AWQ or ModelOpt descriptor would mis-detect the export as packed.
+_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json", "hf_quant_config.json"})
 
 
 def _asset_link_stays_in_the_model(file, source):
@@ -19048,6 +19048,31 @@ def _move_aside_lora_adapter(directory):
     )
 
 
+# Every shard spelling in use, with the .tmp of an interrupted save; other names, such as model-mtp.safetensors, stay.
+_MERGED_WEIGHT_FILE = re.compile(r"model(\.safetensors)?(-\d{5}(-of-\d{5})?)?(\.tmp)?\.safetensors")
+
+
+def _remove_earlier_weights(directory):
+    """Remove weight files the index just written does not name: mlx-lm loads every model*.safetensors, index or not.
+    ModelOpt's hf_quant_config.json goes too, since it labels the new weights FP8 / NVFP4."""
+    try:
+        index = json.loads((directory / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        keep = set(index["weight_map"].values())
+    except (OSError, ValueError, KeyError):
+        return
+    removed = []
+    for name in sorted(os.listdir(directory)):
+        if name != "hf_quant_config.json" and (name in keep or not _MERGED_WEIGHT_FILE.fullmatch(name)):
+            continue
+        try:
+            os.remove(directory / name)   # a link is unlinked, never followed
+            removed.append(name)
+        except OSError as error:
+            print(f"Unsloth: Warning: could not remove {directory / name} from an earlier save: {error}")
+    if removed:
+        print(f"Unsloth: Removed {len(removed)} file(s) an earlier save left in {directory}: {', '.join(removed)}")
+
+
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
@@ -19124,8 +19149,9 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
     _save_model_files(path, model, blocks)
     config = _get_model_config(model)
 
-    # Only once the weights are written, so a failed save leaves the adapter in place.
+    # Only once the new weights are written, so a failed write does not cost the old ones.
     _move_aside_lora_adapter(path)
+    _remove_earlier_weights(path)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)

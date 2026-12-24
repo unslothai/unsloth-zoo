@@ -29,6 +29,7 @@ ADAPTER = {
         "unsloth_gguf.json", "mtp_head.safetensors",
     )
 }
+SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
 
 
 @pytest.fixture(autouse = True, scope = "module")
@@ -87,15 +88,31 @@ def test_an_earlier_adapter_is_moved_aside_each_time(save, tmp_path):
     assert not (tmp_path / "lora_adapter_before_merge_3").exists()
 
 
-def test_a_failed_save_leaves_the_adapter_in_place(save, tmp_path):
-    _write(tmp_path, ADAPTER)
+def test_a_failed_save_leaves_the_folder_as_it_was(save, tmp_path):
+    files = {**ADAPTER, **dict.fromkeys(SHARDS, b"old")}
+    _write(tmp_path, files)
     with pytest.raises(OSError, match = "disk full"):
         save(tmp_path, error = OSError("disk full"))
-    assert _read(tmp_path) == ADAPTER and not (tmp_path / "lora_adapter_before_merge").exists()
+    assert _read(tmp_path) == files and not (tmp_path / "lora_adapter_before_merge").exists()
 
 
-def test_an_adapter_in_the_source_folder_is_not_copied(save, tmp_path):
-    _write(tmp_path / "base", {**ADAPTER, "generation_config.json": b"{}"})
+def test_files_of_the_source_folder_that_redirect_a_load_are_not_copied(save, tmp_path):
+    _write(tmp_path / "base", {**ADAPTER, "hf_quant_config.json": b"{}", "generation_config.json": b"{}"})
     save(tmp_path / "out", source = str(tmp_path / "base"))
-    assert "generation_config.json" in _read(tmp_path / "out")
-    assert "adapter_config.json" not in _read(tmp_path / "out")
+    copied = _read(tmp_path / "out")
+    assert "generation_config.json" in copied and not {"adapter_config.json", "hf_quant_config.json"} & copied.keys()
+
+
+@pytest.mark.parametrize("before, after", [
+    (SHARDS, ("model.safetensors",)),
+    (("model.safetensors",), SHARDS),
+    (("model-00001-of-00003.safetensors", "model-00003-of-00003.safetensors"), SHARDS),
+    (("model.safetensors-00001-of-00002.safetensors", "model-00001.safetensors", "model.tmp.safetensors"), SHARDS),
+], ids = ["to_single", "to_shards", "fewer_shards", "other_spellings"])
+def test_weights_of_an_earlier_save_are_removed(save, tmp_path, before, after):
+    other = dict.fromkeys(("pytorch_model.bin", "model-vision.safetensors", "optimizer.safetensors", "a.gguf"), b"mine")
+    _write(tmp_path, {**dict.fromkeys((*before, "hf_quant_config.json"), b"old"), **other})
+    save(tmp_path, weights = after)
+    left = _read(tmp_path)
+    assert {name for name in left if name.startswith("model")} == {*after, "model.safetensors.index.json", "model-vision.safetensors"}
+    assert "hf_quant_config.json" not in left and other.items() <= left.items()
