@@ -443,6 +443,24 @@ def _merged_16bit_dtype(model):
     return torch.bfloat16 if cpu_bf16_supported() else torch.float16
 
 
+def _kept_fp32(model):
+    """Matches the parameters a 16-bit save leaves in fp32, as on GPU (_cast_state_dict_16bit): what transformers always
+    loads in fp32, e.g. a MoE router's e_score_correction_bias, where 16 bits change which experts are picked."""
+    names = {name for module in model.modules() for name in getattr(module, "_keep_in_fp32_modules_strict", None) or ()}
+    pattern = "|".join(rf"(^|\.){re.escape(name)}($|\.)" for name in sorted(names))
+    return re.compile(pattern).search if names else (lambda name: None)
+
+
+def _cast_16bit(model, target):
+    kept = _kept_fp32(model)
+    fp32 = {name: p.data for name, p in model.named_parameters() if p.dtype == torch.float32 and kept(name)}
+    model = model.to(target)
+    for name, p in model.named_parameters():
+        if name in fp32:
+            p.data = fp32[name]
+    return model
+
+
 def _fp32_weights_fit(model_name, token, revision, trust_remote_code, **kwargs):
     """(bytes, free RAM) when float32 frozen storage pays on this host (``_fp32_frozen_storage_pays``) and the whole
     model in float32 takes at most a quarter of the free RAM, else None (also when either is unknown). Then the frozen
@@ -3562,7 +3580,7 @@ def _merged_copy(model, save_method):
             # Before .to(): it would cast the fp8 codes without their scale.
             _dequantize_fp8_tables(model)
             if save_method == "merged_16bit" and model.dtype == torch.float32:
-                model = model.to(_merged_16bit_dtype(model))
+                model = _cast_16bit(model, _merged_16bit_dtype(model))
             elif save_method == "merged_float32":
                 model = model.to(torch.float32)
         return model, False
@@ -3592,7 +3610,7 @@ def _merged_copy(model, save_method):
             != merged.get_output_embeddings().weight.data_ptr()):
         merged.config.tie_word_embeddings = False
     if save_method == "merged_16bit" and merged.dtype == torch.float32:
-        merged = merged.to(target)
+        merged = _cast_16bit(merged, target)
     elif save_method == "merged_float32":
         merged = merged.to(torch.float32)
     return merged, False
@@ -4331,6 +4349,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     target = _merged_16bit_dtype(hf) if save_method == "merged_16bit" and model_dtype == torch.float32 else None
     if save_method == "merged_float32":
         target = torch.float32
+    kept_fp32 = _kept_fp32(hf) if save_method == "merged_16bit" else (lambda name: None)
     # bf16-stored frozen weights are upcast to fp32 first, as the copying path does (unrounded merge / GGUF staging).
     shared = {}
     for name, module in hf.named_parameters(remove_duplicate = False):
@@ -4415,7 +4434,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
             make, dtype = (lambda t = tensor: t.detach()), tensor.dtype
-        if target is not None and dtype.is_floating_point:
+        if target is not None and dtype.is_floating_point and not (dtype == torch.float32 and kept_fp32(out)):
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
     if expert_adapters or not _prepare_stream_save_layout(hf, entries, allow_rename = bool(packed)):
@@ -4695,6 +4714,9 @@ def _patched_converter(converter):
 
 
 def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
+    refuse = getattr(self, "unsloth_refuse_merged_gguf", None)
+    if callable(refuse):  # a model llama.cpp's converter cannot read: before the merge is written
+        refuse()
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
