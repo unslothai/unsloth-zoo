@@ -20526,13 +20526,15 @@ def _shortlist_widths():
 class _SparseDrafter:
     """A proposal owns its shortlist until the selector consumes it; the head keeps only its weights."""
 
+    HEAD_TIMINGS = 4
+
     def __init__(self, model, target, original, bindings):
         self.model, self.target, self.original, self.bindings = model, target, original, bindings
         self.head, self.selector = model.lm_head, model.candidate_selector
         self.hidden, self.logits, self.select = model._hidden, model._logits, self.selector.select
         self.window_context = model._window_context if any(name == "_window_context" for _, name, _ in bindings) else None
         self.sparse_calls = 0
-        self._head_seconds = None
+        self._head_seconds = []
 
     def _eligible(self, batch, length, sampler, hidden):
         model, head, selector = self.model, self.head, self.selector
@@ -20562,9 +20564,10 @@ class _SparseDrafter:
         shape = _sparse_head_shape(self.head)
         return None if shape is None else _HeadScan(shape[0], tokens)
 
-    def head_seconds(self):
-        if self._head_seconds is not None:
-            return self._head_seconds
+    def head_seconds(self, retime = False):
+        """The fastest timing of the whole head, as other work on the GPU only slows one; `retime` adds one, up to `HEAD_TIMINGS`."""
+        if self._head_seconds and not (retime and len(self._head_seconds) < self.HEAD_TIMINGS):
+            return min(self._head_seconds)
         shape = _sparse_head_shape(self.head)
         if shape is None or mx.default_device() != mx.gpu:
             return None
@@ -20577,8 +20580,8 @@ class _SparseDrafter:
         started = time.perf_counter()
         for _ in range(2):
             mx.eval(_sparse_head_candidates(self.head, probe, shape, None)[0])
-        self._head_seconds = (time.perf_counter() - started) / 2
-        return self._head_seconds
+        self._head_seconds.append((time.perf_counter() - started) / 2)
+        return min(self._head_seconds)
 
     def __call__(self, last_bonus, hidden, cache, block_size, sampler, token_dtype = mx.int32, scan = None, *, retain = None):
         model, selector, original = self.model, self.selector, self.model.draft_block

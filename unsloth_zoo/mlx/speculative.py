@@ -2325,6 +2325,7 @@ class SpeculativeEngine:
     _round_budget: ExitStack | None = None
     _round_started: float | None = None
     _step_started: float | None = None
+    _head_due = True   # its drafter's head is timed once each time it fills from empty: never in the middle of a reply
     _step_resumed: float | None = None
     _step_work: int = 0
     _plain_pipelined: bool = False
@@ -2449,7 +2450,7 @@ class SpeculativeEngine:
         token_wall_s = None if cost is None else cost.value
         if token_wall_s is None or token_wall_s <= 0:
             return 0.0
-        head_s = head_seconds()
+        head_s, self._head_due = head_seconds(self._head_due), False
         if head_s is None:
             return None
         lost, prob = 0.0, 1.0
@@ -2493,6 +2494,8 @@ class SpeculativeEngine:
                 state.draft, draft_cache = self.drafter.start(row.prompt, row.hidden, state.pending)
             self.draft_cache = _join(self.draft_cache, draft_cache, len(self._rows))
         self._cache = _join(self._cache, row.cache, len(self._rows))
+        if not self._rows:
+            self._head_due = True
         self._rows.append(state)
         self._refresh_batch_rounds()
         self._prepared_plan = self._round_started = None

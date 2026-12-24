@@ -6651,7 +6651,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
     draft = inference._SparseDrafter.__new__(inference._SparseDrafter)
     draft.head = head
     draft.model = SimpleNamespace(config = SimpleNamespace(block_size = 5))
-    draft._head_seconds = None
+    draft._head_seconds = []
     first = draft.head_seconds()
     assert isinstance(first, float) and first > 0
     with monkeypatch.context() as patch:
@@ -6664,7 +6664,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
             lost += k * prob
         return head_s / (lost * eng.token_wall_cost.value)
     calibrations = []
-    fake_draft = SimpleNamespace(head_seconds = lambda: calibrations.append(1) or first)
+    fake_draft = SimpleNamespace(head_seconds = lambda retime: calibrations.append(1) or first)
     controller = S.DraftController(max_depth = 3)
     for ema, p in zip(controller.draft_acceptance, (0.5, 0.5, 0.5)):
         ema.value, ema.count = p, 5
@@ -6691,7 +6691,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
             wrapped.tree = orig_draft.tree
         base_tokens = [1, 2, 3, 8200] if seed is None else list(seed)
         wrapped.head_scan = lambda tokens: inference._HeadScan(N, base_tokens)
-        wrapped.head_seconds = lambda: (on_head() if on_head is not None else first)
+        wrapped.head_seconds = lambda retime: (on_head() if on_head is not None else first)
         drafter._draft = wrapped
         return drafter
     def add_row(eng, drafter, prompt_idx = 0, uid = 0, **kw):
@@ -6735,7 +6735,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         assert_close_collects(h1)
     finish_cals = []
     with monkeypatch.context() as patch:
-        patch.setattr(drafter1._draft, "head_seconds", lambda: finish_cals.append(1) or first)
+        patch.setattr(drafter1._draft, "head_seconds", lambda retime: finish_cals.append(1) or first)
         eng_fin = S.SpeculativeEngine(model, _script(("draft", 3), ("draft", 3)), drafter1)
         add_row(eng_fin, drafter1, stop_tokens = frozenset(first_step_tokens))
         gen_fin = eng_fin.step()
