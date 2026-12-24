@@ -2316,6 +2316,11 @@ class FastCPUModel:
             task_type = task,
             **kwargs,
         )
+        # Before the adapters exist, as on GPU: what LoRA on this model's routed experts adds.
+        cost_note = getattr(model, "unsloth_expert_lora_cost_note", None)
+        note = cost_note(config) if callable(cost_note) else None
+        if note:
+            print(note)
         FastCPUModel._prepare(model, use_gradient_checkpointing)
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
