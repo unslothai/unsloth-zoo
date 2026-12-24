@@ -74,6 +74,42 @@ def plain_transformers(monkeypatch):
         monkeypatch.setattr(holder, "should_convert_module", plain.should_convert_module)
 
 
+def _routers(model):
+    return {name: type(module).__name__ for name, module in model.named_modules() if name.endswith(".router.proj")}
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_checkpoint_saved_with_a_4_bit_router_still_loads(tmp_path, monkeypatch, plain_transformers, sharded):
+    from unsloth_zoo.cpu import loader
+
+    monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tokenizer())
+    torch.manual_seed(0)
+    source, saved, again = (str(tmp_path / name) for name in ("source", "saved", "again"))
+    transformers.AutoModelForCausalLM.from_config(_gemma4()).to(torch.bfloat16).save_pretrained(source)
+
+    def load(path):
+        model = FastCPUModel.from_pretrained(path, load_in_4bit = True, max_seq_length = 32)
+        return model[0] if isinstance(model, tuple) else model
+
+    ids = torch.arange(12)[None]
+    with monkeypatch.context() as before:
+        before.setattr(loader, "patch_should_convert_module", lambda: None)
+        old = load(source)
+    if set(_routers(old).values()) != {"Linear4bit"}:
+        pytest.skip("transformers 4.x never quantized the router")
+    old.save_pretrained(saved, **({"max_shard_size": "20KB"} if sharded else {}))
+    model = load(saved)
+    assert set(_routers(model).values()) == {"Linear4bit"}
+    with torch.no_grad():
+        assert torch.equal(model(input_ids = ids).logits, old(input_ids = ids).logits)
+
+    fresh = load(source)
+    assert set(_routers(fresh).values()) == {"Linear"}
+    fresh.save_pretrained(again)
+    assert set(_routers(load(again)).values()) == {"Linear"}
+
+
 @pytest.mark.parametrize("config, router", [(_gemma4, ".router.proj"), (_jetmoe, ".router.layer")])
 def test_router_stays_in_16_bit(tmp_path, monkeypatch, plain_transformers, config, router):
     from unsloth_zoo.cpu import loader
@@ -111,3 +147,22 @@ def test_names_match_whole_parts_of_the_path(plain_transformers, name, kept):
     patch_should_convert_module()
     assert utils.should_convert_module is patched
     assert patched(name, SKIP_QUANTIZATION_MODULES) is not kept
+
+
+def test_patch_keeps_the_wrapper_of_unsloth(plain_transformers, monkeypatch):
+    from unsloth_zoo.quantization_skip_names import patch_should_convert_module
+
+    utils = pytest.importorskip("transformers.quantizers.quantizers_utils")
+    if not hasattr(utils, "should_convert_module"):
+        pytest.skip("transformers 4.x has no should_convert_module")
+    plain = utils.should_convert_module
+
+    def patched_should_convert_module(name, patterns = None):
+        return name != "model.aliased" and plain(name, patterns)
+
+    patched_should_convert_module._original_should_convert_module = plain
+    monkeypatch.setattr(utils, "should_convert_module", patched_should_convert_module)
+    patch_should_convert_module()
+    assert not utils.should_convert_module("model.aliased", ["router"])
+    assert not utils.should_convert_module("model.layers.0.router.proj", ["router"])
+    assert utils.should_convert_module("model.layers.0.q_proj", ["router"])

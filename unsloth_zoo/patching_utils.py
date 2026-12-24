@@ -1268,8 +1268,7 @@ if _transformers_bnb is not None and \
     _transformers_bnb._replace_with_bnb_linear = _unsloth_replace_with_bnb_linear  # noqa: F821
 pass
 
-# transformers 5.x no longer has the _replace_with_bnb_linear patched above. A bitsandbytes too broken to import leaves
-# _transformers_bnb None, which rules out 4.x's function the same way 5.x does.
+# transformers 5.x, or a bitsandbytes too broken to import (_transformers_bnb None).
 if _transformers_bnb is None or not hasattr(_transformers_bnb, "_replace_with_bnb_linear"):
     from .quantization_skip_names import patch_should_convert_module
     patch_should_convert_module(_transformers_bnb)
