@@ -206,7 +206,7 @@ def _case(family, kind, shards, scenario, tmp_path):
 def _check(names, written, want, base, plain):
     assert not plain["missing"] and not plain["unexpected"], (plain["missing"][:4], plain["unexpected"][:4])
     distance = lambda a, b: ((a - b).norm() / b.norm()).item()
-    assert distance(plain["logits"], want) < 0.1 < 0.3 < distance(want, base), (distance(plain["logits"], want), distance(want, base))
+    assert distance(plain["logits"], want) < 0.05 < 0.3 < distance(want, base), (distance(plain["logits"], want), distance(want, base))
 
 
 @pytest.mark.parametrize("scenario", ["experts", "attention"])
