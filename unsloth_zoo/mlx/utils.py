@@ -3779,12 +3779,8 @@ def _vlm_encodes_both_media(model_type):
 
     if model_type in _VLM_MIXED_MEDIA_MODEL_TYPES:
         return True
-    if not _MIXED_MEDIA_EMBEDDERS:
-        return False
-    try:
-        model_cls = importlib.import_module(f"mlx_vlm.models.{model_type}").Model
-    except Exception:
-        return False
+    # Looked up, not imported: a loaded model's module is always there.
+    model_cls = getattr(sys.modules.get(f"mlx_vlm.models.{model_type}"), "Model", None)
     return getattr(model_cls, "get_input_embeddings", None) in _MIXED_MEDIA_EMBEDDERS
 
 
