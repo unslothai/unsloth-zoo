@@ -65,13 +65,26 @@ def plain_transformers(monkeypatch):
     utils = pytest.importorskip("transformers.quantizers.quantizers_utils")
     if not hasattr(utils, "should_convert_module"):
         return  # transformers 4.x
-    spec = importlib.util.spec_from_file_location("transformers.quantizers._plain_quantizers_utils", utils.__file__)
-    plain = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plain)
     import transformers.integrations.bitsandbytes as integration
+    import transformers.quantizers.quantizer_bnb_4bit as quantizer
 
+    def fresh(module):
+        name = module.__name__.replace("quantizers.", "quantizers._plain_")
+        spec = importlib.util.spec_from_file_location(name, module.__file__)
+        plain = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plain)
+        return plain
+
+    plain = fresh(utils)
     for holder in (utils, integration):
         monkeypatch.setattr(holder, "should_convert_module", plain.should_convert_module)
+    # GPU patches also put expert stacks in 4-bit, which no CPU load does.
+    plain = fresh(quantizer).Bnb4BitHfQuantizer
+    for name in [name for name in vars(quantizer.Bnb4BitHfQuantizer) if not name.startswith("__")]:
+        if name in vars(plain):
+            monkeypatch.setattr(quantizer.Bnb4BitHfQuantizer, name, vars(plain)[name])
+        elif callable(vars(quantizer.Bnb4BitHfQuantizer)[name]):
+            monkeypatch.delattr(quantizer.Bnb4BitHfQuantizer, name)
 
 
 def _routers(model):
