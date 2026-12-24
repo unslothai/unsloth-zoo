@@ -5928,6 +5928,8 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
                 elif name in keys:
                     state[companion] = f.get_tensor(name)
             state["weight_shape"] = torch.tensor(plan["logical"][base])
+            if dtype is torch.float32:
+                state["weight_scale"] = state["weight_scale"].to(dtype)  # the decode is rounded to the dtype of the scale
             state = {k: v.to(device) for k, v in state.items()}
             weight = _decompress_int_packed(state, bases[base])
             tensors[base + ".weight"] = weight.to(dtype).cpu().contiguous()
