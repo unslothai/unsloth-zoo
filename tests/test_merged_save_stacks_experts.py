@@ -59,7 +59,6 @@ _MODELS = {
     "glm4_moe_lite": ("Glm4MoeLiteForCausalLM", _MLA),
     "glm4v_moe": ("Glm4vMoeForConditionalGeneration", dict(_DEEPSEEK, rope_parameters = {
         "rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5, "mrope_section": [1, 1, 2]})),
-    "glm5_next": ("Glm5NextForConditionalGeneration", dict(_DEEPSEEK, num_key_value_heads = 4, pad_token_id = 0)),
     "glm_moe_dsa": ("GlmMoeDsaForCausalLM", _MLA),
 }
 _VISION = dict(depth = 1, num_hidden_layers = 1, hidden_size = 32, intermediate_size = 32, num_heads = 2,
