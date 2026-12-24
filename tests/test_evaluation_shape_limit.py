@@ -2,10 +2,10 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 """A compiled block whose graph depends on the data stops compiling in evaluation after a few shapes, gives the same
-numbers, and trains compiled as before. The case: a compiled function that gets the
-tokens per expert as a list of ints. Dynamo specializes the sizes 0 and 1, so every new set of experts with no token or
-one token is a new graph; short texts and many experts give a new set each time."""
+numbers, and trains compiled as before. Dynamo specializes the sizes 0 and 1, so tokens per expert as ints give a new
+graph for almost every text."""
 
+import pytest
 import torch
 import torch._dynamo.utils as dynamo_utils
 
@@ -64,8 +64,7 @@ def evaluate(block, forward):
     return out, graphs() - start
 
 
-# Unsloth's settings (patching_utils.patch_torch_compile): counts go into the graph, the limit is out of reach.
-# torch's own patcher: monkeypatch does not give the config back on torch 2.15.
+# patch_torch_compile's settings; monkeypatch does not give the config back on torch 2.15.
 @torch._dynamo.config.patch(
     capture_scalar_outputs = True, capture_dynamic_output_shape_ops = True, recompile_limit = 1024
 )
@@ -144,8 +143,54 @@ def test_runs_and_graph_breaks_do_not_count(monkeypatch):
 
 @torch.no_grad()
 def test_a_shape_hidden_inside_stops_within_one_text(monkeypatch):
-    # Granite MoE on Windows: one text, the same input shape in 24 layers, new tokens per expert in each of them.
     c = Counted(monkeypatch, lambda layer, x: True, graphs = 2)
     for block in [layer() for _ in range(24)]:
         c.forward(block, torch.ones(8))
     assert (c.compiled, c.eager) == (17, 7)
+
+
+class Experts(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+    def forward(self, x):
+        return x @ self.weight
+
+
+def param_lora_layers(n):
+    peft = pytest.importorskip("peft")
+    if "target_parameters" not in peft.LoraConfig.__dataclass_fields__:
+        pytest.skip("PEFT without LoRA on parameters")
+    model = torch.nn.Sequential(*[torch.nn.Sequential(Experts()) for _ in range(n)])
+    config = peft.LoraConfig(r = 1, target_modules = [], target_parameters = [f"{i}.0.weight" for i in range(n)])
+    return list(peft.get_peft_model(model, config).eval().base_model.model)
+
+
+@torch.no_grad()
+def test_generation_of_an_moe_with_lora_on_its_experts_stays_compiled(monkeypatch):
+    # Each layer builds one graph for prompts and one for single tokens, whatever the prompt lengths.
+    seen = set()
+
+    def once_per_layer(block, x):
+        key = (id(block), len(x) == 1)
+        new = key not in seen
+        seen.add(key)
+        return new
+
+    c = Counted(monkeypatch, once_per_layer)
+    layers = param_lora_layers(48)
+    for n in (8, 1, 1, 9, 1, 10, 1):
+        for block in layers:
+            c.forward(block, torch.ones(n))
+    assert (c.compiled, c.eager) == (48 * 7, 0)
+
+
+@torch.no_grad()
+def test_changing_shapes_with_lora_on_the_experts_still_stop(monkeypatch):
+    c = Counted(monkeypatch, lambda layer, x: True)
+    layers = param_lora_layers(3)
+    for n in range(20):
+        for block in layers:
+            c.forward(block, torch.ones(n))
+    assert (c.compiled, c.eager) == (3 * 4 + 17, 60 - 29)
