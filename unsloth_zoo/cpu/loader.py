@@ -1748,6 +1748,8 @@ class FastCPUModel:
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
+            if getattr(model, "_unsloth_cpu_image_text", False):
+                _freeze_outside_text_model(model)
             FastCPUModel._prepare(model, use_gradient_checkpointing)
         # Chunked CE is off with return_logits, so the GA-aware router loss carries the aux loss.
         patch_cpu_router_aux_ga(model)
@@ -2861,14 +2863,29 @@ def _copy_processor_files(model, save_directory):
             shutil.copyfile(path, target)
 
 
-def _linears_outside_text_model(model):
+def _text_model_prefixes(model):
     text_config = model.config.get_text_config()
-    prefixes = tuple(name + "." for name, module in model.named_modules()
-                     if name and type(getattr(module, "config", None)) is type(text_config))
+    return tuple(name + "." for name, module in model.named_modules()
+                 if name and type(getattr(module, "config", None)) is type(text_config))
+
+
+def _linears_outside_text_model(model):
+    prefixes = _text_model_prefixes(model)
     head = model.get_output_embeddings()
     return [name for name, module in model.named_modules()
             if isinstance(module, torch.nn.Linear) and module is not head and not name.startswith(prefixes)] \
         if prefixes else []
+
+
+def _freeze_outside_text_model(model):
+    prefixes = _text_model_prefixes(model)
+    if not prefixes:
+        return
+    head = model.get_output_embeddings()
+    kept = {id(p) for p in head.parameters()} if head is not None else set()
+    for name, param in model.named_parameters():
+        if not name.startswith(prefixes) and id(param) not in kept:
+            param.requires_grad_(False)
 
 
 def _load_with_its_weights(auto_class, model_name, **kwargs):

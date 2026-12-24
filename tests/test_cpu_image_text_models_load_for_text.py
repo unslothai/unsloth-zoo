@@ -107,6 +107,16 @@ def test_loads_and_trains_on_text(tmp_path, name, targets):
     assert model(input_ids = IDS, labels = IDS).loss < first
 
 
+@pytest.mark.parametrize("name", MODELS)
+def test_full_finetuning_trains_only_the_text_model(tmp_path, name):
+    _save(name, tmp_path)
+    model = _load(tmp_path, full_finetuning = True).train()
+    model(input_ids = IDS, labels = IDS).loss.backward()
+    for n, p in model.named_parameters():
+        assert p.requires_grad != _in_tower(n), n
+        assert p.grad is not None or _in_tower(n) or ".experts." in n, n
+
+
 def test_adapter_reloads(tmp_path):
     _save("qwen3_vl", tmp_path / "base")
     model = _lora(_load(tmp_path / "base")).eval()
