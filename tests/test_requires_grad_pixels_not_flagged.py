@@ -1,3 +1,19 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 """The gradient of the raw pixels is not computed: adapters of a vision tower get the same gradients without it."""
 
 import importlib
@@ -243,3 +259,33 @@ def test_same_pixels_twice():
     for _ in range(2):
         tower(x).sum().backward()
         assert x.grad is None
+
+
+class _Neck(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(8, 8, 1).requires_grad_(False)
+
+    def forward(self, features):
+        return self.conv(features["x"] if isinstance(features, dict) else features[0])
+
+
+class _WithNeck(_InPlace):
+    def __init__(self, wrap):
+        super().__init__()
+        self.neck, self.wrap = _Neck(), wrap
+
+    def forward(self, pixel_values):
+        h = self.patch_embed(pixel_values).permute(0, 2, 3, 1)
+        for block in self.blocks:
+            h = block(h)
+        return self.neck(self.wrap(h.permute(0, 3, 1, 2)))
+
+
+@pytest.mark.parametrize("wrap", [lambda h: [h], lambda h: {"x": h}], ids=["list", "dict"])
+def test_frozen_convolution_behind_the_layers_keeps_their_gradient(wrap):
+    tower = _WithNeck(wrap)
+    P.requires_grad_for_gradient_checkpointing(_Model(tower))
+    x = torch.randn(2, 3, 8, 8)
+    tower(x).sum().backward()
+    assert x.grad is None and all(block.weight.grad is not None for block in tower.blocks)
