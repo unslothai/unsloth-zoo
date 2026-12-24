@@ -307,8 +307,11 @@ class _State:
 
 def _free_pool():
     try:
+        from . import gradient_checkpointing as gc
         from .saved_attention import release_saved_attention_host_pool
         release_saved_attention_host_pool()
+        with gc._PINNED_LOCK:
+            gc._empty_host_cache()   # torch keeps released blocks page-locked: without this no RAM comes back
     except Exception:
         pass
 
