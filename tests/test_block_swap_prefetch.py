@@ -363,13 +363,15 @@ def test_slot_fences_only_ever_hold_submitted_decodes(monkeypatch):
     base = _stack()
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
     submitted = []
-    real = _cmod.DeviceDecoder.fetch
+    # The codec the swap uses: not _cmod when another test file of this process imported it first.
+    decoder = _mod._codec().DeviceDecoder
+    real = decoder.fetch
 
     def fetch(self, codec, blob, out_u8, copy_stream, done):
         submitted.append(done)
         return real(self, codec, blob, out_u8, copy_stream, done)
 
-    monkeypatch.setattr(_cmod.DeviceDecoder, "fetch", fetch)
+    monkeypatch.setattr(decoder, "fetch", fetch)
     layers = copy.deepcopy(base)
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 2)))
     sw = BlockSwap(layers, 9, prefetch_depth = 2, placement = "tail")
