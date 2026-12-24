@@ -82,6 +82,7 @@ from .flex_attention_bwd import *
 from .inductor_stride_guard import *
 from .grouped_mm_fallback_backward import *
 from .inductor_nonowning_inplace import *
+from ..inductor_thread_compile import patch_inductor_threaded_kernels
 from .remote_code_vlm import *
 from .vl_video_rope_index import *
 # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
