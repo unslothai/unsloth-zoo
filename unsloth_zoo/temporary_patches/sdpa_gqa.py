@@ -17,6 +17,7 @@
 # Pre torch 2.14 mem-efficient rejects enable_gqa and flash rejects fp32, so GQA SDPA falls to math; repeat k/v instead,
 # unless SDPA would run the enable_gqa call on cuDNN, which takes GQA natively.
 
+import functools
 import torch
 
 __all__ = []
@@ -119,3 +120,85 @@ def make_gqa_sdpa(scaled_dot_product_attention = None):
             enable_gqa = groups != 1,
         )
     return gqa_sdpa
+
+
+def _packed_lengths(packed_seq_lengths):
+    # Kept on the tensor: one host sync per batch, not per layer.
+    cached = getattr(packed_seq_lengths, "_unsloth_lengths_tuple", None)
+    if cached is None:
+        cached = packed_seq_lengths.reshape(-1).tolist() if torch.is_tensor(packed_seq_lengths) else packed_seq_lengths
+        cached = tuple(int(x) for x in cached if int(x) > 0)
+        try:
+            packed_seq_lengths._unsloth_lengths_tuple = cached
+        except Exception:
+            pass
+    return cached
+
+
+@functools.lru_cache(maxsize = 4)
+@torch.inference_mode(False)  # kept for training steps, whose backward saves the indices
+def _packed_groups(lengths, device):
+    """[(documents, longest, index of each padded cell)], and where each token of the row ends up in them. Documents of
+    a similar length share a batch (at most a third padding); the causal mask keeps the right padding out."""
+    starts, total = [], 0
+    for length in lengths:
+        starts.append(total)
+        total += length
+    groups, back, offset, i = [], torch.empty(total, dtype = torch.long), 0, 0
+    order = sorted(range(len(lengths)), key = lambda d: -lengths[d])
+    while i < len(order):
+        longest, j = lengths[order[i]], i + 1
+        while j < len(order) and 3 * lengths[order[j]] >= 2 * longest: j += 1
+        begin = torch.tensor([starts[d] for d in order[i:j]])[:, None]
+        size = torch.tensor([lengths[d] for d in order[i:j]])[:, None]
+        step = torch.arange(longest)[None]
+        cells = begin + step.expand(j - i, -1)
+        inside = step < size
+        back[cells[inside]] = offset + inside.reshape(-1).nonzero()[:, 0]
+        groups.append((j - i, longest, torch.where(inside, cells, begin).reshape(-1).to(device)))
+        offset += (j - i) * longest
+        i = j
+    return groups, back.to(device)
+
+
+def has_packed_documents(packed_seq_lengths):
+    """More than one document in the row, without a host sync."""
+    if packed_seq_lengths is None: return False
+    return (packed_seq_lengths.numel() if isinstance(packed_seq_lengths, torch.Tensor) else len(packed_seq_lengths)) > 1
+
+
+def make_packed_sdpa(sdpa, window_mask, padding_mask):
+    """Causal attention inside each document of a packed row, which comes without a mask (flash_attention_2) or with one
+    of the whole row; another mask than the plain packed one is used as it is.
+    sdpa: a make_gqa_sdpa(); window_mask(q_len, kv_len, sliding_window, device): the mask past the sliding window;
+    padding_mask(mask, query, key, sliding_window): the full mask of a 2D one."""
+
+    from .gemma4_banded_attention import _mask_is_block_causal
+
+    @torch.compiler.disable(recursive = True)
+    def packed_sdpa(query, key, value, mask, packed_seq_lengths, sliding_window, dropout_p, scale, groups):
+        lengths, total = _packed_lengths(packed_seq_lengths), query.shape[2]
+        if mask is not None and not (key.shape[2] == total and _mask_is_block_causal(mask, lengths, sliding_window)):
+            if mask.dim() == 2: mask = padding_mask(mask, query, key, sliding_window)
+            if mask.dtype != torch.bool: mask = mask.to(query.dtype)
+            return sdpa(query, key, value, mask, dropout_p, False, scale, groups)
+        if query.shape[0] != 1 or key.shape[2] != total or sum(lengths) > total:
+            raise ValueError(
+                f"Unsloth: packed_seq_lengths {sum(lengths)} tokens do not fit a row of shape {tuple(query.shape)}."
+            )
+        # A collator may pad the row: its tail is one more document.
+        if sum(lengths) < total: lengths = lengths + (total - sum(lengths),)
+        batches, back = _packed_groups(lengths, query.device)
+        outputs = []
+        for documents, longest, cells in batches:
+            q, k, v = (
+                x[0].index_select(1, cells).unflatten(1, (documents, longest)).transpose(0, 1)
+                for x in (query, key, value)
+            )
+            window = None
+            if sliding_window is not None and longest > sliding_window:
+                window = window_mask(longest, longest, sliding_window, query.device)
+            out = sdpa(q, k, v, window, dropout_p, window is None and longest > 1, scale, groups)
+            outputs.append(out.transpose(0, 1).flatten(1, 2))
+        return torch.cat(outputs, dim = 1).index_select(1, back)[None]
+    return packed_sdpa
