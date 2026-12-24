@@ -45,6 +45,18 @@ def _compile(function = _layer, fail = False):
     return seen
 
 
+_TORCH_DEFERS = hasattr(torch._dynamo.config, "gc_gen2_threshold_during_compile")
+
+
+def test_collections_are_left_to_a_torch_that_defers_them():
+    if not _TORCH_DEFERS:
+        pytest.skip("torch before 2.15")
+    before = gc.get_threshold()
+    assert not faster_tracing.fewer_collections_while_compiling()
+    assert _compile()["threshold"][:2] == before[:2] and gc.get_threshold() == before
+
+
+@pytest.mark.skipif(_TORCH_DEFERS, reason = "torch 2.15 defers full collections itself")
 def test_fewer_collections_only_while_compiling():
     before = gc.get_threshold()
     seen = _compile()
@@ -67,7 +79,7 @@ def test_a_disabled_collector_stays_disabled():
     before = gc.get_threshold()
     gc.disable()
     try:
-        assert _compile()["threshold"] == before
+        assert _compile()["threshold"][:2] == before[:2]
         assert not gc.isenabled()
     finally:
         gc.enable()

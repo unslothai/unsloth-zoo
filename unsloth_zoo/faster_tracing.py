@@ -98,8 +98,10 @@ def _compile_ended(*args):
 
 def fewer_collections_while_compiling():
     """A higher first threshold, not gc.disable(): other threads and a very large graph still get collected."""
-    from torch._dynamo import callback
+    from torch._dynamo import callback, config
 
+    if hasattr(config, "gc_gen2_threshold_during_compile"):
+        return False   # torch 2.15 defers full collections itself while it compiles
     if getattr(callback, _FLAG, False):
         return True
     callback.on_compile_start(_compile_started)
