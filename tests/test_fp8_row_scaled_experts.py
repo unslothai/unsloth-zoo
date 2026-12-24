@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Expert stacks in FP8 with one scale per row, as the FP8 layers of the Qwen3.6-35B-A3B NVFP4 release: same output and
-input gradient as the dequantized stack. The kernel's K loop loads one scale per step and cannot run their dX."""
-
 import contextlib
 
 import pytest
@@ -79,8 +76,7 @@ def _record_launches(monkeypatch, fail = False):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("fail", [False, True])
 def test_the_kernel_gets_whole_scale_blocks_and_the_same_product(monkeypatch, dtype, fail):
-    """One scale per K step would shrink its K tile to 1: the row scales move to the input. An all-zero row has scale 1,
-    thousands of times the others: small fp16 gradients must survive it."""
+    """An all-zero row with scale 1, thousands of times the others: small fp16 gradients must survive it."""
     param, counts, dense = _case("cpu")
     codes, scales = param.data.view(torch.float8_e4m3fn).clone(), param.packed_scales * 1e-2
     codes[:, -4:], scales[:, -4:] = 0, 1.0

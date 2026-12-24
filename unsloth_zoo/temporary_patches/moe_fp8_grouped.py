@@ -54,7 +54,6 @@ except Exception:  # pragma: no cover
 # calls that fell back to dequantize + grouped GEMM, launches with the expert LoRA folded in.
 FP8_FUSED_STATS = {"fwd": 0, "dx": 0, "kept": 0, "fallback": 0, "lora_fold": 0}
 FAILED_SHAPES = {}
-# Stacks with one scale per row, block (1, K), run here too: see _row_scales_to_input.
 FP8_ROW_SCALES = True
 
 _FP8_DTYPE = getattr(torch, "float8_e4m3fn", None)
@@ -223,9 +222,7 @@ def _logical(w, s, transpose_b):
 
 
 def _row_scales_to_input(x, w, s, counts, transpose_b, block):
-    """(x, s, block) for the kernel. The dX of a stack with one scale per row would load one scale per K step, and the
-    tiles need one per 16 or more. x @ (diag(s) W) = (x diag(s)) @ W: scale the input instead, by s over its largest
-    value per expert, which stays as the block scale. In bf16: an all-zero row has scale 1, and fp16 would underflow."""
+    """One scale per K index would force a K tile of 1: scale x by s / max(s) per expert, in bf16 (fp16 would underflow)."""
     E, R, C = w.shape
     K, per_k, per_n = (C, s.shape[2], s.shape[1]) if transpose_b else (R, s.shape[1], s.shape[2])
     if per_k != K or per_n != 1:
