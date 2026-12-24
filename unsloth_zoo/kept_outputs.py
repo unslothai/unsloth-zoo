@@ -79,8 +79,9 @@ class _Cuda:
         return None if block is None else (block, ready, epoch)
 
     def give(self, device, block, event, epoch):
-        from .saved_attention import _give_block
-        _give_block(device.index, block, event, epoch)
+        # From __del__ too, which the garbage collector may run while this thread holds the pool's lock: only queue it.
+        from .saved_attention import _HOST_RETURNS
+        _HOST_RETURNS.append((device.index, block, event, epoch))
 
     def to_host(self, t, host, ready):
         stream = self._stream(t.device, "out")
@@ -196,7 +197,7 @@ class _Kept:
         for saved in self.tensors():
             try:
                 saved.load()
-            except torch.OutOfMemoryError:
+            except torch.cuda.OutOfMemoryError:
                 # Speculative: read() loads what is missing when the replay gets there.
                 KEPT_OUTPUT_STATS["load_oom"] += 1
                 _STATE.load_oom = True
@@ -235,8 +236,6 @@ class _State:
             self.limit = self._limits(device)
 
     def _limits(self, device):
-        if self.load_oom:
-            self.kinds, self.load_oom = self.kinds[:-1], False
         if self.kinds is None:
             # Beside a step's own peak: two layers' outputs, waiting for their copy in forward, loaded in backward.
             room = _DEVICE.free_vram(device) - _DEVICE.peak_over_now(device) - _VRAM_MARGIN
@@ -244,6 +243,8 @@ class _State:
             while self.kinds and 2 * sum(self.layer[k] for k in self.kinds) > room:
                 KEPT_OUTPUT_STATS["vram_short"] += 1
                 self.kinds = self.kinds[:-1]
+        if self.load_oom:
+            self.kinds, self.load_oom = self.kinds[:-1], False
         room, limits = int(_DEVICE.free_ram()), {}
         for kind in self.kinds:
             # A longer batch may take a quarter more than the last one; pooled blocks are an eighth larger at most.

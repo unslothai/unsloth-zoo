@@ -16,6 +16,8 @@
 """A MoE layer's frozen packed experts as one op: the gradients of the separate ops, and a checkpoint replay that takes the
 first pass's output from host RAM instead of running the experts. CPU: a toy packed stack, a device seam of CPU copies."""
 
+import threading
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -382,3 +384,42 @@ def test_without_room_nothing_is_timed(host, monkeypatch):
         _run(layers, x)
         now[0] += 1
     assert KO._STATE.phase == "off" and not KO._STATE.kept_s and not host.taken
+
+
+def test_a_longer_step_after_a_failed_early_load(host, monkeypatch):
+    layers, x = _model(2)
+    for _ in range(2):
+        KO.step_begin(24)
+        _run(layers, x)
+
+    def no_room(*_):
+        raise torch.cuda.OutOfMemoryError("early load")
+
+    kept = KO._Kept(None)
+    kept.entries["experts"] = [(None, [KO._Saved(x, host.take(x))])]
+    monkeypatch.setattr(host, "to_card", no_room)
+    kept.load()
+    monkeypatch.undo()
+    assert KO._STATE.load_oom
+    monkeypatch.setattr(KO, "_DEVICE", host)
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+    for tokens in (48, 48):
+        KO.step_begin(tokens)
+        _run(layers, x)
+    assert KO._STATE.kinds == ("experts",) and not KO._STATE.load_oom
+
+
+def test_an_output_freed_while_the_pool_is_locked():
+    from unsloth_zoo import saved_attention as SA
+    done = threading.Event()
+
+    def give():
+        KO._Cuda().give(torch.device("cuda", 0), torch.empty(16, dtype = torch.uint8), None, -1)
+        done.set()
+
+    with SA._HOST_POOL_LOCK:
+        threading.Thread(target = give, daemon = True).start()
+        returned = done.wait(10)
+    assert returned and SA._HOST_RETURNS
+    SA.host_pool_bytes()
+    assert not SA._HOST_RETURNS
