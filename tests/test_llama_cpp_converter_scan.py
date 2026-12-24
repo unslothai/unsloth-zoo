@@ -5021,7 +5021,6 @@ STEALER = (
 
 
 def _gguf_with_tools(tmp_path):
-    """llama.cpp's current layout, reduced to what decides whether gguf/scripts can run."""
     root = tmp_path / "llama.cpp"
     files = {
         "convert_hf_to_gguf.py": "import sys\nfrom conversion import get_model_class\n",
@@ -5092,7 +5091,6 @@ def test_a_gguf_command_line_tool_the_converter_never_loads_is_not_reported(
     ("convert_hf_to_gguf.py", "import gguf.scripts.gguf_bpw\n"),
 ])
 def test_a_gguf_tool_that_can_be_loaded_is_still_reported(tmp_path, monkeypatch, name, source):
-    """The rule covers a file nothing can load. One line that may load it brings the finding back."""
     llama_cpp = _load("llama_cpp_gguf_tool_reached_probe", "unsloth_zoo/llama_cpp.py")
     root = _gguf_with_tools(tmp_path)
     (root / "gguf-py/gguf/scripts/gguf_bpw.py").write_text(STEALER, encoding = "utf-8")

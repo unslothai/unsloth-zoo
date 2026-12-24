@@ -2637,8 +2637,7 @@ def warn_on_suspicious_converter(
     converter is the remedy this warning recommends, and hard-failing the remedy
     would leave the user with no way forward.
 
-    ``never_runs`` is asked only when there is a finding: True means the caller
-    knows the converter cannot load this file, so there is nothing to report.
+    ``never_runs`` is called only on a finding; True drops it, as the converter cannot load this file.
 
     Returns the findings. Raises ConverterScanError only when there is a finding,
     UNSLOTH_CONVERTER_SCAN_STRICT=1, and the bytes were downloaded.

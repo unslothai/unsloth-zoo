@@ -3121,8 +3121,7 @@ IMPORT_ROOTS = (".", "gguf-py")
 # Packages imported by name; only in these is a native file a Python module rather than one of the prebuilt bundle's runtime libraries.
 NAMED_IMPORT_PACKAGES = frozenset(IMPORTED_PACKAGE_SUBDIRS)
 
-# gguf-py's command line tools, which people run by hand. The converter imports none of them, and one that downloads
-# with HF_TOKEN put a CRITICAL warning on every export. A finding there counts once anything that runs can reach the file.
+# gguf-py's command line tools: a finding in one counts only once something the converter runs can load it.
 GGUF_TOOLS_PREFIX = "scripts/"
 # Always count: Unsloth's decision model export imports gguf.scripts.gguf_new_metadata, which runs __init__.py too.
 GGUF_TOOLS_UNSLOTH_IMPORTS = frozenset(("__init__.py", "gguf_new_metadata.py"))
@@ -3506,10 +3505,7 @@ def _is_gguf_tool(name):
 def _unreachable_gguf_tools(plan, entrypoint = None):
     """The files of gguf-py/gguf/scripts that nothing the converter runs can load.
 
-    Reached means named by a module this scan reads or by the entrypoint: the
-    folder or the tool itself, in an import, a name or a string. The answer is
-    "none" whenever a module cannot be read or loads code under a computed name,
-    so any doubt keeps the finding.
+    None of them when anything is unread or loads code under a computed name, so doubt keeps the finding.
     """
     if plan.truncated:
         return frozenset()
@@ -4651,7 +4647,7 @@ def _scan_conversion_package(llama_cpp_dir, is_local_copy = False, entrypoint = 
             f"looks in, so the ones past that were not read",
             is_local_copy = is_local_copy,
         )
-    # Parsing every module takes about a second, so only a finding in one of the tools asks for it, and once.
+    # Lazy and cached: it parses every module, about a second.
     unreachable = functools.lru_cache(maxsize = None)(
         lambda: _unreachable_gguf_tools(plan, entrypoint)
     )
