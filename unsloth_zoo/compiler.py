@@ -3653,7 +3653,6 @@ def create_standalone_class(
     # Fix Q/K/V dtype consistency after RoPE (for 4-bit BNB mode)
     source = fix_attention_dtype_consistency(source)
 
-    # Vision attentions read their image lengths back from the GPU three times per call: once per forward
     source = read_vision_lengths_once(source)
 
     # Fix inplace ops on module outputs that have backward hooks (e.g. Gemma 3N

@@ -53,6 +53,28 @@ def test_other_source_is_untouched():
         assert VL.read_vision_lengths_once(source) is source
 
 
+STOCK = """def forward(self, cu_seqlens, q, k, v):
+    lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+    splits = [
+        torch.split(tensor, lengths.tolist(), dim=2) for tensor in (q, k, v)
+    ]
+    return splits
+"""
+
+
+@pytest.mark.parametrize("old, new", [
+    ("cu_seqlens[1:] - cu_seqlens[:-1]", "cu_seqlens.diff()"),
+    ("    splits", "    lengths = lengths * 4\n    splits"),
+    ("torch.split(tensor, lengths.tolist(), dim=2)", "tensor.split(lengths.tolist(), dim=2)"),
+    ("dim=2", "dim=1"),
+    ("lengths.tolist()", "sizes"),
+])
+def test_other_wording_keeps_its_own_read(old, new):
+    assert VL.read_vision_lengths_once(STOCK) != STOCK
+    source = STOCK.replace(old, new, 1)
+    assert source != STOCK and VL.read_vision_lengths_once(source) is source
+
+
 def test_one_read_for_all_layers_and_the_replay():
     cu = _cu(16, 4, 36)
     for _ in range(6):

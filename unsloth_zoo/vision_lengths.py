@@ -15,11 +15,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""Image lengths of a packed vision batch, read back from the GPU once instead of three times per attention call.
-
-transformers splits q, k and v per image with `torch.split(tensor, lengths.tolist(), dim=2)`, in every vision layer and again
-in the checkpoint replay. Each read waits until the GPU has finished everything queued. `cu_seqlens` is one tensor for the
-whole forward, so its lengths are kept for as long as that tensor's memory lives."""
+"""Image lengths of a packed vision batch, read back from the GPU (a full wait) once per forward: `cu_seqlens` is one tensor
+for every vision layer and the checkpoint replay, so its lengths are kept for as long as its storage lives."""
 
 __all__ = ["vision_lengths", "read_vision_lengths_once", "clear_vision_lengths"]
 
@@ -31,7 +28,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 ENABLED = os.environ.get("UNSLOTH_VISION_LENGTHS_ONCE", "1").strip().lower() not in ("0", "false", "no", "off")
 STATS = {"read": 0, "kept": 0}
-# Two live tensors per forward at most (full and window attention, Qwen2.5-VL), a few models or replicas at a time.
+# At most two live tensors per forward (full and window attention), times a few models or replicas.
 _KEEP = 8
 _KEPT = []
 _NO_WAIT = ("cpu",)
@@ -47,8 +44,7 @@ def vision_lengths(cu_seqlens, lengths):
         return lengths.tolist()
     try:
         storage = StorageWeakRef(cu_seqlens.untyped_storage())
-        # A weak reference keeps the storage's identity from being reused. The version counter (shared with detach(), so
-        # the checkpoint replay matches) changes on any write in place; inference tensors have none.
+        # The weak reference keeps cdata from being reused; detach() shares the version counter, inference tensors have none.
         key = (
             storage.cdata, cu_seqlens.storage_offset(), tuple(cu_seqlens.shape), tuple(cu_seqlens.stride()),
             cu_seqlens.dtype, None if cu_seqlens.is_inference() else cu_seqlens._version,
@@ -65,19 +61,15 @@ def vision_lengths(cu_seqlens, lengths):
     return out
 
 
-_LENGTHS = re.compile(r"^[ \t]*(?P<lengths>\w+) = (?P<cu>\w+)\[1:\] - (?P=cu)\[:-1\][ \t]*$", re.MULTILINE)
+# Both statements in one match: a transformers that puts anything between them keeps its own read.
+_SPLIT = re.compile(
+    r"(?P<head>\b(?P<lengths>\w+) = (?P<cu>\w+)\[1:\] - (?P=cu)\[:-1\]\s*\n\s*\w+ = \[\s*torch\.split\((?P<tensor>\w+), )"
+    r"(?P=lengths)\.tolist\(\)(?=, dim ?= ?2\)\s+for (?P=tensor) in )"
+)
 _IMPORT = "from unsloth_zoo.vision_lengths import vision_lengths as _unsloth_vision_lengths\n"
 
 
 def read_vision_lengths_once(source):
     """Rewrite `torch.split(tensor, lengths.tolist(), dim=2) for tensor in (...)` of a vision attention's source."""
-    if "_unsloth_vision_lengths(" in source:
-        return source
-    new = source
-    for match in _LENGTHS.finditer(source):
-        lengths, cu = match.group("lengths"), match.group("cu")
-        new = re.sub(
-            rf"torch\.split\((\w+), {lengths}\.tolist\(\), dim ?= ?2\)(\s+for \1 in )",
-            rf"torch.split(\1, _unsloth_vision_lengths({cu}, {lengths}), dim=2)\2", new,
-        )
-    return source if new == source else _IMPORT + new
+    new, count = _SPLIT.subn(r"\g<head>_unsloth_vision_lengths(\g<cu>, \g<lengths>)", source)
+    return _IMPORT + new if count else source
