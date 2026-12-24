@@ -818,6 +818,45 @@ def _cast_subsampling_inputs(model):
 pass
 
 
+# UNSLOTH_VISION_PIXEL_GRAD=1: the raw pixels carry a gradient through the frozen patch embedding, as before.
+_VISION_PIXEL_GRAD = [os.environ.get("UNSLOTH_VISION_PIXEL_GRAD", "0") == "1"]
+
+
+def _frozen_patch_embeddings(module):
+    """Frozen convolutional children of a vision tower ahead of its layers (`patch_embed`, `embeddings`)."""
+    found = []
+    for child in module.children():
+        params = list(child.parameters())
+        if not params or any(p.requires_grad for p in params):
+            continue
+        parts = list(child.modules())
+        if any(isinstance(m, torch.nn.ModuleList) for m in parts):
+            continue
+        if any(isinstance(m, (torch.nn.Conv2d, torch.nn.Conv3d)) for m in parts):
+            found.append(child)
+    return found
+
+
+def _patch_embedding_hook(module, args, kwargs, output):
+    # The pre-hook on the tower flags the raw pixels so that its checkpointed layers get gradients. Autograd then also
+    # computes the gradient of those pixels: one convolution backward that nobody reads (72 ms of a 615 ms step,
+    # Qwen3-VL-2B on an RTX 4060 Ti). Start the graph at the output of the frozen embedding instead.
+    if torch.compiler.is_compiling() or _VISION_PIXEL_GRAD[0] or not torch.is_grad_enabled():
+        return None
+    # Only behind a leaf: an input that comes out of trainable layers keeps its graph.
+    inputs = [x for x in (*args, *kwargs.values()) if isinstance(x, torch.Tensor)]
+    if any(x.grad_fn is not None for x in inputs) or any(p.requires_grad for p in module.parameters()):
+        return None
+
+    def restart(x):
+        # A clone, since a tower may add its position embeddings to a leaf in place.
+        return x.detach().requires_grad_(True).clone() if type(x) is torch.Tensor and x.requires_grad else x
+
+    if type(output) in (tuple, list):
+        return type(output)(restart(x) for x in output)
+    return restart(output)
+
+
 def requires_grad_for_gradient_checkpointing(model):
     # All Unsloth Zoo code licensed under LGPLv3
     # Enables requires_grad to make gradient checkpointing work on
@@ -1081,6 +1120,10 @@ def requires_grad_for_gradient_checkpointing(model):
                 "_forward_pre_hooks",
             )
             module.register_forward_pre_hook(requires_grad_pre_hook, with_kwargs=True)
+            for child in _frozen_patch_embeddings(module):
+                name = "_patch_embedding_hook"
+                register_other_hooks(name, name, child, "_forward_hooks")
+                child.register_forward_hook(_patch_embedding_hook, with_kwargs=True)
             logger.info(f"Unsloth: Registered pre-forward gradient hook on `{module_name}`.")
             # Tower fed only token ids with no get_input_embeddings (Dia's encoder): the pre-hook gets no float input,
             # so its checkpointed layers would get no gradients; hook its own Embedding.
