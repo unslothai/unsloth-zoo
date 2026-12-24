@@ -166,6 +166,24 @@ def test_oom_in_the_per_row_verifier_disables_packing(monkeypatch):
     assert getattr(model, "_unsloth_seq_packing_grad_unsafe_T", None) is None
 
 
+@pytest.mark.parametrize("diff, runs", [(None, True), (0.1, True), (1.0, False), (2.0, False)])
+def test_a_refused_first_batch_never_reaches_the_compiled_packed_forward(monkeypatch, diff, runs):
+    seen = []
+    packing = SimpleNamespace(first_packed_batch_diff = lambda model, rows, targets, score: seen.append((rows, targets)) or diff)
+    monkeypatch.setitem(sys.modules, "unsloth.utils.packing", packing)
+    model = _Model()
+    ns = _run(model, LONG)
+    rows, targets = seen[0]
+    assert [row.tolist() for row in rows] == [[3, 5, 7, 9, 11, 13], [2, 4, 6, 8, 10, 12, 14]]
+    assert targets == ns["_pack_ntgt_cpu"]
+    assert ns["_pack_use"] is runs and model.packed_calls == int(runs)
+    assert getattr(model, "_unsloth_seq_packing_grad_ok", None) is {None: True, 0.1: True, 1.0: None, 2.0: False}[diff]
+    calls = model.packed_calls
+    ns = _run(model, SHORT)
+    assert ns["_pack_use"] is (diff in (None, 0.1)) and len(seen) == (2 if diff == 1.0 else 1)
+    assert model.packed_calls == calls + int(runs)
+
+
 def test_oom_log_reports_the_cap_not_disabled(monkeypatch, capsys):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     model = _Model(torch.cuda.OutOfMemoryError("CUDA out of memory"))

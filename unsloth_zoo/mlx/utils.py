@@ -19009,13 +19009,16 @@ def _copy_source_sidecars(src_path, path):
     return copied
 
 # Same switch, spellings and default as the torch merge (saving_utils._merge_rounding_mode), re-read here since MLX
-# installs ship without torch: round to nearest drops low-lr LoRA deltas below half a 16-bit step of W.
-_MLX_MERGE_ROUNDING_MODES = ("nearest", "stochastic")
+# installs ship without torch: "auto" rounds to nearest where that keeps _MLX_MERGE_KEEP of a layer's LoRA, else at
+# random, as nearest drops low-lr LoRA deltas below half a 16-bit step of W.
+_MLX_MERGE_ROUNDING_MODES = ("auto", "nearest", "stochastic")
+_MLX_MERGE_KEEP = 0.98
+_MLX_MERGE_SAMPLE_ROWS = 256
 _MLX_SR_SEED = 0x2B7E1516
 
 
 def _mlx_merge_rounding_mode():
-    mode = os.environ.get("UNSLOTH_MERGE_ROUNDING", "stochastic").strip().lower()
+    mode = os.environ.get("UNSLOTH_MERGE_ROUNDING", "auto").strip().lower()
     if mode in ("sr", "stochastic_rounding"): mode = "stochastic"
     if mode in ("rtn", "round_to_nearest", ""): mode = "nearest"
     if mode not in _MLX_MERGE_ROUNDING_MODES:
@@ -19046,10 +19049,21 @@ def _mlx_stochastic_round(w, dtype, key):
     return mx.where(mx.random.uniform(shape = w.shape, key = rng) < p, neighbour, r)
 
 
-def _mlx_round_merged_weight(w, dtype, key):
-    if dtype in (mx.bfloat16, mx.float16) and _mlx_merge_rounding_mode() == "stochastic":
+def _mlx_round_merged_weight(w, dtype, key, base):
+    """float32 `w` in `dtype`; `base` is the weight without the LoRA, float32."""
+    mode = _mlx_merge_rounding_mode()
+    if dtype not in (mx.bfloat16, mx.float16) or mode == "nearest":
+        return w.astype(dtype)
+    if mode == "stochastic":
         return _mlx_stochastic_round(w, dtype, key)
-    return w.astype(dtype)
+    step = max(1, w.size // w.shape[-1] // _MLX_MERGE_SAMPLE_ROWS)
+    old, want = (x.reshape(-1, x.shape[-1])[::step] for x in (base, w))
+    change = want - old
+    kept = mx.sum((want.astype(dtype).astype(mx.float32) - old) * change)
+    # Unchanged rows (tokens never seen): the sample may miss the rows the LoRA is in.
+    keeps = mx.all(mx.any(change != 0, axis = -1)) & (kept >= _MLX_MERGE_KEEP * mx.sum(change * change))
+    # Stays lazy: reading `keeps` here would hold every layer's float32 merge until the save.
+    return mx.where(keeps, w.astype(dtype), _mlx_stochastic_round(w, dtype, key))
 
 
 def _merge_on_quantized_grid(base, delta, magnitude, key):
@@ -19119,7 +19133,7 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
         out_dtype, weight = weight.dtype, weight.astype(mx.float32)
     elif type(base) is quant_types.get(kind):
         args = dict(group_size = base.group_size, bits = base.bits, mode = getattr(base, "mode", "affine"))
-        if not dequantize and (args["mode"] != "affine" or _mlx_merge_rounding_mode() != "stochastic"):
+        if not dequantize and (args["mode"] != "affine" or _mlx_merge_rounding_mode() == "nearest"):
             return None
         try:
             # The dtype mlx-lm's fuse writes (the scales dtype, else bf16), taken lazily, and the same weights in float32.
@@ -19149,10 +19163,10 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
     magnitude = module.m.astype(mx.float32) if kind in (DoRALinear, DoRAEmbedding) else None
     if not dequantize and type(base) is not dense_types[kind]:
         return _merge_on_quantized_grid(base, delta, magnitude, key)
-    weight = weight + delta
+    before, weight = weight, weight + delta
     if magnitude is not None:
         weight = (magnitude / mx.linalg.norm(weight, axis = 1))[:, None] * weight
-    fused.weight = _mlx_round_merged_weight(weight, out_dtype, key) if out_dtype != mx.float32 else weight
+    fused.weight = _mlx_round_merged_weight(weight, out_dtype, key, before)
     if "bias" in base and not isinstance(fused, nn.Embedding):
         fused.bias = base.bias
     return fused

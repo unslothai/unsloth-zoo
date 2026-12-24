@@ -544,6 +544,10 @@ def get_peft_regex(
             f"e.g. {router_gates[0]}. Add \"gate\" to target_modules to train them."
         )
     left_out, asked_for = _split_token_selectors(model, target_modules)
+    # The branches above read a target as a leaf name, so a full path to an indexer layer matches none of them.
+    by_path = [name for name in asked_for if re.fullmatch(regex_matcher, name, flags = re.DOTALL) is None]
+    if by_path and finetune_language_layers and finetune_attention_modules:
+        regex_matcher = r"(?:" + regex_matcher + r")|" + "|".join(re.escape(name) for name in by_path)
     selectors, asked_for = (
         [name for name in names if re.fullmatch(regex_matcher, name, flags = re.DOTALL)]
         for names in (left_out, asked_for)

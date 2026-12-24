@@ -4637,7 +4637,8 @@ def sft_prepare_dataset(
                     template_kwargs = dict(example.get("chat_template_kwargs") or {})
                     if training_chat_template is not None:
                         template_kwargs["chat_template"] = training_chat_template
-                    tools = _row_tools(example)
+                    # Match TRL. Llama renders tool instructions even for an empty list.
+                    tools = _row_tools(example) or None
                     prompt = _clean_messages(example["prompt"])
                     completion = _clean_messages(example["completion"])
                     prompt_ids = processing_class.apply_chat_template(
@@ -4787,7 +4788,8 @@ def sft_prepare_dataset(
                 if training_chat_template is not None:
                     template_kwargs["chat_template"] = training_chat_template
                 messages = _clean_messages(example["messages"])
-                tools = _row_tools(example)
+                # Keep this in both map functions so datasets invalidates old tokenized rows.
+                tools = _row_tools(example) or None
                 processed = processing_class.apply_chat_template(
                     messages, tools = tools,
                     tokenize = True, return_dict = True,

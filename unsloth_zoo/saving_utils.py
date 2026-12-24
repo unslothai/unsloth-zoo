@@ -467,9 +467,13 @@ def _is_bnb_4bit_base(module):
 pass
 
 
-# Stochastic rounding: round to nearest drops low-lr LoRA deltas below half a 16-bit ulp of W.
-_MERGE_ROUNDING_MODES = ("nearest", "stochastic")
-_MERGE_ROUNDING_DEFAULT = "stochastic"
+# Round to nearest is the closest 16-bit weight, but drops low-lr LoRA deltas below half a 16-bit ulp of W. Stochastic
+# rounding keeps them on average for a little more noise. "auto": nearest where it keeps _MERGE_KEEP of a layer's LoRA,
+# else stochastic (Unsloth Studio applies the same rule to image and video LoRAs).
+_MERGE_ROUNDING_MODES = ("auto", "nearest", "stochastic")
+_MERGE_ROUNDING_DEFAULT = "auto"
+_MERGE_KEEP = 0.98
+_MERGE_SAMPLE_ROWS = 256
 _SR_CHUNK = 1 << 24
 _SR_SEED = 0x2B7E1516
 
@@ -522,11 +526,39 @@ def _stochastic_round(W, dtype, key):
 pass
 
 
+def _sample_rows(W):
+    # A copy of rows spread over W; a stack of experts counts as one long list of rows.
+    total = W.shape[:-1].numel()
+    rows = torch.arange(0, total, max(1, total // _MERGE_SAMPLE_ROWS), device = W.device)
+    return W[torch.unravel_index(rows, W.shape[:-1])].float()
+pass
+
+
+def _with_base_rows(merged, base_rows):
+    # What `merged` was before its LoRA, for _round_merged_weight. A copy or view of `merged` loses it: it then rounds
+    # stochastically, which never drops a LoRA.
+    merged._unsloth_base_rows = base_rows
+    return merged
+pass
+
+
+def _nearest_keeps_lora(W, base_rows, dtype):
+    want = _sample_rows(W)
+    change = want - base_rows
+    # Unchanged rows (tokens never seen, experts without a LoRA): the sample may miss the rows the LoRA is in.
+    if not change.ne(0).any(-1).all(): return False
+    return bool(((want.to(dtype).float() - base_rows) * change).sum() >= _MERGE_KEEP * change.square().sum())
+pass
+
+
 def _round_merged_weight(W, dtype, key):
-    if dtype in (torch.bfloat16, torch.float16) and W.dtype == torch.float32 \
-            and _merge_rounding_mode() == "stochastic":
-        return _stochastic_round(W, dtype, key)
-    return W
+    base_rows = W.__dict__.pop("_unsloth_base_rows", None)
+    if dtype not in (torch.bfloat16, torch.float16) or W.dtype != torch.float32: return W
+    mode = _merge_rounding_mode()
+    if mode == "nearest" or (mode == "auto" and base_rows is not None and _nearest_keeps_lora(W, base_rows, dtype)):
+        return W
+    del base_rows
+    return _stochastic_round(W, dtype, key)
 pass
 
 
@@ -600,9 +632,9 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
         new_size = lora_B.shape[0]
         W_new = torch.zeros(new_size, W.shape[1], dtype=W.dtype, device=W.device)
         W_new[:min(W.shape[0], new_size)] = W[:new_size]
-        W = W_new.addmm_(lora_B, lora_A, alpha=lora_stats.alpha)
-    else:
-        W = W.addmm_(lora_B, lora_A, alpha=lora_stats.alpha)
+        W = W_new
+    base_rows = _sample_rows(W.t() if flip else W)
+    W = W.addmm_(lora_B, lora_A, alpha=lora_stats.alpha)
     # DoRA as in PEFT: the merged W0 + delta is scaled by m / (per-output-row L2 norm over the input dim); W already holds it, so fold m onto it.
     magnitude = getattr(lora_stats, "magnitude", None)
     if magnitude is not None:
@@ -616,7 +648,7 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
         W = (magnitude / weight_norm).unsqueeze(1) * W
     if not torch.isfinite(torch.amax(W)).item():
         raise ValueError('Unsloth: Merge failed as there are infinite elements in ' + name)
-    return W.t().contiguous() if flip else W
+    return _with_base_rows(W.t().contiguous() if flip else W, base_rows)
 pass
 
 
@@ -2232,22 +2264,19 @@ def _merge_moe_gate_or_up_expert(W, lora_stats, expert_idx, num_experts, output_
         a_f     = a_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
         b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
 
+        W = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
         if layout == "swapped":
             half = a_f if ungated else (a_f[:, :I] if role == "gate" else a_f[:, I:])
             delta = b_f @ half
-            merged = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta.transpose(0, 1), alpha = lora_stats.alpha,
-            )
+            merged = W.add(delta.transpose(0, 1), alpha = lora_stats.alpha)
         else:
             half = b_f if ungated else (b_f[:I, :] if role == "gate" else b_f[I:, :])
             delta = half @ a_f
-            merged = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta, alpha = lora_stats.alpha,
-            )
+            merged = W.add(delta, alpha = lora_stats.alpha)
 
         merged = _trained_merged_weight(lora_stats, merged, role, expert_idx)
         _MOE_MERGE_STATE["applied"] += 1
-        return merged.to(output_dtype)
+        return _with_base_rows(merged.to(output_dtype), _sample_rows(W))
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # A misspelled UNSLOTH_MOE_LORA_B_LAYOUT is a configuration mistake, not an expert
         # this merge can skip. Recording it as a fallback returns the base weight unmerged,
@@ -2320,18 +2349,15 @@ def _merge_moe_down_proj_expert(down_W, lora_stats, expert_idx, num_experts, out
         b_f     = b_slice.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
 
         delta = b_f @ a_f
+        down_W = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
         if layout == "swapped":
-            merged = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta.transpose(0, 1), alpha = lora_stats.alpha,
-            )
+            merged = down_W.add(delta.transpose(0, 1), alpha = lora_stats.alpha)
         else:
-            merged = down_W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).add(
-                delta, alpha = lora_stats.alpha,
-            )
+            merged = down_W.add(delta, alpha = lora_stats.alpha)
 
         merged = _trained_merged_weight(lora_stats, merged, "down", expert_idx)
         _MOE_MERGE_STATE["applied"] += 1
-        return merged.to(output_dtype)
+        return _with_base_rows(merged.to(output_dtype), _sample_rows(down_W))
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same as the gate/up merge: a misspelled layout must re-raise, not be recorded as an expert that merged unchanged and was written out.
         raise
@@ -2544,6 +2570,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             _num_experts_disk = _fused_W.shape[0]
             _device = _active_merge_device()
             _fused_dev = _fused_W.to(_device, dtype = torch.float32, non_blocking = _merge_non_blocking())
+            # With use_dequant_base the LoRA lands on another base than this one: left unknown.
+            _base_rows = None if use_dequant_base else _sample_rows(_fused_dev)
             _merged_any = False
             for _idx, (_lk, _ls) in _experts.items():
                 if _idx >= _num_experts_disk or _ls.lora_A is None or _ls.lora_B is None:
@@ -2558,7 +2586,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             if _merged_any:
                 _write_tensor_direct_torch(
                     mm, header_metadata, length_of_header,
-                    _fused_key, _store_merged(_fused_dev, _fused_W.dtype, _fused_key), _fused_W.dtype,
+                    _fused_key,
+                    _store_merged(_with_base_rows(_fused_dev, _base_rows), _fused_W.dtype, _fused_key), _fused_W.dtype,
                 )
                 processed_mxfp4_keys.add(_fused_key)
 
@@ -2859,6 +2888,7 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
         lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
         lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
 
+        base_rows = _sample_rows(gate_up_merged)
         gate_up_merged = _apply_fused_expert_lora_delta(
             gate_up_merged, lora_A_dev, lora_B_dev, num_experts, rank,
             dim_A, dim_B, lora_stats.alpha, use_transpose,
@@ -2866,7 +2896,7 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
 
         gate_up_merged = _trained_merged_weight(lora_stats, gate_up_merged, "gate_up")
         _MOE_MERGE_STATE["applied"] += 1
-        return gate_up_merged.to(output_dtype)
+        return _with_base_rows(gate_up_merged.to(output_dtype), base_rows)
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same reasoning as the per-expert helpers: a misspelled layout is a configuration
         # mistake, and _merge_moe_experts_file writes whatever this returns.
@@ -2946,6 +2976,7 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
         lora_A_dev = lora_stats.lora_A.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
         lora_B_dev = lora_stats.lora_B.to(device, dtype=torch.float32, non_blocking=_merge_non_blocking())
 
+        base_rows = _sample_rows(down_merged)
         down_merged = _apply_fused_expert_lora_delta(
             down_merged, lora_A_dev, lora_B_dev, num_experts, rank,
             dim_A, dim_B, lora_stats.alpha, use_transpose,
@@ -2953,7 +2984,7 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
 
         down_merged = _trained_merged_weight(lora_stats, down_merged, "down")
         _MOE_MERGE_STATE["applied"] += 1
-        return down_merged.to(output_dtype)
+        return _with_base_rows(down_merged.to(output_dtype), base_rows)
     except (_MoELoRABLayoutError, _MoEMergeRefused):
         # Same reasoning as the per-expert helpers: a misspelled layout is a configuration
         # mistake, and _merge_moe_experts_file writes whatever this returns.
@@ -3029,7 +3060,7 @@ def _fold_perexpert_lora_into_fused(W, fused_base_name, converted_lora_weights):
         # W[idx] is (in, out); _merge_lora expects a Linear weight (out, in).
         _w_lin = W[_idx].transpose(0, 1).contiguous()
         _merged = _merge_lora(_w_lin, _ls, f"{fused_base_name}.{_idx}")
-        W[_idx] = _store_merged(_merged.transpose(0, 1), W.dtype, f"{fused_base_name}.{_idx}").to(W.device)
+        W[_idx] = _store_merged(_merged, W.dtype, f"{fused_base_name}.{_idx}").transpose(0, 1).to(W.device)
         folded += 1
     return folded
 pass
@@ -6069,7 +6100,9 @@ def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype
                     deltas[cache_key] = _expert_lora_delta(stacks[stack_path][1], cache_key[1], index)
                 if deltas[cache_key] is not None:
                     delta = _expert_slice(deltas[cache_key][None], stacks[stack_path][0], 0, proj)
-                    weight = weight + delta.to(weight.device)
+                    base_rows = _sample_rows(weight)
+                    weight = _with_base_rows(weight + delta.to(weight.device), base_rows)
+                    weight = _store_merged(weight, dtype, base + ".weight")
             tensors[base + ".weight"] = weight.to(dtype).cpu().contiguous()
     precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
     save_file(tensors, path + ".unsloth_tmp", metadata = metadata)
