@@ -658,8 +658,7 @@ def has_data_dependent_call(source):
 
 
 def splits_tokens_by_expert(cls):
-    """A block that routes tokens and hands per-expert counts to a split (read from the whole class: JetMoeMoA does it in
-    helper methods)."""
+    """Granite MoE (before its Experts class) and JetMoe. Reads the whole class: JetMoeMoA routes in helper methods."""
     try:
         source = inspect.getsource(cls)
     except (OSError, TypeError):
@@ -7635,10 +7634,8 @@ def unsloth_compile_transformers(
             )
             bad_torch_modules.add(module)
         elif splits_tokens_by_expert(getattr(modeling_file, module, None)):
-            # Granite MoE (transformers before the GraniteMoeExperts class) and JetMoe split the tokens by per-expert
-            # counts. The experts are not compiled, but a compiled caller stops there and torch then compiled their
-            # forward on its own, again for every new set of experts with 0 or 1 token: on Windows ROCm one evaluation
-            # of 8 texts built 314 graphs in 434 s, now 3 in 2.3 s.
+            # A compiled block graph breaks at the split, and torch then recompiles the experts' forward for every new
+            # set of experts with 0 or 1 token.
             print(
                 f"Unsloth: Will not compile {module} since it splits tokens by per-expert counts."
             )

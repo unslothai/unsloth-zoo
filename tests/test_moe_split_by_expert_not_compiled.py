@@ -21,12 +21,19 @@ import importlib
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 
 import pytest
 
 from unsloth_zoo.compiler import splits_tokens_by_expert
+
+GRANITE = [
+    ("granitemoe", "GraniteMoe"),
+    ("granitemoeshared", "GraniteMoeShared"),
+    ("granitemoehybrid", "GraniteMoeHybrid"),
+]
 
 _CHILD = r'''
 import contextlib, io, json, os, sys
@@ -47,8 +54,15 @@ def _split_blocks(model_type):
 
 
 def test_jetmoe_blocks_are_found():
-    # Every transformers release has them; Granite MoE dropped the split in later ones.
     assert _split_blocks("jetmoe") == {"JetMoeMoE", "JetMoeMoA"}
+
+
+@pytest.mark.parametrize("model_type, prefix", GRANITE)
+def test_granite_blocks_are_found(model_type, prefix):
+    module = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+    # Later transformers releases route inside an Experts class instead of splitting.
+    expected = {f"{prefix}MoE"} if hasattr(module, f"{prefix}ParallelExperts") else set()
+    assert _split_blocks(model_type) == expected
 
 
 @pytest.mark.parametrize("model_type", ["mixtral", "qwen3_moe", "olmoe", "llama"])
@@ -56,12 +70,16 @@ def test_other_blocks_are_not(model_type):
     assert _split_blocks(model_type) == set()
 
 
-@pytest.mark.parametrize("model_type", ["granitemoe", "jetmoe"])
+@pytest.mark.parametrize("model_type", ["jetmoe"] + [name for name, _ in GRANITE])
 def test_generated_code_leaves_the_block_uncompiled(model_type, tmp_path):
-    env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", UNSLOTH_COMPILE_LOCATION = str(tmp_path / "cache"))
+    cache = tmp_path / "cache"
+    env = dict(os.environ, UNSLOTH_IS_PRESENT = "1", UNSLOTH_COMPILE_LOCATION = str(cache))
     run = subprocess.run([sys.executable, "-c", _CHILD, model_type], cwd = tmp_path, env = env, capture_output = True, text = True)
     lines = [l for l in run.stdout.splitlines() if l.startswith("RESULT")]
     assert lines, run.stderr[-2000:]
     named = json.loads(lines[-1][len("RESULT"):])
-    for block in _split_blocks(model_type):
-        assert any(f"Will not compile {block} " in line for line in named), (block, named)
+    blocks = _split_blocks(model_type)
+    assert {line.split("Will not compile ")[1].split()[0] for line in named} == blocks
+    generated = (cache / f"unsloth_compiled_module_{model_type}.py").read_text(encoding = "utf-8")
+    for block in blocks:
+        assert not re.search(rf"@torch[._]compile(_with_fallback)?\([^\n]*\n(@[^\n]*\n)*def {block}_forward\(", generated)
