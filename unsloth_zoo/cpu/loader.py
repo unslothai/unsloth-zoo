@@ -1330,7 +1330,6 @@ def _emulated_dtype(dtype):
 
 
 def _has_per_layer_table(model_name, config = None, **kwargs):
-    """Gemma 3n / 4 E2B and E4B: an embedding table with a vector per token and layer, larger than all other weights."""
     from transformers import __version__
     from unsloth_zoo.utils import Version
     if Version(__version__) < Version("5.0.0"):
@@ -1346,8 +1345,6 @@ def _has_per_layer_table(model_name, config = None, **kwargs):
 
 
 def _map_cached_tables(model, model_name, revision, cache_dir = None, **_):
-    """map_tables_from_cache for a Hub model or a local folder. Windows cannot replace or delete a mapped file, so a save
-    into that folder takes the tables back into RAM first (release_mapped_tables)."""
     from huggingface_hub import try_to_load_from_cache
     folder = os.fspath(model_name) if os.path.isdir(model_name) else None
 
@@ -1366,9 +1363,7 @@ def _map_cached_tables(model, model_name, revision, cache_dir = None, **_):
 
 
 def _release_tables_before_saves():
-    """PreTrainedModel.save_pretrained takes tables mapped from its target folder back into RAM before it deletes and
-    writes files there. On the class: merged copies and submodels save through it too. Unsloth's own streamed merge asks
-    for itself."""
+    """Patches the class, not one model, so every save_pretrained first releases tables mapped from its target folder."""
     from transformers import PreTrainedModel
     original = PreTrainedModel.save_pretrained
     if getattr(original, "_unsloth_releases_tables", False):
@@ -1383,9 +1378,6 @@ def _release_tables_before_saves():
 
 
 def _refine_rounded_buffers(model):
-    """fp32 values of the buffers a model computes at init and a bf16 load rounded (Gemma's embedding scale, position
-    tables), so that widening the model gives what an fp32 load gives. A value that does not round to the loaded one
-    is left alone."""
     saved = set(model.state_dict().keys())
     refined, owners = 0, {}
     for prefix, module in model.named_modules():
@@ -1810,8 +1802,7 @@ class FastCPUModel:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", FutureWarning)
                 setattr(kwargs["config"], "rope_scaling", kwargs.pop("rope_scaling"))
-        # A float32 load widens Gemma 4 E2B's 4.7 GB per-layer table to 9.4 GB and holds both copies at its peak: 21 GB for
-        # a 4-bit model. In bf16 the 4-bit codes are the same, and _compute_4bit_model_in widens what computes in fp32.
+        # bf16 load: fp32 doubles Gemma 4 E2B's 4.7 GB table (21 GB at peak for 4-bit); compute is widened later.
         upcast_4bit = (
             use_4bit and dtype == torch.float32 and not cpu_bf16_supported() and not auto_dtype and not full_finetuning
             and bf16_tables_wanted()

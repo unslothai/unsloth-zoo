@@ -1608,15 +1608,13 @@ _BF16_STORED_PROJECTIONS = frozenset((
 ))
 
 
-# Embedding tables of at least this many values (512 MB of extra RAM in fp32) keep their bf16 storage.
 _BF16_TABLE_MIN_NUMEL = 1 << 28
 
 
 @functools.cache
 def _bf16_table_class(base):
     class Bf16StoredTable(base):
-        """An embedding whose frozen weight stays in bf16 while its output is fp32: base's forward runs in fp32 on the
-        rows a batch reads, so a scale inside it (Gemma's) rounds as in an fp32 model."""
+        """Frozen bf16 weight, fp32 output: base's forward runs in fp32 on the batch's rows, so Gemma's scale rounds as in fp32."""
         _unsloth_bf16_table = True
 
         def forward(self, input_ids, *args, **kwargs):
@@ -1624,7 +1622,7 @@ def _bf16_table_class(base):
             if weight.dtype != torch.bfloat16 or weight.requires_grad or not isinstance(input_ids, torch.Tensor):
                 return super().forward(input_ids, *args, **kwargs)
             ids, index = torch.unique(input_ids, return_inverse = True)
-            # A view of self: base's forward runs without a second call of self's hooks. padding_idx indexes the whole table.
+            # A view of self, so self's hooks run once; padding_idx indexes the whole table, not these rows.
             rows = object.__new__(base)
             rows.__dict__ = {**self.__dict__, "padding_idx": None,
                              "_parameters": {**self._parameters, "weight": weight.index_select(0, ids).float()}}
@@ -1640,10 +1638,7 @@ def bf16_tables_wanted():
 
 
 def map_tables_from_cache(model, resolve):
-    """Windows: transformers reads checkpoints into private memory there, so a kept table takes RAM (4.4 GB for Gemma 4
-    E2B) that nothing can take back. This maps it copy-on-write (a LoRA merge writes in place) from the cached checkpoint
-    instead, as every other system loads it: the rows a batch reads come from the file cache, the rest counts as free. `resolve(filename)` gives the
-    path of a cached checkpoint file or None. Returns how many tables were mapped."""
+    """Maps kept tables copy-on-write from the cached checkpoint, so Windows holds no private RAM copy of them."""
     import json
     import mmap
     import struct
@@ -1692,20 +1687,18 @@ def map_tables_from_cache(model, resolve):
     return mapped
 
 
-# Embedding module -> the checkpoint file its table is mapped from (map_tables_from_cache).
 _MAPPED_TABLES = weakref.WeakKeyDictionary()
 
 
 def release_mapped_tables(folder):
-    """Copies the tables that are mapped from a file in ``folder`` into RAM, so that a save can replace the file: Windows
-    refuses that while it is mapped. Returns how many."""
+    """Windows refuses to replace a mapped file, so this copies the tables mapped from a file in ``folder`` into RAM first."""
     released = 0
     for module, path in list(_MAPPED_TABLES.items()):
         try:
             inside = os.path.samefile(folder, os.path.dirname(path)) or any(
                 os.path.realpath(entry.path) == path for entry in os.scandir(folder) if entry.is_symlink())
         except (OSError, TypeError):
-            continue  # the folder does not exist yet
+            continue
         if inside:
             module.weight.data = module.weight.data.clone()
             del _MAPPED_TABLES[module]
@@ -1714,7 +1707,6 @@ def release_mapped_tables(folder):
 
 
 def widen_trainable_tables(model):
-    """A copy of a bf16 table that trains (modules_to_save = ["embed_tokens"]) is fp32, as without the bf16 storage."""
     widened = 0
     for module in model.modules():
         weight = module._parameters.get("weight", None) if getattr(module, "_unsloth_bf16_table", False) else None
@@ -1725,9 +1717,7 @@ def widen_trainable_tables(model):
 
 
 def keep_tables_in_bf16(model):
-    """fp32 training of a bf16 checkpoint: large frozen embedding tables other than the token embeddings and LM head stay bf16.
-    Gemma 4 E2B's per-layer table alone is 4.7 GB in bf16 and 9.4 GB in fp32. Returns the ids of their weights.
-    UNSLOTH_CPU_BF16_TABLES=0 widens them like the rest."""
+    """Keeps large frozen embedding tables (not token embeddings or the LM head) in bf16; returns their weights' ids."""
     if not bf16_tables_wanted():
         return set()
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None

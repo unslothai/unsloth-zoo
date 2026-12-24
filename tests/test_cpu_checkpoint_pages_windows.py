@@ -13,8 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Windows: the pages of a checkpoint file that is still mapped leave the process after a CPU load, so the RAM checks that
-follow (gradient checkpointing, unpacked weights) count them as free."""
 
 import sys
 
@@ -36,7 +34,7 @@ def test_mapped_checkpoint_leaves_the_working_set(tmp_path):
     with safe_open(path, framework = "pt") as handle:
         model.table = torch.nn.Parameter(handle.get_tensor("table"), requires_grad = False)
         model.small = torch.nn.Parameter(handle.get_tensor("small"), requires_grad = False)
-    model.own = torch.nn.Parameter(torch.full((1 << 20,), 3.0), requires_grad = False)  # not a mapping
+    model.own = torch.nn.Parameter(torch.full((1 << 20,), 3.0), requires_grad = False)
     assert torch.equal(model.table.flatten(), want)  # every page was read
     process = psutil.Process()
     before = process.memory_info().rss
@@ -44,14 +42,13 @@ def test_mapped_checkpoint_leaves_the_working_set(tmp_path):
     after = process.memory_info().rss
     assert released >= size and before - after > 0.9 * size, (released, before, after)
     assert torch.equal(model.table.flatten(), want) and bool((model.own == 3).all())
-    with torch.no_grad():  # pages written since the load keep their values
+    with torch.no_grad():
         model.table[5] = 7
     release_checkpoint_pages(model)
     assert bool((model.table[5] == 7).all()) and torch.equal(model.table[6], want.view(1024, -1)[6])
 
 
 def test_the_checkpointing_decision_counts_the_mapped_file_as_free(tmp_path, monkeypatch):
-    """The automatic gradient checkpointing choice releases the mapping right before it reads the free RAM."""
     import transformers
     from unsloth_zoo.cpu import runtime, trainer
     order = []

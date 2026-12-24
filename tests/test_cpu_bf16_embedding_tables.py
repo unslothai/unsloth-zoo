@@ -13,7 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""fp32 CPU training of a bf16 checkpoint keeps large frozen embedding tables in bf16, with an fp32 model's output."""
 
 import copy
 import math
@@ -27,8 +26,6 @@ from unsloth_zoo.cpu import loader, ops  # noqa: E402
 
 
 class ScaledEmbedding(torch.nn.Embedding):
-    """Gemma's: the scale takes the weight's dtype, so in bf16 it would round."""
-
     def __init__(self, rows, width, scale):
         super().__init__(rows, width, padding_idx = rows - 1)
         self.register_buffer("scale", torch.tensor(scale), persistent = False)
@@ -73,7 +70,6 @@ def test_output_is_the_fp32_model_s(model):
     model.table(ids)
     hook.remove()
     assert len(calls) == 1 and calls[0] is ids
-    # A trainable copy (modules_to_save) and a widened table run their own forward.
     model.table.float()
     assert torch.equal(model.table(ids), want.table(ids))
 
@@ -125,7 +121,7 @@ def test_buffers_rounded_by_a_bf16_load_are_refined():
         def __init__(self):
             super().__init__()
             self.positions = Positions(torch.tensor([1.0, 0.1]).bfloat16())
-            self.other = Positions(torch.tensor([5.0]).bfloat16())  # not what _init_weights computes
+            self.other = Positions(torch.tensor([5.0]).bfloat16())
             self.table.scale = torch.tensor(12 ** 0.5).bfloat16()
 
         def _init_weights(self, module):
@@ -141,7 +137,6 @@ def test_buffers_rounded_by_a_bf16_load_are_refined():
 
 @pytest.mark.parametrize("sharded", [False, True])
 def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
-    """What Windows does (transformers reads the file into private memory there)."""
     import json
     from safetensors.torch import save_file
     ops.keep_tables_in_bf16(model)
@@ -166,10 +161,9 @@ def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
         parameter[1] += 1
         assert torch.equal(parameter[1], state["model.table.weight"][1] + 1)
         parameter[1] = state["model.table.weight"][1]
-    # Another table in the file (a fine-tune loaded over it, a local edit) is left alone.
-    model.table.weight = torch.nn.Parameter(parameter.detach() + 1, requires_grad = False)
+    model.table.weight =torch.nn.Parameter(parameter.detach() + 1, requires_grad = False)
     assert ops.map_tables_from_cache(model, resolve) == 0 and ops.map_tables_from_cache(model, lambda name: None) == 0
-    del model.table, parameter  # nothing keeps the file mapped (Windows could not delete it)
+    del model.table, parameter
 
 
 def test_hub_models_and_local_folders_are_mapped(monkeypatch, tmp_path):
@@ -196,7 +190,6 @@ def _saved_model_with_table(folder):
 
 @pytest.mark.parametrize("save", ["save_pretrained", "merged copy", "streamed merge"])
 def test_a_save_into_the_mapped_folder_takes_the_table_back(tmp_path, monkeypatch, save):
-    """Windows refuses to replace a mapped file. A save elsewhere keeps the mapping."""
     import copy
     import sys
     from safetensors.torch import load_file
@@ -206,7 +199,7 @@ def test_a_save_into_the_mapped_folder_takes_the_table_back(tmp_path, monkeypatc
     assert loader._map_cached_tables(model, str(folder), None) == 1
     mapped = table.weight.data_ptr()
     assert mapped != before and torch.equal(table.weight, want)
-    if sys.platform == "win32":  # what the save would run into
+    if sys.platform == "win32":
         with pytest.raises(OSError):
             open(folder / "model.safetensors", "wb")
     model.save_pretrained(other)
@@ -255,14 +248,13 @@ def test_a_nested_model_refines_its_own_buffers():
             super().__init__()
             self.model = Text()
 
-        _init_weights = Text._init_weights  # reads a width the outer model does not have
+        _init_weights = Text._init_weights
 
     net = Outer()
     assert loader._refine_rounded_buffers(net) == 1 and torch.equal(net.model.scale, torch.tensor(128 ** -0.5))
 
 
 def test_transformers_4_loads_in_fp32():
-    """It leaves Gemma 3n's per_layer_input_scale rounded after a bf16 load."""
     import transformers
     config = type("Config", (), {"vocab_size_per_layer_input": 8, "hidden_size_per_layer_input": 4})()
     assert loader._has_per_layer_table("x", config = config) == (int(transformers.__version__.split(".")[0]) >= 5)
@@ -271,7 +263,6 @@ def test_transformers_4_loads_in_fp32():
 @pytest.mark.parametrize("load_in_4bit", [True, False])
 @pytest.mark.parametrize("save", ["save_pretrained", "save_pretrained_merged"])
 def test_a_gemma_4_is_saved_over_the_folder_it_was_loaded_from(tmp_path, monkeypatch, save, load_in_4bit):
-    """The real load and saves; the table is mapped from the folder on Windows only."""
     import sys
     transformers = pytest.importorskip("transformers", minversion = "5.6")
     pytest.importorskip("bitsandbytes")
