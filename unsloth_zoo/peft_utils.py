@@ -818,12 +818,10 @@ def _cast_subsampling_inputs(model):
 pass
 
 
-# UNSLOTH_VISION_PIXEL_GRAD=1: the raw pixels carry a gradient through the frozen patch embedding, as before.
 _VISION_PIXEL_GRAD = [os.environ.get("UNSLOTH_VISION_PIXEL_GRAD", "0") == "1"]
 
 
 def _frozen_patch_embeddings(module):
-    """Frozen convolutional children of a vision tower ahead of its layers (`patch_embed`, `embeddings`)."""
     found = []
     for child in module.children():
         params = list(child.parameters())
@@ -847,8 +845,8 @@ def _patch_embedding_hook(module, args, kwargs, output):
     # Start the graph at the frozen embedding's output: no convolution backward for the raw pixels.
     if torch.compiler.is_compiling() or _VISION_PIXEL_GRAD[0] or not torch.is_grad_enabled():
         return None
-    # Only behind an input flagged here: one from trainable layers, or flagged by the caller, keeps its graph.
-    leaves = torch.utils._pytree.tree_leaves((args, kwargs))  # features may come in a list or dict
+    # Only when every grad input was flagged here; trainable or caller-flagged inputs keep their graph.
+    leaves = torch.utils._pytree.tree_leaves((args, kwargs))
     inputs = [x for x in leaves if isinstance(x, torch.Tensor) and x.requires_grad]
     if not inputs or not all(getattr(x, "_unsloth_flagged_input", False) for x in inputs) or any(p.requires_grad for p in module.parameters()):
         return None

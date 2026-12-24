@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The gradient of the raw pixels is not computed: adapters of a vision tower get the same gradients without it."""
-
 import importlib
 import re
 
@@ -29,7 +27,7 @@ from unsloth_zoo import peft_utils as P
 peft = pytest.importorskip("peft")
 transformers.logging.set_verbosity_error()
 
-GRID = torch.tensor([[1, 4, 6], [1, 8, 4]])  # two images of different sizes, in patches
+GRID = torch.tensor([[1, 4, 6], [1, 8, 4]])
 
 
 def _grid_input(cfg):
@@ -53,7 +51,6 @@ TOWERS = {
     "qwen3_5": ("Qwen3_5VisionModel", "Qwen3_5VisionConfig", QWEN3, _grid_input),
     "glm4v": ("Glm4vVisionModel", "Glm4vVisionConfig",
               dict(depth=3, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=32), _grid_input),
-    # Gemma 3, Pixtral / Mistral 3 and Llama 3.2 Vision name their embedding: the older hook on its output serves them.
     "siglip": ("SiglipVisionModel", "SiglipVisionConfig", SIGLIP, lambda cfg: dict(pixel_values=_noise(2, 3, 32, 32))),
     "pixtral": ("PixtralVisionModel", "PixtralVisionConfig", dict(SIGLIP, head_dim=16),
                 lambda cfg: dict(pixel_values=_noise(2, 3, 32, 32), image_sizes=torch.tensor([[32, 32], [16, 24]]))),
@@ -72,8 +69,6 @@ TOWERS = {
 
 
 class _Model(nn.Module):
-    """A vision tower beside a text layer, as in a vision language model."""
-
     def __init__(self, visual):
         super().__init__()
         self.model = nn.Module()
@@ -150,7 +145,7 @@ def test_adapters_get_the_same_gradients(monkeypatch, name, reentrant):
     trainable = {n for n, p in model.named_parameters() if p.requires_grad}
     assert after[1].keys() == trainable or name in ("siglip", "pixtral", "mllama", "gemma4")  # unused last layers
     assert len(after[1]) >= 8
-    downsample = int(name == "glm4v")  # its second convolution, behind the layers, does need a gradient
+    downsample = int(name == "glm4v")  # glm4v's second conv, behind the layers, needs a gradient
     assert after[2] == downsample
     if name in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "glm4v"):
         assert flagged and before[2] == 1 + downsample  # the patch embedding ran backward
@@ -195,8 +190,6 @@ def test_text_only_adapters_leave_the_tower_alone(monkeypatch):
 
 
 class _InPlace(nn.Module):
-    """Adds position embeddings in place, returns no tensor subclass."""
-
     def __init__(self, trainable=False):
         super().__init__()
         self.patch_embed = nn.Conv2d(3, 8, 4, stride=4).requires_grad_(trainable)
