@@ -40,7 +40,7 @@ LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
 _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
 _VRAM_MARGIN = 256 << 20
-_TIMED_STEPS, _NOISY_STEPS = 3, 8        # noisy: more are timed when the first ones differ by more than _QUIET
+_TIMED_STEPS, _NOISY_STEPS = 3, 8        # noisy: the first differ by more than _QUIET
 _QUIET = 0.05
 
 
@@ -249,7 +249,7 @@ class _State:
     def __init__(self):
         self.phase, self.steps, self.last = "off", 0, None
         self.plain_s, self.kept_s = [], []
-        self.allowed, self.best = _KINDS, None   # best: (seconds per token, kinds) of the sets timed so far
+        self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
         self.want, self.limit, self.used = {}, {}, collections.Counter()
         self.layer = collections.Counter()   # most bytes of each kind in one layer
         self.kinds = None                # those the card has room for, once sized
