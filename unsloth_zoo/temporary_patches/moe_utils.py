@@ -4410,6 +4410,8 @@ def _expert_cache_module(param = None):
     global _EXPERT_CACHE_MOD
     if torch.compiler.is_compiling():
         return None
+    if getattr(param, "_unsloth_routed_rows_only", False):
+        return None   # offloaded_experts.py: only the routed experts of its stack are current
     if not _expert_cache_env_on() and not (param is not None and _expert_cache_default_on(param)):
         return None
     if _EXPERT_CACHE_MOD is None:

@@ -41,6 +41,9 @@ from .runtime import (
     available_ram, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported, patch_bnb_cpu_dequant_4bit,
 )
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+from .bnb_experts import (
+    FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
+)
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
 from unsloth_zoo.quantization_skip_names import (
     patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
@@ -1679,11 +1682,17 @@ class FastCPUModel:
             trust_remote_code = trust_remote_code,
         )
         decoded_weights = decode_modelopt_weights() if modelopt is not None else contextlib.nullcontext()
+        packed_experts = None
+        if use_4bit and quant_method == "bitsandbytes":
+            packed_experts = load_4bit_experts(_checkpoint_keys(
+                model_name, token = token, revision = revision, variant = kwargs.get("variant"), **probe_kwargs))
         own_matching = transformers_skip_matching(_keeps_transformers_matching(
             model_name, kwargs.get("config"), token, revision, probe_kwargs, kwargs.get("variant")))
-        with warnings.catch_warnings(), decoded_weights, own_matching:
+        with warnings.catch_warnings(), decoded_weights, own_matching, packed_experts or contextlib.nullcontext():
             warnings.simplefilter("ignore")
             model = None
+            if packed_experts is not None and packed_experts.key_mapping:
+                load_kwargs["key_mapping"] = {**packed_experts.key_mapping, **(kwargs.pop("key_mapping", None) or {})}
             try:
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
             except RuntimeError as error:
@@ -1698,6 +1707,8 @@ class FastCPUModel:
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+        if packed_experts is not None and use_4bit:
+            packed_experts.finish(model, None if auto_dtype else dtype)
         if modelopt is not None:
             drop_modelopt_quantization_config(model)
         _dequantize_compressed_linears(model)
@@ -1996,6 +2007,8 @@ class FastCPUModel:
             target_modules = _with_fused_projections(list(target_modules), leaf_names)
         attention = kwargs.get("finetune_attention_modules", True)
         mlp = kwargs.get("finetune_mlp_modules", True)
+        if mlp and isinstance(target_modules, list):
+            target_modules += [t for t in per_expert_targets(model, requested_targets) if t not in target_modules]
         if kwargs.get("target_parameters") is None and mlp and kwargs.get("finetune_language_layers", True):
             layer_filter = [layers_to_transform] if isinstance(layers_to_transform, int) and \
                 not isinstance(layers_to_transform, bool) else (layers_to_transform or None)
@@ -4009,32 +4022,6 @@ def _expert_bank_shape(param, quantized_only = False):
     return tuple(param.shape)
 
 
-def _dequantized_expert(weight, expert):
-    """One expert of a 4-bit stack, bit-identical to dequantizing the whole stack."""
-    import bitsandbytes as bnb
-    from bitsandbytes.functional import QuantState
-
-    state = weight.quant_state
-    shape = tuple(weight._original_shape)
-    per_expert = shape[1] * shape[2]
-    flat = weight.data.reshape(-1)
-    per_element = 2 * flat.element_size()
-    if per_expert % state.blocksize or per_expert % per_element:
-        # Experts not on a block boundary: dequantize the stack once and take the slice.
-        return bnb.functional.dequantize_4bit(weight.data, state).reshape(shape)[expert]
-    absmax = state.absmax
-    if getattr(state, "nested", False):
-        absmax = bnb.functional.dequantize_blockwise(state.absmax, state.state2) + state.offset
-    blocks = per_expert // state.blocksize
-    sub = QuantState(
-        absmax = absmax.float()[expert * blocks : (expert + 1) * blocks].contiguous(),
-        shape = torch.Size(shape[1:]), code = state.code, blocksize = state.blocksize,
-        quant_type = state.quant_type, dtype = state.dtype,
-    )
-    count = per_expert // per_element
-    return bnb.functional.dequantize_4bit(flat[expert * count : (expert + 1) * count].unsqueeze(-1), sub)
-
-
 class _ExpertSource:
     """One dense expert of an (experts, out, in) bank at a time. PEFT packs A by expert and B by rank then expert."""
     def __init__(self, weight, wrapper):
@@ -4044,7 +4031,7 @@ class _ExpertSource:
 
     def expert(self, index):
         if type(self.weight).__name__ == "Params4bit":
-            return _dequantized_expert(self.weight, index)
+            return decode_expert(self.weight, index)
         return self.weight[index]
 
     @torch.no_grad()
@@ -4284,7 +4271,7 @@ def _write_safetensors(path, entries, rank = None):
         f.write(struct.pack("<Q", len(encoded)))
         f.write(encoded)
         for out, make, dtype, numel, shape in entries:
-            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _EmbeddingLoraSource, _ExpertSource)) and make.write_blocks(f, shape, dtype):
+            if isinstance(make, (_ScaledTableSource, _TokenTableSource, _EmbeddingLoraSource, _ExpertSource, FusedExpertsSource)) and make.write_blocks(f, shape, dtype):
                 continue
             value = make()
             if tuple(value.shape) != shape:
@@ -4492,6 +4479,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         if target is not None and dtype.is_floating_point:
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
+    entries = fuse_per_expert_entries(entries)
     if expert_adapters or not _prepare_stream_save_layout(hf, entries, allow_rename = bool(packed)):
         return False
 
