@@ -163,10 +163,68 @@ def test_a_table_is_mapped_from_the_cached_checkpoint(model, tmp_path, sharded):
     del model.table, parameter  # nothing keeps the file mapped (Windows could not delete it)
 
 
-def test_only_hub_models_are_mapped(monkeypatch, tmp_path):
+def test_hub_models_and_local_folders_are_mapped(monkeypatch, tmp_path):
     import huggingface_hub
     asked = []
-    monkeypatch.setattr(loader, "map_tables_from_cache", lambda model, resolve: asked.append(resolve("x")) or 1)
+    (tmp_path / "x").write_text("")
+    monkeypatch.setattr(loader, "map_tables_from_cache", lambda model, resolve: asked.append((resolve("x"), resolve("y"))) or 1)
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda repo, name, **kwargs: (repo, name))
-    assert loader._map_cached_tables(None, str(tmp_path), None) == 0 and asked == []
-    assert loader._map_cached_tables(None, "org/model", None, token = 1) == 1 and asked == [None]
+    assert loader._map_cached_tables(None, str(tmp_path), None) == 1 and asked.pop() == (str(tmp_path / "x"), None)
+    assert loader._map_cached_tables(None, "org/model", None, token = 1) == 1 and asked == [(None, None)]
+
+
+def _saved_model_with_table(folder):
+    import transformers
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size = 64, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 2, max_position_embeddings = 64, tie_word_embeddings = False))
+    model.model.table = torch.nn.Embedding(4096, 64).to(torch.bfloat16).requires_grad_(False)
+    model.save_pretrained(folder)
+    model.model.table._unsloth_bf16_table = True
+    return model, model.model.table.weight.detach().clone()
+
+
+@pytest.mark.parametrize("save", ["save_pretrained", "merged copy", "streamed merge"])
+def test_a_save_into_the_mapped_folder_takes_the_table_back(tmp_path, monkeypatch, save):
+    """Windows refuses to replace a mapped file. A save elsewhere keeps the mapping."""
+    import copy
+    import sys
+    from safetensors.torch import load_file
+    folder, other = tmp_path / "model", tmp_path / "other"
+    model, want = _saved_model_with_table(folder)
+    table, before = model.model.table, model.model.table.weight.data_ptr()
+    assert loader._map_cached_tables(model, str(folder), None) == 1
+    mapped = table.weight.data_ptr()
+    assert mapped != before and torch.equal(table.weight, want)
+    if sys.platform == "win32":  # what the save would run into
+        with pytest.raises(OSError):
+            open(folder / "model.safetensors", "wb")
+    model.save_pretrained(other)
+    assert table.weight.data_ptr() == mapped and table in ops._MAPPED_TABLES
+    if save == "save_pretrained":
+        model.save_pretrained(folder)
+    elif save == "merged copy":
+        copy.deepcopy(model).save_pretrained(folder)
+    else:
+        def stream(model, directory, *args, **kwargs):
+            assert table not in ops._MAPPED_TABLES
+            model.save_pretrained(directory)
+            return True
+        monkeypatch.setattr(loader, "_stream_merged_save", stream)
+        loader._save_merged(model, str(folder), "merged_16bit")
+    assert table.weight.data_ptr() != mapped and table not in ops._MAPPED_TABLES
+    assert torch.equal(table.weight, want) and not table.weight.requires_grad
+    assert torch.equal(load_file(folder / "model.safetensors")["model.table.weight"], want)
+    assert ops.release_mapped_tables(folder) == 0 and ops.release_mapped_tables(tmp_path / "missing") == 0
+
+
+def test_a_file_linked_into_the_folder_counts(tmp_path):
+    model, want = _saved_model_with_table(tmp_path / "real")
+    (tmp_path / "links").mkdir()
+    try:
+        (tmp_path / "links" / "model.safetensors").symlink_to(tmp_path / "real" / "model.safetensors")
+    except OSError:
+        pytest.skip(reason = "this Windows account may not create symbolic links")
+    assert loader._map_cached_tables(model, str(tmp_path / "links"), None) == 1
+    assert ops.release_mapped_tables(tmp_path / "links") == 1 and torch.equal(model.model.table.weight, want)

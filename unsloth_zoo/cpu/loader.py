@@ -51,7 +51,8 @@ from unsloth_zoo.quantization_skip_names import (
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
-    bf16_tables_wanted, keep_tables_in_bf16, map_tables_from_cache, store_frozen_linears_in_bf16, widen_trainable_tables,
+    bf16_tables_wanted, keep_tables_in_bf16, map_tables_from_cache, release_mapped_tables, store_frozen_linears_in_bf16,
+    widen_trainable_tables,
 )
 
 _DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -1338,19 +1339,40 @@ def _has_per_layer_table(model_name, config = None, **kwargs):
 
 
 def _map_cached_tables(model, model_name, revision, cache_dir = None, **_):
-    """map_tables_from_cache for a Hub model. Not for a local folder: Windows cannot replace or delete a mapped file, and
-    a merged model may be saved over it."""
-    if os.path.isdir(model_name):
-        return 0
+    """map_tables_from_cache for a Hub model or a local folder. Windows cannot replace or delete a mapped file, so a save
+    into that folder takes the tables back into RAM first (release_mapped_tables)."""
     from huggingface_hub import try_to_load_from_cache
+    folder = os.fspath(model_name) if os.path.isdir(model_name) else None
 
     def resolve(filename):
+        if folder is not None:
+            path = os.path.join(folder, filename)
+            return path if os.path.isfile(path) else None
         path = try_to_load_from_cache(model_name, filename, cache_dir = cache_dir, revision = revision)
         return path if isinstance(path, str) else None
     try:
+        if folder is not None:
+            _release_tables_before_saves()  # first: a table is never mapped without it
         return map_tables_from_cache(model, resolve)
     except Exception:
         return 0
+
+
+def _release_tables_before_saves():
+    """PreTrainedModel.save_pretrained takes tables mapped from its target folder back into RAM before it deletes and
+    writes files there. On the class: merged copies and submodels save through it too. Unsloth's own streamed merge asks
+    for itself."""
+    from transformers import PreTrainedModel
+    original = PreTrainedModel.save_pretrained
+    if getattr(original, "_unsloth_releases_tables", False):
+        return
+
+    @functools.wraps(original)
+    def save_pretrained(self, save_directory, *args, **kwargs):
+        release_mapped_tables(save_directory)
+        return original(self, save_directory, *args, **kwargs)
+    save_pretrained._unsloth_releases_tables = True
+    PreTrainedModel.save_pretrained = save_pretrained
 
 
 def _refine_rounded_buffers(model):
@@ -4724,6 +4746,7 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     if save_method not in ("lora", "merged_16bit", "merged_float32"):
         # An unknown name would fall through every dtype branch and silently save the model's native dtype.
         raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
+    release_mapped_tables(save_directory)
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
