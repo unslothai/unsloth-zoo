@@ -34,7 +34,7 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 
 _FLAG = "_unsloth_threaded_kernels"
-_MAX_THREADS = 16
+_MAX_THREADS = 8  # 32 hardware threads, Windows: 4, 8 and 16 threads were equally fast, 16 took more memory
 _COUNT = [0]
 
 
