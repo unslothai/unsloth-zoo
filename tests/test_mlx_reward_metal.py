@@ -18,6 +18,10 @@
 
 from __future__ import annotations
 
+import json
+import os
+import sys
+
 import numpy as np
 import pytest
 
@@ -209,6 +213,16 @@ def test_evaluate_tokenizes_raw_rows_and_reads_rewards_before_the_metrics_hook(t
     assert no_pad.pad_token_id == 9 and (tokenizer.eos_token, tokenizer.pad_token) == ("t9", "t9")
 
 
+def test_head_saves_need_a_tokenizer_and_leave_the_model_as_it_was(tmp_path):
+    with pytest.raises(ValueError, match = "tokenizer"):
+        MLXRewardModel(_decoder(lora = False)).save_pretrained(tmp_path / "untokenized")
+    assert not any((tmp_path / "untokenized").iterdir()), "refused before writing"
+    nn.quantize(quantized := _decoder(lora = False), group_size = 32)
+    quantized.freeze()
+    MLXRewardModel(quantized, pad_token_id = PAD).save_pretrained(tmp_path / "head", _Tokenizer())
+    assert isinstance(quantized.layers[0].self_attn.q_proj, nn.QuantizedLinear) and quantized.training, "saving left the live model as it was"
+
+
 def test_head_saves_and_refuses_a_model_of_another_width(tmp_path, monkeypatch):
     from unsloth_zoo.mlx import loader
 
@@ -227,13 +241,12 @@ def test_head_saves_and_refuses_a_model_of_another_width(tmp_path, monkeypatch):
         other.load_head(tmp_path)
 
 
-def _checkpoint(folder):
-    import json
+def _checkpoint(folder, family = qwen3):
     from dataclasses import asdict
 
-    model = qwen3.Model(qwen3.ModelArgs(model_type = "qwen3", hidden_size = 64, num_hidden_layers = 1, intermediate_size = 128,
+    model = family.Model(family.ModelArgs(model_type = family.__name__.split(".")[-1], hidden_size = 64, num_hidden_layers = 1, intermediate_size = 128,
         num_attention_heads = 2, num_key_value_heads = 1, head_dim = 32, rms_norm_eps = 1e-6, vocab_size = VOCAB,
-        max_position_embeddings = 128, rope_theta = 10000.0, tie_word_embeddings = True))
+        max_position_embeddings = 128, rope_theta = 500.0, tie_word_embeddings = False))
     folder.mkdir()
     model.save_weights(str(folder / "model.safetensors"))
     (folder / "config.json").write_text(json.dumps(asdict(model.args)))
@@ -354,6 +367,108 @@ def test_chat_template_path_sets_or_clones_the_template(tmp_path):
     adapted = MLXRewardTrainer(_decoder(lora = False), args = MLXRewardConfig(output_dir = "o", chat_template_path = str(tmp_path / "source")),
                                train_dataset = _pairs(4, 0), processing_class = _Tokenizer(), peft_config = LoraConfig(r = 4, target_modules = ["q_proj"]))
     assert "model.model.embed_tokens.weight" in dict(tree_flatten(adapted.model.trainable_parameters())), "TRL trains the added rows"
+    from transformers import AutoModelForSequenceClassification
+
+    named = MLXRewardTrainer(_checkpoint(tmp_path / "base"), args = MLXRewardConfig(output_dir = str(tmp_path / "c"), chat_template_path = str(tmp_path / "source")),
+                             train_dataset = _pairs(4, 0), peft_config = LoraConfig(r = 4, target_modules = ["q_proj"]))
+    named.save_model()
+    named.model.save_pretrained(tmp_path / "d")
+    reloaded, tokenizer = load_reward_model(str(tmp_path / "c"))
+    assert len(tokenizer.get_vocab()) == len(load_reward_model(str(tmp_path / "d"))[1].get_vocab()) == 128, "the adapters reload with their tokenizer"
+    for name, model in (("x", named.model), ("y", reloaded)):
+        model.save_pretrained_merged(tmp_path / name)
+    assert all(AutoModelForSequenceClassification.from_pretrained(tmp_path / name).config.vocab_size == 128 for name in "xy")
+
+
+def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, monkeypatch):
+    from mlx_lm.models import llama  # its ModelArgs, unlike qwen3's, does not read transformers 5's rope_parameters
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForSequenceClassification
+
+    base = _checkpoint(tmp_path / "base", llama)
+    ids = np.array([[5, 9, 3, 7, EOS], [6, 2, EOS, PAD, PAD]])
+    torch_scores = lambda model: model(torch.tensor(ids)).logits.detach().numpy()[:, 0]
+    mlx_scores = lambda model: np.array(model(mx.array(ids)))[:, 0]
+
+    torch.manual_seed(0)
+    # The classifier pads with 9, not the tokenizer's pad: its own config decides which token scores.
+    classifier = AutoModelForSequenceClassification.from_pretrained(base, num_labels = 1, pad_token_id = 9).eval()
+    classifier.save_pretrained(tmp_path / "hf")
+    _Tokenizer().save_pretrained(tmp_path / "hf")  # as TRL's save_model writes it
+    loaded, _ = load_reward_model(str(tmp_path / "hf"), dtype = "float32")
+    assert np.allclose(mlx_scores(loaded), torch_scores(classifier), atol = 1e-4), "a transformers classifier loads"
+    by_name = MLXRewardTrainer(str(tmp_path / "hf"), args = MLXRewardConfig(output_dir = "o", model_init_kwargs = {"dtype": "float32"}), train_dataset = _pairs(4, 0))
+    classifier.config.pad_token_id = by_name.processing_class.pad_token_id  # as TRL sets it from the tokenizer when training
+    assert np.allclose(mlx_scores(by_name.model), torch_scores(classifier), atol = 1e-4)
+    from unsloth_zoo.mlx import loader, reward
+
+    downloads, download = [], loader._mlx_download
+    with monkeypatch.context() as patch:
+        patch.setattr(loader, "_mlx_download", lambda name, revision = None, allow_patterns = None: downloads.append((revision, allow_patterns, os.environ.get("HF_TOKEN"))) or download(name))
+        hub = {"dtype": "float32", "revision": "v1", "token": "t"}
+        tuned = MLXRewardTrainer(str(tmp_path / "hf"), args = MLXRewardConfig(output_dir = str(tmp_path / "tuned"), model_init_kwargs = hub, max_steps = 1, save_steps = 0),
+                                 train_dataset = _pairs(4, 0), peft_config = LoraConfig(r = 4, target_modules = ["q_proj"]))
+        tuned.train()
+        tuned.save_model()
+        tuned.model.eval()
+        assert json.loads((tmp_path / "tuned" / "adapter_config.json").read_text())["base_model_revision"] == "v1", "adapters record the classifier's revision"
+        reloaded = load_reward_model(str(tmp_path / "tuned"), dtype = "float32", token = "t")[0]
+    assert [d for d in downloads if d[1] == reward._CLASSIFIER_FILES] == [("v1", reward._CLASSIFIER_FILES, "t")] * 2, "the pinned revision and token, at load and reload"
+    assert np.allclose(mlx_scores(reloaded), mlx_scores(tuned.model), atol = 1e-4), "LoRA over a classifier reloads"
+
+    adapted = get_peft_model(classifier, LoraConfig(r = 4, target_modules = ["q_proj"], task_type = "SEQ_CLS"))
+    torch.nn.init.normal_(adapted.base_model.model.model.layers[0].self_attn.q_proj.lora_B["default"].weight)
+    adapted.peft_config["default"].base_model_name_or_path = base
+    adapted.save_pretrained(tmp_path / "peft")
+    loaded, _ = load_reward_model(str(tmp_path / "peft"), dtype = "float32")
+    assert np.allclose(mlx_scores(loaded), torch_scores(adapted.eval()), atol = 1e-4), "a PEFT SEQ_CLS adapter loads"
+    adapted.peft_config["default"].base_model_name_or_path, adapted.peft_config["default"].revision = str(tmp_path / "hf"), "v1"
+    adapted.save_pretrained(tmp_path / "peft2")
+    classifier.config.pad_token_id, downloads = 9, []  # PEFT pools at the classifier's own pad_token_id
+    with monkeypatch.context() as patch:
+        patch.setattr(loader, "_mlx_download", lambda name, revision = None, allow_patterns = None: downloads.append(revision) or download(name))
+        peft2 = load_reward_model(str(tmp_path / "peft2"), dtype = "float32")[0]
+    assert "v1" in downloads and np.allclose(mlx_scores(peft2), torch_scores(adapted), atol = 1e-4), "over a pinned classifier too"
+
+    trainer = _trainer(tmp_path / "trained", max_steps = 2, save_steps = 0, eval_steps = 0)
+    trainer.train()
+    model, before = trainer.model, mlx_scores(trainer.model)
+    model.train()
+    model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+    assert model.training and model.model.training and any(".lora_a" in k for k, _ in tree_flatten(model.trainable_parameters())), "the live model keeps its adapters"
+    files, replace, failed = lambda: {f.name: f.read_bytes() for f in (tmp_path / "export").iterdir()}, reward.os.replace, []
+    kept = files()
+    with monkeypatch.context() as patch:
+        patch.setattr(reward.os, "replace", lambda a, b: (failed.append(b) or 1 / 0) if b == tmp_path / "export" / "model.safetensors" and not failed else replace(a, b))
+        with pytest.raises(ZeroDivisionError):
+            model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+        patch.setitem(sys.modules, "torch", None)
+        with pytest.raises(ImportError, match = "needs torch"):
+            model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+    with monkeypatch.context() as patch:
+        patch.setattr(reward.os, "replace", lambda a, b: 1 / 0 if b == tmp_path / "export" / "model.safetensors" else replace(a, b))
+        with pytest.raises(RuntimeError, match = "earlier save's files are in"):
+            model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+    for backup in (tmp_path / "export").glob(".unsloth-replaced-*"):
+        [replace(item, tmp_path / "export" / item.name) for item in backup.iterdir()] and backup.rmdir()
+    assert files() == kept and not list((tmp_path / "export").glob(".unsloth-*")), "a failed save keeps the earlier one, or its files when restoring fails"
+    model.eval()
+    assert np.array_equal(mlx_scores(model), before)
+    exported = AutoModelForSequenceClassification.from_pretrained(tmp_path / "export", torch_dtype = torch.float32).eval()
+    assert np.allclose(torch_scores(exported), before, atol = 1e-4), "the export loads in transformers"
+    load_reward_model(str(tmp_path / "export"), dtype = "float32")[0].save_pretrained(tmp_path / "native", _Tokenizer())
+    load_reward_model(str(tmp_path / "native"), dtype = "float32")[0].save_pretrained_merged(tmp_path / "native", _Tokenizer())
+    assert np.allclose(mlx_scores(load_reward_model(str(tmp_path / "native"), dtype = "float32")[0]), before, atol = 1e-4), "exported over its own folder"
+    model.save_pretrained(tmp_path / "export", _Tokenizer())
+    assert not list((tmp_path / "export").glob("model*")) and not (tmp_path / "export" / "config.json").exists(), "the export's files go"
+    model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+    assert not list((tmp_path / "export").glob("*adapter*")) and not list((tmp_path / "export").glob("reward_head*"))
+    loaded.score.weight = 2 * loaded.score.weight
+    loaded.save_pretrained_merged(tmp_path / "peft", _Tokenizer())
+    assert np.allclose(mlx_scores(load_reward_model(str(tmp_path / "peft"), dtype = "float32")[0]), mlx_scores(loaded), atol = 1e-4), "exported over its PEFT source"
+    for save in (tuned.model.save_pretrained, tuned.model.save_pretrained_merged):
+        save(tmp_path / "hf")
+        assert np.allclose(mlx_scores(load_reward_model(str(tmp_path / "hf"), dtype = "float32")[0]), mlx_scores(tuned.model), atol = 1e-4), f"{save.__name__} over the classifier"
 
 
 @pytest.mark.parametrize("name", SUPPORTED_MLX_OPTIMIZERS)

@@ -16,9 +16,11 @@
 
 """Reward models on MLX: a scalar head over a language model, trained on TRL RewardTrainer's pairwise objective."""
 
+import contextlib
 import inspect
 import json
 import os
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -38,8 +40,11 @@ __all__ = [
     "prepare_reward_dataset",
 ]
 
+_SEQUENCE_CLASSIFICATION = "ForSequenceClassification"
 _HEAD_WEIGHTS = "reward_head.safetensors"
 _HEAD_CONFIG = "reward_head.json"
+_CHAT_TEMPLATES = ("chat_template.jinja", "chat_template.json", "additional_chat_templates")
+_SAVED_MODEL_FILES = {"config.json", "adapters.safetensors", "adapter_config.json", "adapter_model.safetensors", _HEAD_WEIGHTS, _HEAD_CONFIG}
 
 
 def _hf_tokenizer(tokenizer):
@@ -48,10 +53,109 @@ def _hf_tokenizer(tokenizer):
     return inner if hasattr(inner, "convert_tokens_to_ids") else tokenizer
 
 
+def _stale_saved_files(folder, model, keep_source, tokenizer):
+    """An earlier save's weights, adapters and head (and chat template, when a tokenizer is saved), which a new save
+    replaces, as transformers clears stale shards; with `keep_source`, the folder the model was loaded from loses only
+    its reward head, so adapters saved there keep their base."""
+    source = getattr(model, "_src_path", None)
+    own = keep_source and source is not None and Path(source).resolve() == folder.resolve()
+    for item in folder.iterdir():
+        name = item.name
+        weights = name.startswith("model") and name.endswith(".safetensors") or name == "model.safetensors.index.json"
+        replaced = (_HEAD_WEIGHTS, _HEAD_CONFIG) + (_CHAT_TEMPLATES if tokenizer else ())
+        if (item.is_file() or name in _CHAT_TEMPLATES) and (name in replaced or (not own and (weights or name in _SAVED_MODEL_FILES))):
+            yield item
+
+
+class _NamingDestination:
+    """stdout for a staged save: messages name the destination, not the scratch folder."""
+
+    def __init__(self, stream, scratch, folder):
+        self._stream, self._scratch, self._folder = stream, scratch, folder
+
+    def write(self, text):
+        return self._stream.write(text.replace(self._scratch, self._folder))
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+@contextlib.contextmanager
+def _replacing_saved_model(folder, model, keep_source=True):
+    """A scratch folder inside `folder` (same filesystem, writable whenever `folder` is) to save into; once the save
+    succeeds, its files replace the earlier save's, which come back if publishing fails."""
+    import shutil
+    import tempfile
+
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for partial in folder.glob(".unsloth-save-*"):  # a killed save's output (its backups hold earlier saves: kept)
+        shutil.rmtree(partial, ignore_errors=True)
+    scratch = Path(tempfile.mkdtemp(prefix=".unsloth-save-", dir=folder))
+    backup = Path(tempfile.mkdtemp(prefix=".unsloth-replaced-", dir=folder))
+    try:
+        stdout = sys.stdout
+        naming = contextlib.nullcontext() if stdout is None else contextlib.redirect_stdout(_NamingDestination(stdout, str(scratch), str(folder)))
+        with naming:
+            yield scratch
+        aside, placed = [], []
+        try:
+            # A save that writes full weights needs none of the folder's own.
+            keep = keep_source and not any(scratch.glob("model*.safetensors"))
+            stale = _stale_saved_files(folder, model, keep, (scratch / "tokenizer_config.json").is_file())
+            for item in [*stale, *(folder / i.name for i in scratch.iterdir())]:
+                if item.exists() and item.name not in aside:
+                    os.replace(item, backup / item.name)
+                    aside.append(item.name)
+            for item in scratch.iterdir():
+                os.replace(item, folder / item.name)
+                placed.append(item.name)
+        except BaseException as error:
+            try:
+                for name in placed:
+                    target = folder / name
+                    shutil.rmtree(target) if target.is_dir() else target.unlink()
+                for name in aside:
+                    os.replace(backup / name, folder / name)
+            except BaseException:
+                kept, backup = backup, None
+                raise RuntimeError(f"Unsloth MLX: saving to {folder} failed; the earlier save's files are in {kept}.") from error
+            raise
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+def _check_transformers_layout(folder, model_type):
+    """Refuse an export whose tensors transformers' classifier would not load (names and shapes)."""
+    try:
+        import torch
+    except ImportError as error:
+        raise ImportError(
+            "Unsloth MLX: save_pretrained_merged checks the export against transformers' classifier, which needs torch; "
+            "install torch, or use save_pretrained, which load_reward_model reads."
+        ) from error
+    from transformers import AutoConfig, AutoModelForSequenceClassification
+
+    with torch.device("meta"):
+        reference = AutoModelForSequenceClassification.from_config(AutoConfig.from_pretrained(folder))
+    written = {}
+    for shard in Path(folder).glob("model*.safetensors"):
+        with open(shard, "rb") as file:
+            header = json.loads(file.read(int.from_bytes(file.read(8), "little")))
+        written.update({name: tuple(entry["shape"]) for name, entry in header.items() if name != "__metadata__"})
+    wrong = sorted(name for name, value in reference.named_parameters() if written.get(name) != tuple(value.shape))
+    if wrong:
+        raise NotImplementedError(
+            f"Unsloth MLX: a {model_type} export does not match transformers' layout ({', '.join(wrong[:3])}, ...)."
+        )
+
+
 def _save_language_model(model, folder, tokenizer=None):
     from .utils import collect_mlx_lora_adapter_tensors, save_lora_adapters, save_merged_model, save_trainable_adapters
 
-    folder = str(folder)
+    folder, tokenizer = str(folder), tokenizer or getattr(model, "_tokenizer", None)
     lora = collect_mlx_lora_adapter_tensors(model)
     if not lora and 0 < len(tree_flatten(model.trainable_parameters())) < len(tree_flatten(model.parameters())):
         save = getattr(model, "save_lora_adapters", None)
@@ -59,7 +163,6 @@ def _save_language_model(model, folder, tokenizer=None):
     elif not lora:
         from .generate import _restore_training_flags, _snapshot_training_flags
 
-        tokenizer = tokenizer or getattr(model, "_tokenizer", None)
         if tokenizer is None:
             raise ValueError("Unsloth MLX: saving full weights needs the model's tokenizer.")
         # Weights as they are: the bound save_pretrained writes 16-bit by dequantizing the live model.
@@ -68,11 +171,24 @@ def _save_language_model(model, folder, tokenizer=None):
             save_merged_model(model, tokenizer, folder)
         finally:
             _restore_training_flags(modes)
+        _resave_tokenizer(folder, tokenizer)
         return
     else:
         save = getattr(model, "save_lora_adapters", None)
         save(folder) if save is not None else save_lora_adapters(model, folder)
     if tokenizer is not None and hasattr(_hf_tokenizer(tokenizer), "save_pretrained"):
+        _hf_tokenizer(tokenizer).save_pretrained(folder)
+
+
+def _resave_tokenizer(folder, tokenizer):
+    """save_merged_model copies the source folder's chat templates beside the tokenizer's; only the tokenizer's stay."""
+    import shutil
+
+    folder = Path(folder)
+    for name in _CHAT_TEMPLATES:
+        target = folder / name
+        shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
+    if hasattr(_hf_tokenizer(tokenizer), "save_pretrained"):
         _hf_tokenizer(tokenizer).save_pretrained(folder)
 
 
@@ -157,6 +273,9 @@ class MLXRewardModel(nn.Module):
 
     def __call__(self, input_ids, indices=None):
         """Scores [rows, num_labels] in float32 at `indices`, by default each row's last non-padding token."""
+        if indices is None and self.pad_token_id is None and input_ids.shape[0] > 1:
+            raise ValueError("Unsloth MLX: cannot score a batch of more than one row without a pad_token_id, as "
+                             "transformers; set the reward model's pad_token_id.")
         if indices is None:
             indices = _sequence_ends(input_ids, self.pad_token_id)
         hidden = self.hidden_states(input_ids)
@@ -208,10 +327,56 @@ class MLXRewardModel(nn.Module):
 
     def save_pretrained(self, folder, tokenizer=None):
         """The language model's LoRA adapters (its merged weights when it has none) and the head beside them."""
-        folder = Path(folder)
-        folder.mkdir(parents=True, exist_ok=True)
-        _save_language_model(self.model, folder, tokenizer)
-        self.save_head(folder)
+        with _replacing_saved_model(folder, self.model) as scratch:
+            _save_language_model(self.model, scratch, tokenizer)
+            self.save_head(scratch)
+
+    def save_pretrained_merged(self, folder, tokenizer=None):
+        """Export as a transformers ``*ForSequenceClassification`` checkpoint (16-bit, adapters merged), which
+        AutoModelForSequenceClassification, TRL and `load_reward_model` read. The live model keeps its adapters."""
+        from transformers.models.auto.modeling_auto import MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
+
+        from .utils import _get_model_config
+
+        tokenizer = tokenizer or getattr(self.model, "_tokenizer", None)
+        if tokenizer is None:
+            raise ValueError("Unsloth MLX: exporting a reward model needs its tokenizer.")
+        model_type = _get_model_config(self.model).get("model_type")
+        architecture = MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES.get(model_type)
+        if architecture is None:
+            raise NotImplementedError(f"Unsloth MLX: transformers has no sequence classifier for {model_type!r}.")
+        with _replacing_saved_model(folder, self.model, keep_source=False) as scratch:
+            self._export(scratch, tokenizer, architecture)
+            _check_transformers_layout(scratch, model_type)
+
+    def _export(self, folder, tokenizer, architecture):
+        from .generate import _restore_training_flags, _snapshot_training_flags
+        from .utils import save_merged_model
+
+        modes = _snapshot_training_flags([module for _, module in self.model.named_modules()])
+        try:
+            save_merged_model(self.model, tokenizer, folder, dequantize=True)
+            _resave_tokenizer(folder, tokenizer)
+        finally:
+            _restore_training_flags(modes)
+        for name in _SAVED_MODEL_FILES - {"config.json"}:  # copied from the source folder, they would make it read as native
+            (folder / name).unlink(missing_ok=True)
+        # transformers reads model.safetensors before the index, so a single shard takes the head itself.
+        shard = "model.safetensors" if (folder / "model.safetensors").is_file() else "model-score.safetensors"
+        weights = dict(mx.load(str(folder / shard))) if shard == "model.safetensors" else {}
+        weights["score.weight"] = self.score.weight.astype(next(iter(weights.values()), self.score.weight).dtype)
+        mx.save_safetensors(str(folder / shard), weights, {"format": "pt"})
+        index = folder / "model.safetensors.index.json"
+        if index.is_file():
+            data = json.loads(index.read_text(encoding="utf-8"))
+            data["weight_map"]["score.weight"] = shard
+            index.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        config["architectures"] = [architecture]
+        config["num_labels"], config["pad_token_id"] = self.num_labels, self.pad_token_id
+        config["id2label"] = {str(index): f"LABEL_{index}" for index in range(self.num_labels)}
+        config["label2id"] = {label: int(index) for index, label in config["id2label"].items()}
+        (folder / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
 
     def save_checkpoint(self, folder):
         from .utils import save_trainable
@@ -225,24 +390,222 @@ class MLXRewardModel(nn.Module):
         load_trainable(self, folder)
 
 
-def load_reward_model(path, num_labels=1, **kwargs):
-    """A reward model `MLXRewardModel.save_pretrained` wrote: its base with adapters, or its weights, and the head."""
+def _read_config(name, filename, revision=None, token=None):
+    local = Path(os.fspath(name)) / filename
+    if local.is_file():
+        return json.loads(local.read_text(encoding="utf-8"))
+    if Path(os.fspath(name)).is_dir():
+        return None
+    try:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(os.fspath(name), filename, revision=revision, token=token)
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _holds_adapters_over_itself(name, folder):
+    """`name` is `folder`, or another local folder with adapters saved over its own weights."""
+    path = Path(os.fspath(name))
+    if path.resolve() == Path(folder).resolve():
+        return True
+    config = _read_config(path, "adapter_config.json") if path.is_dir() else None
+    return bool(config and config.get("base_model_name_or_path")) and Path(config["base_model_name_or_path"]).resolve() == path.resolve()
+
+
+def _absolute_base(model):
+    """Local base and source folders as absolute paths, resolved where they were loaded, so later saves name (and keep)
+    the same folders."""
+    for name in ("_hf_repo", "_src_path"):
+        path = getattr(model, name, None)
+        if path and Path(path).is_dir():
+            setattr(model, name, str(Path(path).resolve()))
+    return model
+
+
+def _is_classifier(name, revision=None, token=None):
+    config = _read_config(name, "config.json", revision, token) or {}
+    return any(a.endswith(_SEQUENCE_CLASSIFICATION) for a in config.get("architectures") or ())
+
+
+def _hf_reward_kind(name, revision=None, token=None):
+    """'peft' for a PEFT SEQ_CLS adapter, 'transformers' for a ``*ForSequenceClassification`` checkpoint, else None;
+    reads only the configs, from the folder or the Hub."""
+    adapter = _read_config(name, "adapter_config.json", revision, token)
+    if adapter is not None:
+        return "peft" if str(adapter.get("task_type") or "").upper() == "SEQ_CLS" else None
+    return "transformers" if _is_classifier(name, revision, token) else None
+
+
+# mlx-lm's download patterns leave out adapter weights.
+_CLASSIFIER_FILES = ["*.json", "*.safetensors", "*.py", "*.txt", "*.jinja", "*.tiktoken", "tokenizer.model"]
+
+
+def _download(name, revision=None, token=None):
+    from .loader import _mlx_download, _temporary_hf_token_env
+
+    with _temporary_hf_token_env(token):
+        return Path(_mlx_download(os.fspath(name), revision=revision, allow_patterns=_CLASSIFIER_FILES))
+
+
+def _causal_copy(source, kind, scratch, token=None):
+    """Write into `scratch` a classifier ("transformers"), a PEFT SEQ_CLS adapter ("peft") or MLX adapters ("adapter")
+    as a causal model: links to its files, the score head taken out of the weights, and an adapter's base, when that
+    is itself a classifier, as its own causal copy. Returns the head, the source's config and that base."""
+    from .loader import _adapter_base_revision
+
+    scratch.mkdir(parents=True, exist_ok=True)
+    head, base = None, None
+    weights = "model*.safetensors" if kind == "transformers" else "adapter_model.safetensors"
+    for item in source.iterdir():
+        if (item.name in ("config.json", "adapter_config.json") or not (item.is_file() or item.name in _CHAT_TEMPLATES)
+                or (kind == "transformers" and item.name in _SAVED_MODEL_FILES)):
+            continue
+        tensors = mx.load(str(item)) if item.match(weights) else {}
+        score = next((key for key in tensors if key.endswith("score.weight")), None)
+        if score is None:
+            (scratch / item.name).symlink_to(item.resolve())
+            continue
+        head = tensors.pop(score)
+        mx.save_safetensors(str(scratch / item.name), tensors, {"format": "pt"})
+    if head is None and kind != "adapter":
+        raise ValueError(f"Unsloth MLX: {source} has no score.weight for a reward head.")
+    config_name = "config.json" if kind == "transformers" else "adapter_config.json"
+    config = json.loads((source / config_name).read_text(encoding="utf-8"))
+    rewritten = dict(config)
+    if kind == "transformers":
+        rewritten["architectures"] = [a.replace(_SEQUENCE_CLASSIFICATION, "ForCausalLM") for a in config["architectures"]]
+        # A classifier ships no output head; tying it to the embeddings lets the causal model load without one.
+        rewritten["tie_word_embeddings"] = True
+        # transformers 5 saves RoPE only as rope_parameters, which mlx-lm does not read.
+        rope = config.get("rope_parameters")
+        if isinstance(rope, dict) and "rope_theta" in rope:
+            rewritten.setdefault("rope_theta", rope["rope_theta"])
+            if rope.get("rope_type", "default") != "default" and not config.get("rope_scaling"):
+                rewritten["rope_scaling"] = {k: v for k, v in rope.items() if k != "rope_theta"}
+    else:
+        if kind == "peft":
+            rewritten["task_type"] = "CAUSAL_LM"
+            rewritten["modules_to_save"] = [m for m in config.get("modules_to_save") or () if m not in ("score", "classifier")] or None
+        name, revision = config.get("base_model_name_or_path"), _adapter_base_revision(config) or config.get("revision")
+        if name and _is_classifier(name, revision, token):
+            base = (name, revision, _download(name, revision, token))
+            _causal_copy(base[2], "transformers", scratch / "base")
+        elif name and _holds_adapters_over_itself(name, source):
+            # Adapters saved into their base's folder: the base is that folder's other files.
+            base = (name, revision, Path(os.fspath(name)))
+            (scratch / "base").mkdir()
+            for item in base[2].iterdir():
+                if (item.is_file() or item.name in _CHAT_TEMPLATES) and (item.name == "config.json" or item.name not in _SAVED_MODEL_FILES):
+                    (scratch / "base" / item.name).symlink_to(item.resolve())
+        if base is not None:
+            rewritten["base_model_name_or_path"] = str(scratch / "base")
+            for key in ("base_model_revision", "base_model_commit_hash", "revision"):
+                rewritten.pop(key, None)
+        elif (source / "config.json").is_file():
+            (scratch / "config.json").symlink_to((source / "config.json").resolve())
+    (scratch / config_name).write_text(json.dumps(rewritten), encoding="utf-8")
+    return head, config, base
+
+
+def _load_causal_copy(source, kind, kwargs, name=None, revision=None):
+    """Load `source` through `_causal_copy`, recording where it (or its classifier base) came from, so adapters saved
+    over it name that base and revision."""
+    import tempfile
+
     from .loader import FastMLXModel
 
-    folder = Path(path)
+    with tempfile.TemporaryDirectory() as scratch:
+        head, config, base = _causal_copy(source, kind, Path(scratch), kwargs.get("token"))
+        model, tokenizer = FastMLXModel.from_pretrained(scratch, **kwargs)
+        mx.eval(model.parameters())
+    if kind == "transformers":
+        base = (name, revision, source)
+    if base is not None:
+        model._hf_repo, model._unsloth_base_revision, model._src_path = os.fspath(base[0]), base[1], str(base[2])
+        model._unsloth_base_commit_hash = None
+    return _absolute_base(model), tokenizer, head, config
+
+
+def _load_sequence_classifier(name, kind, num_labels, kwargs):
+    """A transformers sequence classifier, or a PEFT SEQ_CLS adapter, as a causal model plus its score head."""
+    revision = kwargs.pop("revision", None)
+    source = _download(name, revision, kwargs.get("token"))
+    kwargs.setdefault("load_in_4bit", False)
+    kwargs.setdefault("text_only", True)
+    model, tokenizer, head, config = _load_causal_copy(source, kind, kwargs, name, revision)
+    if kind == "peft":
+        from .utils import _get_model_config
+
+        config = _get_model_config(model)
+        tokenizer = _saved_tokenizer(model, source, tokenizer, kwargs.get("trust_remote_code", False))
+    pad = config.get("pad_token_id")
+    reward_model = MLXRewardModel(model, num_labels=int(head.shape[0]), pad_token_id=pad)
+    reward_model.score.weight = head.astype(mx.float32)
+    if reward_model.pad_token_id is None:  # as trained: TRL pads with the tokenizer's pad (without one, no pad at all)
+        reward_model.pad_token_id = _hf_tokenizer(tokenizer).pad_token_id
+    reward_model.eval()
+    return reward_model, tokenizer
+
+
+def load_reward_model(path, num_labels=1, **kwargs):
+    """A reward model: one `MLXRewardModel.save_pretrained` wrote (its base with adapters, or its weights, and the
+    head), a transformers ``*ForSequenceClassification`` checkpoint, or a PEFT SEQ_CLS adapter, by path or Hub name."""
+    from .loader import FastMLXModel, _adapter_base_revision
+
+    folder, hub = Path(path), None
+    if not folder.is_dir() and _read_config(path, _HEAD_CONFIG, kwargs.get("revision"), kwargs.get("token")) is not None:
+        hub = (os.fspath(path), kwargs.pop("revision", None))
+        folder = path = _download(*hub, kwargs.get("token"))
     if not (folder / _HEAD_CONFIG).is_file():
-        raise FileNotFoundError(f"Unsloth MLX: {path} holds no reward head ({_HEAD_CONFIG}).")
+        kind = _hf_reward_kind(path, kwargs.get("revision"), kwargs.get("token"))
+        if kind is None:
+            raise FileNotFoundError(
+                f"Unsloth MLX: {path} holds no reward head ({_HEAD_CONFIG}), sequence classifier or SEQ_CLS adapter."
+            )
+        return _load_sequence_classifier(path, kind, num_labels, kwargs)
     # Reload as saved: the backbone's dtype, as text (a VLM's text tower, whichever loader trained it), and full
     # weights unquantized (adapters restore their base's quantization).
     kwargs.setdefault("dtype", json.loads((folder / _HEAD_CONFIG).read_text(encoding="utf-8")).get("dtype"))
     kwargs.setdefault("text_only", True)
-    if not (folder / "adapter_config.json").is_file():
+    adapter = folder / "adapter_config.json"
+    config = json.loads(adapter.read_text(encoding="utf-8")) if adapter.is_file() else {}
+    if not adapter.is_file():
         kwargs.setdefault("load_in_4bit", False)
-    model, tokenizer = FastMLXModel.from_pretrained(str(path), **kwargs)
+    base = config.get("base_model_name_or_path")
+    if base and (_holds_adapters_over_itself(base, folder) or _is_classifier(base, _adapter_base_revision(config), kwargs.get("token"))):
+        model, tokenizer, _, _ = _load_causal_copy(folder, "adapter", kwargs)
+    else:
+        model, tokenizer = FastMLXModel.from_pretrained(str(path), **kwargs)
+        _absolute_base(model)
+    if hub is not None and not adapter.is_file():  # full weights: adapters trained on them name the repo, not the cache
+        model._hf_repo, model._unsloth_base_revision = hub
+    if adapter.is_file():
+        tokenizer = _saved_tokenizer(model, folder, tokenizer, kwargs.get("trust_remote_code", False))
     reward_model = MLXRewardModel(model, num_labels=num_labels)
     reward_model.load_head(folder)
     reward_model.eval()
     return reward_model, tokenizer
+
+
+def _saved_tokenizer(model, folder, tokenizer, trust_remote_code=False):
+    """The tokenizer saved with adapters, which may hold a chat template's added tokens; the base's embedding tables
+    grow to the trained rows as they did in training."""
+    if not (folder / "tokenizer_config.json").is_file():
+        return tokenizer
+    from mlx_lm.utils import load_tokenizer
+
+    from .loader import _mlx_tokenizer_loading_scope
+
+    with _mlx_tokenizer_loading_scope(trust_remote_code):
+        model._tokenizer = load_tokenizer(folder, {"trust_remote_code": trust_remote_code},
+                                          eos_token_ids=getattr(tokenizer, "eos_token_ids", None))
+    size = len(_hf_tokenizer(model._tokenizer).get_vocab())
+    if size > _config_value(_model_config(model), "vocab_size", size):
+        _grow_embeddings(model, size)
+        _set_vocab_size(model, size)
+    return model._tokenizer
 
 
 def _load_named_model(name, args, quantization_config=None, peft_config=None):
@@ -263,14 +626,15 @@ def _load_named_model(name, args, quantization_config=None, peft_config=None):
     if dtype not in (None, "auto"):
         kwargs["dtype"] = dtype
     kwargs.setdefault("trust_remote_code", bool(getattr(args, "trust_remote_code", False)))
-    if _is_reward_folder(name):
+    if _is_reward_folder(name, kwargs.get("revision"), kwargs.get("token")):
         return load_reward_model(name, **kwargs)
     kwargs = {"load_in_4bit": False, "full_finetuning": peft_config is None, "text_only": True, **kwargs}
-    return FastMLXModel.from_pretrained(os.fspath(name), **kwargs)
+    model, tokenizer = FastMLXModel.from_pretrained(os.fspath(name), **kwargs)
+    return _absolute_base(model), tokenizer
 
 
-def _is_reward_folder(name):
-    return (Path(os.fspath(name)) / _HEAD_CONFIG).is_file()
+def _is_reward_folder(name, revision=None, token=None):
+    return _read_config(name, _HEAD_CONFIG, revision, token) is not None or _hf_reward_kind(name, revision, token) is not None
 
 
 def _pattern_targets(model, pattern):
@@ -740,7 +1104,7 @@ class MLXRewardTrainer(_MLXStepTrainer):
             raise ValueError(f"Unsloth MLX RewardTrainer: eos_token {eos_token!r} is not in the tokenizer's vocabulary.")
         if eos_token is not None:
             hf.eos_token = eos_token
-        backbone = model.model if isinstance(model, MLXRewardModel) else model
+        backbone = _absolute_base(model.model if isinstance(model, MLXRewardModel) else model)
         added = []
         if getattr(args, "chat_template_path", None) is not None:
             added = _apply_chat_template_path(backbone, processing_class, args.chat_template_path)
