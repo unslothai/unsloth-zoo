@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Rows without a target are found from the Arrow masks: same rows as the per-row scan, and a dataset that loses none
-keeps its Arrow table as it is (no indices mapping for packing to gather through); CPU-only."""
-
 import random
 from types import SimpleNamespace
 

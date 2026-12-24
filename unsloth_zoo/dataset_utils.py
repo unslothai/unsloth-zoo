@@ -902,7 +902,6 @@ pass
 _ARROW_LABEL_SCAN_FORMATS = (None, "python", "numpy", "np", "torch", "pt")
 
 def _any_per_row(flags, offsets):
-    """`any` of the flat bool array `flags` over each row offsets[i]:offsets[i + 1]."""
     import numpy as np
     rows = np.zeros(len(offsets) - 1, dtype = bool)
     # reduceat over non-empty rows only: an empty segment would return its start element.
@@ -3921,7 +3920,6 @@ pass
 
 
 def _rows_with_target(*masks):
-    """Per row of a batch: does any token have every mask set? Arrow mask columns in, a list of bools out."""
     import numpy as np
     import pyarrow as pa
     offsets = target = None
@@ -3937,14 +3935,12 @@ def _rows_with_target(*masks):
         offsets, target = ends, kept if target is None else target & kept
     else:
         return _any_per_row(target, offsets).tolist()
-    # Nulls, other types or masks of unequal length.
     return [any(map(all, zip(*row))) for row in zip(*(mask.to_pylist() for mask in masks))]
 pass
 
 
 def _drop_rows_without_target(dataset, mask_columns):
-    """Drop the rows where no token has all of `mask_columns` set. The same dataset comes back when none is: the
-    indices mapping of a filter that drops nothing makes every later map, packing above all, gather row by row."""
+    """Drop rows where no token has all of `mask_columns` set; returns `dataset` itself if none drop, since a no-op filter's indices mapping makes every later map gather row by row."""
     if _batched_columns(dataset):
         kept = dataset.with_format("arrow").filter(_rows_with_target, batched = True, input_columns = mask_columns)
         kept = kept.with_format(None, columns = dataset._format_columns, output_all_columns = dataset._output_all_columns)
