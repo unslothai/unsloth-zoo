@@ -19,6 +19,7 @@
 import json
 import mmap
 import os
+import shutil
 import sys
 import threading
 
@@ -809,6 +810,29 @@ def test_tiny_qwen4_fp8_disk_load_matches_fp8_embedding(tiny_qwen4_fp8, monkeypa
         for mode in ("gpu", "disk"):
             got = _load(str(out), mode, monkeypatch, torch.bfloat16)(input_ids=x).logits
             assert torch.equal(got, want), mode
+
+
+@needs_qwen4
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids = ["bf16", "fp32"])
+def test_an_fp8_table_loaded_as_an_ordinary_embedding_is_scaled(tiny_qwen4_fp8, monkeypatch, tmp_path, dtype):
+    """A checkpoint quantized otherwise (bitsandbytes 4-bit) or not at all keeps the table as fp8 shards and one
+    weight_scale: transformers then casts the rows and drops the scale."""
+    path, shard_keys, prefix = tiny_qwen4_fp8
+    src = tmp_path / "plain"
+    shutil.copytree(path, src)
+    cfg = json.loads((src / "config.json").read_text())
+    del cfg["quantization_config"]
+    (src / "config.json").write_text(json.dumps(cfg))
+    stored = _load(str(src), "disk", monkeypatch, dtype)
+    plain = _load(str(src), "gpu", monkeypatch, dtype)
+    emb = plain.model.language_model.layers[1].ple.ple_embedding.ngram_embedding
+    assert type(emb) is torch.nn.Embedding and emb.weight.dtype == dtype
+    ids = torch.arange(0, emb.num_embeddings, 97).unsqueeze(0)
+    x = torch.randint(3, 1000, (1, 24))
+    with torch.no_grad():
+        want = stored.model.language_model.layers[1].ple.ple_embedding.ngram_embedding(ids)
+        assert want.abs().max() < 100 and torch.equal(emb(ids).to(want.dtype), want)
+        assert torch.equal(plain(input_ids = x).logits, stored(input_ids = x).logits)
 
 
 def test_resident_table_gathers_without_unique_or_memo(bf16_table):
