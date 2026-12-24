@@ -41,10 +41,6 @@ def make(monkeypatch, limit = None):
         monkeypatch.delenv("UNSLOTH_EVAL_SHAPE_LIMIT", raising = False)
     else:
         monkeypatch.setenv("UNSLOTH_EVAL_SHAPE_LIMIT", str(limit))
-    # Unsloth's settings (patching_utils.patch_torch_compile): counts go into the graph, the limit is out of reach
-    monkeypatch.setattr(torch._dynamo.config, "capture_scalar_outputs", True)
-    monkeypatch.setattr(torch._dynamo.config, "capture_dynamic_output_shape_ops", True)
-    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 1024)
     monkeypatch.setattr(utils, "UNSLOTH_COMPILE_DISABLE", False)
     torch.compiler.reset()
     torch.manual_seed(0)
@@ -65,6 +61,11 @@ def evaluate(block, forward):
     return out, graphs() - start
 
 
+# Unsloth's settings (patching_utils.patch_torch_compile): counts go into the graph, the limit is out of reach.
+# torch's own patcher: monkeypatch does not give the config back on torch 2.15.
+@torch._dynamo.config.patch(
+    capture_scalar_outputs = True, capture_dynamic_output_shape_ops = True, recompile_limit = 1024
+)
 def test_evaluation_stops_compiling(monkeypatch):
     block, forward = make(monkeypatch, 0)
     unlimited, many = evaluate(block, forward)
