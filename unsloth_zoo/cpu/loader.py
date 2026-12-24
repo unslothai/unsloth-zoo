@@ -3453,13 +3453,15 @@ def _unpack_encoding_generate(generate):
                 decode16 = fp16_decode(self).__enter__()
                 if not decode16.active:
                     decode16 = None
+            fp32_copy = False
             if decode16 is None and isinstance(self, torch.nn.Module) and self.training:
-                # Native bf16, or no fp16 packs in this torch build (Windows): oneDNN's packed weights.
-                decode16 = onednn_decode(self, rows).__enter__()
+                fp32_copy = _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
+                # Native bf16, or no fp16 packs in this torch build (Windows): oneDNN's packed weights. Packs of only
+                # some layers would keep the others from the fp32 copy.
+                decode16 = onednn_decode(self, rows, whole = fp32_copy).__enter__()
                 if not decode16.active:
                     decode16 = None
-            if decode16 is None and isinstance(self, torch.nn.Module) and self.training and \
-                    _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens):
+            if decode16 is None and fp32_copy:
                 # Generating mid-training (GRPO / online DPO rollouts, train mode) without packs: decode with fp32
                 # frozen weights too, as upcasting every projection per token made a CPU GRPO step 1.6x slower on
                 # Apple Silicon (and wide AVX2 rollouts slower), then store bf16.

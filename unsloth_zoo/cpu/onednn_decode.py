@@ -14,18 +14,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU rollouts (GRPO / RLOO / online DPO generate in train mode): decode through oneDNN packed weights.
+"""CPU rollouts (generate in train mode): decode through weights kept in oneDNN's packed layout.
 
-A decoded token multiplies a few rows (one per sequence) with every frozen weight. torch.mm packs or reorders the whole
-weight for each such call; oneDNN's inner product can keep the weight in its own layout and only read it. On the 84
-projections of 12 Qwen3-0.6B layers, 4 rows ran 1.5 to 1.7 times faster in bf16 (EPYC 9V74 and 9V45, Neoverse N2) with
-bit-equal results, and 2.6 to 3.8 times faster in fp32 (EPYC 7763, 9V74, 9V45). One row gains nothing, so one-sequence
-rollouts keep the stock path. So do packed GGUF and 4-bit models, where free RAM is better spent on unpacked weights.
-
-Packs are bf16 where the CPU multiplies bf16 itself and fp32 elsewhere (there fp16_decode, 2 bytes per weight, comes
-first where the torch build has it). They are built once per weight, kept while it is unchanged and use at most
-_RAM_SHARE of the free RAM: what does not fit decodes as before. Training forwards, gradients and the loss never read
-them. UNSLOTH_CPU_ONEDNN_DECODE=0 turns this off."""
+torch.mm reorders the whole weight for every decoded token. Packs are bf16 where the CPU multiplies bf16 itself and
+fp32 elsewhere, built once per weight and dropped by for_inference; training forwards, gradients and the loss never
+read them. UNSLOTH_CPU_ONEDNN_DECODE=0 turns this off."""
 
 import functools
 import os
@@ -39,7 +32,7 @@ from .fp16_decode import _MAX_ROWS, _candidates, _key
 
 __all__ = ["onednn_decode", "release_onednn_decode", "ENGAGED"]
 
-# Decode calls answered from a pack (tests and benchmarks read it).
+# Decode calls answered from a pack.
 ENGAGED = [0]
 
 _RAM_SHARE = 0.25
@@ -73,7 +66,7 @@ def _available(dtype):
     if platform.system() == "Darwin" or not torch.backends.mkldnn.is_available():
         return False  # macOS multiplies through Accelerate, not measured against oneDNN
     if dtype == torch.bfloat16 and _amx():
-        return False  # 5 to 8% of a GRPO step on a Xeon 6973P-C, not worth a second copy of the weights
+        return False  # gains too little there for a second copy of the weights
     try:
         generator = torch.Generator().manual_seed(0)
         weight = torch.randn(48, 40, generator = generator).to(dtype)
@@ -126,10 +119,11 @@ def _has_packed_layers(model):
 
 class onednn_decode:
     """Context manager: inside, frozen projections and the LM head of a train-mode ``model`` answer no-grad calls of 2
-    to _MAX_ROWS rows from their packs. ``active`` counts them; on exit each module's own forward is back."""
+    to _MAX_ROWS rows from their packs. ``active`` counts them; on exit each module's own forward is back. ``whole``:
+    no packs at all unless every weight fits."""
 
-    def __init__(self, model, rows = None):
-        self.model, self.rows = model, rows
+    def __init__(self, model, rows = None, whole = False):
+        self.model, self.rows, self.whole = model, rows, whole
         self.active = 0
         self._patched = []
 
@@ -142,8 +136,13 @@ class onednn_decode:
         dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         if not _available(dtype):
             return []
+        from .ops import Bf16StoredLinear
+        autocast = _autocast_dtype()
         ready, todo = [], []
         for module, _, owner in _candidates(model):
+            # A projection computing in another dtype would never read its pack.
+            if (autocast or (torch.float32 if type(module) is Bf16StoredLinear else module.weight.dtype)) != dtype:
+                continue
             key = _key(module, owner)
             cached = _PACKS.get(module, None)
             if cached is not None and cached[:3] == (key, dtype, rows):
@@ -156,7 +155,12 @@ class onednn_decode:
         if available is None:
             return ready
         # Every training process on this host reads the same free RAM and builds its own packs.
-        room = _RAM_SHARE * available / _local_world_size()
+        # The share covers the packs kept from earlier rollouts too, or each rollout would take a share of what is left.
+        world = _local_world_size()
+        held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
+        room = _RAM_SHARE * (available / world + held) - held
+        if self.whole and sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize > room:
+            return []
         for module, owner, key in todo:
             room -= module.weight.numel() * dtype.itemsize
             if room < 0:

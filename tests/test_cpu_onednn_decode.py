@@ -113,6 +113,61 @@ def test_part_of_the_weights_when_ram_is_short(dtype, monkeypatch):
         assert ctx.active == 1
 
 
+def test_the_ram_share_covers_packs_kept_from_earlier_rollouts(dtype, monkeypatch):
+    model = _model(dtype)
+    total = sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model)) * dtype.itemsize
+    def held():
+        return sum(m.weight.numel() for m in _packs(model)) * dtype.itemsize
+    monkeypatch.setattr(runtime, "available_ram", lambda: 2 * total - held())
+    for _ in range(4):
+        _generate(model)
+        assert 0 < held() <= onednn_decode._RAM_SHARE * 2 * total
+
+
+def test_no_packs_for_weights_that_compute_in_another_dtype(dtype):
+    other = torch.float32 if dtype == torch.bfloat16 else torch.bfloat16
+    model = _model(other)
+    _generate(model)
+    assert onednn_decode.ENGAGED[0] == 0 and not _packs(model)
+
+
+@pytest.mark.skipif(torch.bfloat16 not in _DTYPES, reason = "bf16 packs are off on this CPU")
+def test_a_float32_model_under_bf16_autocast_reads_bf16_packs(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_CPU_ROLLOUT_BF16_CACHE", "0")
+    monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: True)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    model = _model(torch.float32)
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
+        tokens, logits = _generate(model)
+        monkeypatch.delenv("UNSLOTH_CPU_ONEDNN_DECODE")
+        onednn_decode.ENGAGED[0] = 0
+        tokens2, logits2 = _generate(model)
+    assert onednn_decode.ENGAGED[0] > 0 and torch.equal(tokens, tokens2) and torch.equal(logits, logits2)
+
+
+@pytest.mark.skipif(torch.float32 not in _DTYPES, reason = "no fp32 packs on this CPU")
+@pytest.mark.parametrize("fits", [False, True])
+def test_packs_of_some_layers_do_not_replace_the_fp32_copy(monkeypatch, fits):
+    from unsloth_zoo.cpu.ops import Bf16StoredLinear, store_frozen_linears_in_bf16
+    monkeypatch.delenv("UNSLOTH_CPU_ONEDNN_DECODE", raising = False)
+    monkeypatch.setenv("UNSLOTH_CPU_FP16_DECODE", "0")
+    model = _model(torch.bfloat16)
+    assert store_frozen_linears_in_bf16(model) == 14
+    model._unsloth_frozen_bf16_storage = True
+    total = 4 * sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model))
+    monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+    monkeypatch.setattr(runtime, "available_ram", lambda: total * (8 if fits else 2))
+    monkeypatch.setattr(loader, "_frozen_bf16_mode", lambda model: "training")
+    monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda *a: True)
+    seen = set()
+    layer = model.model.layers[0].mlp.down_proj
+    model.model.embed_tokens.register_forward_hook(lambda *a: seen.add(layer.weight.dtype))
+    _generate(model)
+    assert isinstance(layer, Bf16StoredLinear) and layer.weight.dtype == torch.bfloat16
+    assert seen == {torch.bfloat16 if fits else torch.float32} and len(_packs(model)) == (15 if fits else 0)
+
+
 def test_gradients_and_other_dtypes_use_the_weight(dtype):
     model = _model(dtype)
     q = model.model.layers[0].self_attn.q_proj
