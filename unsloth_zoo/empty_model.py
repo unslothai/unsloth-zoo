@@ -651,9 +651,7 @@ def create_empty_vision_model(config, dtype = torch.float16):
 
     try:
         try:
-            # accelerate's init_empty_weights, not transformers.modeling_utils.
-            # Default include_buffers=False keeps buffers (e.g. Gemma 3's embed_scale)
-            # as real tensors so inference-time attribute access works.
+            # Buffers (e.g. Gemma 3's embed_scale) must stay real for inference-time attribute access.
             from .meta_init import init_empty_weights_no_alloc
             with init_empty_weights_no_alloc():
                 original_meta_model = model_cls(config)
