@@ -2826,8 +2826,10 @@ def install_cpu_training_defaults():
     if os.environ.get("UNSLOTH_CPU_SDPA_GQA", "1") != "0":
         from .ops import patch_cpu_sdpa_gqa
         patch_cpu_sdpa_gqa()
+    from .block_attention import patch_cpu_block_attention
     from .ops import patch_cpu_bf16_sdpa_fp32, patch_cpu_sdpa_causal_right_pad, patch_cpu_sdpa_packed_documents
     patch_cpu_bf16_sdpa_fp32()
+    patch_cpu_block_attention()  # what it does not take falls through to the wrapper above
     patch_cpu_sdpa_causal_right_pad()  # drops the mask before the fp32 wrapper upcasts the call
     patch_cpu_sdpa_packed_documents()  # outermost: splits a packed row into per-document causal calls
     if os.environ.get("UNSLOTH_CPU_GRAD_NORM", "1") != "0":
