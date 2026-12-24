@@ -32,6 +32,8 @@ from safetensors.torch import load_file, save_file
 import _merge_e2e_helpers as H
 from test_cpu_compressed_tensors_merged_save import _KINDS
 
+needs_v5 = pytest.mark.skipif(int(transformers.__version__.split(".")[0]) < 5,
+                              reason = "Transformers 4 has one module per expert and no Gemma 4")
 IDS = [[5, 9, 33, 70, 2, 11, 64, 8, 19, 77, 45, 6]]
 _TEXT = dict(vocab_size = 96, hidden_size = 64, intermediate_size = 64, moe_intermediate_size = 32, num_hidden_layers = 2,
              num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, max_position_embeddings = 64,
@@ -220,6 +222,7 @@ def _check(merged, plain):
     assert max(far.values()) < 0.01, sorted(far.items(), key = lambda x: -x[1])[:4]
 
 
+@needs_v5
 @pytest.mark.parametrize("scenario", ["experts", "attention"])
 @pytest.mark.parametrize("shards", [1, 3])
 @pytest.mark.parametrize("kind", ["nvfp4", "fp8"])
@@ -230,12 +233,14 @@ def test_gemma4_experts_are_saved_as_stacks(tmp_path, kind, shards, scenario):
     assert _distance(plain["logits"], want) < 0.05 and _distance(want, base) > 0.2
 
 
+@needs_v5
 @pytest.mark.parametrize("family", [f for f in _MODELS if f != "gemma4"])
 def test_other_models_load_what_is_written(tmp_path, family):
     kind = "nvfp4" if family in ("qwen3_5_moe", "glm4_moe_lite") else "block_fp8"  # as our repositories
     _check(*_case(family, kind, 1, "experts", tmp_path)[-2:])
 
 
+@needs_v5
 @pytest.mark.parametrize("transposed", [False, True])
 def test_a_stack_is_copied_expert_by_expert(tmp_path, monkeypatch, transposed):
     """gpt-oss's (experts, columns, rows) as well as the usual (experts, rows, columns), over two shards."""
