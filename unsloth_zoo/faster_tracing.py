@@ -14,14 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Less Python time per torch.compile graph, with the same graphs and kernels. Most of a cold first step is Dynamo,
-AOT autograd and Inductor running on one CPU core, and some of that work is only repeated:
-
-- sympy keeps 1000 results per function, too few for one decoder layer with two dynamic dimensions (raise_sympy_cache)
-- the garbage collector walks the growing graph again and again (fewer_collections_while_compiling)
-- Python 3.13 parses the source of every traced line for the ^^^^ marks of a stack text (plain_stack_texts)
-
-UNSLOTH_FASTER_TRACING=0 leaves all three alone."""
+"""Less Python time per torch.compile graph, with the same graphs and kernels. UNSLOTH_FASTER_TRACING=0 turns it off."""
 
 __all__ = ["patch_faster_tracing", "raise_sympy_cache"]
 
@@ -30,9 +23,10 @@ import sys
 
 _SYMPY_CACHE_SIZE = 16384
 _GC_THRESHOLD = 50000
+_LAST_TESTED_PYTHON = (3, 14)
 _FLAG = "_unsloth_faster_tracing"
 _STATE = {"threshold": None}
-# sha256 of sympy.core.cache's private __cacheit in 1.13.1 and 1.14.0; another text is left alone.
+# sha256 of sympy.core.cache's private __cacheit in 1.13.1 to 1.14.0; another text is left alone.
 _KNOWN_CACHEIT = ("352447deeada",)
 
 
@@ -41,8 +35,8 @@ def _enabled():
 
 
 def raise_sympy_cache():
-    """sympy reads SYMPY_CACHE_SIZE once, at import, and torchvision or torch._dynamo have often imported it by now: give
-    its cached functions a larger lru_cache in place. A size the user set stays. Returns how many were changed."""
+    """1000 results per function are too few for one decoder layer. sympy reads SYMPY_CACHE_SIZE only at import, which
+    torch._dynamo has done by now, so swap the caches in place. Returns how many were changed."""
     if "SYMPY_CACHE_SIZE" in os.environ or "SYMPY_USE_CACHE" in os.environ:
         return 0
     import functools
@@ -97,22 +91,23 @@ def _compile_ended(*args):
 
 
 def fewer_collections_while_compiling():
-    """A higher first threshold, not gc.disable(): other threads and a very large graph still get collected."""
+    """The collector walks the growing graph again and again. Not gc.disable(): other threads still get collected."""
     from torch._dynamo import callback, config
 
     if hasattr(config, "gc_gen2_threshold_during_compile"):
         return False   # torch 2.15 defers full collections itself while it compiles
     # Not a flag: torch._dynamo.reset() removes all callbacks.
     if _compile_started not in callback.callback_handler.start_callbacks:
-        callback.on_compile_start(_compile_started)
+        # End first: a start without an end would leave the threshold raised.
         callback.on_compile_end(_compile_ended)
+        callback.on_compile_start(_compile_started)
     return True
 
 
 def plain_stack_texts():
-    """Dynamo stores the user's stack as text on every node. Without column numbers the text has no ^^^^ line, and
-    Python 3.13 has no reason to parse the statement for it."""
-    if sys.version_info < (3, 13):
+    """Python 3.13 parses the statement of every traced line for the ^^^^ marks of Dynamo's stack texts. Without column
+    numbers it does not; the text then has the first line of a statement, as on Python 3.12."""
+    if not (3, 13) <= sys.version_info[:2] <= _LAST_TESTED_PYTHON:
         return False
     import inspect
     import re
@@ -124,9 +119,11 @@ def plain_stack_texts():
     if getattr(output_graph.traceback, _FLAG, False):
         return True
     # The module has to use it exactly as this shim answers: a text built from_list(frames).format().
-    uses = [u.replace("\n", "").replace(" ", "") for u in re.findall(r"traceback\.StackSummary\.from_list\([^()]*\)\s*\.\w+\(\)", inspect.getsource(output_graph))]
-    calls = inspect.getsource(output_graph).count("StackSummary.from_list")
-    if output_graph.traceback is not traceback or not uses or len(uses) != calls or not all(u.endswith(".format()") for u in uses):
+    source = inspect.getsource(output_graph)
+    known = len(re.findall(r"traceback\.StackSummary\.from_list\([^()]*\)\s*\.format\(\)", source))
+    # Any other use than in an annotation.
+    uses = len(re.findall(r"StackSummary\s*[.(),]", source))
+    if output_graph.traceback is not traceback or not known or known != uses:
         return False
     summary = traceback.FrameSummary
 
@@ -135,7 +132,7 @@ def plain_stack_texts():
         def from_list(cls, frames):
             return traceback.StackSummary.from_list([
                 summary(f.filename, f.lineno, f.name, lookup_line = False, line = f.line)
-                if type(f) is summary else f
+                if type(f) is summary and not f.locals else f
                 for f in frames
             ])
 

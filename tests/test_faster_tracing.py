@@ -50,7 +50,7 @@ _TORCH_DEFERS = hasattr(torch._dynamo.config, "gc_gen2_threshold_during_compile"
 
 def test_collections_are_left_to_a_torch_that_defers_them():
     if not _TORCH_DEFERS:
-        pytest.skip("torch before 2.15")
+        pytest.skip(reason = "torch before 2.15 has no setting for it")
     before = gc.get_threshold()
     assert not faster_tracing.fewer_collections_while_compiling()
     assert _compile()["threshold"][:2] == before[:2] and gc.get_threshold() == before
@@ -91,7 +91,7 @@ def test_stack_texts_keep_file_line_and_source():
     text = "".join(stacks)
     assert "test_faster_tracing.py" in text and "scaled_dot_product_attention(y, y, y" in text
     if sys.version_info >= (3, 13):
-        assert "^^^" not in text
+        assert ("^^^" in text) == (sys.version_info[:2] > faster_tracing._LAST_TESTED_PYTHON)
 
 
 def test_sympy_functions_have_the_larger_cache_and_the_same_results():
@@ -99,7 +99,7 @@ def test_sympy_functions_have_the_larger_cache_and_the_same_results():
     import sympy.core.cache as cache
 
     if "SYMPY_CACHE_SIZE" in os.environ or "SYMPY_USE_CACHE" in os.environ:
-        pytest.skip("set by the user")
+        pytest.skip(reason = "the user set the size of the sympy cache")
     assert cache.SYMPY_CACHE_SIZE == faster_tracing._SYMPY_CACHE_SIZE
     sizes = {wrapper.cache_info().maxsize for wrapper in cache.CACHE}
     assert sizes == {faster_tracing._SYMPY_CACHE_SIZE}
@@ -122,14 +122,39 @@ def test_an_unknown_sympy_cache_is_left_alone(monkeypatch):
     assert [wrapper.cache_info for wrapper in cache.CACHE] == before
 
 
-@pytest.mark.skipif(sys.version_info < (3, 13), reason = "the marks cost time from Python 3.13 on")
-def test_another_use_of_the_stack_summary_is_left_alone(monkeypatch):
+@pytest.mark.skipif(_TORCH_DEFERS, reason = "torch 2.15 defers full collections itself")
+def test_no_start_callback_without_an_end_callback(monkeypatch):
+    from torch._dynamo import callback
+
+    torch._dynamo.reset()
+    monkeypatch.delattr(callback, "on_compile_end")
+    faster_tracing.patch_faster_tracing()
+    assert faster_tracing._compile_started not in callback.callback_handler.start_callbacks
+
+
+def test_a_newer_python_keeps_its_stack_texts(monkeypatch):
     import traceback
 
     import torch._dynamo.output_graph as output_graph
 
     monkeypatch.setattr(output_graph, "traceback", traceback)
-    monkeypatch.setattr("inspect.getsource", lambda _: "x = traceback.StackSummary.from_list(a).other()")
+    monkeypatch.setattr(faster_tracing, "_LAST_TESTED_PYTHON", (3, 12))
+    assert not faster_tracing.plain_stack_texts()
+    assert output_graph.traceback is traceback
+
+
+@pytest.mark.parametrize("other", (
+    "traceback.StackSummary.from_list(a).other()",
+    "traceback.StackSummary.from_list(a).format(); isinstance(b, traceback.StackSummary)",
+    "traceback.StackSummary.from_list(a).format(); traceback.StackSummary.extract(b)",
+))
+def test_another_use_of_the_stack_summary_is_left_alone(monkeypatch, other):
+    import traceback
+
+    import torch._dynamo.output_graph as output_graph
+
+    monkeypatch.setattr(output_graph, "traceback", traceback)
+    monkeypatch.setattr("inspect.getsource", lambda _: other)
     assert not faster_tracing.plain_stack_texts()
     assert output_graph.traceback is traceback
 
