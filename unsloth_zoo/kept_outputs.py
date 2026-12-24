@@ -45,13 +45,13 @@ _TIMED_STEPS = 2
 
 @functools.lru_cache(maxsize = None)
 def measured_platform():
-    """Linux with one NVIDIA card. Windows, WSL, ROCm and several processes need the switch until runs are measured there."""
+    """Linux with one NVIDIA card. Windows, WSL, ROCm, several cards or processes need the switch until runs are measured there."""
     if sys.platform != "linux" or "microsoft" in platform.release().lower():
         return False
     if (os.environ.get("WORLD_SIZE") or "1").strip() != "1":
         return False
     from .rocm_build import is_rocm_torch
-    return not is_rocm_torch(torch)
+    return not is_rocm_torch(torch) and torch.cuda.device_count() == 1
 
 
 def _setting():

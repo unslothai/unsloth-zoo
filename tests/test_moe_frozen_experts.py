@@ -16,6 +16,9 @@
 """A MoE layer's frozen packed experts as one op: the gradients of the separate ops, and a checkpoint replay that takes the
 first pass's output from host RAM instead of running the experts. CPU: a toy packed stack, a device seam of CPU copies."""
 
+import os
+import subprocess
+import sys
 import threading
 
 import pytest
@@ -310,6 +313,7 @@ def test_an_op_that_kept_nothing_does_not_drop_what_others_kept(host):
 def test_offloading_layers_turns_the_linears_on(monkeypatch):
     from unsloth_zoo.block_swap import BlockSwap
     monkeypatch.setattr(KO, "LINEARS", [False])
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
     layers, _ = _model(2)
     try:
         BlockSwap(torch.nn.ModuleList(layers), 1).remove()
@@ -426,13 +430,14 @@ def test_an_output_freed_while_the_pool_is_locked():
     assert not SA._HOST_RETURNS
 
 
-@pytest.mark.parametrize("where", ["linux", "windows", "wsl", "rocm", "two ranks"])
+@pytest.mark.parametrize("where", ["linux", "windows", "wsl", "rocm", "two ranks", "two cards", "no card"])
 def test_only_measured_platforms_use_it_without_a_switch(monkeypatch, where):
     from unsloth_zoo import rocm_build
     monkeypatch.setattr(KO.sys, "platform", "win32" if where == "windows" else "linux")
     monkeypatch.setattr(KO.platform, "release", lambda: "6.6.87-microsoft-standard-WSL2" if where == "wsl" else "6.8.0-generic")
     monkeypatch.setattr(rocm_build, "is_rocm_torch", lambda *_: where == "rocm")
     monkeypatch.setenv("WORLD_SIZE", "2" if where == "two ranks" else "1")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: {"two cards": 2, "no card": 0}.get(where, 1))
     for name in ("UNSLOTH_GC_KEEP_OUTPUTS", "UNSLOTH_MOE_FROZEN_EXPERTS_OP"):
         monkeypatch.delenv(name, raising = False)
     KO.measured_platform.cache_clear()
@@ -443,3 +448,24 @@ def test_only_measured_platforms_use_it_without_a_switch(monkeypatch, where):
         assert KO._setting() == "on" and FE._enabled()
     finally:
         KO.measured_platform.cache_clear()
+
+
+@pytest.mark.parametrize("switch, ran", [(None, 0), ("1", 4)])
+def test_a_layer_compiled_before_any_eager_call_follows_the_platform(switch, ran):
+    code = """if True:
+        import platform
+        platform.release = lambda: "6.6.87-microsoft-standard-WSL2"
+        import torch, test_moe_frozen_experts as T
+        layers, x = T._model(2)
+        for m in layers:
+            m.forward = torch.compile(m.forward, backend = "aot_eager")
+        T._run(layers, x)
+        print("ran", T.FE.FROZEN_EXPERTS_STATS["ran"])
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = {k: v for k, v in os.environ.items() if k != "UNSLOTH_MOE_FROZEN_EXPERTS_OP"}
+    env["PYTHONPATH"] = os.pathsep.join([os.path.dirname(here), here, env.get("PYTHONPATH", "")])
+    if switch is not None:
+        env["UNSLOTH_MOE_FROZEN_EXPERTS_OP"] = switch
+    done = subprocess.run([sys.executable, "-c", code], env = env, capture_output = True, text = True, timeout = 300)
+    assert done.stdout.strip().endswith(f"ran {ran}"), done.stdout + done.stderr[-2000:]

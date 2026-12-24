@@ -17,7 +17,8 @@
 
 Backward needs only the layer's input, its routing and the gate_up output, so a compiled layer saves just the first two,
 and a replay can take the outputs the first pass left in host RAM (kept_outputs). Values are those of
-forward_native_grouped_mm's eager path. UNSLOTH_MOE_FROZEN_EXPERTS_OP=0 turns it off."""
+forward_native_grouped_mm's eager path. UNSLOTH_MOE_FROZEN_EXPERTS_OP=0 turns it off, =1 on where
+it is off by default (kept_outputs.measured_platform)."""
 
 __all__ = ["FROZEN_EXPERTS_STATS", "frozen_experts"]
 
@@ -31,15 +32,21 @@ from .. import kept_outputs
 from .. import packed_experts as pe
 
 FROZEN_EXPERTS_STATS = collections.Counter()
-_ENABLED = [True]      # read at every eager call; a compiled region keeps what its trace saw
 _TLS = threading.local()
+
+
+def _switch():
+    value = os.environ.get("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "auto").strip().lower()
+    return value not in ("0", "false", "no", "off") and (
+        value in ("1", "true", "yes", "on") or kept_outputs.measured_platform())
+
+
+_ENABLED = [_switch()]   # read again at every eager call; a trace uses the last value
 
 
 def _enabled():
     if not torch.compiler.is_compiling():
-        value = os.environ.get("UNSLOTH_MOE_FROZEN_EXPERTS_OP", "auto").strip().lower()
-        _ENABLED[0] = value not in ("0", "false", "no", "off") and (
-            value in ("1", "true", "yes", "on") or kept_outputs.measured_platform())
+        _ENABLED[0] = _switch()
     return _ENABLED[0]
 
 
