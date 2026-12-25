@@ -10022,11 +10022,34 @@ def _coerce_list_extra_special_tokens():
 _LAZY_WEIGHTS_ENV = "UNSLOTH_MLX_LAZY_WEIGHTS"
 
 
+def _leave_media_weights_unread(model) -> None:
+    """Keep the modules a text-only model never runs (vision and audio towers, projectors) as the lazy arrays the load
+    made of them: they take no memory, and whatever does need them reads them from the checkpoint, which stays open."""
+    if getattr(model, "language_model", None) is None:
+        return
+    shared = {id(module) for module in model.language_model.modules()}
+    model._unsloth_unread_modules = tuple(
+        name for name, child in model.children().items()
+        if name != "language_model" and callable(getattr(child, "modules", None))
+        and not any(id(module) in shared for module in child.modules()))
+
+
+def read_unread_weights(model) -> None:
+    """Read what `_leave_media_weights_unread` left, before a save that may write over the checkpoint."""
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    if unread:
+        model._unsloth_unread_modules = ()
+    for name in unread:
+        _eval_in_chunks(model[name].parameters())
+
+
 def _resident_parameters(model):
-    """``model``'s parameters but the tables mlx-vlm reads row by row from disk (DeepSeek V4.1's Engram)."""
+    """``model``'s parameters but the tables mlx-vlm reads row by row from disk (DeepSeek V4.1's Engram) and the
+    modules a text-only load left unread."""
     from mlx.utils import tree_flatten
 
     mapped = tuple(path + "." for path, module in model.named_modules() if type(module).__name__ == "OffloadedEngramEmbedding")
+    mapped += tuple(name + "." for name in getattr(model, "_unsloth_unread_modules", ()))
     if not mapped:
         return model.parameters()
     return [value for name, value in tree_flatten(model.parameters()) if not name.startswith(mapped)]
@@ -11113,6 +11136,10 @@ class FastMLXModel:
         else:
             is_vlm = _is_vlm(config_data)
         drop_vision = bool(drop_vision_weights and is_vlm)
+        leave_media = (
+            force_vlm_text_path and not drop_vision and not full_finetuning
+            and os.environ.get("UNSLOTH_MLX_READ_MEDIA_WEIGHTS", "0") != "1"
+        )
 
         extra_kwargs = {"trust_remote_code": bool(trust_remote_code)}
         if token:
@@ -11243,8 +11270,10 @@ class FastMLXModel:
                 )
                 _record_detached_quantization(model, detached_vision, quantization_spec, quant_predicate)
                 model._config = _with_packed_quantization(model, vlm_cfg)
+                if leave_media:
+                    _leave_media_weights_unread(model)
                 _run_with_vlm_config_view(
-                    lambda: _eval_in_chunks(model.parameters()),
+                    lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
             elif distributed_requested:
                 if text_only is False and not _is_vlm(config_data):
@@ -11275,7 +11304,7 @@ class FastMLXModel:
                 # Lazy-load when converting dtype so weights materialize once.
                 vlm_kwargs = dict(extra_kwargs)
                 vlm_kwargs["revision"] = revision
-                if target_dtype is not None or drop_vision:
+                if target_dtype is not None or drop_vision or leave_media:
                     vlm_kwargs["lazy"] = True
                 model, processor = _run_with_vlm_config_view(
                     _load_mlx_vlm_with_extra_weight_filter,
@@ -11287,10 +11316,12 @@ class FastMLXModel:
                 )
                 if drop_vision:
                     detached_vision = _detach_vision_modules(model)
+                elif leave_media:
+                    _leave_media_weights_unread(model)
                 _apply_offload(
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
                 )
-                if drop_vision and target_dtype is None:
+                if (drop_vision or leave_media) and target_dtype is None:
                     _eval_in_chunks(_resident_parameters(model))
 
             processor = _run_with_vlm_config_view(
@@ -11316,7 +11347,7 @@ class FastMLXModel:
                 )
             elif want_runtime_quant:
                 _run_with_vlm_config_view(
-                    lambda: _eval_in_chunks(model.parameters()),
+                    lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
             _run_with_vlm_config_view(_fix_gemma3_text_rmsnorm_fp32, model)
 
