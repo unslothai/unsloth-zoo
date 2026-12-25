@@ -68,18 +68,19 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
 
 @pytest.fixture
 def driver(monkeypatch):
-    """A CUDA build of torch whose capture question reaches the driver."""
+    """A CUDA build of torch: what reaches the driver."""
     asked = []
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     for module in (torch.cuda, torch.cuda.graphs):
         monkeypatch.setattr(module, "is_current_stream_capturing", lambda: asked.append(1) or True)
+    monkeypatch.setattr(torch._C, "_cuda_init", lambda: asked.append("start"), raising = False)
     return asked
 
 
 def test_no_capture_question_reaches_a_missing_driver(monkeypatch, driver):
     dt = _device_type_module()
-    assert dt._keep_capture_questions_from_the_driver("cpu")
-    assert not dt._keep_capture_questions_from_the_driver("cpu")  # once
+    assert dt._keep_torch_from_a_missing_driver("cpu")
+    assert not dt._keep_torch_from_a_missing_driver("cpu")  # once
     for module in (torch.cuda, torch.cuda.graphs):
         assert module.is_current_stream_capturing() is False
     from transformers.utils import import_utils
@@ -90,17 +91,31 @@ def test_no_capture_question_reaches_a_missing_driver(monkeypatch, driver):
     assert torch.cuda.is_current_stream_capturing() is True and driver
 
 
+def test_cuda_does_not_start_without_a_gpu(monkeypatch, driver):
+    """torch.compile starts CUDA for its cache key and takes a RuntimeError for "no GPU"; a missing driver ends Python."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    dt = _device_type_module()
+    assert dt._keep_torch_from_a_missing_driver("cpu")
+    with pytest.raises(RuntimeError, match = "No CUDA GPUs"):
+        torch._C._cuda_init()
+    assert not driver
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)  # a GPU made visible later
+    torch._C._cuda_init()
+    assert driver == ["start"]
+
+
 @pytest.mark.parametrize("device, build", [("cuda", "13.0"), ("hip", "13.0"), ("mlx", "13.0"), ("cpu", None)])
-def test_the_capture_question_of_torch_stays(monkeypatch, driver, device, build):
+def test_the_cuda_functions_of_torch_stay(monkeypatch, driver, device, build):
     dt = _device_type_module()
     monkeypatch.setattr(torch.version, "cuda", build)
     monkeypatch.setattr(torch.version, "hip", None)
-    own = torch.cuda.is_current_stream_capturing
-    assert not dt._keep_capture_questions_from_the_driver(device)
-    assert torch.cuda.is_current_stream_capturing is own
+    own, start = torch.cuda.is_current_stream_capturing, torch._C._cuda_init
+    assert not dt._keep_torch_from_a_missing_driver(device)
+    assert torch.cuda.is_current_stream_capturing is own and torch._C._cuda_init is start
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", None)  # an old torch
-    assert not dt._keep_capture_questions_from_the_driver("cpu")
+    dt._keep_torch_from_a_missing_driver("cpu")
+    assert torch.cuda.is_current_stream_capturing is None
 
 
 @pytest.mark.parametrize("build, expected", [("win-arm64", True), ("win-amd64", False)])

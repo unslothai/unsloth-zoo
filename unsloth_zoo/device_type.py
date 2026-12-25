@@ -632,26 +632,34 @@ _PER_DEVICE_CACHED = ("_detect_gfx_arch", "get_amd_attention_implementation", "g
 AMD_PER_DEVICE_CACHES = False
 
 
-def _keep_capture_questions_from_the_driver(device_type = None):
-    """A CUDA build of torch ends Python (0xC0000005) when it is asked for a graph capture on a PC without an NVIDIA
-    driver; transformers asks at every padding mask. Nothing is captured before CUDA starts, so the driver is asked only
-    after that. With a GPU, torch's own function stays."""
+def _keep_torch_from_a_missing_driver(device_type = None):
+    """On a PC without an NVIDIA driver a CUDA build of torch can end Python (0xC0000005) where it should raise: when it
+    is asked for a graph capture (transformers asks at every padding mask) and when CUDA starts (torch.compile tries it
+    for its cache key and expects a RuntimeError). Nothing is captured before CUDA starts, and CUDA starts only if torch
+    counts a GPU. With a GPU, torch's own functions stay."""
     if (DEVICE_TYPE if device_type is None else device_type) in ("cuda", "hip", "mlx") or not (torch.version.cuda or torch.version.hip):
         return False
-    original = getattr(torch.cuda, "is_current_stream_capturing", None)
-    if original is None or getattr(original, "_unsloth_after_cuda_started", False):
-        return False
+    done = False
+    capturing = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if capturing is not None and not getattr(capturing, "_unsloth_asks_first", False):
+        def is_current_stream_capturing():
+            return torch.cuda.is_initialized() and capturing()
+        is_current_stream_capturing._unsloth_asks_first = done = True
+        torch.cuda.is_current_stream_capturing = is_current_stream_capturing
+        if hasattr(torch.cuda, "graphs"):
+            torch.cuda.graphs.is_current_stream_capturing = is_current_stream_capturing
+    start = getattr(torch._C, "_cuda_init", None)
+    if start is not None and not getattr(start, "_unsloth_asks_first", False):
+        def _cuda_init():
+            if torch.cuda.device_count() == 0:
+                raise RuntimeError("No CUDA GPUs are available")  # torch's own words where the driver answers
+            return start()
+        _cuda_init._unsloth_asks_first = done = True
+        torch._C._cuda_init = _cuda_init
+    return done
 
-    def is_current_stream_capturing():
-        return torch.cuda.is_initialized() and original()
-    is_current_stream_capturing._unsloth_after_cuda_started = True
-    torch.cuda.is_current_stream_capturing = is_current_stream_capturing
-    if hasattr(torch.cuda, "graphs"):
-        torch.cuda.graphs.is_current_stream_capturing = is_current_stream_capturing
-    return True
 
-
-_keep_capture_questions_from_the_driver()
+_keep_torch_from_a_missing_driver()
 
 
 def _use_per_device_caches(device_type, device_count):
