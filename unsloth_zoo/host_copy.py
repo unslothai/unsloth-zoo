@@ -25,8 +25,9 @@ import threading
 from contextlib import contextmanager
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
-__all__ = ["fast_copies_to_ram", "to_ram"]
+__all__ = ["fast_copies_to_ram", "model_to_ram", "to_ram"]
 
 _PART = 8 << 20
 _PARTS = 4  # 32 MiB in all
@@ -127,3 +128,29 @@ def to_ram(t, out = None):
         return plain()
     finally:
         _COPYING.release()
+
+
+class _MovesThroughBuffer(TorchDispatchMode):
+    """Every `.to("cpu")` below it takes `to_ram`: quantized parameters rebuild themselves around that call."""
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        kwargs = kwargs or {}
+        if func is torch.ops.aten._to_copy.default:
+            t = args[0]
+            own = getattr(type(t), "__torch_dispatch__", None)
+            if (t.device.type == "cuda" and str(kwargs.get("device")) == "cpu"
+                    and own in (torch.Tensor.__torch_dispatch__, torch._C._disabled_torch_dispatch_impl)
+                    and t.layout == torch.strided and kwargs.get("dtype") in (None, t.dtype)
+                    and kwargs.get("layout") in (None, torch.strided)
+                    and kwargs.get("memory_format") in (None, torch.preserve_format)):
+                return to_ram(t.detach().as_subclass(torch.Tensor))
+        return func(*args, **kwargs)
+
+
+def model_to_ram(model):
+    """`model.to("cpu")`."""
+    with fast_copies_to_ram():
+        if _buffer() is None:
+            return model.to("cpu")
+        with _MovesThroughBuffer():
+            return model.to("cpu")

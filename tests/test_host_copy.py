@@ -195,3 +195,52 @@ def test_the_plain_copy_where_the_buffer_does_not_apply(parts, why):
         with mod.fast_copies_to_ram():
             assert torch.equal(mod.to_ram(t), t.cpu())
     assert not parts
+
+
+class _Quantized(torch.nn.Parameter):
+    """Rebuilds itself around the move, as bitsandbytes parameters do."""
+
+    def __new__(cls, data, scale):
+        self = torch.Tensor._make_subclass(cls, data, False)
+        self.scale = scale
+        return self
+
+    def to(self, *args, **kwargs):
+        return _Quantized(super().to(*args, **kwargs), self.scale.to(*args, **kwargs))
+
+
+def _model(device):
+    model = torch.nn.Sequential(torch.nn.Linear(2048, 1024), torch.nn.Embedding(4099, 513))
+    model.to(device)
+    model[0].packed = _Quantized(torch.randint(0, 255, (3 * MB + 5,), dtype = torch.uint8, device = device),
+                                 torch.randn(7, device = device))
+    model.register_buffer("table", torch.randn(1025, 1025, device = device))
+    model.tied = model[1].weight
+    return model
+
+
+def _check_move(model):
+    want = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    assert mod.model_to_ram(model) is model
+    got = model.state_dict()
+    assert list(got) == list(want) and all(torch.equal(got[k], want[k]) for k in want)
+    assert all(v.device.type == "cpu" for v in got.values())
+    assert type(model[0].packed) is _Quantized
+    assert model.tied is model[1].weight and mod._USERS == 0 and mod._BUFFER is None
+
+
+def test_a_model_moves_without_a_card():
+    _check_move(_model("cpu"))
+
+
+def test_a_model_leaves_the_card(parts):
+    _check_move(_model("cuda"))
+    assert len(parts) == 4  # the linear weight, the embedding (tied: once), the packed weight, the table
+
+
+def test_the_mode_leaves_other_calls_alone(monkeypatch):
+    monkeypatch.setattr(mod, "to_ram", lambda *a: pytest.fail("not a move off the card"))
+    with mod._MovesThroughBuffer():
+        t = torch.randn(4, 4)
+        assert torch.equal(t.to("cpu", torch.float64), t.double()) and t.to("cpu") is t
+        assert torch.equal((t @ t).to("cpu", copy = True), t @ t)
