@@ -129,6 +129,44 @@ def test_dot_scale_buffer_never_shadows_a_canonical_scale(tmp_path, split):
     assert "proj.weight_scale_inv" not in out
 
 
+@pytest.mark.parametrize("split", [False, True])
+def test_nvfp4_experts_under_modelopts_names_are_decoded(tmp_path, split):
+    """NVIDIA's DeepSeek-V4 / V4.1 Flash repos: uint8 `weight`, `weight_scale` per 16 values, `weight_scale_2`."""
+    from collections import defaultdict
+
+    from unsloth_zoo.saving_utils import (
+        _collect_fp8_weight_keys, _dequantized_shard_bytes, _drop_resolved_fp8_scales_after_rewrite, _merge_and_overwrite_lora_fp8,
+    )
+
+    codes = torch.randint(0, 256, (8, 32), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
+    scale = torch.exp2(torch.arange(32).view(8, 4) % 9 - 4.0)
+    b = codes.long()
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+    want = torch.cat([e2m1, -e2m1])[torch.stack([b & 15, b >> 4], -1).flatten(-2)] * scale.repeat_interleave(16, -1) * 2.0**-13
+    base = "layers.0.ffn.experts.0.w1."
+    scales = {base + "weight_scale": scale.to(torch.float8_e4m3fn), base + "weight_scale_2": torch.tensor(2.0**-13),
+              base + "input_scale": torch.tensor(0.5)}
+    shards = {"model-1.safetensors": {base + "weight": codes, "head.weight": torch.ones(2, 2)}}
+    shards["model-2.safetensors" if split else "model-1.safetensors"] = {
+        **({} if split else shards["model-1.safetensors"]), **scales}
+    for name, tensors in shards.items():
+        save_file(tensors, str(tmp_path / name))
+    if not split:
+        assert _dequantized_shard_bytes(str(tmp_path / "model-1.safetensors"), 2, True) >= 2 * 2 * codes.numel()
+    pre = _collect_fp8_weight_keys(str(tmp_path), list(shards))
+    assert base + "weight" in pre
+    for name in shards:
+        _merge_and_overwrite_lora_fp8(str(tmp_path), name, defaultdict(lambda: None), torch.bfloat16,
+                                      "DeepseekV4ForCausalLM", fp4_experts=True)
+    _drop_resolved_fp8_scales_after_rewrite(str(tmp_path), list(shards), pre)
+    out = {}
+    for name in shards:
+        with safe_open(str(tmp_path / name), "pt") as f:
+            out.update({k: f.get_tensor(k) for k in f.keys()})
+    assert set(out) == {base + "weight", "head.weight"}
+    assert torch.equal(out[base + "weight"], want.bfloat16())
+
+
 def test_fp4_packed_scale_shape_mismatch_raises():
     from unsloth_zoo.saving_utils import _fp4_packed_dequantize
 
