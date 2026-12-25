@@ -134,7 +134,7 @@ def _drop(module):
 def release_kept_packs(model):
     from .runtime import kept_beside_steps
     freed = sum(map(_drop, model.modules()))
-    kept_beside_steps.gave_back(freed)
+    kept_beside_steps.changed(-freed)
     return freed
 
 
@@ -179,7 +179,8 @@ def _kept_packs(found, library, rows):
             if size <= room:
                 room -= size
                 fitting.append((module, kind))
-        kept_beside_steps.partial = len(fitting) < len(missing)
+        kept_beside_steps.partial |= len(fitting) < len(missing)
+        kept_beside_steps.changed(2 * _numel(fitting))
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():
             (_build_onednn if library == "onednn" else _build_fbgemm)(fitting, rows)

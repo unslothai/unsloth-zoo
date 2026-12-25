@@ -1445,39 +1445,39 @@ class _KeptBesideSteps:
         self.reset()
 
     def reset(self):
-        self.low, self.used, self.partial = None, True, False
+        self.low, self.new, self.partial = None, True, False
 
-    def room(self, room):
-        self.used = True
-        if self.low is None:
-            return room
-        return max(0, min(room, (self.low - _STEP_LEAVES) / _local_world_size()))
+    def rollout(self):
+        self.new, self.partial = True, False
 
     def watch_this_step(self):
         """Some layers did not fit, or the step starts with less than twice the RAM that copies leave free."""
-        if self.partial:
-            return True
-        available = available_ram()
-        return available is not None and available < 2 * copy_ram_reserve()
-
-    def missing(self):
-        """Bytes that would have to be given back for the last step to leave 1 GB."""
-        return 0 if self.low is None or self.used else max(0, (_STEP_LEAVES - self.low) / _local_world_size())
+        available = None if self.partial else available_ram()
+        watch = self.partial or available is not None and available < 2 * copy_ram_reserve()
+        if watch:
+            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
+        elif self.new:
+            self.low = None
+        return watch
 
     def note(self, low):  # gradient accumulation: several steps between two rollouts
-        self.low, self.used = low if self.used else min(self.low, low), False
+        self.low = low if self.new else min(self.low, low)
+        self.new = False
 
-    def gave_back(self, size):
+    def changed(self, size):
+        """Copies of ``size`` bytes were made, or dropped if negative, since that step."""
         if self.low is not None:
-            self.low += size
+            self.low -= size
+
+    def room(self, room):
+        return room if self.low is None else max(0, min(room, (self.low - _STEP_LEAVES) / _local_world_size()))
 
     def shrink(self, modules, drop):
-        """At a rollout: copies go, the last layer first, until the step before it would have left 1 GB."""
+        """Drops copies, the last layer first, until the last step would have left 1 GB."""
         for module in reversed(modules):
-            if not self.missing():
-                break
-            self.gave_back(drop(module))
-        self.used, self.partial = True, False
+            if self.low is None or self.low >= _STEP_LEAVES:
+                return
+            self.changed(-drop(module) * _local_world_size())
 
 
 kept_beside_steps = _KeptBesideSteps()

@@ -465,16 +465,25 @@ def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     kept.note(3 * gb)
     kept.note(2 * gb)  # the second half of the same step
     kept.note(4 * gb)
-    assert kept.missing() == 0
     assert kept.room(5 * gb) == gb and kept.room(gb // 2) == gb // 2
-    kept.note(3 * gb)  # the step after the next rollout
+    kept.changed(gb // 2)
+    assert kept.room(5 * gb) == gb // 2  # also for a second rollout before the next step
+    kept.rollout()
+    kept.note(3 * gb)
     assert kept.room(5 * gb) == 2 * gb
+    copies = {name: gb // 4 for name in "abcd"}
+    kept.shrink(list("abcd"), lambda name: copies.pop(name, 0))
+    assert len(copies) == 4  # the step left enough
+    kept.rollout()
     kept.note(gb // 2)
-    assert kept.missing() == gb // 2
-    kept.gave_back(gb // 4)
-    assert kept.missing() == gb // 4 and kept.room(5 * gb) == 0
-    kept.gave_back(3 * gb // 4)  # the copies were dropped since
-    assert kept.room(5 * gb) == gb // 2
+    assert kept.room(5 * gb) == 0
+    kept.shrink(list("xabcdy"), lambda name: copies.pop(name, 0))
+    assert set(copies) == {"a", "b"} and kept.room(5 * gb) == 0
+    kept.rollout()
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 * gb)
+    assert not kept.watch_this_step() and kept.room(5 * gb) == 5 * gb  # RAM is free again
+    monkeypatch.setattr(runtime, "available_ram", lambda: gb)
+    assert kept.watch_this_step()
 
 
 @pytest.mark.parametrize("left_by_the_step, then", [(1 << 30, "same"), (3 << 30, "more"), ((1 << 30) - 20000, "fewer"), (1 << 20, "none")])

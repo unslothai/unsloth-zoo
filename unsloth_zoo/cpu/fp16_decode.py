@@ -252,9 +252,10 @@ def _prepare(model, partial = False):
             if size <= room:
                 room -= size
                 fitting.append(entry)
-        kept_beside_steps.partial = len(fitting) < len(stale)
+        kept_beside_steps.partial |= len(fitting) < len(stale)
         if len(fitting) < len(stale) and not partial:
             return ready or None
+        kept_beside_steps.changed(2 * sum(entry[0].weight.numel() for entry in fitting))
         stale = fitting
     todo = []
     for entry in stale:
@@ -342,7 +343,7 @@ def release_fp16_decode(model):
     """Drops the packs of ``model``'s modules (for_inference: eval-mode generate never reads them)."""
     from .runtime import kept_beside_steps
     if isinstance(model, torch.nn.Module):
-        kept_beside_steps.gave_back(sum(map(_drop, model.modules())))
+        kept_beside_steps.changed(-sum(map(_drop, model.modules())))
 
 
 class fp16_decode:

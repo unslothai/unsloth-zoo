@@ -103,7 +103,7 @@ def _drop(module):
 def release_onednn_decode(model):
     from .runtime import kept_beside_steps
     if isinstance(model, torch.nn.Module):
-        kept_beside_steps.gave_back(sum(map(_drop, model.modules())))
+        kept_beside_steps.changed(-sum(map(_drop, model.modules())))
 
 
 def _has_packed_layers(model):
@@ -150,7 +150,7 @@ class onednn_decode:
         held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
         wanted = sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize
         room = kept_beside_steps.room(room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held)))
-        kept_beside_steps.partial = wanted > room
+        kept_beside_steps.partial |= wanted > room
         if self.whole and wanted > room:
             return []
         for module, owner, key in todo:
@@ -161,6 +161,7 @@ class onednn_decode:
             with torch.inference_mode(False), torch.no_grad():
                 packed = _pack(module.weight, dtype, rows)
             _PACKS[module] = (key, dtype, rows, packed)
+            kept_beside_steps.changed(module.weight.numel() * dtype.itemsize)
             ready.append((module, owner, key, dtype, packed))
         return ready
 

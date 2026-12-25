@@ -39,7 +39,7 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import (
     allow_heap_trim, available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
-    patch_bnb_cpu_dequant_4bit, room_for, room_for_copies,
+    kept_beside_steps, patch_bnb_cpu_dequant_4bit, room_for, room_for_copies,
 )
 from .dense_decode import dense_decode, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
@@ -3627,6 +3627,7 @@ def _unpack_encoding_generate(generate):
         restore = False
         decode16 = None
         allow_heap_trim()
+        kept_beside_steps.rollout()
         if isinstance(self, torch.nn.Module) and not self.training:
             # Inference-only loads and for_inference: fp32 frozen weights (a training-time callback keeps bf16).
             _frozen_bf16_for(self, training = False)
