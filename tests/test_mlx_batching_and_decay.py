@@ -1198,7 +1198,7 @@ class _RandomAugmentingProcessor(_ContentProcessor):
 
 def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
                           eval_dataset=None, grad_accum=1, max_steps=4,
-                          seed=3407, processor_log=None):
+                          seed=3407, processor_log=None, unread=False):
     """Runs the real training loop and returns the ids each micro-step saw; only the model math is stubbed, all data paths stay real."""
     import os
     import random
@@ -1257,6 +1257,9 @@ def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
         processor=processor,
     )
     trainer._is_vlm = True
+    if unread:
+        trainer.model.vision_tower = nn.Linear(4, 4).freeze()
+        trainer.model._unsloth_unread_modules = frozenset({"vision_tower"})
 
     def fake_value_and_grad(model, loss_fn):
         params = model.trainable_parameters()
@@ -1328,8 +1331,9 @@ def _train_stochastic_vlm(monkeypatch, tmp_path, *, resume_step=0,
     return consumed
 
 
+@pytest.mark.parametrize("unread", [False, True])
 def test_vlm_resume_replays_the_skipped_preprocessing_stream(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, unread,
 ):
     """Resume must replay skipped micro-batches through the processor, as the eager builder did up front, so augmentation does not restart at the resume point."""
     _skip_if_mlx_core_was_replaced()
@@ -1339,7 +1343,7 @@ def test_vlm_resume_replays_the_skipped_preprocessing_stream(
     )
     resumed = _train_stochastic_vlm(
         monkeypatch, tmp_path / "resumed", grad_accum=2, max_steps=4,
-        resume_step=2,
+        resume_step=2, unread=unread,
     )
 
     assert len(full) == 8 and len(resumed) == 4
