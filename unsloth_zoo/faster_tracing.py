@@ -158,6 +158,7 @@ def _nonlocals_only(func):
 
 
 def _generated_block(lines, func):
+    """inspect.getblock without tokenizing. None where "it ends at the first unindented line" might not hold."""
     import dis
 
     start = 0

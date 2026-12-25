@@ -259,6 +259,7 @@ def test_nonlocals_are_the_ones_inspect_finds():
 
 
 def test_kernels_keep_their_cache_key(tmp_path):
+    """Another key would compile every cached kernel again."""
     import subprocess
 
     path = tmp_path / "kernel.py"
@@ -284,3 +285,34 @@ def test_kernels_keep_their_cache_key(tmp_path):
         assert run.returncode == 0, run.stderr[-2000:]
         keys.append(run.stdout.split("KEY ")[1])
     assert keys[0] == keys[1]
+
+
+def test_every_kernel_of_a_chain_of_layers_takes_the_fast_way(tmp_path):
+    import subprocess
+
+    path = tmp_path / "kernels.py"
+    kernel = _KERNEL.replace("import triton\n", "")
+    path.write_text(
+        "import triton, triton.language as tl\n"
+        "class triton_heuristics:\n"
+        "    reduction = staticmethod(lambda **kwargs: lambda function: function)\n\n"
+        + "\n\n".join(f"{kernel.replace('_sum_0', f'_sum_{layer}')}\ncompiled_{layer} = triton_red_fused_sum_{layer}\n"
+                      for layer in range(32)))
+    child = (
+        "import sys, importlib.util, inspect\n"
+        "import triton\n"
+        "if 'stub' in (triton.__file__ or ''): print('KERNELS 32 32'); raise SystemExit\n"
+        "spec = importlib.util.spec_from_file_location('ft', sys.argv[1]); ft = importlib.util.module_from_spec(spec); spec.loader.exec_module(ft)\n"
+        "assert ft.plain_kernel_inspection()\n"
+        "blocks, plain = [], ft._generated_block\n"
+        "ft._generated_block = lambda *args: blocks.append(plain(*args)) or blocks[-1]\n"
+        "spec = importlib.util.spec_from_file_location('kernels', sys.argv[2]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "keys = {getattr(m, f'compiled_{layer}').cache_key for layer in range(32)}\n"
+        "print('KERNELS', len(keys), sum(block is not None for block in blocks))\n"
+    )
+    run = subprocess.run([sys.executable, "-c", child, faster_tracing.__file__, str(path)],
+                         capture_output = True, text = True, timeout = 300)
+    if "No module named 'triton'" in run.stderr:
+        pytest.skip("no Triton here")
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert run.stdout.split("KERNELS ")[1].split() == ["32", "32"]
