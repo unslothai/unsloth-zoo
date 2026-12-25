@@ -15,15 +15,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Submits what Dependabot cannot see: the `pip` branch, and the packages our code installs.
-
-Dependabot alerts read only the default branch's manifests, and PyPI releases are made from
-`pip`. This resolves that branch's pyproject.toml and the installs below as a user's installer
-would, without installing or running anything, and sends one dependency snapshot.
-
-    python3 scripts/dependency_snapshot.py build --pip-tree DIR --output snapshot.json
-    python3 scripts/dependency_snapshot.py submit snapshot.json        # needs GITHUB_TOKEN
-"""
+"""Submits what Dependabot cannot see: the `pip` branch, and the packages our code installs."""
 
 from __future__ import annotations
 
@@ -41,11 +33,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "unslothai/unsloth-zoo"
 MANIFEST = "pip branch (PyPI releases)"
-# A snapshot replaces the last one, so a hole in it would close alerts. Today's has over 100.
+# A snapshot replaces the last one, so a short one would close alerts.
 MINIMUM_PACKAGES = 60
 
-# file -> (install commands in it, what they install, with --no-deps). tests/security/test_dependency_snapshot.py
-# fails when a file gains one. A version is read from the file itself, next to the name.
+# file -> (install commands in it, packages it installs, --no-deps); the security test checks the count.
 CODE_INSTALLS = {
     "unsloth_zoo/llama_cpp.py": (4, ("gguf", "protobuf", "sentencepiece", "mistral-common"), False),
     "unsloth_zoo/mlx/utils.py": (2, ("gguf", "protobuf", "sentencepiece"), False),
@@ -53,7 +44,7 @@ CODE_INSTALLS = {
 }
 
 PLATFORMS = ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin")
-# The newest Python most users have. Older ones get older releases nobody can move for them.
+# The newest Python most users run; an older one would resolve older releases.
 PYTHON = "3.13"
 
 
@@ -66,7 +57,7 @@ def base_name(spec: str) -> str:
 
 
 def requirement_groups(text: str) -> dict:
-    """The core dependencies and each extra, as a user installs them."""
+    """Core dependencies, and each extra with them, minus self-references and direct-URL items."""
     import tomllib
     project = tomllib.loads(text)["project"]
     own = canonical(project["name"])
@@ -93,7 +84,7 @@ def resolve(specs: list, platform: str, no_deps: bool = False) -> set:
         env = {
             **os.environ,
             "MACOSX_DEPLOYMENT_TARGET": "15.0",
-            # Any Python can resolve for another one; the workflow's egress block refuses the download.
+            # Resolving needs no Python download; the egress block would refuse one.
             "UV_PYTHON_DOWNLOADS": "never",
         }
         for attempt in range(3):
@@ -106,7 +97,6 @@ def resolve(specs: list, platform: str, no_deps: bool = False) -> set:
 
 
 def code_specs(tree: Path, file: str) -> list:
-    """What one file installs, with the version pinned in it."""
     path = tree / file
     if not path.exists():
         return []
@@ -141,7 +131,6 @@ def build(tree: Path, pip_tree: Path, sha: str, ref: str, repository: str) -> di
     direct = {base_name(s) for specs in groups.values() for s in specs}
     for name, specs in groups.items():
         for platform in PLATFORMS:
-            # The mlx extra only installs on a Mac.
             if "mlx" in name and "darwin" not in platform:
                 continue
             found |= resolve(specs, platform)
@@ -164,7 +153,7 @@ def build(tree: Path, pip_tree: Path, sha: str, ref: str, repository: str) -> di
         "version": 0,
         "sha": sha,
         "ref": ref,
-        # The newest snapshot of one correlator and detector replaces the older one: keep both fixed.
+        # Snapshots replace by correlator and detector, so keep both fixed.
         "job": {
             "correlator": "dependency-snapshot",
             "id": run,
@@ -181,7 +170,6 @@ def build(tree: Path, pip_tree: Path, sha: str, ref: str, repository: str) -> di
 
 
 def refusal(data: dict) -> str | None:
-    """Why a snapshot must not be sent, or None."""
     if not re.fullmatch(r"[0-9a-f]{40}", data.get("sha", "")):
         return "no commit to attach the snapshot to"
     if not data.get("ref", "").startswith("refs/heads/"):

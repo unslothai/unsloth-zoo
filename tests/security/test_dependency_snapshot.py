@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""scripts/dependency_snapshot.py: the pip branch reaches Dependabot, and a hollow snapshot does not."""
-
 from __future__ import annotations
 
 import ast
@@ -84,7 +82,6 @@ def test_a_hollow_snapshot_is_refused_and_not_sent(snapshot, tmp_path, monkeypat
 
 
 def _installs(source: str) -> list:
-    """Lines that run `pip install`, `uv pip install` and the like."""
     found = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, (ast.List, ast.Tuple)):
@@ -104,7 +101,7 @@ def _installs(source: str) -> list:
 
 
 def test_every_install_in_the_code_is_listed():
-    """Dependabot does not see such an install: CODE_INSTALLS tells it, so it must be complete."""
+    """Dependabot cannot see these installs, so CODE_INSTALLS must list them all."""
     assert _installs('subprocess.run([sys.executable, "-m", "pip", "install", "x"])')
     assert _installs('os.system("pip install x")')
     assert not _installs('raise ImportError("pip install x")')

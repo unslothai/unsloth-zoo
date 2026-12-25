@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-#
-# Dependabot alerts read only main's manifests. This submits what they miss: the `pip` branch
-# (PyPI releases come from it) and the packages our code installs itself. Never on pull_request:
-# it has contents: write. The branch is parsed, no code of it runs.
+# Never on pull_request: it has contents: write. The pip branch is parsed, never run.
 
 name: Dependency snapshot
 
@@ -18,10 +15,10 @@ on:
       - 'unsloth_zoo/vllm_bnb.py'
       - '.github/workflows/dependency-snapshot.yml'
   schedule:
-    - cron: '37 6 * * *'   # 06:37 UTC daily, off the cron rush: new releases move the ranges
+    - cron: '37 6 * * *'   # off the cron rush
   workflow_dispatch:
 
-# One at a time, whatever started it: every run reads both branches, and the last one sent wins.
+# One at a time, whatever started it: the last snapshot sent wins.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
