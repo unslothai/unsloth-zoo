@@ -45,10 +45,7 @@ from .utils import patch_function, raise_error
 try:
     import bitsandbytes as bnb
     from bitsandbytes.nn import Params4bit
-    # The zoo injects a permissive bitsandbytes stub wherever the real package is absent,
-    # macOS arm64 among others, and every attribute of that stub is a placeholder object
-    # rather than a class. `isinstance(x, Params4bit)` against one raises TypeError, so a
-    # non-class Params4bit has to count as no bitsandbytes at all.
+    # The zoo's bitsandbytes stub has placeholder objects, not classes: a non-class means no bitsandbytes.
     HAS_BNB = isinstance(Params4bit, type)
     if not HAS_BNB:
         Params4bit = None
@@ -897,7 +894,7 @@ def patch_peft_param_wrapper_merge_4bit():
     try:
         import bitsandbytes as bnb
         from bitsandbytes.nn import Params4bit
-    except ImportError:
+    except Exception:  # also one that does not fit this torch
         return
 
     if getattr(ParamWrapper.merge, "_unsloth_4bit_moe_patched", False):

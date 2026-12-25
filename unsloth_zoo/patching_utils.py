@@ -304,6 +304,8 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     use_one_triton_cache_dir()
     from unsloth_zoo.faster_tracing import patch_faster_tracing
     patch_faster_tracing()
+    from unsloth_zoo.fake_tensor_kinds import patch_fake_tensor_kinds
+    patch_fake_tensor_kinds()
 
     if debug:
         DEBUGGING = " with debugging"

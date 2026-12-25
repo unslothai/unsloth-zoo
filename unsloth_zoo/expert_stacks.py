@@ -135,20 +135,53 @@ def _copy(source, start, stop, out):
         start += len(block)
 
 
-def _write(save_directory, filename, headers, stacks, handles):
-    """`filename` again, with `stacks` instead of the per-expert tensors, in a temporary file beside it."""
-    header, _ = headers[filename]
+def _stacked(header, stacks):
+    """(items to write, header, bytes of data) of a file with `header` once `stacks` replaced its per-expert tensors."""
     items = [(key, entry["dtype"], entry["shape"], None) for key, entry in header.items() if not _KEY.fullmatch(key)]
     items += [(name, dtype, shape, (transposed, sources)) for name, (_, dtype, shape, transposed, sources) in stacks]
-    out_header, offset, sizes = {"__metadata__": {"format": "pt"}}, 0, {}
+    out_header, offset = {"__metadata__": {"format": "pt"}}, 0
     for key, dtype, shape, stack in items:
         if stack is None:
             start, stop = header[key]["data_offsets"]
-            sizes[key] = stop - start
+            size = stop - start
         else:
-            sizes[key] = torch.Size(shape).numel() * _DTYPES[dtype].itemsize
-        out_header[key] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + sizes[key]]}
-        offset += sizes[key]
+            size = torch.Size(shape).numel() * _DTYPES[dtype].itemsize
+        out_header[key] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + size]}
+        offset += size
+    return items, out_header, offset
+
+
+def stacked_layout(header, model, other_keys = ()):
+    """How a shard with `header` looks when its per-expert tensors are written into the stacks right away:
+    (header, {tensor: offset of its data}, bytes of data), the file `stack_per_expert_weights` would make of it.
+
+    None when nothing is to be stacked, or not one tensor after the other: transposed stacks, a stack with parts
+    among `other_keys` (the other shards), or parts that are missing."""
+    header = {key: entry for key, entry in header.items() if key != "__metadata__"}
+    prefixes = {match["prefix"] for match in map(_KEY.fullmatch, header) if match is not None}
+    if not prefixes or any(key.partition(".experts.")[0] + ".experts" in prefixes for key in other_keys):
+        return None
+    try:
+        plan = _plan({"": (header, 0)}, model)
+    except RuntimeError:
+        return None
+    if not plan or any(transposed for _, _, _, transposed, _ in plan.values()):
+        return None
+    _, out_header, end = _stacked(header, plan.items())
+    offsets = {key: out_header[key]["data_offsets"][0] for key in header if key in out_header}
+    for name, (_, _, _, _, sources) in plan.items():
+        offset = out_header[name]["data_offsets"][0]
+        for _, key in sources:
+            offsets[key] = offset
+            start, stop = header[key]["data_offsets"]
+            offset += stop - start
+    return out_header, offsets, end
+
+
+def _write(save_directory, filename, headers, stacks, handles):
+    """`filename` again, with `stacks` instead of the per-expert tensors, in a temporary file beside it."""
+    header, _ = headers[filename]
+    items, out_header, _ = _stacked(header, stacks)
     encoded = json.dumps(out_header, separators = (",", ":")).encode()
     encoded += b" " * (-len(encoded) % 8)
 

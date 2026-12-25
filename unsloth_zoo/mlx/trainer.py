@@ -597,7 +597,9 @@ from .utils import (
     load_trainer_state,
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
+    _get_transformer_layers,
     apply_gradient_checkpointing,
+    checkpointed_layers,
     gradient_checkpointing_applied,
     remove_gradient_checkpointing,
     install_padding_free,
@@ -624,6 +626,10 @@ from .utils import (
     _distributed_rank_size,
     _distributed_global_batch_size,
     _rank_slice_distributed_batch,
+)
+from ._keep_layers import (
+    KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
+    trained_bytes,
 )
 from .preference import (
     FinitePreferenceBatchPlan,
@@ -935,6 +941,13 @@ def _donate_optimizer_state(optimizer):
     _apply_single._unsloth_gated = True
     optimizer.apply_single = _apply_single
     return optimizer
+
+
+def _attention_heads(model):
+    config = getattr(model, "_config", None)
+    config = config if isinstance(config, dict) else {}
+    heads = (config.get("text_config") or config).get("num_attention_heads")
+    return heads if isinstance(heads, int) else None
 
 
 def _layer_path_prefix(model):
@@ -6877,9 +6890,25 @@ class MLXTrainer:
             toks_f = mx.stop_gradient(toks_f)
             return lvalue, toks, stats, (grad, toks_f)
 
-        # Unified step for VLM (dict batch) and text (tuple batch) training.
-        def step_fn(batch_data, prev_state, do_update):
-            lvalue, toks, stats, grad = _scored(batch_data)
+        _layers = _get_transformer_layers(model) or ()
+        _num_layers = len(_layers)
+        _keep_layers = None
+        if _num_layers and distributed_world_size <= 1 and gradient_checkpointing_applied(model):
+            _limit_gb = getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)
+            # Full logits, fp32 layers and compiled losses are measured, not estimated.
+            _estimable = use_cce and _compiled_loss_fn is None and not computes_in_fp32(_layers[0])
+            _keep_layers = KeepLayers(
+                _num_layers, keep_layers_setting(), memory_budget(1e9 * _limit_gb), _attention_heads(model),
+                layer_sizes(getattr(model, "_config", None)) if _estimable else None, trained_bytes(model),
+            )
+            if _keep_layers.fixed == 0:
+                _keep_layers = None
+        self._keep_layers = _keep_layers
+
+        # `kept` is a constant of the compiled step, so each count compiles its own.
+        def step_fn(batch_data, prev_state, do_update, kept=0):
+            with checkpointed_layers(_num_layers - kept):
+                lvalue, toks, stats, grad = _scored(batch_data)
 
             if _direct_single_step_update:
                 grad_norm = _apply_update_direct(grad, toks.astype(mx.float32))
@@ -8806,9 +8835,18 @@ class MLXTrainer:
                 if _use_compile and not _ddp_compile_local_grad:
                     rng_state_before = _mlx_rng_key()
                     compile_state_before = _compile_state_snapshot(state)
+                _kept = ()
+                if _keep_layers is not None:
+                    _keep_shape = batch_shape(batch_data)
+                    _kept = (_keep_layers.choose(_keep_shape, total_steps * grad_accum - it),)
+                    if _kept[0] and not _keep_layers.announced:
+                        _keep_layers.announced = True
+                        _main_print(f"Unsloth: gradient checkpointing keeps {_kept[0]} of {_num_layers} layers' "
+                                    "activations in free memory, for faster steps; other batch sizes keep their own "
+                                    "number. UNSLOTH_GC_KEEP_LAYERS=0 always recomputes them.")
                 try:
                     lvalue, toks, stats, grad_accum_state, grad_norm = _step_fn_for_batch(
-                        batch_data, grad_accum_state, do_update,
+                        batch_data, grad_accum_state, do_update, *_kept,
                     )
                 except (ValueError, RuntimeError, TypeError) as e:
                     _is_compile_failure = (
@@ -8840,7 +8878,7 @@ class MLXTrainer:
                             *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
-                            batch_data, grad_accum_state, do_update,
+                            batch_data, grad_accum_state, do_update, *_kept,
                         )
                     else:
                         raise
@@ -8922,6 +8960,8 @@ class MLXTrainer:
                     _layer_prefix,
                 )
             mx.eval(*eval_targets)
+            if _keep_layers is not None and _grpo_skip is None:
+                _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
             self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)
