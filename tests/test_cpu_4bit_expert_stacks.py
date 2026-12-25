@@ -320,6 +320,28 @@ def test_a_16bit_model_reloads_its_expert_adapter(tmp_path):
 
 
 @_plain
+def test_a_bf16_gguf_export_takes_experts_of_which_some_hold_only_bf16_values(tmp_path, monkeypatch):
+    """Training the biases moves only the experts that got tokens: the others keep the checkpoint's bfloat16 values."""
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
+    packed, _ = _write("gpt_oss", tmp_path)
+    model = _peft(_load(packed))
+    _randomize(model)
+    biases = [p for n, p in model.named_parameters() if ".experts." in n and n.endswith(".bias")]
+    assert len(biases) == 16
+    for i, bias in enumerate(biases):
+        bias.data.fill_(0.5 if i % 4 == 0 else 0.1)
+    for name, grid in (("plain", None), ("grid", torch.bfloat16)):
+        loader._save_merged(model, str(tmp_path / name), "merged_float32", grid = grid)
+    plain, grid = (load_file(tmp_path / name / "model.safetensors") for name in ("plain", "grid"))
+    assert set(plain) == set(grid)
+    stacks = [name for name in plain if name.endswith("proj_bias")]
+    assert len(stacks) == 4
+    for name in stacks:
+        assert grid[name].dtype == torch.float32 and torch.equal(grid[name], plain[name]), name
+
+
+@_plain
 def test_decodes_straight_to_the_dtype_of_the_model(checkpoint, monkeypatch):
     """The checkpoints here decode to float32, as an older one might; the cast after every decode takes about 20 times as long as the decode."""
     from unsloth_zoo.cpu import loader

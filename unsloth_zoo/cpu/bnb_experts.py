@@ -24,6 +24,7 @@ they would take four times the file. Two layouts, both the same as on GPU so tha
 
 import contextlib
 import copy
+import functools
 import re
 
 import torch
@@ -284,9 +285,11 @@ def fuse_per_expert_entries(entries):
         if not isinstance(name, str):
             continue
         group = groups[name]
-        _, _, dtype, elements, shape = group[0]
-        if sorted(group) != list(range(len(group))) or any(e[2:] != group[0][2:] for e in group.values()):
-            raise RuntimeError(f"Unsloth (CPU): the experts of {name} differ in shape or dtype.")
+        if sorted(group) != list(range(len(group))) or any(e[3:] != group[0][3:] for e in group.values()):
+            raise RuntimeError(f"Unsloth (CPU): the experts of {name} differ in number or shape.")
+        _, _, _, elements, shape = group[0]
+        # A bf16 GGUF's staging keeps float32 only for the experts that need it.
+        dtype = functools.reduce(torch.promote_types, (e[2] for e in group.values()))
         out[i] = (name, FusedExpertsSource([group[e][1] for e in range(len(group))]), dtype, elements * len(group),
                   (len(group), *shape[::-1]))
     return out

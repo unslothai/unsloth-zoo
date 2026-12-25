@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""TRL tokenizes preference rows one text at a time; a whole batch of texts at once uses every core of the CPU."""
-
 import copy
 import functools
 
@@ -23,8 +21,6 @@ __all__ = ["patch_datasets_map_batched_tokenize"]
 
 from .common import TEMPORARY_PATCHES
 
-# TRL's own functions: 1.x nests tokenize_fn in _prepare_dataset, others are the method tokenize_row. The reward trainer
-# of 0.2x has a batched _tokenize that loops over the rows.
 _ROW_FUNCTIONS = {"tokenize_fn", "tokenize_row"}
 _CHECKED_ROWS = 8
 
@@ -34,8 +30,7 @@ class _Unsupported(Exception):
 
 
 class _BatchTokenizer:
-    """Stands in for the tokenizer while TRL's function runs twice over a batch: the first run notes the texts it asks
-    for, the second gets their ids from one call of the real tokenizer. TRL's own logic stays as it is."""
+    """Stands in for the tokenizer: pass one notes the texts asked for; pass two gets their ids in batches."""
 
     def __init__(self, tokenizer):
         self._tokenizer, self._calls, self._ids, self._at = tokenizer, [], None, 0
@@ -83,11 +78,9 @@ class _BatchTokenizer:
 
 
 class _TokenizeBatch:
-    """Batched form of a tokenizing function. The first rows are compared with the function's own result; if they
-    differ, or it asks the tokenizer for something else than ids, every row goes through it one by one."""
+    """checked: False until the first rows equal the function's own, None once they differ (then always row by row)."""
 
     def __init__(self, function, tokenizer_key):
-        # tokenizer_key: the keyword that carries the tokenizer; None: the trainer's own processing_class (ORPO, CPO).
         self.function, self.tokenizer_key, self.checked = function, tokenizer_key, False
 
     def __getstate__(self):
@@ -148,15 +141,12 @@ class _TokenizeBatch:
 
 
 class _TokenizeLoop(_TokenizeBatch):
-    """The same for a function that takes a batch and asks the tokenizer for one row after the other."""
-
     def _row(self, row, kwargs):
         new = self.function({key: [value] for key, value in row.items()}, **kwargs)
         return {key: value[0] for key, value in new.items()}
 
 
 def _batched_form(function, kwargs):
-    """The batched form of one of TRL's own tokenizing functions, or None."""
     name, tokenizer = getattr(function, "__name__", None), None
     where = f"{getattr(function, '__module__', '')}.{getattr(function, '__qualname__', '')}"
     if any(kwargs.get(k) for k in ("with_indices", "with_rank", "input_columns")):
@@ -193,7 +183,6 @@ def _has_media(dataset):
 
 
 def patch_datasets_map_batched_tokenize():
-    """The rows stay equal; tests/test_datasets_batched_tokenize.py compares them with TRL's row by row result."""
     try:
         from datasets import Dataset
     except Exception:
