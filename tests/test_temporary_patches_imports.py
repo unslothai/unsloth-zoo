@@ -82,6 +82,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.ministral",
     "unsloth_zoo.temporary_patches.mistral_large4",
     "unsloth_zoo.temporary_patches.amd_aiter",
+    "unsloth_zoo.temporary_patches.ascend_pto_rmsnorm",
     "unsloth_zoo.temporary_patches.fp8_partial_block_dequant",
     "unsloth_zoo.temporary_patches.fp8_uncontained_weights",
     "unsloth_zoo.temporary_patches.mhc_sinkhorn",
