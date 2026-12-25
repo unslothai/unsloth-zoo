@@ -1184,8 +1184,8 @@ def test_an_interrupted_launch_leaves_no_server(real_server, monkeypatch, error,
         real_server.launch.keywords["openenv_class"] = fail
     with pytest.raises(error):
         real_server.launch()
-    assert len(real_server.started) == 2
-    assert real_server.started[1].wait(timeout = 10) is not None
+    assert len(real_server.started) > 1
+    assert all(child.wait(timeout = 10) is not None for child in real_server.started[1:])
     assert list(rl_env._OPENENV_CHILDREN) == [("127.0.0.1", real_server.port)] and not rl_env._OPENENV_RESERVED
     assert real_server.started[0].poll() is None
 
