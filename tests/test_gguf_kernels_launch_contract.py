@@ -115,6 +115,38 @@ def test_tile_that_does_not_fit_retries_smaller_and_remembers(monkeypatch, group
     assert other.tried == [128, 64, 32, 16]
 
 
+@pytest.mark.parametrize("cap, rocm", [((12, 0), False), ((8, 9), False), ((8, 6), False), ((9, 0), False), ((12, 0), True)])
+@pytest.mark.parametrize("ggml_type", (T.IQ2_XXS, T.IQ4_XS, T.Q4_K, T.Q8_0))
+def test_grouped_backward_tiles_by_card_and_rows(monkeypatch, cap, rocm, ggml_type):
+    seen = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda *a, BLOCK_M, num_warps, **k: seen.append((BLOCK_M, num_warps))
+
+    monkeypatch.setattr(gguf_ops, "_tk", SimpleNamespace(mm_kernel = Kernel()))
+    monkeypatch.setattr(gguf_ops, "_MM_BLOCK_M_CAP", {})
+    monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: rocm)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: cap)
+    E, N, K = 2, 32, 256
+    packed = random_packed(ggml_type, E * N, K, seed = 0, special = False).reshape(E, N, -1)
+
+    def tiles(rows, trans_b, grouped = True):
+        M, inner, outer = rows * E, *((K, N) if trans_b else (N, K))
+        x, out = torch.zeros(M, inner, dtype = torch.bfloat16), torch.empty(M, outer, dtype = torch.bfloat16)
+        counts = torch.full((E,), rows, dtype = torch.int32) if grouped else None
+        gguf_ops._mm_launch(x, packed, ggml_type, out, None, counts, M, outer, inner, E if grouped else 1, N, trans_b, grouped)
+        return seen.pop()
+
+    before = {16: (16, 4), 32: (32, 4), 33: (64, 8), 64: (64, 8), 65: (128, 8), 200: (128, 8)}
+    four = cap == (12, 0) and not rocm and ggml_type != T.Q8_0
+    for rows, usual in before.items():
+        assert tiles(rows, False) == ((64, 4) if four and rows > 32 else usual), rows
+        assert tiles(rows, True) == usual, rows
+    # Dense calls keep their tiles: E is 1, so the rows are those of the whole batch.
+    assert tiles(32, False, grouped = False) == (64, 8)
+
+
 def test_old_triton_on_blackwell_keeps_tl_dot_off(monkeypatch):
     # Triton < 3.3 aborts the process lowering tl.dot on sm_100 / sm_120.
     x = SimpleNamespace(is_cuda = True, dtype = torch.bfloat16, device = torch.device("cuda", 0))
