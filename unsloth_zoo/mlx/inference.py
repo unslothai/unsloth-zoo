@@ -7220,14 +7220,81 @@ _ROUTE_TOPK_SOURCE = """
 """
 
 
+# A one-threadgroup launch also ranks its N = rows * K routes by expert, ties in route order: the stable argsort of
+# mlx-vlm's `grouped_expert_projections`, with the sorted experts, their token rows and the identity it derives.
+_ROUTE_GROUP_SOURCE = """
+    threadgroup uint grouped[N];
+    if (lane < uint(K)) grouped[(thread_position_in_grid.x / 32) * K + lane] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint i = thread_position_in_grid.x;
+    if (i < uint(N)) {
+        const uint e = grouped[i];
+        uint rank = 0;
+        for (uint j = 0; j < uint(N); ++j) rank += grouped[j] < e || (grouped[j] == e && j < i);
+        experts[rank] = e;
+        perm[rank] = i;
+        source[rank] = i / uint(K);
+        identity[i] = i;
+    }
+"""
+
+_ROUTE_GROUP_STOCK = "grouped"
+_ROUTE_GROUP_RUNS = "runs"
+
+# Packed longest-first runs: (expert & 0xFFFF) | ((start & 0xFF) << 16) | ((count & 0xFF) << 24); runs[N] = unique count.
+_ROUTE_GROUP_RUNS_SOURCE = """
+    threadgroup uint e_arr[N], s_arr[N], c_arr[N], u_cnt[1];
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i == 0) {
+        uint u = 0, p = 0;
+        while (p < uint(N)) {
+            uint e = experts[p], q = p + 1;
+            while (q < uint(N) && experts[q] == e) ++q;
+            e_arr[u] = e;
+            s_arr[u] = p;
+            c_arr[u] = q - p;
+            ++u;
+            p = q;
+        }
+        u_cnt[0] = u;
+        runs[N] = u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint u = u_cnt[0];
+    if (i < u) {
+        const uint my_c = c_arr[i];
+        uint rank = 0;
+        for (uint j = 0; j < u; ++j) {
+            const uint oc = c_arr[j];
+            if (oc > my_c || (oc == my_c && j < i)) ++rank;
+        }
+        runs[rank] = (e_arr[i] & 0xFFFFu) | ((s_arr[i] & 0xFFu) << 16) | ((my_c & 0xFFu) << 24);
+    } else if (i < uint(N)) {
+        runs[i] = 0u;
+    }
+"""
+
+
+def _route_group_mode(grouped):
+    if not grouped:
+        return None
+    return _ROUTE_GROUP_RUNS if grouped == _ROUTE_GROUP_RUNS else _ROUTE_GROUP_STOCK
+
+
 @functools.cache
-def _route_topk_kernel():
+def _route_topk_kernel(mode = None):
     try:
         if not mx.metal.is_available():
             return None
+        mode = _route_group_mode(mode)
+        pack_runs = mode == _ROUTE_GROUP_RUNS
+        name = ("unsloth_route_topk_grouped_runs" if pack_runs else
+                "unsloth_route_topk_grouped" if mode is not None else "unsloth_route_topk")
+        outputs = ["inds", "weights"] + (["experts", "source", "identity", "perm"] if mode is not None else []) + (["runs"] if pack_runs else [])
+        source = _ROUTE_TOPK_SOURCE + (_ROUTE_GROUP_SOURCE if mode is not None else "") + (_ROUTE_GROUP_RUNS_SOURCE if pack_runs else "")
         return mx.fast.metal_kernel(
-            name = "unsloth_route_topk", input_names = ["logits", "bias"], output_names = ["inds", "weights"],
-            header = _MOE_ROUTER_SIGMOID, source = _ROUTE_TOPK_SOURCE, compile_options = {"math_mode": "safe"})
+            name = name, input_names = ["logits", "bias"], output_names = outputs,
+            header = _MOE_ROUTER_SIGMOID, source = source, compile_options = {"math_mode": "safe"})
     except (AttributeError, TypeError):
         return None
 
@@ -7241,16 +7308,20 @@ _ROUTE_TOPK_LOCK = RLock()
 _ROUTE_TRACE = local()
 
 
-def _route_topk_graph(top_k, template):
+def _route_topk_graph(top_k, template, routes = 0, mode = None):
     def graph(x, weight, bias):
         # A compiled function reruns its Python body only for a new signature or for inputs being traced.
         _ROUTE_TRACE.seen = True
         logits = x.astype(mx.float32) @ weight.astype(mx.float32).T
         rows, shape = logits.size // logits.shape[-1], (*x.shape[:-1], top_k)
-        return tuple(_route_topk_kernel()(
-            inputs = [logits, bias], template = template, grid = (rows * 32, 1, 1),
-            threadgroup = (min(rows * 32, 256), 1, 1), output_shapes = [shape, shape],
-            output_dtypes = _ROUTE_TOPK_OUT))
+        pack_runs = mode == _ROUTE_GROUP_RUNS
+        extra_shapes = ([(routes,)] * 4 + ([(routes + 1,)] if pack_runs else [])) if mode is not None else []
+        extra_dtypes = [mx.uint32] * (5 if pack_runs else 4 if mode is not None else 0)
+        return tuple(_route_topk_kernel(mode)(
+            inputs = [logits, bias], template = template + ([("N", routes)] if mode is not None else []), grid = (rows * 32, 1, 1),
+            threadgroup = (min(rows * 32, 256), 1, 1),
+            output_shapes = [shape, shape] + extra_shapes,
+            output_dtypes = _ROUTE_TOPK_OUT + extra_dtypes))
 
     return mx.compile(graph)
 
@@ -7269,16 +7340,41 @@ def _route_topk_launch(key):
     what MLX keys its library on: the template values and the bias dtype (both inputs exceed 8 elements)."""
     launch = _ROUTE_TOPK_LAUNCHES.get(key)
     if launch is None:
-        experts, top_k, scale, bias_dtype = key
-        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)])
+        experts, top_k, scale, bias_dtype, *group = key
+        launch = _route_topk_graph(top_k, [("E", experts), ("K", top_k), ("SCALE", scale), ("BT", bias_dtype)], *group)
         _ROUTE_TOPK_LAUNCHES[key] = launch
     return launch
 
 
+def _pack_route_runs(experts, routes):
+    vals, runs_raw, p = experts.tolist(), [], 0
+    while p < routes:
+        e, q = vals[p], p + 1
+        while q < routes and vals[q] == e:
+            q += 1
+        runs_raw.append((e, p, q - p))
+        p = q
+    runs_raw.sort(key = lambda item: -item[2])
+    packed = [(e & 0xFFFF) | ((s & 0xFF) << 16) | ((c & 0xFF) << 24) for e, s, c in runs_raw]
+    packed.extend([0] * (routes - len(packed)))
+    packed.append(len(runs_raw))
+    return mx.array(packed, dtype = mx.uint32)
+
+
 def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, key):
+    _, _, _, _, *group = key
+    routes, mode = group if group else (0, None)
     stock = route(x, weight, bias, top_k, route_scale)
+    if mode is not None:  # as `grouped_expert_projections` groups stock's routes
+        flat = stock[0].reshape(-1)
+        order = mx.argsort(flat)
+        experts = flat[order]
+        stock = (*stock, experts, order // top_k, mx.arange(flat.size, dtype = order.dtype), order)
     _staged_ready()
     mx.eval(stock)
+    if mode == _ROUTE_GROUP_RUNS:
+        stock = (*stock, _pack_route_runs(stock[2], routes))
+        mx.eval(stock[-1])
     try:
         mx.eval(routed)
     except RuntimeError as error:
@@ -7286,7 +7382,7 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
             raise
         logger.warning("the fused MoE routing does not build (%s); the native `_route` stays in use", error)
         routed = None
-    matches = routed is not None and all(
+    matches = routed is not None and len(routed) == len(stock) and all(
         a.dtype == b.dtype and a.shape == b.shape and mx.array_equal(a.view(mx.uint32), b.view(mx.uint32)).item()
         for a, b in zip(stock, routed))
     verdict = _settled(matches)
@@ -7299,8 +7395,24 @@ def _route_topk_first_use(route, x, weight, bias, top_k, route_scale, routed, ke
     return stock
 
 
-def _route_topk(route, x, weight, bias, top_k, route_scale):
+def _route_topk_key(x, weight, bias, top_k, scale, mode):
+    key = (weight.shape[0], top_k, scale, bias.dtype)
+    return key + (x.size // x.shape[-1] * top_k, mode) if mode is not None else key
+
+
+def _route_topk_rejected(x, weight, bias, top_k, route_scale, mode):
+    if (type(x) is not mx.array or type(weight) is not mx.array or type(bias) is not mx.array
+            or type(top_k) is not int or type(route_scale) not in _ROUTE_TOPK_SCALES
+            or (scale := _route_topk_scale(route_scale)) is None or x.ndim < 2 or weight.ndim != 2 or x.size == 0):
+        return False
+    return _ROUTE_TOPK_VERDICTS.get(_route_topk_key(x, weight, bias, top_k, scale, mode)) is False
+
+
+def _route_topk(route, x, weight, bias, top_k, route_scale, grouped = False):
     """Stock `_route(x, weight, bias, top_k, route_scale)` from its own logits and one launch, or None.
+
+    `grouped` adds `grouped_expert_projections`'s (experts, source, identity, order); `_ROUTE_GROUP_RUNS`
+    also appends packed longest-first expert runs.
 
     A signature's first call compiles the launch and takes stock. A kernel key's first compiled call evaluates stock,
     checks the launch bitwise against it and returns stock; fused results start with the next call."""
@@ -7314,7 +7426,7 @@ def _route_topk(route, x, weight, bias, top_k, route_scale):
             or not _moe_router_shape_ok(weight.shape[0], top_k, _INKLING_ROUTING)
             or os.environ.get("UNSLOTH_MLX_FUSED_ROUTE_TOPK") == "0"):
         return None
-    key = (weight.shape[0], top_k, scale, bias.dtype)
+    key = _route_topk_key(x, weight, bias, top_k, scale, _route_group_mode(grouped))
     verdict = _ROUTE_TOPK_VERDICTS.get(key)
     if verdict is False:
         return None
@@ -10284,13 +10396,829 @@ def _gemma4_router_call(native, base):
 
 
 _ROUTE_TOPK_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_route": "dcf62bde4f0559b4"}}
+_COMBINE_ROUTES_CONTRACT = {"mlx_vlm.models.inkling2.language": {"_combine_routes": "4343541c38068f2b"}}
+_GROUPED_EXPERTS_CONTRACT = {"mlx_vlm.models.inkling2.grouped_experts": {"grouped_expert_projections": "4f361bf6caf1f7a7"}}
+_COMBINE_ROUTES_FLOATS = (mx.bfloat16, mx.float16, mx.float32)
+_COMBINE_ROUTES_LAUNCHES = {}
+_COMBINE_ROUTES_VERDICTS = {}
+_COMBINE_ROUTES_LOCK = RLock()
+_COMBINE_TRACE = local()
 _MOE_ROUTER_OWNERS = {}  # id -> (weakref to module, patched class), for the modules an open `fused_moe_router` scope patched
 
 
+@functools.cache
+def _combine_routes_kernel():
+    try:
+        if not mx.metal.is_available():
+            return None
+        return mx.fast.metal_kernel(
+            name = "unsloth_combine_routes",
+            input_names = ["y", "w"],
+            output_names = ["out"],
+            compile_options = {"math_mode": "safe"},
+            source = """
+                #pragma clang fp contract(off) reassociate(off)
+                // Mirrors MLX's FP32 col_reduce_small min(K, 8) lane order; K==1 copies to preserve -0.0.
+                uint d = thread_position_in_grid.x;
+                uint token = thread_position_in_grid.y;
+                if (d >= D) return;
+                if constexpr (K == 1) {
+                    out[size_t(token) * D + d] = T(float(y[size_t(token) * D + d]) * float(w[token]));
+                    return;
+                }
+                constexpr uint groups = K < 8 ? K : 8;
+                float acc = 0.0f;
+                for (uint j = 0; j < groups; ++j) {
+                    float total = 0.0f;
+                    for (uint i = j; i < K; i += groups) {
+                        float prod = float(y[(size_t(token) * K + i) * D + d]) * float(w[size_t(token) * K + i]);
+                        total = prod + total;
+                    }
+                    acc = (j == 0) ? total : (total + acc);
+                }
+                out[size_t(token) * D + d] = T(acc);
+            """,
+        )
+    except (AttributeError, TypeError):
+        return None
+
+
+def _combine_routes_graph(out_dtype, top_k, width):
+    def graph(y, w):
+        # Reruns Python only for a new signature or when MLX is tracing under a transform.
+        _COMBINE_TRACE.seen = True
+        tokens = w.size // top_k
+        return _combine_routes_kernel()(
+            inputs = [y, w],
+            template = [("T", out_dtype), ("K", top_k), ("D", width)],
+            grid = (width, tokens, 1),
+            threadgroup = (min(width, 256), 1, 1),
+            output_shapes = [(*w.shape[:-1], width)],
+            output_dtypes = [out_dtype],
+        )[0]
+
+    return mx.compile(graph)
+
+
+def _combine_routes_launch(key):
+    launch = _COMBINE_ROUTES_LAUNCHES.get(key)
+    if launch is None:
+        out_dtype, _, top_k, width = key
+        launch = _combine_routes_graph(out_dtype, top_k, width)
+        _COMBINE_ROUTES_LAUNCHES[key] = launch
+    return launch
+
+
+def _combine_routes_first_use(combine, out, weights, fused, key):
+    stock = combine(out, weights)
+    _staged_ready()
+    mx.eval(stock)
+    try:
+        mx.eval(fused)
+    except RuntimeError as error:
+        if not str(error).startswith("[metal::Device]"):
+            raise
+        logger.warning("the fused route combine does not build (%s); the native `_combine_routes` stays in use", error)
+        fused = None
+    view_dt = mx.uint16 if stock.dtype in (mx.bfloat16, mx.float16) else mx.uint32
+    matches = (fused is not None and fused.dtype == stock.dtype and fused.shape == stock.shape
+               and bool(mx.array_equal(stock.view(view_dt), fused.view(view_dt)).item()))
+    verdict = _settled(matches)
+    with _COMBINE_ROUTES_LOCK:
+        verdict = verdict and _COMBINE_ROUTES_VERDICTS.get(key, True)
+        _COMBINE_ROUTES_VERDICTS[key] = verdict
+    if fused is not None and not verdict:
+        logger.warning("the fused route combine does not reproduce this MLX build's `_combine_routes` for %s top-%d; "
+                       "the native `_combine_routes` stays in use", key[0], key[2])
+    return stock
+
+
+def _combine_routes_fused(combine, out, weights):
+    if (_SCOPED_MOE_TRACE.get() or type(out) is not mx.array or type(weights) is not mx.array
+            or out.ndim < 2 or weights.ndim != out.ndim - 1 or out.shape[:-1] != weights.shape
+            or out.dtype not in _COMBINE_ROUTES_FLOATS or weights.dtype not in _COMBINE_ROUTES_FLOATS
+            or not 1 <= out.shape[-2] <= _MAX_SLOTS
+            # MLX sums a width-1 column with a row reduction, which adds in a different order.
+            or not (out.shape[-1] > 1 or (out.shape[-1] == 1 and out.shape[-2] == 1))
+            or out.size == 0 or mx.default_device() != mx.gpu
+            or os.environ.get("UNSLOTH_MLX_FUSED_COMBINE_ROUTES") == "0"
+            or _combine_routes_kernel() is None):
+        return None
+    key = (out.dtype, weights.dtype, out.shape[-2], out.shape[-1])
+    verdict = _COMBINE_ROUTES_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    _COMBINE_TRACE.seen = False
+    fused = _combine_routes_launch(key)(out, weights)
+    if _COMBINE_TRACE.seen:
+        return None
+    return fused if verdict else _combine_routes_first_use(combine, out, weights, fused, key)
+
+
+def _grouped_experts_module():
+    try:  # the Inkling 2 MoE imports it only at its first verify call
+        return importlib.import_module("mlx_vlm.models.inkling2.grouped_experts")
+    except ImportError:
+        return None
+
+
+_VERIFY_EXPERTS_COMMON_HEADER = r"""
+#include <metal_simdgroup>
+#include <metal_stdlib>
+using namespace metal;
+
+template <int V, typename IdxPtr>
+inline void load_idx(IdxPtr arr, int start, thread int out[V]) {
+    #pragma unroll
+    for (int v = 0; v < V; ++v) out[v] = int(arr[start + v]);
+}
+
+template <int V, bool GATHER_SRC, typename IdxPtr>
+inline void load_tile_indices(IdxPtr idx_arr, int start, thread int src[V], thread int dst[V]) {
+    if constexpr (GATHER_SRC) {
+        load_idx<V>(idx_arr, start, src);
+        #pragma unroll
+        for (int v = 0; v < V; ++v) dst[v] = start + v;
+    } else {
+        #pragma unroll
+        for (int v = 0; v < V; ++v) src[v] = start + v;
+        load_idx<V>(idx_arr, start, dst);
+    }
+}
+
+inline uint4 load_bf16x8(const device bfloat16_t* xp, bool aligned) {
+    if (aligned) return *reinterpret_cast<const device uint4*>(xp);
+    return uint4(
+        uint(as_type<ushort>(xp[0])) | (uint(as_type<ushort>(xp[1])) << 16),
+        uint(as_type<ushort>(xp[2])) | (uint(as_type<ushort>(xp[3])) << 16),
+        uint(as_type<ushort>(xp[4])) | (uint(as_type<ushort>(xp[5])) << 16),
+        uint(as_type<ushort>(xp[6])) | (uint(as_type<ushort>(xp[7])) << 16));
+}
+"""
+
+_VERIFY_EXPERTS_NV_HEADER = _VERIFY_EXPERTS_COMMON_HEADER + r"""
+constant constexpr float F8E4M3_MAX = 448.0f;
+constant constexpr float F4E2M1_MAX = 6.0f;
+constant constexpr float FP4_LUT[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+inline float decode_fp8_e4m3(uint8_t bits) {
+    uint16_t v = bits & 127;
+    uint16_t sign_bit = ((uint16_t)((bits >> 7) & 1)) << 15;
+    uint16_t u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
+    return float(as_type<half>(u) * 256.0h);
+}
+
+inline float add_exact(float a, float b) {
+    #pragma clang fp contract(off)
+    return a + b;
+}
+
+template <int V, int P, bool GATHER_SRC, typename IdxPtr>
+inline void nvfp4_tile(
+    const device bfloat16_t* x, const device uint32_t* w_base, const device uint8_t* s_base,
+    device bfloat16_t* out, IdxPtr idx_arr, int start, int row, uint lane, int K, int N, float fac
+) {
+    int src[V], dst[V];
+    load_tile_indices<V, GATHER_SRC>(idx_arr, start, src, dst);
+    const bool aligned_x = (reinterpret_cast<uintptr_t>(x) & 15u) == 0u;
+    const int w_stride = K >> 3, s_stride = K >> 4;
+    float sum[V][4];
+    #pragma unroll
+    for (int v = 0; v < V; ++v)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) sum[v][r] = 0.0f;
+    constexpr int PACKS = P / 8;
+    for (int block = 0; block < K; block += 32 * P) {
+        int col = block + int(lane) * P;
+        if (col >= K) break;
+        uint4 xv[V][PACKS];
+        #pragma unroll
+        for (int v = 0; v < V; ++v) {
+            const device bfloat16_t* xp = x + src[v] * K + col;
+            #pragma unroll
+            for (int pk = 0; pk < PACKS; ++pk) xv[v][pk] = load_bf16x8(xp + pk * 8, aligned_x);
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float s = decode_fp8_e4m3(s_base[r * s_stride + (col >> 4)]);
+            float d[P];
+            #pragma unroll
+            for (int pk = 0; pk < PACKS; ++pk) {
+                uint32_t w32 = w_base[r * w_stride + (col >> 3) + pk];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) d[pk * 8 + i] = FP4_LUT[(w32 >> (4 * i)) & 0xFu];
+            }
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int pk = 0; pk < PACKS; ++pk) {
+                    uint4 q = xv[v][pk];
+                    float x0 = float(as_type<bfloat16_t>(ushort(q.x & 0xFFFFu)));
+                    float x1 = float(as_type<bfloat16_t>(ushort(q.x >> 16)));
+                    float x2 = float(as_type<bfloat16_t>(ushort(q.y & 0xFFFFu)));
+                    float x3 = float(as_type<bfloat16_t>(ushort(q.y >> 16)));
+                    float x4 = float(as_type<bfloat16_t>(ushort(q.z & 0xFFFFu)));
+                    float x5 = float(as_type<bfloat16_t>(ushort(q.z >> 16)));
+                    float x6 = float(as_type<bfloat16_t>(ushort(q.w & 0xFFFFu)));
+                    float x7 = float(as_type<bfloat16_t>(ushort(q.w >> 16)));
+                    int b = pk * 8;
+                    dot += (x0 * d[b] + x1 * d[b + 1] + x2 * d[b + 2] + x3 * d[b + 3]);
+                    dot += (x4 * d[b + 4] + x5 * d[b + 5] + x6 * d[b + 6] + x7 * d[b + 7]);
+                }
+                sum[v][r] = add_exact(sum[v][r], dot * s);
+            }
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        device bfloat16_t* dp = out + dst[v] * N + row;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float res = simd_sum(sum[v][r]);
+            if (lane == 0) dp[r] = bfloat16_t(res * fac);
+        }
+    }
+}
+"""
+
+_VERIFY_EXPERTS_AF_HEADER = _VERIFY_EXPERTS_COMMON_HEADER + r"""
+constant constexpr int AFFINE_GS = 64;
+
+template <int P>
+inline float qdot8(const device uint8_t* w, const thread float* xt, float s, float b, float xsum) {
+    float acc = 0.0f;
+    for (int i = 0; i < P; ++i) acc += xt[i] * w[i];
+    return s * acc + xsum * b;
+}
+
+template <int V, int BITS, int P, bool GATHER_SRC, typename IdxPtr>
+inline void affine_tile(
+    const device bfloat16_t* x, const device uint32_t* w_base,
+    const device bfloat16_t* s_base, const device bfloat16_t* b_base,
+    device bfloat16_t* out, IdxPtr idx_arr, int start, int row, uint lane, int K, int N
+) {
+    int src[V], dst[V];
+    load_tile_indices<V, GATHER_SRC>(idx_arr, start, src, dst);
+    const int s_stride = K / AFFINE_GS;
+    float sum[V][4];
+    #pragma unroll
+    for (int v = 0; v < V; ++v)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) sum[v][r] = 0.0f;
+    constexpr int BS = 32 * P;
+    if constexpr (BITS == 4) {
+        const bool aligned_x = (reinterpret_cast<uintptr_t>(x) & 15u) == 0u;
+        const int w_stride = K >> 3;
+        constexpr int PACKS = P / 8;
+        for (int block = 0; block < K; block += BS) {
+            int col = block + int(lane) * P;
+            if (col >= K) break;
+            int gidx = col / AFFINE_GS, wcol = col >> 3;
+            uint4 xv[V][PACKS];
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const device bfloat16_t* xp = x + src[v] * K + col;
+                #pragma unroll
+                for (int pk = 0; pk < PACKS; ++pk) xv[v][pk] = load_bf16x8(xp + pk * 8, aligned_x);
+            }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float s = float(s_base[r * s_stride + gidx]);
+                float b = float(b_base[r * s_stride + gidx]);
+                uint32_t wpk[PACKS];
+                #pragma unroll
+                for (int pk = 0; pk < PACKS; ++pk) wpk[pk] = w_base[r * w_stride + wcol + pk];
+                #pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    float xsum = 0.0f, acc = 0.0f;
+                    #pragma unroll
+                    for (int pk = 0; pk < PACKS; ++pk) {
+                        uint32_t w32 = wpk[pk];
+                        uint16_t w0 = uint16_t(w32 & 0xFFFFu), w1 = uint16_t(w32 >> 16);
+                        uint4 q = xv[v][pk];
+                        float a0 = float(as_type<bfloat16_t>(ushort(q.x & 0xFFFFu)));
+                        float a1 = float(as_type<bfloat16_t>(ushort(q.x >> 16)));
+                        float a2 = float(as_type<bfloat16_t>(ushort(q.y & 0xFFFFu)));
+                        float a3 = float(as_type<bfloat16_t>(ushort(q.y >> 16)));
+                        xsum += a0 + a1 + a2 + a3;
+                        acc += (a0 * (w0 & 0x000fu) + (a1 / 16.0f) * (w0 & 0x00f0u)
+                              + (a2 / 256.0f) * (w0 & 0x0f00u) + (a3 / 4096.0f) * (w0 & 0xf000u));
+                        float b0 = float(as_type<bfloat16_t>(ushort(q.z & 0xFFFFu)));
+                        float b1 = float(as_type<bfloat16_t>(ushort(q.z >> 16)));
+                        float b2 = float(as_type<bfloat16_t>(ushort(q.w & 0xFFFFu)));
+                        float b3 = float(as_type<bfloat16_t>(ushort(q.w >> 16)));
+                        xsum += b0 + b1 + b2 + b3;
+                        acc += (b0 * (w1 & 0x000fu) + (b1 / 16.0f) * (w1 & 0x00f0u)
+                              + (b2 / 256.0f) * (w1 & 0x0f00u) + (b3 / 4096.0f) * (w1 & 0xf000u));
+                    }
+                    sum[v][r] += s * acc + xsum * b;
+                }
+            }
+        }
+    } else {
+        const device uint8_t* wb = reinterpret_cast<const device uint8_t*>(w_base);
+        for (int block = 0; block < K; block += BS) {
+            int col = block + int(lane) * P;
+            if (col >= K) break;
+            float xt[V][P], xsum[V];
+            #pragma unroll
+            for (int v = 0; v < V; ++v) {
+                const device bfloat16_t* xp = x + src[v] * K + col;
+                float xs = 0.0f;
+                for (int i = 0; i < P; ++i) { xs += xp[i]; xt[v][i] = xp[i]; }
+                xsum[v] = xs;
+            }
+            int gidx = col / AFFINE_GS;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                float s = float(s_base[r * s_stride + gidx]);
+                float b = float(b_base[r * s_stride + gidx]);
+                const device uint8_t* wr = wb + r * K + col;
+                #pragma unroll
+                for (int v = 0; v < V; ++v) sum[v][r] += qdot8<P>(wr, xt[v], s, b, xsum[v]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int v = 0; v < V; ++v) {
+        device bfloat16_t* dp = out + dst[v] * N + row;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float res = simd_sum(sum[v][r]);
+            if (lane == 0) dp[r] = bfloat16_t(res);
+        }
+    }
+}
+"""
+
+
+def _verify_experts_switch(call):
+    loop_cases = "\n".join(f"case {v}: {call.format(v = v, st = 'begin')} break;" for v in range(1, 5))
+    one_cases = "\n".join(f"case {v}: {call.format(v = v, st = 'start')} break;" for v in range(1, 5))
+    return (f"if constexpr (MULTI) {{\n    for (int begin = start; begin < end; begin += 4) {{\n"
+            f"        switch (min(4, end - begin)) {{\n{loop_cases}\n        }}\n    }}\n"
+            f"}} else {{\n    switch (end - start) {{\n{one_cases}\n    }}\n}}")
+
+
+def _verify_experts_body(dual, setup, per_run, tile_call):
+    if dual:
+        head = ("    const uint num_u = runs[runs_shape[0] - 1], grid_z = threadgroups_per_grid.z;\n"
+                "    const int K = x_shape[1], N = up_w_shape[1];\n"
+                "    const uint n_tiles = uint(N) >> 3, ty = threadgroup_position_in_grid.y;\n"
+                "    const bool is_gate = (ty >= n_tiles);\n"
+                "    const int row = int(is_gate ? (ty - n_tiles) : ty) * 8 + int(simdgroup_index_in_threadgroup) * 4;\n"
+                "    const uint lane = thread_index_in_simdgroup;\n"
+                "    device bfloat16_t* dst_buf = is_gate ? gate_out : up_out;\n")
+    else:
+        head = ("    const uint num_u = runs[runs_shape[0] - 1], grid_z = threadgroups_per_grid.z;\n"
+                "    const int K = x_shape[1], N = w_shape[1];\n"
+                "    const int row = int(threadgroup_position_in_grid.y) * 8 + int(simdgroup_index_in_threadgroup) * 4;\n"
+                "    const uint lane = thread_index_in_simdgroup;\n")
+    loop = ("    for (uint u_idx = threadgroup_position_in_grid.z; u_idx < num_u; u_idx += grid_z) {\n"
+            "        const uint desc = runs[u_idx];\n"
+            "        const int expert = int(desc & 0xFFFFu), start = int((desc >> 16) & 0xFFu);\n"
+            "        const int end = start + int((desc >> 24) & 0xFFu);\n")
+    return head + setup + loop + per_run + _verify_experts_switch(tile_call) + "\n}"
+
+
+@functools.cache
+def _verify_experts_kernels(mode):
+    try:
+        if not mx.metal.is_available():
+            return None
+        if mode == "nvfp4":
+            dual = mx.fast.metal_kernel(
+                name = "unsloth_verify_nvfp4_dual",
+                input_names = ["x", "up_w", "up_s", "up_g", "gate_w", "gate_s", "gate_g", "runs", "source"],
+                output_names = ["up_out", "gate_out"], header = _VERIFY_EXPERTS_NV_HEADER,
+                ensure_row_contiguous = False, compile_options = {"math_mode": "safe"},
+                source = _verify_experts_body(True, "", """
+        const device uint32_t* w_base = is_gate
+            ? (gate_w + size_t(expert) * gate_w_strides[0] + size_t(row) * (K >> 3))
+            : (up_w + size_t(expert) * up_w_strides[0] + size_t(row) * (K >> 3));
+        const device uint8_t* s_base = is_gate
+            ? (gate_s + size_t(expert) * gate_s_strides[0] + size_t(row) * (K >> 4))
+            : (up_s + size_t(expert) * up_s_strides[0] + size_t(row) * (K >> 4));
+        const float fac = is_gate
+            ? (GATE_SCALED ? (gate_g[expert * gate_g_strides[0]] / (F8E4M3_MAX * F4E2M1_MAX)) : 1.0f)
+            : (UP_SCALED ? (up_g[expert * up_g_strides[0]] / (F8E4M3_MAX * F4E2M1_MAX)) : 1.0f);
+""", "nvfp4_tile<{v}, P, true>(x, w_base, s_base, dst_buf, source, {st}, row, lane, K, N, fac);"))
+            down = mx.fast.metal_kernel(
+                name = "unsloth_verify_nvfp4_down",
+                input_names = ["x", "w", "s", "g", "runs", "perm"],
+                output_names = ["out"], header = _VERIFY_EXPERTS_NV_HEADER,
+                ensure_row_contiguous = False, compile_options = {"math_mode": "safe"},
+                source = _verify_experts_body(False, "", """
+        const device uint32_t* w_base = w + size_t(expert) * w_strides[0] + size_t(row) * (K >> 3);
+        const device uint8_t* s_base = s + size_t(expert) * s_strides[0] + size_t(row) * (K >> 4);
+        const float fac = HAS_SCALE ? (g[expert * g_strides[0]] / (F8E4M3_MAX * F4E2M1_MAX)) : 1.0f;
+""", "nvfp4_tile<{v}, P, false>(x, w_base, s_base, out, perm, {st}, row, lane, K, N, fac);"))
+            return dual, down
+        af_setup = "    const int ws = (K * BITS) >> 5, ss = K / AFFINE_GS;\n"
+        dual = mx.fast.metal_kernel(
+            name = "unsloth_verify_affine_dual",
+            input_names = ["x", "up_w", "up_s", "up_b", "gate_w", "gate_s", "gate_b", "runs", "source"],
+            output_names = ["up_out", "gate_out"], header = _VERIFY_EXPERTS_AF_HEADER,
+            ensure_row_contiguous = False,
+            source = _verify_experts_body(True, af_setup, """
+        const device uint32_t* w_base = is_gate
+            ? (gate_w + size_t(expert) * gate_w_strides[0] + size_t(row) * ws)
+            : (up_w + size_t(expert) * up_w_strides[0] + size_t(row) * ws);
+        const device bfloat16_t* s_base = is_gate
+            ? (gate_s + size_t(expert) * gate_s_strides[0] + size_t(row) * ss)
+            : (up_s + size_t(expert) * up_s_strides[0] + size_t(row) * ss);
+        const device bfloat16_t* b_base = is_gate
+            ? (gate_b + size_t(expert) * gate_b_strides[0] + size_t(row) * ss)
+            : (up_b + size_t(expert) * up_b_strides[0] + size_t(row) * ss);
+""", "affine_tile<{v}, BITS, P, true>(x, w_base, s_base, b_base, dst_buf, source, {st}, row, lane, K, N);"))
+        down = mx.fast.metal_kernel(
+            name = "unsloth_verify_affine_down",
+            input_names = ["x", "w", "s", "b", "runs", "perm"],
+            output_names = ["out"], header = _VERIFY_EXPERTS_AF_HEADER,
+            ensure_row_contiguous = False,
+            source = _verify_experts_body(False, af_setup, """
+        const device uint32_t* w_base = w + size_t(expert) * w_strides[0] + size_t(row) * ws;
+        const device bfloat16_t* s_base = s + size_t(expert) * s_strides[0] + size_t(row) * ss;
+        const device bfloat16_t* b_base = b + size_t(expert) * b_strides[0] + size_t(row) * ss;
+""", "affine_tile<{v}, BITS, P, false>(x, w_base, s_base, b_base, out, perm, {st}, row, lane, K, N);"))
+        return dual, down
+    except (AttributeError, TypeError):
+        return None
+
+
+# MLX binds arrays with < 8 elements into Metal's `constant` address space, specializing the compiled kernel.
+class _VerifyExpertsSpec(NamedTuple):
+    small_routes: bool
+    small_runs: bool
+    multi: bool
+
+
+_VERIFY_EXPERTS_VERDICTS = {}
+_VERIFY_EXPERTS_SCALES = {}
+_VERIFY_EXPERTS_LOCK = RLock()
+_VERIFY_EXPERTS_DUMMY_SCALE = None
+_VERIFY_EXPERTS_MIN_ROWS = 4
+_VERIFY_EXPERTS_MAX_GZ = 16
+_VERIFY_EXPERTS_TRACE = local()
+
+
+@mx.compile
+def _verify_experts_trace_probe(*arrs):
+    _VERIFY_EXPERTS_TRACE.seen = True
+    return arrs[0]
+
+
+def _verify_experts_traced(*arrs):
+    # First call compiles a new signature; a second call re-enters Python only while tracing.
+    _VERIFY_EXPERTS_TRACE.seen = False
+    _verify_experts_trace_probe(*arrs)
+    if not _VERIFY_EXPERTS_TRACE.seen:
+        return False
+    _VERIFY_EXPERTS_TRACE.seen = False
+    _verify_experts_trace_probe(*arrs)
+    return _VERIFY_EXPERTS_TRACE.seen
+
+
+def _verify_experts_inputs(mlp, x, grouping):
+    up, gate, down = mlp.up_proj, mlp.gate_proj, mlp.down_proj
+    arrs = [x, up.weight, up.scales, gate.weight, gate.scales, down.weight, down.scales, grouping[1], grouping[3], grouping[4]]
+    if up.mode == "affine":
+        arrs.extend((up.biases, gate.biases, down.biases))
+    else:
+        for proj in (up, gate, down):
+            gs = getattr(proj, "global_scale", None)
+            if gs is not None:
+                arrs.append(gs)
+    return arrs
+
+
+def _verify_rows_packed(arr):
+    if type(arr) is not mx.array or arr.ndim != 3:
+        return False
+    try:
+        view = memoryview(arr)
+    except (TypeError, ValueError, BufferError, RuntimeError):
+        return False
+    return (view.strides[-1] == view.itemsize and view.strides[-2] == view.shape[-1] * view.itemsize
+            and view.strides[0] >= 0 and view.strides[0] % view.itemsize == 0)
+
+
+def _verify_experts_nvfp4_proj(module, linear, experts, inputs, outputs):
+    return (type(linear) in (module.QuantizedSwitchLinear, module.ScaledQuantizedSwitchLinear)
+            and getattr(linear, "mode", None) == "nvfp4" and getattr(linear, "bits", None) == 4
+            and getattr(linear, "group_size", None) == 16 and inputs % 32 == 0 and outputs % 8 == 0
+            and module._supports_projection(linear, experts, inputs, outputs)
+            and _verify_rows_packed(linear.weight) and _verify_rows_packed(linear.scales))
+
+
+def _verify_experts_affine_proj(module, linear, experts, inputs, outputs):
+    if (type(linear) is not module.QuantizedSwitchLinear or getattr(linear, "mode", None) != "affine"
+            or getattr(linear, "bits", None) not in (4, 8) or getattr(linear, "group_size", None) != 64
+            or inputs % 64 != 0 or outputs % 8 != 0 or "bias" in linear or "pre_quant_scale" in linear):
+        return False
+    bits = linear.bits
+    scales, biases = getattr(linear, "scales", None), linear.get("biases")
+    return (scales is not None and biases is not None and linear.weight.dtype == mx.uint32
+            and scales.dtype == mx.bfloat16 and biases.dtype == mx.bfloat16
+            and linear.weight.shape == (experts, outputs, inputs * bits // 32)
+            and scales.shape == (experts, outputs, inputs // 64) and biases.shape == scales.shape
+            and _verify_rows_packed(linear.weight) and _verify_rows_packed(scales) and _verify_rows_packed(biases))
+
+
+_SOFTCAPPED_SWIGLU_CONTRACT = {"mlx_vlm.models.inkling2.language": {
+    "SoftcappedSwiGLU.__call__": "618eeb0fc2d944de", "_softcapped_swiglu": "1528604139261e66"}}
+
+
+def _verify_experts_activation_ok(activation):
+    cls = type(activation)
+    for path, spec in _SWIGLU_CONTRACT.items():
+        mod = _loaded_module(path)
+        base = getattr(mod, "SwiGLU", None) if mod is not None else None
+        if base is not None and isinstance(activation, base) and cls.__call__ is base.__call__:
+            return (getattr(activation, "limit", None) is None
+                    and "__call__" not in getattr(activation, "__dict__", ())
+                    and _resolved_bindings({path: spec}, report = False) is not None)
+    lang = _loaded_module("mlx_vlm.models.inkling2.language")
+    base = getattr(lang, "SoftcappedSwiGLU", None) if lang is not None else None
+    if base is None or cls is not base:
+        return False
+    return ("__call__" not in getattr(activation, "__dict__", ())
+            and _resolved_bindings(_SOFTCAPPED_SWIGLU_CONTRACT, report = False) is not None
+            and isinstance(getattr(activation, "gate_cap", None), (int, float, type(None)))
+            and isinstance(getattr(activation, "up_cap", None), (int, float, type(None))))
+
+
+def _verify_experts_key(module, mlp, hidden, intermediate, routes, rows):
+    up, gate, down = mlp.up_proj, mlp.gate_proj, mlp.down_proj
+    spec = _VerifyExpertsSpec(routes < 8, routes + 1 < 8, rows > 4)
+    if up.mode == "nvfp4":
+        scaled = module.ScaledQuantizedSwitchLinear
+        return ("nvfp4", 4, 16, type(mlp) is module.SwitchGLU,
+                isinstance(up, scaled), isinstance(gate, scaled), isinstance(down, scaled),
+                hidden, intermediate, spec)
+    return ("affine", up.bits, down.bits, 64, hidden, intermediate, spec)
+
+
+def _verify_experts_accepts(module, mlp, x, top_k):
+    if (_SCOPED_MOE_TRACE.get() or os.environ.get("UNSLOTH_MLX_FUSED_VERIFY_EXPERTS") == "0"
+            or not mx.metal.is_available() or mx.default_device() != mx.gpu
+            or type(x) is not mx.array or x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1
+            or not _VERIFY_EXPERTS_MIN_ROWS <= x.shape[1] <= 8 or not 1 <= top_k < 64 or x.shape[1] * top_k > 64 or mlp.training
+            or _switch_base(type(mlp), {module.SwitchGLU: None}) is not module.SwitchGLU
+            or not _verify_experts_activation_ok(mlp.activation)):
+        return False
+    hidden, intermediate = x.shape[-1], getattr(mlp.up_proj, "output_dims", None)
+    num_experts = getattr(mlp, "num_experts", 0)
+    if intermediate is None or not 1 <= num_experts <= 65535:
+        return False
+    up, gate, down = mlp.up_proj, mlp.gate_proj, mlp.down_proj
+    mode = getattr(up, "mode", None)
+    if mode != getattr(gate, "mode", None) or mode != getattr(down, "mode", None):
+        return False
+    if mode == "nvfp4":
+        ok = (_verify_experts_nvfp4_proj(module, up, num_experts, hidden, intermediate)
+              and _verify_experts_nvfp4_proj(module, gate, num_experts, hidden, intermediate)
+              and _verify_experts_nvfp4_proj(module, down, num_experts, intermediate, hidden))
+    elif mode == "affine":
+        ok = (getattr(up, "bits", None) == getattr(gate, "bits", None)
+              and _verify_experts_affine_proj(module, up, num_experts, hidden, intermediate)
+              and _verify_experts_affine_proj(module, gate, num_experts, hidden, intermediate)
+              and _verify_experts_affine_proj(module, down, num_experts, intermediate, hidden))
+    else:
+        return False
+    if not ok or _verify_experts_kernels(mode) is None:
+        return False
+    routes = x.shape[1] * top_k
+    return _VERIFY_EXPERTS_VERDICTS.get(_verify_experts_key(module, mlp, hidden, intermediate, routes, x.shape[1])) is not False
+
+
+def _drop_verify_scale(key, owner):
+    with _VERIFY_EXPERTS_LOCK:
+        entry = _VERIFY_EXPERTS_SCALES.get(key)
+        if entry is not None and entry[0] is owner:
+            _VERIFY_EXPERTS_SCALES.pop(key, None)
+
+
+def _verify_experts_scale(module, linear):
+    global _VERIFY_EXPERTS_DUMMY_SCALE
+    if not isinstance(linear, module.ScaledQuantizedSwitchLinear):
+        if _VERIFY_EXPERTS_DUMMY_SCALE is None:
+            _VERIFY_EXPERTS_DUMMY_SCALE = mx.zeros((64,), mx.float32)
+            mx.eval(_VERIFY_EXPERTS_DUMMY_SCALE)
+        return False, _VERIFY_EXPERTS_DUMMY_SCALE
+    key = id(linear)
+    scale_obj = getattr(linear, "global_scale", None)
+    scale_name = getattr(linear, "_scale_name", None)
+    num_experts = linear.num_experts
+    if scale_obj is not None:
+        try:
+            scale_sig = (scale_obj.dtype, scale_obj.shape, bytes(memoryview(scale_obj)))
+        except (TypeError, ValueError, BufferError, RuntimeError):
+            return None
+    else:
+        scale_sig = None
+    with _VERIFY_EXPERTS_LOCK:
+        cached = _VERIFY_EXPERTS_SCALES.get(key)
+    same_owner = cached is not None and cached[0]() is linear
+    if same_owner and cached[1] == scale_sig and cached[2] == scale_name and cached[3] == num_experts:
+        return True, cached[4]
+    factor = mx.contiguous(module._global_scale(linear))
+    mx.eval(factor)
+    with _VERIFY_EXPERTS_LOCK:
+        prev = _VERIFY_EXPERTS_SCALES.get(key)
+        same_owner = prev is not None and prev[0]() is linear
+        owner = prev[0] if same_owner else ref(linear)
+        _VERIFY_EXPERTS_SCALES[key] = (owner, scale_sig, scale_name, num_experts, factor)
+        if not same_owner:
+            finalize(linear, _drop_verify_scale, key, owner)
+    return True, factor
+
+
+def _run_verify_experts(module, mlp, x, indices, grouping):
+    _, source, _, order, runs = grouping
+    x2 = mx.contiguous(x.reshape(x.shape[1:]))
+    routes = int(source.size)
+    multi = x.shape[1] > 4
+    gz = min(routes, _VERIFY_EXPERTS_MAX_GZ)
+    up, gate, down = mlp.up_proj, mlp.gate_proj, mlp.down_proj
+    k_up, n_up = int(x2.shape[1]), int(up.output_dims)
+    k_dn, n_dn = int(down.input_dims), int(down.output_dims)
+    dual, down_k = _verify_experts_kernels(up.mode)
+    if up.mode == "nvfp4":
+        p_up = 16 if k_up % 512 == 0 else 8
+        p_dn = 16 if k_dn % 512 == 0 else 8
+        up_s, gate_s, down_s = (_verify_experts_scale(module, p) for p in (up, gate, down))
+        if up_s is None or gate_s is None or down_s is None:
+            return None
+        up_scaled, up_scale = up_s
+        gate_scaled, gate_scale = gate_s
+        down_scaled, down_scale = down_s
+        dual_in = [x2, up.weight, up.scales, up_scale, gate.weight, gate.scales, gate_scale, runs, source]
+        dual_tpl = [("P", p_up), ("UP_SCALED", up_scaled), ("GATE_SCALED", gate_scaled), ("MULTI", multi)]
+        dn_extra = [down.weight, down.scales, down_scale, runs, order]
+        dn_tpl = [("P", p_dn), ("HAS_SCALE", down_scaled), ("MULTI", multi)]
+    else:
+        b_up, b_dn = int(up.bits), int(down.bits)
+        pk_up, pk_dn = 32 // b_up, 32 // b_dn
+        p_up = 2 * pk_up if k_up % (64 * pk_up) == 0 else pk_up
+        p_dn = 2 * pk_dn if k_dn % (64 * pk_dn) == 0 else pk_dn
+        dual_in = [x2, up.weight, up.scales, up.biases, gate.weight, gate.scales, gate.biases, runs, source]
+        dual_tpl = [("BITS", b_up), ("P", p_up), ("MULTI", multi)]
+        dn_extra = [down.weight, down.scales, down.biases, runs, order]
+        dn_tpl = [("BITS", b_dn), ("P", p_dn), ("MULTI", multi)]
+    u, g = dual(
+        inputs = dual_in, template = dual_tpl, grid = (32, (n_up // 8) * 4, gz), threadgroup = (32, 2, 1),
+        output_shapes = [(routes, n_up), (routes, n_up)], output_dtypes = [mx.bfloat16, mx.bfloat16])
+    h = mlp.activation(u, g)
+    if type(h) is not mx.array or h.dtype != mx.bfloat16 or h.shape != (routes, k_dn):
+        return None
+    out = down_k(
+        inputs = [mx.contiguous(h), *dn_extra], template = dn_tpl, grid = (32, (n_dn // 8) * 2, gz),
+        threadgroup = (32, 2, 1), output_shapes = [(routes, n_dn)], output_dtypes = [mx.bfloat16])[0]
+    return out.reshape(*indices.shape, x2.shape[-1])
+
+
+def _verify_experts_probe_inputs(num_experts, rows, top_k, hidden):
+    pos = mx.arange(rows * hidden, dtype = mx.float32).reshape(1, rows, hidden)
+    x_probe = (mx.sin(pos * 1.37) * mx.where((pos.astype(mx.int32) % 7) == 0, 32.0, 0.375)
+               + mx.cos(pos * 0.29) * 0.125).astype(mx.bfloat16)
+    base_slots = ((0, 1, 2), (0, 1, 2), (0, 1, 3), (0, 4, 3), (0, 1, 2), (0, 1, 3), (0, 2, 4), (0, 1, 2))
+    table, nxt = [], 5
+    for t in range(rows):
+        row = [e for e in base_slots[t][:top_k] if e < num_experts]
+        seen = set(row)
+        for _ in range(top_k - len(row)):
+            while len(seen) < num_experts and nxt % num_experts in seen:
+                nxt += 1
+            e = nxt % num_experts
+            row.append(e)
+            seen.add(e)
+            nxt += 1
+        table.append(row)
+    idx_probe = mx.array([table], dtype = mx.uint32)
+    flat = idx_probe.reshape(-1)
+    order = mx.argsort(flat)
+    experts = flat[order]
+    mx.eval(x_probe, idx_probe, experts, order)
+    runs = _pack_route_runs(experts, flat.size)
+    grouping = (experts, order // top_k, mx.arange(flat.size, dtype = order.dtype), order, runs)
+    mx.eval(grouping)
+    return x_probe, idx_probe, grouping
+
+
+def _stock_grouped_accepts(module, mlp, x, top_k):
+    """Whether stock `grouped_expert_projections` accepts `mlp` and `x`."""
+    if (x.dtype != mx.bfloat16 or x.ndim != 3 or x.shape[0] != 1 or not 2 <= x.shape[1] <= 8 or top_k >= 64
+            or type(mlp) is not module.SwitchGLU or mlp.training):
+        return False
+    hidden, intermediate, supported = x.shape[-1], getattr(mlp.up_proj, "output_dims", None), module._supports_projection
+    return intermediate is not None and (supported(mlp.up_proj, mlp.num_experts, hidden, intermediate)
+                                         and supported(mlp.gate_proj, mlp.num_experts, hidden, intermediate)
+                                         and supported(mlp.down_proj, mlp.num_experts, intermediate, hidden))
+
+
+def _stock_grouped_projections(module, mlp, x, indices, grouping):
+    """Stock `grouped_expert_projections` on a precomputed route grouping."""
+    experts, source, identity, order = grouping[:4]
+    x = x.reshape(x.shape[1:])
+    up = module._project(x, mlp.up_proj, experts, source, identity)
+    gate = module._project(x, mlp.gate_proj, experts, source, identity)
+    down = module._project(mlp.activation(up, gate), mlp.down_proj, experts, identity, order)
+    return down.reshape(*indices.shape, x.shape[-1])
+
+
+def _verify_experts_stock(module, mlp, x, indices, grouping, nvfp4):
+    if nvfp4:
+        if type(mlp) is module.SwitchGLU:
+            return _stock_grouped_projections(module, mlp, x, indices, grouping)
+        return mlp.masked(x, indices.astype(mx.int32))
+    return mlp(x, indices)
+
+
+def _verify_experts_first_use(module, mlp, x, indices, grouping, key):
+    nvfp4 = key[0] == "nvfp4"
+    stock = _verify_experts_stock(module, mlp, x, indices, grouping, nvfp4)
+    x_probe, idx_probe, grp_probe = _verify_experts_probe_inputs(mlp.num_experts, x.shape[1], indices.shape[-1], x.shape[-1])
+    stock_probe = _verify_experts_stock(module, mlp, x_probe, idx_probe, grp_probe, nvfp4)
+    _staged_ready()
+    mx.eval(stock, stock_probe)
+    cand = cand_probe = None
+    try:
+        cand = _run_verify_experts(module, mlp, x, indices, grouping)
+        cand_probe = _run_verify_experts(module, mlp, x_probe, idx_probe, grp_probe)
+        if cand is not None and cand_probe is not None:
+            mx.eval(cand, cand_probe)
+    except RuntimeError as error:
+        if not str(error).startswith("[metal::Device]"):
+            raise
+        logger.warning("the fused verify experts kernel does not build (%s); the stock path stays in use", error)
+        cand = cand_probe = None
+    matches = (cand is not None and cand_probe is not None
+               and all(a.dtype == b.dtype and a.shape == b.shape
+                       and mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+                       for a, b in ((cand, stock), (cand_probe, stock_probe))))
+    verdict = _settled(matches)
+    with _VERIFY_EXPERTS_LOCK:
+        verdict = verdict and _VERIFY_EXPERTS_VERDICTS.get(key, True)
+        _VERIFY_EXPERTS_VERDICTS[key] = verdict
+    if cand is not None and not verdict:
+        logger.warning("the fused verify experts kernel does not reproduce the stock path for %s; "
+                       "the stock path stays in use", key[0])
+    return stock
+
+
+def _verify_experts_fused(module, mlp, x, indices, grouping):
+    if (len(grouping) != 5 or not _verify_experts_accepts(module, mlp, x, indices.shape[-1])
+            or _verify_experts_traced(*_verify_experts_inputs(mlp, x, grouping))):
+        return None
+    key = _verify_experts_key(module, mlp, x.shape[-1], mlp.up_proj.output_dims, int(grouping[1].size), x.shape[1])
+    verdict = _VERIFY_EXPERTS_VERDICTS.get(key)
+    if verdict is False:
+        return None
+    if verdict:
+        return _run_verify_experts(module, mlp, x, indices, grouping)
+    return _verify_experts_first_use(module, mlp, x, indices, grouping, key)
+
+
+_ROUTE_MODE_NATIVE = object()
+
+
+def _verify_route_modes(module, mlp, x, top_k, verify):
+    if verify:
+        if _verify_experts_accepts(module, mlp, x, top_k):
+            yield _ROUTE_GROUP_RUNS
+        if _stock_grouped_accepts(module, mlp, x, top_k):
+            yield _ROUTE_GROUP_STOCK
+    yield None
+
+
+def _verify_route_mode(module, mlp, x, weight, bias, top_k, route_scale, verify):
+    for mode in _verify_route_modes(module, mlp, x, top_k, verify):
+        if not _route_topk_rejected(x, weight, bias, top_k, route_scale, mode):
+            return mode
+    return _ROUTE_MODE_NATIVE
+
+
+def _grouped_projections(module, mlp, x, indices, grouping):
+    """Grouped verify expert projections on the routing launch's outputs, falling back to stock if declined."""
+    fused = _verify_experts_fused(module, mlp, x, indices, grouping)
+    if fused is not None:
+        return fused
+    if _stock_grouped_accepts(module, mlp, x, indices.shape[-1]):
+        return _stock_grouped_projections(module, mlp, x, indices, grouping)
+    return None
+
+
 def _inkling_route_call(native, base):
-    """`native` with its `_route(...)` call routed through `_route_topk`, or None. A module the open scope patched
-    takes it while on that class, in eval mode (`not self.training`), and while `base`'s own `__call__` entry is
-    `native` with its code and defaults; every other call runs what stock binds it to, with the caller's arguments."""
+    """`native` with its `_route(...)` and `_combine_routes(...)` calls routed through fused kernels, and its
+    `grouped_expert_projections(...)` call reading the expert order from the routing launch, or None.
+    A module the open scope patched takes it while on that class, in eval mode (`not self.training`), and while
+    `base`'s own `__call__` entry is `native` with its code and defaults; every other call runs what stock binds
+    it to, with the caller's arguments."""
     namespace = native.__globals__
     route = namespace.get("_route")
     codes = _moe_module_codes(native.__module__)
@@ -10305,10 +11233,30 @@ def _inkling_route_call(native, base):
     if len(sites) != 1:
         return None
     sites[0].func.id = "_unsloth_route"
+    combine = namespace.get("_combine_routes")
+    combine_code = getattr(combine, "__code__", None)
+    combine_ok = (bool(_resolved_bindings(_COMBINE_ROUTES_CONTRACT, report = False))
+                  and combine_code in codes.get("_combine_routes", ()))
+    if combine_ok:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_combine_routes":
+                node.func.id = "_unsloth_combine"
+    grouped_sites = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                     and node.func.id == "grouped_expert_projections"]
+    experts_module = _grouped_experts_module()
+    grouped = getattr(experts_module, "grouped_expert_projections", None)
+    grouped_code = getattr(grouped, "__code__", None)
+    grouped_ok = (len(grouped_sites) == 1 and "speculative_verify" in native.__code__.co_varnames[:native.__code__.co_argcount]
+                  and bool(_resolved_bindings(_GROUPED_EXPERTS_CONTRACT, report = False))
+                  and grouped_code in _moe_module_codes(experts_module.__name__).get("grouped_expert_projections", ()))
+    if grouped_ok:  # the route also learns which experts the grouped call will receive, and whether it is reached
+        grouped_sites[0].args.insert(0, ast.Name("grouped_expert_projections", ast.Load()))
+        grouped_sites[0].func.id = "_unsloth_grouped"
+        sites[0].args += ast.parse("_(self.switch_mlp, speculative_verify)").body[0].value.args
     tree.decorator_list, tree.returns = [], None
     for arg in tree.args.args:
         arg.annotation = None
-    factory = ast.parse("def _unsloth_factory(_unsloth_route):\n    pass").body[0]
+    factory = ast.parse("def _unsloth_factory(_unsloth_route, _unsloth_combine, _unsloth_grouped):\n    pass").body[0]
     factory.body = [tree, ast.Return(ast.Name(tree.name, ast.Load()))]
     built = {}
     exec(compile(ast.fix_missing_locations(ast.Module(body = [factory], type_ignores = [])),
@@ -10318,16 +11266,36 @@ def _inkling_route_call(native, base):
     route_code = route.__code__
     owners = _MOE_ROUTER_OWNERS.get
     entry = vars(base).get
+    pending = local()
 
-    def fused_route(x, weight, bias, top_k, route_scale):
+    def fused_route(x, weight, bias, top_k, route_scale, mlp = None, verify = False):
+        pending.routed = None
         current = namespace.get("_route")
         if current is route and route.__code__ is route_code:
-            routed = _route_topk(route, x, weight, bias, top_k, route_scale)
-            if routed is not None:
-                return routed
+            mode = _verify_route_mode(experts_module, mlp, x, weight, bias, top_k, route_scale, verify)
+            if mode is not _ROUTE_MODE_NATIVE:
+                routed = _route_topk(route, x, weight, bias, top_k, route_scale, mode)
+                if routed is not None:
+                    pending.routed = (routed, mlp) if len(routed) > 2 else None
+                    return routed[:2]
         return current(x, weight, bias, top_k, route_scale)
 
-    body = built["_unsloth_factory"](fused_route)
+    def fused_grouped(native_grouped, mlp, x, indices):
+        (routed, routed_mlp), pending.routed = getattr(pending, "routed", None) or (None, None), None
+        if (routed is not None and routed[0] is indices and routed_mlp is mlp and native_grouped is grouped
+                and grouped.__code__ is grouped_code):
+            return _grouped_projections(experts_module, mlp, x, indices, routed[2:])
+        return native_grouped(mlp, x, indices)
+
+    def fused_combine(out, weights):
+        current = namespace.get("_combine_routes")
+        if combine_ok and current is combine and combine.__code__ is combine_code:
+            combined = _combine_routes_fused(combine, out, weights)
+            if combined is not None:
+                return combined
+        return current(out, weights)
+
+    body = built["_unsloth_factory"](fused_route, fused_combine, fused_grouped)
     body.__defaults__ = defaults
 
     def __call__(self, /, *args, **kwargs):
