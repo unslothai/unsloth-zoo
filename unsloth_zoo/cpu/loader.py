@@ -1963,8 +1963,6 @@ class FastCPUModel:
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
-            from .ops import sum_embedding_gradients_in_float32
-            sum_embedding_gradients_in_float32()
             if getattr(model, "_unsloth_cpu_image_text", False):
                 _freeze_outside_text_model(model)
             FastCPUModel._prepare(model, use_gradient_checkpointing)
@@ -2026,6 +2024,10 @@ class FastCPUModel:
 
     @staticmethod
     def _prepare(model, use_gradient_checkpointing):
+        # For LoRA too: modules_to_save, bias = "all" and new tokens train such weights.
+        from .ops import sum_embedding_gradients_in_float32, sum_layer_norm_gradients_in_float32
+        sum_embedding_gradients_in_float32()
+        sum_layer_norm_gradients_in_float32()
         if use_gradient_checkpointing in (True, "unsloth") and not _non_reentrant_checkpointing_on(model):
             # unsloth" offloads activations to RAM on GPU; on CPU it is plain recomputation.
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
