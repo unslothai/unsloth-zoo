@@ -25,6 +25,7 @@ __all__ = [
 
 from typing import Union, Callable, Optional, List, Dict
 import contextlib as _contextlib
+import copy as _copy
 import functools as _functools
 import itertools as _itertools
 import json as _json
@@ -4223,7 +4224,46 @@ def _map_to_disk_kwargs(dataset):
         return {}
 
 
-_PACK_CACHE_FORMAT = 2
+_PACK_MAX_WORKERS = 8
+_PACK_MIN_ROWS_FOR_WORKERS = 40_000
+
+
+class _SameRowsWhenPacked(Dataset):
+    def map(self, function = None, *args, num_proc = None, batch_size = 1000, **kwargs):
+        from datasets import concatenate_datasets
+        from datasets.fingerprint import Hasher
+        dataset = _copy.copy(self)
+        dataset.__class__ = Dataset
+        # datasets reuses cached rows whatever worker count made them, so the fingerprint must change.
+        dataset._fingerprint = Hasher.hash((self._fingerprint, "packed alike for any num_proc"))
+        kwargs["batch_size"] = batch_size
+        # Packing fills within batches; whole 8-batch units let 1, 2, 4 or 8 workers split shared on the same batch edges.
+        shared = _PACK_MAX_WORKERS * (batch_size or 0)
+        shared = len(dataset) // shared * shared if shared > 0 else 0
+        dataset._unsloth_batches_aligned = True  # lets temporary_patches/datasets_same_rows.py pass this dataset's maps
+        if not dataset.cache_files or not shared or shared < min(_PACK_MIN_ROWS_FOR_WORKERS, 1_000 * batch_size):
+            return dataset.map(function, *args, **kwargs)
+        workers = min(num_proc or 1, _PACK_MAX_WORKERS)
+        workers = 1 << (workers.bit_length() - 1)
+        parts = [dataset.select(range(shared))]
+        if shared < len(dataset):
+            parts.append(dataset.select(range(shared, len(dataset))))
+        for part in parts:
+            part._unsloth_batches_aligned = True
+        parts[0] = parts[0].map(function, *args, num_proc = workers if workers > 1 else None, **kwargs)
+        parts[1:] = [part.map(function, *args, **kwargs) for part in parts[1:]]
+        return concatenate_datasets(parts)
+
+
+def same_rows_when_packed(dataset):
+    if type(dataset) is not Dataset:
+        return dataset
+    dataset = _copy.copy(dataset)
+    dataset.__class__ = _SameRowsWhenPacked
+    return dataset
+
+
+_PACK_CACHE_FORMAT = 3
 
 
 def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
@@ -4235,8 +4275,8 @@ def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
     table = dataset.data.table if hasattr(dataset.data, "table") else dataset.data
     digest = xxhash.xxh3_128()
     import datasets as _datasets, trl as _trl
-    # num_proc and batch_size set the map batch boundaries that packing fills within.
-    settings = {k: v for k, v in sorted((map_kwargs or {}).items()) if k in ("num_proc", "batch_size")}
+    # batch_size sets the boundaries packing fills within; num_proc never changes the rows (same_rows_when_packed).
+    settings = {k: v for k, v in (map_kwargs or {}).items() if k == "batch_size"}
     digest.update(_json.dumps([
         _PACK_CACHE_FORMAT, int(seq_length), str(strategy), settings, table.num_rows,
         [(f.name, str(f.type)) for f in table.schema],
@@ -4959,7 +4999,8 @@ def sft_prepare_dataset(
             raise ValueError("When packing is enabled, `max_seq_length` can't be `None`.")
 
         if use_desc: map_kwargs["desc"] = f"Unsloth: Packing {dataset_name} dataset"
-        from unsloth_zoo.dataset_utils import _pack_cache_lookup, _pack_cache_store
+        from unsloth_zoo.dataset_utils import _pack_cache_lookup, _pack_cache_store, same_rows_when_packed
+        dataset = same_rows_when_packed(dataset)
         _unsloth_packed, _unsloth_pack_key = _pack_cache_lookup(
             dataset.select_columns(used_column_names), max_seq_length,
             getattr(args, "packing_strategy", "bfd"), map_kwargs,

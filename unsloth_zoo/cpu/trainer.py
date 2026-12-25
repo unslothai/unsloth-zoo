@@ -18,6 +18,7 @@
 
 __all__ = ["install_cpu_training_defaults", "normalize_cpu_training_arguments", "cpu_packing_supported"]
 
+import contextlib
 import functools
 import json
 import math
@@ -1149,9 +1150,11 @@ def _patch_cpu_heap_reuse(trainer_cls):
 
     @functools.wraps(original)
     def train(self, *args, **kwargs):
+        from .kept_weights import kept_training_weights
         from .runtime import cpu_heap_reuse, trim_heap_when_freed
         _auto_preference_gradient_checkpointing(self)
-        with _checkpointing_by_batch(self), cpu_heap_reuse() as (engaged, _):
+        with _checkpointing_by_batch(self), cpu_heap_reuse() as (engaged, _), \
+                kept_training_weights(getattr(self, "model", None), self):
             try:
                 return original(self, *args, **kwargs)
             finally:
@@ -2671,6 +2674,26 @@ class _SingleBosPromptTokenizer:
         return self._tokenizer(text = text, **kwargs)
 
 
+@contextlib.contextmanager
+def _same_rows_for_any_num_proc():
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.dataset_utils import same_rows_when_packed
+    original = getattr(sft_trainer, "pack_dataset", None)
+    if original is None:
+        yield
+        return
+
+    @functools.wraps(original)
+    def pack_dataset(dataset, *args, **kwargs):
+        return original(same_rows_when_packed(dataset), *args, **kwargs)
+
+    sft_trainer.pack_dataset = pack_dataset
+    try:
+        yield
+    finally:
+        sft_trainer.pack_dataset = original
+
+
 def _prompt_tokenizer(dataset, tokenizer, formatting_func):
     from transformers import PreTrainedTokenizerBase
     columns = getattr(dataset, "column_names", None)
@@ -2824,7 +2847,8 @@ def _make_cpu_sft_trainer(base):
                                               trim_padding = self._trim_sft_padding)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
-            return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
+            with _same_rows_for_any_num_proc():
+                return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value (TRL's tokenize map, dataset_num_proc > 1) fails on torch config modules.
     SFTTrainer.__module__ = __name__

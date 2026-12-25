@@ -263,6 +263,8 @@ jobs:
             echo "unsloth install attempt $attempt failed, retrying in 15s"; sleep 15
           done
           pip install pytest==9.0.3 pyyaml==6.0.2
+          # Only vLLM brings msgspec; without it test_vllm_lora_request_identity skips.
+          pip install msgspec
           # gguf is not a dependency of the zoo, and unsloth goes in --no-deps, so
           # without this every test that reads a GGUF back skips at
           # `pytest.importorskip("gguf")`: 73 of them, the whole post conversion
@@ -524,6 +526,7 @@ jobs:
               tests/test_vllm_direct_lora_loading.py \
               tests/test_vllm_flashinfer_block_reversible.py \
               tests/test_vllm_flashinfer_survives_spawn.py \
+              tests/test_vllm_lora_request_identity.py \
               tests/test_vllm_weights_memory_usage.py \
               tests/test_sft_prepare_dataset_double_bos.py \
               tests/test_sft_prepare_dataset_prompt_completion_boundary.py \
@@ -969,6 +972,12 @@ jobs:
 
       - name: tests/test_mlx_resume_adapter_mismatch.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
+
+      - name: tests/test_mlx_lean_lora.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_lean_lora.py -v -rs
+
+      - name: tests/test_mlx_keep_layers.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_keep_layers.py -v -rs
 
       - name: tests/test_mlx_shape_guard.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs

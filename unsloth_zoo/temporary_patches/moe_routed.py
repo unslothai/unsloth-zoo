@@ -1505,13 +1505,18 @@ def _live_biases(experts, state):
     return out
 
 
-def _stash_lora(experts):
-    """(gate_up terms, down terms) from the ParamWrapper stash; False for other adapter setups."""
+def _stash_lora(experts, hidden_dim, gate_up_dim):
+    """(gate_up terms, down terms) from the ParamWrapper stash; False for other adapter setups. While generating they are
+    views of the stored factors: the kernels read any strides, and nothing is copied per token."""
     from .moe_utils import take_moe_lora_stash, _has_lora_adapters
     gu = take_moe_lora_stash(experts, "gate_up_proj")
     dn = take_moe_lora_stash(experts, "down_proj")
     if (gu is None and _has_lora_adapters(experts.gate_up_proj)) or (dn is None and _has_lora_adapters(experts.down_proj)):
         return False
+    if hasattr(gu, "in_place"):
+        gu = gu.in_place(hidden_dim, gate_up_dim) or gu
+    if hasattr(dn, "in_place"):
+        dn = dn.in_place(gate_up_dim // 2, hidden_dim) or dn
     for got in (gu, dn):
         # Anything but (first [E, in, r], second [E, r, out], scaling, ...) is not per-expert LoRA.
         if got is not None and (
@@ -1752,14 +1757,14 @@ def routed_moe_forward(experts, hidden_states, top_k_index, top_k_weights):
         views = _bf16_views(experts, hidden_dim)
         if views is None or not bf16_routes(views[4], top_k_index.shape[0], top_k_index.numel(), _graph_decode_step()):
             return None
-    lora = _stash_lora(experts)
-    if lora is False:
-        return None
-    gu_lora, dn_lora = lora
     if nf4:
         E, I2 = state["E"], state["gate_up"]["N"]
     else:
         E, I2 = views[0].shape[0], views[0].shape[2]
+    lora = _stash_lora(experts, hidden_dim, I2)
+    if lora is False:
+        return None
+    gu_lora, dn_lora = lora
     # Each term must index this module's experts: first [E, in, r], second [E, r, out].
     for got, n_in, n_out in ((gu_lora, hidden_dim, I2), (dn_lora, I2 // 2, hidden_dim)):
         if got is not None and (tuple(got[0].shape[:2]) != (E, n_in) or got[1].shape[0] != E or got[1].shape[2] != n_out):

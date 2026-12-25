@@ -695,6 +695,18 @@ def test_unsloth_compile_transformers_emits_parseable_cache(
         )
 
 
+def test_a_compile_leaves_the_names_of_the_compiler_module_alone(monkeypatch):
+    from unsloth_zoo.log import logger
+    trainer = importlib.import_module("transformers.trainer")
+    before = {name: value for name, value in vars(compiler).items() if name in vars(trainer) and not name.startswith("__")}
+    _compile_and_get_cache("llama", monkeypatch)
+    assert [name for name, value in before.items() if vars(compiler)[name] is not value] == []
+    assert compiler.logger is logger
+    loop = trainer.Trainer._inner_training_loop
+    assert loop.__name__ == "_fast_inner_training_loop" and "logger" in loop.__code__.co_names
+    assert loop.__globals__["logger"] is trainer.logger
+
+
 # Headline smoke test: gemma3 end-to-end on installed transformers.
 
 

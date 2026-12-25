@@ -16,6 +16,7 @@
 
 import copy
 import os
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -35,7 +36,8 @@ def _enabled():
 
 
 def _kind(module):
-    if "forward" in module.__dict__:  # an instance forward (a hook that wraps it) would be bypassed
+    # An instance forward (a hook that wraps it) would be bypassed; kept_weights' only answers from the same weight.
+    if "forward" in module.__dict__ and not hasattr(module.__dict__["forward"], "_unsloth_kept_weight"):
         return None
     if getattr(module, "_unsloth_gguf_packed_linear", False):
         packed = module._parameters.get("weight_packed", None)
@@ -71,10 +73,170 @@ def _key(module, kind):
 def _decode(module, kind, dtype):
     if kind == "gguf":
         return module.dequantize_weight(dtype)
-    from bitsandbytes.functional import dequantize_4bit
+    if kind == "head":
+        return module.weight.detach().to(dtype)
+    import bitsandbytes.functional as bnb_functional
+    # Unsloth's own bitsandbytes hands over a decode it keeps, so that the weight is not in RAM twice.
+    hand_over = getattr(bnb_functional, "dequantize_4bit_to_keep", None)
+    if hand_over is not None:
+        return hand_over(module.weight.data, module.weight.quant_state, dtype).reshape(module.weight.quant_state.shape)
     state = copy.copy(module.weight.quant_state)
     state.dtype = dtype
-    return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
+    return bnb_functional.dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
+
+
+# layer -> (key, library, pack, ref to the weight); a None pack means fp16 cannot hold the weight.
+_KEPT = weakref.WeakKeyDictionary()
+_KEPT_RAM_SHARE = 0.35  # below _RAM_SHARE: the rollout's unpacked float32 weights also sit in RAM at the peak
+_FBGEMM_MAX_ROWS = 256
+_FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error means values underflow
+
+
+_TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both share _KEPT_RAM_SHARE
+
+
+def _kept_room():
+    """Bytes this process may still keep between uses: _KEPT_RAM_SHARE of the RAM that is free without what it keeps."""
+    from .runtime import _local_world_size, available_ram
+    available = available_ram()
+    if available is None:
+        return 0
+    held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
+                                    for module, entry in _KEPT.items() if entry[2] is not None)
+    return _KEPT_RAM_SHARE * (available / _local_world_size() + held) - held
+
+
+def _kept_enabled():
+    return os.environ.get("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _keep(module, key, library, pack, weight):
+    _KEPT[module] = (key, library, pack, weakref.ref(weight))
+
+
+def _is_current(entry, module, kind):
+    """Checks the weight ref too: PEFT merge/unmerge makes a new weight, often at a freed address."""
+    return entry[3]() is _packed(module, kind) and entry[0] == _key(module, kind)
+
+
+def release_kept_packs(model):
+    return sum(_KEPT.pop(module, None) is not None for module in model.modules())
+
+
+def _fits_fp16(weight):
+    half = weight.half().float()
+    if not bool(torch.isfinite(half).all()):
+        return False
+    return bool(((half - weight).norm(dim = 1) <= _FP16_ROW_ERROR * weight.norm(dim = 1)).all())
+
+
+def _pack_library(dtype, model, rows):
+    if not _kept_enabled() or not model.training or rows is None or not 1 <= rows <= 64:
+        return None
+    from .runtime import cpu_bf16_supported
+    if cpu_bf16_supported():
+        from .onednn_decode import _available
+        return "onednn" if dtype == torch.bfloat16 and rows >= 2 and _available(torch.bfloat16) else None
+    from .fp16_decode import fp16_decode_available
+    return "fbgemm" if dtype == torch.float32 and fp16_decode_available() else None
+
+
+def _dense_head(model):
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if type(head) is not torch.nn.Linear or "forward" in head.__dict__:
+        return []
+    weight = head.weight
+    return [(head, "head")] if weight.dtype == torch.bfloat16 and weight.device.type == "cpu" and not weight.requires_grad \
+        and not weight.is_inference() else []
+
+
+def _kept_packs(found, library, rows):
+    missing = [(module, kind) for module, kind in found
+               if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
+    if missing:
+        if 2 * sum(module.in_features * module.out_features for module, _ in missing) > _kept_room():
+            return None
+        # inference_mode(False): the packs outlive a caller's inference_mode.
+        with torch.inference_mode(False), torch.no_grad():
+            (_build_onednn if library == "onednn" else _build_fbgemm)(missing, rows)
+    return {module: _KEPT[module] for module, _ in found}
+
+
+def _build_onednn(missing, rows):
+    from .onednn_decode import _pack
+    for module, kind in missing:
+        pack = _pack(_decode(module, kind, torch.bfloat16), torch.bfloat16, rows)
+        _keep(module, _key(module, kind), "onednn", pack, _packed(module, kind))
+
+
+def _build_fbgemm(missing, rows):
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from .fp16_decode import _fbgemm_engine, _quantized_engine
+    workers, waiting = max(1, torch.get_num_threads()), deque()
+
+    def finish():
+        module, key, source, result = waiting.popleft()
+        _keep(module, key, "fbgemm", result.result(), source)
+    with _quantized_engine(_fbgemm_engine()), ThreadPoolExecutor(workers) as pool:
+        for module, kind in missing:
+            weight, key, source = _decode(module, kind, torch.float32), _key(module, kind), _packed(module, kind)
+            if not _fits_fp16(weight):
+                _keep(module, key, "fbgemm", None, source)
+                continue
+            waiting.append((module, key, source, pool.submit(torch.ops.quantized.linear_prepack_fp16, weight, None)))
+            if len(waiting) > workers:
+                finish()
+        while waiting:
+            finish()
+
+
+class _rollout_packs:
+    """Looks up or builds the packs at the first call: only then is the autocast dtype known."""
+
+    def __init__(self, model, found, rows):
+        self.model, self.found, self.rows = model, found, rows
+        self.dtype, self.library, self.packs = None, None, {}
+
+    def get(self, module, dtype):
+        if self.dtype is None:
+            self.dtype = dtype
+            try:
+                self.library = _pack_library(dtype, self.model, self.rows)
+                if self.library is not None:
+                    found = self.found if self.library == "onednn" else [f for f in self.found if f[1] != "head"]
+                    self.packs = _kept_packs(found, self.library, self.rows) or {}
+            except Exception:
+                self.packs = {}
+        return self.packs.get(module) if dtype == self.dtype else None
+
+
+def _kept_forward(module, kind, own, dense, packs):
+    """Long fbgemm prompts go to ``own`` (the layer's forward), so no unpacked copy stays beside the pack."""
+    def wrapped(x, *args, **kwargs):
+        if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
+            return own(x, *args, **kwargs)
+        autocast = _autocast_dtype()
+        dtype = module.compute_dtype if kind == "bnb" else autocast or x.dtype
+        entry = packs.get(module, dtype) if autocast in (None, dtype) else None
+        rows = x.numel() // x.shape[-1]
+        if entry is None or entry[2] is None or not _is_current(entry, module, kind):
+            return dense(x)
+        if entry[1] == "fbgemm" and rows > _FBGEMM_MAX_ROWS:
+            return own(x)
+        flat = x.reshape(rows, x.shape[-1]).to(dtype).contiguous()
+        bias = None if module.bias is None else module.bias.to(dtype)
+        if entry[1] == "onednn":
+            from .onednn_decode import _multiply
+            y = _multiply(flat, entry[2], bias)
+        else:
+            y = torch.ops.quantized.linear_dynamic_fp16(flat, entry[2])
+            if bias is not None:
+                y += bias
+        ENGAGED[0] += 1
+        y = y.view(*x.shape[:-1], y.shape[-1])
+        return y.to(x.dtype) if kind == "bnb" else y
+    return wrapped
 
 
 def _autocast_dtype():
@@ -114,8 +276,8 @@ def _dense_forward(module, kind, forward, room):
 
 
 class dense_decode:
-    def __init__(self, model, new_tokens = None):
-        self.model, self.new_tokens = model, new_tokens
+    def __init__(self, model, new_tokens = None, rows = None):
+        self.model, self.new_tokens, self.rows = model, new_tokens, rows
         self.active = 0
         self._patched = []
 
@@ -139,15 +301,22 @@ class dense_decode:
             found, room = self._eligible()
         except Exception:
             found, room = [], [0]
-        for module, kind in found:
-            module.forward = _dense_forward(module, kind, module.forward, room)
-            self._patched.append(module)
+        head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
+        packs = _rollout_packs(self.model, found + head, self.rows)
+        for module, kind in found + head:
+            before = module.__dict__.get("forward")
+            unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
+            dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
+            module.forward = _kept_forward(module, kind, module.forward, dense, packs)
+            self._patched.append((module, before))
         self.active = len(self._patched)
         return self
 
     def __exit__(self, *exc):
-        for module in self._patched:
+        for module, before in self._patched:
             module.__dict__.pop("forward", None)
+            if before is not None:
+                module.forward = before
         if self._patched:
             from .runtime import _trim_if_idle
             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them

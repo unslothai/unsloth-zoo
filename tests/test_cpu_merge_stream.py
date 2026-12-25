@@ -433,7 +433,8 @@ def test_a_light_lora_survives_the_16bit_save(tmp_path, monkeypatch, stream, mod
 
 
 def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
-    """`grid`: float32 files whose merged weights the converter's cast to bfloat16 leaves alone."""
+    """`grid`: the converter's cast to bfloat16 leaves the merged weights alone, so they are written in it. A bias with a
+    LoRA is not rounded and stays float32, as the converter keeps 1-D tensors."""
     from safetensors.torch import load_file
     from unsloth_zoo.cpu import loader
 
@@ -443,8 +444,32 @@ def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
     plain, staged = (load_file(tmp_path / d / "model.safetensors") for d in ("16bit", "gguf"))
     assert set(plain) == set(staged)
     for name, tensor in staged.items():
-        assert tensor.dtype == torch.float32 and torch.equal(tensor.to(torch.bfloat16), plain[name]), name
-        assert torch.equal(tensor, plain[name].float()), name
+        assert tensor.dtype == torch.bfloat16 and torch.equal(tensor, plain[name]), name
+
+
+@pytest.mark.parametrize("base", ["bf16", "bf16 values in float32", "float32"])
+def test_16bit_staging_holds_the_values_of_a_float32_one(tmp_path, monkeypatch, base):
+    """The copying path writes everything in float32: the values must be the same, whatever the file's dtype."""
+    from safetensors.torch import load_file
+    from unsloth_zoo.cpu import loader
+
+    model = _lora_llama(torch.float32 if base == "float32" else torch.bfloat16, vocab = 512, hidden = 256)
+    model = model.float() if base != "bf16" else model  # a CPU without bf16 holds a 16-bit checkpoint like this
+    loader._save_merged(model, str(tmp_path / "small"), "merged_float32", grid = torch.bfloat16)
+    stream = loader._stream_merged_save
+    monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
+    loader._save_merged(model, str(tmp_path / "copy"), "merged_float32", grid = torch.bfloat16)
+    small, copy = (load_file(tmp_path / d / "model.safetensors") for d in ("small", "copy"))
+    assert set(small) == set(copy) and all(t.dtype == torch.float32 for t in copy.values())
+    assert all(torch.equal(small[name].float(), copy[name]) for name in copy)
+    lora = [n for n in small if n.endswith(("q_proj.weight", "v_proj.weight", "down_proj.weight"))]
+    assert lora and all(small[n].dtype == torch.bfloat16 for n in lora)
+    # A float32 model's other tensors are not on the grid: a 1-D one would lose bits in the GGUF.
+    others = [t.dtype for n, t in small.items() if n not in lora and not n.endswith("norm.weight")]  # norms are ones
+    assert others and set(others) == {torch.float32 if base == "float32" else torch.bfloat16}
+    monkeypatch.setattr(loader, "_stream_merged_save", stream)
+    loader._save_merged(model, str(tmp_path / "f16"), "merged_float32")
+    assert all(t.dtype == torch.float32 for t in load_file(tmp_path / "f16" / "model.safetensors").values())
 
 
 def _light_lora(kind):
@@ -527,3 +552,123 @@ def test_a_light_embedding_lora_survives_the_block_writer():
         saved = torch.frombuffer(bytearray(out.getvalue()), dtype = torch.bfloat16).view(base.shape).float()
         kept[rounded] = float(((saved - base) * delta).sum() / delta.square().sum())
     assert 0.9 < kept[torch.bfloat16] < 1.1 and kept[torch.float32] < 0.8, kept
+
+
+@pytest.fixture
+def hub(monkeypatch, tmp_path):
+    """transformers' upload, stopped before the Hub: the files of each push land in tmp_path / <n>."""
+    import shutil
+    from types import SimpleNamespace
+    from transformers.utils import hub as hf_hub
+    pushed = []
+
+    def upload(self, folder, repo_id, *args, **kwargs):
+        target = tmp_path / f"push{len(pushed)}"
+        shutil.copytree(folder, target)
+        pushed.append((target, repo_id, kwargs.get("revision")))
+        return SimpleNamespace(pr_revision = None, repo_url = SimpleNamespace(repo_id = repo_id))
+    created = []
+    create = lambda repo_id, **kwargs: created.append(repo_id) or SimpleNamespace(repo_id = repo_id)
+    monkeypatch.setattr(hf_hub.PushToHubMixin, "_upload_modified_files", upload)
+    if hasattr(hf_hub, "create_repo"):
+        monkeypatch.setattr(hf_hub, "create_repo", create)
+    if hasattr(hf_hub, "hf_api"):
+        monkeypatch.setattr(hf_hub, "hf_api", lambda *a, **k: SimpleNamespace(create_repo = create))
+    monkeypatch.setattr(hf_hub, "create_and_tag_model_card", lambda *a, **k: SimpleNamespace(save = lambda path: None))
+    monkeypatch.chdir(tmp_path)
+    pushed.append(created)
+    return pushed
+
+
+@pytest.mark.parametrize("dtype", [None, "float32"])
+@pytest.mark.parametrize("base", [torch.bfloat16, torch.float32])
+def test_a_merged_push_uploads_the_same_files_without_copying_the_model(hub, monkeypatch, tmp_path, base, dtype):
+    import copy
+    from unsloth_zoo.cpu import loader
+    model = _lora_llama(base)
+    method = "merged_float32" if dtype else "merged_16bit"
+    loader._merged_copy(model, method)[0].save_pretrained(tmp_path / "before")
+    weights = {k: v.clone() for k, v in model.state_dict().items()}
+    copies, deepcopy = [], copy.deepcopy
+    monkeypatch.setattr(copy, "deepcopy", lambda x, *a: (copies.append(x) if isinstance(x, torch.nn.Module) else None) or deepcopy(x, *a))
+    loader.push_to_hub_merged(model, "user/repo", revision = "branch", **({"dtype": dtype} if dtype else {}))
+    (folder, repo, revision), = hub[1:]
+    assert not copies and (repo, revision) == ("user/repo", "branch")
+    want = {f.name: f.read_bytes() for f in (tmp_path / "before").iterdir()}
+    assert {f.name: f.read_bytes() for f in folder.iterdir()} == want
+    assert "save_pretrained" not in vars(model.get_base_model())
+    assert all(torch.equal(v, weights[k]) for k, v in model.state_dict().items())
+
+
+def test_a_push_through_the_folder_the_model_was_loaded_from(tmp_path):
+    """transformers 4.x saves into ./<repo name> when it exists, even if the live model is mapped from its files."""
+    from safetensors import safe_open
+    from unsloth_zoo.cpu import loader, ops
+    folder = tmp_path / "repo"
+    model = _lora_llama(torch.bfloat16)
+    base = model.get_base_model()
+    base.config.save_pretrained(folder)
+    file = folder / "model-00001-of-00002.safetensors"
+    from safetensors.torch import save_file
+    table = base.get_input_embeddings()
+    table = getattr(table, "base_layer", table)
+    save_file({"table": table.weight.detach().clone()}, file)
+    with safe_open(file, "pt") as f:
+        table.weight.data = f.get_tensor("table")
+    ops._MAPPED_TABLES[table] = os.path.realpath(file)
+    want = table.weight.detach().clone()
+    file.chmod(0o600)
+    with loader._pushes_merged(model, "merged_16bit") as pushed:
+        pushed.save_pretrained(str(folder))
+    assert table not in ops._MAPPED_TABLES and torch.equal(table.weight, want)
+    assert sorted(f.name for f in folder.glob("*.safetensors*")) == ["model.safetensors"]
+    assert os.name == "nt" or (folder / "model.safetensors").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_model_that_cannot_stream_is_pushed_from_a_copy(hub, monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
+    model = _lora_llama(torch.bfloat16)
+    loader.save_pretrained_merged(model, str(tmp_path / "saved"))
+    loader.push_to_hub_merged(model, "user/repo")
+    assert (hub[1][0] / "model.safetensors").read_bytes() == (tmp_path / "saved" / "model.safetensors").read_bytes()
+
+
+def test_a_refused_merge_leaves_no_repo_on_the_hub(hub, monkeypatch):
+    from unsloth_zoo.cpu import loader
+
+    def refuse(*args, **kwargs):
+        raise NotImplementedError("4-bit")
+    monkeypatch.setattr(loader, "_stream_merged_save", refuse)
+    with pytest.raises(NotImplementedError):
+        loader.push_to_hub_merged(_lora_llama(), "user/repo")
+    assert hub == [[]]
+
+
+@pytest.mark.parametrize("export", ["save", "push", "push of a model with its own save", "gguf"])
+def test_every_merged_export_frees_the_rollout_packs_first(monkeypatch, tmp_path, export):
+    """They stay after train(), so that a second train() need not pack again, but not beside an export."""
+    from unsloth_zoo.cpu import dense_decode, fp16_decode, loader, onednn_decode
+    model = _lora_llama(torch.bfloat16)
+    base = model.get_base_model()
+    layer = base.model.layers[0].mlp.down_proj.get_base_layer()
+    kinds = dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS
+    for packs in kinds:
+        packs[layer] = (None, None, object())
+    loader.save_pretrained_merged(model, str(tmp_path / "lora"), save_method = "lora")
+    assert all(layer in packs for packs in kinds)
+
+    class Stop(Exception):
+        pass
+
+    def merge(*args, **kwargs):
+        raise Stop(*[layer in packs for packs in kinds])
+    monkeypatch.setattr(loader, "_stream_merged_save", merge)
+    monkeypatch.setattr(loader, "_merged_copy", merge)
+    if export == "push of a model with its own save":
+        base.save_pretrained = lambda *args, **kwargs: None
+    run = {"save": lambda: loader.save_pretrained_merged(model, str(tmp_path / "x")),
+           "gguf": lambda: loader.save_pretrained_gguf(model, str(tmp_path / "x"), quantization_method = "q4_k_m")}
+    with pytest.raises(Stop) as stop:
+        run.get(export, lambda: loader.push_to_hub_merged(model, "user/repo"))()
+    assert stop.value.args == (False, False, False)

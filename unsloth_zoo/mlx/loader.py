@@ -49,13 +49,8 @@ from functools import wraps
 from pathlib import Path
 
 from .compile import (
-    explain_compile_support,
-    get_compile_qualification,
-    get_compile_trait_report,
-    get_backend_compile_qualifications,
     install_mlx_compile_patches,
     normalize_mlx_patch_mode,
-    trace_compile_application,
 )
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
@@ -11386,23 +11381,6 @@ class FastMLXModel:
                 )
                 model._unsloth_quantization_policy = quantization_spec.to_metadata()
                 model._unsloth_quantized_source = "mlx_config"
-            model._unsloth_compile_trait_report = _run_with_vlm_config_view(
-                get_compile_trait_report, model,
-            )
-            model._unsloth_compile_qualification = _run_with_vlm_config_view(
-                get_compile_qualification, model,
-            )
-            model._unsloth_compile_backend_qualifications = (
-                _run_with_vlm_config_view(
-                    get_backend_compile_qualifications, model,
-                )
-            )
-            model._unsloth_compile_trace = _run_with_vlm_config_view(
-                trace_compile_application, model,
-            )
-            model._unsloth_compile_explain = _run_with_vlm_config_view(
-                explain_compile_support, model,
-            )
             _run_with_vlm_config_view(_patch_mixed_precision_set_dtype, model)
 
             public_target = processor

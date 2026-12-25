@@ -41,7 +41,7 @@ from .runtime import (
     available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
     patch_bnb_cpu_dequant_4bit,
 )
-from .dense_decode import dense_decode
+from .dense_decode import dense_decode, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
@@ -2364,8 +2364,7 @@ class FastCPUModel:
     @staticmethod
     def for_inference(model):
         model.eval()
-        release_fp16_decode(model)  # rollout packs: eval-mode generate decodes through the model's own weights
-        release_onednn_decode(model)
+        _release_rollout_packs(model)  # eval-mode generate decodes through the model's own weights
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
@@ -3672,7 +3671,7 @@ def _unpack_encoding_generate(generate):
             # Train-mode rollouts of float32 weights: cast each projection to bf16 once, not per decoded token.
             weight_cache = _rollout_bf16_weight_cache(self) if isinstance(self, torch.nn.Module) and self.training \
                 else contextlib.nullcontext()
-            with weight_cache, dense_decode(self, new_tokens):
+            with weight_cache, dense_decode(self, new_tokens, rows):
                 if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
                     # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
                     with set_stance("force_eager"):
@@ -4668,11 +4667,18 @@ def _weight_file_stats(save_directory):
     return stats
 
 
+def _holds_only(tensor, grid):
+    """Every value survives a cast to `grid`, like those of a 16-bit checkpoint that was loaded in float32."""
+    return tensor.dtype == grid or tensor.dtype == torch.float32 and all(
+        torch.equal(part.to(grid).float(), part) for part in tensor.detach().flatten().split(1 << 24))
+
+
 def _stream_merged_save(model, save_directory, save_method, max_shard_size = None, grid = None):
     """Writes the merged checkpoint shard by shard from the live model (peak RSS about the model plus one shard,
     instead of a full deepcopy). Same tensors, names, dtypes and config as merge_and_unload().save_pretrained().
     `grid`: 16-bit dtype a later step casts the weights to; merged ones are rounded to its values already here, so that
-    the cast keeps the LoRA. Returns False when the model needs the copying path."""
+    the cast keeps the LoRA, and tensors that hold only such values are written in it (half the size). Returns False when
+    the model needs the copying path."""
     # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
         if (save_method not in ("merged_16bit", "merged_float32")
@@ -4763,6 +4769,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         seen.add(storage)
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
+        on_grid = False
         if out in bias_updates:
             # PEFT scales the whole B(A(x)) output, bias included.
             delta, scale = bias_updates[out]
@@ -4778,14 +4785,17 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             rounded = dtype if dtype == torch.float32 and kept_fp32(out) else grid or target or dtype
             if tensor.ndim == 2 and rounded in (torch.bfloat16, torch.float16):
                 make = functools.partial(_merged_weight_16bit, lora[owner], rounded, out)
-                dtype = rounded
+                dtype, on_grid = rounded, rounded == grid
             else:
                 make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
-        elif stored:
+        elif stored and tensor.dtype != grid:
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
             make, dtype = (lambda t = tensor: t.detach()), tensor.dtype
-        if target is not None and dtype.is_floating_point and not (dtype == torch.float32 and kept_fp32(out)):
+            on_grid = grid is not None and _holds_only(tensor, grid)
+            dtype = grid if on_grid else dtype
+        if target is not None and not on_grid and dtype.is_floating_point and \
+                not (dtype == torch.float32 and kept_fp32(out)):
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
     entries = fuse_per_expert_entries(entries)
@@ -4847,12 +4857,22 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     return True
 
 
+def _release_rollout_packs(model):
+    """GRPO keeps every weight packed between rollouts, also after train(): up to the size of the 16-bit model."""
+    release_fp16_decode(model)
+    release_onednn_decode(model)
+    if isinstance(model, torch.nn.Module):
+        release_kept_packs(model)
+
+
 def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     """Streamed merge when the model allows it, else the full merged copy. `grid`: see _stream_merged_save."""
     if save_method not in ("lora", "merged_16bit", "merged_float32"):
         # An unknown name would fall through every dtype branch and silently save the model's native dtype.
         raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
     release_mapped_tables(save_directory)
+    if save_method != "lora":
+        _release_rollout_packs(model)  # they would sit beside the export; the next rollout packs again
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
@@ -4978,16 +4998,50 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
         )
 
 
+@contextlib.contextmanager
+def _pushes_merged(model, save_method):
+    """The model whose push_to_hub uploads the merged weights. They are streamed to disk first, before anything exists
+    on the Hub, and its save_pretrained moves them into the upload folder: no merged copy of the model in RAM."""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    if save_method == "lora" or not isinstance(base, torch.nn.Module) or "save_pretrained" in vars(base):
+        if save_method != "lora":
+            _release_rollout_packs(model)
+        yield _merged_copy(model, save_method)[0]
+        return
+    with tempfile.TemporaryDirectory() as merged:
+        _save_merged(model, merged, save_method)
+
+        def save_pretrained(directory, **kwargs):
+            os.makedirs(directory, exist_ok = True)
+            # transformers 4.x uploads from ./<repo name> when that folder exists: the live model may be mapped from it.
+            release_mapped_tables(directory)
+            names = os.listdir(merged)
+            earlier = [os.path.join(directory, name) for name in _weight_file_stats(directory)]
+            for name in names:
+                source, final = os.path.join(merged, name), os.path.join(directory, name)
+                temporary = final + ".unsloth-tmp"
+                keep_mode(source, final, like = earlier)
+                precreate_private_temp(temporary, next((p for p in (final, *earlier) if os.path.isfile(p)), final))
+                shutil.move(source, temporary)
+                os.replace(temporary, final)
+            _remove_stale_weights(directory, [name for name in names if name.endswith(".safetensors")])
+        vars(base)["save_pretrained"] = save_pretrained
+        try:
+            yield base
+        finally:
+            vars(base).pop("save_pretrained", None)
+
+
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
     if not kwargs.pop("is_main_process", True):
         return
     _refuse_public_repo_for_private_push(repo_id, token, private)
-    model, _ = _merged_copy(self, save_method)
     # Branch / PR / message options shared by model and tokenizer push_to_hub on transformers 4.57 and 5.x.
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
-    info = model.push_to_hub(repo_id, token = token, private = private, **hub)
+    with _pushes_merged(self, save_method) as model:
+        info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
     processor_files = _kept_processor_files(self)
     if processor_files:

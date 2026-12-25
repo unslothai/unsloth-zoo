@@ -54,7 +54,8 @@ def test_the_small_charge_is_only_for_a_load_that_needed_it(batch):
     assert estimate_training_reserve_bytes(GEMMA3_4B, 2048, batch, **WIDE) == full
 
 
-def test_logits_are_charged_at_the_chunk_the_fused_loss_builds():
+def test_logits_are_charged_at_the_chunk_the_fused_loss_builds(monkeypatch):
+    monkeypatch.setattr(fused_linear, "_budget_bytes", lambda device: 2 * GiB)
     rows = fused_linear.fused_linear_rows(2048, 2560, 262208)
     assert rows <= 512
     got = estimate_training_reserve_bytes(GEMMA3_4B, 2048, **BARE)

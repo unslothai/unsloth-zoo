@@ -482,6 +482,10 @@ def pytest_runtest_setup(item):
         for n in _GUARDED_MODULES + _GUARDED_BARE_MODULES
     })
     setattr(item, _CHECKPOINT_SNAPSHOT_KEY, _checkpoint_snapshot())
+    # get_peft_model numbers its calls to pick the default LoRA init, so a test's weights depended on the tests before it.
+    seeds = _sys.modules.get("unsloth_zoo.lora_init_seed")
+    if hasattr(seeds, "reset_default_lora_seed_counter"):
+        seeds.reset_default_lora_seed_counter()
 
 
 # patch_unsloth_*_gradient_checkpointing swap process-wide; each test restores its checkpoint.

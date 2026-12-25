@@ -19,6 +19,9 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
+import os
+from pathlib import Path
 
 import pytest
 
@@ -837,3 +840,41 @@ def test_an_empty_xet_log_directory_is_not_read_as_permission_to_go_fast():
     # A logged 429 may fetch less hard, but a quiet log never fetches HARDER than one.
     assert (int(throttled["HF_XET_CLIENT_AC_MAX_DOWNLOAD_CONCURRENCY"])
             <= int(quiet["HF_XET_CLIENT_AC_MAX_DOWNLOAD_CONCURRENCY"]))
+
+
+@pytest.mark.skipif(os.name != "posix", reason = "Linux mount paths")
+@pytest.mark.parametrize("base, member, group, own", [
+    ("/tenant", "/tenant/job", "job", "job"),
+    ("/../..", "/", "system.slice/docker-1.scope", "system.slice/docker-1.scope"),  # docker run -v /sys/fs/cgroup:/sys/fs/cgroup
+    ("/../..", "/init.scope", "system.slice/docker-1.scope", "system.slice/docker-1.scope/init.scope"),
+])
+def test_limits_when_the_mount_does_not_start_at_the_cgroup_root(monkeypatch, tmp_path, base, member, group, own):
+    from unsloth_zoo.cpu import runtime
+
+    root = Path(os.path.realpath(tmp_path)) / "cg"
+    (root / own).mkdir(parents = True)
+    (root / own / "cgroup.procs").write_text(f"0\n{os.getpid()}\n")
+    for name, text in (("memory.max", 8 * GB), ("memory.current", 2 * GB), ("cpu.max", "200000 100000")):
+        (root / group / name).write_text(f"{text}\n")
+    (tmp_path / "mountinfo").write_text(f"36 30 0:30 {base} {root} rw - cgroup2 cgroup2 rw\n")
+    (tmp_path / "cgroup").write_text(f"0::{member}\n")
+    monkeypatch.setattr(tuning, "PROC_SELF_MOUNTINFO", str(tmp_path / "mountinfo"), raising = False)
+    monkeypatch.setattr(tuning, "_proc_self_cgroup", lambda: [f"0::{member}"])
+    monkeypatch.setattr(tuning, "CGROUP_ROOT", root)
+    monkeypatch.setattr(runtime, "_CGROUP_ROOT", str(root))
+    monkeypatch.setattr(runtime, "_PROC_SELF_CGROUP", str(tmp_path / "cgroup"))
+    assert (tuning.cgroup_memory_limit(), tuning.cgroup_cpu_limit()) == (8 * GB, 2.0)
+    assert runtime._cgroup_cpu_limit(str(tmp_path / "cgroup"), str(root)) == 2
+    assert runtime._cgroup_memory_headroom() == 6 * GB
+
+
+@pytest.mark.parametrize("quota, threads", [(2.5, 3), (0.5, 1), (100.0, 64), (None, 64)])
+def test_kernel_compile_threads_follow_the_cgroup_quota(monkeypatch, quota, threads):
+    pytest.importorskip("triton")
+    path = Path(__file__).parents[1] / "unsloth_zoo/_vendored/fla/ops/utils/cache.py"
+    spec = importlib.util.spec_from_file_location("fla_cache_under_test", path)
+    cache = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cache)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: range(64), raising = False)
+    monkeypatch.setattr(tuning, "cgroup_cpu_limit", lambda: quota)
+    assert cache._cpu_budget() == threads

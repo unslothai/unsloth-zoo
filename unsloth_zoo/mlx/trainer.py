@@ -597,7 +597,9 @@ from .utils import (
     load_trainer_state,
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
+    _get_transformer_layers,
     apply_gradient_checkpointing,
+    checkpointed_layers,
     gradient_checkpointing_applied,
     remove_gradient_checkpointing,
     install_padding_free,
@@ -624,6 +626,10 @@ from .utils import (
     _distributed_rank_size,
     _distributed_global_batch_size,
     _rank_slice_distributed_batch,
+)
+from ._keep_layers import (
+    KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
+    trained_bytes,
 )
 from .preference import (
     FinitePreferenceBatchPlan,
@@ -937,6 +943,13 @@ def _donate_optimizer_state(optimizer):
     return optimizer
 
 
+def _attention_heads(model):
+    config = getattr(model, "_config", None)
+    config = config if isinstance(config, dict) else {}
+    heads = (config.get("text_config") or config).get("num_attention_heads")
+    return heads if isinstance(heads, int) else None
+
+
 def _layer_path_prefix(model):
     """Parameter-name prefix of the transformer layers, e.g. ``model.layers.``."""
     layers = _get_transformer_layers(model)
@@ -1163,6 +1176,9 @@ def _resolve_mlx_grad_clipping(args):
 
     # MLX default: cheap proportional clipping without global norm memory cost.
     return 0.0, 0.0, 1.0, "leaf_norm"
+
+
+_CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image steps took 4% longer on an M1
 
 
 class _Float16LossScaler:
@@ -1606,7 +1622,7 @@ class MLXTrainingConfig:
     dataset_order: str = "default"  # "default", "sequential", or "torch_randperm"
     preserve_dataset_order: bool = False  # Match Unsloth CUDA SequentialSampler order
     memory_limit_gb: float | None = None  # None = auto Metal guard (~85% of recommended working set); <= 0 disables
-    cache_limit_gb: float | None = None  # Optional MLX Metal cache cap in GB; <= 0 disables override
+    cache_limit_gb: float | None = None  # Freed Metal buffers to keep; None = what a step needs, at least 20% of RAM; <= 0 = MLX's own
     wired_limit_gb: float | None = None  # None = min(recommended working set, memory limit); <= 0 disables
     disable_memory_limits: bool = False
     cast_norm_output_to_input_dtype: bool = True  # fp32 norm storage/math, bf16/fp16 downstream activations
@@ -1938,7 +1954,8 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # ScaleRL options; None reads CUDA Unsloth's UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE / UNSLOTH_GRPO_LOSS_AGGREGATION.
     zero_variance_exclude: bool | None = field(default=None, kw_only=True)
     loss_aggregation: str | None = field(default=None, kw_only=True)
-    # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
+    # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER; unset, on
+    # for the text models it fits.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
 
@@ -4902,6 +4919,7 @@ class MLXTrainer:
           - args.wired_limit_gb  <= 0        ─► skip wired_limit only
           - args.cache_limit_gb  <= 0        ─► skip cache_limit only
         """
+        self._cache_floor = None
         if not mx.metal.is_available():
             return {}
 
@@ -4938,6 +4956,8 @@ class MLXTrainer:
             prev = mx.set_cache_limit(int(cache_limit_gb * 1e9))
             self._prior_metal_limits["cache"] = prev
             configured["cache_limit_gb"] = float(cache_limit_gb)
+        elif cache_limit_gb is None:
+            self._cache_floor = int(_CACHE_SHARE * (info.get("memory_size") or 0))
 
         wired_limit_gb = getattr(args, "wired_limit_gb", None)
         if wired_limit_gb is None:
@@ -4959,6 +4979,19 @@ class MLXTrainer:
 
         configured["recommended_working_set_gb"] = float(recommended_gb)
         return configured
+
+    def _limit_buffer_cache(self):
+        """Keep no more freed buffers than one step uses. MLX keeps up to its memory limit, which batches of many
+        lengths fill within a few steps, and macOS then compresses memory the run or other apps still need."""
+        if not getattr(self, "_cache_floor", None):
+            return
+        limit = max(self._cache_floor, mx.get_peak_memory() - mx.get_active_memory())
+        if limit > self._cache_limit:
+            before = mx.set_cache_limit(limit)
+            prior = self._prior_metal_limits.setdefault("cache", before)
+            if prior < limit:  # a lower limit someone set stays
+                mx.set_cache_limit(prior)
+            self._cache_limit = limit
 
     def _restore_memory_limits(self):
         prior = getattr(self, "_prior_metal_limits", None)
@@ -5242,6 +5275,7 @@ class MLXTrainer:
         # _distributed_should_stop(). Local assignment only, no DDP collective.
         if self._stop_request_generation() < getattr(self, "_run_generation", 0):
             self.stop_requested = False
+        self._cache_limit = 0
         # Then release the previous run's iterator/prefetch producer. Ordered
         # after the stop clear because that clear is a local assignment that
         # cannot fail, while this can block or propagate an interrupt; running it
@@ -6856,9 +6890,25 @@ class MLXTrainer:
             toks_f = mx.stop_gradient(toks_f)
             return lvalue, toks, stats, (grad, toks_f)
 
-        # Unified step for VLM (dict batch) and text (tuple batch) training.
-        def step_fn(batch_data, prev_state, do_update):
-            lvalue, toks, stats, grad = _scored(batch_data)
+        _layers = _get_transformer_layers(model) or ()
+        _num_layers = len(_layers)
+        _keep_layers = None
+        if _num_layers and distributed_world_size <= 1 and gradient_checkpointing_applied(model):
+            _limit_gb = getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)
+            # Full logits, fp32 layers and compiled losses are measured, not estimated.
+            _estimable = use_cce and _compiled_loss_fn is None and not computes_in_fp32(_layers[0])
+            _keep_layers = KeepLayers(
+                _num_layers, keep_layers_setting(), memory_budget(1e9 * _limit_gb), _attention_heads(model),
+                layer_sizes(getattr(model, "_config", None)) if _estimable else None, trained_bytes(model),
+            )
+            if _keep_layers.fixed == 0:
+                _keep_layers = None
+        self._keep_layers = _keep_layers
+
+        # `kept` is a constant of the compiled step, so each count compiles its own.
+        def step_fn(batch_data, prev_state, do_update, kept=0):
+            with checkpointed_layers(_num_layers - kept):
+                lvalue, toks, stats, grad = _scored(batch_data)
 
             if _direct_single_step_update:
                 grad_norm = _apply_update_direct(grad, toks.astype(mx.float32))
@@ -8785,9 +8835,18 @@ class MLXTrainer:
                 if _use_compile and not _ddp_compile_local_grad:
                     rng_state_before = _mlx_rng_key()
                     compile_state_before = _compile_state_snapshot(state)
+                _kept = ()
+                if _keep_layers is not None:
+                    _keep_shape = batch_shape(batch_data)
+                    _kept = (_keep_layers.choose(_keep_shape, total_steps * grad_accum - it),)
+                    if _kept[0] and not _keep_layers.announced:
+                        _keep_layers.announced = True
+                        _main_print(f"Unsloth: gradient checkpointing keeps {_kept[0]} of {_num_layers} layers' "
+                                    "activations in free memory, for faster steps; other batch sizes keep their own "
+                                    "number. UNSLOTH_GC_KEEP_LAYERS=0 always recomputes them.")
                 try:
                     lvalue, toks, stats, grad_accum_state, grad_norm = _step_fn_for_batch(
-                        batch_data, grad_accum_state, do_update,
+                        batch_data, grad_accum_state, do_update, *_kept,
                     )
                 except (ValueError, RuntimeError, TypeError) as e:
                     _is_compile_failure = (
@@ -8819,7 +8878,7 @@ class MLXTrainer:
                             *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
-                            batch_data, grad_accum_state, do_update,
+                            batch_data, grad_accum_state, do_update, *_kept,
                         )
                     else:
                         raise
@@ -8901,6 +8960,9 @@ class MLXTrainer:
                     _layer_prefix,
                 )
             mx.eval(*eval_targets)
+            if _keep_layers is not None and _grpo_skip is None:
+                _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
+            self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)
             global_toks = self._distributed_all_sum(supervised_toks, stream=mx.cpu)
