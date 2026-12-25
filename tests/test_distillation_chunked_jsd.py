@@ -605,3 +605,25 @@ def test_fp16_student_large_divisor_keeps_gradient():
         torch.tensor(float(2 ** 25)), 1.0, 0.0, 1.0, 0.0, 0.5, 1.0, torch.tensor(65536.0),
     )
     assert loss.item() > 0.0 and torch.count_nonzero(grads[0]) > 0
+
+
+@pytest.mark.parametrize("beta", BETAS)
+def test_chunked_masked_bias_matches_removing_columns(beta):
+    sh, th, swt, twt, mask, sb, tb = _make(bias = True)
+    sb[::3] = tb[::3] = -torch.inf
+    sb.requires_grad_()
+    keep = torch.isfinite(sb)
+    loss, entropy, _ = rr.distillation_chunked_jsd(
+        sh, th, swt, twt, mask, beta = beta, chunk_size = 3, temperature = 0.7,
+        student_lm_head_bias = sb, teacher_lm_head_bias = tb,
+    )
+    # A vocabulary column masked by both heads carries no probability mass.
+    ref, ref_entropy, _ = _dense_reference(
+        sh, th, swt[keep], twt[keep], mask, beta = beta, temperature = 0.7,
+        student_lm_head_bias = sb[keep], teacher_lm_head_bias = tb[keep],
+    )
+    torch.testing.assert_close(loss, ref)
+    torch.testing.assert_close(entropy, ref_entropy)
+    params = (sh, swt, sb)
+    for got, want in zip(torch.autograd.grad(loss, params), torch.autograd.grad(ref, params)):
+        torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-6)
