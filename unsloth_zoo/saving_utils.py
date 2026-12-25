@@ -6746,6 +6746,9 @@ def merge_and_overwrite_lora(
             )
         model_name = final_model_name
 
+        # Per repo: an mxfp4 save can move on to a second one.
+        _hub_files = _hub_index_path = None
+
         # Handle case for local model where config._name_or_path is a local os path
         # https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
@@ -6848,6 +6851,11 @@ def merge_and_overwrite_lora(
                     action = f"listing the shards of `{model_name}`",
                 ) from e
 
+            # What the pinned commit holds, so no request asks for a file it lacks. None when the listing
+            # could be of another commit than the files.
+            if _hub_revision is not None:
+                _hub_files = {os.path.split(x["name"])[-1] for x in file_list}
+
             # Process HF file listing. Same soft filter as the local branch above:
             # drop consolidated.safetensors only when proper shards coexist.
             _hf_entries = [x for x in file_list if x["name"].endswith(".safetensors")]
@@ -6881,15 +6889,18 @@ def merge_and_overwrite_lora(
             # the index references only the real set; merging into a stale shard whose shapes
             # differ raises "Bad in-place call". Filter only when extra shards exist.
             try:
-                from huggingface_hub import hf_hub_download as _hf_hub_download
-                _idx_path = _hf_hub_download(
-                    repo_id  = model_name,
-                    filename = "model.safetensors.index.json",
-                    token    = token,
-                    revision = _hub_revision,
-                )
-                with open(_idx_path, "r", encoding = "utf-8") as f:
-                    _weight_map = json.load(f).get("weight_map", {})
+                _weight_map = {}
+                if _hub_files is None or "model.safetensors.index.json" in _hub_files:
+                    from huggingface_hub import hf_hub_download as _hf_hub_download
+                    _idx_path = _hf_hub_download(
+                        repo_id  = model_name,
+                        filename = "model.safetensors.index.json",
+                        token    = token,
+                        revision = _hub_revision,
+                    )
+                    if _hub_files is not None: _hub_index_path = _idx_path
+                    with open(_idx_path, "r", encoding = "utf-8") as f:
+                        _weight_map = json.load(f).get("weight_map", {})
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
                 if _indexed and not set(safetensors_list).issubset(_indexed):
                     _kept = [s for s in safetensors_list if s in _indexed]
@@ -7210,6 +7221,7 @@ def merge_and_overwrite_lora(
     _hf_cache_dir = _get_hf_cache_dir()
     copied_all_from_cache = False
     copied_tokenizer_model_from_cache = False
+    _base_has_tokenizer_model = _hub_files is None or "tokenizer.model" in _hub_files
     is_hf_sharded = is_hf_sharded_safetensors(safetensors_list)
     # A lone nested shard needs its index carried too: the two conditions beside this one
     # cover what a loader finds unaided (several shards, or HF `model-0000n-of-0000m`), and
@@ -7236,6 +7248,7 @@ def merge_and_overwrite_lora(
         _exports_in_place = os.path.realpath(save_directory) == os.path.realpath(model_name)
         if (safe_tensor_index_files or _exports_in_place) and os.path.exists(_local_index_path):
             _validated_index_bytes = _reject_unsafe_shard_index(_local_index_path)
+    _index_copied = False
     # ONLY download/copy the original index if we are NOT dequantizing a quantized model
     if not _is_quant_dequant and not needs_splitting:
         if is_local_path:
@@ -7267,7 +7280,10 @@ def merge_and_overwrite_lora(
                         raise e
         else:
             # Download from HF
-            if "model.safetensors.index.json" in [f for f in safe_tensor_index_files]:
+            if safe_tensor_index_files and _hub_index_path is not None:
+                _copy_file_from_source(_hub_index_path, save_directory, "model.safetensors.index.json")
+                _index_copied = True
+            elif safe_tensor_index_files:
                 snapshot_download(
                     repo_id = model_name,
                     local_dir = save_directory,
@@ -7327,7 +7343,7 @@ def merge_and_overwrite_lora(
                 )
             finally:
                 _replaced_shards.extend(f for f in _copied_from_cache if f in _stale_shards)
-            copied_tokenizer_model_from_cache = _try_copy_all_from_cache(
+            copied_tokenizer_model_from_cache = _base_has_tokenizer_model and _try_copy_all_from_cache(
                 repo_id=model_name,
                 filenames_to_check=["tokenizer.model"],
                 target_dir_str=save_directory,
@@ -7342,14 +7358,18 @@ def merge_and_overwrite_lora(
             snapshot_download(
                 repo_id = model_name,
                 local_dir = save_directory,
-                allow_patterns = safe_tensor_index_files + [f for f in safetensors_list if f not in _stale_shards],
+                allow_patterns = ([] if _index_copied else safe_tensor_index_files)
+                    + [f for f in safetensors_list if f not in _stale_shards],
                 local_dir_use_symlinks = False,
                 cache_dir = _hf_cache_dir,
                 token = token,
                 revision = _hub_revision,
             )
 
-        if not copied_tokenizer_model_from_cache and not low_disk_space_usage and not is_local_path:
+        if (
+            _base_has_tokenizer_model and not copied_tokenizer_model_from_cache
+            and not low_disk_space_usage and not is_local_path
+        ):
             print(f"Attempting to download tokenizer.model for {model_name}...")
             snapshot_download(
                 repo_id = model_name,
@@ -7446,7 +7466,10 @@ def merge_and_overwrite_lora(
         raise
     _drop_previous_export_shards(_previous_export)
 
-    if low_disk_space_usage and not is_local_path and not copied_tokenizer_model_from_cache:
+    if (
+        _base_has_tokenizer_model and low_disk_space_usage
+        and not is_local_path and not copied_tokenizer_model_from_cache
+    ):
         tokenizer_model_path = os.path.join(save_directory, "tokenizer.model")
         if not os.path.exists(tokenizer_model_path):
             try:
