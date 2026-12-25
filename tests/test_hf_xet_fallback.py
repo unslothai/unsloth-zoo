@@ -1239,8 +1239,8 @@ def test_http_retry_resumes_instead_of_forcing_a_second_clean_redownload(monkeyp
     )
 
 
-def test_http_retry_keeps_restarting_the_file_while_the_unsafe_partial_survives(monkeypatch):
-    """Keep restarting that file until the partial is gone; hub unlinks .incomplete after HEAD, so resuming corrupts."""
+def test_http_retry_keeps_forcing_while_the_unsafe_partial_survives(monkeypatch):
+    """Keep forcing until the partial is gone; hub unlinks .incomplete after HEAD, so resuming corrupts."""
     monkeypatch.setattr(xf, "_default_prepare_for_http", lambda *a, **k: None)
     monkeypatch.setattr(xf, "has_active_incomplete_blobs", lambda *a, **k: True)
     monkeypatch.setattr(
@@ -1251,10 +1251,9 @@ def test_http_retry_keeps_restarting_the_file_while_the_unsafe_partial_survives(
         [("retryable_error", "503"), ("crashed", "died in HEAD"), ("ok", "/cache/x")],
     )
     assert xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None) == "/cache/x"
-    assert [c.restarts_partials for c in fake.calls] == [False, True, True], (
-        "the partial is still there, so the retry must start its file again rather than resume it"
+    assert [c.force_download for c in fake.calls] == [False, True, True], (
+        "the partial is still there, so the retry must re-download cleanly rather than resume it"
     )
-    assert [c.force_download for c in fake.calls] == [False, False, False], "completed files stay"
 
 
 def test_http_retry_keeps_a_caller_requested_force_download(monkeypatch):
@@ -5644,9 +5643,9 @@ def test_a_partial_the_purge_could_not_scope_still_holds_the_latch(monkeypatch, 
     monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0")
     assert xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None) == "/cache/x"
     assert stale.exists(), "the purge is scoped, so this partial is still there"
-    restarts = [c.restarts_partials for c in fake.calls if c.disable_xet]
-    assert all(restarts), (
-        f"a surviving sparse partial was handed to a resuming HTTP child: {restarts}"
+    http_forces = [c.force_download for c in fake.calls if c.disable_xet]
+    assert all(http_forces), (
+        f"a surviving sparse partial was handed to an unforced HTTP child: {http_forces}"
     )
 
 
@@ -5704,8 +5703,8 @@ def test_a_surviving_partial_holds_the_latch_however_whole_it_looks(tmp_path, mo
          ("retryable_error", "503"), ("ok", "/cache/x")],
     )
     assert xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None) == "/cache/x"
-    restarts = [c.restarts_partials for c in fake.calls if c.disable_xet]
-    assert all(restarts), f"a surviving partial was handed to a resuming child: {restarts}"
+    http_forces = [c.force_download for c in fake.calls if c.disable_xet]
+    assert all(http_forces), f"a surviving partial was handed to a resuming child: {http_forces}"
 
     whole.unlink()
     assert xf._incomplete_partial_names("model", DL_REPO, str(tmp_path)) == set(), (
@@ -5774,11 +5773,11 @@ def test_a_partial_appearing_after_a_release_re_arms_the_guard(tmp_path, monkeyp
          ("retryable_error", "503"), ("retryable_error", "503"), ("ok", "/cache/x")],
     )
     assert xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None) == "/cache/x"
-    restarts = [c.restarts_partials for c in fake.calls if c.disable_xet]
-    assert restarts[0] is True, "the first HTTP child starts the file again"
-    assert False in restarts, "the guard must release once the partial is gone"
-    assert restarts[-1] is True, (
-        f"a partial that reappeared after the release must re-arm the guard: {restarts}"
+    http_forces = [c.force_download for c in fake.calls if c.disable_xet]
+    assert http_forces[0] is True, "the first HTTP child re-downloads cleanly"
+    assert False in http_forces, "the guard must release once the partial is gone"
+    assert http_forces[-1] is True, (
+        f"a partial that reappeared after the release must re-arm the guard: {http_forces}"
     )
 
 

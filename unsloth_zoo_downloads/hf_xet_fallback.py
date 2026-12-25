@@ -2933,11 +2933,16 @@ def _download_with_xet_fallback(
                     )
                 elif survivors and all(_partial_name_is_process_unique(name) for name in survivors):
                     # No hub ever resumes these names, so nothing is unsafe: usually another download is writing them
-                    logger.info(
-                        "Another download of '%s' seems to be running (or was stopped); keeping every "
-                        "completed file.", label
-                    )
-                elif survivors and all(name.endswith(INCOMPLETE_SUFFIX) for name in survivors):
+                    logger.info("Another download of '%s' seems to be running (or was stopped).", label)
+                    if kind != "snapshot":
+                        # One file has no finished ones to lose, and unforced the hub waits out its own 60 s retries
+                        params = {**params, "force_download": True}
+                        forced_clean_redownload = True
+                elif (
+                    kind == "snapshot"
+                    and survivors
+                    and all(name.endswith(INCOMPLETE_SUFFIX) for name in survivors)
+                ):
                     logger.warning(
                         "Unsafe partial for '%s' could not be cleared; fetching its file from the start "
                         "instead of an unsafe resume, and keeping every completed one.", label
@@ -2954,7 +2959,7 @@ def _download_with_xet_fallback(
         elif disable_xet:
             # Re-check before each HTTP child; the force is released only when no *.incomplete file remains
             present = _incomplete_partial_names(repo_type, repo_id, cache_dir)
-            if present is not None:
+            if present is not None and kind == "snapshot":
                 present = {name for name in present if not _partial_name_is_process_unique(name)}
             if forced_clean_redownload:
                 if present is not None and not present:
@@ -2971,10 +2976,10 @@ def _download_with_xet_fallback(
                 # An uninspectable cache leaves the guard as it was; no forced re-download without positive proof
                 logger.warning(
                     "Partial for '%s' appeared after the guard was released; fetching its file from the "
-                    "start instead of an unsafe resume, and keeping every completed one.", label
+                    "start instead of an unsafe resume.", label
                 )
                 forced_clean_redownload = True
-                params = {**params, "_restart_partials": True}
+                params = {**params, "_restart_partials" if kind == "snapshot" else "force_download": True}
 
         kind_result, payload = _run_download_attempt(
             repo_id,
