@@ -87,7 +87,7 @@ def fake_ptxas(tmp_path, monkeypatch):
 @pytest.mark.skipif(sys.platform == "win32", reason = "a shell script")
 @pytest.mark.parametrize("arch, text", [("sm_120a", FIXED), ("sm_121", FIXED), ("sm_100a", PTX), ("sm_89", PTX)])
 def test_wrapper_rewrites_only_sm12x(fake_ptxas, tmp_path, arch, text):
-    wrapper = tp._write_wrapper(fake_ptxas)
+    wrapper, _ = tp._write_wrapper(fake_ptxas)
     assert wrapper.startswith(str(tmp_path / "home"))
     source = tmp_path / "k.ptx"
     source.write_text(PTX)
@@ -101,7 +101,18 @@ def test_wrapper_rewrites_only_sm12x(fake_ptxas, tmp_path, arch, text):
 def test_wrapper_without_a_writable_home(fake_ptxas, tmp_path, monkeypatch):
     (tmp_path / "file").write_text("")
     monkeypatch.setenv("TRITON_HOME", str(tmp_path / "file"))
-    assert os.path.isfile(tp._write_wrapper(fake_ptxas))
+    assert os.path.isfile(tp._write_wrapper(fake_ptxas)[0])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "a shell script")
+@pytest.mark.parametrize("missing", ["sh", "sed", "rewrite", "exec"])
+def test_wrapper_that_cannot_work_is_not_used(fake_ptxas, monkeypatch, missing):
+    if missing == "sh": monkeypatch.setattr(tp, "_WRAPPER", tp._WRAPPER.replace("#!/bin/sh", "#!/no/such/sh"))
+    if missing == "sed": monkeypatch.setattr(tp.shutil, "which", lambda name: None)
+    if missing == "rewrite": monkeypatch.setattr(tp.shutil, "which", lambda name: "/bin/true")
+    if missing == "exec": monkeypatch.setattr(tp.os, "chmod", lambda *args: None)  # a noexec folder answers the same way
+    wrapper, why = tp._write_wrapper(fake_ptxas)
+    assert wrapper is None and why
 
 
 def test_only_sm12x_on_nvidia_gets_it(tmp_path):
@@ -142,8 +153,38 @@ print(where, before[1], after[1])
 def test_machine_code_has_no_remainder_call(tmp_path, where):
     """Fails without the guard: the machine code calls ptxas's 64-bit remainder routine."""
     if where == "ptxas" and sys.platform == "win32": pytest.skip("Windows patches Triton")
-    no_wrapper = "tp._write_wrapper = lambda ptxas: None\n" if where == "triton" else ""
-    assert _run(no_wrapper + _BUILD, tmp_path) == [where, "True", "False"]
+    no_wrapper = "tp._write_wrapper = lambda ptxas: (None, 'no shell')\n" if where == "triton" else ""
+    out = _run(no_wrapper + _BUILD, tmp_path)
+    assert out[-3:] == [where, "True", "False"]
+    assert ("shell)." in out) == (where == "triton")  # says why
+
+
+def test_a_failure_builds_as_before(tmp_path):
+    code = "tp._patch_triton_backend = tp._write_wrapper = lambda *args: 1 / 0\n" + _BUILD
+    code = code.replace("in tag.split", "not in tag.split").replace("!= after[0]", "== after[0]")
+    out = _run(code, tmp_path)
+    assert out[-3:] == ["None", "True", "True"] and "ZeroDivisionError:" in " ".join(out)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "Windows patches Triton")
+def test_the_users_own_ptxas_stays_in_use(tmp_path, monkeypatch):
+    monkeypatch.setenv("OWN_PTXAS", str(tmp_path / "my ptxas"))
+    code = """
+import inspect, shutil
+from triton.backends import backends
+card((12, 0))
+inner = backends["nvidia"].compiler.make_cubin.__globals__
+def now():
+    get = inner["get_ptxas"]
+    found = get(120) if inspect.signature(get).parameters else get()
+    return found[0] if isinstance(found, tuple) else found.path
+own = os.environ["OWN_PTXAS"]
+shutil.copy(now(), own)
+for name in ("TRITON_PTXAS_PATH", "TRITON_PTXAS_BLACKWELL_PATH", "TRITON_PTXAS-BLACKWELL_PATH"): os.environ[name] = own
+for name in ("get_ptxas", "_path_to_binary"): getattr(inner.get(name), "cache_clear", lambda: None)()
+print(tp.fix_sm120_remainder(), own in open(now()).read())
+"""
+    assert _run(code, tmp_path) == ["ptxas", "True"]
 
 
 _GPU = '''

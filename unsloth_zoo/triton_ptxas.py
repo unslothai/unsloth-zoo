@@ -93,7 +93,7 @@ _REMAINDER = re.compile(
     r"^([ \t]*)(@!?%\w+[ \t]+)?rem\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);", re.MULTILINE)
 _REMAINDER_NEW = (
     r"\1{ .reg .b64 %uslq, %uslp; div.\3 %uslq, \5, \6; mul.lo.\3 %uslp, %uslq, \6; \2sub.\3 \4, \5, %uslp; }")
-# The same rewrite for sed; a failing sed must fail the compile, since the version text promises the rewrite.
+# The same rewrite for sed. Paths are absolute: a compile worker may have another PATH.
 _WRAPPER = r"""#!/bin/sh
 # Written by unsloth_zoo/triton_ptxas.py: ptxas with 64-bit remainders kept on sm_120 / sm_121.
 ptxas=@PTXAS@
@@ -105,8 +105,8 @@ for arg in "$@"; do
         *.ptx) file=$arg ;;
     esac
 done
-if [ -n "$arch" ] && [ -n "$file" ] && grep -q "rem\.[su]64" "$file"; then
-    sed -E -i 's/^([ \t]*)(@!?%[A-Za-z0-9_]+[ \t]+)?rem\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);/\1{ .reg .b64 %uslq, %uslp; div.\3 %uslq, \5, \6; mul.lo.\3 %uslp, %uslq, \6; \2sub.\3 \4, \5, %uslp; }/' "$file" || exit 1
+if [ -n "$arch" ] && [ -n "$file" ] && @GREP@ -q "rem\.[su]64" "$file"; then
+    @SED@ -E -i 's/^([ \t]*)(@!?%[A-Za-z0-9_]+[ \t]+)?rem\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);/\1{ .reg .b64 %uslq, %uslp; div.\3 %uslq, \5, \6; mul.lo.\3 %uslp, %uslq, \6; \2sub.\3 \4, \5, %uslp; }/' "$file"
 fi
 exec "$ptxas" "$@"
 """
@@ -165,10 +165,15 @@ def _ptxas_for_sm120(triton):
 
 
 def _write_wrapper(ptxas):
-    """Path of a working wrapper for `ptxas`, else None."""
+    """(path of a working wrapper for `ptxas` or None, why not)."""
+    sed, grep = shutil.which("sed"), shutil.which("grep")
+    if sed is None or grep is None:
+        return None, "sed or grep is missing"
     text = _WRAPPER.replace("@PTXAS@", shlex.quote(ptxas)).replace("@TAG@", _REMAINDER_TAG)
+    text = text.replace("@SED@", shlex.quote(sed)).replace("@GREP@", shlex.quote(grep))
     name = "unsloth-ptxas-" + hashlib.sha256(text.encode()).hexdigest()[:16]
     home = os.environ.get("TRITON_HOME") or os.path.expanduser("~")
+    why = ""
     # Beside Triton's own cache; a fresh private folder where that is read-only or noexec.
     for folder in (lambda: os.path.join(home, ".triton", "unsloth"), lambda: tempfile.mkdtemp(prefix = "unsloth_ptxas_")):
         try:
@@ -180,12 +185,29 @@ def _write_wrapper(ptxas):
                 f.write(text)
             os.chmod(part, 0o755)
             os.replace(part, path)
-            out = subprocess.run([path, "--version"], capture_output = True, text = True, timeout = 30).stdout
-            if _REMAINDER_TAG in out and _version_tuple(out):
-                return path
-        except Exception:
-            continue
-    return None
+            if _wrapper_works(path, folder):
+                return path, ""
+            why = f"{path} does not work"
+        except Exception as error:
+            why = f"{type(error).__name__}: {error}"
+    return None, why
+
+
+def _wrapper_works(path, folder):
+    """Runs both of its jobs once: the version text, and the rewrite of a file (which ptxas itself then refuses)."""
+    out = subprocess.run([path, "--version"], capture_output = True, text = True, timeout = 30).stdout
+    if _REMAINDER_TAG not in out or not _version_tuple(out):
+        return False
+    line = "\trem.s64\t%rd3, %rd1, %rd2;\n"
+    handle, probe = tempfile.mkstemp(suffix = ".ptx", dir = folder)
+    try:
+        with os.fdopen(handle, "w") as f:
+            f.write(line)
+        subprocess.run([path, "--gpu-name=sm_120", probe, "-o", probe + ".o"], capture_output = True, timeout = 30)
+        with open(probe) as f:
+            return f.read() == rewrite_remainder(line)
+    finally:
+        os.remove(probe)
 
 
 def _patch_triton_backend(backend):
@@ -202,10 +224,14 @@ def _patch_triton_backend(backend):
 
 
 def fix_sm120_remainder():
-    """Returns "ptxas" or "triton" (where the rewrite sits), else None. Never raises. UNSLOTH_SM120_REMAINDER_FIX=0: off."""
+    """Returns "ptxas" or "triton" (where the rewrite sits), else None. Never raises: what cannot be fixed builds as
+    before, with one line that says so. UNSLOTH_SM120_REMAINDER_FIX=0: off."""
     try:
         if os.environ.get("UNSLOTH_SM120_REMAINDER_FIX", "1") == "0" or not _any_sm12x():
             return None
+    except Exception:
+        return None
+    try:
         from triton.backends import backends
         backend = backends["nvidia"].compiler
         if getattr(backend, "_unsloth_remainder", False):
@@ -216,16 +242,26 @@ def fix_sm120_remainder():
         if sys.platform != "win32":
             name, ptxas = _ptxas_for_sm120(triton)
             # A child process inherits the variable, and with it the wrapper.
-            wrapper = ptxas if os.path.basename(ptxas).startswith("unsloth-ptxas-") else _write_wrapper(ptxas)
+            inherited = os.path.basename(ptxas).startswith("unsloth-ptxas-")
+            wrapper, why = (ptxas, "") if inherited else _write_wrapper(ptxas)
             if wrapper is not None:
                 os.environ[name] = wrapper
                 for cached in (*map(triton.get, ("_path_to_binary", "get_ptxas", "get_ptxas_version")), backend.hash):
                     getattr(cached, "cache_clear", lambda: None)()
                 where = "ptxas"
+            else:
+                # Right as well, but torch.compile's worker processes do not have it, so their builds are not used.
+                print(f"Unsloth: torch.compile takes longer on this card: the ptxas fix runs in this process only ({why}).")
         if where is None:
             _patch_triton_backend(backend)
             where = "triton"
         _tag_fx_cache(_REMAINDER_TAG)
         return where
-    except Exception:
+    except ImportError:
+        return None  # no Triton
+    except Exception as error:
+        print(
+            f"Unsloth: kernels build without the ptxas fix for this card ({type(error).__name__}: {error}). "
+            "Compiled lookups can read wrong rows."
+        )
         return None
