@@ -22,6 +22,7 @@ __all__ = [
     "unsloth_decode_compile",
     "eager_decode_active",
     "unsloth_eager_decode",
+    "uncompiled_in_this_thread",
     "torch_compiler_disable_unless_decode",
     "compile_with_eager_fallback",
     "patch_function_past_key_values",
@@ -2275,6 +2276,19 @@ def eager_decode_active():
 def unsloth_eager_decode():
     previous = eager_decode_active()
     _EAGER_DECODE_STATE.active = not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+    try:
+        yield
+    finally:
+        _EAGER_DECODE_STATE.active = previous
+
+
+@contextlib.contextmanager
+def uncompiled_in_this_thread():
+    """Unsloth's compiled functions run their original in this thread. For background threads: since torch 2.13
+    torch.compiler.is_compiling() is True in every thread while one compiles, so a training forward would leave its
+    compiled functions meanwhile and its checkpoint recompute would not (CheckpointError)."""
+    previous = eager_decode_active()
+    _EAGER_DECODE_STATE.active = True
     try:
         yield
     finally:
