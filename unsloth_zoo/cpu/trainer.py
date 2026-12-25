@@ -26,7 +26,7 @@ import os
 import torch
 from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_checkpointing, _config_get
 
-from .runtime import available_ram, cpu_bf16_supported, cpu_fp16_supported
+from .runtime import available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_fp16_supported
 
 # bitsandbytes 8-bit / paged optimizers have no CPU kernels; AdamW states for LoRA are tiny anyway.
 _GPU_ONLY_OPTIMIZERS = (
@@ -126,6 +126,8 @@ def normalize_cpu_training_arguments(args):
     elif getattr(args, "bf16", None) and not cpu_bf16_supported():
         # bf16 autocast without AMX / AVX512-BF16 / Arm BF16 is emulated and several times slower.
         args.bf16 = False
+    if getattr(args, "bf16_full_eval", False) and cpu_bf16_crashes():
+        args.bf16_full_eval = False
     optim = str(_name(getattr(args, "optim", "")) or "").lower()
     cpu_8bit = os.environ.get("UNSLOTH_CPU_8BIT_OPTIMIZER", "0") == "1"
     if cpu_8bit and optim in _CPU_8BIT_ADAMW and _cpu_8bit_adamw_works():
@@ -2824,8 +2826,10 @@ def install_cpu_training_defaults():
     if os.environ.get("UNSLOTH_CPU_SDPA_GQA", "1") != "0":
         from .ops import patch_cpu_sdpa_gqa
         patch_cpu_sdpa_gqa()
+    from .block_attention import patch_cpu_block_attention
     from .ops import patch_cpu_bf16_sdpa_fp32, patch_cpu_sdpa_causal_right_pad, patch_cpu_sdpa_packed_documents
     patch_cpu_bf16_sdpa_fp32()
+    patch_cpu_block_attention()  # what it does not take falls through to the wrapper above
     patch_cpu_sdpa_causal_right_pad()  # drops the mask before the fp32 wrapper upcasts the call
     patch_cpu_sdpa_packed_documents()  # outermost: splits a packed row into per-document causal calls
     if os.environ.get("UNSLOTH_CPU_GRAD_NORM", "1") != "0":

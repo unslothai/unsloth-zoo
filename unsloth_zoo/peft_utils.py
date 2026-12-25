@@ -700,7 +700,7 @@ def _frozen_frontend(module):
     if fn is None or len(fn.args.args) < 2:
         return None
     first_input = fn.args.args[1].arg
-    # Audio front ends only: a vision patch embedding is one cheap conv, not worth widening the change.
+    # Audio front ends only: _patch_embedding_hook serves vision towers.
     if first_input not in ("input_features", "input_values", "audio_mel", "audio_values"):
         return None
 
@@ -818,6 +818,48 @@ def _cast_subsampling_inputs(model):
 pass
 
 
+_VISION_PIXEL_GRAD = [os.environ.get("UNSLOTH_VISION_PIXEL_GRAD", "0") == "1"]
+
+
+def _frozen_patch_embeddings(module):
+    found = []
+    for child in module.children():
+        params = list(child.parameters())
+        if not params or any(p.requires_grad for p in params):
+            continue
+        parts = list(child.modules())
+        if any(isinstance(m, torch.nn.ModuleList) for m in parts):
+            continue
+        if any(isinstance(m, (torch.nn.Conv2d, torch.nn.Conv3d)) for m in parts):
+            found.append(child)
+    return found
+
+
+def _flag_input(x):
+    if not x.requires_grad:
+        x.requires_grad_(True)
+        x._unsloth_flagged_input = True
+
+
+def _patch_embedding_hook(module, args, kwargs, output):
+    # Start the graph at the frozen embedding's output: no convolution backward for the raw pixels.
+    if torch.compiler.is_compiling() or _VISION_PIXEL_GRAD[0] or not torch.is_grad_enabled():
+        return None
+    # Only when every grad input was flagged here; trainable or caller-flagged inputs keep their graph.
+    leaves = torch.utils._pytree.tree_leaves((args, kwargs))
+    inputs = [x for x in leaves if isinstance(x, torch.Tensor) and x.requires_grad]
+    if not inputs or not all(getattr(x, "_unsloth_flagged_input", False) for x in inputs) or any(p.requires_grad for p in module.parameters()):
+        return None
+
+    def restart(x):
+        # A clone, since a tower may add its position embeddings to a leaf in place.
+        return x.detach().requires_grad_(True).clone() if type(x) is torch.Tensor and x.requires_grad else x
+
+    if type(output) in (tuple, list):
+        return type(output)(restart(x) for x in output)
+    return restart(output)
+
+
 def requires_grad_for_gradient_checkpointing(model):
     # All Unsloth Zoo code licensed under LGPLv3
     # Enables requires_grad to make gradient checkpointing work on
@@ -891,7 +933,7 @@ def requires_grad_for_gradient_checkpointing(model):
             first = args[0]
             if type(first) is torch.Tensor:
                 if torch.is_floating_point(first):
-                    first.requires_grad_(True)
+                    _flag_input(first)
                 return
             pass
         pass
@@ -902,14 +944,14 @@ def requires_grad_for_gradient_checkpointing(model):
             tensor = kwargs.get(key)
             if tensor is not None and type(tensor) is torch.Tensor:
                 if torch.is_floating_point(tensor):
-                    tensor.requires_grad_(True)
+                    _flag_input(tensor)
                 return
             pass
         pass
         # Fallback: scan kwargs for any float tensor
         for key, val in kwargs.items():
             if type(val) is torch.Tensor and torch.is_floating_point(val):
-                val.requires_grad_(True)
+                _flag_input(val)
                 return
             pass
     pass
@@ -1081,6 +1123,10 @@ def requires_grad_for_gradient_checkpointing(model):
                 "_forward_pre_hooks",
             )
             module.register_forward_pre_hook(requires_grad_pre_hook, with_kwargs=True)
+            for child in _frozen_patch_embeddings(module):
+                name = "_patch_embedding_hook"
+                register_other_hooks(name, name, child, "_forward_hooks")
+                child.register_forward_hook(_patch_embedding_hook, with_kwargs=True)
             logger.info(f"Unsloth: Registered pre-forward gradient hook on `{module_name}`.")
             # Tower fed only token ids with no get_input_embeddings (Dia's encoder): the pre-hook gets no float input,
             # so its checkpointed layers would get no gradients; hook its own Embedding.

@@ -255,3 +255,53 @@ def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp,
     assert rb.import_backend(arch) == imp
     monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
     assert rb.apply_training_blas_backend(torch) == train
+
+
+def _gfx1151(monkeypatch, wired = True):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
+    monkeypatch.setattr(rb.generation_blas, "wired", wired)
+    torch, calls = _fake_torch("gfx1151")
+    monkeypatch.setitem(rb.sys.modules, "torch", torch)
+    return torch, calls
+
+
+@pytest.mark.parametrize("wired", [False, True])
+def test_quantized_training_switches_only_when_generation_is_scoped(monkeypatch, wired):
+    torch, calls = _gfx1151(monkeypatch, wired)
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    assert rb.apply_training_blas_backend(torch, model = q) == ("hipblaslt" if wired else None)
+    assert calls == (["cublaslt"] if wired else [])
+
+
+def test_generation_runs_on_rocblas_and_training_gets_hipblaslt_back(monkeypatch):
+    torch, calls = _gfx1151(monkeypatch)
+    pref = torch.backends.cuda.preferred_blas_library
+    with rb.generation_blas():
+        assert calls == []  # nothing was switched for training: nothing to do
+    rb.apply_training_blas_backend(torch)
+    with rb.generation_blas():
+        assert calls == ["cublaslt"]  # a 16-bit model generates on the library it trains on
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    rb.apply_training_blas_backend(torch, model = q)
+    with rb.generation_blas():
+        with rb.generation_blas():
+            assert pref().endswith("Cublas")
+        assert pref().endswith("Cublas")  # the inner scope does not end the outer one
+    assert pref().endswith("Cublaslt")
+    with pytest.raises(ValueError), rb.generation_blas():
+        raise ValueError
+    assert pref().endswith("Cublaslt")
+    assert calls == ["cublaslt", "cublaslt", "cublas", "cublaslt", "cublas", "cublaslt"]
+
+
+def test_generation_leaves_an_explicit_choice_alone(monkeypatch):
+    torch, calls = _gfx1151(monkeypatch)
+    monkeypatch.setenv("UNSLOTH_ROCM_PREFER_ROCBLAS", "0")
+    q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
+    rb.apply_training_blas_backend(torch, model = q)
+    with rb.generation_blas():
+        pass
+    assert calls == ["cublaslt"]

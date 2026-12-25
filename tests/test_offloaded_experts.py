@@ -321,3 +321,50 @@ def test_layers_without_experts_move_whole(card, dense):
 
 def test_only_dense_layers_keep_streaming(card):
     assert _swap([Dense(0), Dense(1)]).lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_a_captured_step_hands_its_copies_to_the_caller(card, monkeypatch):
+    layers = [Layer(s) for s in range(3)]
+    x = torch.randn(4, _HIDDEN, generator = torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        want = x
+        for layer in layers:
+            want = layer(want)
+        ups = [layer.experts.up.clone().view(_EXPERTS, -1).view(torch.uint8) for layer in layers]
+        sw = _swap(layers)
+        assert sw.lift_experts({_CARD: _room(sw, 3)}) == 3
+        ex, fills, capturing = sw._experts, [], [False]
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+
+        def cut(fill):
+            capturing[0] = False
+            fill()
+            fills.append(fill)
+            capturing[0] = True
+
+        ex.cut = cut
+        assert torch.equal(_run(sw, layers, x), want) and not fills   # not captured: copied in place
+        capturing[0] = True
+        assert torch.equal(_run(sw, layers, x), want) and len(fills) == 3
+        ex.cut, capturing[0] = None, False
+        # A replay copies the captured step's experts again.
+        for (e,), fill, up in zip(ex.layers, fills, ups):
+            scratch = e.scratch[0].view(torch.uint8)
+            scratch.zero_()
+            fill()
+            used = (scratch != 0).any(1)
+            assert used.any() and torch.equal(scratch[used], up[used])
+
+
+def test_a_closed_reader_frees_its_buffers_and_the_next_has_another_serial(card):
+    sw = _swap([Layer(0), Layer(1)])
+    sw.lift_experts({_CARD: _room(sw, 3)})
+    first = sw._experts
+    kept = [e for (e,) in first.layers]
+    first.make_cache()
+    assert all(e.cache and e.scratch and e.source for e in kept)
+    sw.unlift()
+    assert not any(e.cache or e.scratch or e.source for e in kept)
+    sw.lift_experts({_CARD: _room(sw, 3)})
+    assert sw._experts.serial != first.serial
+    sw.unlift()
