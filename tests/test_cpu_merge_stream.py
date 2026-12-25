@@ -447,13 +447,14 @@ def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
         assert tensor.dtype == torch.bfloat16 and torch.equal(tensor, plain[name]), name
 
 
-@pytest.mark.parametrize("base", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("base", ["bf16", "bf16 values in float32", "float32"])
 def test_16bit_staging_holds_the_values_of_a_float32_one(tmp_path, monkeypatch, base):
     """The copying path writes everything in float32: the values must be the same, whatever the file's dtype."""
     from safetensors.torch import load_file
     from unsloth_zoo.cpu import loader
 
-    model = _lora_llama(base, vocab = 512, hidden = 256)
+    model = _lora_llama(torch.float32 if base == "float32" else torch.bfloat16, vocab = 512, hidden = 256)
+    model = model.float() if base != "bf16" else model  # a CPU without bf16 holds a 16-bit checkpoint like this
     loader._save_merged(model, str(tmp_path / "small"), "merged_float32", grid = torch.bfloat16)
     stream = loader._stream_merged_save
     monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
@@ -464,7 +465,8 @@ def test_16bit_staging_holds_the_values_of_a_float32_one(tmp_path, monkeypatch, 
     lora = [n for n in small if n.endswith(("q_proj.weight", "v_proj.weight", "down_proj.weight"))]
     assert lora and all(small[n].dtype == torch.bfloat16 for n in lora)
     # A float32 model's other tensors are not on the grid: a 1-D one would lose bits in the GGUF.
-    assert {t.dtype for n, t in small.items() if n not in lora} == {base}
+    others = [t.dtype for n, t in small.items() if n not in lora and not n.endswith("norm.weight")]  # norms are ones
+    assert others and set(others) == {torch.float32 if base == "float32" else torch.bfloat16}
     monkeypatch.setattr(loader, "_stream_merged_save", stream)
     loader._save_merged(model, str(tmp_path / "f16"), "merged_float32")
     assert all(t.dtype == torch.float32 for t in load_file(tmp_path / "f16" / "model.safetensors").values())

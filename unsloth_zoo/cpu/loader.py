@@ -4669,6 +4669,12 @@ def _weight_file_stats(save_directory):
     return stats
 
 
+def _holds_only(tensor, grid):
+    """Every value survives a cast to `grid`, like those of a 16-bit checkpoint that was loaded in float32."""
+    return tensor.dtype == grid or tensor.dtype == torch.float32 and all(
+        torch.equal(part.to(grid).float(), part) for part in tensor.detach().flatten().split(1 << 24))
+
+
 def _stream_merged_save(model, save_directory, save_method, max_shard_size = None, grid = None):
     """Writes the merged checkpoint shard by shard from the live model (peak RSS about the model plus one shard,
     instead of a full deepcopy). Same tensors, names, dtypes and config as merge_and_unload().save_pretrained().
@@ -4787,7 +4793,9 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         elif stored and tensor.dtype != grid:
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
-            make, dtype, on_grid = (lambda t = tensor: t.detach()), tensor.dtype, tensor.dtype == grid
+            make, dtype = (lambda t = tensor: t.detach()), tensor.dtype
+            on_grid = grid is not None and _holds_only(tensor, grid)
+            dtype = grid if on_grid else dtype
         if target is not None and not on_grid and dtype.is_floating_point and \
                 not (dtype == torch.float32 and kept_fp32(out)):
             dtype = target
