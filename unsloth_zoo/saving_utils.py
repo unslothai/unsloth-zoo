@@ -3583,10 +3583,20 @@ def _fp4_packed_scale_key(key, dtype_of, has_key):
     if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) not in _FP4_PACKED_HEADER_DTYPES:
         return None
     base = key[: -len(".weight")]
+    if dtype_of(key + "_scale_inv") == _FP4_SCALE_HEADER_DTYPE:  # a V4.1 n-gram table saved with its model
+        return key + "_scale_inv"
     if not _dot_scale_is_companion(base, has_key):
         return None
     scale_key = base + ".scale"
     return scale_key if dtype_of(scale_key) == _FP4_SCALE_HEADER_DTYPE else None
+
+
+def _modelopt_nvfp4_scale_keys(key, dtype_of, has_key):
+    """ModelOpt's NVFP4 names: uint8 `weight`, e4m3 `weight_scale` per 16 values, `weight_scale_2` (multiplies)."""
+    if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) != "U8":
+        return None
+    scale, scale_2 = key + "_scale", key + "_scale_2"
+    return (scale, scale_2) if dtype_of(scale) == "F8_E4M3" and has_key(scale_2) else None
 
 
 def _fp4_expert_missing_scale(key, dtype_of, has_key, fp4_experts = False):
@@ -3870,7 +3880,7 @@ pass
 def _fp8_scale_key_weight_bases(scale_key):
     """Candidate FP8 weight keys a companion scale belongs to (most specific suffix wins),
     used to drop a scale whose dequantized weight lives in another shard."""
-    for suffix in (".weight_global_scale", ".input_global_scale", ".weight_zero_point") + _LLM_INT8_COMPANION_SUFFIXES:
+    for suffix in (".weight_global_scale", ".weight_scale_2", ".input_global_scale", ".weight_zero_point") + _LLM_INT8_COMPANION_SUFFIXES:
         if scale_key.endswith(suffix):
             return (scale_key[: -len(suffix)] + ".weight",)
     for suffix in _FP8_SCALE_SUFFIXES:
@@ -3909,6 +3919,7 @@ def _collect_fp8_weight_keys(save_directory, filenames, sources = None):
         # NVFP4: the dequantized <base>.weight anchors <base>.weight_scale / _global_scale.
         fp8_keys.update(base + ".weight" for base in _nvfp4_bases(header))
     fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get, dtypes.__contains__) is not None)
+    fp8_keys.update(k for k in dtypes if _modelopt_nvfp4_scale_keys(k, dtypes.get, dtypes.__contains__) is not None)
     fp8_keys.update(k for k in dtypes if _is_llm_int8_weight(k, dtypes.get, dtypes.__contains__))
     fp8_keys = _Fp8KeySet(fp8_keys)
     fp8_keys.dot_scale_buffers = {
@@ -4091,7 +4102,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             return (weight not in header_metadata and weight in cross_shard
                     and cross_shard[weight][1] not in _FP8_HEADER_DTYPES + _FP4_PACKED_HEADER_DTYPES)
 
-        fp4_scale_of = {}
+        fp4_scale_of, nvfp4_scales_of = {}, {}
         llm_int8_keys = {key for key in safetensor_keys if _is_llm_int8_weight(key, _dtype_anywhere, _has_key_anywhere)}
         for key in llm_int8_keys:
             scale_keys_to_drop.update(
@@ -4103,6 +4114,11 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                     f"Unsloth: fp4-packed expert weight '{key}' has no e8m0 scale in this export's shards; "
                     "cannot dequantize to 16bit. The merged model would be corrupted."
                 )
+            nvfp4_scales = _modelopt_nvfp4_scale_keys(key, _dtype_anywhere, _has_key_anywhere)
+            if nvfp4_scales is not None:
+                nvfp4_scales_of[key] = nvfp4_scales
+                scale_keys_to_drop.update(k for k in (*nvfp4_scales, key[: -len(".weight")] + ".input_scale") if k in header_metadata)
+                continue
             fp4_scale = _fp4_packed_scale_key(key, _dtype_anywhere, _has_key_anywhere)
             if fp4_scale is not None:
                 fp4_scale_of[key] = fp4_scale
@@ -4146,7 +4162,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                 expected[key], stored[key] = (dtype, shape), key
                 continue
             if key.endswith(_NVFP4_PACKED_SUFFIX): name = key[: -len("_packed")]
-            packed = name != key or key in fp4_scale_of
+            packed = name != key or key in fp4_scale_of or key in nvfp4_scales_of
             if packed: shape = (*shape[:-1], 2 * shape[-1])
             lora_key, lora_stats = _lora_of(name)
             shape = _merged_shape(shape, vocab_overrides.get(lora_key), lora_stats)
@@ -4179,6 +4195,9 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                         "dequantize to 16bit. The merged model would be corrupted."
                     )
                 return _nvfp4_dequantize(file.get_tensor(key), scale, _companion(base + ".weight_global_scale")), True
+            if key in nvfp4_scales_of:
+                scale, scale_2 = (file.get_tensor(k) if k in header_metadata else _load_cross_shard_scale(k) for k in nvfp4_scales_of[key])
+                return _nvfp4_dequantize(file.get_tensor(key), scale, torch.ones(())) * scale_2.to(torch.float32).reshape(()), True
             if key in fp4_scale_of:
                 scale_key = fp4_scale_of[key]
                 scale = file.get_tensor(scale_key) if scale_key in header_metadata else _load_cross_shard_scale(scale_key)
@@ -5564,7 +5583,7 @@ def _drop_previous_export_shards(kept):
 pass
 
 
-_SCALE_SUFFIXES = ("_scale", "_scale_inv", "_scales", ".scale", "_global_scale", "_zero_point")
+_SCALE_SUFFIXES = ("_scale", "_scale_inv", "_scale_2", "_scales", ".scale", "_global_scale", "_zero_point")
 
 
 def _read_shard_header(file_path):
@@ -5598,6 +5617,7 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
         elif dtype in _FP4_PACKED_HEADER_DTYPES and (
             (fp4_experts and ".experts." in key and key.endswith("weight"))
             or _fp4_packed_scale_key(key, dtype_of, has_key) is not None
+            or _modelopt_nvfp4_scale_keys(key, dtype_of, has_key) is not None
         ):
             values = 2 * numel
         elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
@@ -6746,6 +6766,9 @@ def merge_and_overwrite_lora(
             )
         model_name = final_model_name
 
+        # Per repo: an mxfp4 save can move on to a second one.
+        _hub_files = _hub_index_path = None
+
         # Handle case for local model where config._name_or_path is a local os path
         # https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
@@ -6848,6 +6871,11 @@ def merge_and_overwrite_lora(
                     action = f"listing the shards of `{model_name}`",
                 ) from e
 
+            # What the pinned commit holds, so no request asks for a file it lacks. None when the listing
+            # could be of another commit than the files.
+            if _hub_revision is not None:
+                _hub_files = {os.path.split(x["name"])[-1] for x in file_list}
+
             # Process HF file listing. Same soft filter as the local branch above:
             # drop consolidated.safetensors only when proper shards coexist.
             _hf_entries = [x for x in file_list if x["name"].endswith(".safetensors")]
@@ -6881,15 +6909,18 @@ def merge_and_overwrite_lora(
             # the index references only the real set; merging into a stale shard whose shapes
             # differ raises "Bad in-place call". Filter only when extra shards exist.
             try:
-                from huggingface_hub import hf_hub_download as _hf_hub_download
-                _idx_path = _hf_hub_download(
-                    repo_id  = model_name,
-                    filename = "model.safetensors.index.json",
-                    token    = token,
-                    revision = _hub_revision,
-                )
-                with open(_idx_path, "r", encoding = "utf-8") as f:
-                    _weight_map = json.load(f).get("weight_map", {})
+                _weight_map = {}
+                if _hub_files is None or "model.safetensors.index.json" in _hub_files:
+                    from huggingface_hub import hf_hub_download as _hf_hub_download
+                    _idx_path = _hf_hub_download(
+                        repo_id  = model_name,
+                        filename = "model.safetensors.index.json",
+                        token    = token,
+                        revision = _hub_revision,
+                    )
+                    if _hub_files is not None: _hub_index_path = _idx_path
+                    with open(_idx_path, "r", encoding = "utf-8") as f:
+                        _weight_map = json.load(f).get("weight_map", {})
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
                 if _indexed and not set(safetensors_list).issubset(_indexed):
                     _kept = [s for s in safetensors_list if s in _indexed]
@@ -7210,6 +7241,7 @@ def merge_and_overwrite_lora(
     _hf_cache_dir = _get_hf_cache_dir()
     copied_all_from_cache = False
     copied_tokenizer_model_from_cache = False
+    _base_has_tokenizer_model = _hub_files is None or "tokenizer.model" in _hub_files
     is_hf_sharded = is_hf_sharded_safetensors(safetensors_list)
     # A lone nested shard needs its index carried too: the two conditions beside this one
     # cover what a loader finds unaided (several shards, or HF `model-0000n-of-0000m`), and
@@ -7236,6 +7268,7 @@ def merge_and_overwrite_lora(
         _exports_in_place = os.path.realpath(save_directory) == os.path.realpath(model_name)
         if (safe_tensor_index_files or _exports_in_place) and os.path.exists(_local_index_path):
             _validated_index_bytes = _reject_unsafe_shard_index(_local_index_path)
+    _index_copied = False
     # ONLY download/copy the original index if we are NOT dequantizing a quantized model
     if not _is_quant_dequant and not needs_splitting:
         if is_local_path:
@@ -7267,7 +7300,10 @@ def merge_and_overwrite_lora(
                         raise e
         else:
             # Download from HF
-            if "model.safetensors.index.json" in [f for f in safe_tensor_index_files]:
+            if safe_tensor_index_files and _hub_index_path is not None:
+                _copy_file_from_source(_hub_index_path, save_directory, "model.safetensors.index.json")
+                _index_copied = True
+            elif safe_tensor_index_files:
                 snapshot_download(
                     repo_id = model_name,
                     local_dir = save_directory,
@@ -7327,7 +7363,7 @@ def merge_and_overwrite_lora(
                 )
             finally:
                 _replaced_shards.extend(f for f in _copied_from_cache if f in _stale_shards)
-            copied_tokenizer_model_from_cache = _try_copy_all_from_cache(
+            copied_tokenizer_model_from_cache = _base_has_tokenizer_model and _try_copy_all_from_cache(
                 repo_id=model_name,
                 filenames_to_check=["tokenizer.model"],
                 target_dir_str=save_directory,
@@ -7342,14 +7378,18 @@ def merge_and_overwrite_lora(
             snapshot_download(
                 repo_id = model_name,
                 local_dir = save_directory,
-                allow_patterns = safe_tensor_index_files + [f for f in safetensors_list if f not in _stale_shards],
+                allow_patterns = ([] if _index_copied else safe_tensor_index_files)
+                    + [f for f in safetensors_list if f not in _stale_shards],
                 local_dir_use_symlinks = False,
                 cache_dir = _hf_cache_dir,
                 token = token,
                 revision = _hub_revision,
             )
 
-        if not copied_tokenizer_model_from_cache and not low_disk_space_usage and not is_local_path:
+        if (
+            _base_has_tokenizer_model and not copied_tokenizer_model_from_cache
+            and not low_disk_space_usage and not is_local_path
+        ):
             print(f"Attempting to download tokenizer.model for {model_name}...")
             snapshot_download(
                 repo_id = model_name,
@@ -7446,7 +7486,10 @@ def merge_and_overwrite_lora(
         raise
     _drop_previous_export_shards(_previous_export)
 
-    if low_disk_space_usage and not is_local_path and not copied_tokenizer_model_from_cache:
+    if (
+        _base_has_tokenizer_model and low_disk_space_usage
+        and not is_local_path and not copied_tokenizer_model_from_cache
+    ):
         tokenizer_model_path = os.path.join(save_directory, "tokenizer.model")
         if not os.path.exists(tokenizer_model_path):
             try:

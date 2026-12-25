@@ -32,7 +32,6 @@ __all__ = [
     "vision_tower_census",
     "vllm_vision_name_to_hf",
     "get_model_layer_config",
-    "compare_attributes",
     "copy_attributes",
 ]
 
@@ -73,107 +72,6 @@ pass
 def is_comparable(val):
     from enum import Enum
     return isinstance(val, (int, float, bool, str, list, tuple, type(None), torch.dtype, Enum))
-
-def compare_dicts(orig_dict, new_dict, prefix=""):
-    all_keys = set(orig_dict.keys()) | set(new_dict.keys())
-    for key in sorted(all_keys):
-        orig_val = orig_dict.get(key, None)
-        new_val = new_dict.get(key, None)
-        key_path = f"{prefix}.{key}" if prefix else key
-        if isinstance(orig_val, dict) and isinstance(new_val, dict):
-            compare_dicts(orig_val, new_val, prefix=key_path)
-        elif is_comparable(orig_val) and is_comparable(new_val):
-            if orig_val != new_val:
-                print(f"Dict key {key_path} mismatch: original {orig_val} != new model {new_val}")
-        elif type(orig_val) != type(new_val):
-            print(f"Dict key {key_path} type mismatch: original {type(orig_val)} != new model {type(new_val)}")
-
-def compare_attributes(original_model, new_model):
-    try:
-        from transformers.configuration_utils import PreTrainedConfig
-        PretrainedConfig = PreTrainedConfig
-    except:
-        from transformers.configuration_utils import PretrainedConfig
-
-    print("=== ATTRIBUTE COMPARISON REPORT ===")
-    missing_attrs = []
-    type_mismatches = []
-    value_mismatches = []
-
-    config_keys = _extract_all_config_keys(original_model.config) if hasattr(original_model, 'config') else set()
-    config_keys = config_keys | {'config'}
-
-    for (name, module), (orig_name, original_module) in zip(
-        new_model.named_modules() if new_model is not None else [],
-        original_model.named_modules() if original_model is not None else []
-    ):
-        orig_attrs = {attr for attr in dir(original_module) if not attr.startswith('_')}
-        new_attrs = {attr for attr in dir(module) if not attr.startswith('_')}
-        buffer_names = {name for name,_ in original_module.named_buffers(recurse=False)}
-
-
-        missing_in_new = orig_attrs - new_attrs
-        missing_in_new = missing_in_new - {'hf_device_map', 'source_cls'}
-        if missing_in_new:
-            for attr in sorted(missing_in_new):
-                missing_attrs.append(f"{name}.{attr}")
-
-        extra_in_new = new_attrs - orig_attrs
-        if extra_in_new:
-            print(f'Found some extra attributes like: {list(extra_in_new)[:5]}...')
-
-        common_attrs = orig_attrs & new_attrs
-        common_buffers = orig_attrs | buffer_names
-        for attr in sorted(common_attrs):
-            if attr.startswith('.'):
-                continue
-            try:
-                original_val = getattr(original_module, attr)
-                new_val = getattr(module, attr)
-            except Exception:
-                continue
-
-            original_comparable = is_comparable(original_val)
-            new_comparable = is_comparable(new_val)
-
-            if type(original_val) != type(new_val):
-                if original_comparable or new_comparable:
-                    type_mismatches.append(f"{name}.{attr}: original {type(original_val).__name__} != new {type(new_val).__name__}")
-                continue
-
-            try:
-                if isinstance(original_val, dict) and isinstance(new_val, dict):
-                    if attr in config_keys:
-                        compare_dicts(original_val, new_val, prefix=f"{name}.{attr}")
-                elif original_comparable and new_comparable:
-                    if original_val != new_val:
-                        value_mismatches.append(f"{name}.{attr}: original {original_val} != new {new_val}")
-            except Exception as e:
-                type_mismatches.append(f"{name}.{attr}: comparison failed - {str(e)}")
-
-            try:
-                if isinstance(original_val, PretrainedConfig) and isinstance(new_val, PretrainedConfig):
-                    compare_dicts(original_val.to_dict(), new_val.to_dict(), prefix=f"{name}.{attr}")
-            except Exception as e:
-                type_mismatches.append(f"{name}.{attr}: comparison failed - {str(e)}")
-
-    if missing_attrs:
-        print(f"\n🚨 MISSING ATTRIBUTES ({len(missing_attrs)}):")
-        for attr in missing_attrs:
-            print(f"  - {attr}")
-
-    if type_mismatches:
-        print(f"\n⚠️  TYPE MISMATCHES ({len(type_mismatches)}):")
-        for mismatch in type_mismatches:
-            print(f"  - {mismatch}")
-
-    if value_mismatches:
-        print(f"\n📝 VALUE MISMATCHES ({len(value_mismatches)}):")
-        for mismatch in value_mismatches:
-            print(f"  - {mismatch}")
-
-    if not missing_attrs and not type_mismatches and not value_mismatches:
-        print("\n✅ No missing attributes or type mismatches found!")
 
 def _extract_all_config_keys(config):
     """Extract config keys at any nesting level."""

@@ -2316,6 +2316,11 @@ class FastCPUModel:
             task_type = task,
             **kwargs,
         )
+        # Before the adapters exist, so it is readable above an out-of-memory error.
+        cost_note = getattr(model, "unsloth_expert_lora_cost_note", None)
+        note = cost_note(config) if callable(cost_note) else None
+        if note:
+            print(note)
         FastCPUModel._prepare(model, use_gradient_checkpointing)
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
@@ -3165,8 +3170,9 @@ def _load_with_its_weights(auto_class, model_name, **kwargs):
 def _refuse_missing_weights(model, info, model_name):
     quantized = getattr(getattr(model, "config", None), "quantization_config", None)
     method = quantized.get("quant_method") if isinstance(quantized, dict) else getattr(quantized, "quant_method", None)
-    if quantized is not None and getattr(method, "value", method) != "bitsandbytes":
-        return  # packed formats store other tensors than the parameters they fill
+    packed = quantized is not None and getattr(method, "value", method) != "bitsandbytes"
+    if packed and not hasattr(type(model), "_finalize_model_loading"):
+        return  # transformers 4 reports packed tensors by other names than the parameters they fill
     missing = set(info.get("missing_keys") or ())
     parameters = dict(model.named_parameters(remove_duplicate = False)) if missing else {}
     found = {id(parameter) for name, parameter in parameters.items() if name not in missing}
@@ -3885,9 +3891,42 @@ def _split_saved_vocab(model):
     return originals[0] is originals[1] and weights[0].data_ptr() != weights[1].data_ptr()
 
 
+def _dense_4bit_copy(model, dtype):
+    """A copy of a 4-bit model without adapter that holds the values its codes decode to, for models the streamed save
+    does not cover (vision-language ones)."""
+    import copy
+    from bitsandbytes.nn import Linear4bit
+    model = copy.deepcopy(model)
+    for name, module in list(model.named_modules()):
+        if type(module) is Linear4bit and not getattr(module.weight.quant_state, "packing_format_for_cpu", False):
+            dense = torch.nn.Linear(module.in_features, module.out_features, bias = False, device = "meta")
+            dense.weight = torch.nn.Parameter(_merged_bnb_weight(module.weight, None).to(dtype), requires_grad = False)
+            dense.bias = module.bias
+            model.set_submodule(name, dense)
+    # gpt-oss's per-expert Linears: only the streamed save stacks them back into tensors that load again.
+    if (any(type(p).__name__ in ("Params4bit", "Int8Params") for p in model.parameters())
+            or any(getattr(type(m), "_unsloth_per_expert", False) for m in model.modules())):
+        raise NotImplementedError(
+            "Unsloth (CPU): this model still holds bitsandbytes 4-bit or 8-bit weights that cannot be written as 16-bit "
+            "here. Nothing was written. Load it with load_in_4bit = False for a merged or GGUF export.")
+    for part in model.modules():
+        for name in ("hf_quantizer", "is_loaded_in_4bit", "is_quantized", "quantization_method"):
+            vars(part).pop(name, None)
+        if hasattr(part, "config"):
+            vars(part.config).pop("quantization_config", None)
+            vars(part.config).pop("_pre_quantization_dtype", None)
+    return model
+
+
 def _merged_copy(model, save_method, grid = None):
     if save_method == "lora":
         return model, True
+    if not hasattr(model, "merge_and_unload") and _bnb_4bit_config(
+            getattr(getattr(model, "config", None), "quantization_config", None)) is not None:
+        if save_method == "merged_float32":
+            return _dense_4bit_copy(model, torch.float32).to(torch.float32), False
+        target = _merged_16bit_dtype(model)
+        return _cast_16bit(_dense_4bit_copy(model, target), target), False
     has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
     if not hasattr(model, "merge_and_unload"):
         # Full finetuning: nothing to merge, but merged_16bit still means 16-bit weights on disk.
@@ -4062,8 +4101,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
     quant = getattr(getattr(hf, "config", None), "quantization_config", None)
     packed = set()
     if quant is not None:
-        if (not isinstance(model, PeftModel) or _bnb_4bit_config(quant) is None
-                or not getattr(hf, "is_loaded_in_4bit", False) or hasattr(hf.config, "text_config")):
+        # Also without an adapter: merge_and_unload() leaves the merged weights in 4 bits.
+        if (_bnb_4bit_config(quant) is None or not getattr(hf, "is_loaded_in_4bit", False) or hasattr(hf.config, "text_config")):
             return None
         from bitsandbytes.nn import Linear4bit, Params4bit
         from peft.tuners.lora.bnb import Linear4bit as Lora4bit
@@ -4680,7 +4719,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     the cast keeps the LoRA, and tensors that hold only such values are written in it (half the size). Returns False when
     the model needs the copying path."""
     # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
-    if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
+    if (hasattr(model, "merge_and_unload")
+            and getattr(getattr(model, "config", None), "quantization_config", None) is not None):
         if (save_method not in ("merged_16bit", "merged_float32")
                 or os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
                 not in ("dequant", "dequantized", "4bit")):
