@@ -16,6 +16,9 @@
 
 """A text-only load of a vision-language model leaves the vision and audio weights unread, without losing them."""
 
+import os
+import threading
+
 import pytest
 
 mx = pytest.importorskip("mlx.core")
@@ -124,3 +127,101 @@ def test_every_step_the_trainer_compiles_or_evaluates_uses_the_live_state():
     from unsloth_zoo.mlx import grpo, preference, trainer
     for module in (trainer, grpo, preference):
         assert not re.search(r"\bmodel\.state\b(?!_)", inspect.getsource(module)), module.__name__
+
+
+def _on_another_thread(run):
+    result = []
+
+    def target():
+        try:
+            result.append(run())
+        except Exception as error:
+            result.append(error)
+    thread = threading.Thread(target = target)
+    thread.start()
+    thread.join()
+    return result[0]
+
+
+@pytest.mark.parametrize("change", ["delete", "move", "replace"])
+def test_a_checkpoint_that_goes_away_still_gives_its_weights(checkpoint, change):
+    model, expected = _Model(checkpoint), {k: mx.array(v) for k, v in mx.load(str(checkpoint)).items()}
+    mx.eval(expected)
+    loader._leave_media_weights_unread(model, checkpoint.parent)
+    if change == "delete":
+        checkpoint.unlink()
+    elif change == "move":
+        checkpoint.rename(checkpoint.with_name("moved.safetensors"))
+    else:
+        other = checkpoint.with_name("other.safetensors")
+        mx.save_safetensors(str(other), {name: value + 1 for name, value in expected.items()})
+        other.replace(checkpoint)
+    utils.refuse_released_vision(model, "saving")
+    assert all(mx.array_equal(model[name].weight, expected[name]).item() for name in expected)
+
+
+@pytest.mark.parametrize("change", ["overwrite", "truncate"])
+def test_a_checkpoint_written_in_place_fails_a_whole_model_save(checkpoint, change):
+    model = _Model(checkpoint)
+    loader._leave_media_weights_unread(model, checkpoint.parent)
+    _held(model)
+    size, modified = checkpoint.stat().st_size, checkpoint.stat().st_mtime_ns
+    with open(checkpoint, "r+b") as file:
+        file.truncate(0)
+        file.write(b"\1" * (size if change == "overwrite" else 8))
+    os.utime(checkpoint, ns = (modified + 10**9,) * 2)  # as any later write
+    utils.refuse_released_vision(model, "saving", whole_model = False)
+    for _ in range(2):  # a retry is refused as well
+        with pytest.raises(RuntimeError, match = "was written to"):
+            utils.refuse_released_vision(model, "saving")
+
+
+def test_another_thread_can_read_them(checkpoint):
+    streams = loader._any_thread_streams()
+    if not streams:
+        pytest.skip("this MLX shares its streams between threads")
+    before = mx.default_stream(mx.default_device())
+    with loader._default_streams(streams):
+        model = _Model(checkpoint)
+        model.vision_tower.weight = model.vision_tower.weight.astype(mx.float16) + 1  # a load may cast or quantize too
+    assert mx.default_stream(mx.default_device()) == before
+    loader._leave_media_weights_unread(model)
+    assert _on_another_thread(lambda: utils.refuse_released_vision(model, "saving")) is None
+    expected = mx.load(str(checkpoint))["vision_tower"].astype(mx.float16) + 1
+    assert mx.array_equal(model.vision_tower.weight, expected).item()
+
+
+def test_a_compiled_step_updates_an_array_the_model_itself_holds(checkpoint):
+    model = _Model(checkpoint)
+    model.scale = mx.array(1.0)
+    loader._leave_media_weights_unread(model)
+    _held(model)
+    state = [utils.live_state(model)]
+
+    def step(x):
+        model.scale = model.scale + 1
+        return x * model.scale
+
+    compiled = mx.compile(step, inputs = state, outputs = state)
+    assert [compiled(mx.array(1.0)).item() for _ in range(3)] == [2, 3, 4]
+    assert model.scale.item() == 4
+
+
+@pytest.mark.parametrize("name", ["language_model", "audio_tower"])
+def test_a_compiled_step_updates_the_module_that_trains(checkpoint, name):
+    model = _Model(checkpoint)
+    loader._leave_media_weights_unread(model)
+    model.freeze()
+    model[name].unfreeze()
+    loader.read_trained_weights(model)
+    _held(model)
+    before, state = mx.array(model[name].weight), [utils.live_state(model)]
+
+    def step():
+        model.update({name: {"weight": model[name].weight + 1}})
+        return model[name].weight.sum()
+
+    compiled = mx.compile(step, inputs = state, outputs = state)
+    sums = [compiled().item() for _ in range(3)]
+    assert sums[0] < sums[1] < sums[2]
+    assert mx.allclose(model[name].weight, before + 3, atol = 1e-5).item()

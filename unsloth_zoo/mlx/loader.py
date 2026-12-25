@@ -10022,9 +10022,34 @@ def _coerce_list_extra_special_tokens():
 _LAZY_WEIGHTS_ENV = "UNSLOTH_MLX_LAZY_WEIGHTS"
 
 
-def _leave_media_weights_unread(model) -> None:
+@contextmanager
+def _default_streams(streams):
+    """Arrays made here run on `streams`, on whichever thread evaluates them."""
+    import mlx.core as mx
+
+    previous = [mx.default_stream(stream.device) for stream in streams]
+    for stream in streams:
+        mx.set_default_stream(stream)
+    try:
+        yield
+    finally:
+        for stream in previous:
+            mx.set_default_stream(stream)
+
+
+def _any_thread_streams() -> list:
+    """MLX refuses a lazy array on any thread but its stream's, and a save may run on another thread than the load."""
+    import mlx.core as mx
+
+    make = getattr(mx, "new_thread_unsafe_stream", None)
+    return [make(device) for device in (mx.cpu, mx.gpu) if mx.is_available(device)] if make is not None else []
+
+
+def _leave_media_weights_unread(model, model_dir=None) -> None:
     """Keep the modules a text-only model never runs (vision and audio towers, projectors) as the lazy arrays the load
     made of them: they take no memory, and whatever does need them reads them from the checkpoint, which stays open."""
+    from .utils import _vlm_file_identity
+
     if getattr(model, "language_model", None) is None:
         return
     shared = {id(module) for module in model.language_model.modules()}
@@ -10032,15 +10057,29 @@ def _leave_media_weights_unread(model) -> None:
         name for name, child in model.children().items()
         if name != "language_model" and callable(getattr(child, "modules", None))
         and not any(id(module) in shared for module in child.modules()))
+    model._unsloth_unread_files = frozenset(
+        (os.path.realpath(path), _vlm_file_identity(path)) for path in (Path(model_dir).glob("*.safetensors") if model_dir else ()))
 
 
 def read_unread_weights(model) -> None:
     """Read what `_leave_media_weights_unread` left, before a save that may write over the checkpoint."""
+    from .utils import _vlm_file_identity
+
     unread = getattr(model, "_unsloth_unread_modules", ())
-    if unread:
-        model._unsloth_unread_modules = frozenset()
+    if not unread:
+        return
+    for path, loaded in getattr(model, "_unsloth_unread_files", ()):
+        found = _vlm_file_identity(path)
+        # A deleted or replaced file stays readable through the open one; one written in place would give wrong weights.
+        if found and loaded and found != loaded and found[:2] == loaded[:2]:
+            raise RuntimeError(
+                f"Unsloth: {path} was written to after this model was loaded from it with text_only=True, so its vision "
+                "and audio weights can no longer be read. Save the LoRA adapter, which does not need them, restore the "
+                "checkpoint and load both again."
+            )
     for name in unread:
         _eval_in_chunks(model[name].parameters())
+    model._unsloth_unread_modules = frozenset()
 
 
 def read_trained_weights(model) -> None:
@@ -11145,7 +11184,7 @@ class FastMLXModel:
             is_vlm = _is_vlm(config_data)
         drop_vision = bool(drop_vision_weights and is_vlm)
         leave_media = (
-            force_vlm_text_path and not drop_vision and not full_finetuning
+            force_vlm_text_path and not drop_vision and not full_finetuning and not distributed_requested
             and os.environ.get("UNSLOTH_MLX_READ_MEDIA_WEIGHTS", "0") != "1"
         )
 
@@ -11235,10 +11274,13 @@ class FastMLXModel:
                     original_local_path,
                 )
 
+            load_streams = _any_thread_streams() if leave_media else []
+
             def _run_with_vlm_config_view(operation, *args, **kwargs):
-                if vlm_config_view_owner is None:
-                    return operation(*args, **kwargs)
-                return vlm_config_view_owner.call(operation, *args, **kwargs)
+                with _default_streams(load_streams):
+                    if vlm_config_view_owner is None:
+                        return operation(*args, **kwargs)
+                    return vlm_config_view_owner.call(operation, *args, **kwargs)
 
             _patch_torch_free_image_processor_lookup()
             if want_runtime_quant:
@@ -11279,7 +11321,7 @@ class FastMLXModel:
                 _record_detached_quantization(model, detached_vision, quantization_spec, quant_predicate)
                 model._config = _with_packed_quantization(model, vlm_cfg)
                 if leave_media:
-                    _leave_media_weights_unread(model)
+                    _leave_media_weights_unread(model, local_path)
                 _run_with_vlm_config_view(
                     lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
@@ -11325,7 +11367,7 @@ class FastMLXModel:
                 if drop_vision:
                     detached_vision = _detach_vision_modules(model)
                 elif leave_media:
-                    _leave_media_weights_unread(model)
+                    _leave_media_weights_unread(model, local_path)
                 _apply_offload(
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
                 )

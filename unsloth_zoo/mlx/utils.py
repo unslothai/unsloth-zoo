@@ -19471,9 +19471,11 @@ def _restore_mlx_model_state(model, snapshot):
 
 def live_state(model):
     """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
-    in reads them."""
+    in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
     unread = getattr(model, "_unsloth_unread_modules", ())
-    return {name: child for name, child in model.state.items() if name not in unread} if unread else model.state
+    if not unread or any(isinstance(value, mx.array) for value in model.values()):
+        return model.state
+    return {name: child for name, child in model.state.items() if name not in unread}
 
 
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
