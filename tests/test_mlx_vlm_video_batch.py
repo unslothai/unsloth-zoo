@@ -298,6 +298,32 @@ def test_collate_resizes_frames_with_the_cuda_factor(monkeypatch, patch, factor)
     assert factors == [factor]
 
 
+@pytest.mark.parametrize("num_frames, frames", [(32, 32), (None, None)])
+def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames, frames):
+    """Gemma 4 takes 32 frames per clip: the file is read at that count, as on CUDA."""
+    import unsloth_zoo.vision_utils as vu
+    from transformers.video_processing_utils import BaseVideoProcessor
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    counts = []
+    monkeypatch.setattr(
+        vu, "fetch_video",
+        lambda info, **k: (counts.append(k.get("clip_frames")), (np.zeros((2, 4, 4, 3), np.uint8), 1.0))[1],
+    )
+    processor = _FakeVideoProcessor()
+    processor.video_processor = type("VP", (), {
+        "sample_frames": BaseVideoProcessor.sample_frames, "do_sample_frames": True,
+        "num_frames": num_frames, "patch_size": 16, "model_input_names": ["num_frames_per_video"],
+    })()
+    _collate_vlm_batch([_collate_row("clips/a.mp4")], processor, 64, None)
+    row = {"prompt": _collate_row("clips/b.mp4")["messages"][:1], "completion": [{"role": "assistant", "content": "ok"}]}
+    try:
+        _collate_vlm_batch([row], processor, 64, None)
+    except Exception:
+        pass   # the stand-in processor cannot finish a prompt / completion row; the clip is read before that
+    assert counts and set(counts) == {frames}
+
+
 def test_collate_vlm_batch_mixed_video_and_text_rows(monkeypatch):
     import unsloth_zoo.vision_utils as vu
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
