@@ -32,7 +32,7 @@ def gc_module(monkeypatch):
     from unsloth_zoo import memory_budget
     monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (None, None))
     monkeypatch.setattr(memory_budget, "_windows_commit_headroom", lambda: None)
-    _fake_host(monkeypatch, total_gib = 64, available_gib = 32)    # whatever the runner has free
+    _fake_host(monkeypatch, total_gib = 64, available_gib = 32)
     monkeypatch.setattr(gc_module, "_host_allocator_held_bytes", lambda: None, raising = False)
     monkeypatch.setattr(gc_module, "_host_allocator_free_bytes", lambda: None, raising = False)
     monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)
