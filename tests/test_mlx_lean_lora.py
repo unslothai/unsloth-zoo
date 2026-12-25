@@ -214,6 +214,7 @@ def test_every_projection_of_a_model_takes_the_launch_on_every_step(dtype, quant
 def test_a_nested_draft_stops_the_launches_until_it_closes(drafts_close_first, monkeypatch):
     seen, stock = [], lora.LoRALinear.__call__
     monkeypatch.setattr(utils, "_lora_launch_works", lambda *args: True)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.Device(mx.gpu))
     monkeypatch.setattr(utils, "_lora_launch", lambda x, y, *args: seen.append(1) or y)
     layer, x = _layer(), mx.random.normal((2, 1, 64)).astype(mx.bfloat16)
     expected, plain, drafts = layer(x), utils.lean_lora_calls(("batch",)), utils.lean_lora_calls(("batch", "speculative"))
@@ -254,6 +255,8 @@ def test_other_shapes_drafts_and_the_switch_keep_the_stock_bits(monkeypatch):
     monkeypatch.setenv("UNSLOTH_MLX_LORA_KERNEL", "0")
     assert same(one)
     monkeypatch.delenv("UNSLOTH_MLX_LORA_KERNEL")
+    with mx.stream(mx.cpu):
+        assert same(one)  # after the GPU passed the probe
     same(one)
     assert seen
 

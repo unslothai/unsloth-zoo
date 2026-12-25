@@ -1188,7 +1188,7 @@ def lean_lora_calls(call=None):
     install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
                and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
     add, last = _add_lora() if install else None, [None, None]
-    single = os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0"
+    single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
     drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
     def lean(self, x):
