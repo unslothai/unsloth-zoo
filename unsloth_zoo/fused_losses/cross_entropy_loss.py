@@ -952,6 +952,7 @@ def _forward_quantized_head(lm_head):
 
 def _offloaded_head(lm_head):
     """accelerate keeps the weight in RAM or on disk: empty here, loaded by its hook for the module's own call only."""
+    while getattr(lm_head, "base_layer", None) is not None: lm_head = lm_head.base_layer
     weight = getattr(lm_head, "_parameters", {}).get("weight")
     return weight is not None and weight.device.type == "meta"
 

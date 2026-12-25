@@ -36,3 +36,19 @@ def test_offloaded_head_gives_the_same_loss_and_gradient(dtype, bias, autocast):
     tolerance = 1e-5 if dtype == torch.float32 and not autocast else 2e-2
     assert torch.allclose(a, b, rtol = tolerance)
     assert (ga - gb).norm() <= tolerance * ga.norm()
+
+
+def test_offloaded_head_under_a_disabled_adapter():
+    peft = pytest.importorskip("peft")
+    hidden, labels, losses = torch.randn(1, 9, 16), torch.randint(0, 64, (1, 9)), []
+    for offload in (False, True):
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(torch.nn.Linear(16, 64, bias = False))
+        model = peft.get_peft_model(model, peft.LoraConfig(target_modules = ["0"], r = 2))
+        head = model.base_model.model[0]
+        if offload:
+            weights = {key: value.clone() for key, value in head.base_layer.state_dict().items()}
+            hooks.attach_align_device_hook(
+                head.base_layer, execution_device = "cpu", offload = True, weights_map = weights)
+        with model.disable_adapter(): losses.append(unsloth_fused_lm_head_loss(hidden, head, labels).float())
+    assert torch.allclose(*losses, rtol = 1e-5)

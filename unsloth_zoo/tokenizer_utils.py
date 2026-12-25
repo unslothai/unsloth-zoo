@@ -634,12 +634,22 @@ def _undecorated(module):
 @contextlib.contextmanager
 def _loaded_offloaded_weights(modules):
     """The modules hold their real weights in RAM inside, and accelerate's empty ones again after; yields False if not."""
-    from accelerate.utils import align_module_device, has_offloaded_params
+    from accelerate.hooks import AlignDevicesHook
+    loaded = []
     # Outside inference mode: the parameters put back afterwards take part in training.
-    with torch.inference_mode(False), contextlib.ExitStack() as stack:
-        for module in modules:
-            if has_offloaded_params(module): stack.enter_context(align_module_device(module, "cpu"))
-        yield all(module.weight.device.type != "meta" for module in modules)
+    with torch.inference_mode(False):
+        try:
+            for module in modules:
+                hook = getattr(module, "_hf_hook", None)
+                if not isinstance(hook, AlignDevicesHook) or not hook.offload: continue
+                loaded.append((module, hook, hook.execution_device))
+                hook.execution_device = "cpu"
+                hook.pre_forward(module)
+            yield all(module.weight.device.type != "meta" for module in modules)
+        finally:
+            for module, hook, device in reversed(loaded):
+                hook.post_forward(module, None)
+                hook.execution_device = device
 
 
 @_maybe_inference_mode
