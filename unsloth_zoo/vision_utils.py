@@ -75,7 +75,7 @@ from collections.abc import Mapping
 
 import requests
 from packaging import version
-from typing import Callable, Union, Tuple, List, Dict, Sequence
+from typing import Callable, Union, Tuple, List, Dict, Optional, Sequence
 from itertools import takewhile
 # torchvision is optional (only the video reader needs it); guard the import so a CPU-only install can still import this module.
 try:
@@ -1290,8 +1290,16 @@ def _data_uri_head(source: str) -> bytes:
     return unquote_to_bytes(payload[:256])
 
 
-def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample_fps: bool = False) -> Union[torch.Tensor, list[Image.Image]]:
+def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample_fps: bool = False, clip_frames: Optional[int] = None) -> Union[torch.Tensor, list[Image.Image]]:
+    """`clip_frames`: frames per clip the processor takes at inference (`_fixed_frame_count`). The clip is then read at
+    that count and keeps its size, as the processor resizes it itself; None reads `FPS` frames per second and resizes here."""
+    keep_size = bool(clip_frames) and all(ele.get(k) is None for k in (
+        "min_pixels", "max_pixels", "total_pixels", "resized_height", "resized_width",
+    ))
     if isinstance(ele["video"], str):
+        if clip_frames and all(ele.get(k) is None for k in ("fps", "nframes", "min_frames", "max_frames")):
+            even = ceil_by_factor(clip_frames, FRAME_FACTOR)
+            ele = dict(ele, min_frames = even, max_frames = even)
         # Pick the decoder first: if none is installed, a temp file would strand.
         video_reader_backend = get_video_reader_backend()
         # The decoders fetch remote URLs and follow redirects with no way to refuse, so download through the guard and decode a local file.
@@ -1340,6 +1348,9 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
                 try: os.unlink(downloaded)
                 except OSError: pass
 
+        if keep_size:
+            return (video, sample_fps) if return_video_sample_fps else video
+
         nframes, _, height, width = video.shape
         min_pixels = ele.get("min_pixels", VIDEO_MIN_PIXELS)
         total_pixels = ele.get("total_pixels", VIDEO_TOTAL_PIXELS)
@@ -1376,10 +1387,10 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
         process_info.pop("type", None)
         process_info.pop("video", None)
         images = [
-            fetch_image({"image": video_element, **process_info}, size_factor=image_factor)
+            fetch_image({"image": video_element, **process_info}, size_factor=None if keep_size else image_factor)
             for video_element in ele["video"]
    ]
-        nframes = ceil_by_factor(len(images), FRAME_FACTOR)
+        nframes = len(images) if clip_frames else ceil_by_factor(len(images), FRAME_FACTOR)
         if len(images) < nframes:
             images.extend([images[-1]] * (nframes - len(images)))
         if return_video_sample_fps:
@@ -1453,8 +1464,8 @@ def video_processor_kwargs(processor, videos, fps):
     the matching flat list of sample rates. transformers 5 ignores `fps=` here and reads the rate
     from `video_metadata` (else assumes 24 fps), which collapses Qwen2.5-VL temporal positions and
     makes Qwen3-VL drop most frames; a list `fps=` is rejected outright.
-    Fixed-count samplers (Gemma 4, `num_frames=32`) cannot sample a shorter clip, so every clip
-    is resampled to that count here instead and the processor told not to resample.
+    Fixed-count samplers (Gemma 4, `num_frames=32`) cannot sample a shorter clip, so longer clips
+    are sampled down to that count here instead and the processor told not to resample.
     Rate samplers (Qwen3-VL, 2 fps) would thin a clip whose message asked for a higher `fps`, so
     they are told the same (see `_second_sampling_loses_frames`).
     """
@@ -1464,14 +1475,16 @@ def video_processor_kwargs(processor, videos, fps):
         return videos, {"fps": collapse_fps(fps)}
     video_processor = getattr(processor, "video_processor", None)
     cap = _fixed_frame_count(video_processor)
+    # Processors that count the frames per clip take short clips as they are; older ones stack the clips into one
+    # tensor, so there every clip gets exactly cap frames and short ones repeat some.
+    stacks = "num_frames_per_video" not in (getattr(video_processor, "model_input_names", None) or ())
     metadata, new_videos, i = [], [], 0
     for per_example in videos:
         kept = []
         for video in per_example:
             n = int(video.shape[0]) if hasattr(video, "shape") else len(video)
             indices = list(range(n))
-            if cap and n != cap:
-                # Every clip gets exactly cap frames (short ones repeat frames) because the processor stacks clips into one tensor.
+            if cap and (n > cap or (n < cap and stacks)):
                 indices = torch.linspace(0, n - 1, cap).round().long().tolist()
                 video = video[indices] if hasattr(video, "shape") else [video[j] for j in indices]
             rate = float(fps[i])
@@ -1627,6 +1640,7 @@ def process_vision_info(
     size_factor: int = IMAGE_FACTOR,
     return_video_kwargs: bool = False,
     keep_image_size: bool = False,
+    clip_frames: Optional[int] = None,
 ) -> Tuple[Union[List[Image.Image], None], Union[List[Union[torch.Tensor, List[Image.Image]]], None]]:
     
     vision_infos = extract_vision_info(conversations)
@@ -1639,7 +1653,9 @@ def process_vision_info(
         if "image" in vision_info or "image_url" in vision_info:
             image_inputs.append(fetch_image(vision_info, size_factor=None if keep_image_size else size_factor))
         elif "video" in vision_info:
-            video_input, video_sample_fps = fetch_video(vision_info, image_factor=size_factor, return_video_sample_fps=True)
+            video_input, video_sample_fps = fetch_video(
+                vision_info, image_factor=size_factor, return_video_sample_fps=True, clip_frames=clip_frames,
+            )
             video_sample_fps_list.append(video_sample_fps)
             video_inputs.append(video_input)
         else:
@@ -1653,7 +1669,7 @@ def process_vision_info(
     return image_inputs, video_inputs
 
 
-def _process_videos_only(messages, size_factor):
+def _process_videos_only(messages, size_factor, clip_frames=None):
     """(clips, {"fps": rates}) of the video parts, for rows whose images come from an `images` column."""
     parts = [
         part for message in messages if isinstance(message.get("content"), list)
@@ -1663,7 +1679,7 @@ def _process_videos_only(messages, size_factor):
     if not parts:
         return [], None
     _, videos, video_kwargs = process_vision_info(
-        [{"content": parts}], size_factor=size_factor, return_video_kwargs=True,
+        [{"content": parts}], size_factor=size_factor, return_video_kwargs=True, clip_frames=clip_frames,
     )
     return videos, video_kwargs
 
@@ -2687,17 +2703,21 @@ class UnslothVisionDataCollator:
             for img in images if img is not None
         ]
 
+    def _clip_frames(self):
+        return _fixed_frame_count(getattr(getattr(self, "processor", None), "video_processor", None))
+
     def _extract_images_videos_for_example(self, example, messages):
         # images=None means no column value: fall back to images embedded in the messages, as the PC path does.
         if example.get("images") is not None:
             image = self._load_column_images(example["images"])
-            video, video_kwarg = _process_videos_only(messages, self.patch_size*2)
+            video, video_kwarg = _process_videos_only(messages, self.patch_size*2, self._clip_frames())
         else:
             image, video, video_kwarg = process_vision_info(
                 messages,
                 size_factor=self.patch_size*2,
                 return_video_kwargs=True,
                 keep_image_size=True,
+                clip_frames=self._clip_frames(),
             )
             if image is None: image = []
             if video is None: video = []
@@ -2823,13 +2843,14 @@ class UnslothVisionDataCollator:
             # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
             if column is not None and len(column) > 0:
                 imgs = self._load_column_images(column)
-                vids, vids_kwarg = _process_videos_only(msg_list, self.patch_size*2)
+                vids, vids_kwarg = _process_videos_only(msg_list, self.patch_size*2, self._clip_frames())
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
                     msg_list,
                     size_factor=self.patch_size*2,
                     return_video_kwargs=True,
                     keep_image_size=True,
+                    clip_frames=self._clip_frames(),
                 )
                 if imgs is None: imgs = []
                 if vids is None: vids = []
