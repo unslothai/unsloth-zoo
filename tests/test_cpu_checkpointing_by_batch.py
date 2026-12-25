@@ -167,3 +167,37 @@ def test_logits_to_keep_bounds_the_unchunked_loss(tmp_path, monkeypatch):
     assert seen
     for length, (kept, chunked) in seen:
         assert chunked or 0 < kept <= length
+
+
+@pytest.mark.parametrize("room, expected", [(2, [0, 0]), (1, [0, 2])])
+def test_two_forwards_of_one_loss_share_the_limit(tmp_path, monkeypatch, room, expected):
+    """TRL < 0.24 scores the chosen and the rejected rewards in two forwards, both kept until backward."""
+    from types import SimpleNamespace
+
+    from unsloth_zoo.cpu import trainer as cpu_trainer
+    for name in ("UNSLOTH_CPU_AUTO_GC", "UNSLOTH_CPU_PARTIAL_GC", "UNSLOTH_CPU_PREFERENCE_AUTO_GC"):
+        monkeypatch.delenv(name, raising = False)
+    model, _ = _tiny(tmp_path)
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
+    model.train()
+    model._unsloth_cpu_gradient_checkpointing = "unsloth"
+    layers = [m for m in model.modules() if type(m).__name__ == "LlamaDecoderLayer"]
+    ids, recomputed = torch.arange(5, 21).view(2, 8), []
+    layers[0].register_forward_pre_hook(lambda *_: recomputed.append(sum(m.gradient_checkpointing for m in layers)))
+
+    class RewardTrainer:
+        args = SimpleNamespace(gradient_checkpointing = True)
+
+        def compute_loss(self):
+            return model(input_ids = ids).logits.mean() - model(input_ids = ids).logits.mean()
+    RewardTrainer.__module__ = "trl.trainer.reward_trainer"
+    trainer = RewardTrainer()
+    trainer.model = model
+    needed = cpu_trainer._activation_bytes_without_checkpointing(model, 2, 8, True)
+    monkeypatch.setattr(cpu_trainer, "available_ram", lambda: 2 * room * needed + cpu_trainer._optimizer_bytes(model))
+    with cpu_trainer._checkpointing_by_batch(trainer):
+        for _ in range(2):  # the next step starts from the whole limit again
+            recomputed.clear()
+            loss = trainer.compute_loss()
+            assert recomputed == expected
+            loss.backward()

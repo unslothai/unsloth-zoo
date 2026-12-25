@@ -1924,14 +1924,14 @@ class _checkpointing_by_batch:
     recomputes only the decoder layers whose activations do not fit, from the batch's real shape. GRPO and RLOO know
     their row length only then, and TRL checkpoints every layer again after a no-grad forward, so a choice made
     before training would not last. Half of the RAM left free at the first such forward is the limit for all of them.
-    The flags matter during the forward only (backward follows the recorded graph) and are back when it returns.
-    The hooks are on the model during compute_loss only: with hooks, generating took 3 to 11% longer on x86 without
-    native bf16 (8 x 128 tokens touched 0.3 GB of fresh pages more).
+    The flags matter during the forward only: backward follows the recorded graph.
+    The hooks are on the model during compute_loss only, because they slow down generating.
     UNSLOTH_CPU_AUTO_GC=0 and UNSLOTH_CPU_PARTIAL_GC=0 turn it off, wholly or for a part of the layers."""
 
     def __init__(self, trainer):
         self.trainer, self.budget = trainer, None
         self.off, self.call, self.said, self.installed = [], {}, False, False
+        self.used = 0  # by earlier forwards of the same loss: TRL < 0.24 scores chosen and rejected rewards apart
 
     def __enter__(self):
         try:
@@ -1956,6 +1956,7 @@ class _checkpointing_by_batch:
 
         @functools.wraps(original)
         def compute_loss(*args, **kwargs):
+            self.used = 0
             handles = [backbone.register_forward_pre_hook(self._before, with_kwargs = True),
                        backbone.register_forward_hook(self._after, always_call = True)]
             if owner is not None:
@@ -2030,12 +2031,13 @@ class _checkpointing_by_batch:
         if self.budget is None:
             available, ranks = available_ram(), _local_ranks()
             self.budget = 0 if available is None else (available - _optimizer_bytes(self.model) * ranks) // 2 // ranks
-        eager = _eager_layers((needed, loss, count, kept_input, widest), self.budget)
+        eager = _eager_layers((needed, loss, count, kept_input, widest), self.budget - self.used)
         if eager < count:
             from .loader import _non_reentrant_checkpointing_on
             if os.environ.get("UNSLOTH_CPU_PARTIAL_GC", "1").strip().lower() in ("0", "false", "no", "off") \
                     or not _non_reentrant_checkpointing_on(self.model):
                 eager = 0
+        self.used += needed if eager == count else loss + (count - eager) * kept_input + eager * widest
         if eager < 1:
             return
         self.off = self.layers[count - eager:]
