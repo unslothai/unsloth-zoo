@@ -297,3 +297,31 @@ def test_the_first_image_reads_them_on_another_thread_and_refuses_a_checkpoint_w
     for _ in range(2):
         with pytest.raises(RuntimeError, match = "was written to"):
             model.audio_tower(x)
+
+
+@pytest.mark.parametrize("use, unread", [  # TOWER: this file is part of the source that the loader reads
+    ("return TOWER(x)", True),
+    ("return TOWER(x.astype(TOWER.weight.dtype))", True),
+    ("return None if TOWER is None else TOWER(x)", True),
+    ("return x @ TOWER.weight.T", False),
+    ("return TOWER.encode(x)", False),
+    ("return encode(TOWER, x)", False),
+    ("tower = TOWER\n        return tower.encode(x)", False),
+])
+def test_a_tower_the_model_uses_in_parts_is_read_at_load(checkpoint, monkeypatch, use, unread):
+    import sys
+    import types
+
+    source = f"class Model(Base):\n    def encode_image(self, x):\n        {use}\n".replace("TOWER", "self." + "vision_tower")
+    module = types.ModuleType("mlxs_family")
+    module.Base = _Model
+    exec(source, vars(module))
+    module.Model.__module__ = "mlxs_family"
+    monkeypatch.setitem(sys.modules, "mlxs_family", module)
+    real = loader.inspect.getsource
+    monkeypatch.setattr(loader.inspect, "getsource", lambda found: source if found is module else real(found))
+    model = module.Model(checkpoint)
+    loader._leave_media_weights_unread(model, text_only = False)
+    assert ("vision_tower" in model._unsloth_unread_modules) is unread and "audio_tower" in model._unsloth_unread_modules
+    loader._leave_media_weights_unread(model)  # text alone never runs it
+    assert "vision_tower" in model._unsloth_unread_modules
