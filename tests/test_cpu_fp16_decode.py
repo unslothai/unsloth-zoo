@@ -479,3 +479,14 @@ def test_packs_of_changed_weights_take_the_room_of_the_old_ones(no_bf16, monkeyp
         assert len(no_bf16._prepare(model)) == 15 and kept.low == runtime._step_leaves() and not kept.as_before
         for module, entry in no_bf16._PACKS.items():
             no_bf16._PACKS[module] = (None, entry[1])
+
+
+def test_weights_that_fp16_cannot_hold_take_no_room(no_bf16, monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    model, kept = _tiny_llama(bf16_stored = False), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(no_bf16, "_packable", lambda weight: False)
+    kept.reset(training = True)
+    kept.note(low := runtime._step_leaves() + 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model)))
+    assert not no_bf16._prepare(model) and no_bf16._PACKS and kept.low == low

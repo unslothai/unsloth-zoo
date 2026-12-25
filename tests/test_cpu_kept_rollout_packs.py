@@ -246,3 +246,15 @@ def test_packs_of_changed_weights_take_the_room_of_the_old_ones(float32_cpu):
         assert kept.low == runtime._step_leaves() and not kept.as_before
         for module, entry in dd._KEPT.items():
             dd._KEPT[module] = (None, *entry[1:])
+
+
+def test_layers_fp16_cannot_hold_take_no_room(float32_cpu, monkeypatch):
+    model, kept = _model("gguf").train(), runtime.kept_beside_steps
+    found = [(m, "gguf") for m in _layers(model)]
+    answers = iter([False, True] * len(found))
+    monkeypatch.setattr(dd, "_fits_fp16", lambda weight: next(answers))
+    kept.reset(training = True)
+    kept.note(runtime._step_leaves() + 2 * dd._numel(found))
+    dd._kept_packs(found, "fbgemm", 2)
+    without = [entry for entry in found if dd._KEPT[entry[0]][2] is None]
+    assert 0 < len(without) < len(found) and kept.low == runtime._step_leaves() + 2 * dd._numel(without)

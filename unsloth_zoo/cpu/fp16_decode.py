@@ -256,6 +256,7 @@ def _prepare(model, partial = False):
             todo.append(entry)
         else:
             _PACKS[entry[0]] = (entry[2], None)  # checked once while the weight is unchanged
+            kept_beside_steps.changed(-2 * entry[0].weight.numel())
     if todo:
         jobs = []
         for module, is_head, _, _ in todo:

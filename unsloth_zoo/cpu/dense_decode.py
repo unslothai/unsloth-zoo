@@ -180,6 +180,8 @@ def _kept_packs(found, library, rows):
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():
             (_build_onednn if library == "onednn" else _build_fbgemm)(fitting, rows)
+        # fp16 cannot hold these: they have no pack.
+        kept_beside_steps.changed(-2 * _numel([entry for entry in fitting if entry[0] in _KEPT and _KEPT[entry[0]][2] is None]))
     return {module: _KEPT[module] for module, _ in found if module in _KEPT}
 
 
