@@ -6891,6 +6891,25 @@ _MODELING_FILE_ORIGINALS = {}
 _MODELING_FILE_KEYS = {}
 
 
+def _sync_package_classes(modeling_file, model_location, names):
+    """Point the packages above modeling_file at its current classes; lazy packages cache what they were asked for."""
+    parts = model_location.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        package = sys.modules.get(".".join(parts[:end]))
+        if package is None:
+            continue
+        # vars(), not getattr: a lazy package would import whatever it is asked for.
+        exported = vars(package)
+        for name in names:
+            held, current = exported.get(name), vars(modeling_file).get(name)
+            if held is current or not isinstance(held, type) or not isinstance(current, type):
+                continue
+            if held.__module__ == modeling_file.__name__ or held.__module__.rsplit(".", 1)[
+                -1
+            ].startswith("unsloth_compiled_module_"):
+                exported[name] = current
+
+
 def _compiled_source_key():
     """Env decisions baked into the generated module source at compile time."""
     return (
@@ -6913,6 +6932,11 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
                 getattr(modeling_file, container)[key] = value
         except Exception:
             pass
+    _sync_package_classes(
+        modeling_file,
+        model_location or modeling_file.__name__,
+        [key for container, key in originals if container is None],
+    )
     vars(modeling_file).pop("__UNSLOTH_PATCHED__", None)
     from unsloth_zoo.temporary_patches import TEMPORARY_PATCHES
 
@@ -8479,6 +8503,7 @@ def unsloth_compile_transformers(
         except:
             pass
     pass
+    _sync_package_classes(modeling_file, model_location, replacement_classes)
 
     patch_output_capture_targets(modeling_file, replacement_classes)
 
