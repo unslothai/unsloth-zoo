@@ -80,12 +80,11 @@ def _decode(module, kind, dtype):
     return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
 
 
-# 4-bit layer (or the LM head) -> (weight key, library, pack, ref to the weight), kept between rollouts as the base is
-# frozen. A pack of None: fp16 cannot hold this weight. Weak: a deepcopy carries none.
+# Per kept layer: (key, library, pack, ref to the packed weight); a None pack means fp16 cannot hold the weight.
 _KEPT = weakref.WeakKeyDictionary()
-_KEPT_RAM_SHARE = 0.35  # the unpacked float32 weights of a rollout may take half (_RAM_SHARE), so less is taken at the peak
-_FBGEMM_MAX_ROWS = 256  # longer prefills are faster through the layer's own forward
-_FP16_ROW_ERROR = 2 ** -10  # rounding to fp16 is at most 2^-11 of a value; more means values too small for it
+_KEPT_RAM_SHARE = 0.35  # below _RAM_SHARE, since the rollout's unpacked float32 weights also sit in RAM at the peak
+_FBGEMM_MAX_ROWS = 256
+_FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error means values underflow
 
 
 def _kept_enabled():
@@ -97,17 +96,15 @@ def _keep(module, key, library, pack, weight):
 
 
 def _is_current(entry, module, kind):
-    """The ref too: each PEFT merge / unmerge of a bitsandbytes layer makes a new weight, often at a freed one's address."""
+    """Checks the weight ref too: PEFT merge/unmerge makes a new weight, often at a freed address."""
     return entry[3]() is _packed(module, kind) and entry[0] == _key(module, kind)
 
 
 def release_kept_packs(model):
-    """Drops the packs of ``model``'s layers (for_inference: eval-mode generate never reads them)."""
     return sum(_KEPT.pop(module, None) is not None for module in model.modules())
 
 
 def _fits_fp16(weight):
-    """No value overflows, and no row (one output) loses more than fp16's normal rounding to underflow."""
     half = weight.half().float()
     if not bool(torch.isfinite(half).all()):
         return False
@@ -115,7 +112,6 @@ def _fits_fp16(weight):
 
 
 def _pack_library(dtype, model, rows):
-    """"onednn" (bf16 weights and maths) or "fbgemm" (fp16 weights, float32 maths) where one serves this rollout."""
     if not _kept_enabled() or not model.training or rows is None or not 1 <= rows <= 64:
         return None
     from .runtime import cpu_bf16_supported
@@ -127,7 +123,6 @@ def _pack_library(dtype, model, rows):
 
 
 def _dense_head(model):
-    """[(head, "head")] for a frozen bf16 LM head, which fp16_decode and onednn_decode leave out of 4-bit bf16 models."""
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
     if type(head) is not torch.nn.Linear or "forward" in head.__dict__:
         return []
@@ -137,8 +132,7 @@ def _dense_head(model):
 
 
 def _kept_packs(found, library, rows):
-    """{layer: entry} from _KEPT or built now; None when the missing ones do not fit in RAM."""
-    missing = [(module, kind) for module, kind in found
+    missing =[(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
         from .runtime import _local_world_size, available_ram
@@ -159,7 +153,6 @@ def _build_onednn(missing, rows):
 
 
 def _build_fbgemm(missing, rows):
-    """FBGEMM packs one matrix per thread (the op releases the GIL); at most one unpacked weight per thread waits."""
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     from .fp16_decode import _fbgemm_engine, _quantized_engine
@@ -182,8 +175,7 @@ def _build_fbgemm(missing, rows):
 
 
 class _rollout_packs:
-    """The packs of one generate, looked up or built at its first call: only then is the dtype known in which the layers
-    compute (accelerate puts autocast around the model's forward)."""
+    """Looks up or builds the packs at the first call: only then is the autocast dtype known."""
 
     def __init__(self, model, found, rows):
         self.model, self.found, self.rows = model, found, rows
@@ -203,8 +195,7 @@ class _rollout_packs:
 
 
 def _kept_forward(module, kind, own, dense, packs):
-    """Answers from the module's pack. Without one ``dense`` (its unpacked weight) does; ``own``, the layer's forward,
-    takes a prompt too long for the fp16 kernel, so that no unpacked copy stays beside the pack."""
+    """Long fbgemm prompts go to ``own`` (the layer's forward), so no unpacked copy stays beside the pack."""
     def wrapped(x, *args, **kwargs):
         if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
             return own(x, *args, **kwargs)
