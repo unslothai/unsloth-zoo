@@ -186,3 +186,102 @@ def test_off_switch_user_size_and_the_same_graph():
     assert (on["size"], off["size"], user["size"]) == (faster_tracing._SYMPY_CACHE_SIZE, 1000, 2000)
     assert off["plain"] and off["first"] < faster_tracing._GC_THRESHOLD
     assert on["first"] == (off["first"] if _TORCH_DEFERS else faster_tracing._GC_THRESHOLD)
+
+
+_KERNEL = '''
+import triton
+@triton_heuristics.reduction(
+    size_hints={'x': 2048, 'r0_': 256},
+    filename=__file__,
+)
+@triton.jit
+def triton_red_fused_sum_0(in_ptr0, out_ptr0, xnumel, r0_numel, XBLOCK : tl.constexpr, R0_BLOCK : tl.constexpr):
+    xoffset = tl.program_id(0) * XBLOCK   # a comment
+    tmp0 = tl.load(in_ptr0 + (xoffset
+                              + 1), xmask, other=0.0)
+
+    tl.store(out_ptr0, tmp0, xmask)
+'''
+_PLAIN = {
+    "last in the file": _KERNEL,
+    "code after it": _KERNEL + "\n\nx = 1\n",
+    "another kernel after it": _KERNEL + "\n@triton.jit\ndef triton_poi_1(a):\n    return a\n",
+}
+_ODD = {   # the plain rule could be wrong: Python's own way
+    "comment at the end": _KERNEL + "    # done\n",
+    "comment after it": _KERNEL + "# done\nx = 1\n",
+    "text over lines": _KERNEL.replace("    tmp0 =", '    text = """\nabc\n"""\n    tmp0 ='),
+    "bracket over lines": _KERNEL.replace("(in_ptr0 + (xoffset\n", "(in_ptr0 + (xoffset\n+ 2\n"),
+    "header over lines": _KERNEL.replace("(in_ptr0, out_ptr0,", "(in_ptr0,\n        out_ptr0,"),
+}
+
+
+def _kernel_function(tmp_path, text):
+    path = tmp_path / "kernel.py"
+    path.write_text(text)
+    code = next(c for c in compile(text, str(path), "exec").co_consts if getattr(c, "co_name", "").startswith("triton_red"))
+    return type(_layer)(code, {"__name__": "kernel"})
+
+
+@pytest.mark.parametrize("name", [*_PLAIN, *_ODD])
+def test_a_kernels_source_lines_are_the_ones_inspect_finds(tmp_path, monkeypatch, name):
+    import inspect
+
+    function = _kernel_function(tmp_path, {**_PLAIN, **_ODD}[name])
+    expected = inspect.getsourcelines(function)
+    if name in _PLAIN:
+        monkeypatch.setattr(inspect, "getblock", None)   # without tokenizing
+    assert faster_tracing._source_lines(function) == expected
+
+
+def test_other_functions_take_the_usual_way():
+    import inspect
+
+    assert faster_tracing._source_lines(_layer) == inspect.getsourcelines(_layer)
+
+
+def test_nonlocals_are_the_ones_inspect_finds():
+    import inspect
+
+    size, unused = 3, 4
+
+    def inner(x):
+        return x + size + len(str(unused))
+
+    class Holder:
+        def method(self):
+            return size
+
+    for function in (inner, _layer, Holder().method):
+        assert faster_tracing._nonlocals_only(function).nonlocals == inspect.getclosurevars(function).nonlocals
+    with pytest.raises(TypeError):
+        faster_tracing._nonlocals_only(len)
+
+
+def test_kernels_keep_their_cache_key(tmp_path):
+    """Another key would compile every cached kernel again."""
+    import subprocess
+
+    path = tmp_path / "kernel.py"
+    path.write_text(_KERNEL.replace("@triton_heuristics.reduction(\n    size_hints={'x': 2048, 'r0_': 256},\n"
+                                    "    filename=__file__,\n)\n", "").replace("import triton", "import triton, triton.language as tl"))
+    child = (
+        "import sys, importlib.util\n"
+        "import triton\n"
+        "if 'stub' in (triton.__file__ or ''): print('KEY stub'); raise SystemExit\n"
+        "spec = importlib.util.spec_from_file_location('ft', sys.argv[1]); ft = importlib.util.module_from_spec(spec); spec.loader.exec_module(ft)\n"
+        "if sys.argv[3] == '1': assert ft.plain_kernel_inspection() and ft.plain_kernel_inspection()\n"
+        "import inspect\n"
+        "if sys.argv[3] == '1': inspect.getblock = None\n"
+        "spec = importlib.util.spec_from_file_location('kernel', sys.argv[2]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "k = m.triton_red_fused_sum_0; print('KEY', k.cache_key, k.starting_line_number)\n"
+    )
+    keys = []
+    for patched in ("0", "1"):
+        run = subprocess.run([sys.executable, "-c", child, faster_tracing.__file__, str(path), patched],
+                             capture_output = True, text = True, timeout = 300)
+        if "No module named 'triton'" in run.stderr:
+            pytest.skip("no Triton here")
+        assert run.returncode == 0, run.stderr[-2000:]
+        keys.append(run.stdout.split("KEY ")[1])
+    assert keys[0] == keys[1]
