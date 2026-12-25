@@ -143,6 +143,27 @@ def token_average_scale(trainer, num_items_in_batch):
     return trainer.accelerator.num_processes if args.n_gpu <= 1 else args.n_gpu
 
 
+class _MTPRowLabels:
+    """Expose the first draft step's targets before Trainer counts the accumulation window."""
+
+    def __init__(self, collate):
+        self.collate = collate
+
+    def __call__(self, features):
+        batch = self.collate(features)
+        labels = batch.get("labels")
+        if labels is None:
+            labels = batch["input_ids"]
+        # Chain p starts from (h[p-1], x[p]) with p >= 1. The first prediction is x[2].
+        labels = labels.clone()
+        labels[:, :2] = -100
+        mask = batch.get("attention_mask")
+        if mask is not None:
+            valid = mask.bool()
+            labels[:, 1:].masked_fill_(~(valid[:, :-1] & valid[:, 1:]), -100)
+        return {**batch, "labels": labels}
+
+
 class UnslothMTPTrainer(Trainer):
     """Trains a draft MTP head against a frozen target, one target pass per batch; model is the only trainable module, target_model stays frozen."""
 
@@ -170,6 +191,7 @@ class UnslothMTPTrainer(Trainer):
             if pad is None:
                 pad = getattr(tokenizer, "eos_token_id", 0) or 0
             kwargs["data_collator"] = MTPDataCollator(pad)
+        kwargs["data_collator"] = _MTPRowLabels(kwargs["data_collator"])
         super().__init__(model = model, args = args, **kwargs)
         # compute_loss normalizes by num_items_in_batch itself, so the Trainer must not also divide by GA.
         self.model_accepts_loss_kwargs = True
