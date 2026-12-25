@@ -85,6 +85,7 @@ from .inductor_nonowning_inplace import *
 from unsloth_zoo.inductor_thread_compile import patch_inductor_threaded_kernels
 from .remote_code_vlm import *
 from .vl_video_rope_index import *
+from .ascend_pto_rope import *
 # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
 from .utils import (
     eager_fallback_state,
