@@ -4083,8 +4083,15 @@ def patch_GptOssModel():
                     **kwargs,
                 )
                 _actual_experts = _unwrap_peft_experts(decoder_layer.mlp.experts)
-                routed = routed_mlp_forward(decoder_layer.mlp, hidden_states, epoch = routed_epoch)
-                if routed is not None:
+                split = "_unsloth_tp_expert_shard" in decoder_layer.mlp.__dict__
+                routed = None if split else routed_mlp_forward(decoder_layer.mlp, hidden_states, epoch = routed_epoch)
+                if split:
+                    # Expert parallel: this rank holds E / ep experts, and the kernels below index all E.
+                    # The block's own forward sends each token to the rank that holds its expert.
+                    hidden_states = decoder_layer.mlp(hidden_states)
+                    if isinstance(hidden_states, tuple):
+                        hidden_states = hidden_states[0]
+                elif routed is not None:
                     hidden_states = routed
                 elif hasattr(_actual_experts, "gate_up_projs"):
                     hidden_states = moe_forward_inference(
