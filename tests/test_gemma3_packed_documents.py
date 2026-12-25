@@ -14,8 +14,7 @@ import unsloth_zoo.temporary_patches.gemma as gemma
 from unsloth_zoo.temporary_patches import sdpa_gqa
 
 LENGTHS = (21, 33, 9, 34, 1)
-# The forced float32 path rounds queries and keys to fp16, so the last bit of a CPU matmul moves a logit by up to 1.4e-4.
-# Documents that mix move one by 0.4.
+# Forced float32 rounds q/k to fp16, so a CPU matmul's last bit moves a logit by up to 1.4e-4; mixed documents move one by 0.4.
 LOGIT_ATOL = 1e-3
 
 
@@ -64,7 +63,6 @@ def test_each_document_reads_only_itself(model):
     weights = [p for p in model.parameters() if p.requires_grad]
     for got, want in zip(torch.autograd.grad(packed.square().sum(), weights),
                          torch.autograd.grad(alone.square().sum(), weights)):
-        # Up to 5e-4 of the largest gradient on AVX2; documents that mix are off by 0.4 of it.
         torch.testing.assert_close(got, want, atol = 1e-3 * float(want.abs().max()), rtol = 0)
 
 

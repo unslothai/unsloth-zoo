@@ -99,7 +99,7 @@ def test_the_warning_names_the_library_that_moved(tmp_path, monkeypatch):
     _rewrite_trl_stamp(path, "0.0.1-stale")
 
     monkeypatch.setenv("UNSLOTH_COMPILE_OVERWRITE", "0")
-    # Read at the logger: what caplog sees depends on the process wide logging state and on what was warned before.
+    # Not caplog: what caplog sees depends on process-wide logging state and earlier warnings.
     seen = []
     monkeypatch.setattr(compiler.logger, "warning_once", lambda message, *args: seen.append(message), raising=False)
     _emit(tmp_path, monkeypatch, overwrite=False)
