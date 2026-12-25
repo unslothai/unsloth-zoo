@@ -723,6 +723,7 @@ class _FakeAttempt:
                 cache_dir = params.get("cache_dir"),
                 subfolder = params.get("subfolder"),
                 force_download = params.get("force_download"),
+                restarts_partials = bool(params.get("_restart_partials")),
                 disable_xet = disable_xet,
                 repo_type = repo_type,
             )
@@ -1780,15 +1781,15 @@ def test_retry_status_failure_does_not_abort_fallback(monkeypatch):
     assert [c.disable_xet for c in fake.calls] == [False, False, True]
 
 
-def test_unclearable_partial_forces_clean_redownload(hf_cache, monkeypatch):
-    """When prep cannot clear an unsafe partial, the HTTP attempt forces a clean re-download rather than resume over it."""
+def test_unclearable_partial_restarts_only_its_file(hf_cache, monkeypatch):
     # The autouse fixture makes _default_prepare_for_http a no-op (partial left in place).
     (_blobs_dir(hf_cache, DL_REPO) / "x.incomplete").write_bytes(b"abc")
     fake = _install(monkeypatch, [("stall", None), ("stall", None), ("ok", "/cache/x")])
     out = xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
     assert out == "/cache/x"
-    # Neither Xet attempt is forced: Xet rewrites from zero, and forcing discards finalized blobs.
-    assert [c.force_download for c in fake.calls] == [False, False, True]
+    # Xet rewrites from zero, and a repo-wide force discards finalized blobs, so no attempt is forced.
+    assert [c.restarts_partials for c in fake.calls] == [False, False, True]
+    assert [c.force_download for c in fake.calls] == [False, False, False]
 
 
 # Snapshot variant: in-process fast path on a warm cache, else watched download.

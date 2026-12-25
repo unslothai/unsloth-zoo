@@ -47,7 +47,9 @@ from __future__ import annotations
 
 import builtins
 import errno
+import functools
 import importlib.util
+import inspect
 import math
 import multiprocessing as mp
 import logging
@@ -1816,8 +1818,39 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
     return on_xet
 
 
+def _restart_files_with_a_partial() -> bool:
+    """Patch this process's hub: a leftover <etag>.incomplete restarts its file from byte 0, finished files stay. False if unpatchable."""
+    try:
+        from huggingface_hub import file_download
+
+        original = file_download._download_to_tmp_and_move
+        if not {"incomplete_path", "destination_path", "force_download"} <= set(
+            inspect.signature(original).parameters
+        ):
+            return False
+    except Exception:
+        return False
+
+    @functools.wraps(original)
+    def _download_to_tmp_and_move(*args, **kwargs):
+        # Older hubs append to that name (newer ones never open it); force_download makes the hub remove it first.
+        # A finished blob needs nothing: another download completed it while this one waited for the lock.
+        call = inspect.signature(original).bind(*args, **kwargs)
+        if (
+            os.path.lexists(call.arguments["incomplete_path"])
+            and not os.path.exists(call.arguments["destination_path"])
+        ):
+            call.arguments["force_download"] = True
+        return original(*call.args, **call.kwargs)
+
+    file_download._download_to_tmp_and_move = _download_to_tmp_and_move
+    return True
+
+
 def _child_download(*, kind: str, params: dict, token: Optional[str], repo_type: str) -> str:
     """Run the actual HF download for one attempt inside the spawn child."""
+    if params.get("_restart_partials") and not _restart_files_with_a_partial():
+        params = {**params, "force_download": True}
     if kind == "snapshot":
         from huggingface_hub import snapshot_download
 
@@ -2898,11 +2931,25 @@ def _download_with_xet_fallback(
                         "and keeping every completed one.", label
                     )
                 else:
-                    logger.warning(
-                        "Unsafe partial for '%s' could not be cleared; forcing a clean "
-                        "HTTP re-download instead of an unsafe resume.", label
+                    restart_files = (
+                        kind == "snapshot"
+                        and bool(survivors)
+                        and all(name.endswith(INCOMPLETE_SUFFIX) for name in survivors)
                     )
-                    params = {**params, "force_download": True}
+                    if survivors and all(_partial_name_is_process_unique(name) for name in survivors):
+                        logger.info("Another download of '%s' seems to be running (or was stopped).", label)
+                    elif restart_files:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; fetching its file from the start "
+                            "instead of an unsafe resume, and keeping every completed one.", label
+                        )
+                    else:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; forcing a clean "
+                            "HTTP re-download instead of an unsafe resume.", label
+                        )
+                    # Unique names too: an older hub would append to a shared-name partial that appears meanwhile
+                    params = {**params, "_restart_partials" if restart_files else "force_download": True}
                     forced_clean_redownload = True
         elif disable_xet:
             # Re-check before each HTTP child; the force is released only when no *.incomplete file remains
@@ -2910,10 +2957,10 @@ def _download_with_xet_fallback(
             if forced_clean_redownload:
                 if present is not None and not present:
                     forced_clean_redownload = False
-                    params = {**params, "force_download": caller_force_download}
+                    params = {**params, "force_download": caller_force_download, "_restart_partials": False}
                 else:
                     logger.debug(
-                        "Keeping force_download for '%s': %s",
+                        "Keeping the clean re-download for '%s': %s",
                         label,
                         "cache not inspectable" if present is None
                         else f"{len(present)} partial(s) still present",
@@ -2921,11 +2968,11 @@ def _download_with_xet_fallback(
             elif present:
                 # An uninspectable cache leaves the guard as it was; no forced re-download without positive proof
                 logger.warning(
-                    "Partial for '%s' appeared after the guard was released; forcing a clean "
-                    "HTTP re-download instead of an unsafe resume.", label
+                    "Partial for '%s' appeared after the guard was released; fetching its file from the "
+                    "start instead of an unsafe resume.", label
                 )
                 forced_clean_redownload = True
-                params = {**params, "force_download": True}
+                params = {**params, "_restart_partials" if kind == "snapshot" else "force_download": True}
 
         kind_result, payload = _run_download_attempt(
             repo_id,
