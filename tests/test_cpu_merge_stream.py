@@ -433,7 +433,8 @@ def test_a_light_lora_survives_the_16bit_save(tmp_path, monkeypatch, stream, mod
 
 
 def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
-    """`grid`: float32 files whose merged weights the converter's cast to bfloat16 leaves alone."""
+    """`grid`: the converter's cast to bfloat16 leaves the merged weights alone, so they are written in it. A bias with a
+    LoRA is not rounded and stays float32, as the converter keeps 1-D tensors."""
     from safetensors.torch import load_file
     from unsloth_zoo.cpu import loader
 
@@ -443,8 +444,32 @@ def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
     plain, staged = (load_file(tmp_path / d / "model.safetensors") for d in ("16bit", "gguf"))
     assert set(plain) == set(staged)
     for name, tensor in staged.items():
-        assert tensor.dtype == torch.float32 and torch.equal(tensor.to(torch.bfloat16), plain[name]), name
-        assert torch.equal(tensor, plain[name].float()), name
+        assert tensor.dtype == torch.bfloat16 and torch.equal(tensor, plain[name]), name
+
+
+@pytest.mark.parametrize("base", ["bf16", "bf16 values in float32", "float32"])
+def test_16bit_staging_holds_the_values_of_a_float32_one(tmp_path, monkeypatch, base):
+    """The copying path writes everything in float32: the values must be the same, whatever the file's dtype."""
+    from safetensors.torch import load_file
+    from unsloth_zoo.cpu import loader
+
+    model = _lora_llama(torch.float32 if base == "float32" else torch.bfloat16, vocab = 512, hidden = 256)
+    model = model.float() if base != "bf16" else model  # a CPU without bf16 holds a 16-bit checkpoint like this
+    loader._save_merged(model, str(tmp_path / "small"), "merged_float32", grid = torch.bfloat16)
+    stream = loader._stream_merged_save
+    monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
+    loader._save_merged(model, str(tmp_path / "copy"), "merged_float32", grid = torch.bfloat16)
+    small, copy = (load_file(tmp_path / d / "model.safetensors") for d in ("small", "copy"))
+    assert set(small) == set(copy) and all(t.dtype == torch.float32 for t in copy.values())
+    assert all(torch.equal(small[name].float(), copy[name]) for name in copy)
+    lora = [n for n in small if n.endswith(("q_proj.weight", "v_proj.weight", "down_proj.weight"))]
+    assert lora and all(small[n].dtype == torch.bfloat16 for n in lora)
+    # A float32 model's other tensors are not on the grid: a 1-D one would lose bits in the GGUF.
+    others = [t.dtype for n, t in small.items() if n not in lora and not n.endswith("norm.weight")]  # norms are ones
+    assert others and set(others) == {torch.float32 if base == "float32" else torch.bfloat16}
+    monkeypatch.setattr(loader, "_stream_merged_save", stream)
+    loader._save_merged(model, str(tmp_path / "f16"), "merged_float32")
+    assert all(t.dtype == torch.float32 for t in load_file(tmp_path / "f16" / "model.safetensors").values())
 
 
 def _light_lora(kind):
