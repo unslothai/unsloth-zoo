@@ -215,7 +215,7 @@ def test_device_chunk_row_caps(cap, monkeypatch):
             assert got == [None] * 9
         else:
             k, q6, small, iq = table[trans_b]
-            iq2_xxs = 32 if cap == (12, 0) and trans_b else iq
+            iq2_xxs = 32 if cap in ((8, 6), (12, 0)) and trans_b else iq
             assert got == [k, k, q6, small, small, small, iq2_xxs, iq, iq]
     if table is not None:
         # The fused kernel is relatively faster on x @ W: its caps are never below the x @ W^T ones (Q8_0 on L4 aside).

@@ -453,8 +453,9 @@ def _out_of_resources(err):
 
 
 # Grouped x @ W above 32 rows per expert, 256-value blocks: 64-row tiles with 4 warps on these cards, else the tiles below.
-# RTX 5060 Ti, 40 to 64 rows: IQ2_XXS 1.2 to 1.3 times as fast, IQ4_XS and Q4_K 1.5 times, the same output bit for bit.
-_DX_FOUR_WARPS_ARCHS = frozenset(((12, 0),))
+# RTX 3090 and 5060 Ti, 40 to 64 rows: IQ2_XXS 1.2 to 1.3 times as fast, IQ4_XS and Q4_K 1.4 to 1.6 times, the same output
+# bit for bit. At 32 rows and fewer the smaller tiles below are often faster. Other cards are not measured.
+_DX_FOUR_WARPS_ARCHS = frozenset(((8, 6), (12, 0)))
 
 
 def _dx_four_warps(device, ggml_type, rows_per_expert):
@@ -903,9 +904,9 @@ _GROUPED_CAP_DEVICE = {
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
-# x @ W^T of IQ2_XXS, whose tiles cost the most to decode: from 33 rows on (where the tiles grow to 64 rows) decoding first
-# is 1.2 to 1.5 times as fast on an RTX 5060 Ti; at 32 it is slower. IQ4_XS is equal at 48, slower at 40.
-_GROUPED_CAP_DEVICE_IQ2_XXS = {(12, 0): 32}
+# x @ W^T of IQ2_XXS: from 33 rows on, where the tiles grow to 64 rows, decoding first is faster. At 40 rows 1.1 to 1.3 times
+# on an RTX 3090 and 1.0 to 1.3 times on an RTX 5060 Ti, at 48 rows 1.3 to 1.4 times on both.
+_GROUPED_CAP_DEVICE_IQ2_XXS = {(8, 6): 32, (12, 0): 32}
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}
 

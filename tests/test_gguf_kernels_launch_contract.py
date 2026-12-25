@@ -139,7 +139,7 @@ def test_grouped_backward_tiles_by_card_and_rows(monkeypatch, cap, rocm, ggml_ty
         return seen.pop()
 
     before = {16: (16, 4), 32: (32, 4), 33: (64, 8), 64: (64, 8), 65: (128, 8), 200: (128, 8)}
-    four = cap == (12, 0) and not rocm and ggml_type != T.Q8_0
+    four = cap in ((8, 6), (12, 0)) and not rocm and ggml_type != T.Q8_0
     for rows, usual in before.items():
         assert tiles(rows, False) == ((64, 4) if four and rows > 32 else usual), rows
         assert tiles(rows, True) == usual, rows
