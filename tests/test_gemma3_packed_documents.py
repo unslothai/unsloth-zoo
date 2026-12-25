@@ -64,7 +64,7 @@ def test_each_document_reads_only_itself(model):
     weights = [p for p in model.parameters() if p.requires_grad]
     for got, want in zip(torch.autograd.grad(packed.square().sum(), weights),
                          torch.autograd.grad(alone.square().sum(), weights)):
-        # Up to 3e-4 of the largest gradient on AVX2; documents that mix are off by 0.4 of it.
+        # Up to 5e-4 of the largest gradient on AVX2; documents that mix are off by 0.4 of it.
         torch.testing.assert_close(got, want, atol = 1e-3 * float(want.abs().max()), rtol = 0)
 
 
