@@ -52,6 +52,9 @@ GiB = 1 << 30
     # Leaf limit tighter than the ancestor's: the leaf wins.
     ({"jobs/memory.max": str(8 * GiB), "jobs/memory.current": str(GiB),
       "jobs/train/memory.max": str(3 * GiB), "jobs/train/memory.current": str(GiB)}, 2 * GiB),
+    # The model file that the container read counts as used, but it is dropped when RAM is needed. Mapped libraries stay.
+    ({"jobs/train/memory.max": str(4 * GiB), "jobs/train/memory.current": str(3 * GiB),
+      "jobs/train/memory.stat": f"anon {GiB}\ninactive_file {GiB}\nactive_file {GiB}\n"}, 2 * GiB),
     # No finite limit anywhere: MemAvailable.
     ({"jobs/memory.max": "max", "jobs/memory.current": "0", "jobs/train/memory.max": "max",
       "jobs/train/memory.current": "0"}, 48 * GiB),
