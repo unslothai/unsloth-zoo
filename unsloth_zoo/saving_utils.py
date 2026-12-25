@@ -3583,10 +3583,20 @@ def _fp4_packed_scale_key(key, dtype_of, has_key):
     if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) not in _FP4_PACKED_HEADER_DTYPES:
         return None
     base = key[: -len(".weight")]
+    if dtype_of(key + "_scale_inv") == _FP4_SCALE_HEADER_DTYPE:  # a V4.1 n-gram table saved with its model
+        return key + "_scale_inv"
     if not _dot_scale_is_companion(base, has_key):
         return None
     scale_key = base + ".scale"
     return scale_key if dtype_of(scale_key) == _FP4_SCALE_HEADER_DTYPE else None
+
+
+def _modelopt_nvfp4_scale_keys(key, dtype_of, has_key):
+    """ModelOpt's NVFP4 names: uint8 `weight`, e4m3 `weight_scale` per 16 values, `weight_scale_2` (multiplies)."""
+    if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) != "U8":
+        return None
+    scale, scale_2 = key + "_scale", key + "_scale_2"
+    return (scale, scale_2) if dtype_of(scale) == "F8_E4M3" and has_key(scale_2) else None
 
 
 def _fp4_expert_missing_scale(key, dtype_of, has_key, fp4_experts = False):
@@ -3870,7 +3880,7 @@ pass
 def _fp8_scale_key_weight_bases(scale_key):
     """Candidate FP8 weight keys a companion scale belongs to (most specific suffix wins),
     used to drop a scale whose dequantized weight lives in another shard."""
-    for suffix in (".weight_global_scale", ".input_global_scale", ".weight_zero_point") + _LLM_INT8_COMPANION_SUFFIXES:
+    for suffix in (".weight_global_scale", ".weight_scale_2", ".input_global_scale", ".weight_zero_point") + _LLM_INT8_COMPANION_SUFFIXES:
         if scale_key.endswith(suffix):
             return (scale_key[: -len(suffix)] + ".weight",)
     for suffix in _FP8_SCALE_SUFFIXES:
@@ -3909,6 +3919,7 @@ def _collect_fp8_weight_keys(save_directory, filenames, sources = None):
         # NVFP4: the dequantized <base>.weight anchors <base>.weight_scale / _global_scale.
         fp8_keys.update(base + ".weight" for base in _nvfp4_bases(header))
     fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get, dtypes.__contains__) is not None)
+    fp8_keys.update(k for k in dtypes if _modelopt_nvfp4_scale_keys(k, dtypes.get, dtypes.__contains__) is not None)
     fp8_keys.update(k for k in dtypes if _is_llm_int8_weight(k, dtypes.get, dtypes.__contains__))
     fp8_keys = _Fp8KeySet(fp8_keys)
     fp8_keys.dot_scale_buffers = {
@@ -4091,7 +4102,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             return (weight not in header_metadata and weight in cross_shard
                     and cross_shard[weight][1] not in _FP8_HEADER_DTYPES + _FP4_PACKED_HEADER_DTYPES)
 
-        fp4_scale_of = {}
+        fp4_scale_of, nvfp4_scales_of = {}, {}
         llm_int8_keys = {key for key in safetensor_keys if _is_llm_int8_weight(key, _dtype_anywhere, _has_key_anywhere)}
         for key in llm_int8_keys:
             scale_keys_to_drop.update(
@@ -4103,6 +4114,11 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                     f"Unsloth: fp4-packed expert weight '{key}' has no e8m0 scale in this export's shards; "
                     "cannot dequantize to 16bit. The merged model would be corrupted."
                 )
+            nvfp4_scales = _modelopt_nvfp4_scale_keys(key, _dtype_anywhere, _has_key_anywhere)
+            if nvfp4_scales is not None:
+                nvfp4_scales_of[key] = nvfp4_scales
+                scale_keys_to_drop.update(k for k in (*nvfp4_scales, key[: -len(".weight")] + ".input_scale") if k in header_metadata)
+                continue
             fp4_scale = _fp4_packed_scale_key(key, _dtype_anywhere, _has_key_anywhere)
             if fp4_scale is not None:
                 fp4_scale_of[key] = fp4_scale
@@ -4146,7 +4162,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                 expected[key], stored[key] = (dtype, shape), key
                 continue
             if key.endswith(_NVFP4_PACKED_SUFFIX): name = key[: -len("_packed")]
-            packed = name != key or key in fp4_scale_of
+            packed = name != key or key in fp4_scale_of or key in nvfp4_scales_of
             if packed: shape = (*shape[:-1], 2 * shape[-1])
             lora_key, lora_stats = _lora_of(name)
             shape = _merged_shape(shape, vocab_overrides.get(lora_key), lora_stats)
@@ -4179,6 +4195,9 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                         "dequantize to 16bit. The merged model would be corrupted."
                     )
                 return _nvfp4_dequantize(file.get_tensor(key), scale, _companion(base + ".weight_global_scale")), True
+            if key in nvfp4_scales_of:
+                scale, scale_2 = (file.get_tensor(k) if k in header_metadata else _load_cross_shard_scale(k) for k in nvfp4_scales_of[key])
+                return _nvfp4_dequantize(file.get_tensor(key), scale, torch.ones(())) * scale_2.to(torch.float32).reshape(()), True
             if key in fp4_scale_of:
                 scale_key = fp4_scale_of[key]
                 scale = file.get_tensor(scale_key) if scale_key in header_metadata else _load_cross_shard_scale(scale_key)
@@ -5564,7 +5583,7 @@ def _drop_previous_export_shards(kept):
 pass
 
 
-_SCALE_SUFFIXES = ("_scale", "_scale_inv", "_scales", ".scale", "_global_scale", "_zero_point")
+_SCALE_SUFFIXES = ("_scale", "_scale_inv", "_scale_2", "_scales", ".scale", "_global_scale", "_zero_point")
 
 
 def _read_shard_header(file_path):
@@ -5598,6 +5617,7 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
         elif dtype in _FP4_PACKED_HEADER_DTYPES and (
             (fp4_experts and ".experts." in key and key.endswith("weight"))
             or _fp4_packed_scale_key(key, dtype_of, has_key) is not None
+            or _modelopt_nvfp4_scale_keys(key, dtype_of, has_key) is not None
         ):
             values = 2 * numel
         elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
