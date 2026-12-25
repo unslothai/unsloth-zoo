@@ -94,12 +94,16 @@ def _decode_forward(module, owner, key, dtype, packed, forward):
     return wrapped
 
 
+def _drop(module):
+    """The bytes that are free then."""
+    entry = _PACKS.pop(module, None)
+    return 0 if entry is None else entry[1].itemsize * module.weight.numel()
+
+
 def release_onednn_decode(model):
-    dropped = 0
-    for module in model.modules() if isinstance(model, torch.nn.Module) else ():
-        if _PACKS.pop(module, None) is not None:
-            dropped += 1
-    return dropped
+    from .runtime import kept_beside_steps
+    if isinstance(model, torch.nn.Module):
+        kept_beside_steps.changed(-sum(map(_drop, model.modules())))
 
 
 def _has_packed_layers(model):
@@ -120,10 +124,13 @@ class onednn_decode:
         if not _enabled() or not isinstance(model, torch.nn.Module) or not model.training \
                 or rows is None or not 2 <= rows <= _MAX_ROWS or _has_packed_layers(model):
             return []
-        from .runtime import _local_world_size, available_ram, cpu_bf16_supported
+        from .runtime import cpu_bf16_supported, kept_beside_steps, ram_is_short, room_for_copies
         dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         if not _available(dtype):
             return []
+        if ram_is_short():
+            release_onednn_decode(model)
+        kept_beside_steps.shrink(list(model.modules()), _drop)
         from .ops import Bf16StoredLinear
         autocast = _autocast_dtype()
         ready, todo = [], []
@@ -135,22 +142,19 @@ class onednn_decode:
             if cached is not None and cached[:3] == (key, dtype, rows):
                 ready.append((module, owner, key, dtype, cached[3]))
                 continue
-            if cached is not None:
-                del _PACKS[module]
+            kept_beside_steps.changed(-_drop(module))
             todo.append((module, owner, key))
-        available = available_ram() if todo else None
-        if available is None:
+        if not todo:
             return ready
-        # Local training processes share the free RAM; the share also counts packs kept from earlier rollouts.
-        world = _local_world_size()
         held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
-        room = _RAM_SHARE * (available / world + held) - held
-        if self.whole and sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize > room:
+        fitting = kept_beside_steps.fitting(
+            [(module, module.weight.numel() * dtype.itemsize) for module, _, _ in todo], held,
+            lambda temporary: room_for_copies(_RAM_SHARE, held, temporary = temporary), not self.whole, partly_before = True)
+        if self.whole and len(fitting) < len(todo):
             return []
         for module, owner, key in todo:
-            room -= module.weight.numel() * dtype.itemsize
-            if room < 0:
-                break
+            if module not in fitting:
+                continue
             # inference_mode(False): the packs outlive a caller's inference_mode.
             with torch.inference_mode(False), torch.no_grad():
                 packed = _pack(module.weight, dtype, rows)

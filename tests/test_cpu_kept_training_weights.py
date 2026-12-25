@@ -25,6 +25,7 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(runtime, "kept_beside_steps", runtime._KeptBesideSteps())
     monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())  # packs of an earlier test's model take room too
 
 
@@ -125,10 +126,11 @@ def test_as_many_layers_as_fit(monkeypatch, limit):
     model, adapters = _lora("gguf")
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
     if limit == "share":
-        monkeypatch.setattr(kw, "_RESERVE", 0)
+        monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
+        monkeypatch.setattr(runtime, "training_ram_reserve", lambda: 0)
         monkeypatch.setattr(runtime, "available_ram", lambda: int(sum(sizes) / 2 / dd._KEPT_RAM_SHARE))
     else:
-        low = iter([kw._RESERVE + sum(sizes) // 2])
+        low = iter([runtime.training_ram_reserve() + sum(sizes) // 2])
         monkeypatch.setattr(runtime, "available_ram", lambda: next(low, 64 << 30))
     want = _steps(*_lora("gguf"))
     with kw.kept_training_weights(model):
@@ -161,14 +163,17 @@ def test_packs_and_training_weights_share_the_room(monkeypatch):
     model, adapters = _lora("gguf")
     layers = _packed(model)
     total = sum(m.in_features * m.out_features for m in layers)
-    held = {"packs": 0}
-    monkeypatch.setattr(kw, "_RESERVE", 0)
+    held, built = {"packs": 0}, []
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
+    monkeypatch.setattr(runtime, "training_ram_reserve", lambda: 0)
     free = int(5 * total / dd._KEPT_RAM_SHARE)  # room for the float32 weights (4 bytes) and half the packs (2 bytes)
     monkeypatch.setattr(runtime, "available_ram", lambda: free - dd._TRAINING_BYTES[0] - held["packs"])
     with kw.kept_training_weights(model):
         _steps(model, adapters)
         assert dd._TRAINING_BYTES[0] == 4 * total and abs(dd._kept_room() - total) <= 2
-        assert dd._kept_packs([(m, "gguf") for m in layers], "fbgemm", 2) is None
+        monkeypatch.setattr(dd, "_build_fbgemm", lambda fitting, rows: built.extend(m for m, _ in fitting))
+        dd._kept_packs([(m, "gguf") for m in layers], "fbgemm", 2)
+        assert 0 < sum(2 * m.in_features * m.out_features for m in built) <= total + 2
     assert dd._TRAINING_BYTES[0] == 0
     for m in layers:
         monkeypatch.setitem(dd._KEPT, m, (None, "fbgemm", object()))
@@ -285,3 +290,365 @@ def test_trainer_train_keeps_them(monkeypatch, tmp_path):
     trainer.model = _lora("gguf")[0]
     trainer.train()
     assert seen == [[True] * 14] and not any("forward" in m.__dict__ for m in trainer.model.modules())
+
+
+def _grpo_like_run(model, adapters, rounds = 5):
+    out, held, layers = [], [], _packed(model)
+
+    class Trainer:
+        def training_step(self):
+            return _steps(model, adapters, count = 1)
+    trainer = Trainer()
+    with kw.kept_training_weights(model, trainer):
+        for _ in range(rounds):
+            tokens, logits = _generate(model)
+            held.append(sum(dd._KEPT[m][2] is not None for m in layers if m in dd._KEPT))
+            out += [tokens, logits] + trainer.training_step()
+            held.append(dd._TRAINING_BYTES[0])
+    return out, held
+
+
+@pytest.mark.parametrize("usable, rollouts, training", [
+    (2, 1, 1), (4, 1, 1), (8, 1.6, 1.6), (12, 2, 2.4), (16, 2, 3), (128, 2, 3), (None, 2, 3),
+])
+def test_the_ram_left_free(monkeypatch, usable, rollouts, training):
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable * 2 ** 30)
+    assert runtime.copy_ram_reserve() == int(rollouts * 2 ** 30)
+    assert runtime.training_ram_reserve() == int(training * 2 ** 30)
+    line = int(min(1.5, 0.9 * rollouts) * 2 ** 30)
+    assert line < runtime.copy_ram_reserve() <= runtime.training_ram_reserve()
+    monkeypatch.setattr(runtime, "available_ram", lambda: line + 10)
+    assert not runtime.ram_is_short()
+    monkeypatch.setattr(runtime, "available_ram", lambda: line - 10)
+    assert runtime.ram_is_short()
+    monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve() + 100)
+    assert runtime.room_for_copies(0.5) == 100
+    assert runtime.room_for_copies(1, temporary = True) == int(rollouts * 2 ** 30) - (1 << 30) + 100
+
+
+@pytest.mark.parametrize("usable, free, kept", [
+    (16, 3, 196), (16, 2.5, 120), (16, 2, 0), (8, 3, 196), (8, 2.5, 196), (8, 2.2, 145), (8, 1.6, 0), (4, 2.5, 196), (4, 1.5, 120), (4, 1, 0),
+])
+def test_how_many_layers_of_a_600m_model_are_kept(monkeypatch, usable, free, kept):
+    """Qwen3-0.6B, 2 bytes per weight: 0.82 GB for its 196 layers."""
+    class Layer:
+        def __init__(self, in_features, out_features):
+            self.in_features, self.out_features = in_features, out_features
+    shapes = 28 * [(1024, 2048), (1024, 1024), (1024, 1024), (2048, 1024), (1024, 3072), (1024, 3072), (3072, 1024)]
+    found = [(Layer(*shape), "gguf") for shape in shapes]
+    monkeypatch.setattr(dd, "_KEPT", {})
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable << 30)
+    monkeypatch.setattr(runtime, "available_ram", lambda: int(free * 2 ** 30))
+    built = []
+    monkeypatch.setattr(dd, "_build_fbgemm", lambda fitting, rows: built.extend(fitting))
+    dd._kept_packs(found, "fbgemm", 4)
+    assert len(built) == kept
+
+
+def test_the_limit_of_a_container_is_the_usable_ram(monkeypatch):
+    from unsloth_zoo import memory_budget
+    monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (5 << 30, 4 << 30))
+    assert runtime.copy_ram_reserve() == 1 << 30
+
+
+def test_temporary_copies_leave_1_gb(monkeypatch):
+    monkeypatch.setattr(runtime, "_FEW_COPIES", 0)  # as before, all layers of this tiny model would be kept
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 8 << 30)
+    monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve())
+    model, adapters = _lora("gguf")
+    for m in _packed(model):
+        m.decodes = 0
+    _generate(model)
+    assert {m.decodes for m in _packed(model)} == {1} and not dd._KEPT
+
+
+@pytest.mark.parametrize("limit", ["16 GB", "8 GB", "container"])
+def test_without_room_nothing_is_kept(monkeypatch, limit):
+    names = ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS")
+    for name in names:
+        monkeypatch.setenv(name, "0")
+    plain, adapters = _lora("gguf")
+    want, _ = _grpo_like_run(plain, adapters)
+    for name in names:
+        monkeypatch.delenv(name)
+    if limit == "container":
+        monkeypatch.undo()
+        for name in names:
+            monkeypatch.delenv(name, raising = False)
+        monkeypatch.setattr(runtime, "_cgroup_memory_headroom", lambda: 1 << 30)
+        monkeypatch.setattr(runtime, "_usable_ram", lambda: 5 << 30)
+        monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())
+        assert runtime.available_ram() <= 1 << 30
+    else:
+        monkeypatch.setattr(runtime, "_usable_ram", lambda: int(limit.split()[0]) << 30)
+        monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 30)
+    model, adapters = _lora("gguf")
+    got, held = _grpo_like_run(model, adapters)
+    assert set(held) == {0}
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+    assert [m.decodes for m in _packed(model)] == [m.decodes for m in _packed(plain)]
+
+
+def test_copies_are_given_back_when_ram_gets_short(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")
+    free = [64 << 30]
+    monkeypatch.setattr(runtime, "available_ram", lambda: free[0])
+    monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+    want, _ = _grpo_like_run(*_lora("gguf"))
+    model, adapters = _lora("gguf")
+    step = kw.kept_training_weights._count_steps
+
+    def shrinking(self):
+        step(self)
+        inner = self.trainer.training_step
+
+        def training_step(*args):
+            if self._room.step == 3:
+                assert dd._TRAINING_BYTES[0] > 0
+                free[0] = (1 << 29)
+            result = inner(*args)
+            if free[0] < 1 << 30:
+                assert not any(m in dd._KEPT for m in _packed(model)) and not dd._TRAINING_BYTES[0]
+            return result
+        self.trainer.training_step = training_step
+    monkeypatch.setattr(kw.kept_training_weights, "_count_steps", shrinking)
+    got, held = _grpo_like_run(model, adapters)
+    assert held[-4:] == [held[-4], 0, 0, 0] and held[5] > 0
+    losses = [i for i, value in enumerate(want) if value.dim() == 0]
+    assert all(torch.equal(got[i], want[i]) for i in losses)
+
+
+def test_the_ram_watcher_ends_when_copies_are_given_back(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")
+    model, adapters = _lora("gguf")
+
+    class Trainer:
+        def training_step(self):
+            return _steps(model, adapters, count = 1)
+    trainer = Trainer()
+    with kw.kept_training_weights(model, trainer) as kept:
+        monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+        trainer.training_step()
+        assert kept._room.thread.is_alive()
+        monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 29)
+        trainer.training_step()
+        assert not kept._room.thread.is_alive() and not dd._TRAINING_BYTES[0]
+
+
+@pytest.mark.parametrize("few, least, most", [(0, 3 * 2, 3 * 3), (runtime._FEW_COPIES, 1, 2)])
+def test_the_heap_is_trimmed_once_per_rollout_and_per_training_step(monkeypatch, few, least, most):
+    """Or only until the first rollout has found room for hardly any copy."""
+    calls = []
+    monkeypatch.setattr(runtime, "_FEW_COPIES", few)
+    if few and runtime.cpu_bf16_supported():
+        pytest.skip(reason = "a float32 model wants no copies on a CPU with bf16")
+    libc = type("Libc", (), {"malloc_trim": lambda self, pad: calls.append(1) or 1})()
+    monkeypatch.setattr(runtime, "_heap_reuse_eligible", lambda: (libc, "test"))
+    monkeypatch.setattr(runtime, "_HEAP_REUSE_DEPTH", 1)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 20)  # short all the time
+    _, held = _grpo_like_run(*_lora("gguf"), rounds = 3)
+    assert set(held) == {0} and least <= len(calls) <= most
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    calls.clear()
+    _grpo_like_run(*_lora("gguf"), rounds = 4)
+    assert len(calls) <= 1  # before the free RAM of the first steps is watched
+
+
+def test_ram_is_short_reads_again_after_the_heap_was_trimmed(monkeypatch):
+    readings = iter([1 << 20, 64 << 30])
+    monkeypatch.setattr(runtime, "available_ram", lambda: next(readings))
+    monkeypatch.setattr(runtime, "_trim_reused_heap", lambda: True)
+    assert not runtime.ram_is_short()
+    monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 20)
+    assert runtime.ram_is_short()
+    monkeypatch.setattr(runtime, "available_ram", lambda: None)
+    assert not runtime.ram_is_short()
+
+
+def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
+    kept, gb = runtime._KeptBesideSteps(), 1 << 30
+    rollout = lambda: (kept.start_rollout(), kept.end_rollout())
+    assert kept.room(5 * gb) == 5 * gb  # before the first step
+    kept.note(3 * gb)
+    kept.note(2 * gb)  # the second half of the same step
+    kept.note(4 * gb)
+    assert kept.room(5 * gb) == gb and kept.room(gb // 2) == gb // 2
+    kept.changed(gb // 2)
+    assert kept.room(5 * gb) == gb // 2  # also for a second rollout before the next step
+    rollout()
+    kept.note(3 * gb)
+    assert kept.room(5 * gb) == 2 * gb
+    copies = {name: gb // 4 for name in "abcd"}
+    kept.shrink(list("abcd"), lambda name: copies.pop(name, 0))
+    assert len(copies) == 4  # the step left enough
+    rollout()
+    kept.note(gb // 2)
+    assert kept.room(5 * gb) == 0
+    kept.shrink(list("xabcdy"), lambda name: copies.pop(name, 0))
+    assert set(copies) == {"a", "b"} and kept.room(5 * gb) == 0
+    rollout()
+    kept.note(5 * gb // 8)  # half a GB was dropped, an eighth arrived: something else takes the RAM
+    kept.shrink(list("abcd"), lambda name: copies.pop(name, 0))
+    assert kept.futile and set(copies) == {"a", "b"}
+    rollout()
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 * gb)
+    kept.start_step()
+    assert kept.watcher is None and kept.room(5 * gb) == 5 * gb  # RAM is free again
+    kept.end_step()
+    assert kept.room(5 * gb) == 5 * gb
+
+
+@pytest.mark.parametrize("world", [1, 2, 4])
+def test_the_copies_of_all_local_processes_share_what_a_step_left_free(monkeypatch, world):
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: world)
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    kept, gb, copies = runtime._KeptBesideSteps(), 1 << 30, {}
+    kept.reset(training = True)
+    kept.note(3 * gb)  # 1 GB stays free
+    for _ in range(4):  # rollouts without a training step in between, such as an evaluation
+        missing = [(layer, gb // 16) for layer in range(64) if layer not in copies]
+        copies.update(dict.fromkeys(kept.fitting(missing, sum(copies.values()), lambda temporary: 64 * gb), gb // 16))
+        assert world * sum(copies.values()) == 2 * gb
+    kept.start_rollout(), kept.end_rollout()
+    kept.note(gb // 2)
+    kept.shrink(sorted(copies), copies.pop)
+    assert world * sum(copies.values()) == 3 * gb // 2 and kept.low == gb
+
+
+def test_the_rollout_inside_a_training_step_is_not_measured(monkeypatch):
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
+    kept, gb, free, trims = runtime._KeptBesideSteps(), 1 << 30, [3 << 30], []
+    monkeypatch.setattr(runtime, "available_ram", lambda: free[0])
+    monkeypatch.setattr(runtime, "_trim_reused_heap", lambda: trims.append(1))
+    kept.start_step()
+    assert kept.temporary_room(5 * gb) == 5 * gb  # no rollout yet
+    free[0] = gb // 4  # while the rollout holds 1 GB of unpacked weights
+    kept.start_rollout()
+    kept.start_rollout(), kept.end_rollout()  # PEFT's generate calls the model's
+    kept.unpacked = gb
+    kept._stop, stop = lambda: free.__setitem__(0, 2 * gb) or stop(), kept._stop
+    kept.end_rollout()
+    del kept._stop
+    assert kept.watcher is not None and kept.rollout_low == gb // 4
+    kept.end_step()
+    assert kept.low == 2 * gb and kept.watcher is None and len(trims) == 3
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
+    assert kept.temporary_room(5 * gb) == gb // 4  # 0.75 GB less, so that 1 GB stays free
+    assert kept.temporary_room(gb // 8) == gb // 8
+    kept.changed(-gb // 2)
+    assert kept.temporary_room(5 * gb) == 3 * gb // 4
+    kept.start_rollout()
+    kept.end_rollout()  # outside of a step, such as an evaluation
+    assert kept.watcher is None and kept.temporary_room(5 * gb) == 5 * gb
+
+
+def test_as_before_without_room_the_layers_stay_unwrapped(monkeypatch):
+    model, _ = _lora("gguf")
+    layers = _packed(model)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 30)
+    for as_before in (False, True):
+        runtime.kept_beside_steps.as_before = as_before
+        with dd.dense_decode(model, 8, 2) as decode:
+            assert (decode.active == 0) == as_before
+            assert any("forward" in m.__dict__ for m in layers) != as_before
+
+
+def test_when_hardly_any_copy_fits_it_is_as_before(monkeypatch):
+    """0.6B in 32 bits, 3 GB free of 8: the output layer stays as on a computer with more RAM, nothing watches or trims."""
+    gb, free, trims = 1 << 30, [int(1.42 * 2 ** 30)], []
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 8 << 30)
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
+    monkeypatch.setattr(runtime, "available_ram", lambda: free[0])
+    monkeypatch.setattr(runtime, "_trim_reused_heap", lambda: trims.append(1) and False)
+    kept = runtime._KeptBesideSteps()
+    kept.reset(training = True)
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    head, layers = [("head", int(0.29 * gb))], [(i, gb // 200) for i in range(196)]
+    room = lambda share: lambda temporary: runtime.room_for_copies(share, temporary = temporary)
+    kept.start_step()
+    kept.start_rollout()
+    assert kept.fitting(head, 0, room(0.25)) == {"head"} and kept.as_before
+    assert kept.fitting(layers, 0, room(0.35)) == set()  # not all of them fit
+    kept.end_rollout()
+    kept.end_step()
+    count = len(trims)
+    free[0] = gb // 3
+    runtime.allow_heap_trim()
+    assert not runtime._TRIM_ALLOWED[0] and not runtime.ram_is_short()
+    kept.start_step()
+    kept.start_rollout()
+    assert kept.watcher is None
+    kept.shrink(["head"], lambda layer: pytest.fail("dropped"))
+    kept.end_rollout()
+    kept.end_step()
+    assert len(trims) == count and kept.low is None
+    kept.reset()  # the next training
+    assert not kept.as_before
+    free[0] = int(1.25 * gb)  # a container with 3.5 GB: the output layer does not fit either way, a part of the others does
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 7 << 29)
+    assert kept.fitting(head, 0, room(0.25)) == set() and not kept.as_before
+    assert 40 < len(kept.fitting(layers, 0, room(0.35))) < 60 and not kept.as_before
+    free[0] = int(1.05 * gb)
+    kept.reset()
+    assert kept.fitting(layers, 0, room(0.35)) == set() and kept.as_before
+    kept.reset()
+    assert len(kept.fitting(layers, 0, room(0.35), partly_before = True)) == 10
+    free[0] = 2 * gb  # room for more, but this training has decided
+    assert kept.fitting(layers, 0, room(0.35)) == set()
+    kept.start_rollout(), kept.end_rollout()  # outside of a training, each rollout decides
+    assert len(kept.fitting(layers, 0, room(0.35))) > 40 and not kept.as_before
+    kept.note(gb // 4)
+    kept.changed(-gb // 4)
+    assert kept.fitting(head, 0, room(0.25)) == set() and not kept.as_before  # dropped because a step had too little
+    monkeypatch.undo()
+    runtime.allow_heap_trim()
+
+
+@pytest.mark.parametrize("usable, leaves", [(4, 0.5), (8, 0.8), (10, 1), (64, 1)])
+def test_what_a_training_step_leaves(monkeypatch, usable, leaves):
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable << 30)
+    assert abs(runtime._step_leaves() - leaves * 2 ** 30) < 2
+
+
+@pytest.mark.parametrize("left_by_the_step, then", [(1 << 30, "same"), (3 << 30, "more"), ((1 << 30) - 20000, "fewer"), (1 << 20, "none")])
+def test_the_training_step_decides_how_many_layers_stay(monkeypatch, left_by_the_step, then):
+    """The room before each rollout would take 3 more layers each time."""
+    if not runtime.cpu_bf16_supported():
+        monkeypatch.setattr(dd, "_pack_library", lambda dtype, model, rows: "fbgemm")
+    else:
+        monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+    from unsloth_zoo.cpu import fp16_decode
+    if not fp16_decode.fp16_decode_available():
+        pytest.skip(reason = "this torch build has no FBGEMM fp16 kernel for this CPU")
+    model, adapters = _lora("gguf")
+    layers, in_step, counts = _packed(model), [False], []
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "0")
+    monkeypatch.setattr(runtime, "available_ram", lambda: left_by_the_step if in_step[0] else 64 << 30)
+    monkeypatch.setattr(dd, "_kept_room", lambda temporary = False: 3 * 2 * max(m.in_features * m.out_features for m in layers))
+    watch = kw._Room.watch
+    monkeypatch.setattr(kw._Room, "watch", lambda self: in_step.__setitem__(0, True) or watch(self))
+
+    class Trainer:
+        def training_step(self):
+            out = _steps(model, adapters, count = 1)
+            in_step[0] = False
+            return out
+    trainer = Trainer()
+    with kw.kept_training_weights(model, trainer):
+        for _ in range(3):
+            _generate(model)
+            counts.append(sum(m in dd._KEPT for m in layers))
+            trainer.training_step()
+    assert 0 < counts[0] < len(layers)
+    if then == "more":
+        assert counts[0] < counts[1] < counts[2]
+    elif then == "same":
+        assert counts[0] == counts[1] == counts[2]
+    elif then == "fewer":  # 20,000 bytes more each time, as the reading is faked
+        assert counts[0] > counts[1] > 0
+    else:
+        assert counts[1:] == [0, 0]
+    assert runtime.kept_beside_steps.low is None and "training_step" not in vars(trainer)

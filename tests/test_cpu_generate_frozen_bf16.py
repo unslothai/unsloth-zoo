@@ -150,6 +150,8 @@ def test_train_mode_generate_stays_bf16_without_ram_headroom(monkeypatch):
         for h in handles:
             h.remove()
         assert set(seen) == {torch.bfloat16}
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(loader, "available_ram", lambda: 4 * stored)  # exactly the 50% share: fits
     seen, handles = _record_weight_dtypes(model)
     model.generate(input_ids = _IDS, **_GEN)
