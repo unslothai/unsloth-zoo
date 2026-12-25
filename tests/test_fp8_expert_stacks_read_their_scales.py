@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""granite-4.0-h FP8 checkpoints (compressed-tensors) keep each layer's experts as one FP8 stack with a scale per row.
-transformers reads scales of Linear layers only: the experts were thousands of times too large, or the load was refused."""
 
 import json
 import os
@@ -49,7 +47,7 @@ def _checkpoint(path, shards = 1, drop_scale = None):
             tensors[k + "_scale"] = scale
     if shards == 1:
         save_file(tensors, os.path.join(path, "model.safetensors"), metadata = {"format": "pt"})
-    else:       # every scale in another file than its weight
+    else:
         os.remove(os.path.join(path, "model.safetensors"))
         parts = [{k: v for k, v in tensors.items() if k.endswith("_scale") == bool(i)} for i in range(2)]
         names = [f"model-0000{i + 1}-of-00002.safetensors" for i in range(2)]
@@ -72,7 +70,7 @@ class _Model:
 
 
 def _load(path):
-    """As the guard loads, with the quantizer itself left out: compressed-tensors is not installed everywhere."""
+    """Loads through the guard with compressed-tensors detection forced on: the test checkpoint has no quantization config."""
     from transformers import GraniteMoeForCausalLM
     from transformers.modeling_utils import PreTrainedModel
 
@@ -118,7 +116,6 @@ def test_what_counts_as_a_stack(tmp_path):
 
 
 def test_a_stack_nobody_decoded_is_refused(tmp_path):
-    # The scale of a stack that was read past this code counts as unexpected again, so the guard stops the load.
     _checkpoint(str(tmp_path))
     files = [str(tmp_path / "model.safetensors")]
     stacks = S.fp8_expert_stacks(_Model(), files)
@@ -128,7 +125,6 @@ def test_a_stack_nobody_decoded_is_refused(tmp_path):
 
 
 def test_the_cpu_backend_still_installs_the_guard():
-    # It loads the guard's file alone, outside its package: a relative import there would switch the guard off unseen.
     code = ("import transformers.modeling_utils as m; from unsloth_zoo.cpu.runtime import apply_cpu_security_patches as a; "
             "names = a(); assert 'patch_unscaled_fp8_guard' in names, names; "
             "assert m.PreTrainedModel._load_pretrained_model._unsloth_fp8_guard")

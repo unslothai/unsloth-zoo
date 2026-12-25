@@ -14,9 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FP8 expert stacks of compressed-tensors checkpoints, `[experts, out, in]` codes with a `[experts, out, 1]` scale beside
-them (granite-4.0-h-*-FP8-Dynamic). transformers' compressed-tensors quantizer serves Linear layers only, so it reads such a
-stack as plain numbers and leaves its scale out. Here each stack is multiplied by its scale while the file is read."""
+"""FP8 expert stacks of compressed-tensors checkpoints, multiplied by their scales as read: transformers reads Linear scales only."""
 
 import json
 import os
@@ -27,7 +25,7 @@ import torch
 __all__ = ["fp8_expert_stacks", "decode_fp8_expert_stacks"]
 
 _LOCK = threading.RLock()
-_FILES = {}      # file -> [the _Stacks being loaded from it, how many loads]
+_FILES = {}
 
 
 def _header(file):
@@ -45,8 +43,6 @@ def _is_compressed_tensors(model):
 
 
 class _Stacks:
-    """The FP8 stacks of one checkpoint: weight name -> its file, its scale's file and name."""
-
     def __init__(self, files):
         where = {key: (os.path.abspath(file), info) for file in files for key, info in _header(file).items()}
         self.weights, self.scales, self.handles, self.decoded = {}, set(), {}, set()
@@ -70,7 +66,7 @@ class _Stacks:
         return out.mul_(self._read(scale_file, key + "_scale", opener).to(torch.float32))
 
     def unread(self):
-        """Scales of the stacks this load did not read through here, so took without their scale."""
+        """Scales of the stacks this load never decoded: their weights were loaded without a scale."""
         return sorted(key + "_scale" for key in self.weights if key not in self.decoded)
 
 
@@ -89,8 +85,6 @@ class _Slice:
 
 
 class _File:
-    """A safetensors file whose stacks read as decoded weights and whose stack scales are not listed."""
-
     def __init__(self, handle, stacks, opener):
         self._handle, self._stacks, self._opener = handle, stacks, opener
 
@@ -119,7 +113,6 @@ class _File:
 
 
 def _install():
-    """Files that are not being loaded by decode_fp8_expert_stacks open as before."""
     from transformers import modeling_utils
 
     original = modeling_utils.safe_open
@@ -135,7 +128,6 @@ def _install():
 
 
 def fp8_expert_stacks(model, checkpoint_files):
-    """The checkpoint's FP8 expert stacks, or None where it has none."""
     files = [str(file) for file in checkpoint_files or () if str(file).endswith(".safetensors")]
     if not files or not _is_compressed_tensors(model):
         return None
@@ -144,8 +136,6 @@ def fp8_expert_stacks(model, checkpoint_files):
 
 
 class decode_fp8_expert_stacks:
-    """While a checkpoint loads: its files give decoded stacks. stacks = None does nothing."""
-
     def __init__(self, stacks):
         self.files = [] if stacks is None else sorted({file for pair in stacks.weights.values() for file in pair})
         self.stacks = stacks

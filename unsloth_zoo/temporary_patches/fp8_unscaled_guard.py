@@ -95,7 +95,7 @@ def patch_unscaled_fp8_guard():
         info = result[0]
         unexpected = info.unexpected_keys if hasattr(info, "unexpected_keys") else result[2]
         if stacks is not None:
-            # transformers 4 takes the names of a sharded checkpoint from its index, so it still lists the scales.
+            # transformers 4 names sharded keys from the index, which still lists the scales.
             unexpected = [key for key in unexpected if key not in stacks.scales] + stacks.unread()
         _refuse_unscaled_fp8(model, unexpected, checkpoint_files)
         return result
