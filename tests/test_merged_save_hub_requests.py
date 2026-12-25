@@ -114,7 +114,7 @@ def _worker(home):
         HF_HOME = f"{home}/hf", HF_HUB_CACHE = f"{home}/hf/hub", HUGGINGFACE_HUB_CACHE = f"{home}/hf/hub",
         UNSLOTH_IS_PRESENT = "1", CUDA_VISIBLE_DEVICES = "",
     )
-    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+    for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "UNSLOTH_ALLOW_CPU"):
         os.environ.pop(name, None)
     sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
     import torch
@@ -136,22 +136,22 @@ def _worker(home):
             Path(folder, name.replace("_model", ".model")).write_bytes(body)
         return folder, {p.name: p.read_bytes() for p in Path(folder).iterdir()}
 
-    def adapted(folder):
+    def adapted(folder, targets = ("q_proj", "v_proj", "down_proj")):
         model = get_peft_model(
             AutoModelForCausalLM.from_pretrained(folder, dtype = torch.float32),
-            LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj", "down_proj"]),
+            LoraConfig(r = 4, lora_alpha = 8, target_modules = list(targets)),
         )
         H.seed_lora(model)
         return model
 
-    def save(case, model, name, token = None, low_disk = False, out = None):
+    def save(case, model, name, token = None, low_disk = False, out = None, **more):
         out = out or f"{home}/{case.replace(' ', '_')}"
         hub.seen.clear()
-        S.merge_and_overwrite_lora(
+        S.merge_and_overwrite_lora(**{**dict(
             get_model_name = lambda *a, **k: name, model = model, tokenizer = None, save_directory = out,
             save_method = "merged_16bit", output_dtype = torch.float32, low_disk_space_usage = low_disk,
             push_to_hub = False, token = token,
-        )
+        ), **more})
         results[case] = {
             "requests": [r for r, _ in hub.seen],
             "tokens": sorted({str(t) for _, t in hub.seen}),
@@ -190,6 +190,14 @@ def _worker(home):
     save("spm", model, "org/spm")
     save("spm again", model, "org/spm")
     save("spm low disk", model, "org/spm", low_disk = True)
+
+    # An mxfp4 save of attention LoRAs moves from the -BF16 repo to its sibling, whose commit is unknown here.
+    hub.commit("org/moved-BF16", {name: body for name, body in files.items() if name != SPM})
+    hub.commit("org/moved", files)
+    S._resolve_hub_commit = lambda name, token: resolve(name, token) if name.endswith("-BF16") else None
+    model = adapted(folder, ["q_proj", "v_proj"])
+    save("moved", model, None, save_method = "mxfp4", output_dtype = None, get_model_name = lambda name, **k: (
+        "org/moved" if name == "org/moved" else "org/moved-BF16"))
     Path(home, "results.json").write_text(json.dumps(results))
 
 
@@ -239,6 +247,11 @@ def test_an_unknown_commit_still_asks_for_both_files(saves):
     # Without the commit the listing may describe other files than the ones fetched.
     assert saves["one blind"]["files"][SPM] == hashlib.sha256(b"spm").hexdigest()
     assert _about(saves["one blind"], INDEX) and _about(saves["four blind"], INDEX)
+
+
+def test_the_listing_of_a_repo_the_save_moved_away_from_is_dropped(saves):
+    assert any("org/moved/" in r for r in saves["moved"]["requests"])
+    assert saves["moved"]["files"][SPM] == hashlib.sha256(b"spm").hexdigest()
 
 
 if __name__ == "__main__":

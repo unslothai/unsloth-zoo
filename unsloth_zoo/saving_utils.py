@@ -6678,8 +6678,6 @@ def merge_and_overwrite_lora(
     inner_model = inner_model.base_model if hasattr(model, "base_model") else inner_model
     safetensors_list = []
     _hub_revision = None
-    _hub_files = None
-    _hub_index_path = None
     _hub_shard_sizes = {}
     max_size_in_bytes = 0
     total_size_in_bytes = 0
@@ -6747,6 +6745,9 @@ def merge_and_overwrite_lora(
                 f"is wrong."
             )
         model_name = final_model_name
+
+        # Per repo: an mxfp4 save can move on to a second one.
+        _hub_files = _hub_index_path = None
 
         # Handle case for local model where config._name_or_path is a local os path
         # https://github.com/unslothai/unsloth/issues/2140
