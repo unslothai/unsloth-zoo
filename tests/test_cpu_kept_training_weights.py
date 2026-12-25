@@ -456,3 +456,53 @@ def test_ram_is_short_reads_again_after_the_heap_was_trimmed(monkeypatch):
     assert runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: None)
     assert not runtime.ram_is_short()
+
+
+def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
+    kept, gb = runtime._KeptBesideSteps(), 1 << 30
+    assert kept.room(5 * gb) == 5 * gb  # before the first step
+    kept.note(3 * gb)
+    kept.note(2 * gb)  # the second half of the same step
+    kept.note(4 * gb)
+    assert kept.room(5 * gb) == gb and kept.room(gb // 2) == gb // 2
+    kept.note(3 * gb)  # the step after the next rollout
+    assert kept.room(5 * gb) == 2 * gb
+    kept.note(gb // 2)
+    assert kept.room(5 * gb) == 0
+    kept.gave_back(gb)  # the copies were dropped since
+    assert kept.room(5 * gb) == gb // 2
+
+
+@pytest.mark.parametrize("left_by_the_step, grows", [(1 << 30, False), (3 << 30, True)])
+def test_no_more_layers_are_kept_than_the_training_step_can_bear(monkeypatch, left_by_the_step, grows):
+    """The room before each rollout would take 3 more layers; the step itself leaves only 1 GB."""
+    if not runtime.cpu_bf16_supported():
+        monkeypatch.setattr(dd, "_pack_library", lambda dtype, model, rows: "fbgemm")
+    else:
+        monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+    from unsloth_zoo.cpu import fp16_decode
+    if not fp16_decode.fp16_decode_available():
+        pytest.skip(reason = "this torch build has no FBGEMM fp16 kernel for this CPU")
+    model, adapters = _lora("gguf")
+    layers, in_step, counts = _packed(model), [False], []
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "0")
+    monkeypatch.setattr(runtime, "available_ram", lambda: left_by_the_step if in_step[0] else 64 << 30)
+    monkeypatch.setattr(dd, "_kept_room", lambda: 3 * 2 * max(m.in_features * m.out_features for m in layers))
+    watch = kw._Room.watch
+    monkeypatch.setattr(kw._Room, "watch", lambda self: in_step.__setitem__(0, True) or watch(self))
+
+    class Trainer:
+        def training_step(self):
+            out = _steps(model, adapters, count = 1)
+            in_step[0] = False
+            return out
+    trainer = Trainer()
+    with kw.kept_training_weights(model, trainer):
+        for _ in range(3):
+            _generate(model)
+            counts.append(sum(m in dd._KEPT for m in layers))
+            trainer.training_step()
+    assert 0 < counts[0] < len(layers)
+    assert (counts[-1] > counts[0]) == grows
+    assert runtime.kept_beside_steps.low is None and "training_step" not in vars(trainer)

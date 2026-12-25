@@ -1436,6 +1436,33 @@ def room_for(wanted, read):
     return read() if room < wanted and _trim_reused_heap() else room
 
 
+class _KeptBesideSteps:
+    """Free RAM before a rollout does not tell what the training step after it needs. While some layers did not fit, the
+    lowest free RAM of each training step is noted, and the next rollout keeps more layers only if that left over 1 GB."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.low, self.used, self.partial = None, True, False
+
+    def room(self, room):
+        self.used = True
+        if self.low is None:
+            return room
+        return max(0, min(room, (self.low - _COPY_RESERVE_MIN) / _local_world_size()))
+
+    def note(self, low):  # gradient accumulation: several steps between two rollouts
+        self.low, self.used = low if self.used else min(self.low, low), False
+
+    def gave_back(self, size):
+        if self.low is not None:
+            self.low += size
+
+
+kept_beside_steps = _KeptBesideSteps()
+
+
 def ram_is_short():
     """Free RAM fell since the copies were made: they are given back. Always under the reserve, or copies churn."""
     line = min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())

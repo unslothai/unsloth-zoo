@@ -61,6 +61,10 @@ class _Room:
             if self.stop.wait(0.05):
                 return
 
+    def watch(self):
+        self.thread = threading.Thread(target = self._watch, daemon = True)
+        self.thread.start()
+
     def decided(self, module):
         if self.left is not None:
             return True
@@ -68,8 +72,7 @@ class _Room:
         if self.thread is None:
             from .runtime import _trim_reused_heap
             _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
-            self.thread = threading.Thread(target = self._watch, daemon = True)
-            self.thread.start()
+            self.watch()
         if self.seen[module] <= _WATCHED_FORWARDS:
             return False
         self.close()
@@ -148,7 +151,7 @@ class kept_training_weights:
             return
         self._room.step = 0
 
-        from .runtime import allow_heap_trim, ram_is_short
+        from .runtime import allow_heap_trim, kept_beside_steps, ram_is_short
 
         @functools.wraps(original)
         def training_step(*args, **kwargs):
@@ -157,7 +160,15 @@ class kept_training_weights:
             if ram_is_short():
                 self._give_back()
                 release_kept_packs(self.model)
-            return original(*args, **kwargs)
+            if not kept_beside_steps.partial:
+                return original(*args, **kwargs)
+            watched = _Room()
+            watched.watch()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                watched.close()
+                kept_beside_steps.note(watched.low)
         self.trainer.training_step = training_step
 
     def _give_back(self):
@@ -176,14 +187,18 @@ class kept_training_weights:
                 if kind is not None and "forward" not in module.__dict__ and _wanted(kind):
                     module.forward = _kept_forward(module, kind, module.forward, self._room)
                     self._patched.append(module)
-        if not self._patched:
+        else:
             self.trainer = None
+        from .runtime import kept_beside_steps
+        kept_beside_steps.reset()
         if self.trainer is not None:
             self._count_steps()
         return self
 
     def __exit__(self, *exc):
         self._room.close()
+        from .runtime import kept_beside_steps
+        kept_beside_steps.reset()
         if self.trainer is not None:
             if self._own is None:
                 vars(self.trainer).pop("training_step", None)

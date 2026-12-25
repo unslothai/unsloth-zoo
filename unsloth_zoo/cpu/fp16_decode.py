@@ -227,7 +227,7 @@ def _packable(weight):
 
 
 def _prepare(model, partial = False):
-    from .runtime import ram_is_short, room_for, room_for_copies
+    from .runtime import kept_beside_steps, ram_is_short, room_for, room_for_copies
     if ram_is_short():
         release_fp16_decode(model)
     stale, ready = [], []
@@ -245,12 +245,13 @@ def _prepare(model, partial = False):
         # RAM first: before any check or pack allocates, for every weight that would need one.
         held = 2 * sum(module.weight.numel() for module, *_ in ready)
         wanted = 2 * sum(module.weight.numel() for module, *_ in stale)
-        room, fitting = room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held)), []
+        room, fitting = kept_beside_steps.room(room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held))), []
         for entry in sorted(stale, key = lambda entry: entry[1]):  # the output layer last: it saves the least per byte
             size = 2 * entry[0].weight.numel()
             if size <= room:
                 room -= size
                 fitting.append(entry)
+        kept_beside_steps.partial = len(fitting) < len(stale)
         if len(fitting) < len(stale) and not partial:
             return ready or None
         stale = fitting
@@ -332,9 +333,11 @@ def _decode_forward(module, owner, key, parts, forward):
 
 def release_fp16_decode(model):
     """Drops the packs of ``model``'s modules (for_inference: eval-mode generate never reads them)."""
+    from .runtime import kept_beside_steps
     dropped = 0
     for module in model.modules() if isinstance(model, torch.nn.Module) else ():
-        if _PACKS.pop(module, None) is not None:
+        if (entry := _PACKS.pop(module, None)) is not None:
+            kept_beside_steps.gave_back(2 * module.weight.numel() if entry[1] is not None else 0)
             dropped += 1
     return dropped
 

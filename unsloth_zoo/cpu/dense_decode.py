@@ -126,7 +126,10 @@ def _is_current(entry, module, kind):
 
 
 def release_kept_packs(model):
-    return sum(_KEPT.pop(module, None) is not None for module in model.modules())
+    from .runtime import kept_beside_steps
+    dropped = [(module, None) for module in model.modules() if (entry := _KEPT.pop(module, None)) is not None and entry[2] is not None]
+    kept_beside_steps.gave_back(2 * _numel(dropped))
+    return len(dropped)
 
 
 def _fits_fp16(weight):
@@ -157,18 +160,19 @@ def _dense_head(model):
 
 
 def _kept_packs(found, library, rows):
-    from .runtime import room_for
+    from .runtime import kept_beside_steps, room_for
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
         for module, _ in missing:
             _KEPT.pop(module, None)
-        room, fitting = room_for(2 * _numel(missing), _kept_room), []
+        room, fitting = kept_beside_steps.room(room_for(2 * _numel(missing), _kept_room)), []
         for module, kind in missing:  # the output layer last: it saves the least per byte
             size = 2 * module.in_features * module.out_features
             if size <= room:
                 room -= size
                 fitting.append((module, kind))
+        kept_beside_steps.partial = len(fitting) < len(missing)
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():
             (_build_onednn if library == "onednn" else _build_fbgemm)(fitting, rows)

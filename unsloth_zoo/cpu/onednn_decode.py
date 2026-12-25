@@ -95,9 +95,11 @@ def _decode_forward(module, owner, key, dtype, packed, forward):
 
 
 def release_onednn_decode(model):
+    from .runtime import kept_beside_steps
     dropped = 0
     for module in model.modules() if isinstance(model, torch.nn.Module) else ():
-        if _PACKS.pop(module, None) is not None:
+        if (entry := _PACKS.pop(module, None)) is not None:
+            kept_beside_steps.gave_back(entry[1].itemsize * module.weight.numel())
             dropped += 1
     return dropped
 
@@ -120,7 +122,7 @@ class onednn_decode:
         if not _enabled() or not isinstance(model, torch.nn.Module) or not model.training \
                 or rows is None or not 2 <= rows <= _MAX_ROWS or _has_packed_layers(model):
             return []
-        from .runtime import cpu_bf16_supported, ram_is_short, room_for, room_for_copies
+        from .runtime import cpu_bf16_supported, kept_beside_steps, ram_is_short, room_for, room_for_copies
         dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         if not _available(dtype):
             return []
@@ -144,7 +146,8 @@ class onednn_decode:
             return ready
         held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
         wanted = sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize
-        room = room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held))
+        room = kept_beside_steps.room(room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held)))
+        kept_beside_steps.partial = wanted > room
         if self.whole and wanted > room:
             return []
         for module, owner, key in todo:
