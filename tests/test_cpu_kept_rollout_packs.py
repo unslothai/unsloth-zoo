@@ -111,8 +111,10 @@ def test_no_packs(monkeypatch, float32_cpu, why):
     assert not any(m in dd._KEPT for m in model.modules())
 
 
-def test_changed_weights_are_packed_again_and_for_inference_frees_them(monkeypatch, float32_cpu):
+def test_changed_weights_are_packed_again_and_the_packs_serve_answers(monkeypatch, float32_cpu):
+    from unsloth_zoo.cpu import loader
     from unsloth_zoo.cpu.loader import FastCPUModel
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: False)
     model = _model("gguf").train()
     _generate(model)
     layer = model.model.layers[1].self_attn.q_proj
@@ -124,8 +126,15 @@ def test_changed_weights_are_packed_again_and_for_inference_frees_them(monkeypat
     want = _tokens(model, False, monkeypatch)
     assert torch.equal(kept[0], want[0]) and torch.allclose(kept[1], want[1], atol = 2e-3)
     assert not any(m in dd._KEPT for m in copy.deepcopy(model).modules())
+    layers = _layers(model)
+    for m in layers:
+        m.decodes = 0
     FastCPUModel.for_inference(model)
-    assert not any(m in dd._KEPT for m in model.modules())
+    answer = _tokens(model, True, monkeypatch)
+    assert {m.decodes for m in layers} == {0} and not dd._ANSWERS  # the packs serve answers too
+    assert torch.equal(answer[0], want[0]) and torch.allclose(answer[1], want[1], atol = 2e-3)
+    dd.release_kept_packs(model)
+    assert not any(m in dd._KEPT for m in layers)
 
 
 def test_a_new_weight_at_a_freed_address_is_packed_again(monkeypatch, float32_cpu):
