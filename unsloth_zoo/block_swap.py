@@ -2260,18 +2260,16 @@ class BlockSwap:
             self.free[key] = [self._new_slot(key) for _ in range(min(self.depth + 1, keys.count(key)))]
 
     def pause(self):
-        """Stop streaming until resume(): hooks and GPU slots go, the layers stay in host RAM behind their empty
-        placeholders. For a caller that runs other weights in the same layers meanwhile (`host_weights` reads these).
-        False, nothing changed, unless every layer is a plain copy in host RAM."""
+        """Drop hooks and GPU slots until resume(), so other weights can run in these layers; the swapped ones stay in
+        host RAM. False, nothing changed, unless every layer is a plain copy there. Between steps only."""
         if not self.can_extend():
             return False
         self.unlift()
         self._sync_copies()
         for b in self.blocks:
             b.evict()
-        for h in self.handles:
-            h.remove()
-        self.handles, self.free, self._slab_views = [], {}, {}
+        self._remove_hooks()
+        self.free, self._slab_views = {}, {}
         return True
 
     def resume(self, layers):
@@ -2280,19 +2278,19 @@ class BlockSwap:
         self._refill_pool()
 
     def host_weights(self):
-        """[(module, name, the tensor a paused layer's weight is rebound on, its copy in host RAM)]."""
+        """[(module, name, parameter, its copy in host RAM)]."""
         return [(m, name, b.params[k], b.host[k]) for b in self.blocks for m, name, k in b.where]
 
     def discard(self):
         """remove() for weights that go away with the swap: nothing is copied back to the card."""
+        self._sync_copies()
         experts = self.__dict__.pop("_experts", None)
         self.__dict__.pop("_lifted", None)
-        if experts is not None:
-            experts.close()
-        self._sync_copies()
         for b in self.blocks:
             for t, e in zip(b.params, b.empties):
                 t.data = e
+        if experts is not None:
+            experts.close()
         self.blocks = []
         self.remove()
 

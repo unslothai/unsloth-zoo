@@ -13,14 +13,12 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""BlockSwap.pause / resume / discard: other weights run in the swapped layers for a while. Runs on the CPU with a
-stand-in for torch.cuda's streams and events, and on the card when there is one."""
-
+"""BlockSwap.pause / resume / discard, on the CPU with a stand-in for torch.cuda's streams, or on the card."""
 
 import contextlib
+import functools
 import importlib.util
 import os
-import types
 
 import pytest
 import torch
@@ -64,19 +62,33 @@ def device(monkeypatch):
 
 
 class _Layer(nn.Module):
-    def __init__(self, dim, wide = 1):
+    def __init__(self, dim):
         super().__init__()
-        self.base = nn.Linear(dim, dim * wide, bias = False).requires_grad_(False)
-        self.down = nn.Linear(dim * wide, dim, bias = False).requires_grad_(False)
+        self.base = nn.Linear(dim, dim, bias = False).requires_grad_(False)
+        self.down = nn.Linear(dim, dim, bias = False).requires_grad_(False)
         self.lora = nn.Linear(dim, dim, bias = False)
 
     def forward(self, x):
         return x + torch.tanh(self.down(self.base(x))) + self.lora(x)
 
 
-def _layers(device, wide = (1,)):
+class _InsideLayer(_Layer):
+    """Checkpoints inside its forward, as transformers' GradientCheckpointingLayer does."""
+    gradient_checkpointing = True
+
+    def __init__(self, dim):
+        super().__init__(dim)
+        self._gradient_checkpointing_func = functools.partial(cp.checkpoint, use_reentrant = False)
+
+    def forward_with_checkpointing(self, x):
+        return self._gradient_checkpointing_func(super().forward, x)
+
+    forward = forward_with_checkpointing
+
+
+def _layers(device, kind = _Layer):
     torch.manual_seed(0)
-    return nn.ModuleList([_Layer(DIM, wide[i % len(wide)]) for i in range(LAYERS)]).to(device)
+    return nn.ModuleList([kind(DIM) for _ in range(LAYERS)]).to(device)
 
 
 def _step(layers, device):
@@ -86,7 +98,7 @@ def _step(layers, device):
         layer.lora.weight.grad = None
     h = x
     for layer in layers:
-        h = cp.checkpoint(layer, h, use_reentrant = False)
+        h = layer(h) if isinstance(layer, _InsideLayer) else cp.checkpoint(layer, h, use_reentrant = False)
     h.square().sum().backward()
     return [h.detach().clone(), x.grad.clone()] + [layer.lora.weight.grad.clone() for layer in layers]
 
@@ -95,9 +107,10 @@ def _same(a, b):
     return all(torch.equal(x, y) for x, y in zip(a, b))
 
 
+@pytest.mark.parametrize("kind", [_Layer, _InsideLayer])
 @pytest.mark.parametrize("depth", [1, 2, "auto"])
-def test_other_weights_run_while_a_swap_is_paused(device, depth):
-    layers = _layers(device)
+def test_other_weights_run_while_a_swap_is_paused(device, depth, kind):
+    layers = _layers(device, kind)
     want = _step(layers, device)
     swap = BlockSwap(layers, [1, 3, 5, 7], prefetch_depth = depth, device = device)
     assert _same(want, _step(layers, device))
@@ -105,12 +118,12 @@ def test_other_weights_run_while_a_swap_is_paused(device, depth):
     assert swap.pause() and not swap.handles and not swap.free
     kept = swap.host_weights()
     assert len(kept) == 8 and all(p.numel() == 0 and h.numel() > 0 for _, _, p, h in kept)
-    # The whole model of a rollout: every weight doubled, streamed by a second swap, then dropped.
+    # A second swap streams other weights (each one doubled) through the same layers.
     params = [(m, n, m._parameters[n]) for m, n, *_ in kept]
     for m, n, _, h in kept:
         m._parameters[n] = nn.Parameter(h.clone().mul_(2), requires_grad = False)
     whole = BlockSwap(layers, [1, 3, 5, 7], prefetch_depth = depth, device = device)
-    double = _layers(device)
+    double = _layers(device, kind)
     with torch.no_grad():
         for i in (1, 3, 5, 7):
             double[i].base.weight.mul_(2)
