@@ -80,3 +80,36 @@ def test_a_model_without_a_language_model_is_read_whole():
     model = nn.Linear(4, 4)
     loader._leave_media_weights_unread(model)
     assert not getattr(model, "_unsloth_unread_modules", ())
+
+
+def test_a_compiled_training_step_does_not_read_them(checkpoint):
+    model = _Model(checkpoint)
+    loader._leave_media_weights_unread(model)
+    model.vision_tower.freeze()
+    model.audio_tower.freeze()
+    _held(model)
+    state, x = [utils.live_state(model)], mx.ones((1, 512))
+    assert set(state[0]) == {"language_model"}
+
+    def step(x):
+        grads = nn.value_and_grad(model, lambda x: model.language_model(x).square().mean())(x)[1]
+        model.language_model.weight = model.language_model.weight - grads["language_model"]["weight"]
+
+    before, held = mx.array(model.language_model.weight), mx.get_active_memory()
+    compiled = mx.compile(step, inputs = state, outputs = state)
+    for _ in range(2):
+        compiled(x)
+        mx.eval(utils.live_state(model))
+    mx.clear_cache()
+    assert not mx.array_equal(model.language_model.weight, before).item()  # the step still updates the model
+    assert mx.get_active_memory() - held < 512 * 512 * 4
+    mx.eval(model.state)  # what the trainer did before
+    assert mx.get_active_memory() - held >= 2 * 512 * 512 * 4
+
+
+def test_every_step_the_trainer_compiles_or_evaluates_uses_the_live_state():
+    import inspect
+    import re
+    from unsloth_zoo.mlx import grpo, preference, trainer
+    for module in (trainer, grpo, preference):
+        assert not re.search(r"\bmodel\.state\b(?!_)", inspect.getsource(module)), module.__name__

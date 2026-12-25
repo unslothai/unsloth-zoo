@@ -10028,7 +10028,7 @@ def _leave_media_weights_unread(model) -> None:
     if getattr(model, "language_model", None) is None:
         return
     shared = {id(module) for module in model.language_model.modules()}
-    model._unsloth_unread_modules = tuple(
+    model._unsloth_unread_modules = frozenset(  # a tuple would become part of the module's state
         name for name, child in model.children().items()
         if name != "language_model" and callable(getattr(child, "modules", None))
         and not any(id(module) in shared for module in child.modules()))
@@ -10038,7 +10038,7 @@ def read_unread_weights(model) -> None:
     """Read what `_leave_media_weights_unread` left, before a save that may write over the checkpoint."""
     unread = getattr(model, "_unsloth_unread_modules", ())
     if unread:
-        model._unsloth_unread_modules = ()
+        model._unsloth_unread_modules = frozenset()
     for name in unread:
         _eval_in_chunks(model[name].parameters())
 

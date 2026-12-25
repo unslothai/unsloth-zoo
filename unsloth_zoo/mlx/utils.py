@@ -19469,6 +19469,13 @@ def _restore_mlx_model_state(model, snapshot):
     mx.clear_cache()
 
 
+def live_state(model):
+    """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
+    in reads them."""
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    return {name: child for name, child in model.state.items() if name not in unread} if unread else model.state
+
+
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
     adapter_state = getattr(model, "_unsloth_released_adapter_state", False)
     if getattr(model, "_unsloth_vision_released", False) and (whole_model or adapter_state):
