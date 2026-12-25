@@ -4770,7 +4770,7 @@ _LOGICAL_SHAPE_MAX_DEPTH = 16  # PEFT / quant wrapper chains are a few levels de
 
 def _logical_expert_shape(param):
     """Returns the logical expert shape without dequantizing; resolve PEFT parameters before module wrappers; a recorded
-    shape (bnb _original_shape, ParameterModule shape_3d) is read directly so get_param providers are never
+    shape (bnb _original_shape, a recorded shape_3d) is read directly so get_param providers are never
     materialized."""
     # This Unsloth Zoo code section is licensed under AGPL3
 
