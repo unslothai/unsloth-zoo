@@ -291,7 +291,7 @@ def test_trainer_train_keeps_them(monkeypatch, tmp_path):
 
 def _grpo_like_run(model, adapters, rounds = 5):
     """Rollout, then a training step, as in GRPO; what is held in RAM after each."""
-    out, held = [], []
+    out, held, layers = [], [], _packed(model)
 
     class Trainer:
         def training_step(self):
@@ -300,7 +300,7 @@ def _grpo_like_run(model, adapters, rounds = 5):
     with kw.kept_training_weights(model, trainer):
         for _ in range(rounds):
             tokens, logits = _generate(model)
-            held.append(sum(e[2] is not None for e in dd._KEPT.values()))
+            held.append(sum(dd._KEPT[m][2] is not None for m in layers if m in dd._KEPT))
             out += [tokens, logits] + trainer.training_step()
             held.append(dd._TRAINING_BYTES[0])
     return out, held

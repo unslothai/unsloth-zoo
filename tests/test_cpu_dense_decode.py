@@ -127,9 +127,9 @@ def test_weights_that_do_not_fit_decode_per_token(monkeypatch, dtype):
             for _ in range(3):
                 m(x)
     assert [m.decodes for m in packed] == [1] * 3 + [3] * (len(packed) - 3)
-    for free, reserve in ((lambda: 64 << 30, 1 << 40), (lambda: None, 0)):
-        monkeypatch.setattr(runtime, "available_ram", free)
-        monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: reserve)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 1 << 30)
+    for free in (1 << 30, None):
+        monkeypatch.setattr(runtime, "available_ram", lambda: free)
         packed[0].decodes = 0
         with dd.dense_decode(model, 8), torch.no_grad():
             for _ in range(3):
