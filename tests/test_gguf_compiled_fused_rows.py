@@ -24,7 +24,7 @@ from unsloth_zoo.gguf_kernels import GGMLType as T, dequantize_reference, gguf_l
 from unsloth_zoo.gguf_kernels import ops as gguf_ops
 from unsloth_zoo.gguf_kernels.testing import random_packed
 
-N, K, CAP = 48, 512, 128
+N, K, CAP = 48, 512, gguf_ops._COMPILED_FUSED_MAX_ROWS
 
 
 @pytest.fixture
@@ -34,7 +34,7 @@ def route(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_traced_ok", lambda *a: torch.compiler.is_compiling())
     monkeypatch.setattr(gguf_ops, "_fused_ok", lambda *a: True)
     monkeypatch.setattr(gguf_ops, "_dequant_traced", lambda *a: dense)
-    monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: CAP)
+    monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: 2 * CAP)
     monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda *a: 0)
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
@@ -71,7 +71,7 @@ def test_batch_sizes_share_one_graph_on_each_side_of_the_limit(route):
     assert route(4, 64) == [False]
     first = route(4, 1) + route(2, 1)
     assert first and all(first), first
-    for batch in (8, 3, 16, 5, 100, CAP):
+    for batch in (8, 3, 16, 5, 50, CAP):
         assert route(batch, 1) == [], batch
     route(3, 80), route(2, 77)
     for batch, length in ((5, 90), (7, 300), (2, 2048), (4, 64)):
@@ -105,8 +105,9 @@ def test_one_limit_for_eager_and_compiled(monkeypatch):
     # Small weights: compiled code decodes them, eager keeps its route.
     assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N, K), compiled = True) == 0
     assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N + 1, K), compiled = True) == 8
-    monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: CAP)
-    assert rows(x) == CAP
+    monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: 2 * CAP)
+    assert rows(x) == 2 * CAP  # eager as before
+    assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N + 1, K), compiled = True) == CAP
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", 4)
     assert rows(x) == 4
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: True)

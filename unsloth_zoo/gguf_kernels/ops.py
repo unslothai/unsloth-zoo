@@ -177,14 +177,17 @@ def _fused_max_rows(device, ggml_type):
 
 
 # Compiled code launches the decode straight from the graph, a fused call goes through a Python custom op: for weights
-# up to this many values that launch costs more than the fused product saves. Q4_K on a T4 at 4 rows, decode + matmul
-# against fused: 6144 x 1536 0.28 / 0.46 ms, 8192 x 2048 0.42 / 0.44, 9728 x 2560 0.63 / 0.42, 19968 x 6656 3.31 / 1.19.
+# up to this many values that launch costs more than the fused product saves. Q4_K at 4 rows, decode + matmul against
+# fused, T4: 8192 x 2048 0.42 / 0.46 ms, 12288 x 4096 1.28 / 0.73. RTX 4060 Ti: 0.23 / 0.32, 0.90 / 0.34. The same
+# side wins for all nine formats timed, on an RTX 5060 Ti too.
 _COMPILED_DENSE_ELEMS = 1 << 24
+# At 128 rows the fused product lost in 22 of 36 cells on an RTX 5060 Ti (down to 0.61x); at 64 it won in 35 of 36.
+_COMPILED_FUSED_MAX_ROWS = 64
 
 
 def _linear_fused_rows(x, ggml_type, shape, compiled = False):
     """Rows up to which ``x @ W^T`` multiplies straight from the packed blocks; above it, dequantize + matmul.
-    The one row limit of eager and compiled code. It is a plain int from the device, the format and the weight's shape,
+    Eager and compiled code ask here; compiled code stops earlier. It is a plain int from the device, the format and the weight's shape,
     never from the row count, so a dynamic graph is compiled once for each side of it and not per batch size.
     One row (the GEMV) is not asked here: it is fused for every format, size and dtype."""
     if x.dtype == torch.float32:
@@ -194,7 +197,8 @@ def _linear_fused_rows(x, ggml_type, shape, compiled = False):
         return 0
     if _FUSED_MAX_ROWS is not None:
         return _FUSED_MAX_ROWS
-    return max(_fused_max_rows(x.device, ggml_type), _gemv_rows_max(x.device))
+    rows = max(_fused_max_rows(x.device, ggml_type), _gemv_rows_max(x.device))
+    return min(rows, _COMPILED_FUSED_MAX_ROWS) if compiled else rows
 
 
 def _env_on(name, default = "1"):
@@ -636,7 +640,7 @@ def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
       packed bytes and decodes again (an aten matmul would keep the 16-bit weight alive until backward).
     - A single row keeps the fused GEMV (decode). Sizes 0 and 1 are static under torch.compile, so this adds no guard.
     - A few rows (batched decode, GRPO rollouts) keep the custom op as well: this route would decode the whole weight
-      again for every token. Same limit as eager (_linear_fused_rows).
+      again for every token. _linear_fused_rows has the limit.
       More rows run dequantize + matmul, the dense model's product."""
     if not _traced_ok(packed, ggml_type, x.dtype):
         return False
