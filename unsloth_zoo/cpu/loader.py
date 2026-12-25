@@ -41,7 +41,7 @@ from .runtime import (
     available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
     patch_bnb_cpu_dequant_4bit,
 )
-from .dense_decode import dense_decode
+from .dense_decode import dense_decode, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
@@ -2366,6 +2366,7 @@ class FastCPUModel:
         model.eval()
         release_fp16_decode(model)  # rollout packs: eval-mode generate decodes through the model's own weights
         release_onednn_decode(model)
+        release_kept_packs(model)
         _frozen_bf16_for(model, training = False)
         _set_inference_mode(model, True)
         return model
@@ -3672,7 +3673,7 @@ def _unpack_encoding_generate(generate):
             # Train-mode rollouts of float32 weights: cast each projection to bf16 once, not per decoded token.
             weight_cache = _rollout_bf16_weight_cache(self) if isinstance(self, torch.nn.Module) and self.training \
                 else contextlib.nullcontext()
-            with weight_cache, dense_decode(self, new_tokens):
+            with weight_cache, dense_decode(self, new_tokens, rows):
                 if set_stance is not None and any(getattr(m, "_compiled_call_impl", None) is not None for m in modules):
                     # Layers compiled for training would recompile per layer against the KV cache, up to the limit.
                     with set_stance("force_eager"):

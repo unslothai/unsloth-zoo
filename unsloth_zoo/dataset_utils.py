@@ -4240,13 +4240,18 @@ class _SameRowsWhenPacked(Dataset):
         # Packing fills within batches; whole 8-batch units let 1, 2, 4 or 8 workers split shared on the same batch edges.
         shared = _PACK_MAX_WORKERS * (batch_size or 0)
         shared = len(dataset) // shared * shared if shared > 0 else 0
-        if not dataset.cache_files or shared < _PACK_MIN_ROWS_FOR_WORKERS:
+        dataset._unsloth_batches_aligned = True  # lets temporary_patches/datasets_same_rows.py pass this dataset's maps
+        if not dataset.cache_files or not shared or shared < min(_PACK_MIN_ROWS_FOR_WORKERS, 1_000 * batch_size):
             return dataset.map(function, *args, **kwargs)
         workers = min(num_proc or 1, _PACK_MAX_WORKERS)
         workers = 1 << (workers.bit_length() - 1)
-        parts = [dataset.select(range(shared)).map(function, *args, num_proc = workers if workers > 1 else None, **kwargs)]
+        parts = [dataset.select(range(shared))]
         if shared < len(dataset):
-            parts.append(dataset.select(range(shared, len(dataset))).map(function, *args, **kwargs))
+            parts.append(dataset.select(range(shared, len(dataset))))
+        for part in parts:
+            part._unsloth_batches_aligned = True
+        parts[0] = parts[0].map(function, *args, num_proc = workers if workers > 1 else None, **kwargs)
+        parts[1:] = [part.map(function, *args, **kwargs) for part in parts[1:]]
         return concatenate_datasets(parts)
 
 
