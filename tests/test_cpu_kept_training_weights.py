@@ -2,7 +2,8 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 """Training on a frozen 4-bit / packed GGUF base on a CPU: from the third step on, each unpacked weight is kept while
-train() runs and RAM is free (with the rollout packs at most 35% of it, and 2 GB stay free at a step's peak). The losses and gradients are the same bits as without, and leaving frees the weights."""
+train() runs and RAM is free (with the rollout packs at most 35% of it, and 2 GB stay free at a step's peak). The losses
+and gradients are the same bits as without, and leaving frees the weights."""
 
 import gc
 import weakref
@@ -24,6 +25,7 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())  # packs of an earlier test's model take room too
 
 
 def _lora(kind):
