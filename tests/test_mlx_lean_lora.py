@@ -23,6 +23,10 @@ nn = pytest.importorskip("mlx.nn")
 lora = pytest.importorskip("mlx_lm.tuner.lora")
 utils = pytest.importorskip("unsloth_zoo.mlx.utils")
 
+from mlx_simulation import mlx_is_simulated
+
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "needs real mlx, not the simulation shim")
+
 metal = pytest.mark.skipif(not mx.metal.is_available(), reason = "needs Metal")
 
 
