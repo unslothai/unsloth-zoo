@@ -146,16 +146,20 @@ def test_the_first_image_reads_only_what_it_uses(checkpoint, compiled):
 @pytest.mark.parametrize("ahead", [False, True])
 def test_a_class_put_on_a_tower_after_the_load_stays(checkpoint, ahead):
     model, x = _Model(checkpoint), mx.ones((1, 512))
-    loader._leave_media_weights_unread(model)
+    loader._leave_media_weights_unread(model, checkpoint.parent)
 
     class Doubled(type(model.vision_tower)):
         def __call__(self, x):
             return 2 * super().__call__(x)
 
     model.vision_tower.__class__ = Doubled
+    expected = 2 * (x @ mx.load(str(checkpoint))["vision_tower"].T)
+    mx.eval(expected)
     if ahead:
         loader.read_unread_weights(model)
-    expected = 2 * (x @ mx.load(str(checkpoint))["vision_tower"].T)
+        with open(checkpoint, "r+b") as file:  # what was read is not checked again
+            file.write(b"\1" * 64)
+        os.utime(checkpoint, ns = (checkpoint.stat().st_mtime_ns + 10**9,) * 2)
     for _ in range(2):
         assert mx.array_equal(model.vision_tower(x), expected).item()
         assert type(model.vision_tower) is Doubled

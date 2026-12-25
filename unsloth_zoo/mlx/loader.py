@@ -10132,6 +10132,7 @@ def read_unread_weights(model) -> None:
     _read_modules([model[name] for name in unread], getattr(model, "_unsloth_unread_files", ()))
     for name in unread:
         model[name].__class__ = vars(type(model[name])).get("_unsloth_reads_when_called", type(model[name]))
+        object.__setattr__(model[name], "_unsloth_weights_read", True)  # a subclass put on it since still asks
     model._unsloth_unread_modules = frozenset()
 
 
