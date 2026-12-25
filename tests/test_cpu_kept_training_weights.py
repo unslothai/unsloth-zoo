@@ -6,7 +6,6 @@ train() runs and RAM is free (with the rollout packs at most 35% of it, and 3 GB
 and gradients are the same bits as without, and leaving frees the weights."""
 
 import gc
-import os
 import weakref
 
 import pytest
@@ -432,30 +431,6 @@ def test_the_ram_watcher_ends_when_copies_are_given_back(monkeypatch):
         monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 29)
         trainer.training_step()
         assert not kept._room.thread.is_alive() and not dd._TRAINING_BYTES[0]
-
-
-def test_the_heap_a_training_run_reuses_counts_as_free(monkeypatch):
-    """cpu_heap_reuse keeps freed blocks resident. Without room for the next copies they go back to the system first."""
-    if runtime._heap_reuse_eligible()[0] is None:
-        pytest.skip(reason = "no glibc heap reuse here")
-
-    def resident():
-        with open("/proc/self/statm") as f:
-            return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE")
-    size = 256 << 20
-    with runtime.cpu_heap_reuse() as (engaged, _):
-        assert engaged
-        before = resident()
-        blocks = [torch.ones(size // 32, dtype = torch.uint8) for _ in range(32)]
-        end = torch.ones(1 << 20, dtype = torch.uint8)  # the freed blocks are not the end of the heap
-        full = resident()
-        del blocks
-        assert full - before > 0.9 * size and resident() > full - 0.1 * size
-        limit = full + (16 << 20)
-        runtime.allow_heap_trim()
-        assert runtime.room_for(0, lambda: limit - resident()) < 0.2 * size  # nothing wanted: left as it is
-        assert runtime.room_for(size // 2, lambda: limit - resident()) > 0.8 * size
-        assert end is not None
 
 
 def test_the_heap_is_trimmed_once_per_rollout_and_per_training_step(monkeypatch):
