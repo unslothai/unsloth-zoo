@@ -23,11 +23,12 @@ and every later sm_100+ compile uses it, so kernels needing a newer PTX ISA (the
 path here, before vLLM pulls flashinfer in, keeps Triton's default. A newer system ptxas is left for flashinfer to
 choose; a user-set value is never touched.
 
-RTX 50 / RTX PRO Blackwell / DGX Spark (sm_120, sm_121): ptxas of CUDA 12.8 to 13.4 calls one routine per 64-bit
-remainder and drops a result when two of them are live, so a compiled gather reads the wrong row (one block holding two
-rows, sizes passed as int64). The PTX is right. fix_sm120_remainder rewrites `rem` as a - (a / b) * b, which is exact.
-On Linux it does so in a small script in front of ptxas: Inductor's compile workers inherit its path, and
-Triton hashes its version text into every cache key. Windows compiles in this process, so there Triton is patched."""
+RTX 50 / RTX PRO Blackwell / DGX Spark (sm_120, sm_121): ptxas of CUDA 12.8 to 13.4 calls one routine per 64-bit division
+or remainder. When a kernel uses only the low 32 bits of the result, the next call can overwrite it before it is read: a
+compiled gather then reads the wrong row. The PTX is right. fix_sm120_division makes the low half depend on the high
+half, so the result stays whole, and writes `rem` as a - (a / b) * b, which is exact.
+On Linux a small script in front of ptxas does so: Inductor's compile workers inherit its path, and Triton hashes its
+version text into every cache key. Windows compiles in this process, so there Triton is patched."""
 
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ import subprocess
 import sys
 import tempfile
 
-__all__ = ["fix_sm120_remainder", "keep_newest_blackwell_ptxas", "rewrite_remainder"]
+__all__ = ["fix_sm120_division", "keep_newest_blackwell_ptxas", "rewrite_division"]
 
 _ENV = "TRITON_PTXAS_BLACKWELL_PATH"
 
@@ -88,14 +89,28 @@ def keep_newest_blackwell_ptxas():
         return None
 
 
-_REMAINDER_TAG = "unsloth/sm12x-remainder-1"
-_REMAINDER = re.compile(
-    r"^([ \t]*)(@!?%\w+[ \t]+)?rem\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);", re.MULTILINE)
-_REMAINDER_NEW = (
-    r"\1{ .reg .b64 %uslq, %uslp; div.\3 %uslq, \5, \6; mul.lo.\3 %uslp, %uslq, \6; \2sub.\3 \4, \5, %uslp; }")
+_DIVISION_TAG = "unsloth/sm12x-division-1"
+_DIVISION = re.compile(
+    r"^([ \t]*)(@!?%\w+[ \t]+)?(rem|div)\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);", re.MULTILINE)
+# The top bit of the launch number is always 0, which ptxas cannot know: the quotient stays as it is, both halves in use.
+_KEEP = (
+    "mov.u64 %uslz, %gridid; shr.u64 %uslz, %uslz, 63; shr.u64 %uslp, %uslq, 32; and.b64 %uslp, %uslp, %uslz; "
+    "or.b64 %uslq, %uslq, %uslp;")
+
+
+def _new_division(sed = False):
+    """{op: replacement}: groups are indent, predicate, (op,) type, result, a, b."""
+    kind, to, a, b = (r"\3", r"\4", r"\5", r"\6") if sed else (r"\4", r"\5", r"\6", r"\7")
+    head = rf"\1{{ .reg .b64 %uslq, %uslp, %uslz; div.{kind} %uslq, {a}, {b}; {_KEEP} "
+    return {
+        "rem": head + rf"mul.lo.{kind} %uslp, %uslq, {b}; \2sub.{kind} {to}, {a}, %uslp; }}",
+        "div": head + rf"\2mov.b64 {to}, %uslq; }}",
+    }
+
+
 # The same rewrite for sed. Paths are absolute: a compile worker may have another PATH.
 _WRAPPER = r"""#!/bin/sh
-# Written by unsloth_zoo/triton_ptxas.py: ptxas with 64-bit remainders kept on sm_120 / sm_121.
+# Written by unsloth_zoo/triton_ptxas.py: ptxas that keeps 64-bit divisions and remainders on sm_120 / sm_121.
 ptxas=@PTXAS@
 file= arch=
 for arg in "$@"; do
@@ -105,16 +120,22 @@ for arg in "$@"; do
         *.ptx) file=$arg ;;
     esac
 done
-if [ -n "$arch" ] && [ -n "$file" ] && @GREP@ -q "rem\.[su]64" "$file"; then
-    @SED@ -E -i 's/^([ \t]*)(@!?%[A-Za-z0-9_]+[ \t]+)?rem\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);/\1{ .reg .b64 %uslq, %uslp; div.\3 %uslq, \5, \6; mul.lo.\3 %uslp, %uslq, \6; \2sub.\3 \4, \5, %uslp; }/' "$file"
+if [ -n "$arch" ] && [ -n "$file" ] && @GREP@ -Eq "(rem|div)\.[su]64" "$file"; then
+    @SED@ -E -i @EDITS@ "$file"
 fi
 exec "$ptxas" "$@"
 """
 
 
-def rewrite_remainder(ptx):
-    """PTX with every 64-bit remainder written as a - (a / b) * b."""
-    return _REMAINDER.sub(_REMAINDER_NEW, ptx)
+def _sed_edits():
+    find = r"^([ \t]*)(@!?%[A-Za-z0-9_]+[ \t]+)?@OP@\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);"
+    return " ".join("-e " + shlex.quote(f"s/{find.replace('@OP@', op)}/{new}/") for op, new in _new_division(sed = True).items())
+
+
+def rewrite_division(ptx):
+    """PTX in which no 64-bit quotient or remainder can be lost."""
+    new = _new_division()
+    return _DIVISION.sub(lambda m: m.expand(new[m.group(3)]), ptx)
 
 
 def _any_sm12x():
@@ -169,8 +190,8 @@ def _write_wrapper(ptxas):
     sed, grep = shutil.which("sed"), shutil.which("grep")
     if sed is None or grep is None:
         return None, "sed or grep is missing"
-    text = _WRAPPER.replace("@PTXAS@", shlex.quote(ptxas)).replace("@TAG@", _REMAINDER_TAG)
-    text = text.replace("@SED@", shlex.quote(sed)).replace("@GREP@", shlex.quote(grep))
+    text = _WRAPPER.replace("@PTXAS@", shlex.quote(ptxas)).replace("@TAG@", _DIVISION_TAG)
+    text = text.replace("@SED@", shlex.quote(sed)).replace("@GREP@", shlex.quote(grep)).replace("@EDITS@", _sed_edits())
     name = "unsloth-ptxas-" + hashlib.sha256(text.encode()).hexdigest()[:16]
     home = os.environ.get("TRITON_HOME") or os.path.expanduser("~")
     why = ""
@@ -196,16 +217,16 @@ def _write_wrapper(ptxas):
 def _wrapper_works(path, folder):
     """Runs both of its jobs once: the version text, and the rewrite of a file (which ptxas itself then refuses)."""
     out = subprocess.run([path, "--version"], capture_output = True, text = True, timeout = 30).stdout
-    if _REMAINDER_TAG not in out or not _version_tuple(out):
+    if _DIVISION_TAG not in out or not _version_tuple(out):
         return False
-    line = "\trem.s64\t%rd3, %rd1, %rd2;\n"
+    line = "\trem.s64\t%rd3, %rd1, %rd2;\n\tdiv.u64\t%rd3, %rd1, 7;\n"
     handle, probe = tempfile.mkstemp(suffix = ".ptx", dir = folder)
     try:
         with os.fdopen(handle, "w") as f:
             f.write(line)
         subprocess.run([path, "--gpu-name=sm_120", probe, "-o", probe + ".o"], capture_output = True, timeout = 30)
         with open(probe) as f:
-            return f.read() == rewrite_remainder(line)
+            return f.read() == rewrite_division(line)
     finally:
         os.remove(probe)
 
@@ -215,26 +236,26 @@ def _patch_triton_backend(backend):
 
     @functools.wraps(make_cubin)
     def fixed_make_cubin(self, src, *args, **kwargs):
-        return make_cubin(self, rewrite_remainder(src) if self.target.arch // 10 == 12 else src, *args, **kwargs)
+        return make_cubin(self, rewrite_division(src) if self.target.arch // 10 == 12 else src, *args, **kwargs)
 
     def fixed_hash(self):
-        return key(self) + (f"-{_REMAINDER_TAG}" if self.target.arch // 10 == 12 else "")
+        return key(self) + (f"-{_DIVISION_TAG}" if self.target.arch // 10 == 12 else "")
 
-    backend.make_cubin, backend.hash, backend._unsloth_remainder = fixed_make_cubin, fixed_hash, True
+    backend.make_cubin, backend.hash, backend._unsloth_division = fixed_make_cubin, fixed_hash, True
 
 
-def fix_sm120_remainder():
+def fix_sm120_division():
     """Returns "ptxas" or "triton" (where the rewrite sits), else None. Never raises: what cannot be fixed builds as
-    before, with one line that says so. UNSLOTH_SM120_REMAINDER_FIX=0: off."""
+    before, with one line that says so. UNSLOTH_SM120_DIVISION_FIX=0: off."""
     try:
-        if os.environ.get("UNSLOTH_SM120_REMAINDER_FIX", "1") == "0" or not _any_sm12x():
+        if os.environ.get("UNSLOTH_SM120_DIVISION_FIX", "1") == "0" or not _any_sm12x():
             return None
     except Exception:
         return None
     try:
         from triton.backends import backends
         backend = backends["nvidia"].compiler
-        if getattr(backend, "_unsloth_remainder", False):
+        if getattr(backend, "_unsloth_division", False):
             return "triton"
         # Triton 3.3 loads this module a second time, outside sys.modules; the class knows the one in use.
         triton = backend.make_cubin.__globals__
@@ -255,7 +276,7 @@ def fix_sm120_remainder():
         if where is None:
             _patch_triton_backend(backend)
             where = "triton"
-        _tag_fx_cache(_REMAINDER_TAG)
+        _tag_fx_cache(_DIVISION_TAG)
         return where
     except ImportError:
         return None  # no Triton

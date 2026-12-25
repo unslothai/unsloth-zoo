@@ -1,5 +1,5 @@
-"""ptxas drops the result of a 64-bit remainder on sm_120 / sm_121 (RTX 50, RTX PRO Blackwell, DGX Spark): a kernel
-block that spans two rows then reads both from the same one. fix_sm120_remainder rewrites the remainder in the PTX.
+"""ptxas can drop the result of a 64-bit division or remainder on sm_120 / sm_121 (RTX 50, RTX PRO Blackwell, DGX Spark):
+a kernel block that spans two rows then reads both from the same one. fix_sm120_division rewrites both in the PTX.
 Triton builds for a card that is not there, so all but the last test run on a CPU."""
 
 import importlib.util
@@ -11,34 +11,40 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-_spec = importlib.util.spec_from_file_location("_zoo_sm120_remainder_under_test", ROOT / "unsloth_zoo" / "triton_ptxas.py")
+_spec = importlib.util.spec_from_file_location("_zoo_sm120_division_under_test", ROOT / "unsloth_zoo" / "triton_ptxas.py")
 tp = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tp)
 
 PTX = """.reg .b64 %rd<9>;
 \trem.s64\t%rd3, %rd1, %rd2;
-\trem.u64 %rd3, %rd3, 512;
-\t@%p1 rem.s64 %rd4, %rd1, %rd2;
-\t@!%p2 rem.u64 %rd4, %rd4, %rd2;
+\tdiv.u64 %rd3, %rd3, 512;
+\t@%p1 rem.u64 %rd4, %rd1, %rd2;
+\t@!%p2 div.s64 %rd4, %rd4, %rd2;
 \trem.s32 %r3, %r1, %r2;
-$L__rem_s64:
+\tdiv.rn.f64 %fd3, %fd1, %fd2;
+$L__div_s64:
 """
-FIXED = """.reg .b64 %rd<9>;
-\t{ .reg .b64 %uslq, %uslp; div.s64 %uslq, %rd1, %rd2; mul.lo.s64 %uslp, %uslq, %rd2; sub.s64 %rd3, %rd1, %uslp; }
-\t{ .reg .b64 %uslq, %uslp; div.u64 %uslq, %rd3, 512; mul.lo.u64 %uslp, %uslq, 512; sub.u64 %rd3, %rd3, %uslp; }
-\t{ .reg .b64 %uslq, %uslp; div.s64 %uslq, %rd1, %rd2; mul.lo.s64 %uslp, %uslq, %rd2; @%p1 sub.s64 %rd4, %rd1, %uslp; }
-\t{ .reg .b64 %uslq, %uslp; div.u64 %uslq, %rd4, %rd2; mul.lo.u64 %uslp, %uslq, %rd2; @!%p2 sub.u64 %rd4, %rd4, %uslp; }
+KEEP = ("mov.u64 %uslz, %gridid; shr.u64 %uslz, %uslz, 63; shr.u64 %uslp, %uslq, 32; and.b64 %uslp, %uslp, %uslz; "
+        "or.b64 %uslq, %uslq, %uslp;")
+NEW = "\t{ .reg .b64 %uslq, %uslp, %uslz; div."
+FIXED = f""".reg .b64 %rd<9>;
+{NEW}s64 %uslq, %rd1, %rd2; {KEEP} mul.lo.s64 %uslp, %uslq, %rd2; sub.s64 %rd3, %rd1, %uslp; }}
+{NEW}u64 %uslq, %rd3, 512; {KEEP} mov.b64 %rd3, %uslq; }}
+{NEW}u64 %uslq, %rd1, %rd2; {KEEP} mul.lo.u64 %uslp, %uslq, %rd2; @%p1 sub.u64 %rd4, %rd1, %uslp; }}
+{NEW}s64 %uslq, %rd4, %rd2; {KEEP} @!%p2 mov.b64 %rd4, %uslq; }}
 \trem.s32 %r3, %r1, %r2;
-$L__rem_s64:
+\tdiv.rn.f64 %fd3, %fd1, %fd2;
+$L__div_s64:
 """
 
-# The index arithmetic of a compiled gather, cut down to what still loses a remainder at blocks of two or more rows.
+# The index arithmetic of a compiled gather, cut down to what still loses a result at blocks of two or more rows.
 KERNEL = '''
 import triton.language as tl
 @triton.jit
-def rows(out, n, count: tl.int64, step: tl.int64, XBLOCK: tl.constexpr):
+def rows(out, n, count: tl.int64, step: tl.int64, DIVIDE: tl.constexpr, XBLOCK: tl.constexpr):
     x = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)
-    tl.store(out + x, ((x // 512) % count + (x // step - 127)).to(tl.int32), x < n)
+    first = (x // 512) // count if DIVIDE else (x // 512) % count
+    tl.store(out + x, (first + (x // step - 127)).to(tl.int32), x < n)
 '''
 
 
@@ -69,8 +75,8 @@ def _run(code, tmp_path):
 
 
 def test_rewrite():
-    assert tp.rewrite_remainder(PTX) == FIXED
-    assert tp.rewrite_remainder(FIXED) == FIXED
+    assert tp.rewrite_division(PTX) == FIXED
+    assert tp.rewrite_division(FIXED) == FIXED
 
 
 @pytest.fixture
@@ -94,7 +100,7 @@ def test_wrapper_rewrites_only_sm12x(fake_ptxas, tmp_path, arch, text):
     out = subprocess.run([wrapper, "-v", f"--gpu-name={arch}", str(source), "-o", "x"], capture_output = True, text = True)
     assert (out.returncode, out.stdout) == (7, text)
     version = subprocess.run([wrapper, "--version"], capture_output = True, text = True).stdout
-    assert "release 13.3" in version and tp._REMAINDER_TAG in version
+    assert "release 13.3" in version and tp._DIVISION_TAG in version
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason = "a shell script")
@@ -119,14 +125,14 @@ def test_only_sm12x_on_nvidia_gets_it(tmp_path):
     code = """
 before = dict(os.environ)
 for args in (((10, 0),), ((8, 9),), ((7, 5),), ((12, 0), None)):
-    card(*args); assert tp.fix_sm120_remainder() is None
-os.environ["UNSLOTH_SM120_REMAINDER_FIX"] = "0"
-card((12, 0)); assert tp.fix_sm120_remainder() is None
-del os.environ["UNSLOTH_SM120_REMAINDER_FIX"]
+    card(*args); assert tp.fix_sm120_division() is None
+os.environ["UNSLOTH_SM120_DIVISION_FIX"] = "0"
+card((12, 0)); assert tp.fix_sm120_division() is None
+del os.environ["UNSLOTH_SM120_DIVISION_FIX"]
 assert dict(os.environ) == before
-card((12, 1)); print(tp.fix_sm120_remainder())
+card((12, 1)); print(tp.fix_sm120_division())
 first = dict(os.environ)
-assert tp.fix_sm120_remainder() and dict(os.environ) == first  # a child process, or a second import
+assert tp.fix_sm120_division() and dict(os.environ) == first  # a child process, or a second import
 """
     assert _run(code, tmp_path) == ["triton" if sys.platform == "win32" else "ptxas"]
 
@@ -135,35 +141,36 @@ _BUILD = KERNEL + '''
 from triton.compiler import ASTSource
 from triton.backends.compiler import GPUTarget
 card((12, 0))
-def build():
-    types = {"out": "*i32", "n": "i32", "count": "i64", "step": "i64", "XBLOCK": "constexpr"}
-    kernel = triton.compile(ASTSource(rows, types, {"XBLOCK": 1024}, {}), target = GPUTarget("cuda", 120, 32), options = dict(num_warps = 4))
-    return kernel.hash, b"rem_s64" in kernel.asm["cubin"]
-before = build()
-where = tp.fix_sm120_remainder()
-after = build()
-tag = torch.compiler.config.cache_key_tag if hasattr(torch.compiler.config, "cache_key_tag") else tp._REMAINDER_TAG
-assert tp._REMAINDER_TAG in tag.split(",")
-assert before[0] != after[0]
-print(where, before[1], after[1])
+def build(divide):
+    types = {"out": "*i32", "n": "i32", "count": "i64", "step": "i64", "DIVIDE": "constexpr", "XBLOCK": "constexpr"}
+    source = ASTSource(rows, types, {"DIVIDE": divide, "XBLOCK": 1024}, {})
+    kernel = triton.compile(source, target = GPUTarget("cuda", 120, 32), options = dict(num_warps = 4))
+    return kernel.hash, kernel.asm["cubin"]
+before = build(False) + build(True)
+where = tp.fix_sm120_division()
+after = build(False) + build(True)
+tag = torch.compiler.config.cache_key_tag if hasattr(torch.compiler.config, "cache_key_tag") else tp._DIVISION_TAG
+assert tp._DIVISION_TAG in tag.split(",")
+assert before[0] != after[0] and before[2] != after[2]
+print(where, b"rem_s64" in before[1], b"rem_s64" in after[1], before[3] == after[3])
 '''
 
 
 @pytest.mark.parametrize("where", ["ptxas", "triton"])
-def test_machine_code_has_no_remainder_call(tmp_path, where):
-    """Fails without the guard: the machine code calls ptxas's 64-bit remainder routine."""
+def test_rewrite_reaches_the_machine_code(tmp_path, where):
+    """Fails without the guard: the machine code calls ptxas's 64-bit remainder routine, and the division stays as it was."""
     if where == "ptxas" and sys.platform == "win32": pytest.skip("Windows patches Triton")
     no_wrapper = "tp._write_wrapper = lambda ptxas: (None, 'no shell')\n" if where == "triton" else ""
     out = _run(no_wrapper + _BUILD, tmp_path)
-    assert out[-3:] == [where, "True", "False"]
+    assert out[-4:] == [where, "True", "False", "False"]
     assert ("shell)." in out) == (where == "triton")  # says why
 
 
 def test_a_failure_builds_as_before(tmp_path):
     code = "tp._patch_triton_backend = tp._write_wrapper = lambda *args: 1 / 0\n" + _BUILD
-    code = code.replace("in tag.split", "not in tag.split").replace("!= after[0]", "== after[0]")
+    code = code.replace("in tag.split", "not in tag.split").replace("!= after", "== after")
     out = _run(code, tmp_path)
-    assert out[-3:] == ["None", "True", "True"] and "ZeroDivisionError:" in " ".join(out)
+    assert out[-4:] == ["None", "True", "True", "True"] and "ZeroDivisionError:" in " ".join(out)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason = "Windows patches Triton")
@@ -182,7 +189,7 @@ own = os.environ["OWN_PTXAS"]
 shutil.copy(now(), own)
 for name in ("TRITON_PTXAS_PATH", "TRITON_PTXAS_BLACKWELL_PATH", "TRITON_PTXAS-BLACKWELL_PATH"): os.environ[name] = own
 for name in ("get_ptxas", "_path_to_binary"): getattr(inner.get(name), "cache_clear", lambda: None)()
-print(tp.fix_sm120_remainder(), own in open(now()).read())
+print(tp.fix_sm120_division(), own in open(now()).read())
 """
     assert _run(code, tmp_path) == ["ptxas", "True"]
 
@@ -190,16 +197,17 @@ print(tp.fix_sm120_remainder(), own in open(now()).read())
 _GPU = '''
 if not (torch.cuda.is_available() and torch.version.cuda): print("NOCARD"); sys.exit()
 ''' + KERNEL + '''
-tp.fix_sm120_remainder()
+tp.fix_sm120_division()
 n = 512 * 64 * 64
 x = torch.arange(n)
-want = ((x // 512) % 64 + x // 32768 - 127).int()
-for block in (512, 1024, 2048, 4096):
-    for warps in (1, 4):
-        out = torch.zeros(n, dtype = torch.int32, device = "cuda")
-        rows[(triton.cdiv(n, block),)](out, n, 64, 32768, XBLOCK = block, num_warps = warps)
-        wrong = (out.cpu() != want).view(-1, 512).any(1).sum().item()
-        assert wrong == 0, (block, warps, wrong)
+for divide, first in ((False, (x // 512) % 64), (True, (x // 512) // 64)):
+    want = (first + x // 32768 - 127).int()
+    for block in (512, 1024, 2048, 4096):
+        for warps in (1, 4):
+            out = torch.zeros(n, dtype = torch.int32, device = "cuda")
+            rows[(triton.cdiv(n, block),)](out, n, 64, 32768, DIVIDE = divide, XBLOCK = block, num_warps = warps)
+            wrong = (out.cpu() != want).view(-1, 512).any(1).sum().item()
+            assert wrong == 0, (divide, block, warps, wrong)
 # DeepSeek-V4.1's sliding window: token t reads the 127 slots before it. Inductor's own kernel, block size and compile workers.
 def window(kv):
     rows = kv.shape[1] - 1
