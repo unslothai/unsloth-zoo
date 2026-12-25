@@ -1374,6 +1374,7 @@ def available_ram():
 
 
 _COPY_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 3 << 30, 1 << 30, 0.2
+_COPY_GIVE_BACK = 3 << 29  # 1.5 GB
 
 
 def _usable_ram():
@@ -1401,9 +1402,10 @@ def room_for_copies(share, held = 0, available = None):
 
 
 def ram_is_short():
-    """Other programs took the RAM since the copies were made: they are given back."""
+    """The training itself or other programs took RAM since the copies were made: they are given back. Always below the
+    reserve, or copies would be made and dropped in turns."""
     available = available_ram()
-    return available is not None and available < _COPY_RESERVE_MIN
+    return available is not None and available < min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
 
 
 def cpu_capabilities():

@@ -310,6 +310,11 @@ def _grpo_like_run(model, adapters, rounds = 5):
 def test_the_ram_left_free(monkeypatch, usable, reserve):
     monkeypatch.setattr(runtime, "_usable_ram", lambda: usable * 2 ** 30)  # None: unreadable
     assert runtime.copy_ram_reserve() == int(reserve * 2 ** 30)
+    line = int(min(1.5, 0.9 * reserve) * 2 ** 30)  # where copies are given back
+    monkeypatch.setattr(runtime, "available_ram", lambda: line + 10)
+    assert not runtime.ram_is_short()
+    monkeypatch.setattr(runtime, "available_ram", lambda: line - 10)
+    assert runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve() + 100)
     assert runtime.room_for_copies(0.5) == 100
 
@@ -364,8 +369,11 @@ def test_copies_are_given_back_when_ram_gets_short(monkeypatch):
         def training_step(*args):
             if self._room.step == 3:
                 assert dd._TRAINING_BYTES[0] > 0
-                free[0] = (1 << 30) - 1  # another program takes the RAM
-            return inner(*args)
+                free[0] = (1 << 29)  # another program takes the RAM
+            result = inner(*args)
+            if free[0] < 1 << 30:
+                assert not any(m in dd._KEPT for m in _packed(model)) and not dd._TRAINING_BYTES[0]
+            return result
         self.trainer.training_step = training_step
     monkeypatch.setattr(kw.kept_training_weights, "_count_steps", shrinking)
     got, held = _grpo_like_run(model, adapters)

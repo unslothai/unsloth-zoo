@@ -28,7 +28,9 @@ import weakref
 import torch
 import torch.nn.functional as F
 
-from .dense_decode import _COMPUTE_DTYPES, _TRAINING_BYTES, _autocast_dtype, _decode, _is_current, _kept_room, _key, _kind, _packed
+from .dense_decode import (
+    _COMPUTE_DTYPES, _TRAINING_BYTES, _autocast_dtype, _decode, _is_current, _kept_room, _key, _kind, _packed, release_kept_packs,
+)
 
 __all__ = ["kept_training_weights", "ENGAGED"]
 
@@ -149,8 +151,9 @@ class kept_training_weights:
         @functools.wraps(original)
         def training_step(*args, **kwargs):
             self._room.step += 1
-            if _TRAINING_BYTES[0] and ram_is_short():
+            if ram_is_short():
                 self._give_back()
+                release_kept_packs(self.model)
             return original(*args, **kwargs)
         self.trainer.training_step = training_step
 

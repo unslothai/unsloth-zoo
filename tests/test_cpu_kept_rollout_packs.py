@@ -202,7 +202,6 @@ def test_as_many_packs_as_fit_and_the_rest_unpacked_in_what_is_left(monkeypatch,
     size = 2 * sum(m.in_features * m.out_features for m in layers)
     held = lambda: sum(2 * m.in_features * m.out_features for m in layers if m in dd._KEPT)
     monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
-    monkeypatch.setattr(runtime, "_COPY_RESERVE_MIN", 0)
     free = int(share * size / dd._KEPT_RAM_SHARE)
     monkeypatch.setattr(runtime, "available_ram", lambda: free - held())
     rooms, original = [], runtime.room_for_copies
