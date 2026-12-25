@@ -101,7 +101,6 @@ def test_preference_logps_explain_zero_breaks():
 
 
 def _direct(states, weight, labels, mask, sliced):
-    # The chunk loops called on the selected rows alone: no op, no autograd.
     hidden, targets, head = states.detach()[mask], labels[mask], weight.detach()
     stats = []
     for start in range(0, hidden.shape[0], 3):
@@ -132,8 +131,7 @@ def _full_logits(states, weight, labels, mask):
 @pytest.mark.parametrize("dtype, rtol", [(torch.float32, 1e-5), (torch.bfloat16, 2e-2), (torch.float16, 3e-3)])
 @pytest.mark.parametrize("head_grad", [True, False])
 def test_preference_logps_match_direct_loops_and_full_logits(dtype, rtol, head_grad, monkeypatch):
-    # Bitwise against the chunk loops, incl. the vocab-sliced backward of trainable half heads, and close to a plain
-    # float64 autograd run over the full logits.
+    # Bitwise against the chunk loops, close to plain float64 autograd over the full logits.
     monkeypatch.setattr(preference, "_FUSED_LINEAR", False)
     # (64, 60) selects more than 2 * vocab rows, so a trainable half head takes the per chunk backward.
     for seq_len, valid in ((8, 6), (64, 60), (8, 0)):
