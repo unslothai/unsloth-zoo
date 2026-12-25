@@ -3897,7 +3897,9 @@ def _dense_4bit_copy(model, dtype):
             dense.weight = torch.nn.Parameter(_merged_bnb_weight(module.weight, None).to(dtype), requires_grad = False)
             dense.bias = module.bias
             model.set_submodule(name, dense)
-    if any(type(p).__name__ in ("Params4bit", "Int8Params") for p in model.parameters()):
+    # gpt-oss's per-expert Linears: only the streamed save stacks them back into tensors that load again.
+    if (any(type(p).__name__ in ("Params4bit", "Int8Params") for p in model.parameters())
+            or any(getattr(type(m), "_unsloth_per_expert", False) for m in model.modules())):
         raise NotImplementedError(
             "Unsloth (CPU): this model still holds bitsandbytes 4-bit or 8-bit weights that cannot be written as 16-bit "
             "here. Nothing was written. Load it with load_in_4bit = False for a merged or GGUF export.")
