@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""CPU rollouts of 4-bit and packed GGUF models: the 16-bit weights stay packed between train-mode generates (bf16
-through oneDNN, else fp16 through FBGEMM with float32 maths) when they take at most 35% of the free RAM."""
-
 import copy
 
 import pytest
@@ -63,14 +60,13 @@ def test_a_layer_fp16_cannot_hold_stays_in_float32(monkeypatch, float32_cpu, bad
     layer = model.model.layers[0].mlp.up_proj
     down = model.model.layers[0].mlp.down_proj
     factor = 1e6 if bad == "too large" else 1e-7
-    # The next layer undoes the factor, so the model still computes something sensible.
     layer.scale, layer.low, down.scale, down.low = layer.scale * factor, layer.low * factor, down.scale / factor, down.low / factor
     layer.decodes = 0
     before = dd.ENGAGED[0]
     tokens, logits = _tokens(model, True, monkeypatch)
     assert dd._KEPT[layer][2] is None and dd._KEPT[down][2] is None
     assert all(dd._KEPT[m][2] is not None for m in _layers(model) if m not in (layer, down))
-    assert dd.ENGAGED[0] - before == 8 * len(_layers(model))  # float32 weights for these two, packs for the others
+    assert dd.ENGAGED[0] - before == 8 * len(_layers(model))
     want, exact = _tokens(model, False, monkeypatch)
     assert torch.equal(tokens, want) and torch.allclose(logits, exact, atol = 2e-3)
     x = torch.randn(2, 1, layer.in_features)
@@ -86,7 +82,7 @@ def test_fp16_check():
     row[3] *= 1e-6
     assert not dd._fits_fp16(row)
     row = weight.clone()
-    row[3, 2], row[4] = 1e-9, 0  # one tiny value in a normal row, and an empty row, change nothing
+    row[3, 2], row[4] = 1e-9, 0
     assert dd._fits_fp16(row)
 
 
@@ -133,7 +129,6 @@ def test_changed_weights_are_packed_again_and_for_inference_frees_them(monkeypat
 
 
 def test_a_new_weight_at_a_freed_address_is_packed_again(monkeypatch, float32_cpu):
-    """PEFT's merge / unmerge of a bitsandbytes layer replaces the weight; the allocator can hand out an old address."""
     model = _model("gguf").train()
     monkeypatch.setattr(dd, "_key", lambda module, kind: "reused address")
     _generate(model)
@@ -168,14 +163,13 @@ def test_a_long_prompt_leaves_no_unpacked_copy(monkeypatch, float32_cpu):
     with torch.no_grad(), dd.dense_decode(model, 8, 2):
         layer.decodes, before = 0, dd.ENGAGED[0]
         first, second = layer(want), layer(want)
-        assert layer.decodes == 2 and dd.ENGAGED[0] == before  # the layer's own forward, nothing kept
+        assert layer.decodes == 2 and dd.ENGAGED[0] == before
         layer(want[:, :1])
         assert layer.decodes == 2 and dd.ENGAGED[0] == before + 1
     assert torch.equal(first, second)
 
 
 def test_autocast_around_the_forward_decides_the_dtype(monkeypatch):
-    """accelerate wraps the model's forward in autocast: at generate's start there is none yet."""
     seen = []
     monkeypatch.setattr(dd, "_pack_library", lambda dtype, model, rows: seen.append(dtype))
     model = _model("gguf").train()
@@ -192,7 +186,7 @@ def test_autocast_around_the_forward_decides_the_dtype(monkeypatch):
 def test_weights_are_checked_and_packed_once(monkeypatch, float32_cpu):
     model = _model("gguf").train()
     layer = model.model.layers[0].mlp.up_proj
-    layer.scale, layer.low = layer.scale * 1e-7, layer.low * 1e-7  # this one stays in float32
+    layer.scale, layer.low = layer.scale * 1e-7, layer.low * 1e-7
     checks, original = [], dd._fits_fp16
     monkeypatch.setattr(dd, "_fits_fp16", lambda weight: checks.append(1) or original(weight))
     for _ in range(3):

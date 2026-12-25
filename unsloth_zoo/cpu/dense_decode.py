@@ -80,9 +80,8 @@ def _decode(module, kind, dtype):
     return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
 
 
-# Per kept layer: (key, library, pack, ref to the packed weight); a None pack means fp16 cannot hold the weight.
 _KEPT = weakref.WeakKeyDictionary()
-_KEPT_RAM_SHARE = 0.35  # below _RAM_SHARE, since the rollout's unpacked float32 weights also sit in RAM at the peak
+_KEPT_RAM_SHARE = 0.35  # below _RAM_SHARE: the rollout's unpacked float32 weights also sit in RAM at the peak
 _FBGEMM_MAX_ROWS = 256
 _FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error means values underflow
 
