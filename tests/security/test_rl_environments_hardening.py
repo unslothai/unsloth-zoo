@@ -5,10 +5,12 @@
 bare-identifier match keywords; launch_openenv binds loopback, never adopts foreign /health."""
 
 import contextlib
+import functools
 import http.server
 import io
 import multiprocessing
 import os
+import signal
 import socket
 import sys
 import subprocess
@@ -18,6 +20,7 @@ import types
 from urllib.parse import urlsplit
 
 import pytest
+import requests
 
 import unsloth_zoo.rl_environments as rl_env
 from unsloth_zoo.rl_environments import create_locked_down_function
@@ -343,7 +346,7 @@ def _fake_launcher(monkeypatch, ports, child = None, bound = None):
 
     queue = list(ports)
     monkeypatch.setattr(rl_env, "subprocess", types.SimpleNamespace(
-        Popen = fake_popen, PIPE = subprocess.PIPE,
+        Popen = fake_popen, PIPE = subprocess.PIPE, DEVNULL = subprocess.DEVNULL,
     ))
     monkeypatch.setattr(rl_env, "random", types.SimpleNamespace(
         randint = lambda low, high: queue.pop(0) if queue else 65000,
@@ -387,7 +390,7 @@ def test_foreign_listener_answering_healthy_is_not_adopted(foreign_listener, mon
     """Seven bytes from a process we did not start must not become the environment."""
     stale_client = _DummyClient(base_url = f"http://localhost:{foreign_listener}")
     monkeypatch.setattr(rl_env, "subprocess", types.SimpleNamespace(
-        Popen = lambda argv, **kwargs: _DeadChild(), PIPE = subprocess.PIPE,
+        Popen = lambda argv, **kwargs: _DeadChild(), PIPE = subprocess.PIPE, DEVNULL = subprocess.DEVNULL,
     ))
     monkeypatch.setattr(rl_env, "time", types.SimpleNamespace(sleep = lambda seconds: None))
 
@@ -555,7 +558,7 @@ def test_two_hosts_on_one_port_are_tracked_separately(monkeypatch, tmp_path):
         return _LiveChild()
 
     monkeypatch.setattr(rl_env, "subprocess", types.SimpleNamespace(
-        Popen = fake_popen, PIPE = subprocess.PIPE,
+        Popen = fake_popen, PIPE = subprocess.PIPE, DEVNULL = subprocess.DEVNULL,
     ))
     monkeypatch.setattr(rl_env, "random", types.SimpleNamespace(randint = lambda a, b: 45000))
     monkeypatch.setattr(rl_env, "is_port_open", lambda host, port: (host, port) in listening)
@@ -715,7 +718,7 @@ def test_a_second_thread_cannot_spawn_onto_a_claimed_endpoint(monkeypatch, tmp_p
 
     ports = iter([port, 55101, 55102, 55103])
     monkeypatch.setattr(rl_env, "subprocess", types.SimpleNamespace(
-        Popen = fake_popen, PIPE = subprocess.PIPE,
+        Popen = fake_popen, PIPE = subprocess.PIPE, DEVNULL = subprocess.DEVNULL,
     ))
     monkeypatch.setattr(rl_env, "random", types.SimpleNamespace(
         randint = lambda low, high: next(ports, 55999),
@@ -753,7 +756,7 @@ def test_a_failed_spawn_does_not_strand_the_reservation(monkeypatch, tmp_path):
     """A leaked claim would block that endpoint for the rest of the process."""
     def boom(argv, **kwargs): raise OSError(12, "Cannot allocate memory")
     monkeypatch.setattr(rl_env, "subprocess", types.SimpleNamespace(
-        Popen = boom, PIPE = subprocess.PIPE,
+        Popen = boom, PIPE = subprocess.PIPE, DEVNULL = subprocess.DEVNULL,
     ))
     monkeypatch.setattr(rl_env, "random", types.SimpleNamespace(randint = lambda low, high: 56000))
     monkeypatch.setattr(rl_env, "is_port_open", lambda host, port: False)
@@ -785,7 +788,7 @@ def _squatter_launcher(monkeypatch, child, port, real_sleep = False):
         return True
 
     monkeypatch.setattr(rl_env, "subprocess", types.SimpleNamespace(
-        Popen = lambda argv, **kwargs: child, PIPE = subprocess.PIPE,
+        Popen = lambda argv, **kwargs: child, PIPE = subprocess.PIPE, DEVNULL = subprocess.DEVNULL,
     ))
     monkeypatch.setattr(rl_env, "random", types.SimpleNamespace(randint = lambda a, b: port))
     monkeypatch.setattr(rl_env, "is_port_open", probe)
@@ -1059,3 +1062,176 @@ def test_startup_timeout_stops_the_child(monkeypatch, tmp_path):
         rl_env.launch_openenv(working_directory = str(tmp_path), openenv_class = _DummyClient)
     assert child.killed
     assert rl_env._OPENENV_CHILDREN == {} and rl_env._OPENENV_RESERVED == set()
+
+
+# Stands in for uvicorn, which CI does not install.
+_FAKE_UVICORN = """
+import http.server, sys, time
+delays = []
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path == "/slow_next": delays[:] = [float(x) for x in query.split(",")]
+        if path == "/noise":
+            sys.stderr.buffer.write((b"\\x81\\xff" * 50 + b"\\n") * 3000)
+            sys.stderr.buffer.flush()
+        if path == "/health" and delays: time.sleep(delays.pop(0))
+        print("INFO:", self.path, flush = True)
+        self.send_response(200)
+        self.send_header("Content-Length", "7")
+        self.end_headers()
+        self.wfile.write(b"healthy")
+    def log_message(self, *args): pass
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, *args): pass # A client that stopped waiting
+    def server_bind(self): self.socket.bind(self.server_address) # The stock one looks up the host name
+if "broken" in sys.argv[1]: sys.exit("ModuleNotFoundError: No module named 'broken_env'")
+host, port = sys.argv[sys.argv.index("--host") + 1], int(sys.argv[sys.argv.index("--port") + 1])
+server = Server((host, port), Handler)
+print(f"INFO:     Uvicorn running on http://{host}:{port}", file = sys.stderr, flush = True)
+server.serve_forever()
+"""
+
+
+@pytest.fixture
+def real_server(tmp_path):
+    """`started` lists every child it ever spawned."""
+    (tmp_path / "uvicorn.py").write_text(_FAKE_UVICORN)
+    launch = functools.partial(
+        rl_env.launch_openenv, working_directory = str(tmp_path), environment = dict(os.environ),
+        openenv_class = _DummyClient,
+    )
+    started, real_popen = [], subprocess.Popen
+    def popen(*args, **kwargs):
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rl_env.subprocess, "Popen", popen)
+        port, client = launch()
+        try:
+            yield types.SimpleNamespace(launch = launch, port = port, client = client, started = started)
+        finally:
+            for child in started:
+                child.kill()
+                child.wait(timeout = 10)
+
+
+def _slow_next(server, *delays):
+    requests.get(f"{server.client.base_url}/slow_next?{','.join(map(str, delays))}", timeout = 30)
+
+
+def test_the_access_log_cannot_block_the_server(real_server):
+    with requests.Session() as session:
+        for index in range(300):
+            path = f"/step?{'x' * 400}"
+            assert session.get(real_server.client.base_url + path, timeout = 20).content == b"healthy", index
+
+
+def test_undecodable_stderr_does_not_stop_the_drain(real_server):
+    for _ in range(2):
+        assert requests.get(real_server.client.base_url + "/noise", timeout = 20).content == b"healthy"
+
+
+def test_one_slow_health_answer_keeps_the_server(real_server):
+    _slow_next(real_server, 0.4)
+    assert real_server.launch(real_server.port, real_server.client) == (real_server.port, real_server.client)
+    _slow_next(real_server, 1.5)
+    assert real_server.launch(real_server.port, real_server.client) == (real_server.port, real_server.client)
+    assert len(real_server.started) == 1
+
+
+def test_a_server_given_up_on_is_stopped(real_server, monkeypatch):
+    monkeypatch.setattr(rl_env, "_OPENENV_HEALTH_TIMEOUTS", (0.05, 0.1), raising = False)
+    _slow_next(real_server, 3, 3)
+    port, client = real_server.launch(real_server.port, real_server.client)
+    assert port != real_server.port and client is not real_server.client
+    first = real_server.started[0]
+    assert first.wait(timeout = 10) is not None
+    assert ("127.0.0.1", real_server.port) not in rl_env._OPENENV_CHILDREN
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason = "time_limit needs SIGALRM")
+def test_the_time_limit_stops_a_slow_check_and_keeps_the_server(real_server):
+    _slow_next(real_server, 0.9, 0.9)
+    with pytest.raises(BaseException, match = "Timed out"):
+        with rl_env.time_limit(0.3):
+            real_server.launch(real_server.port, real_server.client)
+    assert real_server.started[0].poll() is None and len(real_server.started) == 1
+    assert real_server.launch(real_server.port, real_server.client) == (real_server.port, real_server.client)
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason = "time_limit needs SIGALRM")
+def test_a_time_limit_in_the_last_health_request_keeps_the_server(real_server, monkeypatch):
+    monkeypatch.setattr(rl_env, "_OPENENV_HEALTH_TIMEOUTS", (0.1, 5))
+    _slow_next(real_server, 0.9, 0.9)
+    with pytest.raises(BaseException, match = "Timed out"):
+        with rl_env.time_limit(0.4):
+            real_server.launch(real_server.port, real_server.client)
+    assert real_server.started[0].poll() is None and len(real_server.started) == 1
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+@pytest.mark.parametrize("where", ["waiting", "client"])
+def test_an_interrupted_launch_leaves_no_server(real_server, monkeypatch, error, where):
+    def fail(*args, **kwargs): raise error()
+    if where == "waiting":
+        monkeypatch.setattr(rl_env, "time", types.SimpleNamespace(sleep = fail))
+    else:
+        real_server.launch.keywords["openenv_class"] = fail
+    with pytest.raises(error):
+        real_server.launch()
+    assert len(real_server.started) == 2
+    assert real_server.started[1].wait(timeout = 10) is not None
+    assert list(rl_env._OPENENV_CHILDREN) == [("127.0.0.1", real_server.port)] and not rl_env._OPENENV_RESERVED
+    assert real_server.started[0].poll() is None
+
+
+def test_a_server_that_cannot_start_shows_its_error(real_server):
+    with pytest.raises(TimeoutError, match = "30 times(?s:.*)No module named 'broken_env'"):
+        real_server.launch(server = "broken:app")
+
+
+def test_the_server_stops_when_its_process_exits_with_an_error(tmp_path):
+    (tmp_path / "uvicorn.py").write_text(_FAKE_UVICORN)
+    (tmp_path / "train.py").write_text("""
+import importlib.util, os, sys, types
+spec = importlib.util.spec_from_file_location("rl_env", sys.argv[1])
+rl_env = importlib.util.module_from_spec(spec)
+sys.modules["rl_env"] = rl_env
+spec.loader.exec_module(rl_env)
+port, _ = rl_env.launch_openenv(
+    working_directory = sys.argv[2], environment = dict(os.environ), openenv_class = types.SimpleNamespace)
+print("PORT", port, flush = True)
+raise RuntimeError("training failed")
+""")
+    # No pipes: a server left behind would hold them open
+    with open(tmp_path / "log", "w+") as log:
+        code = subprocess.call(
+            [sys.executable, str(tmp_path / "train.py"), rl_env.__file__, str(tmp_path)],
+            stdout = log, stderr = log, timeout = 120,
+        )
+        log.seek(0)
+        output = log.read()
+    assert code == 1 and "training failed" in output, output
+    port = int(output.split("PORT ")[1].split()[0])
+    assert not rl_env.is_port_open("127.0.0.1", port)
+
+
+def test_a_worker_giving_up_does_not_stop_its_parents_server(monkeypatch, tmp_path):
+    """Recorded under another pid, the child is the parent's: not ours to kill, reap or unregister."""
+    parents = _KillableChild()
+    _fake_launcher(monkeypatch, ports = [31605])
+    monkeypatch.setattr(rl_env, "_openenv_pid_is_alive", lambda pid: True)
+    parents.pid = 1
+    entry = rl_env._OPENENV_CHILDREN[("127.0.0.1", 31604)] = (parents, os.getpid() + 1)
+    def get(url, **kwargs):
+        if ":31604" in url: raise requests.exceptions.ReadTimeout()
+        return types.SimpleNamespace(content = b"healthy")
+    monkeypatch.setattr(rl_env, "requests", types.SimpleNamespace(get = get))
+    port, _ = rl_env.launch_openenv(
+        port = 31604, openenv_process = _DummyClient("x"), working_directory = str(tmp_path), openenv_class = _DummyClient,
+    )
+    assert port == 31605 and not parents.killed
+    assert rl_env._OPENENV_CHILDREN[("127.0.0.1", 31604)] is entry
