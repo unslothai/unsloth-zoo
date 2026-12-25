@@ -94,7 +94,7 @@ def _class(name):
 
 
 def _behind_a_transform(name):
-    """TRL 0.29 maps DPO and reward data behind a transform of its own: the patch leaves such data alone."""
+    """TRL puts a transform on reward (0.24 to 0.29) and DPO (0.29) data: the patch leaves such data alone."""
     return not MODERN and "with_transform(" in inspect.getsource(_class(name)[0])
 
 
@@ -147,7 +147,9 @@ def _same(got, expected):
 @pytest.mark.parametrize("name", ["DPO", "KTO", "Reward", "ORPO", "CPO"])
 def test_equal_to_row_by_row(name, chat, bos, together, monkeypatch):
     tokenizer = _tokenizer(bos)
-    rows = _rows(chat, tools = name in ("DPO", "Reward") or (name == "KTO" and MODERN))  # 0.2x cannot unpair more columns
+    # 0.2x cannot unpair more columns for KTO, and its reward trainer reads tools as JSON only from 0.29 on.
+    tools = {"DPO": True, "KTO": MODERN, "Reward": "json.loads(" in inspect.getsource(_class("Reward")[0])}
+    rows = _rows(chat, tools = tools.get(name, False))
     if name == "Reward" and not MODERN and not chat:
         rows = rows.remove_columns("prompt")
     expected = _row_by_row(monkeypatch, name, rows, tokenizer)
