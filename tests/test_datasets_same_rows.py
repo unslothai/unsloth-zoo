@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import inspect
+
 import pytest
 from datasets import Dataset, load_from_disk
 
@@ -74,7 +76,7 @@ def test_a_large_dataset_on_disk_keeps_its_workers(tmp_path, monkeypatch):
     expected = _stock(load(), add_kl_completion_ids, batch_size = 4).to_dict()
     pairs = dict(function = add_kl_completion_ids, batched = True, batch_size = 4)
     for workers in (3, None):
-        assert Dataset.map.__wrapped__(load(), num_proc = workers, **pairs).to_dict() != expected
+        assert inspect.unwrap(Dataset.map)(load(), num_proc = workers, **pairs).to_dict() != expected
     seen = []
     inner = Dataset.map
     monkeypatch.setattr(
