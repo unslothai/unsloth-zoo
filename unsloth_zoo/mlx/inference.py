@@ -24802,7 +24802,8 @@ class InferenceScope(NamedTuple):
     `int8_prefill` / `ane_prefill`: pass the generation's Int8 / Neural Engine Prefill decision as the second argument.
     `speculative`: entered only by a call naming that trait, which None does not. `fast_verify`: entered only under the
     generation's Fast Verify decision. `per_generation`: entered around each generation even on an inference-only
-    model, as it swaps modules the idle model must hold stock. New fields go last: callers build these positionally."""
+    model, as it swaps modules the idle model must hold stock. `row_exact`: entered only for a model that verifies each
+    row with its one-row decode's bits. New fields go last: callers build these positionally."""
     enter: Callable
     serves: frozenset = frozenset()
     opt_in: str = None
@@ -24811,6 +24812,7 @@ class InferenceScope(NamedTuple):
     speculative: bool = False
     fast_verify: bool = False
     per_generation: bool = False
+    row_exact: bool = False
 
     @property
     def name(self):
@@ -25151,7 +25153,7 @@ INFERENCE_SCOPES = [
     InferenceScope(dense_prefill_linear),
     InferenceScope(native_window_attention),
     InferenceScope(proven_banded_attention),
-    InferenceScope(singleton_quantized_decode, speculative = True),
+    InferenceScope(singleton_quantized_decode, speculative = True, row_exact = True),
     InferenceScope(ane_prefill_mlp, ane_prefill = True),
     InferenceScope(fused_packed_gated_delta),
     InferenceScope(fused_qsa_attention),
@@ -25243,6 +25245,12 @@ def inference_scopes(model, call = None, *, int8_prefill = None, ane_prefill = N
         _release_fast_verify(model)
 
 
+def _verifies_row_exact(modules):
+    calls = {getattr(getattr(_loaded_module(family.language), "LanguageModel", None), "__call__", None)
+             for family in SPECULATIVE_FAMILIES.values()} - {None}
+    return any(getattr(type(module), "__call__", None) in calls for _, module in modules)
+
+
 def _admitted(call, decided):
     return (scope for scope in INFERENCE_SCOPES if scope.admits(call) and not (scope.fast_verify and not decided))
 
@@ -25257,7 +25265,7 @@ def _enter_scopes(stack, model, call, int8_prefill, ane_prefill, decided, on_err
     token = _KEPT_ENTRY.set(True) if kept else None
     try:
         for scope in _admitted(call, decided):
-            if kept is not None and kept == scope.per_generation:
+            if kept is not None and kept == scope.per_generation or scope.row_exact and not _verifies_row_exact(modules):
                 continue
             args = (int8_prefill,) if scope.int8_prefill else (ane_prefill,) if scope.ane_prefill else ()
             try:
