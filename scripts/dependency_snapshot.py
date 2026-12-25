@@ -198,9 +198,14 @@ def submit(data: dict, repository: str, token: str) -> str:
     )
     try:
         with urllib.request.urlopen(request, timeout = 120) as response:
-            return json.load(response).get("message", "")
+            answer = json.load(response)
     except urllib.error.HTTPError as exc:
-        raise SystemExit(f"GitHub refused the snapshot: {exc.code} {exc.read().decode()[:500]}") from exc
+        raise SystemExit(f"::error::GitHub refused the snapshot: {exc.code} {exc.read().decode()[:500]}") from exc
+    # A malformed snapshot is a 201 too, with the result INVALID.
+    outcome = f"{answer.get('result')}: {answer.get('message', '')}"
+    if answer.get("result") not in ("SUCCESS", "ACCEPTED"):
+        raise SystemExit(f"::error::GitHub refused the snapshot: {outcome[:500]}")
+    return outcome
 
 
 def _head() -> str:

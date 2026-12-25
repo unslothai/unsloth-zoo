@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import json
 import re
 from pathlib import Path
@@ -79,6 +80,17 @@ def test_a_hollow_snapshot_is_refused_and_not_sent(snapshot, tmp_path, monkeypat
         assert ds.main(["submit", str(path)]) == 1 and not sent
     path.write_text(json.dumps(snapshot))
     assert ds.main(["submit", str(path)]) == 0 and len(sent) == 1
+
+
+@pytest.mark.parametrize("result, sent", [("SUCCESS", True), ("ACCEPTED", True), ("INVALID", False), (None, False)])
+def test_a_201_counts_only_when_github_took_the_snapshot(monkeypatch, result, sent):
+    answer = json.dumps({"id": 1, "result": result, "message": "why"}).encode()
+    monkeypatch.setattr(ds.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(answer))
+    if sent:
+        assert ds.submit({}, ds.REPOSITORY, "not-a-token") == f"{result}: why"
+    else:
+        with pytest.raises(SystemExit, match = "refused the snapshot"):
+            ds.submit({}, ds.REPOSITORY, "not-a-token")
 
 
 def _installs(source: str) -> list:
