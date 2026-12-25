@@ -19,14 +19,16 @@ While Trainer.train runs and RAM is free, each layer keeps the weight it unpacke
 steps before show how much RAM is free at their peak. Rollout packs (dense_decode.py) and these weights together take at
 most _KEPT_RAM_SHARE of the free RAM, and these weights leave _RESERVE free at the peak."""
 
+import functools
 import os
 import sys
 import threading
+import weakref
 
 import torch
 import torch.nn.functional as F
 
-from .dense_decode import _COMPUTE_DTYPES, _TRAINING_BYTES, _autocast_dtype, _decode, _kept_room, _key, _kind
+from .dense_decode import _COMPUTE_DTYPES, _TRAINING_BYTES, _autocast_dtype, _decode, _is_current, _kept_room, _key, _kind, _packed
 
 __all__ = ["kept_training_weights", "ENGAGED"]
 
@@ -49,6 +51,7 @@ class _Room:
 
     def __init__(self):
         self.left, self.low, self.seen, self.thread, self.stop = None, float("inf"), {}, None, threading.Event()
+        self.step = float("nan")  # counted if there is a trainer; nan equals no step
 
     def _watch(self):
         from .runtime import available_ram
@@ -81,15 +84,17 @@ class _Room:
 def _drop(kept):
     size = kept[2].numel() * kept[2].element_size()
     _TRAINING_BYTES[0] -= size
-    kept[:] = None, None, None
+    kept[:] = [None] * 4
     return size
 
 
 def _kept_forward(module, kind, own, room):
     numel = module.in_features * module.out_features
-    kept = [None, None, None]  # dtype, weight key, weight
+    kept = [None] * 4  # weight key, dtype, weight, ref to the packed weight
+    own_step = None
 
     def forward(x, *args, **kwargs):
+        nonlocal own_step
         if args or kwargs or x.device.type != "cpu":
             return own(x, *args, **kwargs)
         autocast = _autocast_dtype()
@@ -98,21 +103,23 @@ def _kept_forward(module, kind, own, room):
         if autocast not in (None, dtype) or not getattr(module, "compute_type_is_set", True):
             return own(x)
         if torch.compiler.is_compiling():
-            weight = kept[2] if kept[0] == dtype else None
+            weight = kept[2] if kept[1] == dtype else None
         else:
-            key = _key(module, kind)
-            weight = kept[2] if kept[0] == dtype and kept[1] == key else None
+            weight = kept[2] if kept[1] == dtype and _is_current(kept, module, kind) else None
             if weight is None:
                 if not x.numel() or dtype not in _COMPUTE_DTYPES or not torch.is_grad_enabled():
                     return own(x)
-                if not room.decided(module):
+                # A checkpoint recompute must save the same tensors as its forward: a layer changes over between steps.
+                if not room.decided(module) or own_step == room.step:
+                    own_step = room.step
                     return own(x)
                 if kept[2] is not None:
                     room.left += _drop(kept)
                 if numel * dtype.itemsize > room.left:
+                    own_step = room.step
                     return own(x)
                 with torch.inference_mode(False), torch.no_grad():
-                    kept[:] = dtype, key, _decode(module, kind, dtype)
+                    kept[:] = _key(module, kind), dtype, _decode(module, kind, dtype), weakref.ref(_packed(module, kind))
                 room.left -= numel * dtype.itemsize
                 _TRAINING_BYTES[0] += numel * dtype.itemsize
                 weight = kept[2]
@@ -128,8 +135,21 @@ def _kept_forward(module, kind, own, room):
 class kept_training_weights:
     """Wraps the forwards of the frozen 4-bit / packed GGUF layers of ``model``; leaving frees the weights."""
 
-    def __init__(self, model):
-        self.model, self._patched, self._room = model, [], _Room()
+    def __init__(self, model, trainer = None):
+        self.model, self.trainer, self._patched, self._room = model, trainer, [], _Room()
+
+    def _count_steps(self):
+        original, self._own = getattr(self.trainer, "training_step", None), vars(self.trainer).get("training_step")
+        if original is None:
+            self.trainer = None
+            return
+        self._room.step = 0
+
+        @functools.wraps(original)
+        def training_step(*args, **kwargs):
+            self._room.step += 1
+            return original(*args, **kwargs)
+        self.trainer.training_step = training_step
 
     def __enter__(self):
         if isinstance(self.model, torch.nn.Module):
@@ -138,10 +158,19 @@ class kept_training_weights:
                 if kind is not None and "forward" not in module.__dict__ and _wanted(kind):
                     module.forward = _kept_forward(module, kind, module.forward, self._room)
                     self._patched.append(module)
+        if not self._patched:
+            self.trainer = None
+        if self.trainer is not None:
+            self._count_steps()
         return self
 
     def __exit__(self, *exc):
         self._room.close()
+        if self.trainer is not None:
+            if self._own is None:
+                vars(self.trainer).pop("training_step", None)
+            else:
+                self.trainer.training_step = self._own
         for module in self._patched:
             kept = getattr(module.__dict__.get("forward"), "_unsloth_kept_weight", None)
             if kept is not None:

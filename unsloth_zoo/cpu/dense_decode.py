@@ -305,7 +305,7 @@ class dense_decode:
         packs = _rollout_packs(self.model, found + head, self.rows)
         for module, kind in found + head:
             before = module.__dict__.get("forward")
-            unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,))[-1] is not None
+            unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
             dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
             module.forward = _kept_forward(module, kind, module.forward, dense, packs)
             self._patched.append((module, before))

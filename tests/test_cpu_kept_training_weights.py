@@ -199,6 +199,68 @@ def test_a_changed_weight_is_unpacked_again_and_leaving_frees_them():
     assert weight() is None
 
 
+@pytest.mark.parametrize("kind", ["gguf", "bnb"])
+def test_checkpointed_layers_change_over_between_steps(monkeypatch, kind):
+    """The third use of a layer can be a recompute: it must save what the forward saved, or torch raises."""
+    from torch.utils.checkpoint import checkpoint
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")
+
+    class Function(torch.autograd.Function):  # as unsloth's packed Linear: saves the blocks, not the weight
+        @staticmethod
+        def forward(ctx, x, packed, layer):
+            ctx.layer = layer
+            ctx.save_for_backward(packed)
+            return torch.nn.functional.linear(x, layer.dequantize_weight(x.dtype))
+
+        @staticmethod
+        def backward(ctx, grad):
+            ctx.saved_tensors
+            return grad @ ctx.layer.dequantize_weight(grad.dtype), None, None
+    monkeypatch.setattr(PackedLinear, "forward", lambda self, x: Function.apply(x, self.weight_packed, self))
+
+    class Trainer:
+        def __init__(self, model):
+            self.layers = [m for m in _packed(model) if m.in_features == m.out_features]
+
+        def block(self, x):
+            for layer in self.layers:
+                x = torch.tanh(layer(x))
+            return x
+
+        def training_step(self, forwards):
+            x = torch.linspace(-1, 1, 384).view(2, 3, 64).requires_grad_()
+            if not forwards:  # a short batch: not checkpointed
+                self.block(x).sum().backward()
+                return x.grad
+            sum(checkpoint(self.block, x * (i + 1), use_reentrant = False).sum() for i in range(forwards)).backward()
+            return x.grad
+
+    def run(keep):
+        model = _lora(kind)[0]
+        trainer = Trainer(model)
+        with kw.kept_training_weights(model if keep else None, trainer):
+            return [trainer.training_step(forwards) for forwards in (0, 3, 2, 1)], trainer
+    want, before = run(False)[0], kw.ENGAGED[0]
+    got, trainer = run(True)
+    assert kw.ENGAGED[0] - before == len(trainer.layers) * 2 * (2 + 1)  # the last two steps, forward and recompute
+    assert all(torch.equal(a, b) for a, b in zip(got, want)) and "training_step" not in vars(trainer)
+
+
+def test_a_new_weight_at_the_old_address_is_unpacked_again():
+    """PEFT's merge and unmerge put a new weight on the layer, often where the old one was."""
+    model, _ = _lora("gguf")
+    layer = _packed(model)[0]
+    with kw.kept_training_weights(model):
+        _warm(model)
+        old = layer.weight_packed
+        layer.weight_packed = torch.nn.Parameter(old.data, requires_grad = False)
+        with torch.no_grad():
+            old.data.copy_(old.data.flip(0))
+        assert dd._key(layer, "gguf") == layer.forward._unsloth_kept_weight[0]
+        x = torch.randn(2, 5, layer.in_features)
+        assert torch.equal(layer.forward(x), torch.nn.functional.linear(x, layer.weight))
+
+
 def test_a_compiled_layer_reads_the_kept_weight():
     model, _ = _lora("gguf")
     layer = _packed(model)[0]
