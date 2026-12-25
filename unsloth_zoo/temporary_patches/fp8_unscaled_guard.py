@@ -17,6 +17,9 @@
 import functools
 import json
 
+# Absolute: the CPU backend loads this file alone, outside its package.
+from unsloth_zoo.fp8_expert_stacks import decode_fp8_expert_stacks, fp8_expert_stacks
+
 from .common import TEMPORARY_PATCHES
 
 __all__ = ["patch_unscaled_fp8_guard"]
@@ -71,8 +74,8 @@ def _refuse_unscaled_fp8(model, unexpected, checkpoint_files):
     name = getattr(getattr(model, "config", None), "_name_or_path", None) or type(model).__name__
     raise RuntimeError(
         f"Unsloth: `{name}` stores FP8 weights such as `{key}`, but transformers {__version__} loaded them without their "
-        "scales, so the model would be wrong. NVIDIA ModelOpt FP8 checkpoints need transformers 5 on a GPU. Update "
-        "transformers, or load a 16-bit or bitsandbytes 4-bit version of this model."
+        "scales, so the model would be wrong. If it is an NVIDIA ModelOpt FP8 checkpoint, it needs transformers 5 on a GPU. "
+        "Else load a 16-bit or bitsandbytes 4-bit version of this model."
     )
 
 
@@ -84,22 +87,28 @@ def patch_unscaled_fp8_guard():
     if original is None or getattr(original, "_unsloth_fp8_guard", False):
         return
 
-    def checked(result, model, state_dict = None, checkpoint_files = None, *args, **kwargs):
+    def load(run, model, state_dict = None, checkpoint_files = None, *args, **kwargs):
+        stacks = fp8_expert_stacks(model, checkpoint_files) if state_dict is None else None
+        with decode_fp8_expert_stacks(stacks):
+            result = run(model, state_dict, checkpoint_files, *args, **kwargs)
         # transformers 5: (loading info, ...); 4.x: (model, missing, unexpected, ...).
         info = result[0]
         unexpected = info.unexpected_keys if hasattr(info, "unexpected_keys") else result[2]
+        if stacks is not None:
+            # transformers 4 takes the names of a sharded checkpoint from its index, so it still lists the scales.
+            unexpected = [key for key in unexpected if key not in stacks.scales] + stacks.unread()
         _refuse_unscaled_fp8(model, unexpected, checkpoint_files)
         return result
 
     if isinstance(raw, classmethod):
         @functools.wraps(original)
         def _load_pretrained_model(cls, *args, **kwargs):
-            return checked(original(cls, *args, **kwargs), *args, **kwargs)
+            return load(functools.partial(original, cls), *args, **kwargs)
         patched = classmethod(_load_pretrained_model)
     else:
         @functools.wraps(original)
         def _load_pretrained_model(*args, **kwargs):
-            return checked(original(*args, **kwargs), *args, **kwargs)
+            return load(original, *args, **kwargs)
         patched = staticmethod(_load_pretrained_model)
     _load_pretrained_model._unsloth_fp8_guard = True
     PreTrainedModel._load_pretrained_model = patched
