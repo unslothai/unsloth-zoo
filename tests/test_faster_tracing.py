@@ -220,7 +220,7 @@ def test_the_reused_tensors_have_the_dispatch_keys_of_the_real_ones(monkeypatch)
 
     def function(x):
         y = x.view(x.shape[0], -1, 4).transpose(1, 2)
-        z = torch.view_as_complex(torch.stack([y.float(), y.float()], -1)).conj()
+        z = torch.complex(y.float(), y.float()).conj()
         return (torch.view_as_real(z.resolve_conj()).sum(-1) + y[:, :1].expand_as(y) * 2).to(x.dtype).softmax(-1)
 
     def x(): return torch.randn(3, 8, requires_grad = True)
