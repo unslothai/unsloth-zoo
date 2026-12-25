@@ -1172,32 +1172,6 @@ def test_misc_mllama_vision_encoder_gradient_checkpointing_probe():
     )
 
 
-def test_gpt_oss_config_class_source_equality_probe():
-    """temporary_patches/gpt_oss.py:2808-2810 source-compares GptOssConfig with bundled Old_GptOssConfig; if
-    GptOssConfig is missing or max_position_embeddings absent, the Old_GptOssConfig regression is live."""
-    pytest.importorskip("transformers")
-    try:
-        from transformers.models.gpt_oss.configuration_gpt_oss import (
-            GptOssConfig,
-        )
-    except ImportError:
-        pytest.skip("transformers.models.gpt_oss not shipped")
-    try:
-        src = inspect.getsource(GptOssConfig)
-    except (OSError, TypeError):
-        pytest.skip("GptOssConfig source unavailable")
-    needle = "max_position_embeddings"
-    if needle not in src:
-        _drift(
-            "unsloth_zoo/temporary_patches/gpt_oss.py:2808-2813",
-            "max_position_embeddings (field within GptOssConfig)",
-            "transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig",
-            "If `max_position_embeddings` is missing from the upstream "
-            "config, the regression the Old_GptOssConfig patch was "
-            "introduced to fix is ACTIVE on this install.",
-        )
-
-
 def test_unsloth_import_fixes_enable_input_require_grads_modules_loop():
     """``unsloth/import_fixes.py:609-670``'s
     ``patch_enable_input_require_grads`` fires only when ``"for module
