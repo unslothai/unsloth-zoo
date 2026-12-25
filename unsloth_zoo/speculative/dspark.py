@@ -536,6 +536,9 @@ class UnslothDSparkTrainer(Trainer):
         anchors = None
         if inputs.get("dspark_anchors") is not None:
             anchors = (inputs["dspark_anchors"], inputs["dspark_anchor_keep"])
+        loss_mask = _loss_mask(inputs)
+        num_anchors = self.args.dspark_num_anchors
+        width = None
         checks = {}
         if attention_mask is not None:
             checks["left_pad"] = (attention_mask[:, 0] == 0).any()
@@ -545,17 +548,26 @@ class UnslothDSparkTrainer(Trainer):
             keep = anchors[1]
             columns = torch.arange(1, keep.shape[1] + 1, device = keep.device)
             checks["width"] = (columns * keep.any(0)).amax().clamp_min(1)
+        elif anchors is None and not model.training and num_anchors > 8:
+            # Evaluation samples inside the drafter. Its random draw covers S - 1 positions
+            # regardless of the cap, so dropping slots beyond the last possible pair is safe.
+            if attention_mask is None:
+                width = max(1, input_ids.shape[1] - 1)  # No left-pad check to share a host read with.
+            else:
+                pairs = loss_mask[:, :-1] & loss_mask[:, 1:]
+                checks["width"] = pairs.sum(1).amax().clamp_min(1)
         if checks:
             device = next(iter(checks.values())).device
             values = dict(zip(checks, torch.stack([v.to(device = device, dtype = torch.long) for v in checks.values()]).tolist()))
             if values.get("left_pad"):
                 raise ValueError("Unsloth: UnslothDSparkTrainer needs right-padded batches (left padding misaligns positions).")
             width = values.get("width")
-            if width is not None:
-                width = (width + 7) // 8 * 8
-            if width is not None and width < anchors[0].shape[1]:
+        if width is not None:
+            width = (width + 7) // 8 * 8
+            if anchors is None:
+                num_anchors = min(num_anchors, width)
+            elif width < anchors[0].shape[1]:
                 anchors = (anchors[0][:, :width], anchors[1][:, :width])
-        loss_mask = _loss_mask(inputs)
         normalizer = None
         if num_items_in_batch is not None and anchors is not None:
             normalizer = torch.as_tensor(num_items_in_batch, dtype = torch.float32).reshape(-1)[0]
@@ -577,10 +589,10 @@ class UnslothDSparkTrainer(Trainer):
         )
         if isinstance(model, nn.DataParallel):
             # DataParallel scatters forward kwargs along dim 0 and cannot gather Python stats: score after the gather.
-            out = model(context, input_ids, loss_mask, self.args.dspark_num_anchors, anchors = anchors)
+            out = model(context, input_ids, loss_mask, num_anchors, anchors = anchors)
             loss, stats = dspark_loss(drafter, out, **loss_kwargs)
         else:
-            loss, stats = model(context, input_ids, loss_mask, self.args.dspark_num_anchors, anchors = anchors,
+            loss, stats = model(context, input_ids, loss_mask, num_anchors, anchors = anchors,
                                 loss_kwargs = loss_kwargs)
             # DDP ranks each divide by the global slot weight; DataParallel above already scores the gathered batch.
             if normalizer is not None:
