@@ -19,6 +19,7 @@ HF_XET_HIGH_PERFORMANCE raises the cap to 64GB, so bounding memory needs it off;
 
 from __future__ import annotations
 
+import glob
 import logging
 import os
 import re
@@ -79,6 +80,7 @@ def _read_first_line(path: Path) -> Optional[str]:
 
 # Module constant so tests can point the whole layer at a fixture tree.
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_SELF_MOUNTINFO = "/proc/self/mountinfo"
 
 
 def _proc_self_cgroup() -> list[str]:
@@ -90,10 +92,42 @@ def _proc_self_cgroup() -> list[str]:
         return []
 
 
+# Same rule as cgroup_path_in_mount in unsloth/_cgroup_path.py and Studio's utils/host_memory.py.
+def cgroup_path_in_mount(root: str, relative: str) -> str:
+    """``relative``, a path from /proc/self/cgroup, as the mount at ``root`` shows it. They differ when the mount starts
+    inside the tree (a group bound over /sys/fs/cgroup) or above this cgroup namespace (docker run -v
+    /sys/fs/cgroup:/sys/fs/cgroup); ``relative`` itself when they agree or nothing better is known."""
+    base = "/"
+    try:
+        point = os.path.realpath(root)
+        with open(PROC_SELF_MOUNTINFO, encoding = "utf-8", errors = "surrogateescape") as f:
+            for line in f:
+                fields = line.split(" ")
+                if fields[4] == point:  # the last mount at a path hides the ones before it
+                    base = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[3])
+    except (OSError, IndexError):
+        return relative
+    if relative == base or relative.startswith(base.rstrip("/") + "/"):
+        return relative[len(base.rstrip("/")) :] or "/"
+    if base.strip("/.") == "":
+        # "/../..": our group is two levels below the mount under a name the namespace hides, so find the one we are in.
+        pid = str(os.getpid())
+        for directory in glob.iglob(glob.escape(root) + "/*" * base.count("..")):
+            path = os.path.normpath(directory + relative)
+            try:
+                with open(os.path.join(path, "cgroup.procs"), encoding = "utf-8") as f:
+                    if pid in f.read().split():
+                        return path[len(root) :]
+            except OSError:
+                continue
+    return relative
+
+
 def _walk_to_root(root: Path, rel: Optional[str]) -> list[Path]:
     """``root/rel`` and every ancestor up to *root*, innermost first: a parent slice's limit binds too."""
     dirs: list[Path] = []
-    if rel and rel != "/":
+    rel = cgroup_path_in_mount(str(root), rel or "/")
+    if rel != "/":
         current = root / rel.lstrip("/")
         while True:
             dirs.append(current)

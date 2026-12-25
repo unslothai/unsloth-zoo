@@ -19,6 +19,8 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+from pathlib import Path
 
 import pytest
 
@@ -837,3 +839,25 @@ def test_an_empty_xet_log_directory_is_not_read_as_permission_to_go_fast():
     # A logged 429 may fetch less hard, but a quiet log never fetches HARDER than one.
     assert (int(throttled["HF_XET_CLIENT_AC_MAX_DOWNLOAD_CONCURRENCY"])
             <= int(quiet["HF_XET_CLIENT_AC_MAX_DOWNLOAD_CONCURRENCY"]))
+
+
+@pytest.mark.skipif(os.name != "posix", reason = "Linux mount paths")
+@pytest.mark.parametrize("base, member, group", [
+    ("/tenant", "/tenant/job", "job"),                     # only a part of the tree is mounted
+    ("/../..", "/", "system.slice/docker-1.scope"),        # docker run -v /sys/fs/cgroup:/sys/fs/cgroup
+])
+def test_limits_when_the_mount_does_not_start_at_the_cgroup_root(monkeypatch, tmp_path, base, member, group):
+    from unsloth_zoo.cpu.runtime import _cgroup_cpu_limit
+
+    root = Path(os.path.realpath(tmp_path)) / "cg"
+    (root / group).mkdir(parents = True)
+    for name, text in (("memory.max", 8 * GB), ("cpu.max", "200000 100000"), ("cgroup.procs", f"0\n{os.getpid()}")):
+        (root / group / name).write_text(f"{text}\n")
+    (tmp_path / "mountinfo").write_text(f"36 30 0:30 {base} {root} rw - cgroup2 cgroup2 rw\n")
+    (tmp_path / "cgroup").write_text(f"0::{member}\n")
+    monkeypatch.setattr(tuning, "PROC_SELF_MOUNTINFO", str(tmp_path / "mountinfo"), raising = False)
+    monkeypatch.setattr(tuning, "_proc_self_cgroup", lambda: [f"0::{member}"])
+    monkeypatch.setattr(tuning, "CGROUP_ROOT", root)
+    assert tuning.cgroup_memory_limit() == 8 * GB
+    assert tuning.cgroup_cpu_limit() == 2.0
+    assert _cgroup_cpu_limit(str(tmp_path / "cgroup"), str(root)) == 2

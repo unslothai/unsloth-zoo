@@ -558,6 +558,8 @@ def _linux_physical_cores(cpus, root = "/sys/devices/system/cpu"):
 
 def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"):
     """CPUs the cgroup quota allows (cgroup v2 cpu.max up the hierarchy, else v1 cfs), None when unlimited."""
+    from unsloth_zoo_downloads.hf_xet_tuning import cgroup_path_in_mount
+
     limits = []
     try:
         with open(proc_cgroup) as f:
@@ -567,8 +569,8 @@ def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"
     for line in lines:
         hierarchy, _, path = line.partition(":")[2].partition(":")
         # Own cgroup and ancestors up to the mount root bound it; absent paths are skipped.
-        parts = [p for p in path.split("/") if p]
         if hierarchy == "":  # v2 unified
+            parts = [p for p in cgroup_path_in_mount(root, path).split("/") if p]
             for depth in range(len(parts), -1, -1):
                 try:
                     with open(os.path.join(root, *parts[:depth], "cpu.max")) as f:
@@ -581,6 +583,7 @@ def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"
             for v1 in (f"{root}/cpu,cpuacct", f"{root}/cpu"):
                 if not os.path.isdir(v1):
                     continue
+                parts = [p for p in cgroup_path_in_mount(v1, path).split("/") if p]
                 for depth in range(len(parts), -1, -1):
                     try:
                         with open(os.path.join(v1, *parts[:depth], "cpu.cfs_quota_us")) as f:
