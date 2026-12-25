@@ -3244,7 +3244,7 @@ class _DecodedShard:
     def __init__(self, tensors, decode):
         self._tensors, self._decode = tensors, decode
         self.length_of_header = tensors.length_of_header
-        self.header_metadata = tensors.header_metadata  # with __metadata__, which a rewrite for a grown vocabulary keeps
+        self.header_metadata = tensors.header_metadata
         entries = {k: v["data_offsets"] for k, v in self.header_metadata.items() if k != "__metadata__"}
         starts = sorted((8 + self.length_of_header + start, stop, k) for k, (start, stop) in entries.items())
         self._inside, self._names = {k: [] for k in entries}, {start: k for start, _, k in starts}

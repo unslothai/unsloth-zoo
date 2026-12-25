@@ -278,7 +278,6 @@ def test_an_expert_lora_is_merged_while_the_shard_is_decoded(tmp_path, monkeypat
         (tmp_path / run).mkdir()
         out = _case(family, kind, shards, "experts", tmp_path / run, grow = grow, reload = False)
         assert len(decoded) == shards
-        # Overwritten in place: every shard without the single pass, else only those sharing a stack or scale.
         assert len(in_place) == shards if run == "0" else len(in_place) < shards or (family, shards) == ("gemma4", 3)
         files.append({name: open(os.path.join(out, name), "rb").read() for name in sorted(os.listdir(out))})
     assert files[0] == files[1] and sum(name.endswith(".safetensors") for name in files[0]) == shards

@@ -179,7 +179,6 @@ def stacked_layout(header, model, other_keys = ()):
 
 
 def shards_left_to_the_second_pass(headers, model):
-    """Files of `headers` ({file: its safetensors header, 16-bit entries}) that cannot take their stacks right away."""
     keys = {name: [key for key in header if _KEY.fullmatch(key)] for name, header in headers.items()}
     some = next((found for found in keys.values() if found), None)
     if some is None or not _live_stacks(model) or _transformers_stacks_them(model, some[:3]):
