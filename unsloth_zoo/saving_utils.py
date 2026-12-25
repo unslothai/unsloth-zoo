@@ -103,6 +103,7 @@ import types
 from pathlib import Path
 from typing import Union, List, Optional
 import tempfile
+import threading
 from peft import PeftModelForCausalLM, PeftModel
 
 def find_skipped_quantized_modules(model):
@@ -3105,14 +3106,12 @@ def _removes_unfinished_shards(func):
     """A merge that fails leaves no half-written shard behind."""
     @functools.wraps(func)
     def merge(*args, **kwargs):
-        before = len(_SHARDS_BEING_WRITTEN)
         try:
             return func(*args, **kwargs)
         except BaseException:
-            for shard in _SHARDS_BEING_WRITTEN[before:]: shard.discard()
+            for shard in list(_SHARDS_BEING_WRITTEN):
+                if shard.thread == threading.get_ident(): shard.discard()
             raise
-        finally:
-            del _SHARDS_BEING_WRITTEN[before:]
     return merge
 pass
 
@@ -3129,6 +3128,7 @@ class _ShardOnDisk:
         self._where = {}  # name: (dtype, shape, offset) of what was written
         header, self._slots, self._end = self._layout(expected)
         self._file = open(path, "w+b")
+        self.thread = threading.get_ident()
         _SHARDS_BEING_WRITTEN.append(self)
         self._file.write(header)
 
@@ -3195,8 +3195,10 @@ class _ShardOnDisk:
                 except OSError: pass
                 raise
         self._file.close()
+        _SHARDS_BEING_WRITTEN.remove(self)
 
     def discard(self):
+        _SHARDS_BEING_WRITTEN.remove(self)
         try: self._file.close()
         except Exception: pass
         try: os.remove(self.path)
@@ -3207,6 +3209,18 @@ pass
 def _stored_as(entry):
     """(dtype, shape) of a safetensors header entry."""
     return SAFETENSORS_DTYPES[entry["dtype"]], tuple(entry["shape"])
+pass
+
+
+def _merged_shape(shape, live, lora_stats):
+    """`shape` of a stored tensor once a trained copy (modules_to_save) or a resized vocabulary (`live`) took its place."""
+    module = getattr(lora_stats, "module", None)
+    if module is not None and getattr(lora_stats, "lora_A", None) is None:
+        live = _get_modules_to_save_weight(module)
+        if live is None: live = getattr(module, "weight", None)
+        return shape if live is None else tuple(live.shape)
+    if lora_stats is not None or live is None or not live.dtype.is_floating_point or live.element_size() < 2: return shape
+    return tuple(live.shape) if live.dim() == len(shape) and tuple(live.shape[1:]) == tuple(shape[1:]) else shape
 pass
 
 
@@ -3243,6 +3257,14 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
         # Set to track mxfp4 keys that have already been processed
         processed_mxfp4_keys = set()
 
+        def _lora_of(output_key):
+            lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
+            lora_stats = converted_lora_weights.get(lora_key, None)
+            # Gemma4 ClippableLinear (.linear.weight -> .weight), mirror the standard merge loop
+            if lora_stats is None and lora_key.endswith(".linear"):
+                lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
+            return lora_key, lora_stats
+
         # What the loop below is going to write, for the header of the new file.
         header_metadata = _read_shard_header(filename_original)[1]
         expected = {}
@@ -3253,6 +3275,8 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                 key = key[:-len("_blocks")]
                 if key + "_scales" not in header_metadata: continue
                 shape = (shape[0], 32 * shape[2], shape[1]) if len(shape) == 4 else shape
+            lora_key, lora_stats = _lora_of(key)
+            shape = _merged_shape(shape, vocab_overrides.get(lora_key), lora_stats)
             if key in bias_overrides: shape = tuple(bias_overrides[key].shape)
             expected[key] = (output_dtype or dtype, shape)
         # In the same directory for the atomic rename.
@@ -3385,11 +3409,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
 
 
             W = bias_overrides.get(output_key, W)
-            lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
-            lora_stats = converted_lora_weights.get(lora_key, None)
-            # Gemma4 ClippableLinear (.linear.weight -> .weight), mirror the standard merge loop
-            if lora_stats is None and lora_key.endswith(".linear"):
-                lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
+            lora_key, lora_stats = _lora_of(output_key)
             W = _apply_vocab_override(W, vocab_overrides, lora_key, lora_stats)
 
             if W is not None and lora_stats is not None and hasattr(lora_stats, 'lora_A') and lora_stats.lora_A is not None:
@@ -4031,7 +4051,9 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
             if key.endswith(_NVFP4_PACKED_SUFFIX): name = key[: -len("_packed")]
             packed = name != key or key in fp4_scale_of
             if packed: shape = (*shape[:-1], 2 * shape[-1])
-            if packed or key in llm_int8_keys or header_metadata[key]["dtype"] in _FP8_HEADER_DTYPES or _lora_of(name)[1] is not None:
+            lora_key, lora_stats = _lora_of(name)
+            shape = _merged_shape(shape, vocab_overrides.get(lora_key), lora_stats)
+            if packed or key in llm_int8_keys or header_metadata[key]["dtype"] in _FP8_HEADER_DTYPES or lora_stats is not None:
                 dtype = output_dtype
             if name in bias_overrides:
                 shape = tuple(bias_overrides[name].shape)
