@@ -19484,7 +19484,7 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
             f"Unsloth: this model's {what} were released for text-only use; "
             f"{action} needs the model loaded without drop_vision_weights."
         )
-    if whole_model:
+    if whole_model and getattr(model, "_unsloth_unread_modules", ()):
         from .loader import read_unread_weights
         read_unread_weights(model)
 

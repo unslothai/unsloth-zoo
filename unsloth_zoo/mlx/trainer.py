@@ -5851,8 +5851,9 @@ class MLXTrainer:
         """Inner training loop, separated for GC cleanup in finally block."""
         args = self.args
         model = self.model
-        from .loader import read_trained_weights
-        read_trained_weights(model)
+        if getattr(model, "_unsloth_unread_modules", ()):
+            from .loader import read_trained_weights
+            read_trained_weights(model)
         is_vlm = self._is_vlm
         distributed_world_size = self.distributed_world_size
         is_main_process = self.is_main_process
