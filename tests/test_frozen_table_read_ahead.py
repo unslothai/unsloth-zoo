@@ -215,9 +215,11 @@ def compiling(monkeypatch):
     from unsloth_zoo.temporary_patches import utils
 
     monkeypatch.setattr(utils, "UNSLOTH_COMPILE_DISABLE", False)
-    monkeypatch.setattr(torch._dynamo.config, "disable", False)
+    disabled = torch._dynamo.config.disable
+    torch._dynamo.config.disable = False
     torch._dynamo.reset()
     yield
+    torch._dynamo.config.disable = disabled
     torch._dynamo.reset()
 
 
