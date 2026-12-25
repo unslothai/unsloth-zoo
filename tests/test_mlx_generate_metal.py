@@ -2137,6 +2137,7 @@ def test_fast_lane_reader_is_scoped_to_speculative_verify():
         raise RuntimeError("verify stopped")
 
     engine = types.SimpleNamespace(lm = types.SimpleNamespace(training = False), _verify_block = verify_block)
+    engine._verifying = speculative.SpeculativeEngine._verifying.__get__(engine)
     for scopes, shape, expected in ((0, (1, 16), False), (1, (1, 8), False), (1, (3, 3), True), (1, (1, 16), True)):
         engine.lm._unsloth_lane_verify_scopes = scopes
         with pytest.raises(RuntimeError, match = "verify stopped"):

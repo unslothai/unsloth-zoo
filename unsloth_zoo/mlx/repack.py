@@ -2955,6 +2955,9 @@ def holds_repacked(model, modules = None):
         modules = language.named_modules() if hasattr(language, "named_modules") else ()
     return any(isinstance(module, RepackedProjection) for _, module in modules)
 
+_RECORD_INPUT_OBSERVER = ContextVar("repack_record_input_observer", default = None)
+
+
 def record_input_signatures(native, languages):
     from mlx_vlm.models.cache import make_prompt_cache
 
@@ -2965,22 +2968,30 @@ def record_input_signatures(native, languages):
             if isinstance(module, RepackedRecordLinear):
                 inputs.setdefault(id(module), set()).add((x.shape[-1], x.dtype))
 
-    class InputProbe(native):
-        def _linear(self, projection, x):
-            observe((projection,), x)
-            return super()._linear(projection, x)
-
-        def _linears(self, projections, x):
-            observe(projections, x)
-            return super()._linears(projections, x)
-
     try:
-        # Read projection input metadata on a fresh verifier forward. No generation cache is shared.
+        # Read projection input metadata on a fresh forward. No generation cache is shared.
         with inference.native_lane_projections():
-            probe = InputProbe()
             tokens = mx.zeros((1, matmul._LANE_TENSOR_ROWS), mx.int32)
-            for language in languages:
-                probe(language, tokens, cache = make_prompt_cache(language))
+            if native is not None:
+                class InputProbe(native):
+                    def _linear(self, projection, x):
+                        observe((projection,), x)
+                        return super()._linear(projection, x)
+
+                    def _linears(self, projections, x):
+                        observe(projections, x)
+                        return super()._linears(projections, x)
+
+                probe = InputProbe()
+                for language in languages:
+                    probe(language, tokens, cache = make_prompt_cache(language))
+            else:
+                token = _RECORD_INPUT_OBSERVER.set(observe)
+                try:
+                    for language in languages:
+                        language(tokens, cache = make_prompt_cache(language))
+                finally:
+                    _RECORD_INPUT_OBSERVER.reset(token)
     except (RuntimeError, ValueError, TypeError) as error:
         matmul._unless_failed_buffer(error)
         return {}
@@ -4905,6 +4916,8 @@ class RepackedRecordLinear(RepackedLinear):
         snapshot = read_record(self)
         if snapshot is None:
             return self(x)
+        if (observer := _RECORD_INPUT_OBSERVER.get()) is not None and type(x) is mx.array and x.ndim:
+            observer((self,), x)
         if _scoped_singletons(self, x):
             return mx.concatenate([snapshot.project(x[i:i + 1]) for i in range(x.shape[0])], axis=0)
         if x.ndim >= 2 and x.shape[-1] == snapshot.shape[1]:

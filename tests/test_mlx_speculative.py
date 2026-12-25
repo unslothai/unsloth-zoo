@@ -3053,7 +3053,7 @@ def test_attention_tree_prices_a_wide_copy_over_the_fastest_narrow_round(monkeyp
 
 @pytest.mark.parametrize("batch, width, ragged, fits, fast, served, runs", [
     (1, 9, False, True, False, 16, True), (1, 16, False, True, False, 16, True), (1, 8, False, True, False, 16, False),
-    (1, 12, False, False, False, 16, False), (1, 12, False, True, True, 16, False), (1, 12, True, False, False, 16, False),
+    (1, 12, False, False, False, 16, False), (1, 12, False, True, True, 16, True), (1, 12, True, False, False, 16, False),
     (1, 12, False, True, False, 8, False), (2, 16, True, False, False, 16, True), (2, 16, False, True, False, 16, False), (3, 12, True, True, False, 16, False),
 ])
 def test_attention_wide_blocks_run_in_one_pass_where_the_split_kernel_serves_them(monkeypatch, batch, width, ragged, fits, fast, served, runs):
@@ -3210,6 +3210,18 @@ def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, na
     assert launched() == [served, None]
     attention._SPLIT_TREE_PROBES[":tree16"] = True
     assert launched() == [served, served]
+
+
+@pytest.mark.parametrize("width, lanes, fast", [(16, 1, True), (8, 1, False), (16, 0, False)])
+def test_attention_tree_verifies_on_the_faster_lanes(monkeypatch, width, lanes, fast):
+    from unsloth_zoo.mlx.matmul import fast_lane_verify
+
+    engine, seen, depth = _attention_steps(SimpleNamespace(attention_tree=True, fast_verify=True)), [], S.mx.arange(width)
+    engine.lm._unsloth_lane_verify_scopes, engine.lm.training = lanes, False
+    engine._cache, engine._kwargs, engine._hidden = [], dict, lambda out: None
+    monkeypatch.setattr(I, "verify_attention_tree", lambda *_, **__: seen.append(fast_lane_verify.get()) or (SimpleNamespace(logits=1), None))
+    engine._verify_tree(SimpleNamespace(size=width, shape=(1, width)), I.TreeBlock(depth, depth[:, None], depth, depth), None)
+    assert seen == [fast] and not fast_lane_verify.get()
 
 
 @pytest.mark.parametrize("width, last_depth, compare, causal", [

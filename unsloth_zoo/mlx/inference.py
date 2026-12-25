@@ -174,6 +174,8 @@ def _bindings_intact(bindings):
 
 
 def _verify_bindings_intact(bindings):
+    if bindings is None:
+        return False
     checks = getattr(_VERIFY_STATE, "verify_checks", None)
     if checks is None:
         return _bindings_intact(bindings)
@@ -7548,10 +7550,24 @@ def _join_projections(layer):
     return joined
 
 
+_LANE_BINDINGS = None
+
+
+def _lane_bindings():
+    global _LANE_BINDINGS
+    if _LANE_BINDINGS is None:
+        _LANE_BINDINGS = _resolved_bindings(_NAX_QMM_CONTRACT)
+    return _LANE_BINDINGS
+
+
 def _joined_products(layer, x):
-    calls = [type(getattr(layer, name)).__call__ for name in _GATED_PROJECTIONS]
+    projections = [getattr(layer, name) for name in _GATED_PROJECTIONS]
+    if any(vars(p).get("_unsloth_lane_qmm") for p in projections) and (products := _lane_projections(projections, x, _lane_bindings())):
+        return {name: products[i] for i, name in enumerate(_GATED_PROJECTIONS) if i in products}
+    calls = [_stock_call(p, x.size // x.shape[-1]) for p in projections]
     # The small-row routes among these calls leave such a block to stock.
-    if not all(call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS for call in calls):
+    if (not all(call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS for call in calls)
+            or any(isinstance(p, repack.RepackedLinear) for p in projections)):
         return {}
     with _CENTERED_LOCK:
         owners, joined = vars(layer).get(_JOINED_PROJECTIONS, (None, None))
@@ -9028,10 +9044,10 @@ def _fold_plan(x, inds, scores, shared, routed, common, group_size, bits):
 
 
 @functools.cache
-def _shared_expert_bindings(cls):
-    """What a stock `down(swiglu(gate(x), up(x)))` shared expert class resolves to, or None."""
+def _shared_expert_bindings(cls, body = "ec6fbfefb1f0b4c0"):
+    """What a stock `down(swiglu(gate(x), up(x)))` class, whose call has `body`'s fingerprint, resolves to, or None."""
     name = f"{cls.__name__}.__call__"
-    return _resolved_bindings({cls.__module__: {name: "ec6fbfefb1f0b4c0", "swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]}, **_CONV_SILU_CONTRACT})
+    return _resolved_bindings({cls.__module__: {name: body, "swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]}, **_CONV_SILU_CONTRACT})
 
 
 def _rows_packed(tensor):
@@ -19540,6 +19556,26 @@ def _lane_module_class(base):
     return type(f"_Lane{base.__name__}", (base,), {**methods, "_unsloth_lane_native": base})
 
 
+_LANE_BLOCK_CALL = "b54b0b214973cff3"   # the stock SwiGLU block's, with its types written out
+
+
+@functools.cache
+def _lane_block_class(base):
+    """`base`, a SwiGLU block, with its gate and up projections in one lane launch, or None if its call is not pinned."""
+    call = vars(base).get("__call__")
+    if not isinstance(call, FunctionType) or not _pinned_body(call, _LANE_BLOCK_CALL):
+        return None
+    pins, swiglu = _shared_expert_bindings(base, _LANE_BLOCK_CALL), call.__globals__["swiglu"]
+    if pins is None:
+        return None
+
+    def invoke(self, x):
+        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings()) if _bindings_intact(pins) else {}
+        return self.down_proj(swiglu(pair[0], pair[1])) if len(pair) == 2 else base.__call__(self, x)
+
+    return type(f"_Lane{base.__name__}", (base,), {"__call__": invoke, "_unsloth_lane_native": base})
+
+
 @functools.cache
 def _lane_verify_class(base):
     native = _verifier_native(base)
@@ -19785,7 +19821,7 @@ def lane_tile_rows(model) -> int:
     try:
         _, native, languages, covered = _lane_coverage(model, None)
         inputs = {}
-        if wide_records and native is not None and any(isinstance(module, repack.RepackedRecordLinear) for module in covered):
+        if wide_records and any(isinstance(module, repack.RepackedRecordLinear) for module in covered):
             inputs = repack.record_input_signatures(native, languages)
         for module in covered:
             if isinstance(module, nn.QuantizedEmbedding):
@@ -19830,21 +19866,29 @@ def _lane_coverage(model, modules):
     return None, None, [], []
 
 
+def _lane_block_native(module):
+    cls = type(module)
+    return vars(cls).get("_unsloth_lane_native") or vars(cls).get("_unsloth_ane_native") or cls
+
+
 @contextmanager
 def row_invariant_lane_projections(model, *, _modules = None):
     """In speculative calls, affine projections over `_LANE_LOW_ROWS` and up to 32 rows run on `matmul.lane_qmm`."""
     owners, verifier = [], None
     try:
-        with _VERIFY_LOCK, repack.publication_lock:
+        with ane._LOCK, _VERIFY_LOCK, repack.publication_lock:
             target, native, found, covered = _lane_coverage(model, _modules)
             if covered:
                 bindings = _resolved_bindings(_NAX_QMM_CONTRACT)
                 if bindings is not None and nax.kernel_probe_passed(
                         matmul.LANE_QMM_PROBE_KEY, matmul.__name__, "probe_lane_qmm", matmul.lane_qmm_available):
                     verifiers = [] if target is None else [target]
+                    # A verifier joins its layers' projections itself.
+                    blocks = [] if verifiers else [module for module in {id(m): m for _, m in _fusion_modules(model, _modules)}.values()
+                                                   if not module.training and _lane_block_class(_lane_block_native(module)) is not None]
                     for owner in verifiers:
                         owner.__dict__.setdefault("_unsloth_lane_bindings", bindings)
-                    for owner in [*verifiers, *found, *covered]:
+                    for owner in [*verifiers, *found, *covered, *blocks]:
                         owner._unsloth_lane_verify_scopes = getattr(owner, "_unsloth_lane_verify_scopes", 0) + 1
                         owners.append(owner)
                     for owner in verifiers:
@@ -19857,14 +19901,19 @@ def row_invariant_lane_projections(model, *, _modules = None):
                         swapped = _lane_module_class(type(module))
                         if "_unsloth_lane_native" not in vars(type(module)) and swapped is not None:
                             module.__class__ = swapped
+                    for block in blocks:
+                        swapped = _lane_block_class(_lane_block_native(block))
+                        block._unsloth_lane_block = swapped
+                        if "_unsloth_ane_native" not in vars(type(block)):
+                            block.__class__ = swapped
         yield model
     finally:
-        with _VERIFY_LOCK, repack.publication_lock:
+        with ane._LOCK, _VERIFY_LOCK, repack.publication_lock:
             for owner in owners:
                 owner._unsloth_lane_verify_scopes -= 1
                 if not owner._unsloth_lane_verify_scopes:
                     for name in ("_unsloth_lane_verify_scopes", "_unsloth_lane_qmm", "_unsloth_lane_qmm_ready",
-                                 "_unsloth_lane_bindings"):
+                                 "_unsloth_lane_bindings", "_unsloth_lane_block"):
                         owner.__dict__.pop(name, None)
                     if "_unsloth_lane_native" in vars(type(owner)):
                         owner.__class__ = type(owner)._unsloth_lane_native
@@ -28425,7 +28474,8 @@ SPECULATIVE_FAMILIES = {
         causal_mask = _qwen4_causal_mask),
 }
 # Model type -> language module whose speculative calls take lane projections with no exact verifier (Gemma 4 measured slower).
-LANE_FAMILIES = {"inkling2": "mlx_vlm.models.inkling2.language", "inkling2_loop": "mlx_vlm.models.inkling2.language"}
+LANE_FAMILIES = {"inkling2": "mlx_vlm.models.inkling2.language", "inkling2_loop": "mlx_vlm.models.inkling2.language",
+                 "muse_glimmer": "mlx_vlm.models.muse_glimmer.language"}
 
 
 # Outermost first. A scope neither bitwise nor measured as accurate as stock needs `opt_in` or a default-off flag.

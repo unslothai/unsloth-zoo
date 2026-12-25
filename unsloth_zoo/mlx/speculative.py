@@ -2891,21 +2891,25 @@ class SpeculativeEngine:
         scores = mx.concatenate([mx.zeros(token.shape) if score is None else score for token, score in drawn]) if self.logprobs else None
         return mx.concatenate([token for token, _ in drawn]), scores, self._hidden(out)
 
-    def _verify(self, inputs: mx.array):
+    @contextmanager
+    def _verifying(self, inputs: mx.array):
         from .inference import forward_tokens
-        with _verify_buffer_budget(), forward_tokens(inputs.shape[1]):
-            if getattr(self.lm, "_unsloth_lane_verify_scopes", 0) and inputs.size > 8 and not self.lm.training:
-                from .matmul import fast_lane_verify
+        from .matmul import fast_lane_verify
 
-                scope = fast_lane_verify.set(True)
-                try:
-                    return self._verify_block(inputs)
-                finally:
-                    fast_lane_verify.reset(scope)
+        wide = bool(getattr(self.lm, "_unsloth_lane_verify_scopes", 0)) and inputs.size > 8 and not self.lm.training
+        scope = fast_lane_verify.set(wide or fast_lane_verify.get())
+        try:
+            with _verify_buffer_budget(), forward_tokens(inputs.shape[1]):
+                yield
+        finally:
+            fast_lane_verify.reset(scope)
+
+    def _verify(self, inputs: mx.array):
+        with self._verifying(inputs):
             return self._verify_block(inputs)
 
     def _verify_tree(self, inputs, block, size):
-        from .inference import forward_tokens, tree_verify, verify_attention_tree
+        from .inference import tree_verify, verify_attention_tree
 
         if not getattr(self.drafter, "attention_tree", False):
             with tree_verify(block, size):
@@ -2920,7 +2924,7 @@ class SpeculativeEngine:
             inputs, block = inputs[:, :width], block.first(width)
         txn = None
         try:
-            with _verify_buffer_budget(), forward_tokens(inputs.shape[1]):
+            with self._verifying(inputs):
                 out, txn = verify_attention_tree(self.lm, inputs, self._cache, block,
                                                  require_split = not self.drafter.fast_verify, **self._kwargs())
             return out.logits, self._hidden(out), txn
@@ -2932,13 +2936,13 @@ class SpeculativeEngine:
     def _one_pass(self, batch: int, width: int) -> bool:
         if width <= _NARROW_TREE_ROWS or batch * width > _BATCH_PASS_ROWS:
             return False
-        from .inference import _fast_verify_decision, attention_tree_fits, split_tree_widths
+        from .inference import attention_tree_fits, split_tree_widths
 
         if batch == 1:
             budget = self._tree_budget()
             if isinstance(budget, SizedTreeBudget) and budget.one_pass(width):
                 return True
-            fits = not _fast_verify_decision(self.lm) and attention_tree_fits(self.lm, self._cache)
+            fits = attention_tree_fits(self.lm, self._cache)
         else:
             fits = self._ragged_batch_rounds
         return fits and bool(split_tree_widths(self.lm, self._cache, (width,)))
@@ -4832,7 +4836,9 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
         drafter._draft = markov_tree_drafter(model, sparse_drafter(model, target, drafter._draft))
         from .inference import _MarkovTreeDrafter, _SparseDrafter, _VERIFY_GDN_MAX_ROWS, attention_tree_target, fast_verify_covers, lane_tile_rows
 
-        if (isinstance(drafter._draft, _SparseDrafter) and fast_verify_covers(target)
+        # Lanes serve an attention-only target under Fast Verify alone: without it, its rounds keep MLX's widths.
+        covered = fast_verify_covers(target) and (drafter.fast_verify or not attention_tree_target(language))
+        if (isinstance(drafter._draft, _SparseDrafter) and covered
                 and drafter.predraft_rows >= _VERIFY_GDN_MAX_ROWS
                 and not any(getattr(getattr(layer, "self_attn", None), "is_causal", False) for layer in model.layers)):
             rows = _VERIFY_GDN_MAX_ROWS
@@ -4849,11 +4855,11 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
             else:
                 drafter.sized_trees = True
                 drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
-        elif (drafter.fast_verify and isinstance(drafter._draft, _SparseDrafter) and fast_verify_covers(target)
+        elif (drafter.fast_verify and isinstance(drafter._draft, _SparseDrafter) and covered
                 and type(language).__call__ is _language_call("qwen4_exp")):
             drafter.sized_trees = True
             drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, drafter.trained_depth + 2))
-        if (isinstance(drafter._draft, _MarkovTreeDrafter) and fast_verify_covers(target)
+        if (isinstance(drafter._draft, _MarkovTreeDrafter) and covered
                 and not any(hasattr(module, "switch_mlp") for _, module in target.named_modules())):
             # The block's width verifies at the chain's cost; wider trees cross the next row tile and cost more than they gain.
             drafter.tree_widths = (drafter.trained_depth + 1,)
@@ -4864,7 +4870,7 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
             drafter.tree_widths = tuple(range(_MIN_SIZED_TREE, min(drafter.trained_depth + 1, _NARROW_TREE_ROWS) + 1))
             if drafter.trained_depth >= _NARROW_TREE_ROWS:
                 drafter.tree_widths += (min(drafter.trained_depth + 1, _SPLIT_VERIFY_MAX_ROWS),)
-        if not lazy and (drafter.attention_tree or fast_verify_covers(target)):
+        if not lazy and (drafter.attention_tree or covered):
             language.__dict__["_unsloth_warm_drafter"] = weakref.ref(drafter)  # for `warm_speculative_rounds`
     drafter.weight_bytes = weight_bytes + getattr(getattr(drafter, "_shortlist", None), "nbytes", 0)
     target._unsloth_speculates = True  # so `warm_inference` runs the verify path's first-use checks at load

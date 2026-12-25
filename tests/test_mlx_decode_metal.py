@@ -4900,12 +4900,12 @@ def test_fused_dynamic_conv_guards_ownership_and_operand_reads(monkeypatch, tmp_
         _check([st1], cache_over = lambda cf, cs: ((c, "is_speculating", AttributeError("no is_speculating")) for c in (cf, cs)))
 
 
-def _glimmer(dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 64):
+def _glimmer(dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 64, hidden_size = 320, intermediate_size = 128):
     glimmer = pytest.importorskip("mlx_vlm.models.muse_glimmer.language")
     from mlx_vlm.models.muse_glimmer.config import TextConfig
     mx.random.seed(0)
     model = glimmer.LanguageModel(TextConfig(
-        hidden_size = 320, intermediate_size = 128, num_hidden_layers = 3, num_attention_heads = heads,
+        hidden_size = hidden_size, intermediate_size = intermediate_size, num_hidden_layers = 3, num_attention_heads = heads,
         num_key_value_heads = kv_heads, head_dim = head_dim, vocab_size = 64, sliding_window = 8, layer_rope_theta = [10000.0, 0, 10000.0],
         layer_types = ["sliding_attention", "full_attention", "sliding_attention"]))
     model.set_dtype(dtype)
@@ -5122,10 +5122,10 @@ def test_centered_decoder_is_bitwise_on_quantized_16_to_1_attention(monkeypatch)
         _equal(a, b)
 
 
-def _joinable_attention(value_bits = 6, **quantization):
+def _joinable_attention(value_bits = 6, second = ("v_proj",), **quantization):
     glimmer, model = _glimmer(heads = 16, kv_heads = 1, head_dim = 128)
     nn.quantize(model, 64, 4, class_predicate = lambda path, module: isinstance(module, nn.Linear) and (
-        {"group_size": 64, "bits": value_bits} if path.endswith("v_proj") else quantization or True))
+        {"group_size": 64, "bits": value_bits} if path.endswith(second) else quantization or True))
     mx.eval(model.parameters())
     return model, model.model.layers[1].self_attn
 
@@ -5184,6 +5184,37 @@ def test_joined_stacks_go_with_the_arrays_they_were_built_from(replace):
     del new
     gc.collect()
     assert held - mx.get_active_memory() > (0.9 if replace == "arrays" else 1.9) * stack
+
+
+@pytest.mark.parametrize("rows", [4, 5, 8, 16])
+def test_fast_verify_joins_a_glimmers_projections_on_the_lane_kernel(rows, monkeypatch):
+    from mlx_vlm.models.activations import swiglu
+    from unsloth_zoo.mlx import matmul
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    model, layer = _joinable_attention(second = ("k_proj", "v_proj"))
+    model.eval()   # the quantized projections too
+    mlp, training_mlp, joined = model.model.layers[1].mlp, model.model.layers[0].mlp, []
+    training_mlp.train()
+    native, x = type(mlp), mx.random.normal((1, rows, 320), key = mx.random.key(3)).astype(mx.bfloat16)
+    products, y = decode._joined_products(layer, x), mlp(x)
+    call = matmul.lane_qmms
+    monkeypatch.setattr(matmul, "lane_qmms", lambda x, weights, *args, **kwargs: joined.append(len(weights)) or call(x, weights, *args, **kwargs))
+    with decode.inference_scopes(model, ("speculative",)):
+        assert type(mlp) is native and "_unsloth_lane_qmm" not in vars(mlp.gate_proj)
+    with decode.inference_scopes(model, ("speculative",), fast_verify = True):
+        assert type(training_mlp) is native and "_unsloth_lane_block" not in vars(training_mlp)
+        if rows > 4:   # the lanes' own calls; fewer rows keep what they run without them
+            products = {name: layer[name](x) for name in products}
+            y = mlp.down_proj(swiglu(mlp.gate_proj(x), mlp.up_proj(x)))
+        assert not joined
+        served = decode._joined_products(layer, x)
+        assert served.keys() == products.keys() == {"q_proj", "k_proj", "v_proj", "gate_proj"}
+        for name in products:
+            _equal(served[name], products[name])
+        _equal(mlp(x), y)
+        assert joined == ([2, 2, 2] if rows > 4 else [])
+    assert type(mlp) is native and not any(name.startswith("_unsloth_lane") for _, module in model.named_modules() for name in vars(module))
 
 
 @pytest.mark.parametrize("axis", ["queries", "keys"])
