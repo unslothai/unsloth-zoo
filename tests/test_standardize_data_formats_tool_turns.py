@@ -19,7 +19,7 @@
 import json
 
 import pytest
-from datasets import Dataset
+from datasets import Dataset, Features, Value
 
 from unsloth_zoo.dataset_utils import standardize_data_formats
 
@@ -77,10 +77,43 @@ def test_several_calls_are_linked_in_order_or_not_at_all():
     assert turns[2]["role"] == "tool" and turns[2]["tool_call_id"] is None
 
 
-@pytest.mark.parametrize("text", ["[", "[]", "{}", "3", '{"name": ""}', '{"name": "f", "arguments": "[1]"}'])
+@pytest.mark.parametrize("text", [
+    "[", "[]", "{}", "3", '{"name": ""}', '{"name": "f", "arguments": "[1]"}', '{"name": "f", "arguments": [1]}',
+    '{"name": "f", "parameters": {"x": 1}}',
+])
 def test_a_broken_call_is_named(text):
     with pytest.raises(ValueError, match = "function_call"):
         standardize_data_formats(_rows(text, ["ok"]))
+
+
+@pytest.mark.parametrize("text", ['{"name": "f"}', '{"name": "f", "arguments": null}'])
+def test_a_call_without_arguments_gets_an_empty_object(text):
+    call = standardize_data_formats(_rows(text, ["ok"]))[0]["conversations"][1]["tool_calls"][0]
+    assert call["function"] == {"name": "f", "arguments": "{}"}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_null_tool_calls_column_is_plain_data(streaming):
+    text = Value("string")
+    call = {"id": text, "type": text, "function": {"name": text, "arguments": text}}
+    features = Features({"conversations": [{"role": text, "content": text, "tool_calls": [call]}]})
+    plain = [{"role": role, "content": "hi", "tool_calls": None} for role in ("user", "assistant")]
+    data = Dataset.from_list([{"conversations": plain}] * 12, features = features)
+    out = standardize_data_formats(data.to_iterable_dataset() if streaming else data, _Processor())
+    assert all(set(turn) == {"role", "content"} for row in out for turn in row["conversations"])
+    if not streaming:
+        result = {"role": "tool", "content": "18", "tool_calls": None}
+        data = Dataset.from_list([{"conversations": [*plain, result]}], features = features)
+        with pytest.raises(TypeError, match = "not in aliases"):
+            standardize_data_formats(data)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_tool_calls_as_text_are_refused(streaming):
+    turns = [{"role": "assistant", "content": "", "tool_calls": '[{"name": "f"}]'}]
+    data = Dataset.from_dict({"conversations": [turns]})
+    with pytest.raises(RuntimeError, match = "Cannot standardize"):
+        list(standardize_data_formats(data.to_iterable_dataset() if streaming else data))
 
 
 def test_results_without_a_call_are_refused():

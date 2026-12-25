@@ -3627,12 +3627,15 @@ def _tool_calls_from_text(text):
         calls = calls if isinstance(calls, list) else [calls]
         functions = []
         for call in calls:
-            arguments = call.get("arguments", {})
+            arguments = call.get("arguments")
+            if arguments is None:
+                if "parameters" in call: raise ValueError
+                arguments = {}
+            if not isinstance(_json.loads(arguments) if isinstance(arguments, str) else arguments, dict):
+                raise ValueError
             if not isinstance(arguments, str):
                 # A string: Arrow would give each call the argument names of all others.
                 arguments = _json.dumps(arguments, ensure_ascii = False)
-            elif not isinstance(_json.loads(arguments), dict):
-                raise ValueError
             if not isinstance(call["name"], str) or not call["name"].strip():
                 raise ValueError
             functions.append({"name" : call["name"], "arguments" : arguments})
@@ -3679,6 +3682,11 @@ def _link_tool_turns(convo):
             for result, call in zip(results, calls): result["tool_call_id"] = call["id"]
     for turn in convo:
         if turn["role"] == "observation": turn["role"] = "tool"
+pass
+
+
+def _turns_of(dataset):
+    return (turn for row in dataset.select_columns(["conversations"]) for turn in row["conversations"])
 pass
 
 
@@ -3742,7 +3750,14 @@ def standardize_data_formats(
 
     # OpenAI turns: a call's content may be null, and the first call may come after the sample.
     tool_keys = ()
-    if "role" in uniques and ("tool_calls" in uniques or "tool_calls" in (turn_features or ())):
+    has_calls = "role" in uniques and ("tool_calls" in uniques or "tool_calls" in (turn_features or ()))
+    if has_calls:
+        if isinstance(dataset, IterableDataset):
+            has_calls = not any(type(value) is str for value in uniques.get("tool_calls", ()))
+        else:
+            # A column of nulls is plain data.
+            has_calls = any(isinstance(message.get("tool_calls"), list) for message in _turns_of(dataset))
+    if has_calls:
         tool_keys = _TOOL_KEY_NAMES
         for key in tool_keys: uniques.pop(key, None)
         if any(type(value) is str for value in uniques.get("content", ())):
@@ -3854,7 +3869,7 @@ def standardize_data_formats(
     if not has_tool_turns and tool_roles and "tools" in column_names and not isinstance(dataset, IterableDataset):
         has_tool_turns = any(
             type(message[role_key]) is str and _normalize_role_alias(message[role_key]) in tool_roles
-            for convo in dataset.select_columns(["conversations"]) for message in convo["conversations"]
+            for message in _turns_of(dataset)
         )
 
     # Normalise only on a miss; memo capped at _ALIAS_MEMO_LIMIT so a dataset cannot grow it.
