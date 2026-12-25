@@ -17,6 +17,7 @@
 """RX 9070 / R9700: hipBLASLt gets a folder whose size tables no longer name the matmul kernels with wrong results."""
 
 import importlib.util
+import io
 import os
 import pathlib
 import struct
@@ -158,6 +159,40 @@ def test_not_needed_is_remembered(install, monkeypatch):
     monkeypatch.setattr(gt, "patched_table", None)
     assert gt.protect(torch, {"gfx1201"}, env, root, say = said.append) == "not needed"
     assert env == {} and said == []
+
+
+def test_right_tables_need_no_folder(install, monkeypatch):
+    """A home that cannot be written must not cost the fast kernels where no kernel is wrong."""
+    torch, source, root = install
+    for p in source.iterdir():
+        if "_BB_" in p.name:
+            p.write_bytes(library({1000: GOOD, 1001: OTHER}, [{"key": [4, 4, 1, 4], "index": 1001}]))
+
+    def refuse(*_a, **_k):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(gt.os, "makedirs", refuse)
+    env, said = {}, []
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = said.append) == "not needed"
+    assert env == {} and said == []
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_the_line_cannot_stop_the_import(install, monkeypatch, closed):
+    torch, _, root = install
+
+    def refuse(*_a, **_k):
+        raise PermissionError(13, "read-only", "C:\\Users\\\u0141ukasz")
+    monkeypatch.setattr(gt.tempfile, "mkdtemp", refuse)
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding = "cp1252", write_through = True)
+    if closed:
+        out.close()
+    monkeypatch.setattr(sys, "stdout", out)
+    env = {}
+    how = gt.protect(torch, {"gfx1201"}, env, root)
+    monkeypatch.undo()
+    assert how == "rocblas" and env == {gt.USE_HIPBLASLT: "0"}
+    assert closed or raw.getvalue().count(b"\n") == 1 and b"u0141ukasz" in raw.getvalue()
 
 
 def test_one_line_per_run(install, monkeypatch):

@@ -368,10 +368,12 @@ def build_folder(source, archs, root = None):
             patched = patched_table(data)
             if patched != data:
                 new[f] = patched
-    os.makedirs(root, mode = 0o700, exist_ok = True)
     if not new:
-        open(folder + ".clean", "w").close()
+        with contextlib.suppress(OSError):  # only saves reading them again
+            os.makedirs(root, mode = 0o700, exist_ok = True)
+            open(folder + ".clean", "w").close()
         return None
+    os.makedirs(root, mode = 0o700, exist_ok = True)
     work = tempfile.mkdtemp(prefix = "build_", dir = root)
     try:
         for f, path in files.items():
@@ -391,6 +393,15 @@ def build_folder(source, archs, root = None):
     finally:
         shutil.rmtree(work, ignore_errors = True)
     return folder
+
+
+def _say(text):
+    """print, which must not stop an import: a path in text may not fit the encoding of a redirected output."""
+    with contextlib.suppress(Exception):
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            print(text.encode("ascii", "backslashreplace").decode())
 
 
 def _version(torch_module):
@@ -459,7 +470,7 @@ def _runs_bad_kernel(torch_module):
     return any(_is(name, BAD) for name in names) if names else None
 
 
-def protect(torch_module, archs, environ = None, root = None, say = print):
+def protect(torch_module, archs, environ = None, root = None, say = _say):
     """At import: choose what keeps this process off the bad kernels and set it, without starting the card. archs: the
     chips of the visible cards. Returns "tables", "rocblas", "user", "off", "not needed", "unprotected", or None (no such
     card)."""
@@ -479,7 +490,7 @@ def _ours_in(environ):
     return (name, environ[name]) if name is not None and name in environ else None
 
 
-def check_late(torch_module, environ = None, say = print):
+def check_late(torch_module, environ = None, say = _say):
     """At import, once PyTorch prefers rocBLAS: both libraries read their setting once, at the first product of the
     process. If one may have run before, look which kernel runs now, and say what to do if it is a bad one."""
     environ = os.environ if environ is None else environ
