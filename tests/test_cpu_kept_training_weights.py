@@ -527,6 +527,17 @@ def test_the_rollout_inside_a_training_step_is_not_measured(monkeypatch):
     assert kept.watcher is None and kept.temporary_room(5 * gb) == 5 * gb
 
 
+def test_as_before_without_room_the_layers_stay_unwrapped(monkeypatch):
+    model, _ = _lora("gguf")
+    layers = _packed(model)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 30)
+    for as_before in (False, True):
+        runtime.kept_beside_steps.as_before = as_before
+        with dd.dense_decode(model, 8, 2) as decode:
+            assert (decode.active == 0) == as_before
+            assert any("forward" in m.__dict__ for m in layers) != as_before
+
+
 def test_when_hardly_any_copy_fits_it_is_as_before(monkeypatch):
     """0.6B in 32 bits, 3 GB free of 8: the output layer stays as on a computer with more RAM, nothing watches or trims."""
     gb, free, trims = 1 << 30, [int(1.42 * 2 ** 30)], []

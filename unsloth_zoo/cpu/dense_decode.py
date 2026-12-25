@@ -313,11 +313,14 @@ class dense_decode:
         found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
             return [], 0
-        from .runtime import allow_heap_trim, ram_is_short
+        from .runtime import allow_heap_trim, kept_beside_steps, ram_is_short
         if ram_is_short():
             release_kept_packs(self.model)
             allow_heap_trim()  # the packs are free now, but still in the heap
-        return found, _temporary_room(found)
+        room = _temporary_room(found)
+        if kept_beside_steps.as_before and room <= 0 and not any(module in _KEPT for module, _ in found):
+            return [], 0
+        return found, room
 
     def __enter__(self):
         try:
