@@ -31,7 +31,7 @@ from .utils import _get_dtype, Version
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
-from .expert_stacks import stack_per_expert_weights
+from .expert_stacks import stack_per_expert_weights, stacked_layout
 from .saved_names import names_transformers_cannot_read
 from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
 from collections import defaultdict
@@ -1466,6 +1466,7 @@ def _merge_and_overwrite_lora(
     fp8_shard_files = None,
     fp8_fp4_experts = False,
     fp8_drop_kv_scales = False,
+    base_model = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     # Merges LoRA and overwrites the safetensors file it was merged to (written from source_path when given)
@@ -1499,6 +1500,7 @@ def _merge_and_overwrite_lora(
             shard_files = fp8_shard_files,
             fp4_experts = fp8_fp4_experts,
             drop_kv_scales = fp8_drop_kv_scales,
+            model = base_model,
         )
     pass
 
@@ -3119,27 +3121,29 @@ pass
 class _ShardOnDisk:
     """The file `save_file` writes, one tensor at a time: `shard[name] = tensor` puts the bytes at their place in `path`,
     so no more than that tensor is in RAM. `expected`: {name: (dtype, shape)}. A tensor that comes out different, or is
-    not in it, goes behind the others; `save` then writes the file once more, in order."""
+    not in it, goes behind the others; `save` then writes the file once more, in order.
+
+    `stack(header)` may place tensors inside larger ones (`stacked_layout`). `in_order` keeps the order of `expected`."""
     _CHUNK = 64 * 1024 * 1024
 
-    def __init__(self, path, expected, metadata):
-        self.path, self.metadata = path, metadata
+    def __init__(self, path, expected, metadata, stack = None, in_order = False):
+        self.path, self.metadata, self.in_order = path, metadata, in_order
         self._expected = expected
         self._where = {}  # name: (dtype, shape, offset) of what was written
-        header, self._slots, self._end = self._layout(expected)
+        header, self._slots, self._end = self._layout(expected, stack)
         self._file = open(path, "w+b")
         self.thread = threading.get_ident()
         _SHARDS_BEING_WRITTEN.append(self)
         self._file.write(header)
 
-    def _layout(self, entries):
+    def _layout(self, entries, stack = None):
         """(header bytes, {name: offset in the file}, end of the file), as `save_file` lays `entries` out."""
         # Its order of the dtypes depends on the safetensors version, so it is asked for it; then by name.
         dtypes = list(dict.fromkeys(dtype for dtype, _ in entries.values()))
         blob = safetensors.torch.save({str(i): torch.zeros(1, dtype = dtype) for i, dtype in enumerate(dtypes)})
         probe = json.loads(blob[8 : 8 + int.from_bytes(blob[:8], "little")])
         rank = {dtypes[int(i)]: n for n, i in enumerate(probe)}
-        names = sorted(entries, key = lambda name: (rank[entries[name][0]], name))
+        names = list(entries) if self.in_order else sorted(entries, key = lambda name: (rank[entries[name][0]], name))
         header, slots, offset = {"__metadata__": self.metadata}, {}, 0
         for name in names:
             dtype, shape = entries[name]
@@ -3150,6 +3154,7 @@ class _ShardOnDisk:
                 "data_offsets": [offset, offset + size],
             }
             offset += size
+        header, slots, offset = (stack(header) if stack is not None else None) or (header, slots, offset)
         header = json.dumps(header, separators = (",", ":"), ensure_ascii = False).encode("utf-8")
         header += b" " * (-len(header) % 8)
         start = 8 + len(header)
@@ -3892,7 +3897,8 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
         with tempfile.NamedTemporaryFile(suffix = ".safetensors", dir = save_directory, delete = False) as tmp:
             tmp_path = tmp.name
         kept = {k: _stored_as(v) for k, v in header.items() if k != "__metadata__" and k not in drop}
-        tensors = _ShardOnDisk(tmp_path, kept, {"format": "pt"})
+        # In the order it has: a stack of experts is behind the other tensors.
+        tensors = _ShardOnDisk(tmp_path, kept, {"format": "pt"}, in_order = True)
         with safe_open(path, framework = "pt", device = "cpu") as f:
             for key in kept:
                 tensors[key] = f.get_tensor(key)
@@ -3903,7 +3909,7 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
 pass
 
 @_removes_unfinished_shards
-def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False, drop_kv_scales = False):
+def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False, drop_kv_scales = False, model = None):
     # All Unsloth Zoo code licensed under LGPLv3
     # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard.
     if header_cache is not None:
@@ -4060,7 +4066,11 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
             expected[name] = (dtype, shape)
         with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
             temp_filename_safetensors = tmpfile.name
-        tensors = _ShardOnDisk(temp_filename_safetensors, expected, {"format": "pt"})
+        # One tensor per expert here, but the model loads stacks (Gemma 4): written as stacks at once, not by a second pass.
+        tensors = _ShardOnDisk(
+            temp_filename_safetensors, expected, {"format": "pt"},
+            stack = None if model is None else lambda header: stacked_layout(header, model, cross_shard),
+        )
 
         for key in safetensor_keys:
             if key in scale_keys_to_drop:
@@ -7492,6 +7502,7 @@ def merge_and_overwrite_lora(
                 shard_files = final_safetensors_list,
                 fp4_experts = _merge_fp4_experts,
                 drop_kv_scales = _drop_kv_scales,
+                model = _merge_base_model,
             )
         _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _prerewrite_fp8_keys)
         # One tensor per expert on disk, but the model loads stacks (Gemma 4): stack them, as in its 16bit checkpoint.
@@ -7590,6 +7601,7 @@ def merge_and_overwrite_lora(
             fp8_shard_files = final_safetensors_list,
             fp8_fp4_experts = _merge_fp4_experts,
             fp8_drop_kv_scales = _drop_kv_scales,
+            base_model = _merge_base_model,
         )
         n_saved_modules += merged_count
         safetensor_keys_seen.update(shard_keys)
