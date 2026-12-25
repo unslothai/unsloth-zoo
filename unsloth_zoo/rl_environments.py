@@ -1819,6 +1819,9 @@ _UVICORN_BIND_FAILED = ("address already in use", "error while attempting to bin
 # Trials to wait for the uvicorn bound announcement on an already-open port before falling back; only a reworded startup
 # log reaches this, and failing a legitimate launch to close a race is worse.
 _UVICORN_BOUND_GRACE_TRIALS = 300
+# Seconds for the first and second /health request: a server on a busy machine is slow, not gone. A second request also
+# lets execute_with_time_limit stop the call, since requests reports its first alarm as a read timeout.
+_OPENENV_HEALTH_TIMEOUTS = (1, 5)
 
 
 def _watch_openenv_child_output(child):
@@ -1961,18 +1964,25 @@ def launch_openenv(
                     try: process.close()
                     except: pass
                 return None
-            try:
-                request = requests.get(f"{localhost}/health", timeout = 0.1).content
+            for timeout in _OPENENV_HEALTH_TIMEOUTS:
+                try:
+                    request = requests.get(f"{localhost}/health", timeout = timeout).content
+                except Exception:
+                    continue
                 if b"healthy" not in request and hasattr(process, "close"):
                     try: process.close()
                     except: pass
-                    process = None
-                else:
-                    return process
-            except:
-                process = None
-        return process
-    openenv_process = check_openenv_works(openenv_process)
+                    return None
+                return process
+        return None
+
+    if openenv_process is not None:
+        with _OPENENV_CHILDREN_LOCK:
+            old_child, owner_pid = _OPENENV_CHILDREN.get((client_host, port), (None, None))
+        openenv_process = check_openenv_works(openenv_process)
+        # Giving up on our server without stopping it leaks it. A forked worker leaves its parent's alone.
+        if openenv_process is None and owner_pid == os.getpid():
+            _discard_openenv_child(client_host, port, old_child)
 
     trials = 0
     while openenv_process is None:
@@ -1996,9 +2006,10 @@ def launch_openenv(
             openenv_child = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", server, "--host", host, "--port", str(port)],
                 env = environment,
-                stdout = subprocess.PIPE,
+                stdout = subprocess.DEVNULL, # Nobody reads it: the access log would fill a pipe and hang the server
                 stderr = subprocess.PIPE,
                 text = True,
+                errors = "replace", # One undecodable byte would end the stderr reader
                 cwd = working_directory,
             )
         except BaseException:
