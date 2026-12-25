@@ -224,23 +224,22 @@ _CACHEABLE_GRAPH_FUNCTIONS = ("unsloth.import_fixes._sdpa_math_only", "unsloth.i
 
 
 def allow_sdpa_guards_in_aot_cache():
-    """torch caches no graph that holds a function it does not know, so every start traced layers with a guarded SDPA
-    call again (Gemma 4's 512 wide heads on Radeon: 19 of 51 s). Declare our guards cacheable. What they do depends on
-    their code, the card, torch and the environment: torch keys the card and itself, the value set here keys the code and
-    our SDPA switches. An entry the user set wins; UNSLOTH_CACHE_SDPA_GUARDS=0 turns it off."""
+    """torch caches no graph that holds a function it does not know. Declare our SDPA guards cacheable: torch keys the
+    card and itself, the value set here keys the guards' code and our SDPA switches. An entry the user set wins."""
     if os.environ.get("UNSLOTH_CACHE_SDPA_GUARDS", "1").strip() == "0":
+        return False
+    import sys
+    fixes = sys.modules.get("unsloth.import_fixes")  # finding its spec would import all of unsloth
+    if fixes is None:
         return False
     try:
         import hashlib
-        import importlib.util
-        import sys
 
         import torch._inductor.config as inductor_config
         from unsloth_zoo.torch_config import set_torch_config
 
         marked = dict(inductor_config.unsafe_marked_cacheable_functions)
-        path = importlib.util.find_spec("unsloth.import_fixes").origin
-        with open(path, "rb") as file:
+        with open(fixes.__file__, "rb") as file:
             digest = hashlib.sha256(file.read())
         switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("UNSLOTH_") and "SDPA" in k)
         digest.update(repr((sys.platform, switches)).encode())
@@ -248,7 +247,7 @@ def allow_sdpa_guards_in_aot_cache():
             marked.setdefault(name, digest.hexdigest())
         set_torch_config(inductor_config, "unsafe_marked_cacheable_functions", marked)
     except Exception:
-        return False  # torch < 2.7, or unsloth_zoo without unsloth
+        return False  # torch < 2.7
     return True
 pass
 

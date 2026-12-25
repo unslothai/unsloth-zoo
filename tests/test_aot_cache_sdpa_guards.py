@@ -26,18 +26,26 @@ _CHILD = textwrap.dedent("""
     import torch
     from unsloth_zoo.patching_utils import patch_torch_compile
     patch_torch_compile(debug = False, O3 = False, ignore_errors = True)
-    from torch._dynamo.utils import counters
+    assert not [name for name in sys.modules if name.split(".")[0] == "unsloth"]
     import unsloth.import_fixes as fixes
+    patch_torch_compile(debug = False, O3 = False, ignore_errors = True)
+    from torch._dynamo.utils import counters
     assert fixes.__file__.startswith(sys.argv[1])
     # Without a GPU unsloth_zoo replaces triton with a stand-in that calls itself 3.0.0, and torch caches nothing below 3.2.
     if "stub" in str(getattr(sys.modules.get("triton"), "__file__", "")):
         sys.modules["triton"].__version__ = "3.2.0"
     torch._dynamo.allow_in_graph(fixes._sdpa_math_only)
-    layer = torch.compile(lambda q: fixes._sdpa_math_only("sdpa_0", q, q * 2, q + 1).cos().sum())
-    q = torch.linspace(-1, 1, 64).reshape(1, 2, 4, 8).requires_grad_()
-    layer(q).backward()
-    r = q.detach().clone().requires_grad_()
-    fixes._sdpa_math_only("sdpa_0", r, r * 2, r + 1).cos().sum().backward()
+    def layer(op):
+        return lambda q: op(fixes._sdpa_math_only("sdpa_0", q, q * 2, q + 1))
+    def run(layers):
+        q = torch.linspace(-1, 1, 64).reshape(1, 2, 4, 8).requires_grad_()
+        x = q
+        for each in layers:
+            x = each(x)
+        x.sum().backward()
+        return q
+    layers = [layer(op) for op in (torch.cos, torch.sin, torch.tanh)]
+    q, r = run([torch.compile(x) for x in layers]), run(layers)
     print("RESULT " + json.dumps({"ok": bool(torch.allclose(q.grad, r.grad, atol = 1e-5)), **counters["aot_autograd"]}))
 """)
 _GUARD = """
@@ -69,10 +77,10 @@ def _start(tmp_path, scale = 1.0, **env):
 
 
 def test_second_start_loads_and_a_changed_guard_does_not(tmp_path):
-    assert _start(tmp_path).get("miss") == 1
-    assert _start(tmp_path) == {"hit": 1}
-    assert _start(tmp_path, scale = 3.0).get("miss") == 1
-    assert _start(tmp_path, scale = 3.0, UNSLOTH_ALLOW_ROCM_WIDE_HEAD_FUSED_SDPA = "1").get("miss") == 1
+    assert _start(tmp_path).get("miss") == 3
+    assert _start(tmp_path) == {"hit": 3}  # every layer of the chain
+    assert _start(tmp_path, scale = 3.0).get("miss") == 3
+    assert _start(tmp_path, scale = 3.0, UNSLOTH_ALLOW_ROCM_WIDE_HEAD_FUSED_SDPA = "1").get("miss") == 3
 
 
 def test_switch_leaves_torch_as_it_is(tmp_path):
