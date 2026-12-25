@@ -30,6 +30,7 @@ def test_env_overrides_cutoff(monkeypatch):
 @pytest.mark.parametrize("name, fmt, rows", [
     ("NVIDIA GeForce RTX 4090", "nvfp4", 192), ("NVIDIA GeForce RTX 4090", "mxfp8", 64), ("NVIDIA GeForce RTX 4090", None, 64),
     ("NVIDIA GeForce RTX 4090 D", "nvfp4", 64), ("NVIDIA GeForce RTX 4090 Laptop GPU", "nvfp4", 64), ("NVIDIA L4", "nvfp4", 64),
+    ("NVIDIA GeForce RTX 3090", "nvfp4", 160), ("NVIDIA GeForce RTX 3090", "mxfp8", 64), ("NVIDIA GeForce RTX 3090 Ti", "nvfp4", 64),
 ])
 def test_measured_card_has_its_own_nvfp4_cutoff(monkeypatch, name, fmt, rows):
     monkeypatch.delenv("UNSLOTH_PACKED_EXPERTS_FUSED_MAX_ROWS", raising = False)
