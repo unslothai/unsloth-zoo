@@ -73,15 +73,20 @@ def test_an_estimate_too_low_is_corrected_by_the_first_peak(machine):
 
 
 def test_a_batch_short_enough_to_store_its_scores_needs_more_than_a_longer_one(machine):
-    long, short = (2, 2048, 0), (2, 2046, 0)
-    planner, fresh = (keep.KeepLayers(28, "auto", 6e9, 16, SIZES) for _ in range(2))
-    planner._estimate(long)
-    fresh._estimate(short)
-    assert planner._layer_at(planner.layer, long, short) >= fresh.layer > planner.layer
-    assert planner.choose(short, 40) <= fresh.choose(short, 40)
+    long, short = (2, 2048, 0), (2, 2047, 0)
+    planner = keep.KeepLayers(28, "auto", 60e9, 16)
+    planner.layer = 4e8
+    assert planner._layer_at(planner.layer, long, short) > planner.layer + 4 * 16 * 2 * 2046 ** 2
     planner = keep.KeepLayers(28, "auto", 60e9)
     kept, over = _run(machine, planner, [long] * 5 + [short] * 40, 6e4)
     assert set(kept[5:]) == {0} and over <= 0
+
+
+def test_the_first_estimate_of_long_rows_counts_scores_and_the_measurement_raises_it(machine):
+    first = [keep.KeepLayers(28, "auto", 12e9, 16, SIZES).choose((2, width, 0), 40) for width in (2046, 2047, 2048, 4096)]
+    assert first == sorted(first, reverse=True) and first[0] > first[-1]
+    kept, over = _run(machine, keep.KeepLayers(28, "auto", 12e9, 16, SIZES), [(2, 2048, 0)] * 40, 6e4)
+    assert kept[0] < kept[-1] and over <= 0
 
 
 def test_a_measured_bound_too_low_is_raised(machine):

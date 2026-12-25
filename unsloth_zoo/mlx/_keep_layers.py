@@ -28,7 +28,7 @@ _MIN_STEPS = 12
 _MAX_CHANGES = 3
 _HEAD_BYTES = 1.25e9  # what the head's chunks add; 0.5 to 1.1 GB measured
 _DENSE_MODEL_TYPES = frozenset(("llama", "mistral", "qwen2", "qwen3", "gemma2", "gemma3_text", "phi3", "granite", "smollm3"))
-_FUSED_WIDTH = 2047  # attention stores its scores below this many queries only
+_FUSED_WIDTH = 2048  # narrower batches always store their attention scores; wider ones may not
 
 
 def keep_layers_setting():
@@ -129,8 +129,7 @@ class KeepLayers:
         hidden, heads, query, key_value, inner = self.sizes
         # Checked against what Llama, Qwen3 and Gemma 3 layers held on an M1.
         per_token = 4 * (4 * hidden + query + 2 * key_value) + 2 * (4 * hidden + 3 * query + 2 * key_value) + inner
-        if shape[1] < _FUSED_WIDTH:
-            per_token += 4 * heads * shape[1]
+        per_token += 4 * heads * shape[1]
         tokens = shape[0] * shape[1]
         self.layer = tokens * per_token
         self.rest = _HEAD_BYTES + self.trained + self.layer + 2 * tokens * hidden * self.num_layers
