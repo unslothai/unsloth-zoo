@@ -52,6 +52,7 @@ def test_pageable_fallback_frees_block_last_used_by_async_copy(gc_module, monkey
     torch._C._host_emptyCache()
     base = torch.cuda.host_memory_stats()["allocated_bytes.current"]
     monkeypatch.setattr(gc_module, "_block_fits_host_ram", lambda block: False)
+    monkeypatch.setattr(gc_module, "_recent_reading_has_room", lambda block: False, raising = False)
     n = 4 << 20
     x = gc_module._mark_host_buffer(torch.empty(n, dtype = torch.float16, pin_memory = True))
     gc_module.GC_PINNED_BYTES = gc_module._pinned_block_bytes(gc_module._storage_bytes(x))

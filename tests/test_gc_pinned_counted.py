@@ -83,6 +83,7 @@ def gc_module(monkeypatch):
     monkeypatch.setattr(gc_module, "_PINNED_LIVE", {}, raising = False)
     monkeypatch.setattr(gc_module, "_PINNED_RELEASED", 0, raising = False)
     monkeypatch.setattr(gc_module, "_HOST_HELD_BASELINE", None, raising = False)
+    monkeypatch.setattr(gc_module, "_RAM_READING", [None, 0, 0], raising = False)
     monkeypatch.setattr(gc_module, "DEVICE_TYPE", "cuda", raising = False)
     monkeypatch.delenv("UNSLOTH_GC_PINNED_MAX_GB", raising = False)
     # A host's own pinned knob would seed the policy these tests set through `allocator`.
@@ -183,6 +184,7 @@ def test_released_pending_block_is_flushed_in_per_block_mode(monkeypatch, gc_mod
     gc_module.GC_PINNED_CAP = gc_module._PIN_PER_BLOCK
     # Host RAM fits the block only once the pending 3 MiB block is returned to the OS.
     monkeypatch.setattr(gc_module, "_block_fits_host_ram", lambda block: fake.held() + block <= 4 * MIB)
+    monkeypatch.setattr(gc_module, "_recent_reading_has_room", lambda block: False)   # RAM is tight: ask per block
     a = pin(gc_module, fake, 3 * MIB)
     unpin(gc_module, fake, 3 * MIB, a, copy_event = True)
     assert pin(gc_module, fake, 3 * MIB) is not None and fake.held() == pytest.approx(3 * MIB, abs = 64)
@@ -290,3 +292,57 @@ def test_settings_replaced_before_the_first_read_still_see_the_environment(monke
         monkeypatch.delenv(var, raising = False)
     for var, value in env.items(): monkeypatch.setenv(var, value)
     assert gc_module._host_alloc_policy() == (MIB, float("inf"))
+
+
+GIB = 1 << 30
+
+
+@pytest.fixture
+def ram(monkeypatch, gc_module):
+    """Host RAM of 64 GiB behind a counter, and a clock the test moves."""
+    from unsloth_zoo import memory_budget
+    state = {"available": 40 * GIB, "reads": 0, "now": 100.0}
+
+    def read():
+        state["reads"] += 1
+        return 64 * GIB, state["available"]
+    monkeypatch.setattr(memory_budget, "host_memory_bytes", read)
+    monkeypatch.setattr(gc_module.time, "monotonic", lambda: state["now"])
+    return state
+
+
+def test_one_ram_reading_serves_the_layers_of_a_step(monkeypatch, gc_module, allocator, ram):
+    fake = allocator("pinned_max_round_threshold_mb:1")
+    gc_module.GC_PINNED_CAP = gc_module._PIN_PER_BLOCK
+    assert all(pin(gc_module, fake, 3 * MIB) for _ in range(40))
+    assert ram["reads"] == 1
+    ram["now"] += 2 * gc_module._RAM_READING_SECONDS
+    assert pin(gc_module, fake, 3 * MIB) and ram["reads"] == 2
+
+
+def test_blocks_granted_since_the_reading_count_and_tight_ram_is_read_again(gc_module, ram):
+    # Tight below 20% of 64 GiB = 12.8 GiB.
+    assert gc_module._recent_reading_has_room(20 * GIB)
+    assert not gc_module._recent_reading_has_room(10 * GIB)
+    assert gc_module._recent_reading_has_room(7 * GIB) and ram["reads"] == 1
+    ram["now"] += 2 * gc_module._RAM_READING_SECONDS
+    ram["available"] = 12 * GIB
+    assert not gc_module._recent_reading_has_room(MIB) and ram["reads"] == 2
+
+
+def test_a_large_block_granted_by_a_fresh_reading_counts_too(monkeypatch, gc_module, allocator, ram):
+    # 40 GiB free, blocks of 30 GiB then 5 GiB: the last ones would leave under 1 GiB.
+    allocator("pinned_max_round_threshold_mb:1")
+    gc_module.GC_PINNED_CAP = gc_module._PIN_PER_BLOCK
+    monkeypatch.setattr(gc_module, "_empty_host_cache", lambda: False)
+    granted = []
+    for size in (30 * GIB, 5 * GIB, 5 * GIB, 5 * GIB):
+        granted.append(gc_module._reserve_pinned(size))
+        if granted[-1]: ram["available"] -= size
+    assert granted == [True, True, False, False] and ram["available"] == 5 * GIB
+
+
+def test_an_unreadable_host_takes_the_old_path(monkeypatch, gc_module, ram):
+    from unsloth_zoo import memory_budget
+    monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: 1 / 0)
+    assert not gc_module._recent_reading_has_room(MIB)

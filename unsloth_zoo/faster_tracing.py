@@ -144,11 +144,91 @@ def plain_stack_texts():
     return True
 
 
+def _nonlocals_only(func):
+    import inspect
+    import types
+
+    if inspect.ismethod(func):
+        func = func.__func__
+    if not inspect.isfunction(func):
+        raise TypeError(f"{func!r} is not a Python function")
+    names = func.__code__.co_freevars
+    return types.SimpleNamespace(
+        nonlocals = {name: cell.cell_contents for name, cell in zip(names, func.__closure__ or ())})
+
+
+def _generated_block(lines, func):
+    """inspect.getblock without tokenizing. None where "it ends at the first unindented line" might not hold."""
+    import dis
+
+    start = 0
+    while start < len(lines) and lines[start][0] in "@) ":
+        start += 1
+    if start == len(lines) or not lines[start].startswith("def ") or not lines[start].rstrip().endswith(":"):
+        return None
+    last = start
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if not line.strip():
+            continue
+        if line[0] not in " \t":
+            if not (line[0].isalpha() or line[0] in "_@"):
+                return None
+            break
+        if '"""' in line or "'''" in line or line.rstrip().endswith("\\"):
+            return None
+        last = index
+    if last == start or lines[last].lstrip().startswith("#"):
+        return None
+    # Code past the block: the unindented line was inside a bracket.
+    if max(line for _, line in dis.findlinestarts(func.__code__) if line) > func.__code__.co_firstlineno + last:
+        return None
+    return lines[: last + 1]
+
+
+def _source_lines(func):
+    import inspect
+
+    if inspect.isfunction(func) and func.__name__.startswith("triton_") and not hasattr(func, "__wrapped__"):
+        lines, start = inspect.findsource(func)
+        block = _generated_block(lines[start:], func)
+        if block is not None:
+            return block, start + 1
+    return inspect.getsourcelines(func)
+
+
+def plain_kernel_inspection():
+    """Skip the tokenizing and disassembling Triton does per kernel: same answers, so the same cache keys."""
+    import inspect
+    import re
+    import types
+
+    if "triton" not in sys.modules:
+        return False
+    import triton.runtime.jit as jit
+
+    if getattr(jit.inspect, _FLAG, False):
+        return True
+    if jit.inspect is not inspect or not getattr(jit, "__file__", "").endswith("jit.py"):
+        return False
+    source = inspect.getsource(jit)
+    module = types.ModuleType("inspect", inspect.__doc__)
+    module.__dict__.update(inspect.__dict__)
+    module.getsourcelines = _source_lines
+    module.getsource = lambda func: "".join(_source_lines(func)[0])   # Triton 3.2 and 3.3
+    uses = source.count("getclosurevars")
+    if uses and uses == len(re.findall(r"inspect\.getclosurevars\([\w.]+\)\.nonlocals\b", source)):
+        module.getclosurevars = _nonlocals_only
+    setattr(module, _FLAG, True)
+    jit.inspect = module
+    return True
+
+
 def patch_faster_tracing():
     """Idempotent; a step that this torch does not offer is left out."""
     if not _enabled():
         return False
-    for step in (raise_sympy_cache, fewer_collections_while_compiling, plain_stack_texts):
+    for step in (raise_sympy_cache, fewer_collections_while_compiling, plain_stack_texts, plain_kernel_inspection):
         try:
             step()
         except Exception as error:

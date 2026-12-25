@@ -190,6 +190,7 @@ _GUARDED = (
     "unsloth_zoo/temporary_patches/moe_grouped_fp16.py",
     "unsloth_zoo/temporary_patches/moe_nf4_grouped.py",
     "unsloth_zoo/temporary_patches/moe_routed.py",
+    "unsloth_zoo/temporary_patches/moe_routed_lora.py",
     "unsloth_zoo/temporary_patches/moe_router_triton.py",
     "unsloth_zoo/temporary_patches/moe_routing_triton.py",
     "unsloth_zoo/temporary_patches/moe_triton_kernels.py",
