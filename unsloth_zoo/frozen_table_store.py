@@ -766,7 +766,7 @@ def make_fp4_block_decode(block_size: int = 32, weight_plane: str = "weight", sc
     """MXFP4 rows (two e2m1 values per byte, the low four bits first) times per-block e8m0 scales, float32 result."""
     values = torch.tensor(_E2M1_VALUES + tuple(-v for v in _E2M1_VALUES), dtype=torch.float32)
     byte = torch.arange(256)
-    pairs = torch.stack([values[byte & 15], values[byte >> 4]], -1)  # both values of a byte in one lookup
+    pairs = torch.stack([values[byte & 15], values[byte >> 4]], -1)
     on = {}
 
     def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
@@ -775,9 +775,8 @@ def make_fp4_block_decode(block_size: int = 32, weight_plane: str = "weight", sc
         if table is None:
             table = on[codes.device] = pairs.to(codes.device)
         out = table[codes.view(torch.uint8).long()].flatten(-2)
-        # ldexp keeps the exact power of two of e8m0: byte - 127
-        exponents = planes[scale_plane].view(torch.uint8).to(torch.int32) - 127
-        out = torch.ldexp(out.unflatten(-1, (-1, block_size)), exponents.unsqueeze(-1)).flatten(-2)
+        scales = _e8m0_scale(planes[scale_plane].view(torch.uint8))
+        out = (out.unflatten(-1, (-1, block_size)) * scales.unsqueeze(-1)).flatten(-2)
         return out if dtype is None or dtype == out.dtype else out.to(dtype)
 
     decode.block_size = block_size

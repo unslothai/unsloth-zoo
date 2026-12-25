@@ -3583,6 +3583,8 @@ def _fp4_packed_scale_key(key, dtype_of, has_key):
     if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) not in _FP4_PACKED_HEADER_DTYPES:
         return None
     base = key[: -len(".weight")]
+    if dtype_of(key + "_scale_inv") == _FP4_SCALE_HEADER_DTYPE:  # a V4.1 n-gram table saved with its model
+        return key + "_scale_inv"
     if not _dot_scale_is_companion(base, has_key):
         return None
     scale_key = base + ".scale"
@@ -4196,7 +4198,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                 return _nvfp4_dequantize(file.get_tensor(key), scale, _companion(base + ".weight_global_scale")), True
             if key in nvfp4_scales_of:
                 scale, scale_2 = (file.get_tensor(k) if k in header_metadata else _load_cross_shard_scale(k) for k in nvfp4_scales_of[key])
-                return _nvfp4_dequantize(file.get_tensor(key), scale, 1 / scale_2.to(torch.float32)), True
+                return _nvfp4_dequantize(file.get_tensor(key), scale, torch.ones(())) * scale_2.to(torch.float32).reshape(()), True
             if key in fp4_scale_of:
                 scale_key = fp4_scale_of[key]
                 scale = file.get_tensor(scale_key) if scale_key in header_metadata else _load_cross_shard_scale(scale_key)
