@@ -66,12 +66,9 @@ def test_mixed_dtypes_keep_the_stock_bits(dtype, adapter):
         assert got.dtype == expected.dtype and mx.array_equal(got, expected).item(), x.dtype
 
 
-@pytest.mark.parametrize("quantized", [False, True])
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_every_projection_of_a_model_takes_the_fused_add(dtype, quantized, monkeypatch):
+def _lora_model(dtype, quantized):
     from mlx_lm.models import llama
     from mlx_lm.tuner.utils import linear_to_lora_layers
-    from unsloth_zoo.mlx.generate import generation_mode
     model = llama.Model(llama.ModelArgs(
         model_type = "llama", hidden_size = 64, num_hidden_layers = 3, intermediate_size = 128, num_attention_heads = 4,
         rms_norm_eps = 1e-5, vocab_size = 128, tie_word_embeddings = False))
@@ -84,6 +81,14 @@ def test_every_projection_of_a_model_takes_the_fused_add(dtype, quantized, monke
         if type(module) is lora.LoRALinear:
             module.lora_b = mx.random.normal(module.lora_b.shape)
     model.eval()
+    return model, 3 * len(names)
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_every_projection_of_a_model_takes_the_fused_add(dtype, quantized, monkeypatch):
+    from unsloth_zoo.mlx.generate import generation_mode
+    model, projections = _lora_model(dtype, quantized)
     tokens, fused, add = mx.array([[1, 2, 3]]), [], utils._add_lora()
     expected = model(tokens)
     mx.eval(expected)
@@ -91,7 +96,7 @@ def test_every_projection_of_a_model_takes_the_fused_add(dtype, quantized, monke
     with generation_mode(model):
         got = model(tokens)
         mx.eval(got)
-    assert len(fused) == 3 * len(names) and mx.array_equal(got, expected).item()
+    assert len(fused) == projections and mx.array_equal(got, expected).item()
 
 
 def test_a_shared_input_is_cast_once(monkeypatch):
@@ -181,6 +186,23 @@ def test_one_token_steps_take_one_launch_no_less_accurate(dtype, quantized, rank
     assert np.abs(change).mean() > 0.1 * np.abs(exact(base)).mean()  # an adapter that is left out would show
     ours, theirs = np.abs(exact(got) - truth), np.abs(exact(stock) - truth)
     assert ours.mean() <= 1.01 * theirs.mean() and ours.max() <= 1.5 * theirs.max()
+
+
+@metal
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_every_projection_of_a_model_takes_the_launch_on_every_step(dtype, quantized, monkeypatch):
+    from mlx_lm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx.generate import generation_mode
+    model, projections = _lora_model(dtype, quantized)
+    assert utils._lora_launch_works(dtype, 4)
+    seen, cache = _launches(monkeypatch), make_prompt_cache(model)
+    with generation_mode(model, call = ("batch",)):
+        mx.eval(model(mx.array([[1, 2, 3], [4, 5, 6]]), cache = cache))
+        assert not seen
+        for step in range(1, 4):
+            mx.eval(model(mx.array([[step], [step + 7]]), cache = cache))
+            assert len(seen) == step * projections
 
 
 @metal
