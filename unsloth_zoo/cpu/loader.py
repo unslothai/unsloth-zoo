@@ -3165,8 +3165,9 @@ def _load_with_its_weights(auto_class, model_name, **kwargs):
 def _refuse_missing_weights(model, info, model_name):
     quantized = getattr(getattr(model, "config", None), "quantization_config", None)
     method = quantized.get("quant_method") if isinstance(quantized, dict) else getattr(quantized, "quant_method", None)
-    if quantized is not None and getattr(method, "value", method) != "bitsandbytes":
-        return  # packed formats store other tensors than the parameters they fill
+    packed = quantized is not None and getattr(method, "value", method) != "bitsandbytes"
+    if packed and not hasattr(type(model), "_finalize_model_loading"):
+        return  # transformers 4 reports packed tensors by other names than the parameters they fill
     missing = set(info.get("missing_keys") or ())
     parameters = dict(model.named_parameters(remove_duplicate = False)) if missing else {}
     found = {id(parameter) for name, parameter in parameters.items() if name not in missing}
