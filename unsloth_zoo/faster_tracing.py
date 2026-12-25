@@ -205,6 +205,8 @@ def plain_kernel_inspection():
     import re
     import types
 
+    if "triton" not in sys.modules:
+        return False   # this host may refuse to load it; where Unsloth uses it, it is loaded by now
     import triton.runtime.jit as jit
 
     if getattr(jit.inspect, _FLAG, False):
@@ -215,6 +217,7 @@ def plain_kernel_inspection():
     module = types.ModuleType("inspect", inspect.__doc__)
     module.__dict__.update(inspect.__dict__)
     module.getsourcelines = _source_lines
+    module.getsource = lambda func: "".join(_source_lines(func)[0])   # Triton 3.2 and 3.3
     uses = source.count("getclosurevars")
     if uses and uses == len(re.findall(r"inspect\.getclosurevars\([\w.]+\)\.nonlocals\b", source)):
         module.getclosurevars = _nonlocals_only
