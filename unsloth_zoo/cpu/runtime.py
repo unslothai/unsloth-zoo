@@ -1334,7 +1334,8 @@ _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
 
 def _cgroup_memory_headroom():
-    """Min memory.max - memory.current over cgroup v2 and ancestors; None if no finite limit."""
+    """Min memory.max - memory.current over cgroup v2 and ancestors; None if no finite limit. Files read once and not
+    used since (inactive_file, such as the model file) are no use: the kernel drops them before it ends a process."""
     try:
         with open(_PROC_SELF_CGROUP) as f:
             path = next((line.split(":", 2)[2].strip() for line in f if line.startswith("0::")), None)
@@ -1353,7 +1354,12 @@ def _cgroup_memory_headroom():
                 continue
             with open(os.path.join(base, "memory.current")) as f:
                 used = int(f.read())
-            room = max(0, int(limit) - used)
+            try:
+                with open(os.path.join(base, "memory.stat")) as f:
+                    used -= next((int(line.split()[1]) for line in f if line.startswith("inactive_file ")), 0)
+            except OSError:
+                pass
+            room = max(0, int(limit) - max(0, used))
         except (OSError, ValueError):
             continue  # not mounted here (container without a cgroup namespace) or the root, which has no limit
         headroom = room if headroom is None else min(headroom, room)
