@@ -19,6 +19,10 @@
 import pytest
 
 pytest.importorskip("mlx.core")
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("Requires native MLX", allow_module_level = True)
 pytest.importorskip("mlx_vlm")
 mc = pytest.importorskip("unsloth_zoo.mlx.compile")
 
