@@ -2930,36 +2930,30 @@ def _download_with_xet_fallback(
                         "Unsafe partial for '%s' cleared; re-fetching only the affected file(s) "
                         "and keeping every completed one.", label
                     )
-                elif survivors and all(_partial_name_is_process_unique(name) for name in survivors):
-                    # No hub ever resumes these names, so nothing is unsafe: usually another download is writing them
-                    logger.info("Another download of '%s' seems to be running (or was stopped).", label)
-                    if kind != "snapshot":
-                        # One file has no finished ones to lose, and unforced the hub waits out its own 60 s retries
-                        params = {**params, "force_download": True}
-                        forced_clean_redownload = True
-                elif (
-                    kind == "snapshot"
-                    and survivors
-                    and all(name.endswith(INCOMPLETE_SUFFIX) for name in survivors)
-                ):
-                    logger.warning(
-                        "Unsafe partial for '%s' could not be cleared; fetching its file from the start "
-                        "instead of an unsafe resume, and keeping every completed one.", label
-                    )
-                    params = {**params, "_restart_partials": True}
-                    forced_clean_redownload = True
                 else:
-                    logger.warning(
-                        "Unsafe partial for '%s' could not be cleared; forcing a clean "
-                        "HTTP re-download instead of an unsafe resume.", label
+                    restart_files = (
+                        kind == "snapshot"
+                        and bool(survivors)
+                        and all(name.endswith(INCOMPLETE_SUFFIX) for name in survivors)
                     )
-                    params = {**params, "force_download": True}
+                    if survivors and all(_partial_name_is_process_unique(name) for name in survivors):
+                        logger.info("Another download of '%s' seems to be running (or was stopped).", label)
+                    elif restart_files:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; fetching its file from the start "
+                            "instead of an unsafe resume, and keeping every completed one.", label
+                        )
+                    else:
+                        logger.warning(
+                            "Unsafe partial for '%s' could not be cleared; forcing a clean "
+                            "HTTP re-download instead of an unsafe resume.", label
+                        )
+                    # Unique names too: an older hub would append to a shared-name partial that appears meanwhile
+                    params = {**params, "_restart_partials" if restart_files else "force_download": True}
                     forced_clean_redownload = True
         elif disable_xet:
             # Re-check before each HTTP child; the force is released only when no *.incomplete file remains
             present = _incomplete_partial_names(repo_type, repo_id, cache_dir)
-            if present is not None and kind == "snapshot":
-                present = {name for name in present if not _partial_name_is_process_unique(name)}
             if forced_clean_redownload:
                 if present is not None and not present:
                     forced_clean_redownload = False

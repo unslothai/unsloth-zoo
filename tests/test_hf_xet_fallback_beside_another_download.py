@@ -188,7 +188,7 @@ def test_a_hub_that_cannot_be_told_falls_back_to_the_forced_download(monkeypatch
 def test_a_partial_that_appears_between_http_attempts_restarts_only_its_file(monkeypatch, tmp_path):
     from unsloth_zoo_downloads import hf_xet_fallback as xf
 
-    for name, restart in (("ab.0a1b2c3d.incomplete", False), ("ab.incomplete", True)):
+    for name in ("ab.0a1b2c3d.incomplete", "ab.incomplete"):
         calls: list = []
 
         def attempt(repo_id, *, params, **kwargs):
@@ -205,4 +205,28 @@ def test_a_partial_that_appears_between_http_attempts_restarts_only_its_file(mon
             token = None, repo_type = "model", cancel_event = None, stall_timeout = 30.0, interval = 0.05,
             grace_period = 0.1, on_status = None, prepare_for_http_fn = lambda *a: None,
         )
-        assert calls == [(False, False), (False, restart)], name
+        assert calls == [(False, False), (False, True)], name
+
+
+@pytest.mark.parametrize("name", ["ab.0a1b2c3d.incomplete", "ab.incomplete"])
+def test_the_restart_is_released_once_the_partial_is_gone(monkeypatch, tmp_path, name):
+    from unsloth_zoo_downloads import hf_xet_fallback as xf
+
+    calls: list = []
+
+    def attempt(repo_id, *, params, **kwargs):
+        calls.append((bool(params.get("force_download")), bool(params.get("_restart_partials"))))
+        return ("crashed", "died") if len(calls) == 1 else ("ok", "path")
+
+    monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0")
+    monkeypatch.setattr(xf, "_run_download_attempt", attempt)
+    monkeypatch.setattr(xf, "_no_incomplete_blobs_confirmed", lambda *a, **k: False)
+    monkeypatch.setattr(xf, "_clear_unsafe_partials_for_http", lambda *a, **k: {name})
+    monkeypatch.setattr(xf, "_incomplete_partial_names", lambda *a, **k: set())
+    monkeypatch.setattr(xf, "xet_force_disabled", lambda: True)
+    xf._download_with_xet_fallback(
+        repo_id = "fake/r", label = "fake/r", kind = "snapshot", params = {"cache_dir": str(tmp_path)},
+        token = None, repo_type = "model", cancel_event = None, stall_timeout = 30.0, interval = 0.05,
+        grace_period = 0.1, on_status = None, prepare_for_http_fn = lambda *a: None,
+    )
+    assert calls == [(False, True), (False, False)]
