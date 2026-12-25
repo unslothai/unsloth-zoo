@@ -183,14 +183,17 @@ def _shard_bytes(tmp_path, tensors):
     return path
 
 
+@pytest.mark.parametrize("early", [1, 1 << 40])
 @pytest.mark.parametrize("kernel_copy", [
     pytest.param(True, marks = pytest.mark.skipif(not hasattr(os, "copy_file_range"), reason = "os.copy_file_range is Linux only")),
     False,
 ])
-def test_writer_matches_copy_then_overwrite_in_any_write_order(tmp_path, kernel_copy):
+def test_writer_matches_copy_then_overwrite_in_any_write_order(tmp_path, monkeypatch, kernel_copy, early):
     import json
     import mmap
     from unsloth_zoo.saving_utils import _SinglePassShardWriter
+
+    monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", early)
 
     torch.manual_seed(0)
     tensors = {f"t{i}": torch.randn(3 + i, 5, dtype = torch.bfloat16) for i in range(6)}
@@ -218,11 +221,58 @@ def test_writer_matches_copy_then_overwrite_in_any_write_order(tmp_path, kernel_
         writer[8 + n + a: 8 + n + b] = memoryview(value.reshape(-1).view(torch.uint8).numpy())
     with pytest.raises(IndexError):
         writer[8 + n: 8 + n + 1] = memoryview(b"\x00\x00")
+    assert (writer._syncing is not None) == (early == 1)
     writer.commit()
     writer.close()
     assert open(out, "rb").read() == open(expected, "rb").read()
     assert os.stat(out).st_mode & 0o200
     assert sorted(os.listdir(tmp_path)) == ["expected.safetensors", "out.safetensors", "src.safetensors"]
+
+
+@pytest.mark.parametrize("ends", ["commit", "next write"])
+def test_a_failed_early_write_to_disk_is_never_published(tmp_path, monkeypatch, ends):
+    """The kernel tells a failed write to one sync only, so the later sync in `commit` would pass."""
+    from unsloth_zoo.saving_utils import _SinglePassShardWriter
+
+    src = _shard_bytes(tmp_path, {"a": torch.zeros(4), "b": torch.ones(4)})
+    out, name, size = tmp_path / "out.safetensors", "fdatasync" if hasattr(os, "fdatasync") else "fsync", os.path.getsize(src)
+    out.write_bytes(b"previous")
+    real, told = getattr(os, name), []
+
+    def full_disk(fd):
+        if told: return real(fd)
+        told.append(fd)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, name, full_disk)
+    monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", 1)
+    writer = _SinglePassShardWriter(src, str(out))
+    writer[size - 32: size - 16] = b"1" * 16
+    writer._disk.submit(int).result()
+    if ends == "next write":
+        with pytest.raises(OSError, match = "No space"):
+            writer[size - 16: size] = b"2" * 16
+    with pytest.raises(OSError, match = "No space"):
+        writer.commit()
+    writer.close()
+    assert told and out.read_bytes() == b"previous"
+    assert sorted(os.listdir(tmp_path)) == ["out.safetensors", "src.safetensors"]
+
+
+def test_close_waits_for_the_sync_that_still_runs(tmp_path, monkeypatch):
+    import threading
+    from unsloth_zoo.saving_utils import _SinglePassShardWriter
+
+    src = _shard_bytes(tmp_path, {"a": torch.zeros(4)})
+    name, size, go, state = "fdatasync" if hasattr(os, "fdatasync") else "fsync", os.path.getsize(src), threading.Event(), []
+    monkeypatch.setattr(os, name, lambda fd: (go.wait(10), state.append(writer._out.closed)))
+    monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", 1)
+    writer = _SinglePassShardWriter(src, str(tmp_path / "out.safetensors"))
+    writer[size - 16: size] = b"1" * 16
+    threading.Timer(0.2, go.set).start()
+    writer.close()
+    assert state == [False]
+    assert os.listdir(tmp_path) == ["src.safetensors"]
 
 
 def test_writer_close_without_commit_leaves_destination(tmp_path):

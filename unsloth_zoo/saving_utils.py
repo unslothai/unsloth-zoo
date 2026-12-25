@@ -11158,14 +11158,20 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
 
 class _SinglePassShardWriter:
     """Takes the merge loop's `mm[a:b] = bytes` writes and streams the source shard around them, so the
-    output equals copy-then-overwrite but is written once. A write behind the cursor is still correct."""
+    output equals copy-then-overwrite but is written once. A write behind the cursor is still correct.
+
+    The disk starts on what is there while the next weights are merged: left to the kernel, most of a shard waits in RAM
+    for the sync in `commit`, which then holds up the merge."""
     _CHUNK = 64 * 1024 * 1024
+    _EARLY = 256 * 1024 * 1024
 
     def __init__(self, source_path, destination):
         self.source_path = str(source_path)
         self.destination = destination
         self._out = None
         self._staging = None
+        self._disk = self._syncing = None
+        self._synced = 0
         self._src = open(self.source_path, "rb")
         try:
             self.size = os.fstat(self._src.fileno()).st_size
@@ -11207,6 +11213,20 @@ class _SinglePassShardWriter:
                 remaining -= len(chunk)
         self._cursor = end
 
+    def _sync_early(self):
+        if self._cursor - self._synced < self._EARLY: return
+        if self._syncing is not None:
+            if not self._syncing.done(): return
+            self._syncing.result()  # the kernel reports a failed write once: here, not to the sync in `commit`
+        self._synced = self._cursor
+        if self._disk is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._disk = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "unsloth-shard-sync")
+        try:
+            self._syncing = self._disk.submit(getattr(os, "fdatasync", os.fsync), self._out.fileno())
+        except RuntimeError:
+            self._syncing = None  # no thread to be had: `commit` syncs all of it
+
     def __setitem__(self, index, data):
         if not isinstance(index, slice) or index.step not in (None, 1):
             raise TypeError("Unsloth: a shard write takes a contiguous slice")
@@ -11218,10 +11238,11 @@ class _SinglePassShardWriter:
             self._copy_to(start)
             self._out.seek(start)
             self._out.write(data)
+            self._cursor = max(self._cursor, stop)
+            self._sync_early()
         except Exception as e:
             self._failed = e
             raise
-        self._cursor = max(self._cursor, stop)
         self._written.add((start, stop))
 
     def read_back(self, start, stop):
@@ -11238,6 +11259,7 @@ class _SinglePassShardWriter:
         if self._failed is not None: raise self._failed
         self._copy_to(self.size)
         self._out.flush()
+        if self._syncing is not None: self._syncing.result()
         os.fsync(self._out.fileno())
         self._out.close()
         self._src.close()
@@ -11253,6 +11275,7 @@ class _SinglePassShardWriter:
         self._staging = None
 
     def close(self):
+        if self._disk is not None: self._disk.shutdown()  # its sync must not meet a closed file
         for handle in (self._out, self._src):
             if handle is not None:
                 try: handle.close()
