@@ -31,7 +31,7 @@ __all__ = ["kept_training_weights", "ENGAGED"]
 
 ENGAGED = [0]
 
-_RESERVE = 2 << 30
+_RESERVE = 3 << 30  # an 8 GB laptop keeps few weights or none
 _WATCHED_FORWARDS = 2  # of one layer: a second forward of the same step (checkpoint recompute, rejected answers) counts
 
 

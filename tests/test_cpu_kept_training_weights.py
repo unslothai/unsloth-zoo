@@ -2,7 +2,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 """Training on a frozen 4-bit / packed GGUF base on a CPU: from the third step on, each unpacked weight is kept while
-train() runs and RAM is free (with the rollout packs at most 35% of it, and 2 GB stay free at a step's peak). The losses
+train() runs and RAM is free (with the rollout packs at most 35% of it, and 3 GB stay free at a step's peak). The losses
 and gradients are the same bits as without, and leaving frees the weights."""
 
 import gc
@@ -103,7 +103,7 @@ def test_nothing_is_kept(monkeypatch, why):
 
 @pytest.mark.parametrize("limit", ["share", "peak"])
 def test_as_many_layers_as_fit(monkeypatch, limit):
-    """Half of the weights: 35% of the free RAM are that much, or the free RAM fell that close to 2 GB in the first steps."""
+    """Half of the weights: 35% of the free RAM are that much, or the free RAM fell that close to 3 GB in the first steps."""
     model, adapters = _lora("gguf")
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
     if limit == "share":
