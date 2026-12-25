@@ -1165,6 +1165,9 @@ def _resolve_mlx_grad_clipping(args):
     return 0.0, 0.0, 1.0, "leaf_norm"
 
 
+_CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image steps took 4% longer on an M1
+
+
 class _Float16LossScaler:
     """Dynamic float16 loss scale, as torch.amp.GradScaler; the state is mx arrays so a compiled step carries it."""
 
@@ -1606,7 +1609,7 @@ class MLXTrainingConfig:
     dataset_order: str = "default"  # "default", "sequential", or "torch_randperm"
     preserve_dataset_order: bool = False  # Match Unsloth CUDA SequentialSampler order
     memory_limit_gb: float | None = None  # None = auto Metal guard (~85% of recommended working set); <= 0 disables
-    cache_limit_gb: float | None = None  # Optional MLX Metal cache cap in GB; <= 0 disables override
+    cache_limit_gb: float | None = None  # Freed Metal buffers to keep; None = what a step needs, at least 20% of RAM; <= 0 = MLX's own
     wired_limit_gb: float | None = None  # None = min(recommended working set, memory limit); <= 0 disables
     disable_memory_limits: bool = False
     cast_norm_output_to_input_dtype: bool = True  # fp32 norm storage/math, bf16/fp16 downstream activations
@@ -4902,6 +4905,7 @@ class MLXTrainer:
           - args.wired_limit_gb  <= 0        ─► skip wired_limit only
           - args.cache_limit_gb  <= 0        ─► skip cache_limit only
         """
+        self._cache_floor = None
         if not mx.metal.is_available():
             return {}
 
@@ -4938,6 +4942,8 @@ class MLXTrainer:
             prev = mx.set_cache_limit(int(cache_limit_gb * 1e9))
             self._prior_metal_limits["cache"] = prev
             configured["cache_limit_gb"] = float(cache_limit_gb)
+        elif cache_limit_gb is None:
+            self._cache_floor = int(_CACHE_SHARE * (info.get("memory_size") or 0))
 
         wired_limit_gb = getattr(args, "wired_limit_gb", None)
         if wired_limit_gb is None:
@@ -4959,6 +4965,19 @@ class MLXTrainer:
 
         configured["recommended_working_set_gb"] = float(recommended_gb)
         return configured
+
+    def _limit_buffer_cache(self):
+        """Keep no more freed buffers than one step uses. MLX keeps up to its memory limit, which batches of many
+        lengths fill within a few steps, and macOS then compresses memory the run or other apps still need."""
+        if not getattr(self, "_cache_floor", None):
+            return
+        limit = max(self._cache_floor, mx.get_peak_memory() - mx.get_active_memory())
+        if limit > self._cache_limit:
+            before = mx.set_cache_limit(limit)
+            prior = self._prior_metal_limits.setdefault("cache", before)
+            if prior < limit:  # a lower limit someone set stays
+                mx.set_cache_limit(prior)
+            self._cache_limit = limit
 
     def _restore_memory_limits(self):
         prior = getattr(self, "_prior_metal_limits", None)
@@ -5242,6 +5261,7 @@ class MLXTrainer:
         # _distributed_should_stop(). Local assignment only, no DDP collective.
         if self._stop_request_generation() < getattr(self, "_run_generation", 0):
             self.stop_requested = False
+        self._cache_limit = 0
         # Then release the previous run's iterator/prefetch producer. Ordered
         # after the stop clear because that clear is a local assignment that
         # cannot fail, while this can block or propagate an interrupt; running it
@@ -8901,6 +8921,7 @@ class MLXTrainer:
                     _layer_prefix,
                 )
             mx.eval(*eval_targets)
+            self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)
             global_toks = self._distributed_all_sum(supervised_toks, stream=mx.cpu)

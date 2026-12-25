@@ -18,6 +18,7 @@
 the system reserve stays free or swappable. CPU only: cudaHostRegister is faked."""
 
 import importlib.util
+import mmap
 import os
 import sys
 import types
@@ -73,7 +74,8 @@ class _Swap:
 
 def test_resident_bytes_counts_only_pages_in_ram():
     n = 64 << 20
-    buf = torch.empty(n, dtype = torch.uint8)
+    # Fresh OS pages: glibc keeps large freed blocks in its heap, so torch.empty can return pages already written.
+    buf = torch.frombuffer(mmap.mmap(-1, n), dtype = torch.uint8)
     buf[:n // 2].fill_(1)
     held = _mod._resident_bytes(buf, n)
     assert n // 2 <= held <= n // 2 + (4 << 20)
