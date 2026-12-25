@@ -5,6 +5,9 @@ import pytest
 
 mx = pytest.importorskip("mlx.core", reason="MLX is not installed.")
 import mlx.nn as nn
+from mlx_simulation import mlx_is_simulated
+
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "needs real mlx, not the simulation shim")
 
 try:
     _HAS_METAL = mx.metal.is_available() and mx.default_device() == mx.gpu
