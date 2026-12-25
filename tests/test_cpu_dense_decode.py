@@ -190,7 +190,7 @@ def test_an_error_inside_generate_restores_the_modules():
 
 
 def test_switching_the_stored_dtype_unpacks_no_packed_layer():
-    """get_peft_model, for_inference and for_training run it over every module: 8 to 35 s for a GGUF of 1.7B to 4B."""
+    """get_peft_model, for_inference and for_training run it over every module."""
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.cpu.ops import Bf16StoredLinear, set_bf16_stored_dtype
     model = _model("gguf")
