@@ -5081,6 +5081,32 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         drafter.tree_budget = _tree_budgets(TreeBudget, prior_work, chain_work = chain_work, trained_rows = trained + 1)
 
 
+def _warm_draft_context(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int) -> None:
+    base = hidden[0, -1:]
+    for rows in (9, 17, 25, 32):
+        if drafter.context_rows is not None and rows > drafter.context_rows:
+            continue
+        scratch, _ = drafter.start(prompt, hidden[:, :1], pending)
+        if scratch is None:
+            return
+        context = mx.broadcast_to(base, (rows, base.shape[-1]))
+        for _ in range(2):
+            scratch.features = [context]
+            mx.eval(drafter._block(scratch, 1))
+
+
+def _warm_linear_verify(engine: SpeculativeEngine, pending: int) -> None:
+    widths = (2, 8, *((9,) if engine._one_pass(1, 9) else ()))
+    tokens = mx.full((1, max(widths)), pending, mx.int32)
+    with mx.stream(engine._stream):
+        for width in widths:
+            logits, hidden, txn = engine._verify(tokens[:, :width])
+            try:
+                mx.eval(logits, *(() if hidden is None else (hidden,)))
+            finally:
+                txn.abort()
+
+
 def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.array, pending: int,
                        widest: int) -> None:
     context = hidden[:, -1:]
@@ -5098,7 +5124,7 @@ def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.ar
 
 
 def warm_speculative_rounds(model) -> None:
-    from .inference import fast_verify_enabled, lane_tile_rows
+    from .inference import _unless_failed_buffer, fast_verify_enabled, lane_tile_rows
 
     reference = vars(getattr(model, "language_model", model)).get("_unsloth_warm_drafter")
     drafter = reference() if reference is not None else None
@@ -5130,6 +5156,13 @@ def warm_speculative_rounds(model) -> None:
         engine.add(EngineRow(cache, pending, prompt, hidden = hidden, logprobs = False))
         if not engine._exact:   # its chain rounds settle their checks as they serve; a tree's need settling first
             _warm_trees(engine, drafter, work)
+            if getattr(drafter.tree_budget, "compare_chain", False):
+                try:
+                    with mx.stream(engine._stream):
+                        _warm_draft_context(drafter, prompt, hidden, pending)
+                    _warm_linear_verify(engine, pending)
+                except RuntimeError as error:
+                    _unless_failed_buffer(error)
             return
         # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
         with mx.stream(engine._stream):

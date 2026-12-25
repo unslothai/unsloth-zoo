@@ -3482,3 +3482,19 @@ def test_native_head_lookup_ignores_shards_outside_the_folder(tmp_path, monkeypa
     split = SimpleNamespace(_weight_map = lambda path: names, _safetensor_files = lambda path: [])
     monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_split", split)
     assert S._checkpoint_keys(tmp_path) == {"c": tmp_path / "part/x.safetensors"}
+
+
+def test_warm_draft_context_and_linear_verify_cover_copy_bands(monkeypatch):
+    monkeypatch.setattr(S.mx, "stream", nullcontext)
+    drafter = Mock(context_rows=30)
+    drafter.start.side_effect = lambda *_: (S.ContextRow([]), [])
+    drafter._block.return_value = S.mx.zeros((1, 1))
+    S._warm_draft_context(drafter, [1, 2], S.mx.zeros((1, 4, 8)), 3)
+    assert [row.features[0].shape[0] for (row, _), _ in drafter._block.call_args_list] == [9, 9, 17, 17, 25, 25]
+    for wide, expected in ((False, [2, 8]), (True, [2, 8, 9])):
+        engine, txn = Mock(_stream=None), Mock()
+        engine._one_pass.return_value = wide
+        engine._verify.return_value = S.mx.zeros((1, 1)), None, txn
+        S._warm_linear_verify(engine, 5)
+        assert [call.args[0].shape[1] for call in engine._verify.call_args_list] == expected
+        assert txn.abort.call_count == len(expected)

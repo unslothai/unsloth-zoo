@@ -6549,7 +6549,8 @@ def _lane_norm_operands(x, group_size = None):
 def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
     shape = (1, rows, width)
     source = _DENSE_SIMD_NORM.replace("MERGE", "bfloat(x[index] + residual[index])" if residual else "x[index]")
-    source = matmul._lane_table_layout(source.replace("STORE", "merged[index] = value;" if residual else ""), half)
+    source = matmul._lane_table_layout(source.replace("STORE", "merged[index] = value;" if residual else "")
+                                       .replace("== M", "== threadgroups_per_grid.x"), half)
     call = mx.fast.metal_kernel(
         name = "unsloth_dense_simd_norm" + "_residual" * residual + ("" if half else "_generic"),
         input_names = ["x", "w", "eps", *(["residual"] if residual else [])],
@@ -6557,7 +6558,7 @@ def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
         source = source, compile_options = {"math_mode": "safe"},
     )
     return functools.partial(
-        call, template = [("M", rows), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
+        call, template = [("K", width), ("GS", group_size), *([("H", half)] if half else [])],
         grid = (1024 * rows, 1, 1), threadgroup = (1024, 1, 1),
         output_shapes = [shape, (width // group_size, 32, group_size // 4), (width // group_size, 8), *([shape] if residual else [])],
         output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, *([mx.bfloat16] if residual else [])],
@@ -6565,14 +6566,15 @@ def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
 
 
 @functools.cache
-def _dense_simd_swiglu_launch(rows, width, half = 4, group_size = 64):
+def _dense_simd_swiglu_launch(width, half = 4, group_size = 64):
     call = mx.fast.metal_kernel(name = "unsloth_dense_simd_swiglu" + ("" if half else "_generic"),
                                 input_names = ["gate", "up", "silu"], output_names = ["table", "sums"],
                                 source = matmul._lane_table_layout(
-                                    matmul._LANE_TABLE_SOURCE.replace("PAIR", _DENSE_SIMD_SWIGLU), half))
+                                    matmul._LANE_TABLE_SOURCE.replace("PAIR", _DENSE_SIMD_SWIGLU), half)
+                                .replace("(M - 1)", "(gate_shape[1] - 1)"))
     groups = width // group_size
     return functools.partial(
-        call, template = [("T", mx.bfloat16), ("M", rows), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
+        call, template = [("T", mx.bfloat16), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
         grid = (128 * (-(-groups // 4)), 1, 1),
         threadgroup = (128, 1, 1), output_shapes = [(groups, 32, group_size // 4), (groups, 8)],
         output_dtypes = [mx.bfloat16, mx.float32],
@@ -6630,7 +6632,7 @@ def _dense_simd_down(gate, up, residual, weights, *, bits = 4, activation = nn.s
     table = _qwen4_table(activation, mx.bfloat16)
     if table.dtype != mx.bfloat16:
         return None
-    operands = _dense_simd_swiglu_launch(rows, width, half, group_size)(inputs = [gate, up, table])
+    operands = _dense_simd_swiglu_launch(width, half, group_size)(inputs = [gate, up, table])
     result = matmul._lane_simd_dense(gate.reshape(rows, -1), [weights], bits = bits, operands = operands, residual = residual)
     return result[0].reshape(1, rows, n) if result is not None else None
 
@@ -7149,7 +7151,8 @@ def _centered_join_kernel(half = None):
         source = "  threadgroup T values[W];\n" + source.replace("normed[row + at] =", "normed[row + at] = values[at] =") + (
             "  threadgroup_barrier(mem_flags::mem_threadgroup);\n  {\n    #pragma clang fp contract(off) reassociate(off)\n"
             "    const uint row = threadgroup_position_in_grid.y;\n"
-            + matmul._lane_table_layout(_DENSE_SIMD_TABLE.replace("group += 128", "group += GROUP / 8"), half) + "  }\n")
+            + matmul._lane_table_layout(_DENSE_SIMD_TABLE.replace("group += 128", "group += GROUP / 8")
+                                        .replace("== M", "== threadgroups_per_grid.y"), half) + "  }\n")
     return mx.fast.metal_kernel(name = name, input_names = ["residual", "x", "post", "next", "eps"], output_names = outputs,
                                 header = _CENTERED_JOIN_HEADER, source = source)
 
@@ -7164,7 +7167,7 @@ def _centered_join_plan(shape, dtype, post_eps, next_eps, layout = None):
     kernel, eps = _centered_join_kernel(layout and layout[1]), mx.array([post_eps, next_eps], mx.float32)
     if layout is not None:
         group_size, half = layout
-        args["template"] += [("K", width), ("M", shape[1]), ("GS", group_size), *([("H", half)] if half else [])]
+        args["template"] += [("K", width), ("GS", group_size), *([("H", half)] if half else [])]
         args["output_shapes"] += [(width // group_size, 32, group_size // 4), (width // group_size, 8)]
         args["output_dtypes"] += [dtype, mx.float32]
         return mx.compile(lambda *inputs: tuple(kernel(inputs = [*inputs, eps], **args)))
@@ -7500,7 +7503,7 @@ def _prepared_heads_kernel():
 def _prepared_heads_plan(batch, rows, heads, kv_heads, dim, dtype, eps, factor, rope, placed, offsets):
     args = dict(
         template = [("T", dtype), ("D", dim), ("HEADS", heads), ("KV_HEADS", kv_heads), ("ROPE", rope), ("PLACED", placed),
-                    ("OFFSETS", offsets)],
+                    ("OFFSETS", 1 if placed else offsets)],
         grid = (32 * (heads + kv_heads), rows, batch), threadgroup = (32, 1, 1),
         output_shapes = [(batch, heads, rows, dim), (batch, kv_heads, rows, dim)], output_dtypes = [dtype, dtype])
     kernel, constants = _prepared_heads_kernel(), [mx.array([eps], mx.float32), mx.array([factor], mx.float32)]

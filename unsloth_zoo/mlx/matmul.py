@@ -2158,7 +2158,7 @@ def _lane_simd_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, r
 def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, two_groups, table, residual,
                       input_sums = False):
     rows, column_tiles, simdgroups, variant, _, short_tail, one_row_tail, stored = layout
-    fixed_rows = table and not stored
+    one_tile = table and not stored
     table = table or stored
     paired, paired_half, pairs32 = variant == "paired", variant == "paired_half", variant == "pairs32"
     span_bits = group_size // 4 * bits   # a lane's span starts at a multiple of its length: load it this wide
@@ -2171,11 +2171,11 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
               + "".join(_LANE_CONSTANT.format(key, value, "int") for key, value in constants.items())
               + _LANE_CONSTANT.format("OFFSET_BITS", f"{offset_bits}u", "uint") + _LANE_CONSTANT.format("OFFSET", f"{offset}.0f", "float"))
     parts, prelude, weights, outputs = _lane_parts(Ns, 8 * column_tiles, ("w",) if packed else ("w", "scales", "biases"))
-    loop = ((_LANE_TABLE_LOOP if paired else _LANE_GENERIC_TABLE_LOOP if fixed_rows else _LANE_GENERIC_TILED_TABLE_LOOP) if table else
+    loop = ((_LANE_TABLE_LOOP if paired else _LANE_GENERIC_TABLE_LOOP if one_tile else _LANE_GENERIC_TILED_TABLE_LOOP) if table else
             _LANE_PAIRED_LOOP if paired else _LANE_PAIRED_HALF_LOOP if paired_half else
             _LANE_SIMD_ONE_ROW_LOOP if one_row_tail else _LANE_GENERIC_LOOP)
     if pairs32:
-        if fixed_rows:
+        if one_tile:
             loop = loop.replace(_LANE_GENERIC_TABLE_CODES, _LANE_G32_CODE_PAIRS)
             loop = loop.replace(_LANE_GENERIC_TABLE_PAIR, f"                const uint p = {_LANE_G32_PAIR};\n")
         else:
@@ -2187,16 +2187,16 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
         loop = functools.reduce(lambda text, pair: text.replace(*pair), _LANE_SIMD_PACKED, loop)
     if two_groups:
         loop = loop.replace(_LANE_GROUP_HEADER, _LANE_TWO_GROUP_HEADER)
-    row_count = str(M) if fixed_rows or one_row_tail else "row_count" if stored else "x_shape[0]"
+    row_count = str(M) if one_row_tail else "row_count" if table else "x_shape[0]"
     prologue = _LANE_SIMD_PROLOGUE.replace("x_shape[0]", row_count)
     epilogue = _LANE_SIMD_ONE_ROW_EPILOGUE if one_row_tail else _LANE_SIMD_EPILOGUE
     if residual:
         for row, component in (("m", "x"), ("m + 1", "y")):
             index = f"ulong({row}) * N + nb + c * 8 + fm"
             epilogue = epilogue.replace(f"= Y(out[r][c].{component});", f"= Y(skip[{index}] + Y(out[r][c].{component}));")
-    kind = ("residual" if residual else "table" if table else "packed" if packed else
+    kind = ("residual" if residual else "table_one" if one_tile and not paired else "table" if table else "packed" if packed else
             "paired" if paired else "paired_half" if paired_half else "generic")
-    inputs = [*(("row_count",) if stored else () if table else ("x",)), *(("table", "sums") if table else ())]
+    inputs = [*(("row_count",) if table else ("x",)), *(("table", "sums") if table else ())]
     body = prologue + loop + epilogue
     if short_tail:
         tail = prologue.replace("(8 * RT)", "16") + loop + epilogue
@@ -2207,7 +2207,7 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
                                                             kind, *(["pairs32"] if pairs32 else []),
                                                             *(["input_sums"] if input_sums else []),
                                                             *(["twogroups"] if two_groups else []),
-                                                            *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ()), *((M,) if fixed_rows else ())))),
+                                                            *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ())))),
                                   input_names = [*inputs, *weights, *(["sums"] if input_sums else []),
                                                  *(["skip"] if residual else [])], output_names = outputs,
                                   header = parts, source = header + (prelude or _LANE_SIMD_ONE) + body)
@@ -2465,7 +2465,7 @@ def _lane_simd_dense(x, weights, *, bits = 4, operands = None, residual = None):
                4 if residual is None and max(Ns) > 512 and all(N % 32 == 0 for N in Ns) else 2)
     launch = _lane_simd_dense_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, None, columns = columns,
                                      table = operands is not None, residual = residual is not None)
-    return launch(inputs = [*(operands or (x,)), *(a for weight in weights for a in weight),
+    return launch(inputs = [*((M,) if operands is not None else ()), *(operands or (x,)), *(a for weight in weights for a in weight),
                             *((residual,) if residual is not None else ())])
 
 
