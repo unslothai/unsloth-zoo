@@ -39,7 +39,13 @@ def _pack(dataset, seq_length, strategy, map_kwargs):
 class Tokenizer:
     pad_token_id = 0
     bos_token = None
+    eos_token = None
     chat_template = None
+
+    def __call__(self, texts, **kwargs):
+        if isinstance(texts, str):
+            return {"input_ids": [int(x) for x in texts.split()]}
+        return {"input_ids": [[int(x) for x in text.split()] for text in texts]}
 
 
 class Args:
@@ -76,8 +82,10 @@ def test_trainer_rows_are_the_same_for_any_worker_count(monkeypatch, strategy):
     monkeypatch.delenv("UNSLOTH_PACK_CACHE_DIR", raising = False)
     expected = _pack(_rows(), 64, strategy, {}).to_dict()
     assert _pack(_rows(), 64, strategy, {"num_proc": 2}).to_dict() != expected
+    # Text rows: only the tokenizing path passes the worker count on to packing.
+    text = Dataset.from_dict({"text": [" ".join(map(str, x)) for x in _rows()["input_ids"]]})
     for workers in (None, 1, 2, 3):
-        assert _prepare(_rows(), monkeypatch, workers, strategy)["input_ids"] == expected["input_ids"]
+        assert _prepare(text, monkeypatch, workers, strategy)["input_ids"] == expected["input_ids"]
 
 
 def _alike(dataset, map_kwargs, strategy = "bfd"):
