@@ -13,7 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""BlockSwap.pause / resume / discard, on the CPU with a stand-in for torch.cuda's streams, or on the card."""
 
 import contextlib
 import functools
@@ -118,7 +117,6 @@ def test_other_weights_run_while_a_swap_is_paused(device, depth, kind):
     assert swap.pause() and not swap.handles and not swap.free
     kept = swap.host_weights()
     assert len(kept) == 8 and all(p.numel() == 0 and h.numel() > 0 for _, _, p, h in kept)
-    # A second swap streams other weights (each one doubled) through the same layers.
     params = [(m, n, m._parameters[n]) for m, n, *_ in kept]
     for m, n, _, h in kept:
         m._parameters[n] = nn.Parameter(h.clone().mul_(2), requires_grad = False)

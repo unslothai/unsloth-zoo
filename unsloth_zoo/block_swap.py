@@ -2260,8 +2260,7 @@ class BlockSwap:
             self.free[key] = [self._new_slot(key) for _ in range(min(self.depth + 1, keys.count(key)))]
 
     def pause(self):
-        """Drop hooks and GPU slots until resume(), so other weights can run in these layers; the swapped ones stay in
-        host RAM. False, nothing changed, unless every layer is a plain copy there. Between steps only."""
+        """Between steps only. False, changing nothing, unless every layer is a plain host copy."""
         if not self.can_extend():
             return False
         self.unlift()
@@ -2278,7 +2277,6 @@ class BlockSwap:
         self._refill_pool()
 
     def host_weights(self):
-        """[(module, name, parameter, its copy in host RAM)]."""
         return [(m, name, b.params[k], b.host[k]) for b in self.blocks for m, name, k in b.where]
 
     def discard(self):
