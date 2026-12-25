@@ -17,7 +17,9 @@
 """Card to RAM through one small page-locked buffer: same bytes, freed after use, and the plain copy otherwise."""
 
 import gc
+import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -33,14 +35,16 @@ class _Event:
     card = None
 
     def record(self):
-        self.copies, self.card.fresh = self.card.fresh, []
-        self.card.flying += self.copies
+        with self.card.lock:
+            self.copies, self.card.fresh = self.card.fresh, []
+            self.card.flying += self.copies
 
     def synchronize(self):
-        for part, data in self.copies:
-            torch.Tensor.copy_(part, data)
-        self.card.flying = [c for c in self.card.flying if all(c is not d for d in self.copies)]
-        self.copies = []
+        with self.card.lock:
+            for part, data in self.copies:
+                torch.Tensor.copy_(part, data)
+            self.card.flying = [c for c in self.card.flying if all(c is not d for d in self.copies)]
+            self.copies = []
 
 
 class _Pages(torch.Tensor):
@@ -58,13 +62,15 @@ class _Pages(torch.Tensor):
 
 class _Card:
     def __init__(self):
-        self.flying, self.fresh = [], []
+        self.flying, self.fresh, self.lock = [], [], threading.Lock()
 
 
 @pytest.fixture
 def card():
     _Event.card = _Pages.card = made = _Card()
-    yield made
+    with ThreadPoolExecutor(mod._PARTS) as threads:
+        made.held = lambda: (torch.full((SIZE,), 255, dtype = torch.uint8).as_subclass(_Pages), None, threads)
+        yield made
     _Event.card = _Pages.card = None
 
 
@@ -72,15 +78,56 @@ def card():
 def test_every_byte_arrives_and_no_part_is_refilled_early(card, nbytes):
     src = torch.randint(0, 255, (nbytes,), dtype = torch.uint8)
     out = torch.zeros_like(src)
-    mod._copy_in_parts(out, src, torch.full((SIZE,), 255, dtype = torch.uint8).as_subclass(_Pages), _Event)
+    mod._copy_in_parts(out, src, card.held(), _Event)
     assert torch.equal(out, src) and not card.flying
+
+
+def _on_the_fake_card(monkeypatch, card):
+    monkeypatch.setattr(mod, "_takes_the_buffer", lambda t: True)
+    monkeypatch.setattr(mod, "_buffer", card.held)
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+
+
+@pytest.mark.parametrize("nbytes", [1, 8 * MB, 8 * MB + 1, 32 * MB, 41 * MB + 7])
+def test_a_file_gets_every_byte_in_order(monkeypatch, card, nbytes):
+    _on_the_fake_card(monkeypatch, card)
+    src, got = torch.randint(0, 255, (nbytes,), dtype = torch.uint8), bytearray()
+    parts = mod.Parts(src)
+    for at, data in parts:
+        assert at == len(got)
+        got += memoryview(data)
+    assert parts.nbytes == nbytes and bytes(got) == src.numpy().tobytes()
+    assert not card.flying and not mod._COPYING.locked()
+
+
+def test_a_file_gets_the_rest_the_plain_way_after_an_error(monkeypatch, card):
+    _on_the_fake_card(monkeypatch, card)
+    src, got, real, calls = torch.randint(0, 255, (41 * MB,), dtype = torch.uint8), bytearray(), _Event.synchronize, []
+
+    def third_fails(self):
+        calls.append(1)
+        real(self)
+        if len(calls) == 3:
+            raise RuntimeError("the card is gone")
+    monkeypatch.setattr(_Event, "synchronize", third_fails)
+    for at, data in mod.Parts(src):
+        assert at == len(got)
+        got += memoryview(data)
+    assert bytes(got) == src.numpy().tobytes() and not card.flying and not mod._COPYING.locked()
+
+
+def test_a_writer_that_stops_early_leaves_nothing_behind(monkeypatch, card):
+    _on_the_fake_card(monkeypatch, card)
+    for _ in mod.Parts(torch.zeros(41 * MB, dtype = torch.uint8)):
+        break
+    gc.collect()
+    assert not card.flying and not mod._COPYING.locked()
 
 
 def test_nothing_is_still_copying_after_an_error(card):
     src = torch.zeros(20 * MB, dtype = torch.uint8)
-    with pytest.raises(RuntimeError):
-        mod._copy_in_parts(torch.zeros(3 * MB, dtype = torch.uint8), src,
-                           torch.zeros(SIZE, dtype = torch.uint8).as_subclass(_Pages), _Event)
+    with pytest.raises(ValueError):
+        mod._copy_in_parts(torch.zeros(3 * MB, dtype = torch.uint8), src, card.held(), _Event)
     assert not card.flying
 
 
@@ -88,7 +135,10 @@ def test_the_buffer_lives_as_long_as_its_last_user(monkeypatch):
     made = []
 
     class Buffer:
-        pass
+        def __getitem__(self, i):
+            return (None, None, threads)[i]
+
+    threads = ThreadPoolExecutor(1)
 
     def make():
         made.append(weakref.ref(b := Buffer()))
@@ -103,6 +153,8 @@ def test_the_buffer_lives_as_long_as_its_last_user(monkeypatch):
         assert isinstance(mod._buffer(), Buffer) and len(made) == 1
     gc.collect()
     assert made[0]() is None and mod._buffer() is None
+    with pytest.raises(RuntimeError):
+        threads.submit(int)  # its threads end with it
 
 
 def test_a_refusal_is_asked_once_per_run(monkeypatch):
@@ -244,3 +296,26 @@ def test_the_mode_leaves_other_calls_alone(monkeypatch):
         t = torch.randn(4, 4)
         assert torch.equal(t.to("cpu", torch.float64), t.double()) and t.to("cpu") is t
         assert torch.equal((t @ t).to("cpu", copy = True), t @ t)
+
+
+@pytest.mark.parametrize("shard", ["single pass", "one tensor at a time"])
+def test_a_shard_from_the_card_equals_one_from_ram(parts, tmp_path, shard):
+    from safetensors.torch import load_file, save_file
+    from unsloth_zoo import saving_utils as S
+    want = {"big": torch.randn(3, 1025, 4099).to(torch.bfloat16), "small": torch.randn(5, 7)}
+    src, out = str(tmp_path / "src.safetensors"), str(tmp_path / "out.safetensors")
+    save_file({k: torch.zeros_like(v) for k, v in want.items()}, src, metadata = {"format": "pt"})
+    with mod.fast_copies_to_ram():
+        if shard == "single pass":
+            mm = S._SinglePassShardWriter(src, out)
+            for k, v in want.items():
+                assert S._write_tensor_direct_torch(mm, mm.header_metadata, mm.length_of_header, k, v.cuda(), v.dtype)
+            mm.commit()
+            mm.close()
+        else:
+            tensors = S._ShardOnDisk(out, {k: (v.dtype, tuple(v.shape)) for k, v in want.items()}, {"format": "pt"})
+            for k, v in want.items():
+                tensors[k] = v.cuda()
+            tensors.save()
+    got = load_file(out)
+    assert all(torch.equal(got[k], want[k]) for k in want) and not parts  # no copy in RAM on the way

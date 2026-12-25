@@ -28,7 +28,7 @@ __all__ = [
 import warnings
 from .peft_utils import get_lora_layer_modules
 from .utils import _get_dtype, Version
-from .host_copy import fast_copies_to_ram, to_ram
+from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
@@ -3180,9 +3180,9 @@ class _ShardOnDisk:
         tensor = tensor.detach()
         kind = (tensor.dtype, tuple(tensor.shape))
         offset = self._slots[name] if self._expected.get(name) == kind else self._end
-        data = to_ram(tensor).contiguous().reshape(-1).view(torch.uint8).numpy()
+        data = Parts(tensor.contiguous())
         self._file.seek(offset)
-        self._file.write(memoryview(data))
+        for _, part in data: self._file.write(memoryview(part))
         if offset == self._end: self._end += data.nbytes
         self._where[name] = (*kind, offset)
 
@@ -11265,13 +11265,13 @@ class _SinglePassShardWriter:
         if not isinstance(index, slice) or index.step not in (None, 1):
             raise TypeError("Unsloth: a shard write takes a contiguous slice")
         start, stop = index.start, index.stop
-        data = memoryview(data).cast("B")
+        if not isinstance(data, Parts): data = memoryview(data).cast("B")
         if start is None or stop is None or start < 0 or stop > self.size or stop - start != data.nbytes:
             raise IndexError("Unsloth: shard write does not match the tensor's byte slot")
         try:
             self._copy_to(start)
             self._out.seek(start)
-            self._out.write(data)
+            for _, part in data if isinstance(data, Parts) else ((0, data),): self._out.write(part)
             self._cursor = max(self._cursor, stop)
             self._sync_early()
         except Exception as e:
@@ -11377,9 +11377,11 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         expected_size = index_R - index_L
 
-        tensor_formatted = to_ram(tensor.to(output_dtype).contiguous())
+        tensor_formatted = tensor.to(output_dtype).contiguous()
+        in_parts = tensor_formatted.is_cuda and isinstance(mm, _SinglePassShardWriter)
+        if not in_parts: tensor_formatted = to_ram(tensor_formatted)
 
-        tensor_bytes = tensor_formatted.untyped_storage().nbytes()
+        tensor_bytes = tensor_formatted.nbytes if in_parts else tensor_formatted.untyped_storage().nbytes()
 
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:
@@ -11389,10 +11391,10 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         # Zero-copy write into the mmap avoids a bytes() copy that doubled peak RAM; reshape(-1) gives the 1D buffer the
         # slice needs, as multi-dim assignment errors on some Pythons.
-        tensor_view = tensor_formatted.detach().reshape(-1).view(torch.uint8)
-        mm[index_L:index_R] = memoryview(tensor_view.numpy())
+        # From the card the bytes go into the file without a tensor in RAM between them.
+        mm[index_L:index_R] = Parts(tensor_formatted) if in_parts else memoryview(
+            tensor_formatted.detach().reshape(-1).view(torch.uint8).numpy())
 
-        del tensor_view
         del tensor_formatted
         del tensor
 
