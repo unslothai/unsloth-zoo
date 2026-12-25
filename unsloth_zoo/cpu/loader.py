@@ -5002,8 +5002,13 @@ def _pushes_merged(model, save_method):
 
         def save_pretrained(directory, **kwargs):
             os.makedirs(directory, exist_ok = True)
-            for name in os.listdir(merged):
-                shutil.move(os.path.join(merged, name), os.path.join(directory, name))
+            # transformers 4.x uploads from ./<repo name> when that folder exists: the live model may be mapped from it.
+            release_mapped_tables(directory)
+            names = os.listdir(merged)
+            for name in names:
+                shutil.move(os.path.join(merged, name), os.path.join(directory, name + ".tmp"))
+                os.replace(os.path.join(directory, name + ".tmp"), os.path.join(directory, name))
+            _remove_stale_weights(directory, [name for name in names if name.endswith(".safetensors")])
         vars(base)["save_pretrained"] = save_pretrained
         try:
             yield base

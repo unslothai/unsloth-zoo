@@ -575,6 +575,29 @@ def test_a_merged_push_uploads_the_same_files_without_copying_the_model(hub, mon
     assert all(torch.equal(v, weights[k]) for k, v in model.state_dict().items())
 
 
+def test_a_push_through_the_folder_the_model_was_loaded_from(tmp_path):
+    """transformers 4.x saves into ./<repo name> when it exists, even if the live model is mapped from its files."""
+    from safetensors import safe_open
+    from unsloth_zoo.cpu import loader, ops
+    folder = tmp_path / "repo"
+    model = _lora_llama(torch.bfloat16)
+    base = model.get_base_model()
+    base.config.save_pretrained(folder)
+    file = folder / "model-00001-of-00002.safetensors"
+    from safetensors.torch import save_file
+    table = base.get_input_embeddings()
+    table = getattr(table, "base_layer", table)
+    save_file({"table": table.weight.detach().clone()}, file)
+    with safe_open(file, "pt") as f:
+        table.weight.data = f.get_tensor("table")
+    ops._MAPPED_TABLES[table] = os.path.realpath(file)
+    want = table.weight.detach().clone()
+    with loader._pushes_merged(model, "merged_16bit") as pushed:
+        pushed.save_pretrained(str(folder))
+    assert table not in ops._MAPPED_TABLES and torch.equal(table.weight, want)
+    assert sorted(f.name for f in folder.glob("*.safetensors*")) == ["model.safetensors"]
+
+
 def test_a_model_that_cannot_stream_is_pushed_from_a_copy(hub, monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
