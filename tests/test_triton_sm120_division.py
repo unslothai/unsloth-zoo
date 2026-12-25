@@ -216,12 +216,12 @@ if not (torch.cuda.is_available() and torch.version.cuda): print("NOCARD"); sys.
 tp.fix_sm120_division()
 n = 512 * 64 * 64
 x = torch.arange(n)
-for divide, first in ((False, (x // 512) % 64), (True, (x // 512) // 64)):
-    want = (first + x // 32768 - 127).int()
+for divide, first in ((False, (x // 512) % 3), (True, (x // 512) // 3)):
+    want = (first + x // 1000 - 127).int()
     for block in (512, 1024, 2048, 4096):
         for warps in (1, 4):
             out = torch.zeros(n, dtype = torch.int32, device = "cuda")
-            rows[(triton.cdiv(n, block),)](out, n, 64, 32768, DIVIDE = divide, XBLOCK = block, num_warps = warps)
+            rows[(triton.cdiv(n, block),)](out, n, 3, 1000, DIVIDE = divide, XBLOCK = block, num_warps = warps)
             wrong = (out.cpu() != want).view(-1, 512).any(1).sum().item()
             assert wrong == 0, (divide, block, warps, wrong)
 # DeepSeek-V4.1's sliding window: token t reads the 127 slots before it. Inductor's own kernel, block size and compile workers.
