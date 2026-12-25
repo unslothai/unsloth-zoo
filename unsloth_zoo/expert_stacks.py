@@ -178,6 +178,16 @@ def stacked_layout(header, model, other_keys = ()):
     return out_header, offsets, end
 
 
+def shards_left_to_the_second_pass(headers, model):
+    """The files of `headers` ({file: its safetensors header, with 16-bit entries}) that cannot take their stacks right away."""
+    keys = {name: [key for key in header if _KEY.fullmatch(key)] for name, header in headers.items()}
+    some = next((found for found in keys.values() if found), None)
+    if some is None or not _live_stacks(model) or _transformers_stacks_them(model, some[:3]):
+        return set()
+    others = {name: [key for other in headers if other != name for key in headers[other]] for name in headers}
+    return {name for name, found in keys.items() if found and stacked_layout(headers[name], model, others[name]) is None}
+
+
 def _write(save_directory, filename, headers, stacks, handles):
     """`filename` again, with `stacks` instead of the per-expert tensors, in a temporary file beside it."""
     header, _ = headers[filename]

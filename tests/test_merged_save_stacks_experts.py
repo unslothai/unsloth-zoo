@@ -181,11 +181,14 @@ def _plain_reload(folder, name):
     return torch.load(f"{folder}/plain.pt")
 
 
-def _case(family, kind, shards, scenario, tmp_path):
+def _case(family, kind, shards, scenario, tmp_path, grow = 0, reload = True):
     H.set_offline_cpu_env()
     model = _build(family)
     names = _quantized(model, str(tmp_path), kind, shards)
     from peft import LoraConfig, get_peft_model
+    if grow:
+        torch.manual_seed(2)
+        model.resize_token_embeddings(_TEXT["vocab_size"] + grow)
     stacks = [n for n, p in model.named_parameters() if re.search(r"\.experts\.(gate_up_proj|down_proj)$", n)]
     linears = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and re.search(r"\.experts\.\d+\.\w+_proj$", n)]
     attention = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and re.search(r"layers\.\d+\.self_attn\.\w+_proj$", n)
@@ -207,6 +210,7 @@ def _case(family, kind, shards, scenario, tmp_path):
         del twin
     out = str(tmp_path / "merged")
     H.run_merge(peft_model, str(tmp_path / "quantized"), out, save_dtype = torch.bfloat16)
+    if not reload: return out
     written, index = set(H.read_safetensors_dir(out)), H.read_index(out)
     assert (index is None) == (shards == 1)
     if index is not None:
@@ -254,6 +258,31 @@ def test_a_shard_with_whole_stacks_is_written_once(tmp_path, monkeypatch, scenar
     assert written == ["model.safetensors"]
     files = [(tmp_path / run / "merged" / "model.safetensors").read_bytes() for run in ("once", "twice")]
     assert files[0] == files[1]
+
+
+@needs_v5
+@pytest.mark.parametrize("family, kind, shards, grow", [
+    ("gemma4", "nvfp4", 1, 0), ("gemma4", "fp8", 3, 0), ("gemma4", "nvfp4", 1, 8),
+    ("qwen3_moe", "block_fp8", 1, 0), ("qwen3_moe", "nvfp4", 4, 0),
+])
+def test_an_expert_lora_is_merged_while_the_shard_is_decoded(tmp_path, monkeypatch, family, kind, shards, grow):
+    """One pass where a shard holds its scales and stacks, else two: the files are the same."""
+    from unsloth_zoo import saving_utils
+    decoded, in_place = [], []
+    decode, shard = saving_utils._fp8_shard_decoder, saving_utils._InPlaceShard
+    monkeypatch.setattr(saving_utils, "_fp8_shard_decoder", lambda *args, **kwargs: decoded.append(args[1]) or decode(*args, **kwargs))
+    monkeypatch.setattr(saving_utils, "_InPlaceShard", lambda *args, **kwargs: in_place.append(1) or shard(*args, **kwargs))
+    files = []
+    for run in ("1", "0"):
+        monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", run)
+        decoded.clear(), in_place.clear()
+        (tmp_path / run).mkdir()
+        out = _case(family, kind, shards, "experts", tmp_path / run, grow = grow, reload = False)
+        assert len(decoded) == shards
+        # Overwritten after they were decoded: all of them without the single pass, else those that share a stack or a scale.
+        assert len(in_place) == shards if run == "0" else len(in_place) < shards or (family, shards) == ("gemma4", 3)
+        files.append({name: open(os.path.join(out, name), "rb").read() for name in sorted(os.listdir(out))})
+    assert files[0] == files[1] and sum(name.endswith(".safetensors") for name in files[0]) == shards
 
 
 @needs_v5
