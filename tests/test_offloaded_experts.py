@@ -126,6 +126,13 @@ def _room(sw, slots):
     return rest + 2 * whole + slots * sum(nbytes(b, k) for b, t in zip(sw.blocks, taken) for k in t) // _EXPERTS
 
 
+def _room_one(sw, slots):
+    """_room with one scratch stack; `slots` / _EXPERTS of a second one more."""
+    stack = max(sum(-(-oe._spec(b, k)[2] // 256) * 256 for ks in oe.expert_stacks(b).values() for k in ks)
+                for b in sw.blocks)
+    return _room(sw, 0) - stack + slots * stack // _EXPERTS
+
+
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("slots", [0, 1, 3, _EXPERTS])
 @pytest.mark.parametrize("prompt", [4, 40])
@@ -169,11 +176,33 @@ def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pi
         assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
 
 
+@pytest.mark.parametrize("slots", [-_EXPERTS, -1])
+def test_one_scratch_stack_where_two_do_not_fit(card, slots):
+    layers = [Layer(s) for s in range(3)]
+    xs = [torch.randn(n, _HIDDEN, generator = torch.Generator().manual_seed(n)) for n in (40, 4, 3, 41, 2)]
+    with torch.no_grad():
+        want = []
+        for x in xs:
+            for layer in layers:
+                x = layer(x)
+            want.append(x)
+        sw = _swap(layers)
+        assert sw.lift_experts({_CARD: _room_one(sw, slots + _EXPERTS)}) == 3
+        ex = sw._experts
+        assert ex.scratch_stacks == {_CARD: 1} and not ex.following
+        for x, y in zip(xs, want):
+            assert torch.equal(_run(sw, layers, x), y)
+        report = ex.report()
+        assert report["whole"] == 5 and report["slots"] <= slots + _EXPERTS and sw.unlift() == 3
+
+
 def test_no_room_or_no_stacks_keeps_whole_layers(card):
     layers = [Layer(0), Layer(1)]
     sw = _swap(layers)
-    assert sw.lift_experts({_CARD: _room(sw, 0) - 1}) == 0
+    kept = sw.free = {"key": []}
+    assert sw.lift_experts({_CARD: _room_one(sw, 0) - 1}) == 0
     assert sw._experts is None and not any(b.resident for b in sw.blocks)
+    assert sw.free is kept   # the slots the layers stream through were not given up
     with patch.object(oe, "_ID_ARGS", ("other",)):
         assert sw.lift_experts({_CARD: 1 << 30}) == 0
 

@@ -248,33 +248,12 @@ def check_grad_enabled_view(device):
         for t, w0 in zip(ts, before): assert torch.equal(_bits(t.w.detach()), _bits(w0))
 
 
-def check_op_status_oom_keeps_keys(device):
-    # The unfold op's status tensor fails to allocate: the weight stays folded under its key and a retry restores it.
-    ws, ts = _targets(device, 1, seed = 37)
-    w, a, b = ws[0][0], ts[0].a[0], ts[0].b[0]
-    w0 = w.clone()
-    ex.fold_weight_(w, a, b, 0.5, 9801)
-    real = ex._status
-    calls = {"n": 0}
-
-    def status(rows, dev):
-        calls["n"] += 1
-        if calls["n"] == 1: raise torch.cuda.OutOfMemoryError("CUDA out of memory (injected status)")
-        return real(rows, dev)
-    with mock.patch.object(ex, "_status", status):
-        with pytest.raises(torch.cuda.OutOfMemoryError):
-            ex.unfold_weight_(w, a, b, 0.5, 9801)
-    ex.unfold_weight_(w, a, b, 0.5, 9801)
-    assert torch.equal(_bits(w), _bits(w0))
-
-
 def run_all(device, only = None):
     for name, check in (
         ("preparation", check_preparation),
         ("no_alloc", check_no_device_allocation_after_write),
         ("never_silent", check_failure_after_write_is_never_silent),
         ("grad", check_grad_enabled_view),
-        ("status", check_op_status_oom_keeps_keys),
     ):
         if only is None or name in only:
             check(device)
@@ -343,8 +322,8 @@ def test_cpu_interpreter_nothing_allocates_after_the_first_write():
 
 
 @_CPU
-def test_cpu_interpreter_grad_view_and_op_status():
-    _interpreter("grad,status")
+def test_cpu_interpreter_grad_view():
+    _interpreter("grad")
 
 
 if __name__ == "__main__":

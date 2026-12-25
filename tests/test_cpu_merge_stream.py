@@ -654,7 +654,7 @@ def test_every_merged_export_frees_the_rollout_packs_first(monkeypatch, tmp_path
     layer = base.model.layers[0].mlp.down_proj.get_base_layer()
     kinds = dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS
     for packs in kinds:
-        packs[layer] = (None, None, object())
+        packs[layer] = (None, torch.bfloat16, object())
     loader.save_pretrained_merged(model, str(tmp_path / "lora"), save_method = "lora")
     assert all(layer in packs for packs in kinds)
 

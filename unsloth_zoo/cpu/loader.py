@@ -38,8 +38,8 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import (
-    available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
-    patch_bnb_cpu_dequant_4bit,
+    allow_heap_trim, available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
+    kept_beside_steps, patch_bnb_cpu_dequant_4bit, room_for, room_for_copies,
 )
 from .dense_decode import dense_decode, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
@@ -2316,6 +2316,11 @@ class FastCPUModel:
             task_type = task,
             **kwargs,
         )
+        # Before the adapters exist, so it is readable above an out-of-memory error.
+        cost_note = getattr(model, "unsloth_expert_lora_cost_note", None)
+        note = cost_note(config) if callable(cost_note) else None
+        if note:
+            print(note)
         FastCPUModel._prepare(model, use_gradient_checkpointing)
         if use_gradient_checkpointing in (True, "unsloth") and hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
@@ -3165,8 +3170,9 @@ def _load_with_its_weights(auto_class, model_name, **kwargs):
 def _refuse_missing_weights(model, info, model_name):
     quantized = getattr(getattr(model, "config", None), "quantization_config", None)
     method = quantized.get("quant_method") if isinstance(quantized, dict) else getattr(quantized, "quant_method", None)
-    if quantized is not None and getattr(method, "value", method) != "bitsandbytes":
-        return  # packed formats store other tensors than the parameters they fill
+    packed = quantized is not None and getattr(method, "value", method) != "bitsandbytes"
+    if packed and not hasattr(type(model), "_finalize_model_loading"):
+        return  # transformers 4 reports packed tensors by other names than the parameters they fill
     missing = set(info.get("missing_keys") or ())
     parameters = dict(model.named_parameters(remove_duplicate = False)) if missing else {}
     found = {id(parameter) for name, parameter in parameters.items() if name not in missing}
@@ -3533,6 +3539,10 @@ def _rollout_shape(model, args, kwargs):
     return rows, (int(new_tokens) if new_tokens is not None else None)
 
 
+def _room_for_rollout_copy(extra):
+    return room_for(extra, lambda: room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0, temporary = True))
+
+
 def _fp32_rollout_fits(model, rows = None, new_tokens = None):
     """True when a train-mode rollout should decode through an fp32 copy of the frozen bf16 projections (Apple
     Silicon always, AVX2-only x86 for wide, long rollouts) and that copy (2 more bytes per weight) fits in RAM."""
@@ -3542,10 +3552,7 @@ def _fp32_rollout_fits(model, rows = None, new_tokens = None):
                     if isinstance(m, Bf16StoredLinear) and m.weight.dtype == torch.bfloat16 and not m.weight.requires_grad)
     if extra == 0:
         return False
-    available = available_ram()
-    # Every training process on this host reads the same free RAM and makes its own copy.
-    from .runtime import _local_world_size
-    return available is not None and extra * _local_world_size() <= _FP32_ROLLOUT_RAM_SHARE * available
+    return extra <= _room_for_rollout_copy(extra)
 
 
 # Train-mode rollouts of float32 weights under bf16 CPU autocast with the cast cache off (_disable_cpu_autocast_cache)
@@ -3569,9 +3576,7 @@ def _rollout_bf16_cache_linears(model):
     if not linears:
         return []
     extra = 2 * sum(m.weight.numel() for m in {id(m.weight): m for m in linears}.values())
-    available = available_ram()
-    from .runtime import _local_world_size
-    if available is None or extra * _local_world_size() > _FP32_ROLLOUT_RAM_SHARE * available:
+    if extra > _room_for_rollout_copy(extra):
         return []
     return linears
 
@@ -3627,6 +3632,7 @@ def _unpack_encoding_generate(generate):
                 kwargs.setdefault(key, value)
         restore = False
         decode16 = None
+        allow_heap_trim()
         if isinstance(self, torch.nn.Module) and not self.training:
             # Inference-only loads and for_inference: fp32 frozen weights (a training-time callback keeps bf16).
             _frozen_bf16_for(self, training = False)
@@ -3639,18 +3645,19 @@ def _unpack_encoding_generate(generate):
                 torch.set_num_threads(threads)
         except Exception:
             threads = None
+        kept_beside_steps.start_rollout()
         try:
             rows, new_tokens = _rollout_shape(self, args, kwargs) if isinstance(self, torch.nn.Module) else (None, None)
+            fp32_copy = isinstance(self, torch.nn.Module) and self.training and \
+                _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
             if isinstance(self, torch.nn.Module) and self.training and fp16_decode_wanted(self, rows):
                 # Train-mode rollouts on x86 without native bf16: frozen projections and the LM head decode through
                 # fp16 packs (2 bytes per weight read, fp32 math), built on the rollout threads, instead of the
                 # per-call bf16 upcast or the fp32 copy below.
-                decode16 = fp16_decode(self).__enter__()
+                decode16 = fp16_decode(self, partial = not fp32_copy).__enter__()
                 if not decode16.active:
                     decode16 = None
-            fp32_copy = False
             if decode16 is None and isinstance(self, torch.nn.Module) and self.training:
-                fp32_copy = _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
                 # Packs of only some layers would keep the others from the fp32 copy.
                 decode16 = onednn_decode(self, rows, whole = fp32_copy).__enter__()
                 if not decode16.active:
@@ -3685,6 +3692,7 @@ def _unpack_encoding_generate(generate):
             if restore:
                 with torch.inference_mode(False):
                     set_bf16_stored_dtype(self, torch.bfloat16)
+            kept_beside_steps.end_rollout()
     wrapper._unsloth_cpu = True
     return wrapper
 
@@ -3885,9 +3893,42 @@ def _split_saved_vocab(model):
     return originals[0] is originals[1] and weights[0].data_ptr() != weights[1].data_ptr()
 
 
+def _dense_4bit_copy(model, dtype):
+    """A copy of a 4-bit model without adapter that holds the values its codes decode to, for models the streamed save
+    does not cover (vision-language ones)."""
+    import copy
+    from bitsandbytes.nn import Linear4bit
+    model = copy.deepcopy(model)
+    for name, module in list(model.named_modules()):
+        if type(module) is Linear4bit and not getattr(module.weight.quant_state, "packing_format_for_cpu", False):
+            dense = torch.nn.Linear(module.in_features, module.out_features, bias = False, device = "meta")
+            dense.weight = torch.nn.Parameter(_merged_bnb_weight(module.weight, None).to(dtype), requires_grad = False)
+            dense.bias = module.bias
+            model.set_submodule(name, dense)
+    # gpt-oss's per-expert Linears: only the streamed save stacks them back into tensors that load again.
+    if (any(type(p).__name__ in ("Params4bit", "Int8Params") for p in model.parameters())
+            or any(getattr(type(m), "_unsloth_per_expert", False) for m in model.modules())):
+        raise NotImplementedError(
+            "Unsloth (CPU): this model still holds bitsandbytes 4-bit or 8-bit weights that cannot be written as 16-bit "
+            "here. Nothing was written. Load it with load_in_4bit = False for a merged or GGUF export.")
+    for part in model.modules():
+        for name in ("hf_quantizer", "is_loaded_in_4bit", "is_quantized", "quantization_method"):
+            vars(part).pop(name, None)
+        if hasattr(part, "config"):
+            vars(part.config).pop("quantization_config", None)
+            vars(part.config).pop("_pre_quantization_dtype", None)
+    return model
+
+
 def _merged_copy(model, save_method, grid = None):
     if save_method == "lora":
         return model, True
+    if not hasattr(model, "merge_and_unload") and _bnb_4bit_config(
+            getattr(getattr(model, "config", None), "quantization_config", None)) is not None:
+        if save_method == "merged_float32":
+            return _dense_4bit_copy(model, torch.float32).to(torch.float32), False
+        target = _merged_16bit_dtype(model)
+        return _cast_16bit(_dense_4bit_copy(model, target), target), False
     has_tables = any(_scaled_fp8_table(m) is not None for m in model.modules())
     if not hasattr(model, "merge_and_unload"):
         # Full finetuning: nothing to merge, but merged_16bit still means 16-bit weights on disk.
@@ -4062,8 +4103,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
     quant = getattr(getattr(hf, "config", None), "quantization_config", None)
     packed = set()
     if quant is not None:
-        if (not isinstance(model, PeftModel) or _bnb_4bit_config(quant) is None
-                or not getattr(hf, "is_loaded_in_4bit", False) or hasattr(hf.config, "text_config")):
+        # Also without an adapter: merge_and_unload() leaves the merged weights in 4 bits.
+        if (_bnb_4bit_config(quant) is None or not getattr(hf, "is_loaded_in_4bit", False) or hasattr(hf.config, "text_config")):
             return None
         from bitsandbytes.nn import Linear4bit, Params4bit
         from peft.tuners.lora.bnb import Linear4bit as Lora4bit
@@ -4680,7 +4721,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     the cast keeps the LoRA, and tensors that hold only such values are written in it (half the size). Returns False when
     the model needs the copying path."""
     # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
-    if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
+    if (hasattr(model, "merge_and_unload")
+            and getattr(getattr(model, "config", None), "quantization_config", None) is not None):
         if (save_method not in ("merged_16bit", "merged_float32")
                 or os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
                 not in ("dequant", "dequantized", "4bit")):

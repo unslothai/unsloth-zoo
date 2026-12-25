@@ -3050,13 +3050,16 @@ class BlockSwap:
         encoded, there is no room, or this model runs its experts past their module. unlift() undoes it."""
         if self._experts_declined or not self._can_lift(disk = True) or any(b.in_vram() for b in self.blocks):
             return 0
-        from .offloaded_experts import OffloadedExperts, expert_stacks
+        from .offloaded_experts import OffloadedExperts, expert_stacks, plan_scratch
         stacks = [expert_stacks(b) for b in self.blocks]
         if not any(stacks):
             return 0
         room = {}
         for d, n in (*budgets.items(), *self._pool_sizes()):
             room[_card(d)] = room.get(_card(d), 0) + int(n)
+        room = {b.home: room.get(_card(b.home), 0) for b in self.blocks}
+        if plan_scratch(self.blocks, stacks, room) is None:
+            return 0   # before the slots are given up: every GRPO rollout asks again
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
@@ -3066,7 +3069,7 @@ class BlockSwap:
         experts = None
         try:
             with _no_inference_mode():
-                experts = OffloadedExperts(self.blocks, {b.home: room.get(_card(b.home), 0) for b in self.blocks}, stacks)
+                experts = OffloadedExperts(self.blocks, room, stacks)
             for dev in self.streams:
                 torch.cuda.synchronize(dev)
         except (torch.cuda.OutOfMemoryError, MemoryError):

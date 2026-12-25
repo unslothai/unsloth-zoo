@@ -120,19 +120,21 @@ def test_weights_that_do_not_fit_decode_per_token(monkeypatch, dtype):
     packed = [m for m in model.modules() if isinstance(m, PackedLinear)]
     room = dtype.itemsize * sum(m.in_features * m.out_features for m in packed[:3])
     monkeypatch.setattr(runtime, "available_ram", lambda: int(room / dd._RAM_SHARE) + 8)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     with dd.dense_decode(model, 8), torch.no_grad():
         for m in packed:
             x = torch.randn(1, m.in_features, dtype = dtype)
             for _ in range(3):
                 m(x)
     assert [m.decodes for m in packed] == [1] * 3 + [3] * (len(packed) - 3)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 1 << 40)
-    with dd.dense_decode(model, 8) as ctx:
-        assert ctx.active == 0
-    monkeypatch.setattr(runtime, "available_ram", lambda: None)
-    with dd.dense_decode(model, 8) as ctx:
-        assert ctx.active == 0
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 1 << 30)
+    for free in (1 << 30, None):
+        monkeypatch.setattr(runtime, "available_ram", lambda: free)
+        packed[0].decodes = 0
+        with dd.dense_decode(model, 8), torch.no_grad():
+            for _ in range(3):
+                packed[0](torch.randn(1, packed[0].in_features, dtype = dtype))
+        assert packed[0].decodes == 3
 
 
 def test_a_second_dtype_replaces_the_kept_weight_and_its_ram(monkeypatch):
@@ -140,7 +142,7 @@ def test_a_second_dtype_replaces_the_kept_weight_and_its_ram(monkeypatch):
     layer = next(m for m in model.modules() if isinstance(m, PackedLinear))
     room = 4 * layer.in_features * layer.out_features
     monkeypatch.setattr(runtime, "available_ram", lambda: int(room / dd._RAM_SHARE) + 8)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     before = dd.ENGAGED[0]
     with dd.dense_decode(model, 8), torch.no_grad():
         for dtype in (torch.float32, torch.bfloat16, torch.float32):
@@ -187,3 +189,18 @@ def test_an_error_inside_generate_restores_the_modules():
         with dd.dense_decode(model, 8):
             raise RuntimeError("stop")
     assert not any("forward" in m.__dict__ for m in model.modules())
+
+
+def test_switching_the_stored_dtype_unpacks_no_packed_layer():
+    """get_peft_model, for_inference and for_training run it over every module."""
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu.ops import Bf16StoredLinear, set_bf16_stored_dtype
+    model = _model("gguf")
+    model.lm_head = torch.nn.Linear(64, 64, bias = False).bfloat16().requires_grad_(False)
+    model.lm_head.__class__ = Bf16StoredLinear
+    model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
+    packed = [m for m in model.modules() if isinstance(m, PackedLinear)]
+    for m in packed:
+        m.decodes = 0
+    assert [set_bf16_stored_dtype(model, dtype) for dtype in (torch.float32, torch.bfloat16)] == [1, 1]
+    assert len(packed) == 14 and {m.decodes for m in packed} == {0}

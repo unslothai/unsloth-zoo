@@ -723,6 +723,7 @@ class _FakeAttempt:
                 cache_dir = params.get("cache_dir"),
                 subfolder = params.get("subfolder"),
                 force_download = params.get("force_download"),
+                restarts_partials = bool(params.get("_restart_partials")),
                 disable_xet = disable_xet,
                 repo_type = repo_type,
             )
@@ -1062,6 +1063,35 @@ def test_http_stall_still_raises_on_the_first_verdict(monkeypatch):
     with pytest.raises(xf.DownloadStallError):
         xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
     assert [c.disable_xet for c in fake.calls] == [False, True]
+
+
+SILENT = "Download did not start (https transport) -- no data after 90s"
+
+
+def test_a_silent_hub_gets_a_second_http_process_only_without_a_xet_one(monkeypatch):
+    """A download that began on Xet has had its second process by the time HTTP is silent too."""
+    monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0")
+    fake = _install(monkeypatch, [("stall", SILENT.replace("https", "xet")), ("stall", SILENT)])
+    with pytest.raises(xf.DownloadStallError):
+        xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
+    assert [c.disable_xet for c in fake.calls] == [False, True]
+
+    monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
+    fake = _install(monkeypatch, [("stall", SILENT), ("ok", "/cache/x")])
+    assert xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None) == "/cache/x"
+    assert [c.disable_xet for c in fake.calls] == [True, True]
+
+
+@pytest.mark.parametrize("verdict, attempts", [
+    ("Download appears stalled (https transport) -- no progress for 180s", "2"), (SILENT, "1"),
+])
+def test_a_frozen_http_transfer_and_a_budget_of_one_are_not_tried_again(monkeypatch, verdict, attempts):
+    monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
+    monkeypatch.setenv("UNSLOTH_HTTP_ATTEMPTS", attempts)
+    fake = _install(monkeypatch, [("stall", verdict)])
+    with pytest.raises(xf.DownloadStallError):
+        xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
+    assert len(fake.calls) == 1
 
 
 def test_http_attempts_knob_of_one_restores_the_single_http_rung(monkeypatch):
@@ -1780,15 +1810,15 @@ def test_retry_status_failure_does_not_abort_fallback(monkeypatch):
     assert [c.disable_xet for c in fake.calls] == [False, False, True]
 
 
-def test_unclearable_partial_forces_clean_redownload(hf_cache, monkeypatch):
-    """When prep cannot clear an unsafe partial, the HTTP attempt forces a clean re-download rather than resume over it."""
+def test_unclearable_partial_restarts_only_its_file(hf_cache, monkeypatch):
     # The autouse fixture makes _default_prepare_for_http a no-op (partial left in place).
     (_blobs_dir(hf_cache, DL_REPO) / "x.incomplete").write_bytes(b"abc")
     fake = _install(monkeypatch, [("stall", None), ("stall", None), ("ok", "/cache/x")])
     out = xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
     assert out == "/cache/x"
-    # Neither Xet attempt is forced: Xet rewrites from zero, and forcing discards finalized blobs.
-    assert [c.force_download for c in fake.calls] == [False, False, True]
+    # Xet rewrites from zero, and a repo-wide force discards finalized blobs, so no attempt is forced.
+    assert [c.restarts_partials for c in fake.calls] == [False, False, True]
+    assert [c.force_download for c in fake.calls] == [False, False, False]
 
 
 # Snapshot variant: in-process fast path on a warm cache, else watched download.
