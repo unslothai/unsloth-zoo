@@ -37,6 +37,9 @@ DISTRIBUTION = {"PIL": "pillow"}
 # Imported at module level but deliberately undeclared: each is a hard requirement of the declared dependency that guarantees it, not a resolver accident.
 GUARANTEED_BY = {"safetensors": "transformers"}
 
+# Imported only when vLLM is installed, and every vLLM requires it.
+ONLY_WITH_VLLM = {"msgspec": {"vllm_lora_request.py"}}
+
 
 def _normalise(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
@@ -79,6 +82,7 @@ def test_module_level_imports_are_declared_dependencies():
         for name, files in imports.items()
         if _normalise(DISTRIBUTION.get(name, name)) not in declared
         and _normalise(GUARANTEED_BY.get(name, "")) not in declared
+        and not set(files) <= ONLY_WITH_VLLM.get(name, set())
     }
     assert not missing, (
         f"imported at module level but not in [project].dependencies: {missing}. Declare them, "
@@ -89,3 +93,32 @@ def test_module_level_imports_are_declared_dependencies():
 def test_every_guarantor_is_itself_declared():
     declared = _declared()
     assert all(_normalise(dep) in declared for dep in GUARANTEED_BY.values())
+
+
+def test_vllm_only_modules_are_imported_behind_the_vllm_check():
+    modules = {Path(file).stem for files in ONLY_WITH_VLLM.values() for file in files}
+    imported = set()
+    for path in sorted((ROOT / "unsloth_zoo").rglob("*.py")):
+        source = path.read_text(encoding = "utf-8")
+        if not any(module in source for module in modules):
+            continue
+        tree = ast.parse(source)
+        guarded = {
+            node
+            for block in ast.walk(tree)
+            if isinstance(block, ast.If)
+            and ast.unparse(block.test) == "importlib.util.find_spec('vllm') is not None"
+            for child in block.body
+            for node in ast.walk(child)
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or "", *(alias.name for alias in node.names)]
+            else:
+                continue
+            for module in modules & {name.split(".")[-1] for name in names}:
+                assert node in guarded, f"{path.name}:{node.lineno} imports {module} without checking for vLLM"
+                imported.add(module)
+    assert imported == modules
