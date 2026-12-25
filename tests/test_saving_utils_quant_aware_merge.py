@@ -58,7 +58,7 @@ def _stub_write_tensor_direct_torch(monkeypatch):
     """_write_tensor_direct_torch does real safetensors header arithmetic, so this stub only captures (key, tensor, dtype)."""
     from unsloth_zoo import saving_utils
 
-    def _capture(mm, header_metadata, length_of_header, key, tensor, dtype):
+    def _capture(mm, header_metadata, length_of_header, key, tensor, dtype, required = False):
         mm.writes.append((key, tensor.detach().clone(), dtype))
 
     monkeypatch.setattr(saving_utils, "_write_tensor_direct_torch", _capture)

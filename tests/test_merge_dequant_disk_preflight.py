@@ -92,10 +92,8 @@ def test_fp8_merged_16bit_refuses_a_disk_that_only_holds_the_fp8_size(tmp_path, 
     out = str(tmp_path / "small")
     with pytest.raises(RuntimeError, match = "Not enough disk space to dequantize"):
         _export(peft_model, base, out, monkeypatch, free = free)
-    # Refused before any rewrite: the staged shard is still the FP8 base.
-    with open(os.path.join(out, "model.safetensors"), "rb") as f:
-        header = json.loads(f.read(int.from_bytes(f.read(8), "little")))
-    assert any(v.get("dtype") == "F8_E4M3" for k, v in header.items() if k != "__metadata__")
+    # Refused before any shard was written.
+    assert not [f for f in os.listdir(out) if ".safetensors" in f]
 
 
 def test_fp8_merged_16bit_passes_a_disk_with_room(tmp_path, monkeypatch):
@@ -104,6 +102,27 @@ def test_fp8_merged_16bit_passes_a_disk_with_room(tmp_path, monkeypatch):
     # One shard: the peak is its 16-bit rewrite beside it, not that plus its own growth.
     needed = _dequantized_shard_bytes(os.path.join(base, "model.safetensors"), 2)
     _export(peft_model, base, str(tmp_path / "fits"), monkeypatch, free = needed + 1)
+
+
+def test_a_base_read_where_it_is_needs_the_whole_new_file(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils
+    base, out = tmp_path / "base", tmp_path / "out"
+    base.mkdir(), out.mkdir()
+    names = ["1.safetensors", "2.safetensors"]
+    for name, tensors in zip(names, _LAYOUTS["together"]):
+        save_file(tensors, str(base / name))
+    sources = {name: str(base / name) for name in names}
+    new = [saving_utils._dequantized_shard_bytes(sources[n], 2) for n in names]
+    monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
+    def check(free):
+        monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
+        saving_utils._check_disk_for_dequantized_export(str(out), names, torch.bfloat16, fp8_cleanup = True, sources = sources)
+    check(sum(new))
+    with pytest.raises(RuntimeError, match = "Nothing was"):
+        check(sum(new) - 1)
+    # The space of an earlier export of the same shard comes back once the new one is in place.
+    (out / names[0]).write_bytes(bytes(1000))
+    check(sum(new) - 1000)
 
 
 def _w():
@@ -171,18 +190,3 @@ def test_dequantized_shard_bytes_widen_only_quantized_weights(tmp_path):
     base = header + 4 + 64 * 64 * 2 + 32
     assert _dequantized_shard_bytes(path, 2) == base + 64 * 64 * 2 + 2048 + 64 * 8 * 4
     assert _dequantized_shard_bytes(path, 2, int_pack_bits = 4) == base + 64 * 64 * 2 + 2048 + 64 * 64 * 2
-
-
-def test_mxfp4_spools_on_the_export_filesystem_count_twice(tmp_path, monkeypatch):
-    from unsloth_zoo import saving_utils
-    save_file({"e.gate_up_proj_blocks": torch.zeros(4, 64, 8, 16, dtype = torch.uint8),
-               "e.gate_up_proj_scales": torch.zeros(4, 64, 8, dtype = torch.uint8)}, str(tmp_path / "1.safetensors"))
-    new = saving_utils._dequantized_shard_bytes(str(tmp_path / "1.safetensors"), 2)
-    monkeypatch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
-    monkeypatch.setattr(saving_utils.tempfile, "tempdir", str(tmp_path))
-    def check(free):
-        monkeypatch.setattr(saving_utils.shutil, "disk_usage", lambda path: _Usage(free * 2, free, free))
-        saving_utils._check_disk_for_dequantized_export(str(tmp_path), ["1.safetensors"], torch.bfloat16, spools = True)
-    check(2 * new)
-    with pytest.raises(RuntimeError):
-        check(2 * new - 1)

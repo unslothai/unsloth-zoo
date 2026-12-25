@@ -1014,6 +1014,7 @@ class _PerLayerTableModel(nn.Module):
 
 
 def test_transformers_4_load_streams_tables_shard_by_shard(monkeypatch):
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 32 * _GiB))
     # No core_model_loading: the per-shard path runs, and the plan counted the tables off the card already.
     import sys
     monkeypatch.setitem(sys.modules, "transformers.core_model_loading", None)
@@ -1047,6 +1048,7 @@ def _transformers_5_loader():
 
 
 def test_transformers_5_reads_a_token_table_in_host_ram(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 32 * _GiB))
     core = _transformers_5_loader()
     want = _tiny_e_model(tmp_path).state_dict()
     name = next(k for k in want if "per_layer" in k and "embed" in k)
@@ -2418,7 +2420,8 @@ def test_layers_to_come_counts_a_partly_loaded_layer_by_what_landed():
     assert out[1] == 2 * one and state.cpu_to_come == one   # not charged twice, the landed half is on host
 
 
-def test_storage_ratio_ignores_a_shared_weight_the_layer_loaded_first():
+def test_storage_ratio_ignores_a_shared_weight_the_layer_loaded_first(monkeypatch):
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 32 * _GiB))
     shared = nn.Linear(256, 256, bias = False, device = "meta")
     layers = nn.ModuleList([nn.Sequential(shared, nn.Linear(16, 16, bias = False, device = "meta")) for _ in range(2)])
     state = _mod._HostLoad([0, 1], "tail")

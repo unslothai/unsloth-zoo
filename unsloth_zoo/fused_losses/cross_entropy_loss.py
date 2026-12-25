@@ -950,11 +950,18 @@ def _forward_quantized_head(lm_head):
     return False
 
 
+def _offloaded_head(lm_head):
+    """accelerate keeps the weight in RAM or on disk: empty here, loaded by its hook for the module's own call only."""
+    while getattr(lm_head, "base_layer", None) is not None: lm_head = lm_head.base_layer
+    weight = getattr(lm_head, "_parameters", {}).get("weight")
+    return weight is not None and weight.device.type == "meta"
+
+
 def lm_head_needs_module_forward(lm_head):
     # A packed head has no dense weight for the fused paths to read.
     if packed_lm_head(lm_head) is not None:
         return True
-    if quantized_head_weight(lm_head):
+    if quantized_head_weight(lm_head) or _offloaded_head(lm_head):
         return True
     # Only a module can carry a PEFT tuner; a plain Linear, or a head object without submodules, has none.
     if lm_head is None or type(lm_head) is torch.nn.Linear or not isinstance(lm_head, torch.nn.Module):
@@ -1431,7 +1438,7 @@ def _module_head_ce_loss(lm_head, hidden_states, labels, mask, n_items, shift_la
         dtype = hidden_states.dtype
         if (weight.is_floating_point() and weight.element_size() >= 2
                 and type(weight) in (torch.Tensor, torch.nn.Parameter)
-                and not _autocast_enabled(weight.device.type)):
+                and not _autocast_enabled((hidden_states if weight.device.type == "meta" else weight).device.type)):
             dtype = weight.dtype
         # An Accelerate hook places the input itself (the weight may be offloaded).
         device = hidden_states.device
