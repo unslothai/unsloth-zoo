@@ -3190,6 +3190,12 @@ def test_grpo_skipped_micro_step_opens_a_window_as_a_zero_gradient(tmp_path, mon
     assert all(mx.array_equal(value, trained[1][key]).item() for key, value in skipped[1].items())
 
 
+def _tower_class(model):
+    """The class of the vision tower's runs: until its weights are read it has another one, which goes at the first run."""
+    loaded = type(model.vision_tower)
+    return getattr(loaded, "_unsloth_reads_when_called", loaded)
+
+
 # Every get_peft_model here pins random_state: an omitted one draws a new adapter per call in a process (#3872),
 # and these tests compare runs within one process.
 def _kept_old_logps_match_scored(monkeypatch, train, rtol=0.0, atol=0.0):
@@ -3333,8 +3339,9 @@ def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, t
     def train():
         model, processor = FastMLXModel.from_pretrained(str(checkpoint), load_in_4bit=False, max_seq_length=1024)
         if not runs:  # the tower as loading leaves it
-            run_tower = type(model.vision_tower).__call__
-            monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: not own and calls.append("tower") or (
+            tower_class = _tower_class(model)
+            run_tower = tower_class.__call__
+            monkeypatch.setattr(tower_class, "__call__", lambda *args, **kw: not own and calls.append("tower") or (
                 mx.concatenate([out := run_tower(*args, **kw), mx.zeros_like(out)], axis=-2)))
         model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=1024, finetune_vision_layers=tower != "frozen")
         if tower == "frozen-lora":
@@ -3388,8 +3395,9 @@ def test_compiled_vision_grpo_first_pass_ratio_is_one(tmp_path, monkeypatch, rec
     def train():
         model, processor = FastMLXModel.from_pretrained(str(checkpoint), load_in_4bit=False, max_seq_length=1024)
         if not trainers:  # the tower as loading leaves it
-            run_tower = type(model.vision_tower).__call__
-            monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: calls.append(1) or run_tower(*args, **kw))
+            tower_class = _tower_class(model)
+            run_tower = tower_class.__call__
+            monkeypatch.setattr(tower_class, "__call__", lambda *args, **kw: calls.append(1) or run_tower(*args, **kw))
         trainers.append(mlx_trainer.MLXGRPOTrainer(FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=8, lora_dropout=0, max_seq_length=1024), processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "out"), max_steps=2, per_device_train_batch_size=4, gradient_accumulation_steps=2, num_generations=4, num_iterations=2, max_completion_length=8, max_seq_length=1024, loss_type="dapo",  # noqa: E501
             beta=0.0, logging_steps=1, seed=3, compile=True, gradient_checkpointing=False, epsilon=1e-7, epsilon_high=1e-7, prefix_grouper=refused),  # noqa: E501
