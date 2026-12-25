@@ -1,0 +1,163 @@
+"""Training on a frozen 4-bit / packed GGUF base on a CPU: each weight is unpacked once and kept while train() runs and
+RAM is free (at most 25%). The losses and gradients are the same bits as without, and leaving frees the weights."""
+
+import gc
+import weakref
+
+import pytest
+
+torch = pytest.importorskip("torch")
+transformers = pytest.importorskip("transformers")
+peft = pytest.importorskip("peft")
+
+from test_cpu_dense_decode import PackedLinear, _generate, _model  # noqa: E402
+from unsloth_zoo.cpu import dense_decode as dd  # noqa: E402
+from unsloth_zoo.cpu import kept_weights as kw  # noqa: E402
+from unsloth_zoo.cpu import runtime  # noqa: E402
+
+
+@pytest.fixture(autouse = True)
+def _env(monkeypatch):
+    for name in ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
+        monkeypatch.delenv(name, raising = False)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+
+
+def _lora(kind):
+    """The packed layers under a plain LoRA (A frozen at random, B trained), as PEFT wraps them."""
+    model = _model(kind).train()
+    torch.manual_seed(1)
+    adapters = []
+    for module in [m for m in model.modules() if dd._kind(m) is not None]:
+        a = torch.randn(module.in_features, 4)
+        b = torch.nn.Parameter(torch.randn(4, module.out_features) * 1e-2)
+        adapters.append(b)
+        module.register_forward_hook(lambda m, args, y, a = a, b = b: y + (args[0].to(a.dtype) @ a @ b).to(y.dtype))
+    return model, adapters
+
+
+def _steps(model, adapters, autocast = False, count = 3, optimizer = True):
+    ids, out = torch.arange(1, 25).view(2, 12), []
+    for _ in range(count):
+        with torch.autocast("cpu", torch.bfloat16, enabled = autocast):
+            loss = model(input_ids = ids, labels = ids).loss
+        loss.backward()
+        out += [loss.detach()] + [b.grad.clone() for b in adapters]
+        with torch.no_grad():
+            for b in adapters:
+                b -= 0.1 * b.grad
+                b.grad = None
+    return out
+
+
+def _packed(model):
+    return [m for m in model.modules() if dd._kind(m) is not None]
+
+
+@pytest.mark.parametrize("autocast", [False, True])
+@pytest.mark.parametrize("kind", ["gguf", "bnb"])
+def test_same_losses_and_gradients_from_one_decode(kind, autocast):
+    want = _steps(*_lora(kind), autocast = autocast)
+    model, adapters = _lora(kind)
+    if kind == "bnb" and autocast:
+        for m in _packed(model):  # as the loader sets it on a CPU with bf16
+            m.compute_dtype = torch.bfloat16
+        reference, reference_adapters = _lora(kind)
+        for m in _packed(reference):
+            m.compute_dtype = torch.bfloat16
+        want = _steps(reference, reference_adapters, autocast = True)
+    before = kw.ENGAGED[0]
+    with kw.kept_training_weights(model):
+        got = _steps(model, adapters, autocast = autocast)
+    assert kw.ENGAGED[0] - before >= 2 * 14  # bitsandbytes sets its compute dtype in the first of the three steps
+    assert len(got) == len(want) and all(torch.equal(a, b) for a, b in zip(got, want))
+    if kind == "gguf":
+        assert {m.decodes for m in _packed(model)} == {1}
+    assert not any("forward" in m.__dict__ for m in model.modules())
+
+
+@pytest.mark.parametrize("why", ["switch", "RAM"])
+def test_nothing_is_kept(monkeypatch, why):
+    model, adapters = _lora("gguf")
+    if why == "switch":
+        monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "0")
+    else:
+        monkeypatch.setattr(runtime, "available_ram", lambda: 4 * 1000)
+    before = kw.ENGAGED[0]
+    with kw.kept_training_weights(model):
+        _steps(model, adapters)
+    assert kw.ENGAGED[0] == before and min(m.decodes for m in _packed(model)) > 1
+
+
+def test_as_many_layers_as_fit(monkeypatch):
+    model, adapters = _lora("gguf")
+    sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
+    monkeypatch.setattr(runtime, "available_ram", lambda: 4 * sum(sizes) // 2)
+    want = _steps(*_lora("gguf"))
+    with kw.kept_training_weights(model):
+        got = _steps(model, adapters)
+        kept = [m.forward._unsloth_kept_weight[2] for m in _packed(model)]
+        assert 0 < sum(w.numel() * 4 for w in kept if w is not None) <= sum(sizes) // 2
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
+def test_rollouts_inside_training(monkeypatch):
+    """A GRPO step: train, generate, train. Generating reads the kept weights and puts the forwards back."""
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "0")
+    model, adapters = _lora("gguf")
+    tokens, logits = _generate(model)
+    with kw.kept_training_weights(model):
+        ids = torch.arange(1, 25).view(2, 12)
+        model(input_ids = ids, labels = ids).loss.backward()
+        for m in _packed(model):
+            m.decodes = 0
+        inside = _generate(model)
+        assert {m.decodes for m in _packed(model)} == {0}
+        assert all(hasattr(m.forward, "_unsloth_kept_weight") for m in _packed(model))
+        model(input_ids = ids, labels = ids).loss.backward()
+        assert {m.decodes for m in _packed(model)} == {0}
+    assert torch.equal(inside[0], tokens) and torch.equal(inside[1], logits)
+
+
+def test_a_changed_weight_is_unpacked_again_and_leaving_frees_them():
+    model, adapters = _lora("gguf")
+    ids = torch.arange(1, 25).view(2, 12)
+    layer = _packed(model)[0]
+    with kw.kept_training_weights(model):
+        first = model(input_ids = ids).logits.detach()
+        weight = weakref.ref(layer.forward._unsloth_kept_weight[2])
+        with torch.no_grad():
+            layer.weight_packed.copy_(layer.weight_packed.flip(0))
+        second = model(input_ids = ids).logits.detach()
+        want = _lora("gguf")[0]
+        with torch.no_grad():
+            _packed(want)[0].weight_packed.copy_(layer.weight_packed)
+        assert not torch.equal(first, second) and torch.equal(second, want(input_ids = ids).logits.detach())
+        weight = weakref.ref(layer.forward._unsloth_kept_weight[2])
+    gc.collect()
+    assert weight() is None
+
+
+def test_a_compiled_layer_reads_the_kept_weight():
+    model, _ = _lora("gguf")
+    layer = _packed(model)[0]
+    x = torch.randn(2, 5, layer.in_features, requires_grad = True)
+    with kw.kept_training_weights(model):
+        want = layer(x)
+        layer.decodes = 0
+        got = torch.compile(lambda x: layer(x), backend = "eager")(x)
+        assert layer.decodes == 0 and torch.equal(got, want)
+
+
+def test_trainer_train_keeps_them(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import trainer as cpu_trainer
+    seen = []
+
+    class Trainer:
+        def train(self):
+            seen.append([hasattr(m.__dict__.get("forward"), "_unsloth_kept_weight") for m in _packed(self.model)])
+    cpu_trainer._patch_cpu_heap_reuse(Trainer)
+    trainer = Trainer()
+    trainer.model = _lora("gguf")[0]
+    trainer.train()
+    assert seen == [[True] * 14] and not any("forward" in m.__dict__ for m in trainer.model.modules())

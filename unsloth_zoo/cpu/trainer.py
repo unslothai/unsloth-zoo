@@ -1150,9 +1150,11 @@ def _patch_cpu_heap_reuse(trainer_cls):
 
     @functools.wraps(original)
     def train(self, *args, **kwargs):
+        from .kept_weights import kept_training_weights
         from .runtime import cpu_heap_reuse, trim_heap_when_freed
         _auto_preference_gradient_checkpointing(self)
-        with _checkpointing_by_batch(self), cpu_heap_reuse() as (engaged, _):
+        with _checkpointing_by_batch(self), cpu_heap_reuse() as (engaged, _), \
+                kept_training_weights(getattr(self, "model", None)):
             try:
                 return original(self, *args, **kwargs)
             finally:

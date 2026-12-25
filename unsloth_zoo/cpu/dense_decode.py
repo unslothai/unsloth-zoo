@@ -36,7 +36,8 @@ def _enabled():
 
 
 def _kind(module):
-    if "forward" in module.__dict__:  # an instance forward (a hook that wraps it) would be bypassed
+    # An instance forward (a hook that wraps it) would be bypassed; kept_weights' only answers from the same weight.
+    if "forward" in module.__dict__ and not hasattr(module.__dict__["forward"], "_unsloth_kept_weight"):
         return None
     if getattr(module, "_unsloth_gguf_packed_linear", False):
         packed = module._parameters.get("weight_packed", None)
@@ -287,15 +288,19 @@ class dense_decode:
         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
         packs = _rollout_packs(self.model, found + head, self.rows)
         for module, kind in found + head:
-            dense = module.forward if kind == "head" else _dense_forward(module, kind, module.forward, room)
+            before = module.__dict__.get("forward")
+            unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,))[-1] is not None
+            dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
             module.forward = _kept_forward(module, kind, module.forward, dense, packs)
-            self._patched.append(module)
+            self._patched.append((module, before))
         self.active = len(self._patched)
         return self
 
     def __exit__(self, *exc):
-        for module in self._patched:
+        for module, before in self._patched:
             module.__dict__.pop("forward", None)
+            if before is not None:
+                module.forward = before
         if self._patched:
             from .runtime import _trim_if_idle
             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
