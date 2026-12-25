@@ -37,7 +37,9 @@ def exported():
     return getattr(importlib.import_module("transformers"), name)
 if touch:
     looked_up(), exported()
+import unsloth_zoo.compiler
 from unsloth_zoo.compiler import unsloth_compile_transformers
+unsloth_zoo.compiler.OLD_TRITON_VERSION = False  # Windows runners have no triton: the class is swapped all the same
 modeling = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
 before = getattr(modeling, name)
 def compile_again():
