@@ -219,6 +219,37 @@ def allow_custom_autograd_functions_in_aot_cache():
 pass
 
 
+_CACHEABLE_GRAPH_FUNCTIONS = ("unsloth.import_fixes._sdpa_math_only", "unsloth.import_fixes._sdpa_without_cudnn")
+
+
+def allow_sdpa_guards_in_aot_cache():
+    """Declare our SDPA guards cacheable; the value digests the guard file and SDPA switches, so an edit to either misses."""
+    if os.environ.get("UNSLOTH_CACHE_SDPA_GUARDS", "1").strip() == "0":
+        return False
+    import sys
+    fixes = sys.modules.get("unsloth.import_fixes")
+    if fixes is None:
+        return False
+    try:
+        import hashlib
+
+        import torch._inductor.config as inductor_config
+        from unsloth_zoo.torch_config import set_torch_config
+
+        marked = dict(inductor_config.unsafe_marked_cacheable_functions)
+        with open(fixes.__file__, "rb") as file:
+            digest = hashlib.sha256(file.read())
+        switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("UNSLOTH_") and "SDPA" in k)
+        digest.update(repr((sys.platform, switches)).encode())
+        for name in _CACHEABLE_GRAPH_FUNCTIONS:
+            marked.setdefault(name, digest.hexdigest())
+        set_torch_config(inductor_config, "unsafe_marked_cacheable_functions", marked)
+    except Exception:
+        return False
+    return True
+pass
+
+
 _DEBUG_ENV_SAVED = {}
 
 
@@ -315,6 +346,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # AOTAutograd cache env override was renamed. Set the current name too so
     # backward graphs are also cached on disk across process restarts.
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    allow_sdpa_guards_in_aot_cache()
     allow_custom_autograd_functions_in_aot_cache()
     from unsloth_zoo.inductor_libdevice_order import patch_libdevice_before_lookup
     patch_libdevice_before_lookup()
