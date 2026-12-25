@@ -465,18 +465,21 @@ def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     kept.note(3 * gb)
     kept.note(2 * gb)  # the second half of the same step
     kept.note(4 * gb)
+    assert kept.missing() == 0
     assert kept.room(5 * gb) == gb and kept.room(gb // 2) == gb // 2
     kept.note(3 * gb)  # the step after the next rollout
     assert kept.room(5 * gb) == 2 * gb
     kept.note(gb // 2)
-    assert kept.room(5 * gb) == 0
-    kept.gave_back(gb)  # the copies were dropped since
+    assert kept.missing() == gb // 2
+    kept.gave_back(gb // 4)
+    assert kept.missing() == gb // 4 and kept.room(5 * gb) == 0
+    kept.gave_back(3 * gb // 4)  # the copies were dropped since
     assert kept.room(5 * gb) == gb // 2
 
 
-@pytest.mark.parametrize("left_by_the_step, grows", [(1 << 30, False), (3 << 30, True)])
-def test_no_more_layers_are_kept_than_the_training_step_can_bear(monkeypatch, left_by_the_step, grows):
-    """The room before each rollout would take 3 more layers; the step itself leaves only 1 GB."""
+@pytest.mark.parametrize("left_by_the_step, then", [(1 << 30, "same"), (3 << 30, "more"), ((1 << 30) - 20000, "fewer"), (1 << 20, "none")])
+def test_the_training_step_decides_how_many_layers_stay(monkeypatch, left_by_the_step, then):
+    """The room before each rollout would take 3 more layers each time."""
     if not runtime.cpu_bf16_supported():
         monkeypatch.setattr(dd, "_pack_library", lambda dtype, model, rows: "fbgemm")
     else:
@@ -504,5 +507,12 @@ def test_no_more_layers_are_kept_than_the_training_step_can_bear(monkeypatch, le
             counts.append(sum(m in dd._KEPT for m in layers))
             trainer.training_step()
     assert 0 < counts[0] < len(layers)
-    assert (counts[-1] > counts[0]) == grows
+    if then == "more":
+        assert counts[0] < counts[1] < counts[2]
+    elif then == "same":
+        assert counts[0] == counts[1] == counts[2]
+    elif then == "fewer":  # 20,000 bytes more each time, as the reading is faked
+        assert counts[0] > counts[1] > 0
+    else:
+        assert counts[1:] == [0, 0]
     assert runtime.kept_beside_steps.low is None and "training_step" not in vars(trainer)

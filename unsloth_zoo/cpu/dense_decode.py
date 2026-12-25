@@ -125,11 +125,17 @@ def _is_current(entry, module, kind):
     return entry[3]() is _packed(module, kind) and entry[0] == _key(module, kind)
 
 
+def _drop(module):
+    """The bytes that are free then."""
+    entry = _KEPT.pop(module, None)
+    return 0 if entry is None or entry[2] is None else 2 * module.in_features * module.out_features
+
+
 def release_kept_packs(model):
     from .runtime import kept_beside_steps
-    dropped = [(module, None) for module in model.modules() if (entry := _KEPT.pop(module, None)) is not None and entry[2] is not None]
-    kept_beside_steps.gave_back(2 * _numel(dropped))
-    return len(dropped)
+    freed = sum(map(_drop, model.modules()))
+    kept_beside_steps.gave_back(freed)
+    return freed
 
 
 def _fits_fp16(weight):
@@ -161,6 +167,7 @@ def _dense_head(model):
 
 def _kept_packs(found, library, rows):
     from .runtime import kept_beside_steps, room_for
+    kept_beside_steps.shrink([module for module, _ in found], _drop)
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:

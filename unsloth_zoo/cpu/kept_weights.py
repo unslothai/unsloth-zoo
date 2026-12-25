@@ -160,7 +160,7 @@ class kept_training_weights:
             if ram_is_short():
                 self._give_back()
                 release_kept_packs(self.model)
-            if not kept_beside_steps.partial:
+            if not kept_beside_steps.watch_this_step():
                 return original(*args, **kwargs)
             watched = _Room()
             watched.watch()

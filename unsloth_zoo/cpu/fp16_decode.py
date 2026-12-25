@@ -230,6 +230,7 @@ def _prepare(model, partial = False):
     from .runtime import kept_beside_steps, ram_is_short, room_for, room_for_copies
     if ram_is_short():
         release_fp16_decode(model)
+    kept_beside_steps.shrink(list(model.modules()), _drop)
     stale, ready = [], []
     for module, is_head, owner in _candidates(model):
         key = _key(module, owner)
@@ -331,15 +332,17 @@ def _decode_forward(module, owner, key, parts, forward):
     return wrapped
 
 
+def _drop(module):
+    """The bytes that are free then."""
+    entry = _PACKS.pop(module, None)
+    return 0 if entry is None or entry[1] is None else 2 * module.weight.numel()
+
+
 def release_fp16_decode(model):
     """Drops the packs of ``model``'s modules (for_inference: eval-mode generate never reads them)."""
     from .runtime import kept_beside_steps
-    dropped = 0
-    for module in model.modules() if isinstance(model, torch.nn.Module) else ():
-        if (entry := _PACKS.pop(module, None)) is not None:
-            kept_beside_steps.gave_back(2 * module.weight.numel() if entry[1] is not None else 0)
-            dropped += 1
-    return dropped
+    if isinstance(model, torch.nn.Module):
+        kept_beside_steps.gave_back(sum(map(_drop, model.modules())))
 
 
 class fp16_decode:

@@ -1394,6 +1394,7 @@ def available_ram():
 
 
 _COPY_RESERVE_MAX, _TRAINING_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 2 << 30, 3 << 30, 1 << 30, 0.2
+_STEP_LEAVES = 1 << 30
 _COPY_GIVE_BACK = 3 << 29  # 1.5 GB
 
 
@@ -1437,8 +1438,8 @@ def room_for(wanted, read):
 
 
 class _KeptBesideSteps:
-    """Free RAM before a rollout does not tell what the training step after it needs. While some layers did not fit, the
-    lowest free RAM of each training step is noted, and the next rollout keeps more layers only if that left over 1 GB."""
+    """Free RAM before a rollout does not tell what the training step after it needs. Where RAM is tight, the lowest free
+    RAM of each training step is noted: the next rollout keeps as many layers as would have left the step 1 GB."""
 
     def __init__(self):
         self.reset()
@@ -1450,7 +1451,18 @@ class _KeptBesideSteps:
         self.used = True
         if self.low is None:
             return room
-        return max(0, min(room, (self.low - _COPY_RESERVE_MIN) / _local_world_size()))
+        return max(0, min(room, (self.low - _STEP_LEAVES) / _local_world_size()))
+
+    def watch_this_step(self):
+        """Some layers did not fit, or the step starts with less than twice the RAM that copies leave free."""
+        if self.partial:
+            return True
+        available = available_ram()
+        return available is not None and available < 2 * copy_ram_reserve()
+
+    def missing(self):
+        """Bytes that would have to be given back for the last step to leave 1 GB."""
+        return 0 if self.low is None or self.used else max(0, (_STEP_LEAVES - self.low) / _local_world_size())
 
     def note(self, low):  # gradient accumulation: several steps between two rollouts
         self.low, self.used = low if self.used else min(self.low, low), False
@@ -1458,6 +1470,14 @@ class _KeptBesideSteps:
     def gave_back(self, size):
         if self.low is not None:
             self.low += size
+
+    def shrink(self, modules, drop):
+        """At a rollout: copies go, the last layer first, until the step before it would have left 1 GB."""
+        for module in reversed(modules):
+            if not self.missing():
+                break
+            self.gave_back(drop(module))
+        self.used, self.partial = True, False
 
 
 kept_beside_steps = _KeptBesideSteps()

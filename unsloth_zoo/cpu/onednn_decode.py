@@ -94,14 +94,16 @@ def _decode_forward(module, owner, key, dtype, packed, forward):
     return wrapped
 
 
+def _drop(module):
+    """The bytes that are free then."""
+    entry = _PACKS.pop(module, None)
+    return 0 if entry is None else entry[1].itemsize * module.weight.numel()
+
+
 def release_onednn_decode(model):
     from .runtime import kept_beside_steps
-    dropped = 0
-    for module in model.modules() if isinstance(model, torch.nn.Module) else ():
-        if (entry := _PACKS.pop(module, None)) is not None:
-            kept_beside_steps.gave_back(entry[1].itemsize * module.weight.numel())
-            dropped += 1
-    return dropped
+    if isinstance(model, torch.nn.Module):
+        kept_beside_steps.gave_back(sum(map(_drop, model.modules())))
 
 
 def _has_packed_layers(model):
@@ -128,6 +130,7 @@ class onednn_decode:
             return []
         if ram_is_short():
             release_onednn_decode(model)
+        kept_beside_steps.shrink(list(model.modules()), _drop)
         from .ops import Bf16StoredLinear
         autocast = _autocast_dtype()
         ready, todo = [], []
