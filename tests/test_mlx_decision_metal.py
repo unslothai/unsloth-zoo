@@ -757,6 +757,24 @@ def test_clef_trains_decoder_adapters_and_head_at_their_own_rates(clef, encoder_
     assert [len(row) for row in clef_logits(network, items)[0]] == [3, 2]
 
 
+def test_clef_step_does_not_depend_on_how_it_is_split_into_micro_batches(clef):
+    pipeline, _, item = clef
+    items = [item("hello " * 20), item("bye", count = 1), item("hi there"), item("yes", count = 1)]
+    start, runs = tree_map(mx.array, pipeline.head.parameters()), []
+    for batch_size, accumulation in ((4, 1), (2, 2), (1, 4)):
+        network = ClefNetwork(pipeline)
+        network.encoder.freeze()
+        network.head.update(start)
+        args = _config(per_device_train_batch_size = batch_size, gradient_accumulation_steps = accumulation, max_steps = 1, logging_steps = 1)
+        trainer = MLXDecisionTrainer(network, args, items)
+        trainer.train()
+        runs.append([trainer.state.log_history[0][name] for name in ("loss", "grad_norm")])
+        # The longest record runs first when accumulating.
+        assert accumulation == 1 or trainer._epoch_batches(0)[0][0] == 0
+    for run in runs[1:]:
+        assert run == pytest.approx(runs[0], rel = 1e-3)
+
+
 def _reference_loss(rows, ordinal, smoothing, brier, weight):
     # The loss of unsloth's torch DecisionTrainer, one decision (its logits and target) at a time.
     losses, apart = [], []
