@@ -122,6 +122,95 @@ def test_compiled_gather_has_no_index_check(tmp_path):
     assert "device_assert" not in code
 
 
+_ASSERT_CHILD = textwrap.dedent("""
+    import json, re, sys, types
+    sys.path.insert(0, sys.argv[1])
+    import torch, unsloth_zoo
+    from unittest import mock
+    import torch._inductor.compile_fx, torch._inductor.scheduler
+    import torch._inductor.config as config
+    from torch._inductor.debug import DebugContext
+    from torch._inductor.decomposition import select_decomp_table
+    from torch._inductor.graph import GraphLowering
+    from torch._inductor.runtime.hints import DeviceProperties
+    from torch._inductor.virtualized import V
+    from torch._subclasses import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from unsloth_zoo.temporary_patches.common import apply_inductor_correctness_workarounds
+
+    known = dict(type = "cuda", index = 0, multi_processor_count = 100, cc = 120, major = 12, warp_size = 32,
+                 regs_per_multiprocessor = 65536, max_threads_per_multi_processor = 2048, max_threads_per_block = 1024)
+    properties = DeviceProperties(**{k: known[k] for k in DeviceProperties._fields})
+    raw = types.SimpleNamespace(name = "fake", minor = 0, total_memory = 1 << 34, **known)
+    for target, value in {
+        "torch.version.cuda": "13.0",
+        "torch.cuda.is_available": lambda: True,
+        "torch.cuda.device_count": lambda: 1,
+        "torch.cuda.current_device": lambda: 0,
+        "torch.cuda._lazy_init": lambda: None,
+        "torch.cuda.get_device_properties": lambda *a, **k: raw,
+        "torch.cuda.get_device_capability": lambda *a, **k: (12, 0),
+        "torch._inductor.scheduler.has_triton": lambda *a: True,
+        "torch.utils._triton.triton_hash_with_backend": lambda: "fake",
+    }.items():
+        mock.patch(target, value).start()
+    mock.patch.object(DeviceProperties, "create", staticmethod(lambda device: properties)).start()
+    apply_inductor_correctness_workarounds()
+
+    def checked(t):
+        torch._assert_async(torch.logical_not(((t < 0) | (t >= 8)).any()), "probe")
+        return t + 1
+    def two(t, u):
+        bad = ((t < 0) | (t >= 8)).any()
+        torch._assert_async(torch.logical_not(bad), "probe")
+        return t.sum(), u.sum()
+    def gather(x, t):
+        return torch.ops.aten.index.Tensor(x, [t])
+
+    def kernels(fn, *shapes, **options):
+        mode = FakeTensorMode()
+        with mode:
+            args = [torch.empty(shape, dtype = dtype, device = "cuda") for shape, dtype in shapes]
+            graph = make_fx(fn, decomposition_table = select_decomp_table())(*args)
+            lowering = GraphLowering(graph)
+            with config.patch(options), V.set_graph_handler(lowering), V.set_fake_mode(mode), DebugContext():
+                lowering.run(*args)
+                code = lowering.codegen()[0]
+        code = getattr(code, "value", code)
+        return [("tl.device_assert(" in k, "'assert_indirect_indexing': True" in k)
+                for k in re.split("async_compile.triton[(]", code)[1:]]
+
+    index = ((64,), torch.long)
+    print(json.dumps({
+        "checked": kernels(checked, index),
+        "combo": kernels(two, index, ((96,), torch.float32), combo_kernels = True, benchmark_combo_kernel = False),
+        "gather": kernels(gather, ((64, 512), torch.float32), index),
+    }))
+""")
+
+
+@pytest.mark.skipif(_minor() < (2, 14), reason = "the fake GPU follows torch 2.14's Inductor")
+def test_explicit_asserts_survive_without_the_index_check():
+    pytest.importorskip("triton")
+    import json
+    env = dict(os.environ, UNSLOTH_ALLOW_CPU = "1", CUDA_VISIBLE_DEVICES = "")
+    env.pop("UNSLOTH_COMPILED_INDEX_CHECK", None)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, "-c", _ASSERT_CHILD, root], env = env, capture_output = True, text = True, timeout = 600)
+    assert out.returncode == 0, out.stderr[-4000:]
+    found = json.loads(out.stdout.strip().splitlines()[-1])
+    # Per kernel: (holds an assert, built with Triton's debug on). Without debug Triton drops the assert.
+    assert found == {"checked": [[True, True]], "combo": [[True, True]], "gather": [[False, False]]}
+
+
+@pytest.mark.parametrize("held, expected", [(True, True), (False, False)])
+def test_only_kernels_with_an_assert_keep_debug(held, expected):
+    from unsloth_zoo.temporary_patches.common import _wrap_codegen_keep_explicit_asserts
+    body = "tl.device_assert(tmp0, 'probe')" if held else "tmp0 = tl.load(in_ptr0)"
+    code = _wrap_codegen_keep_explicit_asserts(lambda self: "{'assert_indirect_indexing': False}\n" + body)(None)
+    assert ("'assert_indirect_indexing': True" in code) == expected
+
+
 def test_compiled_cuda_dropout_never_uses_rand4x():
     import unsloth_zoo  # noqa: F401  (applies the workaround at import)
     try:
