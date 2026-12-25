@@ -264,12 +264,13 @@ def test_muse_glimmer_fp16_vision_after_dtype_change(
         patch_mode="patched" if compiled else "unpatched",
     )
     embed, vision_call = glimmer_eager_methods
+    tower_class = type(model.vision_tower)._unsloth_reads_when_called  # its weights are still unread
     if compiled:
         assert type(model).get_input_embeddings.__module__ == mc.__name__
-        assert type(model.vision_tower).__call__.__module__ == mc.__name__
+        assert tower_class.__call__.__module__ == mc.__name__
     else:
         assert type(model).get_input_embeddings is embed
-        assert type(model.vision_tower).__call__ is vision_call
+        assert tower_class.__call__ is vision_call
     model.set_dtype(mx.float16)
     grid = mx.array([[1, 4, 8]])
 

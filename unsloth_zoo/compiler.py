@@ -5844,57 +5844,6 @@ def patch_lora_forwards(torch_compile_options):
 pass
 
 
-def patch_residual_stream(source):
-    # All Unsloth Zoo code licensed under LGPLv3
-
-    # if self.is_gated: hidden_state = self.gate_ffn.tanh() * hidden_state
-    # if self.is_gated: hidden_state = self.gate_attn.tanh() * hidden_state
-    source = re.sub(
-        r"if self\.([^\(]{2,})\:\n"
-        r"[\s]{4,}"
-        r"(hidden\_state(?:s)?) \= ([^\s]{4,}) \* \2\n"
-        r"[\s]{4,}"
-        r"\2 \= residual \+ \2",
-        r"\2 = residual + \2 * (\3 if self.\1 else 1.0)",
-        source,
-    )
-
-    # hidden_states = residual + self.cross_attn_mlp_gate.tanh() * hidden_states
-    # hidden_states = residual + hidden_states * self.residual_multiplier
-    matches = re.findall(
-        r"[\s]{4,}"
-        r"((hidden\_state(?:s)?) \= residual \+ "
-        r"(?:"
-        r"(?:\2 \* ([^\n]{3,}))"
-        r"|"
-        r"(?:([^\n]{3,}) \* \2)"
-        r"))\n",
-        source,
-    )
-    if len(matches) == 0:
-        return source
-
-    for (
-        full_match,
-        h,
-        left,
-        right,
-    ) in matches:
-        s = left or right
-        replace = (
-            f"s = {s}; {h} = "
-            f"torch.add(residual, {h}, alpha = s) "
-            f"if type(s) is float else "
-            f"torch.addcmul(residual, {h}, s)\n"
-        )
-        source = source.replace(full_match, replace)
-    pass
-    return source
-
-
-pass
-
-
 def patch_gradient_accumulation(modeling_file, module):
     # All Unsloth Zoo code licensed under LGPLv3
 
@@ -7872,29 +7821,6 @@ def unsloth_compile_transformers(
             )
             bad_torch_modules.add(module)
             disable_modules.add(module)
-        pass
-
-        # Check for residual streams optimizations
-        if fast_residual_stream and "residual" in source:
-            new_source = patch_residual_stream(source)
-            if new_source != source:
-                try:
-                    new_module = create_standalone_class(
-                        module,
-                        model_location,
-                        functions,
-                        fullgraph=False,
-                        disable=disable,
-                        forward_source=new_source,
-                    )
-                    print(f"Unsloth: Faster residual stream for {module}")
-                    all_standalone_classes[module] = new_module
-                except Exception as e:
-                    print(
-                        f"Unsloth: Failed faster residual stream {module} with error = {str(e)}"
-                    )
-                    continue
-            pass
         pass
     pass
     # Import allow-list for the generated cache, not a compile list: the emitted
