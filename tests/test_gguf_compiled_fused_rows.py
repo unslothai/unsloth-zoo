@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Which compiled calls of a packed GGUF linear multiply from the packed blocks, and how many graphs that costs.
-Dynamo is real; only the device probes are replaced, so this runs without a GPU."""
+"""Route and graph count of compiled packed GGUF linears: real Dynamo, faked device probes, no GPU."""
 
 import pytest
 import torch
@@ -39,7 +38,6 @@ def route(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", None)
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: False)
     monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", 0)
-    # The op itself decodes: what is under test is the choice, not the kernels.
     monkeypatch.setattr(gguf_ops, "_linear_impl", lambda x, *a: torch.nn.functional.linear(x, dense))
     graphs = []
 
@@ -67,7 +65,6 @@ def route(monkeypatch):
 
 
 def test_batch_sizes_share_one_graph_on_each_side_of_the_limit(route):
-    # Rollouts: a long prompt pass, then one token per step for changing batch sizes.
     assert route(4, 64) == [False]
     first = route(4, 1) + route(2, 1)
     assert first and all(first), first
@@ -100,13 +97,12 @@ def test_one_limit_for_eager_and_compiled(monkeypatch):
     monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: 0)
     monkeypatch.setattr(gguf_ops, "_gemv_rows_max", lambda *a: 8)
     rows = lambda x, shape = (N, K): gguf_ops._linear_fused_rows(x, T.Q4_K, shape)
-    assert rows(x) == 8  # below sm80 the multi-row GEMV sets the limit
+    assert rows(x) == 8
     assert rows(x.float()) == 0
-    # Small weights: compiled code decodes them, eager keeps its route.
     assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N, K), compiled = True) == 0
     assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N + 1, K), compiled = True) == 8
     monkeypatch.setattr(gguf_ops, "_fused_max_rows", lambda *a: 2 * CAP)
-    assert rows(x) == 2 * CAP  # eager as before
+    assert rows(x) == 2 * CAP
     assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N + 1, K), compiled = True) == CAP
     monkeypatch.setattr(gguf_ops, "_FUSED_MAX_ROWS", 4)
     assert rows(x) == 4

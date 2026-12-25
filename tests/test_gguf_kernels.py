@@ -405,8 +405,7 @@ def test_compile_fullgraph_no_breaks():
 @pytest.mark.parametrize("ggml_type", [T.Q4_K, T.Q6_K, T.Q8_0, T.IQ4_XS], ids = _id)
 def test_compiled_graph_launches_the_dequant_kernel(ggml_type, monkeypatch):
     # Under torch.compile (symbolic row count) dequantize / linear / dX launch the Triton dequantize kernel from the
-    # graph (no custom-op call per use): bitwise dequantize + aten matmul, the dense product, above the fused row limit.
-    # Up to that limit the linear keeps the fused custom op, bitwise its eager run, as a single row keeps the GEMV.
+    # graph: bitwise dequantize + aten matmul above the fused row limit; up to it the linear is its eager custom op.
     monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", 0)
     dtype = _half()
     N, K = 48, _row_length(ggml_type, 4)
