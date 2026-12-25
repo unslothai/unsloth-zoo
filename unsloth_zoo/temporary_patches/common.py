@@ -97,6 +97,15 @@ def _mix_order_reduction_is_buggy():
 pass
 
 
+def _gather_index_check_is_buggy():
+    """NVIDIA: with Inductor's index bounds check (tl.device_assert), one compiled gather read the wrong rows on sm_120
+    (DeepSeek-V4.1 float32 logits 61% off, Triton 3.8). UNSLOTH_COMPILED_INDEX_CHECK=1 keeps it on."""
+    if os.environ.get("UNSLOTH_COMPILED_INDEX_CHECK", "0") == "1": return False
+    if torch.version.cuda is None: return False
+    return hasattr(torch._inductor.config, "assert_indirect_indexing")
+pass
+
+
 def _rand4x_is_buggy():
     """2.13 / 2.14 tl.rand4x dropout gives a different mask under no_grad, so a reentrant checkpoint
     recompute mismatches its forward. 2.15 adds config.use_rand4x (off); TORCHINDUCTOR_USE_RAND4X=1 keeps it."""
@@ -205,6 +214,14 @@ def apply_inductor_correctness_workarounds():
         except Exception as error:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: Could not disable Inductor mix-order reduction: {error}")
+    if _gather_index_check_is_buggy():
+        try:
+            from unsloth_zoo.torch_config import set_torch_config
+            set_torch_config(torch._inductor.config, "assert_indirect_indexing", False)
+            active.append("gather_index_check")
+        except Exception as error:
+            if UNSLOTH_ENABLE_LOGGING:
+                logger.warning(f"Unsloth: Could not turn off Inductor's index bounds check: {error}")
     if _rand4x_is_buggy():
         try:
             from torch._inductor.codegen.triton import TritonOverrides

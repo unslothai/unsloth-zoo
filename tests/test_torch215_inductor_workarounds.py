@@ -14,7 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Mix-order (2.10-2.14) and rand4x dropout (2.13-2.14) are off until 2.15 unless opted in."""
+"""Mix-order (2.10-2.14) and rand4x dropout (2.13-2.14) are off until 2.15 unless opted in; the index check of compiled
+gathers is off on NVIDIA."""
 
 import os
 import subprocess
@@ -72,6 +73,53 @@ def test_mix_order_reduction_off_on_every_thread():
     thread.start()
     thread.join()
     assert seen == [False]
+
+
+@pytest.mark.parametrize("cuda, keep, expected", [("13.0", "0", False), ("13.0", "1", True), (None, "0", True)])
+def test_index_check_is_off_on_nvidia_on_every_thread(monkeypatch, cuda, keep, expected):
+    import threading
+    import torch._inductor.config as config
+    from unsloth_zoo.temporary_patches.common import apply_inductor_correctness_workarounds
+    from unsloth_zoo.torch_config import set_torch_config
+    before = config.assert_indirect_indexing
+    monkeypatch.setattr(torch.version, "cuda", cuda)
+    monkeypatch.setenv("UNSLOTH_COMPILED_INDEX_CHECK", keep)
+    try:
+        set_torch_config(config, "assert_indirect_indexing", True)
+        apply_inductor_correctness_workarounds()
+        seen = [config.assert_indirect_indexing]
+        thread = threading.Thread(target = lambda: seen.append(config.assert_indirect_indexing))
+        thread.start()
+        thread.join()
+    finally:
+        set_torch_config(config, "assert_indirect_indexing", before)
+    assert seen == [expected] * 2
+
+
+_GATHER_CHILD = textwrap.dedent("""
+    import sys
+    sys.path.insert(0, sys.argv[1])
+    import unsloth_zoo, torch
+    def window_rows(kv):
+        rows = kv.shape[1] - 1
+        end = torch.arange(rows, device = kv.device).unsqueeze(1)
+        slots = (end - 127).clamp(min = 0) + torch.arange(min(rows, 128), device = kv.device)
+        return kv[torch.zeros(1, 1, 1, dtype = torch.long, device = kv.device), torch.where(slots > end, rows, slots)[None]]
+    kv = torch.arange(65, device = "cuda").float()[None, :, None].repeat(1, 1, 512)
+    assert torch.equal(torch.compile(window_rows, dynamic = True, fullgraph = True)(kv), window_rows(kv))
+    print("DONE")
+""")
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and torch.version.cuda), reason = "Inductor writes Triton kernels on a GPU only")
+def test_compiled_gather_has_no_index_check(tmp_path):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, TORCH_LOGS = "output_code", TORCHINDUCTOR_CACHE_DIR = str(tmp_path))
+    out = subprocess.run([sys.executable, "-c", _GATHER_CHILD, root], env = env, capture_output = True, text = True, timeout = 600)
+    assert out.returncode == 0 and "DONE" in out.stdout, out.stderr[-4000:]
+    code = out.stdout + out.stderr
+    assert "tl.load(" in code
+    assert "device_assert" not in code
 
 
 def test_compiled_cuda_dropout_never_uses_rand4x():
