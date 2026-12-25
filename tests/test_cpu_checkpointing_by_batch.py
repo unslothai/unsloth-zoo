@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""CPU GRPO / RLOO / DPO with use_gradient_checkpointing = "unsloth": each policy forward recomputes only the layers
-whose activations do not fit in RAM, and the trained weights stay bit for bit the same."""
-
 import dataclasses
 
 import pytest
@@ -21,7 +18,6 @@ def _reward(completions, **kwargs):
 
 
 def _train(tmp_path, monkeypatch, task, ram = 1 << 40, choice = "unsloth", env = None, reentrant = False):
-    """(grad-enabled forwards per layer, trained weights, model, trainer) after two steps."""
     from datasets import Dataset
 
     from unsloth_zoo.cpu import trainer as cpu_trainer
@@ -82,7 +78,6 @@ def test_nothing_is_recomputed_when_it_fits(tmp_path, monkeypatch, capsys, task)
     assert every == [2 * n for n in once] and once[0] > 0
     assert "recomputes 0 of 2 layers" in capsys.readouterr().out
     _same(on, off)
-    # The model and the arguments are as they were: checkpointing on, no hooks left.
     layers = [m for m in model.modules() if type(m).__name__ == "LlamaDecoderLayer"]
     assert all(layer.gradient_checkpointing for layer in layers) and trainer.args.gradient_checkpointing
     hooks = [h for m in model.modules() for h in (*m._forward_pre_hooks.values(), *m._forward_hooks.values())]
@@ -92,7 +87,6 @@ def test_nothing_is_recomputed_when_it_fits(tmp_path, monkeypatch, capsys, task)
 
 @pytest.mark.parametrize("task", ["GRPO", "RLOO"])
 def test_generation_runs_without_the_hooks(tmp_path, monkeypatch, task):
-    """Hooks on the model made every generated token slower on some CPUs."""
     _skip_legacy(task)
     from unsloth_zoo.cpu import trainer as cpu_trainer
     seen = []
@@ -138,7 +132,7 @@ def test_only_the_layers_that_do_not_fit_are_recomputed(tmp_path, monkeypatch, e
 
 def test_eager_layers_follow_the_budget():
     from unsloth_zoo.cpu import trainer as cpu_trainer
-    estimate = (1000, 100, 9, 10, 100)  # total, loss, layers, a checkpointed layer's input, one layer
+    estimate = (1000, 100, 9, 10, 100)
     base = 100 + 9 * 10 + 100
     assert cpu_trainer._eager_layers(estimate, 1000) == 9
     assert [cpu_trainer._eager_layers(estimate, base + extra) for extra in (-1, 89, 90, 270, 700)] == [0, 0, 1, 3, 7]
@@ -157,7 +151,6 @@ def test_every_layer_is_recomputed(tmp_path, monkeypatch, why):
 
 
 def test_logits_to_keep_bounds_the_unchunked_loss(tmp_path, monkeypatch):
-    """TRL's GRPO without the chunked scorer keeps only the completion's logits."""
     from unsloth_zoo.cpu import trainer as cpu_trainer
     seen = []
     original = cpu_trainer._checkpointing_by_batch._loss_rows
@@ -171,7 +164,6 @@ def test_logits_to_keep_bounds_the_unchunked_loss(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("room, expected", [(2, [0, 0]), (1, [0, 2])])
 def test_two_forwards_of_one_loss_share_the_limit(tmp_path, monkeypatch, room, expected):
-    """TRL < 0.24 scores the chosen and the rejected rewards in two forwards, both kept until backward."""
     from types import SimpleNamespace
 
     from unsloth_zoo.cpu import trainer as cpu_trainer
@@ -196,7 +188,7 @@ def test_two_forwards_of_one_loss_share_the_limit(tmp_path, monkeypatch, room, e
     needed = cpu_trainer._activation_bytes_without_checkpointing(model, 2, 8, True)
     monkeypatch.setattr(cpu_trainer, "available_ram", lambda: 2 * room * needed + cpu_trainer._optimizer_bytes(model))
     with cpu_trainer._checkpointing_by_batch(trainer):
-        for _ in range(2):  # the next step starts from the whole limit again
+        for _ in range(2):
             recomputed.clear()
             loss = trainer.compute_loss()
             assert recomputed == expected

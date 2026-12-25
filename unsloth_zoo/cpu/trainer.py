@@ -926,7 +926,6 @@ def _decoder_layers(model, count):
 
 
 def _checkpointed_decoder_layers(model, count):
-    """_decoder_layers when checkpointing is on for every one of them, else None."""
     found = _decoder_layers(model, count)
     if found is None or not all(getattr(module, "gradient_checkpointing", False) for module in found):
         return None
@@ -955,7 +954,6 @@ def restore_partial_checkpointing(model):
 
 
 def _eager_layers(estimate, budget):
-    """How many decoder layers can keep their activations within budget; the others recompute them."""
     needed, loss, layers, kept_input, per_layer = estimate
     if needed <= budget:
         return layers
@@ -1920,13 +1918,9 @@ def _auto_preference_gradient_checkpointing(trainer):
 
 
 class _checkpointing_by_batch:
-    """While a TRL RL or preference trainer trains with use_gradient_checkpointing = "unsloth": each policy forward
-    recomputes only the decoder layers whose activations do not fit, from the batch's real shape. GRPO and RLOO know
-    their row length only then, and TRL checkpoints every layer again after a no-grad forward, so a choice made
-    before training would not last. Half of the RAM left free at the first such forward is the limit for all of them.
-    The flags matter during the forward only: backward follows the recorded graph.
-    The hooks are on the model during compute_loss only, because they slow down generating.
-    UNSLOTH_CPU_AUTO_GC=0 and UNSLOTH_CPU_PARTIAL_GC=0 turn it off, wholly or for a part of the layers."""
+    """Layers to recompute are decided per forward: GRPO and RLOO know their row length only then, and TRL re-enables
+    checkpointing after no-grad forwards. The flags matter only during the forward: backward follows the recorded graph.
+    Hooks are on the model only during compute_loss: they slow down generating."""
 
     def __init__(self, trainer):
         self.trainer, self.budget = trainer, None
@@ -1970,7 +1964,6 @@ class _checkpointing_by_batch:
         self.trainer.compute_loss, self.installed = compute_loss, True
 
     def _find(self):
-        """(causal LM or None, module that runs the decoder layers) when the choice applies to this trainer."""
         trainer, model = self.trainer, getattr(self.trainer, "model", None)
         owner = next((klass for klass in type(trainer).__mro__ if klass.__module__.startswith("trl.")), None)
         name = owner.__module__.rsplit(".", 1)[-1] if owner is not None else ""
@@ -2004,7 +1997,6 @@ class _checkpointing_by_batch:
         self.call = kwargs
 
     def _loss_rows(self, length):
-        """(length the logits cover, whether they come in chunks) for this forward."""
         owner = vars(self.owner if self.owner is not None else self.model)
         chunked = self.headless or self.call.get("fused_lm_head") is True or any(
             owner.get(key) is not None for key in ("_unsloth_cpu_logps_targets", "_unsloth_cpu_logps_rollout"))
