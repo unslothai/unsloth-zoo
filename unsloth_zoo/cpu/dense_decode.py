@@ -75,10 +75,14 @@ def _decode(module, kind, dtype):
         return module.dequantize_weight(dtype)
     if kind == "head":
         return module.weight.detach().to(dtype)
-    from bitsandbytes.functional import dequantize_4bit
+    import bitsandbytes.functional as bnb_functional
+    # Unsloth's own bitsandbytes hands over a decode it keeps, so that the weight is not in RAM twice.
+    hand_over = getattr(bnb_functional, "dequantize_4bit_to_keep", None)
+    if hand_over is not None:
+        return hand_over(module.weight.data, module.weight.quant_state, dtype).reshape(module.weight.quant_state.shape)
     state = copy.copy(module.weight.quant_state)
     state.dtype = dtype
-    return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
+    return bnb_functional.dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
 
 
 # layer -> (key, library, pack, ref to the weight); a None pack means fp16 cannot hold the weight.
