@@ -126,9 +126,10 @@ def test_as_many_layers_as_fit(monkeypatch, limit):
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
     if limit == "share":
         monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
+        monkeypatch.setattr(runtime, "training_ram_reserve", lambda: 0)
         monkeypatch.setattr(runtime, "available_ram", lambda: int(sum(sizes) / 2 / dd._KEPT_RAM_SHARE))
     else:
-        low = iter([runtime.copy_ram_reserve() + sum(sizes) // 2])
+        low = iter([runtime.training_ram_reserve() + sum(sizes) // 2])
         monkeypatch.setattr(runtime, "available_ram", lambda: next(low, 64 << 30))
     want = _steps(*_lora("gguf"))
     with kw.kept_training_weights(model):
@@ -163,6 +164,7 @@ def test_packs_and_training_weights_share_the_room(monkeypatch):
     total = sum(m.in_features * m.out_features for m in layers)
     held, built = {"packs": 0}, []
     monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
+    monkeypatch.setattr(runtime, "training_ram_reserve", lambda: 0)
     free = int(5 * total / dd._KEPT_RAM_SHARE)  # room for the float32 weights (4 bytes) and half the packs (2 bytes)
     monkeypatch.setattr(runtime, "available_ram", lambda: free - dd._TRAINING_BYTES[0] - held["packs"])
     with kw.kept_training_weights(model):
@@ -305,18 +307,42 @@ def _grpo_like_run(model, adapters, rounds = 5):
     return out, held
 
 
-@pytest.mark.parametrize("usable, reserve", [(2, 1), (4, 1), (8, 1.6), (12, 2.4), (16, 3), (128, 3), (None, 3)])
-def test_the_ram_left_free(monkeypatch, usable, reserve):
+@pytest.mark.parametrize("usable, rollouts, training", [
+    (2, 1, 1), (4, 1, 1), (8, 1.6, 1.6), (12, 2, 2.4), (16, 2, 3), (128, 2, 3), (None, 2, 3),  # None: unreadable
+])
+def test_the_ram_left_free(monkeypatch, usable, rollouts, training):
     monkeypatch.setattr(runtime, "_usable_ram", lambda: usable * 2 ** 30)
-    assert runtime.copy_ram_reserve() == int(reserve * 2 ** 30)
-    line = int(min(1.5, 0.9 * reserve) * 2 ** 30)
+    assert runtime.copy_ram_reserve() == int(rollouts * 2 ** 30)
+    assert runtime.training_ram_reserve() == int(training * 2 ** 30)
+    line = int(min(1.5, 0.9 * rollouts) * 2 ** 30)  # where copies are given back: under both, or they come and go in turns
+    assert line < runtime.copy_ram_reserve() <= runtime.training_ram_reserve()
     monkeypatch.setattr(runtime, "available_ram", lambda: line + 10)
     assert not runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: line - 10)
     assert runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve() + 100)
     assert runtime.room_for_copies(0.5) == 100
-    assert runtime.room_for_copies(1, temporary = True) == int(reserve * 2 ** 30) - (1 << 30) + 100
+    assert runtime.room_for_copies(1, temporary = True) == int(rollouts * 2 ** 30) - (1 << 30) + 100  # leaves 1 GB
+
+
+@pytest.mark.parametrize("usable, free, kept", [
+    (16, 3, 196), (16, 2.5, 120), (16, 2, 0), (8, 3, 196), (8, 2.5, 196), (8, 2.2, 145), (8, 1.6, 0), (4, 2.5, 196), (4, 1.5, 120), (4, 1, 0),
+])
+def test_how_many_layers_of_a_600m_model_are_kept(monkeypatch, usable, free, kept):
+    """Qwen3-0.6B, 2 bytes per weight: 0.82 GB for its 196 layers."""
+    class Layer:
+        def __init__(self, in_features, out_features):
+            self.in_features, self.out_features = in_features, out_features
+    shapes = 28 * [(1024, 2048), (1024, 1024), (1024, 1024), (2048, 1024), (1024, 3072), (1024, 3072), (3072, 1024)]
+    found = [(Layer(*shape), "gguf") for shape in shapes]
+    monkeypatch.setattr(dd, "_KEPT", {})
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable << 30)
+    monkeypatch.setattr(runtime, "available_ram", lambda: int(free * 2 ** 30))
+    built = []
+    monkeypatch.setattr(dd, "_build_fbgemm", lambda fitting, rows: built.extend(fitting))
+    dd._kept_packs(found, "fbgemm", 4)
+    assert len(built) == kept
+
 
 def test_the_limit_of_a_container_is_the_usable_ram(monkeypatch):
     from unsloth_zoo import memory_budget

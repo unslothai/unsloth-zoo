@@ -1373,8 +1373,8 @@ def available_ram():
     return available
 
 
-_COPY_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 3 << 30, 1 << 30, 0.2
-_COPY_GIVE_BACK = 3 << 29
+_COPY_RESERVE_MAX, _TRAINING_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 2 << 30, 3 << 30, 1 << 30, 0.2
+_COPY_GIVE_BACK = 3 << 29  # 1.5 GB
 
 
 def _usable_ram():
@@ -1382,11 +1382,22 @@ def _usable_ram():
     return host_memory_bytes()[0]
 
 
-def copy_ram_reserve():
+def _reserve(most):
     try:
-        return int(min(_COPY_RESERVE_MAX, max(_COPY_RESERVE_MIN, _COPY_RESERVE_SHARE * _usable_ram())))
+        return int(min(most, max(_COPY_RESERVE_MIN, _COPY_RESERVE_SHARE * _usable_ram())))
     except Exception:
-        return _COPY_RESERVE_MAX
+        return most
+
+
+def copy_ram_reserve():
+    """Bytes that weights kept for rollouts leave free: 1.6 GB on an 8 GB laptop, 2 GB from 10 GB of RAM on. More would
+    cost RAM instead of saving it: the temporary float32 copy that replaces them is twice as large."""
+    return _reserve(_COPY_RESERVE_MAX)
+
+
+def training_ram_reserve():
+    """Bytes that weights kept for training leave free at the peak of a step: 1.6 GB on an 8 GB laptop, at most 3 GB."""
+    return _reserve(_TRAINING_RESERVE_MAX)
 
 
 def room_for_copies(share, held = 0, available = None, temporary = False):
