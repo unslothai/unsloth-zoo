@@ -941,11 +941,17 @@ def _build_trait_report(
     )
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=None)
+def _trait_report(arch: str) -> MLXVLMTraitReport | None:
+    """The trait report of one installed architecture, from its own source alone."""
+
+    return _build_trait_report(arch) if arch in discover_architectures() else None
+
+
 def build_compile_trait_reports() -> dict[str, MLXVLMTraitReport]:
     """Build trait reports for every discovered architecture in the venv."""
 
-    return {arch: _build_trait_report(arch) for arch in discover_architectures()}
+    return {arch: _trait_report(arch) for arch in discover_architectures()}
 
 
 def get_model_architecture(model) -> str | None:
@@ -963,7 +969,7 @@ def get_compile_trait_report(model_or_arch) -> MLXVLMTraitReport | None:
     arch = model_or_arch if isinstance(model_or_arch, str) else get_model_architecture(model_or_arch)
     if not arch:
         return None
-    report = build_compile_trait_reports().get(arch)
+    report = _trait_report(arch)
     if report is None or isinstance(model_or_arch, str):
         return report
 
@@ -1328,7 +1334,7 @@ def _build_compile_qualification(
 ) -> MLXVLMCompileQualification:
     """Build a user-facing compile qualification for one architecture."""
 
-    report = trait_report or build_compile_trait_reports().get(arch)
+    report = trait_report or _trait_report(arch)
     if report is None:
         return MLXVLMCompileQualification(
             arch=arch,
@@ -1401,7 +1407,7 @@ def build_compile_qualifications() -> dict[str, MLXVLMCompileQualification]:
     """Build compile qualifications for every discovered architecture."""
 
     return {
-        arch: _build_compile_qualification(arch, build_compile_trait_reports().get(arch))
+        arch: _build_compile_qualification(arch)
         for arch in discover_architectures()
     }
 
@@ -1413,7 +1419,7 @@ def get_compile_qualification(model_or_arch) -> MLXVLMCompileQualification | Non
     if not arch:
         return None
     if isinstance(model_or_arch, str):
-        return build_compile_qualifications().get(arch)
+        return _build_compile_qualification(arch) if _trait_report(arch) is not None else None
     report = get_compile_trait_report(model_or_arch)
     return _build_compile_qualification(arch, report)
 
@@ -1616,7 +1622,7 @@ def _adapter_matches(
 def _adapter_names_for_arch(arch: str, report: MLXVLMTraitReport | None = None) -> tuple[str, ...]:
     """Return matching adapter names for one architecture."""
 
-    report = report or build_compile_trait_reports().get(arch)
+    report = report or _trait_report(arch)
     if report is None:
         return ()
 
@@ -1896,7 +1902,7 @@ def resolve_training_compile(
 def _invalidate_qualification_cache():
     """Clear cached trait/qualification reports after patch installation."""
 
-    build_compile_trait_reports.cache_clear()
+    _trait_report.cache_clear()
     build_compile_qualifications.cache_clear()
 
 
@@ -7446,7 +7452,7 @@ def _matching_pattern_bundle_names(
 ) -> tuple[str, ...]:
     """Return bundle names whose matchers apply to one architecture report."""
 
-    report = report or build_compile_trait_reports().get(arch)
+    report = report or _trait_report(arch)
     if report is None:
         return ()
     return tuple(
@@ -7462,7 +7468,7 @@ def _matching_pattern_bundles(
 ) -> tuple[CompilePatternBundle, ...]:
     """Return full bundle objects whose matchers apply to one architecture."""
 
-    report = report or build_compile_trait_reports().get(arch)
+    report = report or _trait_report(arch)
     if report is None:
         return ()
     return tuple(
@@ -7734,12 +7740,12 @@ def explain_compile_support(
     return "\n".join(lines)
 
 
-def install_mlx_compile_patches():
-    """Install every shared compile patch bundle once and rebuild reports."""
+def install_mlx_compile_patches() -> None:
+    """Install every shared compile patch bundle once; reports made before that are dropped."""
 
     global _PATCHES_INSTALLED
     if _PATCHES_INSTALLED:
-        return build_compile_qualifications()
+        return
 
     _install_safe_fused_sdpa_mask_patches()
     _PATCHED_PATTERN_BUNDLES.add("safe_fused_sdpa_mask")
@@ -7751,7 +7757,6 @@ def install_mlx_compile_patches():
     _install_qwen_video_tensor_patches()
     _PATCHES_INSTALLED = True
     _invalidate_qualification_cache()
-    return build_compile_qualifications()
 
 
 def summarize_compile_qualifications() -> dict[str, int]:

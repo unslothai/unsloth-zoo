@@ -3889,8 +3889,9 @@ def test_qwen_installers_bind_exact_release_owners(monkeypatch):
     monkeypatch.setattr(mc, "list_compile_pattern_bundles", lambda: ())
     monkeypatch.setattr(mc, "_install_qwen_video_tensor_patches", lambda: called.append(True))
     monkeypatch.setattr(mc, "_invalidate_qualification_cache", lambda: None)
-    monkeypatch.setattr(mc, "build_compile_qualifications", lambda: {})
-    assert mc.install_mlx_compile_patches() == {} and called == [True]
+    monkeypatch.setattr(mc, "_read_architecture_source", lambda arch: pytest.fail(f"scanned {arch}"))
+    mc.install_mlx_compile_patches()
+    assert called == [True] and mc._PATCHES_INSTALLED
 
 
 def test_vlm_compile_patches_preserve_current_upstream_contracts(monkeypatch):
@@ -4063,7 +4064,7 @@ def test_shared_family_installers_import_only_allowlisted_models(monkeypatch):
         parts = name.split(".")
         return modules.get(parts[-1]) if parts[-2:] == [parts[-1], parts[-1]] else None
     monkeypatch.setattr(mc, "_try_import_module", import_module)
-    monkeypatch.setattr(mc, "build_compile_trait_reports", lambda: pytest.fail("runtime traits"))
+    monkeypatch.setattr(mc, "_trait_report", lambda arch: pytest.fail("runtime traits"))
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
     monkeypatch.setattr(mc, "_PATCH_BINDINGS", set())
     monkeypatch.setattr(mc, "_VERIFIED_TRAINING_ARCHES", set(mc._VERIFIED_TRAINING_ARCHES))
