@@ -294,8 +294,26 @@ def test_a_file_that_could_not_be_located_says_why():
 def test_a_value_error_that_is_not_about_a_download_keeps_its_text():
     error = ValueError("Invalid repo type: space2")
     error.__cause__ = KeyError("space2")
-    assert xf._describe_download_error(error) == "ValueError: Invalid repo type: space2 (KeyError: 'space2')"
+    assert xf._describe_download_error(error) == "ValueError: Invalid repo type: space2"
     assert xf._describe_download_error(ValueError("plain")) == "ValueError: plain"
+
+
+def test_a_value_error_of_other_code_is_not_judged_by_its_cause():
+    error = ValueError("The config is not valid")
+    error.__cause__ = _client_error("ReadTimeout", "The read operation timed out")
+    assert xf._is_retryable_download_error(error, on_xet = False) is False
+
+
+@pytest.mark.parametrize("text", [
+    '{"url": "/blob/ab?X-Amz-Signature=deadbeef"}',
+    "Request(url='/blob/ab?Expires=1&Signature=deadbeef')",
+    "GET /blob/ab?X-Amz-Signature=deadbeef HTTP/1.1",
+    '{"url": "https://cdn.example/blob/ab?X-Amz-Signature=deadbeef"}',
+])
+def test_a_signed_path_is_masked_wherever_it_stands(text):
+    out = xf._default_scrub_secrets(text)
+    assert "deadbeef" not in out and "/blob/ab?***" in out, out
+    assert out[-1] == text[-1]
 
 
 def test_the_reason_carries_no_signed_url():

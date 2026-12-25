@@ -383,7 +383,7 @@ def _default_scrub_secrets(text: str, hf_token: Optional[str] = None) -> str:
     # closing brace; signed values are percent-encoded so presigned URLs stay fully redacted.
     out = re.sub(
         # urllib3 names only the path: "Max retries exceeded with url: /repo/blob?X-Amz-Signature=..."
-        r"(https?://[^\s?]+|(?<=url: )/[^\s?]*)\?([^\s\"'()<>{}|[\]]*)", _redact_signed_query, out
+        r"(https?://[^\s?]+|(?<![^\s\"'(=])/[^\s?\"']*)\?([^\s\"'()<>{}|[\]]*)", _redact_signed_query, out
     )
     return out
 
@@ -1639,7 +1639,6 @@ _TRANSIENT_ERROR_HINTS = (
 
 # huggingface_hub reports a failed metadata request as one of these, raised from the real error
 _HUB_WRAPPER_ERROR_NAMES = frozenset({
-    "ValueError",               # "Force download failed due to the above error."
     "LocalEntryNotFoundError",  # "An error happened while trying to locate the file on the Hub ..."
     "IncompleteSnapshotError",
 })
@@ -1652,11 +1651,19 @@ _NETWORK_ERROR_NAMES = frozenset({
 _HTTP_CLIENT_PACKAGES = frozenset({"requests", "httpx", "httpx2"})
 
 
+def _is_hub_wrapper(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    # "Force download failed due to the above error."; any other ValueError speaks for itself
+    return name in _HUB_WRAPPER_ERROR_NAMES or (
+        name == "ValueError" and _HUB_FORCE_DOWNLOAD_TEXT_RE.search(str(exc)) is not None
+    )
+
+
 def _hub_error_cause(exc: BaseException) -> Optional[BaseException]:
     """The error a huggingface_hub wrapper was raised from, or None when exc is not such a wrapper."""
     cause, seen = exc, set()
     while (
-        type(cause).__name__ in _HUB_WRAPPER_ERROR_NAMES
+        _is_hub_wrapper(cause)
         and isinstance(cause.__cause__, Exception)
         and id(cause) not in seen
     ):
@@ -1682,7 +1689,7 @@ def _describe_download_error(exc: BaseException) -> str:
         return text
     reason = f"{type(cause).__name__}: {cause}".strip().rstrip(":")
     # The force is often ours, not the caller's, so its wrapper only hides the type callers catch
-    if type(exc).__name__ == "ValueError" and _HUB_FORCE_DOWNLOAD_TEXT_RE.search(str(exc)):
+    if type(exc).__name__ == "ValueError":
         return reason
     return text if str(cause) and str(cause) in text else f"{text} ({reason})"
 
