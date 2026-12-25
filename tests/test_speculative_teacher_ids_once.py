@@ -220,3 +220,55 @@ def test_trainer_skips_unsupervised_teacher_chunks(tmp_path, monkeypatch, prompt
     assert sum(counter.rows) == expected, (counter.rows, expected)
     if prompt:
         assert expected < needed.numel()
+
+
+@pytest.mark.parametrize("loss_type,source,owned,mode,expected_copies", [
+    ("ce", "data", (), "train", 1),
+    ("ce", "teacher", (0, 1, 2), "train", 0),
+    ("kl_div", "teacher", (0, 2), "train", 1),
+    ("tv", "teacher", (0, 1, 2), "train", 1),
+    ("ce", "data", (), "ignored", 1),
+    ("ce", "data", (), "eval", 1),
+])
+def test_frozen_target_transfer_once_per_batch(tmp_path, monkeypatch, loss_type, source, owned, mode, expected_copies):
+    head, parts, final, ids, mask, labels, args = _setup(tmp_path, loss_type)
+    args.mtp_label_source = source
+    target = parts["lm_head"].weight.requires_grad_(False)
+    own = target.flip(0)
+    if mode == "ignored":
+        labels.fill_(-100)
+
+    def draft(*args, **kwargs):
+        steps = head(*args, **kwargs)
+        for k in owned:
+            steps[k]["lm_head_weight"] = own
+        return steps
+
+    def run(fn):
+        with torch.set_grad_enabled(mode != "eval"):
+            loss, stats = fn(draft, parts, final, ids, mask, labels, args)
+        grad = torch.autograd.grad(loss, head.fc.weight)[0] if mode != "eval" else None
+        return loss.detach(), stats, grad
+
+    ref_loss, ref_stats, ref_grad = run(_per_depth_reference if source == "teacher" else mtp_step_losses)
+    # Force the target's device moves to allocate even on a single-device runner.
+    # A separate draft head passes a detached view of the teacher, so match storage.
+    original_to = torch.Tensor.to
+    copies = 0
+
+    def copy_target(t, *args, **kwargs):
+        nonlocal copies
+        if args == (final.device,) and t.shape == target.shape and t.data_ptr() == target.data_ptr():
+            kwargs["copy"] = True
+            copies += 1
+        return original_to(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", copy_target)
+    loss, stats, grad = run(mtp_step_losses)
+    assert copies == expected_copies
+    assert stats == ref_stats
+    torch.testing.assert_close(loss, ref_loss)
+    if mode != "eval":
+        torch.testing.assert_close(grad, ref_grad)
+    if mode == "ignored":
+        assert loss == 0 and not torch.count_nonzero(grad)
