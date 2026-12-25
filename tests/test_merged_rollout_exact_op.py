@@ -237,6 +237,8 @@ def test_ops_fold_exactly_without_pinned_memory(monkeypatch, how):
             raise RuntimeError("pinned memory refused")
 
         monkeypatch.setattr(torch.Tensor, "pin_memory", refuse)
+        # A fresh pool: a pinned chunk left by an earlier test would be reused.
+        monkeypatch.setitem(ex._ARENAS, True, ex._HostArena(True))
         monkeypatch.setattr(ex._ARENAS[True], "_new", lambda nbytes: refuse())
     ws, As, Bs, before = _lists("cuda", 2, seed = 90, rows = 64)
     stream = torch.cuda.Stream()
