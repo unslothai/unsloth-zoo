@@ -86,13 +86,17 @@ print(json.dumps([list(state or ()), eligible[1], out[0], 64 * 2**20 // resource
 """
 
 
-def _probe(extra, mode = "train"):
+def _run(code, extra, *args):
     env = {k: v for k, v in os.environ.items() if k not in _MALLOC_ENV}
     env.update(extra)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(_ROOT), env.get("PYTHONPATH")]))
-    out = subprocess.run([sys.executable, "-c", _PROBE, mode], env = env, capture_output = True, text = True, timeout = 600)
+    out = subprocess.run([sys.executable, "-c", code, *args], env = env, capture_output = True, text = True, timeout = 600)
     assert out.returncode == 0, out.stderr[-3000:]
     return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def _probe(extra, mode = "train"):
+    return _run(_PROBE, extra, mode)
 
 
 @_glibc_linux
@@ -477,3 +481,43 @@ def test_test_workers_keep_glibc_defaults():
         pytest.skip(f"UNSLOTH_CPU_HEAP_REUSE={value} set explicitly for this run")
     fitted = runtime._ALLOCATOR_FITTED
     assert not (fitted and fitted[0]), f"glibc heap reuse engaged in the test process: {fitted}"
+
+
+# 256 MB of freed blocks below a live one, as the unpacked weights of a rollout: resident MB before, with them, after
+# freeing them, after a reading that wants nothing, and after one whose wish does not fit; the rooms; a second wish.
+_ROOM_PROBE = """
+import json, os, torch
+from unsloth_zoo.cpu import runtime
+def resident():
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE") >> 20
+with runtime.cpu_heap_reuse() as (engaged, _):
+    out = [resident()]
+    blocks = [torch.ones(8 << 20, dtype = torch.uint8) for _ in range(32)]
+    end = torch.ones(1 << 20, dtype = torch.uint8)
+    out.append(resident())
+    del blocks
+    out.append(resident())
+    limit = out[1] + 16
+    room = lambda: limit - resident()
+    rooms = [runtime.room_for(0, room)]
+    out.append(resident())
+    rooms.append(runtime.room_for(128, room))
+    out.append(resident())
+    blocks = [torch.ones(8 << 20, dtype = torch.uint8) for _ in range(32)]
+    del blocks
+    rooms.append(runtime.room_for(128, room))
+    runtime.allow_heap_trim()
+    rooms.append(runtime.room_for(128, room))
+print(json.dumps([engaged, out, rooms]))
+"""
+
+
+@_glibc_linux
+def test_the_heap_a_training_run_reuses_counts_as_free_room():
+    engaged, (before, full, freed, left, trimmed), rooms = _run(_ROOM_PROBE, {})
+    assert engaged and full - before > 240
+    assert freed > full - 20 and left > full - 20  # freed blocks stay, and stay while everything fits
+    assert trimmed < full - 240
+    assert rooms[0] < 40 and rooms[1] > 250
+    assert rooms[2] < 40 and rooms[3] > 250  # one trim per rollout or training step

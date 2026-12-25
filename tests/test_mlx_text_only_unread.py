@@ -23,6 +23,10 @@ import threading
 import pytest
 
 mx = pytest.importorskip("mlx.core")
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("Requires native MLX", allow_module_level = True)
 nn = pytest.importorskip("mlx.nn")
 loader = pytest.importorskip("unsloth_zoo.mlx.loader")
 utils = pytest.importorskip("unsloth_zoo.mlx.utils")
