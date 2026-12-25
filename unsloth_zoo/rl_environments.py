@@ -1686,7 +1686,6 @@ _OPENENV_CHILDREN_LOCK = threading.Lock()
 # without a claim two launches both spawn and orphan one child.
 _OPENENV_RESERVED = set()
 
-# The process whose exit hook is installed
 _OPENENV_EXIT_PID = None
 
 
@@ -1734,7 +1733,6 @@ pass
 
 
 def _stop_openenv_children():
-    """ At exit, stop the servers this process started: nothing else can reuse them. """
     with _OPENENV_CHILDREN_LOCK:
         children = [(key, child) for key, (child, owner_pid) in _OPENENV_CHILDREN.items() if owner_pid == os.getpid()]
     for key, child in children:
@@ -1837,7 +1835,6 @@ _UVICORN_BIND_FAILED = ("address already in use", "error while attempting to bin
 # Trials to wait for the uvicorn bound announcement on an already-open port before falling back; only a reworded startup
 # log reaches this, and failing a legitimate launch to close a race is worse.
 _UVICORN_BOUND_GRACE_TRIALS = 300
-# Seconds for the first and second /health request: a server on a busy machine is slow, not gone.
 _OPENENV_HEALTH_TIMEOUTS = (1, 5)
 
 
@@ -1866,7 +1863,7 @@ class _OpenEnvChildOutput:
         self.thread.start()
 
     def describe(self):
-        self.thread.join(timeout = 0.5) # An exited child's last lines may still be in the pipe
+        self.thread.join(timeout = 0.5)
         output = "".join(self.tail.copy()).strip()
         return f"\nThe server's last output:\n{output}" if output else ""
 
@@ -2006,7 +2003,6 @@ def launch_openenv(
         with _OPENENV_CHILDREN_LOCK:
             old_child, owner_pid = _OPENENV_CHILDREN.get((client_host, port), (None, None))
         openenv_process = check_openenv_works(openenv_process)
-        # Giving up on our server without stopping it leaks it. A forked worker leaves its parent's alone.
         if openenv_process is None and owner_pid == os.getpid():
             _discard_openenv_child(client_host, port, old_child)
 
@@ -2023,8 +2019,7 @@ def launch_openenv(
         # Port ID must be less than uint16_MAX
         port = random.randint(9000, 65535-1)
         localhost = _openenv_url(client_host, port)
-        # Held already: uvicorn could not bind and we would talk to the holder. A closed port says nothing about
-        # another launch of ours heading there.
+        # An open port is someone else's; a closed one may still be claimed by another launch of ours.
         if is_port_open(client_host, port) or not _reserve_openenv_endpoint(client_host, port):
             count_failed_try()
             continue
@@ -2034,7 +2029,7 @@ def launch_openenv(
             openenv_child = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", server, "--host", host, "--port", str(port)],
                 env = environment,
-                stdout = subprocess.DEVNULL, # Nobody reads it: the access log would fill a pipe and hang the server
+                stdout = subprocess.DEVNULL, # Nobody reads it: a pipe would fill with access logs and hang the server
                 stderr = subprocess.PIPE,
                 text = True,
                 errors = "replace", # One undecodable byte would end the stderr reader
@@ -2045,12 +2040,10 @@ def launch_openenv(
             wait_trials = 0
             while True:
                 if child_output.bound: break
-                # A dead child, or one that reported losing the bind, never will.
                 if child_output.bind_failed or openenv_child.poll() is not None:
                     _release_openenv_endpoint(client_host, port, openenv_child)
                     break
                 if is_port_open(client_host, port) and wait_trials >= _UVICORN_BOUND_GRACE_TRIALS:
-                    # Unrecognised startup log: accept the open port as before.
                     break
                 time.sleep(0.01)
                 if wait_trials % 10 == 0:
@@ -2068,7 +2061,6 @@ def launch_openenv(
             if ours:
                 openenv_process = check_openenv_works(openenv_class(base_url = localhost))
         except BaseException:
-            # Ctrl-C, a time limit or a failing client: the caller never gets this server, so do not leave it behind.
             _discard_openenv_child(client_host, port, openenv_child)
             raise
         if openenv_process is None:
