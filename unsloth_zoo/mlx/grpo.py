@@ -63,6 +63,7 @@ from .utils import (
     _right_pad_vlm_rows,
     _to_mx_vlm_batch,
     _vlm_batch_family,
+    _vlm_clip_frames,
     _vlm_family_divergence,
     _vlm_family_is_plannable,
     _vlm_image_encoder,
@@ -523,7 +524,9 @@ def _grpo_videos(row, processor):
     if not _grpo_prompt_has_parts(row):
         return ()
     messages = _normalize_mlx_messages(row["prompt"], is_vlm=True)
-    _, videos, video_kwargs = _extract_vlm_media({}, messages, None, size_factor=_vlm_size_factor(processor))
+    _, videos, video_kwargs = _extract_vlm_media(
+        {}, messages, None, size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+    )
     rates = list(video_kwargs.get("fps") or ())
     return tuple(
         PromptVideo(frames, rates[i] if len(rates) == len(videos) else None) for i, frames in enumerate(videos)
