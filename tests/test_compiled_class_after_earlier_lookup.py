@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""An Auto class must hand out the compiled class even when the stock one was looked up before the compiler ran."""
-
 import json
 import os
 import subprocess
@@ -86,7 +84,6 @@ def test_auto_class_follows_the_compiled_class(model_type, name, touch, tmp_path
     assert out == dict.fromkeys(out, True), out
 
 
-# One or more per group: text models, vision and audio models, hybrid and MoE models. The second table needs a newer transformers.
 _FAMILIES = {
     "gemma2": "Gemma2ForCausalLM",
     "granite": "GraniteForCausalLM",
@@ -163,7 +160,6 @@ def test_every_family_group_hands_out_the_current_class(tmp_path):
     checked = {family: result for family, result in out.items() if family not in absent}
     stale = [family for family, (_, right) in checked.items() if not right]
     assert not stale, stale
-    # The check means something only where Unsloth replaces the class.
     replaced = {family for family, (swapped, _) in checked.items() if swapped}
     vision = {"gemma3", "gemma3n", "qwen2_5_vl", "qwen3_vl", "mistral3", "llava", "mllama"}
     assert {"gemma2", "granite"} | vision <= replaced, set(checked) - replaced

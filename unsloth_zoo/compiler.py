@@ -6892,9 +6892,7 @@ _MODELING_FILE_KEYS = {}
 
 
 def _sync_package_classes(modeling_file, model_location, names):
-    """Point the packages above modeling_file at its current classes. transformers' lazy packages keep each class they
-    were asked for, and Auto classes read it there: a class looked up before the swap (an earlier AutoModel load, a
-    load_in_fp8 conversion) would stay the stock one, so the model loses the fused loss and every compiled forward."""
+    """Point the packages above modeling_file at its current classes; lazy packages cache what they were asked for."""
     parts = model_location.split(".")
     for end in range(len(parts) - 1, 0, -1):
         package = sys.modules.get(".".join(parts[:end]))
@@ -6906,7 +6904,6 @@ def _sync_package_classes(modeling_file, model_location, names):
             held, current = exported.get(name), vars(modeling_file).get(name)
             if held is current or not isinstance(held, type) or not isinstance(current, type):
                 continue
-            # The stock class, or the one an earlier pass compiled; anything else is not ours to replace.
             if held.__module__ == modeling_file.__name__ or held.__module__.rsplit(".", 1)[
                 -1
             ].startswith("unsloth_compiled_module_"):
