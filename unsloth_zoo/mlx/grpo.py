@@ -1203,16 +1203,20 @@ class GRPOBatchPlan:
 
     def _prefix_ids(self, batch, lengths, media=None, features=None):
         """[groups, shared] leading prompt tokens each group's rows share, or None unless that cuts padded tokens by
-        _prefix_tokr; shared, on shared_prompt_rung, stops short of the last prompt token, which predicts the completion.
+        _prefix_tokr; shared (on shared_prompt_rung for text) stops short of the last prompt token, which predicts the completion.
         A vision model gets a vision batch of them with each group's images, which must all lie within them."""
         if not self._prefix:
             return None
         size = self.num_generations
         rows, width = batch.shape
-        groups, shared = rows // size, shared_prompt_rung(int(lengths[:, 0].min()) - 1)
-        shapes = self._prefix_shapes  # every (shared, width) is a compiled shape of its own, which no plan counts
-        if (shared, width) not in shapes and len(shapes) >= _PREFIX_MAX_SHAPES:
-            shared = max((s for s, w in shapes if w == width and s < shared), default=0)
+        groups, shared = rows // size, int(lengths[:, 0].min()) - 1
+        text, shapes = self._processor is None, self._prefix_shapes
+        if text:  # every (shared, width) is a compiled shape of its own, which no plan counts
+            shared = shared_prompt_rung(shared)
+            if (shared, width) not in shapes and len(shapes) >= _PREFIX_MAX_SHAPES:
+                shared = max((s for s, w in shapes if w == width and s < shared), default=0)
+        else:  # trains eagerly, and a shorter prompt could leave image tokens out
+            shared = shared // 32 * 32
         if shared <= 0 or rows % size or (
             batch.reshape(groups, -1, width)[:, :, :shared] != batch[::size, None, :shared]
         ).any():
@@ -1220,8 +1224,8 @@ class GRPOBatchPlan:
         full, split = rows * (width - 1), groups * shared + rows * (width - 1 - shared)
         if full < self._prefix_tokr * split:
             return None
-        shapes.add((shared, width))
-        if self._processor is None:
+        if text:
+            shapes.add((shared, width))
             return mx.array(batch[::size, :shared])
         media = None if media is None else media[::size]
         if media is not None and any(images for _, images in media):

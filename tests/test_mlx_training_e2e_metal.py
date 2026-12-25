@@ -3240,7 +3240,7 @@ def test_grpo_first_passes_keep_the_old_log_probs_a_forward_scores(tmp_path, mon
         model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=128)
         trainer = MLXGRPOTrainer(model, tok, [{"prompt": "apples " * 40 * prefix + f"Count apples {i}."} for i in range(8)], reward_funcs=lambda prompts, completion_ids, **_: [0.0 if dead and p.endswith(("1.", "3.", "5.", "7.")) else float(len(c) + c[0]) for p, c in zip(prompts, completion_ids)], args=MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "run"), max_steps=2 * spg * iterations // accum, per_device_train_batch_size=2, num_generations=2, steps_per_generation=spg, gradient_accumulation_steps=accum, num_iterations=iterations,  # noqa: E501
-            max_completion_length=6, max_seq_length=128, prefix_grouper=prefix, loss_type="dapo", beta=beta, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
+            max_completion_length=6, max_seq_length=128, prefix_grouper=None if prefix else False, loss_type="dapo", beta=beta, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
             logging_steps=1, seed=0, compile=compiled, shuffle_dataset=False))
         trainer.train()
         return trainer

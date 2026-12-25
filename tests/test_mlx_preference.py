@@ -4380,6 +4380,7 @@ def test_grpo_shared_prefix_vision_batches_hold_each_groups_images():
     # Catches a prefix cutting an image or built from every row, completion tokens read as prompt, a compiled survey.
     from types import SimpleNamespace
     import numpy as np
+    from unsloth_zoo.mlx import grpo
     from unsloth_zoo.mlx.grpo import GRPOBatchPlan
     calls = []
     plan = SimpleNamespace(_prefix=True, num_generations=2, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=object(), _model_config={"image_token_id": 9}, _inputs=lambda *args, **_: calls.append(args) or "vision")  # noqa: E501
@@ -4394,6 +4395,11 @@ def test_grpo_shared_prefix_vision_batches_hold_each_groups_images():
     batch[2:, 69] = 0
     assert GRPOBatchPlan._prefix_ids(SimpleNamespace(**{**vars(plan), "_model_config": {}}), batch, lengths, media) is None  # noqa: E501
     assert len(calls) == 1 and not GRPOBatchPlan.ensure_descriptors(SimpleNamespace(_families=None, _processor=object(), _prefix=True))  # noqa: E501
+    # Image tokens past the 256 a text prompt of this length would share, with every text shape already taken.
+    batch, lengths = np.full((4, 400), 10, dtype=np.int32), np.array([[300, 390]] * 4, dtype=np.int32)
+    batch[:, 5:280] = 9
+    plan._prefix_shapes.update((32, width) for width in range(1000, 1000 + grpo._PREFIX_MAX_SHAPES))
+    assert GRPOBatchPlan._prefix_ids(plan, batch, lengths, media) == "vision" and calls[-1][0].shape == (2, 288)
 
 
 def test_grpo_shared_prompt_rows_skip_the_processor():
