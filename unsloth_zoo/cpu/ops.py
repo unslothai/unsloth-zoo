@@ -289,6 +289,56 @@ class _TiedHeadGradLink:
         return grad
 
 
+def _summed_rows(grad, inverse, count):
+    """The gradient rows of `count` distinct tokens. torch's CPU kernel adds in the gradient's own dtype: a bfloat16 sum
+    stops growing after some hundred equal terms, so a token seen that often would lose up to half its gradient."""
+    wide = grad.float() if grad.dtype in (torch.bfloat16, torch.float16) else grad
+    return torch.ops.aten.embedding_dense_backward(wide, inverse, count, -1, False)
+
+
+def _embedding_gradient(grad, input_ids, num_weights, padding_idx):
+    if grad.dtype not in (torch.bfloat16, torch.float16):
+        return torch.ops.aten.embedding_dense_backward(grad, input_ids, num_weights, padding_idx, False)
+    ids = input_ids.reshape(-1)
+    grad = grad.reshape(ids.numel(), -1)
+    if padding_idx >= 0:
+        keep = ids != padding_idx
+        ids, grad = ids[keep], grad[keep]
+    rows, inverse = torch.unique(ids, return_inverse = True)
+    out = grad.new_zeros((num_weights, grad.shape[1]))
+    out[rows] = _summed_rows(grad, inverse, rows.numel()).to(out.dtype)
+    return out
+
+
+class _Float32SummedEmbedding(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input_ids, weight, padding_idx):
+        ctx.save_for_backward(input_ids)
+        ctx.num_weights, ctx.padding_idx = weight.shape[0], -1 if padding_idx is None else padding_idx
+        return F.embedding(input_ids, weight, padding_idx)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input_ids, = ctx.saved_tensors
+        return None, _embedding_gradient(grad_output, input_ids, ctx.num_weights, ctx.padding_idx), None
+
+
+def _summed_embedding_forward(self, input_ids):
+    weight = self.weight
+    if weight.dtype not in (torch.bfloat16, torch.float16) or not weight.requires_grad or not torch.is_grad_enabled() \
+            or weight.device.type != "cpu" or torch.compiler.is_compiling():
+        return type(self).forward(self, input_ids)
+    return _Float32SummedEmbedding.apply(input_ids, weight, self.padding_idx)
+
+
+def sum_embedding_gradients_in_float32(model):
+    """Full finetuning with bfloat16 weights: plain embeddings add up the gradient of repeated tokens in float32."""
+    for module in model.modules():
+        if type(module) is torch.nn.Embedding and "forward" not in vars(module) and module.max_norm is None \
+                and not module.scale_grad_by_freq and not module.sparse:
+            module.forward = types.MethodType(_summed_embedding_forward, module)
+
+
 class _TiedEmbedding(torch.autograd.Function):
     """F.embedding that returns the tied head gradient plus its rows when the chunked CE handed it over."""
 
@@ -306,17 +356,16 @@ class _TiedEmbedding(torch.autograd.Function):
         if head_grad is None:
             if not ctx.needs_input_grad[1]:
                 return None, None, None, None
-            return None, torch.ops.aten.embedding_dense_backward(
-                grad_output, input_ids, ctx.num_weights, padding_idx, False), None, None
+            return None, _embedding_gradient(grad_output, input_ids, ctx.num_weights, padding_idx), None, None
         ids = input_ids.reshape(-1)
         grad = grad_output.reshape(ids.numel(), -1)
         if padding_idx >= 0:
             keep = ids != padding_idx
             ids, grad = ids[keep], grad[keep]
-        # The same kernel over the distinct tokens sums each row in the same order as the dense backward, and each row
-        # is then added once: bitwise what autograd's head grad + embedding grad gives, without the [V, H] zeros.
+        # Each distinct token's row is summed as in the dense gradient (_embedding_gradient) and then added once: bitwise
+        # what autograd's head grad + embedding grad gives, without the [V, H] zeros.
         rows, inverse = torch.unique(ids, return_inverse = True)
-        summed = torch.ops.aten.embedding_dense_backward(grad, inverse, rows.numel(), -1, False)
+        summed = _summed_rows(grad, inverse, rows.numel())
         head_grad.index_add_(0, rows, summed.to(head_grad.dtype))
         return None, head_grad, None, None
 
@@ -336,7 +385,8 @@ def _tied_embedding_link(model, head_weight, input_ids, inputs_embeds):
     if config is not None and getattr(config, "get_text_config", lambda: config)() is not config:
         return None
     embed =model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
-    if type(embed) is not torch.nn.Embedding or embed.weight is not head_weight or "forward" in vars(embed):
+    if type(embed) is not torch.nn.Embedding or embed.weight is not head_weight or \
+            getattr(vars(embed).get("forward"), "__func__", _summed_embedding_forward) is not _summed_embedding_forward:
         return None
     if embed.max_norm is not None or embed.scale_grad_by_freq or embed.sparse or input_ids.dtype not in (torch.long, torch.int):
         return None

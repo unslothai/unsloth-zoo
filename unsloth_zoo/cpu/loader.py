@@ -1963,6 +1963,8 @@ class FastCPUModel:
         if full_finetuning:
             for param in model.parameters():
                 param.requires_grad_(True)
+            from .ops import sum_embedding_gradients_in_float32
+            sum_embedding_gradients_in_float32(model)
             if getattr(model, "_unsloth_cpu_image_text", False):
                 _freeze_outside_text_model(model)
             FastCPUModel._prepare(model, use_gradient_checkpointing)
