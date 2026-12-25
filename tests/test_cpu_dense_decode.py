@@ -235,6 +235,8 @@ def test_two_answers_that_start_at_once_leave_no_wrapper(monkeypatch, which, fir
     wrapped = sum("forward" in m.__dict__ for m in model.modules())
     assert wrapped == (14 if which == "dense" else 1)
     assert sorted(len(answer._patched) for answer in answers) == [0, wrapped]
+    if which == "fp16":
+        assert all(answer.active for answer in answers)  # else generate converts the weights the other one reads
     answers[first_out].__exit__(None, None, None)
     answers[1 - first_out].__exit__(None, None, None)
     assert not any("forward" in m.__dict__ for m in model.modules())

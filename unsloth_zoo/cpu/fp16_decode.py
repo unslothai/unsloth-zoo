@@ -360,7 +360,7 @@ class fp16_decode:
                 if "forward" not in module.__dict__:  # else another thread has wrapped it
                     module.forward = _decode_forward(module, owner, key, parts, module.forward)
                     self._patched.append(module)
-        self.active = bool(self._patched)
+        self.active = bool(ready)  # also on another thread's wrappers: the fp32 copy would change weights it reads
         return self
 
     def __exit__(self, *exc):
