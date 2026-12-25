@@ -592,8 +592,7 @@ def _fp8_weights_kept(model, quantizer=None):
 
 
 def _frozen_engram(modeling, key, emb):
-    """Frozen-table replacement for one DeepseekV41EngramEmbedding: fp8 rows x e8m0 scales, MXFP4 rows x e8m0 scales
-    (NVIDIA's NVFP4 repos), or plain bf16 rows."""
+    """Frozen-table replacement for one DeepseekV41EngramEmbedding: fp8 / MXFP4 rows x e8m0 scales, or bf16 rows."""
     from unsloth_zoo.frozen_table_store import UnslothFrozenTableEmbedding, make_fp4_block_decode, make_fp8_block_decode
     block = int(getattr(emb, "block_size", 32))
     table = UnslothFrozenTableEmbedding(
@@ -606,7 +605,7 @@ def _frozen_engram(modeling, key, emb):
     table.optional_planes = ("scale",)
     table.export_suffixes = {"weight": "weight", "scale": "weight_scale_inv"}
     table.block_size = block
-    # The e8m0 scale goes with fp8 rows only: a bf16 copy (a transformers save) carries an unused weight_scale_inv.
+    # No scale for bf16 rows: that copy (a transformers save) carries an unused weight_scale_inv.
     stored = {}
 
     def select_planes(dtypes):

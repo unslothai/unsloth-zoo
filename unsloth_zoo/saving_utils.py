@@ -3592,8 +3592,7 @@ def _fp4_packed_scale_key(key, dtype_of, has_key):
 
 
 def _modelopt_nvfp4_scale_keys(key, dtype_of, has_key):
-    """(scale, global scale) keys of an NVFP4 weight under ModelOpt's names, as in NVIDIA's DeepSeek-V4 / V4.1 Flash
-    repos: uint8 `<base>.weight`, e4m3 `<base>.weight_scale` per 16 values, `<base>.weight_scale_2`. Else None."""
+    """ModelOpt's NVFP4 names: uint8 `weight`, e4m3 `weight_scale` per 16 values, `weight_scale_2` (multiplies)."""
     if not isinstance(key, str) or not key.endswith(".weight") or dtype_of(key) != "U8":
         return None
     scale, scale_2 = key + "_scale", key + "_scale_2"
