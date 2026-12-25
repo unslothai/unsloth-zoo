@@ -16,6 +16,7 @@
 
 """Per-layer embedding tables read from the checkpoint while a model trains: same rows, no table in memory, put back after."""
 
+import contextlib
 import gc
 
 import pytest
@@ -411,20 +412,41 @@ def test_an_unread_ngram_table_is_read_when_it_fits(hashed, monkeypatch, setting
     assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
 
 
-@pytest.mark.parametrize("setting, on_disk", [("1", True), ("0", False)])
-def test_a_forward_before_the_run_does_not_bring_the_table_into_memory(hashed, monkeypatch, setting, on_disk):
+def test_a_probe_before_the_run_does_not_bring_the_table_into_memory(hashed, monkeypatch):
     model, kept, size = hashed
-    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", setting)
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
     want = kept.language_model.model(TOKENS, None)
     mx.eval(want)
     gc.collect()
     before = mx.get_active_memory()
     # The trainer probes a text run on a vision model like this, and restores the modules' state afterwards.
     assert mx.array_equal(loader._call_restoring_module_state(model, lambda: model.language_model.model(TOKENS, None)), want).item()
-    assert (mx.get_active_memory() - before < 0.3 * size) is on_disk
-    with batch_rows.tables_on_disk(model, lambda *_: None):
-        assert (type(model.language_model.model.ngram_embedding) is batch_rows.NgramRowEmbedding) is on_disk
-    assert mx.array_equal(model.language_model.model(TOKENS, None), want).item()
+    assert mx.get_active_memory() - before < 0.3 * size and model._unsloth_unread_tables
+
+
+@pytest.mark.parametrize("limit, stays", [(10 ** 12, False), (1, True)])
+def test_a_longer_prompt_without_a_run_reads_a_table_that_fits(hashed, monkeypatch, limit, stays):
+    model, kept, _ = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": limit})
+    prompt = mx.random.randint(0, 5000, (2, 200), key = mx.random.key(0))
+    for _ in range(2):
+        assert mx.array_equal(model.language_model.model(prompt, None), kept.language_model.model(prompt, None)).item()
+        assert bool(model._unsloth_unread_tables) is stays
+
+
+@pytest.mark.parametrize("limit, stays", [(10 ** 12, False), (1, True)])
+def test_generation_reads_a_table_that_fits_before_it_starts(hashed, monkeypatch, limit, stays):
+    model, *_ = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": limit})
+    from unsloth_zoo.mlx import generate, inference
+    monkeypatch.setattr(inference, "inference_scopes", lambda model, *_, **__: contextlib.nullcontext(model))
+    with generate.generation_mode(model):
+        assert (type(model.language_model.model.ngram_embedding) is ShardedEmbedding) is not stays
+    assert bool(model._unsloth_unread_tables) is stays
 
 
 def test_a_table_that_trains_is_read(hashed):

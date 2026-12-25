@@ -36,7 +36,8 @@ _COMPARED_BYTES = 64 << 20
 _HELD_ROWS = 8192  # 41 MB for Gemma 4 E2B in 4-bit
 _HELD_NGRAMS = 1 << 17  # 9 MB for Qwen4-35B-A3B in 4-bit: 16 rows a token
 _NO_ROW = np.iinfo(np.int64).max
-_FITS_SHARE = 0.7  # of the trainer's memory limit: the rest is for the activations, gradients and buffers of a step
+_STEP_SHARE = 0.7  # of the trainer's memory limit for the weights: the rest is for activations, gradients and buffers
+_PROBED_ROWS = 1024  # 64 tokens of Qwen4
 _SWAPPED_SHARE = 0.2  # of the tables' size, in one step
 _READ_SHARE, _READ_SECONDS = 0.1, 1.0  # a disk that takes more of the training time, and at least this long, is too slow
 
@@ -335,14 +336,14 @@ def _setting():
     return {"0": "off", "1": "on"}.get(setting, setting)
 
 
-def _stays_on_disk(tables):
-    """Whether tables that the load left unread do so further on: on request, or when they would leave a training step
-    too little of the memory that the trainer allows itself."""
+def _stays_on_disk(tables, share):
+    """Whether tables that the load left unread do so further on: on request, or when they would take the memory in use
+    over `share` of what the trainer allows itself."""
     setting, size = _setting(), sum(_bytes(module) for module in tables if not module.__dict__["_unsloth_unread"]["read"])
     if setting in ("on", "off") or not size or not _has_metal():
         return setting == "on"
     limit = 0.85 * mx.device_info(mx.gpu)["max_recommended_working_set_size"]
-    return mx.get_active_memory() + size > _FITS_SHARE * limit
+    return mx.get_active_memory() + size > share * limit
 
 
 def _is_traced(ids):
@@ -355,16 +356,19 @@ def _is_traced(ids):
 
 @functools.lru_cache(maxsize=None)
 def _rows_until_read(native):
-    """`native`, a sharded table whose weights a load left unread: a call reads them if they fit, else its own rows."""
+    """`native`, a sharded table whose weights a load left unread: a call reads them if they fit, else its own rows. So do
+    the first few calls: the trainer probes a model with some tokens before it decides where the table goes."""
     def call(self, ids, *args, **kwargs):
         unread = self.__dict__["_unsloth_unread"]
-        if unread["disk"] is None and _stays_on_disk([self]):
+        unread["rows"] += ids.size
+        few = unread["rows"] <= _PROBED_ROWS
+        if unread["disk"] is None and (few or _stays_on_disk([self], 1)):
             from .offload import DiskEmbedding, _RowTable
 
             parts, quantization, store = _stored_parts(unread["folder"], unread["path"], self)
             tables = [_RowTable(store, names, 0, casts) for _, (names, casts) in parts]
             unread["disk"] = DiskEmbedding(tables, quantization, self.dims, normalize_zero=True)
-        if unread["disk"] is not None and not _is_traced(ids):
+        if unread["disk"] is not None and (few or _stays_on_disk([self], 1)) and not _is_traced(ids):
             return unread["disk"](ids)
         read_ngram_tables(unread["model"]())
         return native.__call__(self, ids, *args, **kwargs)
@@ -380,24 +384,25 @@ def leave_ngram_tables(model, folder):
         if _bytes(module) >= _MIN_TABLE_BYTES and _stored_parts(str(folder), path, module)[0] is not None:
             # A dict: a forward that is undone afterwards (`_call_restoring_module_state`) does not undo what it read.
             object.__setattr__(module, "_unsloth_unread", {
-                "model": weakref.ref(model), "path": path, "folder": str(folder), "disk": None, "read": False})
+                "model": weakref.ref(model), "path": path, "folder": str(folder), "disk": None, "rows": 0, "read": False})
             module.__class__ = _rows_until_read(type(module))
             paths.add(path)
     return frozenset(paths)
 
 
-def read_ngram_tables(model):
+def read_ngram_tables(model, share=None):
+    """Read the n-gram tables that the load of `model` left unread; with a `share`, only if they fit in it."""
+    unread = getattr(model, "_unsloth_unread_tables", ())
+    found = {path: module for path, module in _ngram_tables(model) if path in unread} if unread else {}
+    if not found or share is not None and _stays_on_disk(found.values(), share):
+        return
     from .loader import _read_modules
 
-    unread = getattr(model, "_unsloth_unread_tables", ())
-    if not unread:
-        return
-    modules = [module for path, module in _ngram_tables(model) if path in unread]
-    _read_modules(modules, getattr(model, "_unsloth_unread_files", ()))
-    for module in modules:
+    _read_modules(list(found.values()), getattr(model, "_unsloth_unread_files", ()))
+    for module in found.values():
         module.__class__ = vars(type(module)).get("_unsloth_native", type(module))
         module.__dict__["_unsloth_unread"].update(read=True, disk=None)
-    model._unsloth_unread_tables = frozenset()
+    model._unsloth_unread_tables = frozenset(unread) - found.keys()
 
 
 def _stamp(fd):
@@ -425,7 +430,7 @@ def tables_on_disk(model, report=print, generates=False):
     unread = getattr(model, "_unsloth_unread_tables", ())
     tables = [(path, module) for path, module in _ngram_tables(model) if path in unread] if unread else []
     if tables and (any(tree_flatten(module.trainable_parameters()) for _, module in tables)
-                   or not _stays_on_disk([module for _, module in tables])):
+                   or not _stays_on_disk([module for _, module in tables], _STEP_SHARE)):
         read_ngram_tables(model)
         tables = []
     sites = []

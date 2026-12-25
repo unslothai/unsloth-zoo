@@ -1464,6 +1464,10 @@ def generation_mode(model, int8_prefill = None, call = None, ane_prefill = None,
                 switch()
         _GENERATION_MODE_DEPTH += 1
         entered = True
+        if getattr(model, "_unsloth_unread_tables", ()):
+            from .batch_rows import read_ngram_tables
+
+            read_ngram_tables(model, share = 1)  # before the scopes, which look rows up on the GPU in a table they find
         with inference_scopes(model, call, int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify,
                               _modules = modules), gradient_checkpointing_bypassed(), lean_lora_calls(call):
             yield model
