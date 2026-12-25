@@ -303,6 +303,8 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
     """Gemma 4 takes 32 frames per clip: the file is read at that count, as on CUDA."""
     import unsloth_zoo.vision_utils as vu
     from transformers.video_processing_utils import BaseVideoProcessor
+    from unsloth_zoo.mlx.grpo import _grpo_videos
+    from unsloth_zoo.mlx.preference import _encode_vision_kto_row, tokenize_vision_preference_row
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
     counts = []
@@ -316,12 +318,28 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
         "num_frames": num_frames, "patch_size": 16, "model_input_names": ["num_frames_per_video"],
     })()
     _collate_vlm_batch([_collate_row("clips/a.mp4")], processor, 64, None)
-    row = {"prompt": _collate_row("clips/b.mp4")["messages"][:1], "completion": [{"role": "assistant", "content": "ok"}]}
+    prompt = [{"role": "user", "content": [{"type": "video", "video": "clips/b.mp4"}]}]
+    answer = [{"role": "assistant", "content": "ok"}]
+    row = {"prompt": prompt, "completion": answer}
     try:
         _collate_vlm_batch([row], processor, 64, None)
     except Exception:
         pass   # the stand-in processor cannot finish a prompt / completion row; the clip is read before that
-    assert counts and set(counts) == {frames}
+    assert len(counts) == 2 and set(counts) == {frames}
+
+    counts.clear()
+    _grpo_videos({"prompt": prompt}, processor)
+    for read in (
+        lambda: tokenize_vision_preference_row(
+            processor, {"prompt": prompt, "chosen": answer, "rejected": answer}, length_policy=None),
+        lambda: _encode_vision_kto_row(
+            processor, {"prompt": prompt, "completion": answer}, extracted=False, image_size=None, image_reader=None),
+    ):
+        try:
+            read()
+        except Exception:
+            pass
+    assert counts == [frames] * 3
 
 
 def test_collate_vlm_batch_mixed_video_and_text_rows(monkeypatch):

@@ -1298,7 +1298,8 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
     ))
     if isinstance(ele["video"], str):
         if clip_frames and all(ele.get(k) is None for k in ("fps", "nframes", "min_frames", "max_frames")):
-            ele = dict(ele, min_frames = clip_frames, max_frames = clip_frames)
+            even = ceil_by_factor(clip_frames, FRAME_FACTOR)
+            ele = dict(ele, min_frames = even, max_frames = even)
         # Pick the decoder first: if none is installed, a temp file would strand.
         video_reader_backend = get_video_reader_backend()
         # The decoders fetch remote URLs and follow redirects with no way to refuse, so download through the guard and decode a local file.

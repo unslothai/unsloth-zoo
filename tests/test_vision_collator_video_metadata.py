@@ -148,6 +148,16 @@ def test_a_file_is_sampled_like_the_processor_samples_it(monkeypatch, total, hin
         assert clip.shape[0] == want and torch.unique(clip[:, 0, 0, 0]).numel() == want
 
 
+@pytest.mark.parametrize("count", [1, 5, 31])
+def test_an_odd_fixed_count_is_read_in_full(monkeypatch, count):
+    monkeypatch.setattr(vu, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
+    monkeypatch.setattr(vu, "_VIDEO_RATE_FROM_METADATA", True)
+    _fake_decoder(monkeypatch, 150)
+    clip, rate = vu.fetch_video({"video": "clip.mp4"}, return_video_sample_fps = True, clip_frames = count)
+    (clip,), = vu.video_processor_kwargs(_processor(do_sample_frames = True, num_frames = count), [[clip]], [rate])[0]
+    assert torch.unique(clip[:, 0, 0, 0]).numel() == clip.shape[0] == count
+
+
 def test_processors_without_a_fixed_count_keep_two_frames_per_second(monkeypatch):
     _fake_decoder(monkeypatch, 150)
     messages = [{"content": [{"type": "video", "video": "clip.mp4"}]}]
