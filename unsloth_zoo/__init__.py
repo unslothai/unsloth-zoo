@@ -601,6 +601,10 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     from .triton_ptxas import keep_newest_blackwell_ptxas as _keep_newest_blackwell_ptxas
     _keep_newest_blackwell_ptxas()
     del _keep_newest_blackwell_ptxas
+    # After the pin, which picks the ptxas this one wraps.
+    from .triton_ptxas import fix_sm120_division as _fix_sm120_division
+    _fix_sm120_division()
+    del _fix_sm120_division
 
     try:
         from .triton_autotune_lock import install_autotune_lock as _install_autotune_lock
