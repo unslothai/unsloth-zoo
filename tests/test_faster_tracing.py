@@ -207,7 +207,7 @@ _PLAIN = {
     "code after it": _KERNEL + "\n\nx = 1\n",
     "another kernel after it": _KERNEL + "\n@triton.jit\ndef triton_poi_1(a):\n    return a\n",
 }
-_ODD = {   # the plain rule could be wrong: Python's own way
+_ODD = {
     "comment at the end": _KERNEL + "    # done\n",
     "comment after it": _KERNEL + "# done\nx = 1\n",
     "text over lines": _KERNEL.replace("    tmp0 =", '    text = """\nabc\n"""\n    tmp0 ='),
@@ -230,7 +230,7 @@ def test_a_kernels_source_lines_are_the_ones_inspect_finds(tmp_path, monkeypatch
     function = _kernel_function(tmp_path, {**_PLAIN, **_ODD}[name])
     expected = inspect.getsourcelines(function)
     if name in _PLAIN:
-        monkeypatch.setattr(inspect, "getblock", None)   # without tokenizing
+        monkeypatch.setattr(inspect, "getblock", None)
     assert faster_tracing._source_lines(function) == expected
 
 
@@ -259,7 +259,6 @@ def test_nonlocals_are_the_ones_inspect_finds():
 
 
 def test_kernels_keep_their_cache_key(tmp_path):
-    """Another key would compile every cached kernel again."""
     import subprocess
 
     path = tmp_path / "kernel.py"

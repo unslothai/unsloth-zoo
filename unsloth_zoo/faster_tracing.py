@@ -145,7 +145,6 @@ def plain_stack_texts():
 
 
 def _nonlocals_only(func):
-    """inspect.getclosurevars for a caller that reads .nonlocals: without disassembling the function for its globals."""
     import inspect
     import types
 
@@ -159,12 +158,9 @@ def _nonlocals_only(func):
 
 
 def _generated_block(lines, func):
-    """inspect.getblock of a kernel Inductor wrote, without tokenizing it. None where the plain rule (the block ends at
-    the first line that is not indented) might not hold."""
     import dis
 
     start = 0
-    # Its decorators: "@...(", indented arguments, ")".
     while start < len(lines) and lines[start][0] in "@) ":
         start += 1
     if start == len(lines) or not lines[start].startswith("def ") or not lines[start].rstrip().endswith(":"):
@@ -201,20 +197,19 @@ def _source_lines(func):
 
 
 def plain_kernel_inspection():
-    """Triton tokenizes and disassembles every kernel function when it is loaded, also from the cache: 14 s of Python for
-    340 kernels, under the lock that tracing needs. The answers are the same, so the kernels keep their cache keys."""
+    """Skip the tokenizing and disassembling Triton does per kernel: same answers, so the same cache keys."""
     import inspect
     import re
     import types
 
     if "triton" not in sys.modules:
-        return False   # this host may refuse to load it; where Unsloth uses it, it is loaded by now
+        return False
     import triton.runtime.jit as jit
 
     if getattr(jit.inspect, _FLAG, False):
         return True
     if jit.inspect is not inspect or not getattr(jit, "__file__", "").endswith("jit.py"):
-        return False   # the stand-in of hosts without a GPU, or someone else's
+        return False
     source = inspect.getsource(jit)
     module = types.ModuleType("inspect", inspect.__doc__)
     module.__dict__.update(inspect.__dict__)
