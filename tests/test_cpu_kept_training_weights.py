@@ -1,5 +1,5 @@
-"""Training on a frozen 4-bit / packed GGUF base on a CPU: each weight is unpacked once and kept while train() runs and
-RAM is free (with the rollout packs, at most 35% of it). The losses and gradients are the same bits as without, and leaving frees the weights."""
+"""Training on a frozen 4-bit / packed GGUF base on a CPU: from the third step on, each unpacked weight is kept while
+train() runs and RAM is free (with the rollout packs at most 35% of it, and 2 GB stay free at a step's peak). The losses and gradients are the same bits as without, and leaving frees the weights."""
 
 import gc
 import weakref
@@ -36,7 +36,7 @@ def _lora(kind):
     return model, adapters
 
 
-def _steps(model, adapters, autocast = False, count = 3, optimizer = True):
+def _steps(model, adapters, autocast = False, count = 5):
     ids, out = torch.arange(1, 25).view(2, 12), []
     for _ in range(count):
         with torch.autocast("cpu", torch.bfloat16, enabled = autocast):
@@ -50,13 +50,20 @@ def _steps(model, adapters, autocast = False, count = 3, optimizer = True):
     return out
 
 
+def _warm(model):
+    """The forwards the free RAM is watched in, and the one that keeps."""
+    ids = torch.arange(1, 25).view(2, 12)
+    for _ in range(3):
+        model(input_ids = ids, labels = ids).loss.backward()
+
+
 def _packed(model):
     return [m for m in model.modules() if dd._kind(m) is not None]
 
 
 @pytest.mark.parametrize("autocast", [False, True])
 @pytest.mark.parametrize("kind", ["gguf", "bnb"])
-def test_same_losses_and_gradients_from_one_decode(kind, autocast):
+def test_same_losses_and_gradients(kind, autocast):
     want = _steps(*_lora(kind), autocast = autocast)
     model, adapters = _lora(kind)
     if kind == "bnb" and autocast:
@@ -69,10 +76,10 @@ def test_same_losses_and_gradients_from_one_decode(kind, autocast):
     before = kw.ENGAGED[0]
     with kw.kept_training_weights(model):
         got = _steps(model, adapters, autocast = autocast)
-    assert kw.ENGAGED[0] - before >= 2 * 14  # bitsandbytes sets its compute dtype in the first of the three steps
+    assert kw.ENGAGED[0] - before == 3 * 14
     assert len(got) == len(want) and all(torch.equal(a, b) for a, b in zip(got, want))
     if kind == "gguf":
-        assert {m.decodes for m in _packed(model)} == {1}
+        assert {m.decodes for m in _packed(model)} == {2 + 1}  # two watched steps
     assert not any("forward" in m.__dict__ for m in model.modules())
 
 
@@ -86,13 +93,20 @@ def test_nothing_is_kept(monkeypatch, why):
     before = kw.ENGAGED[0]
     with kw.kept_training_weights(model):
         _steps(model, adapters)
-    assert kw.ENGAGED[0] == before and min(m.decodes for m in _packed(model)) > 1
+    assert kw.ENGAGED[0] == before and min(m.decodes for m in _packed(model)) == 5
 
 
-def test_as_many_layers_as_fit(monkeypatch):
+@pytest.mark.parametrize("limit", ["share", "peak"])
+def test_as_many_layers_as_fit(monkeypatch, limit):
+    """Half of the weights: 35% of the free RAM are that much, or the free RAM fell that close to 2 GB in the first steps."""
     model, adapters = _lora("gguf")
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
-    monkeypatch.setattr(runtime, "available_ram", lambda: int(sum(sizes) / 2 / dd._KEPT_RAM_SHARE))
+    if limit == "share":
+        monkeypatch.setattr(kw, "_RESERVE", 0)
+        monkeypatch.setattr(runtime, "available_ram", lambda: int(sum(sizes) / 2 / dd._KEPT_RAM_SHARE))
+    else:
+        low = iter([kw._RESERVE + sum(sizes) // 2])
+        monkeypatch.setattr(runtime, "available_ram", lambda: next(low, 64 << 30))
     want = _steps(*_lora("gguf"))
     with kw.kept_training_weights(model):
         got = _steps(model, adapters)
@@ -108,7 +122,7 @@ def test_rollouts_inside_training(monkeypatch):
     tokens, logits = _generate(model)
     with kw.kept_training_weights(model):
         ids = torch.arange(1, 25).view(2, 12)
-        model(input_ids = ids, labels = ids).loss.backward()
+        _warm(model)
         for m in _packed(model):
             m.decodes = 0
         inside = _generate(model)
@@ -125,6 +139,7 @@ def test_packs_and_training_weights_share_the_room(monkeypatch):
     layers = _packed(model)
     total = sum(m.in_features * m.out_features for m in layers)
     held = {"packs": 0}
+    monkeypatch.setattr(kw, "_RESERVE", 0)
     free = int(5 * total / dd._KEPT_RAM_SHARE)  # room for the float32 weights (4 bytes) and half the packs (2 bytes)
     monkeypatch.setattr(runtime, "available_ram", lambda: free - dd._TRAINING_BYTES[0] - held["packs"])
     with kw.kept_training_weights(model):
@@ -146,6 +161,7 @@ def test_a_changed_weight_is_unpacked_again_and_leaving_frees_them():
     ids = torch.arange(1, 25).view(2, 12)
     layer = _packed(model)[0]
     with kw.kept_training_weights(model):
+        _warm(model)
         first = model(input_ids = ids).logits.detach()
         weight = weakref.ref(layer.forward._unsloth_kept_weight[2])
         with torch.no_grad():
@@ -165,7 +181,8 @@ def test_a_compiled_layer_reads_the_kept_weight():
     layer = _packed(model)[0]
     x = torch.randn(2, 5, layer.in_features, requires_grad = True)
     with kw.kept_training_weights(model):
-        want = layer(x)
+        for _ in range(3):
+            want = layer(x)
         layer.decodes = 0
         got = torch.compile(lambda x: layer(x), backend = "eager")(x)
         assert layer.decodes == 0 and torch.equal(got, want)
