@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""PyTorch's own index has no current torchao for Windows: requiring it makes uv --torch-backend pick an old Unsloth."""
+"""torchao is a dependency everywhere except Windows and Apple Silicon."""
 
 from pathlib import Path
 
