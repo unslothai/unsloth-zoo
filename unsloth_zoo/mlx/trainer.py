@@ -4904,6 +4904,7 @@ class MLXTrainer:
           - args.wired_limit_gb  <= 0        ─► skip wired_limit only
           - args.cache_limit_gb  <= 0        ─► skip cache_limit only
         """
+        self._cache_floor = None
         if not mx.metal.is_available():
             return {}
 
@@ -4911,7 +4912,6 @@ class MLXTrainer:
         if getattr(args, "disable_memory_limits", False):
             return {}
 
-        self._cache_floor = None
         info = mx.device_info()
         recommended_gb = self._bytes_to_gb(
             info.get("max_recommended_working_set_size")

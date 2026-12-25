@@ -89,3 +89,13 @@ def test_a_lower_limit_set_before_the_run_stays(machine):
     assert machine.cache == 100
     trainer._restore_memory_limits()
     assert machine.cache == 100
+
+
+def test_a_second_run_can_turn_the_limits_off(machine):
+    trainer = _trainer()
+    trainer._limit_buffer_cache()
+    trainer._restore_memory_limits()
+    trainer.args.disable_memory_limits, trainer._cache_limit = True, 0
+    trainer._configure_memory_limits()
+    trainer._limit_buffer_cache()
+    assert machine.cache == int(5.5 * GB)
