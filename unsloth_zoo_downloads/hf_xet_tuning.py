@@ -96,7 +96,8 @@ def _proc_self_cgroup() -> list[str]:
 # Same rule as cgroup_path_in_mount in unsloth/_cgroup_path.py and Studio's utils/host_memory.py.
 @functools.lru_cache(maxsize = None)
 def cgroup_path_in_mount(root: str, relative: str) -> str:
-    """``relative`` as the mount at ``root`` shows it, or ``relative`` itself if that is unknown."""
+    """``relative`` as the mount at ``root`` shows it, which differs when the mount does not start at the cgroup root;
+    ``relative`` if nothing better is known."""
     base = "/"
     try:
         point = os.path.realpath(root)
