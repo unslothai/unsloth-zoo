@@ -2058,7 +2058,8 @@ def test_layer_ordered_update_frees_gradients_during_backward():
     for (name, left), (_, right) in zip(*results):
         assert mx.array_equal(left, right).item(), name
     layer_grads = 16 * 2048 * 2048 * 2
-    assert peaks[1] <= peaks[0] - 2 * layer_grads
+    # Limit 192 MiB. Measured on M1: 272 saved, rarely 256 (likely one layer freed late); only half the layers in order: 104.
+    assert peaks[1] <= peaks[0] - 1.5 * layer_grads
 
 
 @metal_only
@@ -5038,19 +5039,19 @@ def _pf_text_plan(lengths, schedule=None):
     return mlx_utils.FiniteTextBatchPlan(rows, schedule or [tuple(range(len(rows)))], max_seq_length=256, pad_id=0)
 
 
-def _pf_configure(trainer, model, batches, enabled, loss, teacher=None, world_size=1, vlm=False, main=True):
+def _pf_configure(trainer, model, batches, enabled, loss, teacher=None, world_size=1, vlm=False, main=True, neftune=0.0):
     # The stub trainer's rank state, as _ensure_distributed caches it, so a rank check in the code under test sees it.
     trainer._distributed_initialized, trainer._distributed_world = True, None
     trainer._distributed_rank, trainer._distributed_world_size = (0 if main else 1), world_size
     trainer._distributed_is_main_process = main
-    args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher)
+    args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
     return trainer._configure_padding_free(args=args, model=model, batches=batches, loss_fn=loss, is_vlm=vlm,
                                            world_size=world_size, main_print=print if main else lambda *args: None)
 
 
 @dataclasses.dataclass
 class _PFCase:
-    enabled: bool
+    enabled: bool | None
     packs: bool = False
     warns: str = None
     prints: str = None
@@ -5063,6 +5064,8 @@ class _PFCase:
     stream: bool = False
     main: bool = True
     patches: tuple = ()  # (attribute of unsloth_zoo.mlx.utils, value)
+    neftune: float = 0.0
+    env: str = None
 
 
 _PF_FILLED = (40,) * 4  # every row fills its span: nothing to pack
@@ -5081,10 +5084,14 @@ _PF_CASES = [
                  id="refused-distributed-other-rank"),
     pytest.param(_PFCase(True, vlm=True, warns="fused CCE"), id="refused-vlm-without-cce"),
     pytest.param(_PFCase(True, stream=True, warns="sized dataset"), id="refused-stream"),
-    pytest.param(_PFCase(False, prints="padding_free=True would pack"), id="off-hint"),
-    pytest.param(_PFCase(False, family="phi3"), id="off-unsupported"),
-    pytest.param(_PFCase(False, kind="dpo"), id="off-preference"),
-    pytest.param(_PFCase(False, lengths=_PF_FILLED), id="off-nothing-packs"),
+    pytest.param(_PFCase(False), id="off"),
+    pytest.param(_PFCase(None, packs=True, prints="padding-free SFT runs 1 of 1"), id="unset-packs"),
+    pytest.param(_PFCase(None, neftune=5.0), id="unset-neftune"),
+    pytest.param(_PFCase(None, env="0"), id="unset-switched-off"),
+    pytest.param(_PFCase(True, env="0", packs=True, prints="padding-free SFT runs 1 of 1"), id="asked-despite-switch"),
+    pytest.param(_PFCase(None, family="phi3"), id="unset-unsupported"),
+    pytest.param(_PFCase(None, kind="dpo"), id="unset-preference"),
+    pytest.param(_PFCase(None, lengths=_PF_FILLED), id="unset-nothing-packs"),
 ]
 
 
@@ -5100,7 +5107,10 @@ def test_padding_free_applies_or_says_once_why_not(case, capsys, monkeypatch):
     plan.configure_padding_free()  # packed, as a plan reused from an earlier run may be
     batches = [plan[0]] if case.stream else plan
     loss = lambda *args: args
-    kwargs = dict(teacher=case.teacher, world_size=case.world_size, vlm=case.vlm, main=case.main)
+    kwargs = dict(teacher=case.teacher, world_size=case.world_size, vlm=case.vlm, main=case.main, neftune=case.neftune)
+    monkeypatch.delenv("UNSLOTH_MLX_PADDING_FREE", raising=False)
+    if case.env is not None:
+        monkeypatch.setenv("UNSLOTH_MLX_PADDING_FREE", case.env)
     with warnings.catch_warnings(record=True) as caught:
         warnings.resetwarnings()  # no filters: Python's default action, once per location and registry
         returned = _pf_configure(trainer, model, batches, case.enabled, loss, **kwargs)
@@ -5124,16 +5134,16 @@ def test_padding_free_applies_or_says_once_why_not(case, capsys, monkeypatch):
 
 @metal_only
 def test_padding_free_messages_do_not_hide_each_other(capsys):
-    model, plan, loss = _pf_model("llama"), _pf_text_plan(_PF_LENGTHS), lambda *args: args
+    model, plan, loss = _pf_model("llama"), _pf_text_plan(_PF_FILLED), lambda *args: args
     with warnings.catch_warnings(record=True) as caught:
         warnings.resetwarnings()
         first, second = object.__new__(MLXTrainer), object.__new__(MLXTrainer)
-        # hint then refusal on one trainer, refusal then hint on another
-        _pf_configure(first, model, plan, False, loss)
+        # note then refusal on one trainer, refusal then note on another
+        _pf_configure(first, model, plan, True, loss)
         _pf_configure(first, model, plan, True, loss, teacher="t")
         _pf_configure(second, model, plan, True, loss, teacher="t")
-        _pf_configure(second, model, plan, False, loss)
-    assert capsys.readouterr().out.count("padding_free=True would pack") == 2
+        _pf_configure(second, model, plan, True, loss)
+    assert capsys.readouterr().out.count("no batch shape would save") == 2
     assert len([w for w in caught if w.category is UserWarning]) == 2
 
 

@@ -1543,18 +1543,15 @@ def _merge_and_overwrite_lora(
             _ensure_shard_writable(filename_original)
             # Memory-map for in-place overwrite
             raw_pointer = open(filename_original, "r+b")
-            mm = mmap.mmap(raw_pointer.fileno(), length = 0, access = mmap.ACCESS_WRITE)
-
-            # Parse safetensors header
-            length_of_header = int.from_bytes(mm.read(8), "little")
-            header_metadata = json.loads(mm.read(length_of_header))
-            mm.seek(0)
+            mm = _InPlaceShard(raw_pointer.fileno(), length = 0, access = mmap.ACCESS_WRITE)
+            length_of_header, header_metadata = mm.length_of_header, mm.header_metadata
 
         # only LoRA / bias / vocab targets are read, one at a time, and merged on the GPU: pread where mmap -> GPU is slow
         with safe_open(
             filename_original if source_path is None else source_path, framework = "pt", device = "cpu",
             **pread_backend_kwargs(),
         ) as file:
+            file = _MergedShardReader(file, mm)
             safetensor_keys = list(file.keys())
             safetensor_keys_seen.update(safetensor_keys)
             bias_overrides = _get_bias_overrides(biases, safetensor_keys, model_class_name)
@@ -1692,7 +1689,7 @@ def _merge_and_overwrite_lora(
                             )
 
                         merged_W = _store_merged(merged_W, W.dtype, key)
-                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_W, W.dtype)
+                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_W, W.dtype, required = True)
                         processed_mxfp4_keys.add(key)
 
                         # Count the module once any part of it is processed
@@ -1721,7 +1718,7 @@ def _merge_and_overwrite_lora(
                             down_W, lora_stats, expert_idx, num_experts, torch.float32
                         )
                         merged_down = _store_merged(merged_down, down_W.dtype, key)
-                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_down, down_W.dtype)
+                        _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged_down, down_W.dtype, required = True)
                         processed_mxfp4_keys.add(key)
                         if fused_key not in counted_lora_modules:
                             count += 1
@@ -2077,11 +2074,11 @@ def _merge_moe_expert_quant_aware(
         for extra_key, extra_tensor, extra_dtype in extra_writes:
             _write_tensor_direct_torch(
                 mm, header_metadata, length_of_header,
-                extra_key, extra_tensor, extra_dtype,
+                extra_key, extra_tensor, extra_dtype, required = True,
             )
             processed_mxfp4_keys.add(extra_key)
 
-    _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged, write_dtype)
+    _write_tensor_direct_torch(mm, header_metadata, length_of_header, key, merged, write_dtype, required = True)
     processed_mxfp4_keys.add(key)
     return True
 
@@ -2529,6 +2526,9 @@ def _fused_stack_key(prefix, name, keys):
 def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, converted_lora_weights, moe_num_experts, output_dtype, counted_lora_modules, processed_mxfp4_keys, weight_block_size = None, use_dequant_base = False):
     count = 0
     debug_logged = 0
+    # File order, so a shard streamed from its source is written once; merges of one tensor keep their order.
+    def _file_offset(key):
+        return header_metadata[key]["data_offsets"][0] if key in header_metadata else -1
     file_path = getattr(file, "path", None)
     if UNSLOTH_ENABLE_LOGGING:
         try:
@@ -2589,7 +2589,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 continue
             _perexpert.setdefault(_fused_key, {})[int(_m.group(3))] = (_lk, _ls)
 
-        for _fused_key, _experts in _perexpert.items():
+        for _fused_key, _experts in sorted(_perexpert.items(), key = lambda item: _file_offset(item[0])):
             if _fused_key in processed_mxfp4_keys:
                 continue
             # header only: a pread handle would read a skipped stack in full
@@ -2620,6 +2620,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     mm, header_metadata, length_of_header,
                     _fused_key,
                     _store_merged(_with_base_rows(_fused_dev, _base_rows), _fused_W.dtype, _fused_key), _fused_W.dtype,
+                    required = True,
                 )
                 processed_mxfp4_keys.add(_fused_key)
 
@@ -2646,6 +2647,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 ):
                     _moe_lora_to_shard_prefix[lora_key] = remapped
 
+    _expert_loras = []
     for lora_key, lora_stats in converted_lora_weights.items():
         shard_prefix = _moe_lora_to_shard_prefix.get(lora_key)
         if shard_prefix is None:
@@ -2659,6 +2661,13 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             is_gate = False
         else:
             is_gate = lora_key.endswith(".base_layer")
+        _expert_loras.append((lora_key, lora_stats, shard_prefix, is_gate))
+    if is_gpt_oss_format:
+        _expert_loras.sort(key = lambda lora: _file_offset(
+            _fused_stack_key(lora[2], "gate_up_proj" if lora[3] else "down_proj", header_metadata)))
+
+    _expert_merges = []
+    for lora_key, lora_stats, shard_prefix, is_gate in _expert_loras:
         prefix = shard_prefix
 
         # Handle GPT-OSS fused 3D tensor format
@@ -2690,6 +2699,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         gate_up_key,
                         merged_gate_up,
                         gate_up_W.dtype,
+                        required = True,
                     )
                     processed_mxfp4_keys.add(gate_up_key)
                     module_updated = True
@@ -2725,6 +2735,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         down_key,
                         merged_down,
                         down_W.dtype,
+                        required = True,
                     )
                     processed_mxfp4_keys.add(down_key)
                     module_updated = True
@@ -2775,42 +2786,29 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     pass
             continue
 
-        module_updated = False
-        already_counted = lora_key in counted_lora_modules
         if UNSLOTH_ENABLE_LOGGING and debug_logged < 8:
             try:
                 logger.info(f"[merge_debug] Merging {lora_key} is_gate={is_gate} num_experts={num_experts} A={tuple(lora_stats.lora_A.shape) if getattr(lora_stats,'lora_A',None) is not None else None} B={tuple(lora_stats.lora_B.shape) if getattr(lora_stats,'lora_B',None) is not None else None}")
                 debug_logged += 1
             except Exception:
                 pass
+        roles = (
+            ("gate", gate_name, _merge_moe_gate_expert), ("up", up_name, _merge_moe_up_expert),
+        ) if is_gate else (("down", down_name, _merge_moe_down_proj_expert),)
         for expert_idx in range(num_experts):
-            if is_gate:
-                gate_key = f"{prefix}.{expert_idx}.{gate_name}.weight"
-                up_key   = f"{prefix}.{expert_idx}.{up_name}.weight"
-                if _merge_moe_expert_quant_aware(
-                    "gate", gate_key, file, header_metadata, lora_stats,
-                    expert_idx, num_experts, output_dtype, mm, length_of_header,
-                    processed_mxfp4_keys, _merge_moe_gate_expert,
-                    weight_block_size = weight_block_size,
-                ):
-                    module_updated = True
-                if _merge_moe_expert_quant_aware(
-                    "up", up_key, file, header_metadata, lora_stats,
-                    expert_idx, num_experts, output_dtype, mm, length_of_header,
-                    processed_mxfp4_keys, _merge_moe_up_expert,
-                    weight_block_size = weight_block_size,
-                ):
-                    module_updated = True
-            else:
-                down_key = f"{prefix}.{expert_idx}.{down_name}.weight"
-                if _merge_moe_expert_quant_aware(
-                    "down", down_key, file, header_metadata, lora_stats,
-                    expert_idx, num_experts, output_dtype, mm, length_of_header,
-                    processed_mxfp4_keys, _merge_moe_down_proj_expert,
-                    weight_block_size = weight_block_size,
-                ):
-                    module_updated = True
-        if module_updated and not already_counted:
+            for role, name, merge_fn in roles:
+                key = f"{prefix}.{expert_idx}.{name}.weight"
+                if key in header_metadata:
+                    _expert_merges.append((lora_key, lora_stats, role, key, expert_idx, num_experts, merge_fn))
+
+    _expert_merges.sort(key = lambda merge: _file_offset(merge[3]))
+    for lora_key, lora_stats, role, key, expert_idx, num_experts, merge_fn in _expert_merges:
+        if _merge_moe_expert_quant_aware(
+            role, key, file, header_metadata, lora_stats,
+            expert_idx, num_experts, output_dtype, mm, length_of_header,
+            processed_mxfp4_keys, merge_fn,
+            weight_block_size = weight_block_size,
+        ) and lora_key not in counted_lora_modules:
             count += 1
             counted_lora_modules.add(lora_key)
     return count
@@ -3256,6 +3254,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                 else:
                     # Per-expert Linear expert LoRA (gpt-oss bnb-4bit): the fused-name
                     # lookup above misses it, so fold each delta into its slice of W.
+                    if output_dtype is torch.float32: W = W.to(output_dtype)  # each merged slice is stored in the dtype of W
                     _folded = _fold_perexpert_lora_into_fused(W, base_name, converted_lora_weights)
                     count += _folded
                     if UNSLOTH_ENABLE_LOGGING:
@@ -3544,7 +3543,7 @@ def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = No
     return scale if scale is not None and scale.numel() == 1 else None
 pass
 
-def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size = None, extra_scale_lookup = None):
+def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size = None, extra_scale_lookup = None, output_dtype = None):
     """Dequantize one FP8 weight; return (W_real, [scale_keys to drop]).
 
     Raises if FP8 with no usable scale (never silent). Handles every dense scale layout
@@ -3586,6 +3585,8 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
             "weight_scale_inv; cannot dequantize to 16bit. The merged model would be "
             "corrupted. Please file a bug at https://github.com/unslothai/unsloth/issues."
         )
+    if output_dtype is torch.float32 and scale_inv.dtype in (torch.bfloat16, torch.float16):
+        scale_inv = scale_inv.to(torch.float32)  # the product is rounded to the dtype of the scale
     # Drop every companion scale for this weight (input_scale too on static FP8).
     scale_keys = [base + s for s in _FP8_SCALE_SUFFIXES if base + s in header_metadata]
     if base + ".scale" in scale_keys and not _dot_scale_is_companion(base, lambda k: k in header_metadata or (
@@ -3941,7 +3942,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                 was_fp8 = True
             else:
                 was_fp8 = key in llm_int8_keys or header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES
-                W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale)
+                W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale, output_dtype = output_dtype)
             merged = False
 
             lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
@@ -5352,6 +5353,8 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
             values = 2 * numel
         elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
             values = (32 // int_pack_bits) * numel
+        elif output_element_size > 2 and dtype in ("BF16", "F16"):
+            values = numel  # a float32 export widens these too
         else:
             values = 0
         total += max(stored, values * output_element_size)
@@ -5612,7 +5615,7 @@ def _export_index_atomically(source_path, destination, payload, mode_from = None
 pass
 
 
-# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded to 16-bit, other packed formats refuse.
+# merged_16bit drops the quantization config: MXFP4 / NVFP4 / INT packed weights are decoded, other packed formats refuse.
 
 def _find_quantization_config(config):
     if not isinstance(config, dict):
@@ -5924,6 +5927,8 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
                 elif name in keys:
                     state[companion] = f.get_tensor(name)
             state["weight_shape"] = torch.tensor(plan["logical"][base])
+            if dtype is torch.float32:
+                state["weight_scale"] = state["weight_scale"].to(dtype)  # the decode is rounded to the dtype of the scale
             state = {k: v.to(device) for k, v in state.items()}
             weight = _decompress_int_packed(state, bases[base])
             tensors[base + ".weight"] = weight.to(dtype).cpu().contiguous()
@@ -6720,12 +6725,6 @@ def merge_and_overwrite_lora(
         # The FP8 rewrite decodes NVFP4 and the FP8 layers beside it, also when only text_config names the format.
         _ct_nvfp4_dequant = True
         base_model_is_quantized, quant_type = True, "fp8"
-    if upcast_to_float32 and (base_model_is_quantized or _ct_packed_format is not None):
-        raise RuntimeError(
-            f"Unsloth: a float32 merged export needs a 16-bit base checkpoint, but `{model_name}` "
-            f"is stored quantized ({quant_type or _ct_packed_format}). Nothing was merged. Use "
-            f"`output_dtype = None` for the default 16-bit merge."
-        )
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
@@ -7018,7 +7017,7 @@ def merge_and_overwrite_lora(
         pass
     pass
 
-    # Plain 16-bit merges write each shard once from its source; rewrite / split / widen / dequant, MoE,
+    # Plain 16-bit merges write each shard once from its source; rewrite / split / widen / dequant,
     # nested names and output links keep the copy. UNSLOTH_MERGE_SINGLE_PASS=0 keeps it everywhere.
     _single_pass_merge = (
         save_method == "merged_16bit"
@@ -7028,7 +7027,6 @@ def merge_and_overwrite_lora(
         and _ct_packed_format is None
         and not needs_splitting
         and not upcast_to_float32
-        and not any(isinstance(k, str) and (".experts" in k or ".moe" in k) for k in lora_weights)
         and os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") != "0"
     )
     _deferred_sources = {}
@@ -9227,9 +9225,10 @@ def _seed_unbacked_trained_tensors(save_directory, safetensors_list, lora_weight
         header_metadata = json.loads(f.read(length_of_header))
     temp_path = path + ".unsloth_seed_tmp"
     try:
-        precreate_private_temp(temp_path, path)  # restricted weights stay private while written
+        precreate_private_temp(temp_path, source)  # restricted weights stay private while written
         _stream_rewrite_resized_shard(source, temp_path, header_metadata, length_of_header, tensors)
-        keep_mode(temp_path, path, add = stat.S_IWUSR)  # the rewritten shard keeps the mode of the one it replaces
+        # The mode of the shard it replaces, else what a copy of the source would get.
+        keep_mode(temp_path, path, source_mode = stat.S_IMODE(os.stat(source).st_mode), add = stat.S_IWUSR)
         os.replace(temp_path, path)
     except Exception:
         if os.path.exists(temp_path): os.remove(temp_path)
@@ -10882,12 +10881,13 @@ class _SinglePassShardWriter:
             _fd, self._staging = tempfile.mkstemp(
                 dir = os.path.dirname(destination) or os.curdir, prefix = ".unsloth-copy-",
             )
-            self._out = os.fdopen(_fd, "wb")
+            self._out = os.fdopen(_fd, "w+b")
         except BaseException:
             self.close()
             raise
         self._cursor = 0
-        self._wrote = False
+        self._written = set()
+        self._failed = None
         self._kernel_copy = hasattr(os, "copy_file_range")
 
     def _copy_to(self, end):
@@ -10921,13 +10921,28 @@ class _SinglePassShardWriter:
         data = memoryview(data).cast("B")
         if start is None or stop is None or start < 0 or stop > self.size or stop - start != data.nbytes:
             raise IndexError("Unsloth: shard write does not match the tensor's byte slot")
-        self._copy_to(start)
-        self._out.seek(start)
-        self._out.write(data)
+        try:
+            self._copy_to(start)
+            self._out.seek(start)
+            self._out.write(data)
+        except Exception as e:
+            self._failed = e
+            raise
         self._cursor = max(self._cursor, stop)
-        self._wrote = True
+        self._written.add((start, stop))
+
+    def read_back(self, start, stop):
+        """The bytes an earlier write put in this slot, or None when the source still holds them."""
+        if (start, stop) not in self._written: return None
+        self._out.seek(start)
+        data = bytearray(stop - start)
+        if self._out.readinto(data) != len(data):
+            raise RuntimeError(f"Unsloth: unexpected EOF reading {self._staging}")
+        return data
 
     def commit(self):
+        # Published, the shard would hold a base tensor until the resized rewrite, which may fail too.
+        if self._failed is not None: raise self._failed
         self._copy_to(self.size)
         self._out.flush()
         os.fsync(self._out.fileno())
@@ -10936,7 +10951,7 @@ class _SinglePassShardWriter:
         # Same metadata as copy2 + overwrite.
         shutil.copystat(self.source_path, self._staging)
         st = os.stat(self._staging)
-        if self._wrote:
+        if self._written:
             os.utime(self._staging, ns = (st.st_atime_ns, time.time_ns()))
         # Re-export over an earlier output: keep that file's mode, else a 0600 shard the user restricted takes the base
         # checkpoint's (usually 0644) mode on publication; a first export takes the base's mode narrowed by the umask.
@@ -10956,12 +10971,52 @@ class _SinglePassShardWriter:
 pass
 
 
-def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key, tensor, output_dtype):
+class _InPlaceShard(mmap.mmap):
+    """A copied shard, overwritten in place through a memory map."""
+    def __init__(self, *args, **kwargs):
+        self.length_of_header = int.from_bytes(self[:8], "little")
+        self.header_metadata = json.loads(self[8 : 8 + self.length_of_header])
+        self._written = set()
+
+    def __setitem__(self, index, data):
+        super().__setitem__(index, data)
+        self._written.add((index.start, index.stop))
+
+    def read_back(self, start, stop):
+        return bytearray(self[start:stop]) if (start, stop) in self._written else None
+pass
+
+
+class _MergedShardReader:
+    """The shard as the merge sees it: a tensor already merged reads back merged, so a second LoRA on it adds to the
+    first instead of replacing it. On macOS safetensors does not see what was just written through the memory map."""
+    def __init__(self, file, writer):
+        self._file = file
+        self._writer = writer
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+    def get_tensor(self, key):
+        entry = self._writer.header_metadata.get(key)
+        dtype = None if entry is None else SAFETENSORS_DTYPES.get(entry["dtype"])
+        if dtype is not None:
+            start, stop = (8 + self._writer.length_of_header + offset for offset in entry["data_offsets"])
+            data = self._writer.read_back(start, stop)
+            if data:
+                return torch.frombuffer(data, dtype = dtype).reshape(entry["shape"])
+        return self._file.get_tensor(key)
+pass
+
+
+def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key, tensor, output_dtype, required = False):
     """
-    Write tensor directly to memory-mapped file using pure PyTorch operations
+    Write tensor directly to memory-mapped file using pure PyTorch operations. False when it could not; `required`
+    raises instead, for an expert: only a dense tensor is rewritten later, so a lost write exports it without its LoRA.
     """
     try:
         if output_key not in header_metadata:
+            if required: raise RuntimeError(f"Unsloth: {output_key} has no slot in the exported shard")
             return False
 
         key_metadata = header_metadata[output_key]
@@ -10979,6 +11034,7 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Size mismatch for {output_key}: expected {expected_size}, got {tensor_bytes}")
+            if required: raise RuntimeError(f"Unsloth: {output_key} needs {expected_size} bytes, but its merge has {tensor_bytes}")
             return False
 
         # Zero-copy write into the mmap avoids a bytes() copy that doubled peak RAM; reshape(-1) gives the 1D buffer the
@@ -10995,6 +11051,7 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
     except Exception as e:
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Direct tensor write failed for {output_key}: {e}")
+        if required: raise
         return False
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.

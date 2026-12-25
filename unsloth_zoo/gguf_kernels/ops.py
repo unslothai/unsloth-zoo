@@ -176,6 +176,28 @@ def _fused_max_rows(device, ggml_type):
     return min(cap, 16) if ggml_type == T.NVFP4 else cap
 
 
+# Compiled code: up to this many weight values the fused custom op's Python launch costs more than the product saves
+# (timed on T4, RTX 4060 Ti and 5060 Ti).
+_COMPILED_DENSE_ELEMS = 1 << 24
+# On an RTX 5060 Ti the fused product mostly lost at 128 rows and won at 64.
+_COMPILED_FUSED_MAX_ROWS = 64
+
+
+def _linear_fused_rows(x, ggml_type, shape, compiled = False):
+    """Rows up to which ``x @ W^T`` multiplies straight from the packed blocks; above it, dequantize + matmul.
+    Never depends on the row count: a dynamic graph compiles once per side of the limit, not per batch size.
+    One row (the GEMV) does not ask here."""
+    if x.dtype == torch.float32:
+        return 0
+    # ROCm: not timed compiled.
+    if compiled and (shape[0] * shape[1] <= _COMPILED_DENSE_ELEMS or is_rocm_torch()):
+        return 0
+    if _FUSED_MAX_ROWS is not None:
+        return _FUSED_MAX_ROWS
+    rows = max(_fused_max_rows(x.device, ggml_type), _gemv_rows_max(x.device))
+    return min(rows, _COMPILED_FUSED_MAX_ROWS) if compiled else rows
+
+
 def _env_on(name, default = "1"):
     return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off")
 
@@ -577,11 +599,10 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
         bias = bias.reshape(outer)
     fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
-    rows = (
-        fused and half and not gemv and trans_b and M <= _gemv_rows_max(x.device)
-        and (_FUSED_MAX_ROWS is None or M <= _FUSED_MAX_ROWS)
-    )
-    if fused and (gemv or rows or (half and M <= _fused_max_rows(x.device, ggml_type))):
+    if fused and not gemv:
+        fused = half and M <= (_linear_fused_rows(x, ggml_type, shape) if trans_b else _fused_max_rows(x.device, ggml_type))
+    rows = fused and not gemv and trans_b and M <= _gemv_rows_max(x.device)
+    if fused:
         try:
             x2 = x2.contiguous()
             # The kernels read the bias at unit stride: a strided view (bias[::2]) would add the wrong elements.
@@ -609,22 +630,25 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     return y
 
 
-def _traced_linear_ok(x, packed, ggml_type, bias, trans_b):
+def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
     """Whether a compiled graph runs this linear as the traced dequantize + an aten matmul.
 
     - Only without autograd through it: a differentiable call keeps the custom op, whose backward saves just the
       packed bytes and decodes again (an aten matmul would keep the 16-bit weight alive until backward).
     - A single row keeps the fused GEMV (decode). Sizes 0 and 1 are static under torch.compile, so this adds no guard.
-      Every other row count runs dequantize + matmul, the dense model's product; eager picks the fused tile kernel
-      for rows up to the row cap, within bf16 rounding of it."""
+    - Up to _linear_fused_rows rows (batched decode) keep the custom op: this route decodes the whole weight per token."""
     if not _traced_ok(packed, ggml_type, x.dtype):
         return False
     if torch.is_grad_enabled() and (x.requires_grad or (bias is not None and bias.requires_grad)):
         return False
+    if not trans_b or not _fused_ok(x, ggml_type):
+        return True
     M = 1
     for d in x.shape[:-1]:
         M = M * d
-    return not (trans_b and M == 1 and _fused_ok(x, ggml_type))
+    if M == 1:
+        return False
+    return not M <= _linear_fused_rows(x, ggml_type, shape, compiled = True)
 
 
 @torch.library.custom_op("unsloth_zoo::gguf_linear", mutates_args = ())
@@ -687,7 +711,7 @@ def gguf_linear(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, bias: O
     # The kernels address blocks as contiguous rows of row_bytes: a strided view would be read as other bytes.
     packed = packed.contiguous()
     x = _autocast_input(x)
-    if _traced_linear_ok(x, packed, ggml_type, bias, True):
+    if _traced_linear_ok(x, packed, ggml_type, shape, bias, True):
         w = _dequant_traced(packed, ggml_type, shape, x.dtype)
         return torch.nn.functional.linear(x, w, _bias_like(bias, x))
     return _linear_op(x, packed, ggml_type, shape, bias)
@@ -702,7 +726,7 @@ def gguf_linear_backward_input(grad_out: torch.Tensor, packed: torch.Tensor, ggm
         raise ValueError(f"Unsloth: grad_out has {grad_out.shape[-1]} features, the GGUF weight has {shape[0]} rows")
     packed = packed.contiguous()
     grad_out = _autocast_input(grad_out)
-    if _traced_linear_ok(grad_out, packed, ggml_type, None, False):
+    if _traced_linear_ok(grad_out, packed, ggml_type, shape, None, False):
         return grad_out @ _dequant_traced(packed, ggml_type, shape, grad_out.dtype)
     return _linear_bwd_op(grad_out, packed, ggml_type, shape)
 

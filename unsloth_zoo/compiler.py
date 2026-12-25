@@ -64,6 +64,7 @@ except ImportError:  # AMD Windows / CPU wheels ship no Triton
     triton = None
 import regex
 from .peft_utils import get_lora_layer_modules
+from .vision_lengths import read_vision_lengths_once
 from unsloth_zoo.temporary_patches.mhc_sinkhorn import (
     MHC_SINKHORN_SOURCE,
     MHC_SINKHORN_REPLACEMENT,
@@ -3283,6 +3284,36 @@ def _def_parameter_names(source, variadic = False):
 pass
 
 
+def constant_topk_counts(source):
+    """Wrap self-rooted topk counts in len(range(...)) so Dynamo traces them as a guarded constant, not a symbolic size (108 s vs 1 s to compile)."""
+    if ".topk(" not in source or os.environ.get("UNSLOTH_CONSTANT_TOPK", "1").strip() == "0":
+        return source
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    spans = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "topk"):
+            continue
+        on_torch = isinstance(node.func.value, ast.Name) and node.func.value.id == "torch"
+        counts = [keyword.value for keyword in node.keywords if keyword.arg == "k"] or node.args[on_torch:][:1]
+        for count in counts:
+            root = count
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if root is not count and isinstance(root, ast.Name) and root.id == "self":
+                spans.append((count.lineno, count.col_offset, count.end_lineno, count.end_col_offset))
+    lines = source.encode("utf-8").split(b"\n")   # ast counts bytes
+    for first, start, last, end in sorted(spans, reverse = True):
+        if first != last:
+            continue
+        line = lines[first - 1]
+        lines[first - 1] = line[:start] + b"len(range(" + line[start:end] + b"))" + line[end:]
+    return b"\n".join(lines).decode("utf-8")
+pass
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -3622,6 +3653,8 @@ def create_standalone_class(
     # Fix Q/K/V dtype consistency after RoPE (for 4-bit BNB mode)
     source = fix_attention_dtype_consistency(source)
 
+    source = read_vision_lengths_once(source)
+
     # Fix inplace ops on module outputs that have backward hooks (e.g. Gemma 3N
     # project_per_layer_inputs: per_layer_projection *= scale). Backward hooks
     # make the output a view, and inplace modification of such views is forbidden.
@@ -3644,6 +3677,9 @@ def create_standalone_class(
     if "_unsloth_gemma4_ple_cast_input(" in source and \
         "def _unsloth_gemma4_ple_cast_input" not in source:
         source += _GEMMA4_PLE_CAST_HELPER
+    if not disable:
+        # Whole text: DeepSeek routers call topk in a method that forward calls.
+        source = constant_topk_counts(source)
     return source
 
 
@@ -6855,6 +6891,25 @@ _MODELING_FILE_ORIGINALS = {}
 _MODELING_FILE_KEYS = {}
 
 
+def _sync_package_classes(modeling_file, model_location, names):
+    """Point the packages above modeling_file at its current classes; lazy packages cache what they were asked for."""
+    parts = model_location.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        package = sys.modules.get(".".join(parts[:end]))
+        if package is None:
+            continue
+        # vars(), not getattr: a lazy package would import whatever it is asked for.
+        exported = vars(package)
+        for name in names:
+            held, current = exported.get(name), vars(modeling_file).get(name)
+            if held is current or not isinstance(held, type) or not isinstance(current, type):
+                continue
+            if held.__module__ == modeling_file.__name__ or held.__module__.rsplit(".", 1)[
+                -1
+            ].startswith("unsloth_compiled_module_"):
+                exported[name] = current
+
+
 def _compiled_source_key():
     """Env decisions baked into the generated module source at compile time."""
     return (
@@ -6877,6 +6932,11 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
                 getattr(modeling_file, container)[key] = value
         except Exception:
             pass
+    _sync_package_classes(
+        modeling_file,
+        model_location or modeling_file.__name__,
+        [key for container, key in originals if container is None],
+    )
     vars(modeling_file).pop("__UNSLOTH_PATCHED__", None)
     from unsloth_zoo.temporary_patches import TEMPORARY_PATCHES
 
@@ -8443,6 +8503,7 @@ def unsloth_compile_transformers(
         except:
             pass
     pass
+    _sync_package_classes(modeling_file, model_location, replacement_classes)
 
     patch_output_capture_targets(modeling_file, replacement_classes)
 

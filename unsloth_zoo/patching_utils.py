@@ -191,6 +191,27 @@ def _drop_inductor_cache_dir_in_compile_location():
 pass
 
 
+def use_one_triton_cache_dir():
+    """Use Triton's own cache folder, not the temp folder torch would pick, since kernels there are lost on reboot."""
+    if "TRITON_CACHE_DIR" in os.environ or os.environ.get("UNSLOTH_ONE_TRITON_CACHE", "1").strip() == "0":
+        return False
+    path = os.path.join(os.environ.get("TRITON_HOME") or os.path.expanduser("~"), ".triton", "cache")
+    try:
+        import tempfile
+
+        os.makedirs(path, exist_ok = True)
+        with tempfile.TemporaryFile(dir = path):
+            pass
+        # Triton loads the launchers it builds from here with dlopen.
+        if hasattr(os, "ST_NOEXEC") and os.statvfs(path).f_flag & os.ST_NOEXEC:
+            return False
+    except OSError:
+        return False
+    os.environ["TRITON_CACHE_DIR"] = path
+    return True
+pass
+
+
 _ALLOW_CUSTOM_AUTOGRAD_ENV = "TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD"
 
 
@@ -216,6 +237,37 @@ def allow_custom_autograd_functions_in_aot_cache():
         except Exception:
             return False
     return getattr(functorch_config, name, False) is True
+pass
+
+
+_CACHEABLE_GRAPH_FUNCTIONS = ("unsloth.import_fixes._sdpa_math_only", "unsloth.import_fixes._sdpa_without_cudnn")
+
+
+def allow_sdpa_guards_in_aot_cache():
+    """Declare our SDPA guards cacheable; the value digests the guard file and SDPA switches, so an edit to either misses."""
+    if os.environ.get("UNSLOTH_CACHE_SDPA_GUARDS", "1").strip() == "0":
+        return False
+    import sys
+    fixes = sys.modules.get("unsloth.import_fixes")
+    if fixes is None:
+        return False
+    try:
+        import hashlib
+
+        import torch._inductor.config as inductor_config
+        from unsloth_zoo.torch_config import set_torch_config
+
+        marked = dict(inductor_config.unsafe_marked_cacheable_functions)
+        with open(fixes.__file__, "rb") as file:
+            digest = hashlib.sha256(file.read())
+        switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("UNSLOTH_") and "SDPA" in k)
+        digest.update(repr((sys.platform, switches)).encode())
+        for name in _CACHEABLE_GRAPH_FUNCTIONS:
+            marked.setdefault(name, digest.hexdigest())
+        set_torch_config(inductor_config, "unsafe_marked_cacheable_functions", marked)
+    except Exception:
+        return False
+    return True
 pass
 
 
@@ -249,6 +301,9 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # config.memory_planning = True below: keep CI runs from failing on Inductor's own pool op.
     from unsloth_zoo.temporary_patches.common import allow_inductor_pool_aliasing
     allow_inductor_pool_aliasing()
+    use_one_triton_cache_dir()
+    from unsloth_zoo.faster_tracing import patch_faster_tracing
+    patch_faster_tracing()
 
     if debug:
         DEBUGGING = " with debugging"
@@ -313,7 +368,10 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # AOTAutograd cache env override was renamed. Set the current name too so
     # backward graphs are also cached on disk across process restarts.
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    allow_sdpa_guards_in_aot_cache()
     allow_custom_autograd_functions_in_aot_cache()
+    from unsloth_zoo.inductor_libdevice_order import patch_libdevice_before_lookup
+    patch_libdevice_before_lookup()
 
     # Torch compile arguments
     torch_compile_arguments = [
@@ -671,6 +729,29 @@ def _grow_untied_embeddings(model, n_rows):
 pass
 
 
+def _load_offloaded_module(module):
+    """Give a plain Embedding / Linear that accelerate offloads its real weights, in RAM and without the hook.
+    Returns the hook, ready to offload whatever weights its next module has; None if nothing was offloaded."""
+    if type(module) not in (torch.nn.Embedding, torch.nn.Linear) or module.weight.device.type != "meta": return None
+    from accelerate.hooks import AlignDevicesHook, remove_hook_from_module
+    from accelerate.utils import set_module_tensor_to_device
+    hook = getattr(module, "_hf_hook", None)
+    if not isinstance(hook, AlignDevicesHook) or not hook.offload: return None
+    remove_hook_from_module(module)
+    for name, param in list(module.named_parameters(recurse = False)):
+        # A disk offload hands out a read-only view of the file.
+        if param.device.type == "meta":
+            set_module_tensor_to_device(module, name, "cpu", value = hook.weights_map[name].clone())
+    hook.weights_map, hook.tied_params_map = None, None
+    return hook
+
+
+def _move_weight(module, device):
+    weight = module.weight
+    if weight.device != device:
+        module.weight = torch.nn.Parameter(weight.to(device), requires_grad = weight.requires_grad)
+
+
 def patch_model_and_tokenizer(
     model,
     tokenizer,
@@ -944,6 +1025,17 @@ def patch_model_and_tokenizer(
     try: old_output_embedding = torch.zeros(0) if packed_output else model.get_output_embeddings().weight
     except: old_output_embedding = torch.zeros(0)
 
+    # New rows need the real weights: load what accelerate offloads, and offload the grown modules again at the end.
+    offload_again, output_device = [], old_output_embedding.device
+    if is_torch_embedding and (tokenizer is not None) and (len(tokenizer) > old_input_embedding.shape[0]):
+        for get_module in (model.get_input_embeddings, model.get_output_embeddings):
+            hook = _load_offloaded_module(get_module())
+            if hook is not None: offload_again.append((get_module, hook))
+        if offload_again:
+            old_input_embedding = model.get_input_embeddings().weight
+            if not packed_output and old_output_embedding.numel() != 0:
+                old_output_embedding = model.get_output_embeddings().weight
+
     # DeepSpeed ZeRO-3 partitioned the weights at load (1-D empty placeholders, real shape in ds_shape):
     # rebuilding the modules around them asserts 2-D (unsloth#225); resize_token_embeddings is ZeRO-3 aware.
     zero3_partitioned = hasattr(old_input_embedding, "ds_shape")
@@ -992,7 +1084,11 @@ def patch_model_and_tokenizer(
         pass
     pass
 
-    if is_torch_embedding and not partitioned:
+    # accelerate keeps weights that do not fit the card in RAM or on disk (meta here), and only the module's own hook
+    # can load them: a module rebuilt around, or tied to, the empty weight could never run.
+    input_offloaded  = old_input_embedding.device.type == "meta"
+    output_offloaded = old_output_embedding.device.type == "meta"
+    if is_torch_embedding and not partitioned and not input_offloaded:
         model.set_input_embeddings(
             torch.nn.Embedding.from_pretrained(
                 old_input_embedding,
@@ -1002,13 +1098,13 @@ def patch_model_and_tokenizer(
     pass
 
     # We also do this for the lm_head
-    if old_output_embedding.numel() != 0 and not partitioned:
+    if old_output_embedding.numel() != 0 and not partitioned and not output_offloaded:
 
         requires_grad = old_output_embedding.requires_grad
         lm_head = torch.nn.Linear(1, 1, bias = None)
         del lm_head.weight
 
-        lm_head.weight = old_output_embedding if not is_tied else old_input_embedding
+        lm_head.weight = old_output_embedding if not is_tied or input_offloaded else old_input_embedding
         lm_head.in_features  = lm_head.weight.shape[1]
         lm_head.out_features = lm_head.weight.shape[0]
 
@@ -1019,7 +1115,14 @@ def patch_model_and_tokenizer(
 
     # Must tie lm_head and embed_tokens if they are tied!
     # Otherwise error will occur on saving models ie use save_model
-    if is_tied and not partitioned: model.tie_weights()
+    if is_tied and not partitioned and not input_offloaded and not output_offloaded: model.tie_weights()
+
+    if offload_again:
+        from accelerate.hooks import add_hook_to_module
+        for get_module, hook in offload_again: add_hook_to_module(get_module(), hook)
+        # A tied lm_head that was not offloaded took the table grown in RAM: it has no hook, so it needs its card back.
+        if is_tied and old_output_embedding.numel() != 0 and output_device.type != "meta":
+            _move_weight(model.get_output_embeddings(), output_device)
 
     # For pipeline parallel models, we need to set the device for each layer for easier access later
     x, found_layers = get_model(model)
