@@ -5414,6 +5414,8 @@ def _get_torchao_fp8_config(fp8_mode: str):
     return Float8DynamicActivationFloat8WeightConfig(
         granularity = granularity,
         activation_value_lb = 1e-12,
+        # Else the conversion turns torch.compile's kernel tuner on for the whole process: the first step takes minutes.
+        set_inductor_config = False,
     )
 
 

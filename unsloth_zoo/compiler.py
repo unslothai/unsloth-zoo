@@ -64,6 +64,7 @@ except ImportError:  # AMD Windows / CPU wheels ship no Triton
     triton = None
 import regex
 from .peft_utils import get_lora_layer_modules
+from .vision_lengths import read_vision_lengths_once
 from unsloth_zoo.temporary_patches.mhc_sinkhorn import (
     MHC_SINKHORN_SOURCE,
     MHC_SINKHORN_REPLACEMENT,
@@ -3651,6 +3652,8 @@ def create_standalone_class(
 
     # Fix Q/K/V dtype consistency after RoPE (for 4-bit BNB mode)
     source = fix_attention_dtype_consistency(source)
+
+    source = read_vision_lengths_once(source)
 
     # Fix inplace ops on module outputs that have backward hooks (e.g. Gemma 3N
     # project_per_layer_inputs: per_layer_projection *= scale). Backward hooks
