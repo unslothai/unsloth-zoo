@@ -632,6 +632,28 @@ _PER_DEVICE_CACHED = ("_detect_gfx_arch", "get_amd_attention_implementation", "g
 AMD_PER_DEVICE_CACHES = False
 
 
+def _keep_capture_questions_from_the_driver(device_type = None):
+    """A CUDA build of torch ends Python (0xC0000005) when it is asked for a graph capture on a PC without an NVIDIA
+    driver; transformers asks at every padding mask. Nothing is captured before CUDA starts, so the driver is asked only
+    after that. With a GPU, torch's own function stays."""
+    if (DEVICE_TYPE if device_type is None else device_type) in ("cuda", "hip", "mlx") or not (torch.version.cuda or torch.version.hip):
+        return False
+    original = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if original is None or getattr(original, "_unsloth_after_cuda_started", False):
+        return False
+
+    def is_current_stream_capturing():
+        return torch.cuda.is_initialized() and original()
+    is_current_stream_capturing._unsloth_after_cuda_started = True
+    torch.cuda.is_current_stream_capturing = is_current_stream_capturing
+    if hasattr(torch.cuda, "graphs"):
+        torch.cuda.graphs.is_current_stream_capturing = is_current_stream_capturing
+    return True
+
+
+_keep_capture_questions_from_the_driver()
+
+
 def _use_per_device_caches(device_type, device_count):
     """Per-device AMD caches only with two or more HIP devices; reuses DEVICE_COUNT, so no
     extra device probe (UNSLOTH_ZOO_DISABLE_GPU_INIT stays GPU-free)."""
