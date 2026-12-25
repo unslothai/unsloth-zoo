@@ -78,6 +78,8 @@ class _BatchTokenizer:
 
 
 class _TokenizeBatch:
+    """checked: False until the first rows equal the function's own, None once they differ (then always row by row)."""
+
     def __init__(self, function, tokenizer_key):
         self.function, self.tokenizer_key, self.checked = function, tokenizer_key, False
 
@@ -149,6 +151,7 @@ def _batched_form(function, kwargs):
     where = f"{getattr(function, '__module__', '')}.{getattr(function, '__qualname__', '')}"
     if any(kwargs.get(k) for k in ("with_indices", "with_rank", "input_columns")):
         return None
+    # Unsloth's rewritten trainers keep TRL's qualified names.
     if name in _ROW_FUNCTIONS and "Trainer." in where and not kwargs.get("batched"):
         form = _TokenizeBatch
     elif name == "_tokenize" and "reward" in where.lower() and kwargs.get("batched"):
