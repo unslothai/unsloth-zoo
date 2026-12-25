@@ -145,7 +145,10 @@ class decode_fp8_expert_stacks:
             with _LOCK:
                 _install()
                 for file in self.files:
-                    _FILES.setdefault(file, [self.stacks, 0])[1] += 1
+                    entry = _FILES.setdefault(file, [self.stacks, 0])
+                    entry[1] += 1
+                    # Overlapping loads read through the first one's stacks: without this the others count as undecoded.
+                    self.stacks.decoded = entry[0].decoded
         return self
 
     def __exit__(self, *exc):

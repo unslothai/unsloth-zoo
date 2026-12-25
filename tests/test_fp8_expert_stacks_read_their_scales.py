@@ -124,6 +124,21 @@ def test_a_stack_nobody_decoded_is_refused(tmp_path):
         guard._refuse_unscaled_fp8(_Model(), stacks.unread(), files)
 
 
+def test_overlapping_loads_of_one_checkpoint(tmp_path):
+    from transformers import modeling_utils
+    _checkpoint(str(tmp_path))
+    files = [str(tmp_path / "model.safetensors")]
+    first, second = (S.fp8_expert_stacks(_Model(), files) for _ in range(2))
+    one, two = S.decode_fp8_expert_stacks(first), S.decode_fp8_expert_stacks(second)
+    one.__enter__()
+    with two:
+        one.__exit__()
+        with modeling_utils.safe_open(files[0], framework = "pt") as f:
+            for key in second.weights:
+                assert f.get_tensor(key).dtype == torch.float32
+    assert not second.unread() and not S._FILES
+
+
 def test_the_cpu_backend_still_installs_the_guard():
     code = ("import transformers.modeling_utils as m; from unsloth_zoo.cpu.runtime import apply_cpu_security_patches as a; "
             "names = a(); assert 'patch_unscaled_fp8_guard' in names, names; "
