@@ -203,6 +203,30 @@ def test_every_projection_of_a_model_takes_the_launch_on_every_step(dtype, quant
         for step in range(1, 4):
             mx.eval(model(mx.array([[step], [step + 7]]), cache = cache))
             assert len(seen) == step * projections
+        with generation_mode(model, call = ("batch", "speculative")):
+            mx.eval(model(mx.array([[4], [11]]), cache = cache))
+        assert len(seen) == 3 * projections
+        mx.eval(model(mx.array([[5], [12]]), cache = cache))
+        assert len(seen) == 4 * projections
+
+
+@pytest.mark.parametrize("drafts_close_first", [True, False])
+def test_a_nested_draft_stops_the_launches_until_it_closes(drafts_close_first, monkeypatch):
+    seen, stock = [], lora.LoRALinear.__call__
+    monkeypatch.setattr(utils, "_lora_launch_works", lambda *args: True)
+    monkeypatch.setattr(utils, "_lora_launch", lambda x, y, *args: seen.append(1) or y)
+    layer, x = _layer(), mx.random.normal((2, 1, 64)).astype(mx.bfloat16)
+    expected, plain, drafts = layer(x), utils.lean_lora_calls(("batch",)), utils.lean_lora_calls(("batch", "speculative"))
+    plain.__enter__()
+    layer(x)
+    assert len(seen) == 1
+    drafts.__enter__()
+    assert mx.array_equal(layer(x), expected).item() and len(seen) == 1
+    (drafts if drafts_close_first else plain).__exit__(None, None, None)
+    layer(x)
+    assert len(seen) == (2 if drafts_close_first else 1)
+    (plain if drafts_close_first else drafts).__exit__(None, None, None)
+    assert lora.LoRALinear.__call__ is stock and utils._LORA_DRAFTING == [0]
 
 
 @metal

@@ -1140,6 +1140,7 @@ _LORA_SOURCE = """
     }
 """
 _LORA_THREADS, _LORA_ROWS, _LORA_MAX_RANK = 256, range(2, 65), 64  # mx.matmul is as fast on a single row
+_LORA_DRAFTING = [0]  # open contexts that draft tokens: a nested one also stops the launches of the context around it
 
 
 @functools.lru_cache(maxsize=None)
@@ -1184,19 +1185,18 @@ def lean_lora_calls(call=None):
     generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
     stock = LoRALinear.__call__
-    if (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") == "0"
-            or (stock.__module__, stock.__qualname__) != ("mlx_lm.tuner.lora", "LoRALinear.__call__")):
-        yield
-        return
-    add, last = _add_lora(), [None, None]
-    single = os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and "speculative" not in ((call,) if isinstance(call, str) else call or ())
+    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
+               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    add, last = _add_lora() if install else None, [None, None]
+    single = os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0"
+    drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
     def lean(self, x):
         # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
         if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
             return stock(self, x)
         y = self.linear(x)
-        if (single and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
+        if (single and not _LORA_DRAFTING[0] and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
                 and self.lora_b.dtype == mx.float32 and self.lora_a.shape[1] <= _LORA_MAX_RANK
                 and _lora_launch_works(x.dtype, self.lora_a.shape[1])):
             return _lora_launch(x, y, self.lora_a, self.lora_b, self.scale)
@@ -1205,10 +1205,13 @@ def lean_lora_calls(call=None):
         z = (last[1] @ self.lora_a) @ self.lora_b
         return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
 
-    LoRALinear.__call__ = lean
+    _LORA_DRAFTING[0] += drafts
+    if install:
+        LoRALinear.__call__ = lean
     try:
         yield
     finally:
+        _LORA_DRAFTING[0] -= drafts
         if LoRALinear.__call__ is lean:
             LoRALinear.__call__ = stock
         last[:] = None, None
