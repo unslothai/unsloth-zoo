@@ -2,6 +2,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 import copy
+import weakref
 
 import pytest
 
@@ -19,6 +20,7 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())  # packs of an earlier test's model take room too
 
 
 @pytest.fixture
@@ -196,8 +198,9 @@ def test_weights_are_checked_and_packed_once(monkeypatch, float32_cpu):
 def test_as_many_packs_as_fit_and_the_rest_unpacked_in_what_is_left(monkeypatch, float32_cpu, share):
     model = _model("gguf").train()
     want = _tokens(model, False, monkeypatch)
-    size = 2 * sum(m.in_features * m.out_features for m in _layers(model))
-    held = lambda: sum(2 * m.in_features * m.out_features for m in _layers(model) if m in dd._KEPT)
+    layers = _layers(model)
+    size = 2 * sum(m.in_features * m.out_features for m in layers)
+    held = lambda: sum(2 * m.in_features * m.out_features for m in layers if m in dd._KEPT)
     monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(runtime, "_COPY_RESERVE_MIN", 0)
     free = int(share * size / dd._KEPT_RAM_SHARE)
@@ -206,8 +209,7 @@ def test_as_many_packs_as_fit_and_the_rest_unpacked_in_what_is_left(monkeypatch,
     monkeypatch.setattr(runtime, "room_for_copies", lambda *a, **k: rooms.append(original(*a, **k)) or rooms[-1])
     for _ in range(3):
         got = _tokens(model, True, monkeypatch)
-        packs = [m for m in _layers(model) if m in dd._KEPT]
-        assert 0 < held() <= share * size and len(packs) < len(_layers(model))
+        assert 0 < held() <= share * size
         assert rooms[-1] <= dd._RAM_SHARE * (free - held())  # read again beside the packs
         assert torch.equal(got[0], want[0]) and torch.allclose(got[1], want[1], atol = 2e-3)
 

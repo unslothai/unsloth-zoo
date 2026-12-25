@@ -404,7 +404,7 @@ def test_ram_check_counts_every_local_rank(no_bf16, monkeypatch):
     monkeypatch.setattr(runtime, "available_ram", lambda: int(need / no_bf16._RAM_SHARE) + 1)
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 2)
     _generate(model)
-    assert not _packed(model)
+    assert 0 < 2 * sum(m.weight.numel() for m in _packed(model)) <= need // 2 + 1
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
     _generate(model)
     assert len(_packed(model)) == 15
