@@ -490,7 +490,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         x2 if sched is None else sched, _table(x2.device),
         M, N, K, E, R, row_bytes, x2.stride(0), out.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
-        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = bias is not None, HOST_SCHED = host_sched,
+        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = _bias_kind(bias), HOST_SCHED = host_sched,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
     )
@@ -546,11 +546,16 @@ def _gemv_rows_launch(x2, packed, ggml_type, out, bias, M, N, K):
     _tk.gemv_rows_kernel[grid](
         x2, packed, out, x2 if bias is None else bias, _table(x2.device), M, N, K, ggml_row_bytes(ggml_type, K),
         x2.stride(0), out.stride(0),
-        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = bias is not None,
+        TYPE = ggml_type, QK = qk, BS = bs, HAS_BIAS = _bias_kind(bias),
         ROWS = ROWS, BLOCK_N = BLOCK_N, NB = max(1, values // qk), SPLIT = _gemv_split(ggml_type), num_warps = warps,
         enable_fp_fusion = True,
     )
     return out
+
+
+def _bias_kind(bias):
+    """HAS_BIAS of the multi-row kernels: one value per output column (N,), or one per value of the output (M, N)."""
+    return 0 if bias is None else bias.dim()
 
 
 def _bias_like(bias, x):
@@ -590,14 +595,19 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     gemv = M == 1 and trans_b
     # float32 activations take the one-row GEMV or dequantize + matmul only: tl.dot rounds them to tf32, and the
     # multi-row GEMV returned wrong rows for them on T4 with Triton 3.6.
-    # Kernels add one bias element per output column; a scalar or per-row bias broadcasts through F.linear.
+    # Kernels add one bias element per output column or per output value (LoRA's part of the output, so that the sum is
+    # rounded once); a scalar or per-row bias broadcasts through F.linear.
     # A (1, ..., N) bias no wider than x is that same column vector: F.linear's output shape does not change.
     if (
         bias is not None and 1 < bias.dim() <= x.dim()
         and bias.shape[-1] == outer and bias.numel() == outer
     ):
         bias = bias.reshape(outer)
-    fused = M > 0 and (bias is None or (bias.dim() == 1 and bias.numel() == outer)) and _fused_ok(x, ggml_type)
+    per_value = bias is not None and trans_b and M > 1 and bias.shape == (*lead, outer)
+    if per_value:
+        bias = bias.reshape(M, outer)
+    fits = bias is None or per_value or (bias.dim() == 1 and bias.numel() == outer)
+    fused = M > 0 and fits and _fused_ok(x, ggml_type)
     half = x.dtype != torch.float32
     if fused and not gemv:
         fused = half and M <= (_linear_fused_rows(x, ggml_type, shape) if trans_b else _fused_max_rows(x.device, ggml_type))
@@ -623,7 +633,9 @@ def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
                 raise
             _warn_fallback("fused GEMM", err)
     w = _dequantize_impl(packed, ggml_type, (N, K), x.dtype)
-    if trans_b:
+    if per_value:
+        y = torch.nn.functional.linear(x2, w, _bias_like(bias, x)).reshape(*lead, outer)
+    elif trans_b:
         y = torch.nn.functional.linear(x, w, _bias_like(bias, x))
     else:
         y = x @ w
@@ -696,6 +708,10 @@ def _linear_backward(ctx, grad):
 
 
 torch.library.register_autograd("unsloth_zoo::gguf_linear", _linear_backward, setup_context = _linear_setup)
+
+
+# gguf_linear's kernels take a bias as large as the output: base + LoRA with one rounding, at no extra launch.
+FUSED_BIAS_PER_VALUE = True
 
 
 def gguf_linear(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, bias: Optional[torch.Tensor] = None) -> torch.Tensor:

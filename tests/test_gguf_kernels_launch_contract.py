@@ -175,9 +175,9 @@ def test_cuda_autocast_output_dtype_does_not_depend_on_rows():
 
 
 @pytest.mark.parametrize(
-    "bias_shape, fused", [((32,), True), ((1, 32), True), ((), False), ((1,), False), ((5, 32), False)]
+    "bias_shape, fused", [((32,), True), ((1, 32), True), ((), False), ((1,), False), ((5, 1), False), ((5, 32), True)]
 )
-def test_only_a_vector_bias_reaches_the_fused_kernels(monkeypatch, bias_shape, fused):
+def test_only_a_bias_per_column_or_per_value_reaches_the_fused_kernels(monkeypatch, bias_shape, fused):
     import contextlib
 
     packed, shape = _weight()
