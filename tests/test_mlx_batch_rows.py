@@ -23,6 +23,9 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 batch_rows = pytest.importorskip("unsloth_zoo.mlx.batch_rows")
+loader = pytest.importorskip("unsloth_zoo.mlx.loader")
+utils = pytest.importorskip("unsloth_zoo.mlx.utils")
+from mlx.utils import tree_flatten, tree_unflatten  # noqa: E402
 
 ROWS, DIMS = 4096, 256
 NAME = "language_model.model.embed_tokens_per_layer"
@@ -302,3 +305,141 @@ def test_more_rows_than_fit_keep_those_of_the_batch(model, monkeypatch):
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         for ids, rows in zip(batches, expected):
             assert mx.array_equal(step(ids), rows).item()
+
+
+class _Hasher(nn.Module):
+    """Qwen4's n-gram embedding in small: four rows per token, hashed from it and the token before, from a sharded table."""
+
+    def __init__(self, table):
+        super().__init__()
+        self.ngram_embedding = table
+
+    def _ids(self, tokens):
+        tokens = tokens.astype(mx.int64)
+        before = mx.concatenate([mx.zeros((tokens.shape[0], 1), mx.int64), tokens[:, :-1]], axis = 1)
+        return mx.stack([(tokens * (7 + 2 * k) + before * (31 + 6 * k)) % 1000 + 1000 * k for k in range(4)], axis = -1)
+
+    def __call__(self, tokens, cache):
+        rows = self.ngram_embedding(self._ids(tokens))
+        return rows.reshape(*rows.shape[:-2], -1)
+
+
+class ShardedEmbedding(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.dims, self.shard_offsets = 64, (0, 1500, 4000)
+        self.shards = [nn.Embedding(1500, 64), nn.Embedding(2500, 64)]
+        for i, shard in enumerate(self.shards):
+            shard.weight = mx.random.normal(shard.weight.shape, key = mx.random.key(i))
+
+    def __call__(self, ids):
+        first, second = (shard(mx.clip(ids - start, 0, shard.weight.shape[0] - 1)) for shard, start in zip(self.shards, (0, 1500)))
+        return mx.where((ids < 1500)[..., None], first, second)
+
+
+@pytest.fixture(params = ["float", "4-bit"])
+def hashed(request, tmp_path, monkeypatch):
+    """`(model as loaded, its table held in memory, the memory the table takes)`"""
+    monkeypatch.setattr(batch_rows, "_MIN_TABLE_BYTES", 1)
+    monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 256)
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "1")
+
+    def build():
+        model = nn.Module()
+        model.language_model = nn.Module()
+        model.language_model.model = _Hasher(ShardedEmbedding())
+        if request.param == "4-bit":
+            nn.quantize(model, 64, 4)
+        return model
+
+    kept, model, prefix = build(), build(), "language_model.model.ngram_embedding."
+    weights = {name: value for name, value in tree_flatten(kept.parameters())}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    lazy = mx.load(str(tmp_path / "model.safetensors"))
+    model.update(tree_unflatten(list(lazy.items())))
+    model.freeze()
+    model._src_path = str(tmp_path)
+    assert all(name.startswith(prefix) for name in weights)
+    loader._leave_ngram_tables_unread(model, tmp_path)
+    mx.eval(kept.parameters(), loader._resident_parameters(model))
+    return model, kept, sum(value.nbytes for value in weights.values())
+
+
+TOKENS = mx.array([[3, 9, 9, 250, 7], [1, 0, 77, 4000, 12]])
+
+
+def test_an_ngram_table_trains_without_ever_being_in_memory(hashed):
+    model, kept, size = hashed
+    want = kept.language_model.model(TOKENS, None)
+    mx.eval(want)
+    gc.collect()
+    before = mx.get_active_memory()
+    with batch_rows.tables_on_disk(model, lambda *_: None) as tables:
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
+        for tokens, expected in ((TOKENS, want), (TOKENS[:, ::-1], None), (TOKENS, want)):
+            got = step(tokens)
+            assert mx.array_equal(got, kept.language_model.model(tokens, None) if expected is None else expected).item()
+        assert mx.array_equal(model.language_model.model(TOKENS, None), want).item()  # eager, as a rollout calls it
+        unread = mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state])
+        assert mx.isnan(unread(TOKENS + 400)).any().item()
+        assert len(tables.on_disk()) == 1 and mx.get_active_memory() - before < 0.6 * size
+    assert model._unsloth_unread_tables and mx.get_active_memory() - before < 0.6 * size  # and stays out after the run
+
+
+def test_more_ngram_rows_than_are_kept_leave_those_of_the_batch(hashed, monkeypatch):
+    model, kept, _ = hashed
+    monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 1024)  # each batch has up to 480
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
+        for key in range(12):
+            tokens = mx.random.randint(0, 5000, (2, 60), key = mx.random.key(key))
+            assert mx.array_equal(step(tokens), kept.language_model.model(tokens, None)).item()
+        assert model.language_model.model.ngram_embedding.held.size <= 1024
+
+
+@pytest.mark.parametrize("setting, limit, stays", [("auto", 10 ** 12, False), ("auto", 1, True), ("0", 1, False), ("1", 10 ** 12, True)])
+def test_an_unread_ngram_table_is_read_when_it_fits(hashed, monkeypatch, setting, limit, stays):
+    model, kept, _ = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", setting)
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": limit})
+    for generates in (False, True):  # GRPO too: slower rows are better than a model that does not fit
+        with batch_rows.tables_on_disk(model, lambda *_: None, generates = generates):
+            assert (type(model.language_model.model.ngram_embedding) is batch_rows.NgramRowEmbedding) is stays
+    assert bool(model._unsloth_unread_tables) is stays
+    assert (type(model.language_model.model.ngram_embedding) is ShardedEmbedding) is not stays
+    assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
+
+
+@pytest.mark.parametrize("setting, on_disk", [("1", True), ("0", False)])
+def test_a_forward_before_the_run_does_not_bring_the_table_into_memory(hashed, monkeypatch, setting, on_disk):
+    model, kept, size = hashed
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", setting)
+    want = kept.language_model.model(TOKENS, None)
+    mx.eval(want)
+    gc.collect()
+    before = mx.get_active_memory()
+    # The trainer probes a text run on a vision model like this, and restores the modules' state afterwards.
+    assert mx.array_equal(loader._call_restoring_module_state(model, lambda: model.language_model.model(TOKENS, None)), want).item()
+    assert (mx.get_active_memory() - before < 0.3 * size) is on_disk
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        assert (type(model.language_model.model.ngram_embedding) is batch_rows.NgramRowEmbedding) is on_disk
+    assert mx.array_equal(model.language_model.model(TOKENS, None), want).item()
+
+
+def test_a_table_that_trains_is_read(hashed):
+    model, *_ = hashed
+    model.language_model.model.ngram_embedding.shards[0].unfreeze()
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        assert type(model.language_model.model.ngram_embedding) is ShardedEmbedding and not model._unsloth_unread_tables
+
+
+def test_a_whole_model_save_reads_an_unread_ngram_table(hashed):
+    model, kept, _ = hashed
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        utils.refuse_released_vision(model, "saving", whole_model = False)
+        assert model._unsloth_unread_tables
+        utils.refuse_released_vision(model, "saving")
+        assert not model._unsloth_unread_tables
+        assert all(mx.array_equal(value, dict(tree_flatten(model.parameters()))[name]).item()
+                   for name, value in tree_flatten(kept.parameters()))
