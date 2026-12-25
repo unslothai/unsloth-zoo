@@ -11234,9 +11234,9 @@ class _SinglePassShardWriter:
     output equals copy-then-overwrite but is written once. A write behind the cursor is still correct.
 
     The disk starts on what is there while the next weights are merged: left to the kernel, most of a shard waits in RAM
-    for the sync in `commit`, which then holds up the merge. Linux only: on Windows the
-    median save was no faster and some took 2 to 3 times as long. And only where the merge does not need the same disk to
-    read its next weights: a hard disk that did both was 10% slower."""
+    for the sync in `commit`, which then holds up the merge. Linux only: on Windows the median save was no faster and some
+    took 2 to 3 times as long. And only where the merge does not need the same disk to read its next weights: a hard disk
+    that did both was 10% slower."""
     _CHUNK = 64 * 1024 * 1024
     _EARLY = 256 * 1024 * 1024
 
