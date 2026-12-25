@@ -5449,23 +5449,26 @@ def lora_first_forward(self, x, args, kwargs):
     compiling = torch_is_compiling()
     if dtype is not torch_bfloat16 or (compiling and torch_lora_no_compiled_addmm):
         return None
-    W = base.weight
-    if W.requires_grad or W.device != x.device or lora_A.weight.device != x.device:
+    # 4-bit and int8 bases carry this method, set by Unsloth. Asked first: on a packed layer `weight` unpacks it all.
+    add = getattr(base, "_unsloth_lora_add", None)
+    if (add is None and type(base) is not torch_nn_Linear) or lora_A.weight.device != x.device:
         return None
     x2 = x.reshape(-1, x.shape[-1]).to(dtype)
-    add = getattr(base, "_unsloth_lora_add", None)   # set by Unsloth on 4-bit and int8 bases
     if add is not None:
         add = add(x2)
         if add is None:
             return None
-    elif (
-        type(base) is not torch_nn_Linear
-        or W.dtype is not torch_bfloat16
-        or W.dim() != 2
-        or type(W) is not torch.nn.Parameter
-        or type(W.data) is not torch.Tensor
-    ):
-        return None
+    else:
+        W = base.weight
+        if (
+            W.requires_grad
+            or W.device != x.device
+            or W.dtype is not torch_bfloat16
+            or W.dim() != 2
+            or type(W) is not torch.nn.Parameter
+            or type(W.data) is not torch.Tensor
+        ):
+            return None
     xA = self.lora_dropout[adapter](x).to(dtype) @ lora_A.weight.to(dtype).t()
     xA = xA.reshape(-1, xA.shape[-1])
     Bt = lora_B.weight.to(dtype).t()

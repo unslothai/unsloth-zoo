@@ -188,6 +188,40 @@ def test_a_base_with_its_own_product(first):
     assert first == [True, True, False]
 
 
+class _Packed(nn.Linear):
+    """Like a packed GGUF or MXFP4 layer: reading `weight` unpacks the whole matrix."""
+    _unsloth_mxfp4_packed_linear = True
+    compute_dtype = BF16
+    reads = 0
+
+    @property
+    def weight(self):
+        type(self).reads += 1
+        return self.packed
+
+    def forward(self, x):
+        return x @ self.packed.t()
+
+
+@pytest.mark.parametrize("hook", [False, True])
+def test_a_packed_base_is_not_unpacked_to_ask(first, hook):
+    layer, x = _layer(size=0.1), _x(16)
+    want = layer(x)
+    base = object.__new__(_Packed)
+    nn.Module.__init__(base)
+    base.in_features, base.out_features = K, N
+    base.register_buffer("packed", layer.base_layer.weight.detach())
+    base.register_parameter("bias", None)
+    if hook:
+        base._unsloth_lora_add = lambda x: lambda delta: torch.addmm(delta, x, base.packed.t())
+    layer.base_layer = base
+    _Packed.reads = 0
+    got = layer(x)
+    assert _Packed.reads == 0
+    assert first == [True, hook]
+    assert (got.float() - want.float()).norm() < 0.01 * want.float().norm()
+
+
 def test_compiled_step_gives_the_same_gradients():
     if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
         pytest.skip("this torch keeps PEFT's order while compiling")
