@@ -1782,7 +1782,6 @@ def test_retry_status_failure_does_not_abort_fallback(monkeypatch):
 
 
 def test_unclearable_partial_restarts_only_its_file(hf_cache, monkeypatch):
-    """When prep cannot clear an unsafe partial, the HTTP attempt starts its file again rather than resume over it."""
     # The autouse fixture makes _default_prepare_for_http a no-op (partial left in place).
     (_blobs_dir(hf_cache, DL_REPO) / "x.incomplete").write_bytes(b"abc")
     fake = _install(monkeypatch, [("stall", None), ("stall", None), ("ok", "/cache/x")])

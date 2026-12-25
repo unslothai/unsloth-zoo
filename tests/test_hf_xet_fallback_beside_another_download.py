@@ -14,9 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A whole-repo HTTP download that starts beside another download of the same repo fetches only what is missing.
-Runs the installed huggingface_hub against a local Hub that counts the bytes it sends."""
-
 import hashlib
 import json
 import os
@@ -189,7 +186,6 @@ def test_a_hub_that_cannot_be_told_falls_back_to_the_forced_download(monkeypatch
 
 
 def test_a_partial_that_appears_between_http_attempts_restarts_only_its_file(monkeypatch, tmp_path):
-    """Second HTTP attempt: a unique name changes nothing, the shared name restarts that file."""
     from unsloth_zoo_downloads import hf_xet_fallback as xf
 
     for name, restart in (("ab.0a1b2c3d.incomplete", False), ("ab.incomplete", True)):

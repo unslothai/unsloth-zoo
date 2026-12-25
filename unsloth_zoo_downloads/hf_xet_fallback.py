@@ -1819,8 +1819,7 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
 
 
 def _restart_files_with_a_partial() -> bool:
-    """In the child: a file whose <etag>.incomplete is still there once the hub holds that file's lock starts at byte 0.
-    Finished files stay, unlike with the repo-wide force_download; False when this hub cannot be told."""
+    """Patch this process's hub: a leftover <etag>.incomplete restarts its file from byte 0, finished files stay. False if unpatchable."""
     try:
         from huggingface_hub import file_download
 
