@@ -8560,6 +8560,13 @@ def _closed_reply(stream):
                 stream.close()
 
 
+def _reply_scopes(model, call, **scopes):
+    """The scopes of one reply. Training leaves the model in training mode: dropout is off for the reply, as on CUDA."""
+    from .generate import generation_mode
+    enter = generation_mode if getattr(model, "training", False) else inference_scopes
+    return enter(model, call = call, **scopes)
+
+
 def _mlx_generate_vlm(self, *args, **kwargs):
     """HF-style VLM generate() shim backed by mlx-vlm stream_generate."""
     from mlx_vlm import stream_generate
@@ -8672,7 +8679,7 @@ def _mlx_generate_vlm(self, *args, **kwargs):
 
     generated_ids = []
     last_generation_tokens = None
-    with (inference_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+    with (_reply_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
           _closed_reply(stream_generate(self, processor, "", max_tokens = max_tokens, **batch)) as responses):
         for response in responses:
             token_id = _mlx_token_to_int(getattr(response, "token", None))
@@ -8815,7 +8822,7 @@ def _mlx_generate(self, *args, **kwargs):
     eos_restore_state = _mlx_override_tokenizer_eos_ids(tokenizer, eos_token_id)
     try:
         # mlx-lm 0.32 refuses max_tokens=0; the reply is then just the prompt.
-        with (inference_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+        with (_reply_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
               _closed_reply(() if max_tokens == 0 else stream_generate(
                   self, tokenizer, prompt_ids, max_tokens = max_tokens, sampler = sampler,
                   logits_processors = logits_processors, **stream_kwargs)) as responses):

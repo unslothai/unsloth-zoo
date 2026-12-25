@@ -3475,6 +3475,28 @@ def test_loader_generate_enters_the_quantized_linear_scopes(monkeypatch, vlm, sc
 
 
 @real_mlx_only
+@pytest.mark.parametrize("vlm", [False, True], ids = ["text", "vlm"])
+def test_loader_generate_turns_dropout_off_for_the_reply(monkeypatch, vlm):
+    import mlx_lm
+    import mlx_vlm
+    from unsloth_zoo.mlx import loader
+
+    root = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.5))   # as training leaves a model
+    root._tokenizer = types.SimpleNamespace(eos_token_ids = {2})
+    root._is_vlm_model = vlm
+    training = lambda: [module.training for _, module in root.named_modules()]
+    before, during = training(), []
+
+    def stream(*args, **kwargs):
+        during.extend(training())
+        yield types.SimpleNamespace(token = 7)
+
+    monkeypatch.setattr(mlx_vlm if vlm else mlx_lm, "stream_generate", stream)
+    loader._mlx_generate(root, input_ids = [[1, 2]], max_new_tokens = 1)
+    assert all(before) and during == [False] * len(before) and training() == before
+
+
+@real_mlx_only
 @metal_only
 def test_warm_inference_leaves_no_shape_keyed_check_to_the_first_request(monkeypatch):
     from unsloth_zoo.mlx import inference
