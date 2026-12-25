@@ -17,6 +17,7 @@
 """Preference data tokenized a batch at a time equals TRL's own row by row result, column by column."""
 
 import importlib
+import inspect
 import json
 import random
 
@@ -92,9 +93,18 @@ def _class(name):
     pytest.skip(f"this TRL has no {name}Trainer")
 
 
+def _behind_a_transform(name):
+    """TRL puts a transform on reward (0.24-0.29) and DPO (0.29) data, which the patch leaves alone."""
+    return not MODERN and "with_transform(" in inspect.getsource(_class(name)[0])
+
+
+def _limits(config, **limits):
+    return {k: v for k, v in limits.items() if k in config.__dataclass_fields__}
+
+
 def _prepare(name, dataset, tokenizer, **config_kwargs):
     trainer, config = _class(name)
-    limits = {"max_length": 256, **({"max_prompt_length": 64} if name == "CPO" and not MODERN else {}), **config_kwargs}
+    limits = {"max_length": 256, **(_limits(config, max_prompt_length = 64) if name == "CPO" else {}), **config_kwargs}
     args = config(output_dir = "unused", report_to = [], use_cpu = True, bf16 = False, fp16 = False,
                   per_device_train_batch_size = 4, **limits)
     cls = {"Reward": Qwen2ForSequenceClassification, "PRM": Qwen2ForTokenClassification}.get(name, Qwen2ForCausalLM)
@@ -136,21 +146,25 @@ def _same(got, expected):
 @pytest.mark.parametrize("name", ["DPO", "KTO", "Reward", "ORPO", "CPO"])
 def test_equal_to_row_by_row(name, chat, bos, together, monkeypatch):
     tokenizer = _tokenizer(bos)
-    rows = _rows(chat, tools = name in ("DPO", "Reward") or (name == "KTO" and MODERN))  # 0.2x cannot unpair more columns
+    # 0.2x can't unpair more KTO columns; its reward trainer reads tools as JSON only from 0.29.
+    tools = {"DPO": True, "KTO": MODERN, "Reward": "json.loads(" in inspect.getsource(_class("Reward")[0])}
+    rows = _rows(chat, tools = tools.get(name, False))
     if name == "Reward" and not MODERN and not chat:
         rows = rows.remove_columns("prompt")
     expected = _row_by_row(monkeypatch, name, rows, tokenizer)
     assert not together
     _same(_prepare(name, rows, tokenizer), expected)
-    if name != "KTO" or MODERN:  # TRL 0.2x hands the tokenizer whole batches of KTO rows itself
+    if _behind_a_transform(name):
+        assert not together
+    elif name != "KTO" or MODERN:  # TRL 0.2x hands the tokenizer whole KTO batches itself
         assert sum(together) == (90 if name == "KTO" else 45)
 
 
 def test_truncated_rows_are_equal(together, monkeypatch):
-    limits = {} if MODERN else {"max_prompt_length": 8, "max_completion_length": 6}
+    limits = _limits(_class("DPO")[1], max_prompt_length = 8, max_completion_length = 6)
     expected = _row_by_row(monkeypatch, "DPO", _rows(True), _tokenizer(True), max_length = 24, **limits)
     _same(_prepare("DPO", _rows(True), _tokenizer(True), max_length = 24, **limits), expected)
-    assert together
+    assert bool(together) is not _behind_a_transform("DPO")
 
 
 def test_stepwise_rows_are_equal(together, monkeypatch):
@@ -197,7 +211,8 @@ def test_another_tokenizer_goes_row_by_row(together, monkeypatch):
     tokenizer.chat_template = CHAT
     expected = _row_by_row(monkeypatch, "DPO", _rows(True), tokenizer)
     assert _prepare("DPO", _rows(True), tokenizer).to_dict() == expected.to_dict()
-    assert together == [45]  # tried once, found different, not used
+    # The batched form differs from row by row here, so it is discarded.
+    assert together == ([] if _behind_a_transform("DPO") else [45])
 
 
 def test_an_error_keeps_its_own_message(together):
