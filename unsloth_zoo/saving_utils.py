@@ -11161,7 +11161,8 @@ class _SinglePassShardWriter:
     output equals copy-then-overwrite but is written once. A write behind the cursor is still correct.
 
     The disk starts on what is there while the next weights are merged: left to the kernel, most of a shard waits in RAM
-    for the sync in `commit`, which then holds up the merge."""
+    for the sync in `commit`, which then holds up the merge. Linux only: on Windows the
+    median save was no faster and some took 2 to 3 times as long."""
     _CHUNK = 64 * 1024 * 1024
     _EARLY = 256 * 1024 * 1024
 
@@ -11214,7 +11215,7 @@ class _SinglePassShardWriter:
         self._cursor = end
 
     def _sync_early(self):
-        if self._cursor - self._synced < self._EARLY: return
+        if self._cursor - self._synced < self._EARLY or not hasattr(os, "fdatasync"): return
         if self._syncing is not None:
             if not self._syncing.done(): return
             self._syncing.result()  # the kernel reports a failed write once: here, not to the sync in `commit`
@@ -11223,7 +11224,7 @@ class _SinglePassShardWriter:
             from concurrent.futures import ThreadPoolExecutor
             self._disk = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "unsloth-shard-sync")
         try:
-            self._syncing = self._disk.submit(getattr(os, "fdatasync", os.fsync), self._out.fileno())
+            self._syncing = self._disk.submit(os.fdatasync, self._out.fileno())
         except RuntimeError:
             self._syncing = None  # no thread to be had: `commit` syncs all of it
 
