@@ -26,7 +26,6 @@ __all__ = ["dense_decode", "ENGAGED"]
 ENGAGED = [0]
 
 _RAM_SHARE = 0.5
-_RAM_RESERVE = 1 << 30
 _MIN_NEW_TOKENS = 3
 _COMPUTE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -95,15 +94,22 @@ _FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error 
 _TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both share _KEPT_RAM_SHARE
 
 
-def _kept_room():
-    """Bytes this process may still keep between uses: _KEPT_RAM_SHARE of the RAM that is free without what it keeps."""
-    from .runtime import _local_world_size, available_ram
-    available = available_ram()
-    if available is None:
-        return 0
+def _kept_room(temporary = False):
+    from .runtime import room_for_copies
     held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
                                     for module, entry in _KEPT.items() if entry[2] is not None)
-    return _KEPT_RAM_SHARE * (available / _local_world_size() + held) - held
+    return room_for_copies(_KEPT_RAM_SHARE, held, temporary = temporary)
+
+
+def _numel(found):
+    return sum(module.in_features * module.out_features for module, _ in found)
+
+
+def _temporary_room(found):
+    """For the float32 weights of the layers without a pack, which one rollout unpacks."""
+    from .runtime import kept_beside_steps, room_for, room_for_copies
+    without = [(module, kind) for module, kind in found if module not in _KEPT and kind != "head"]
+    return kept_beside_steps.temporary_room(room_for(4 * _numel(without), lambda: room_for_copies(_RAM_SHARE, temporary = True)))
 
 
 def _kept_enabled():
@@ -119,15 +125,25 @@ def _is_current(entry, module, kind):
     return entry[3]() is _packed(module, kind) and entry[0] == _key(module, kind)
 
 
+def _drop(module):
+    """The bytes that are free then."""
+    entry = _KEPT.pop(module, None)
+    return 0 if entry is None or entry[2] is None else 2 * module.in_features * module.out_features
+
+
 def release_kept_packs(model):
-    return sum(_KEPT.pop(module, None) is not None for module in model.modules())
+    from .runtime import kept_beside_steps
+    freed = sum(map(_drop, model.modules()))
+    kept_beside_steps.changed(-freed)
+    return freed
 
 
 def _fits_fp16(weight):
-    half = weight.half().float()
-    if not bool(torch.isfinite(half).all()):
-        return False
-    return bool(((half - weight).norm(dim = 1) <= _FP16_ROW_ERROR * weight.norm(dim = 1)).all())
+    for rows in weight.split(64):  # in the cache: over ten times faster than the whole weight at once
+        error = rows.half().float().sub_(rows)
+        if not bool((error.norm(dim = 1) <= _FP16_ROW_ERROR * rows.norm(dim = 1)).all()):  # an infinity gives NaN
+            return False
+    return True
 
 
 def _pack_library(dtype, model, rows):
@@ -151,15 +167,22 @@ def _dense_head(model):
 
 
 def _kept_packs(found, library, rows):
+    from .runtime import kept_beside_steps
+    kept_beside_steps.shrink([module for module, _ in found], _drop)
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
-        if 2 * sum(module.in_features * module.out_features for module, _ in missing) > _kept_room():
-            return None
+        kept_beside_steps.changed(-sum(_drop(module) for module, _ in missing))
+        # The output layer is the last one: it saves the least per byte.
+        layers = kept_beside_steps.fitting([(entry[0], 2 * _numel([entry])) for entry in missing],
+                                           2 * (_numel(found) - _numel(missing)), _kept_room)
+        fitting = [entry for entry in missing if entry[0] in layers]
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():
-            (_build_onednn if library == "onednn" else _build_fbgemm)(missing, rows)
-    return {module: _KEPT[module] for module, _ in found}
+            (_build_onednn if library == "onednn" else _build_fbgemm)(fitting, rows)
+        # fp16 cannot hold these: they have no pack.
+        kept_beside_steps.changed(-2 * _numel([entry for entry in fitting if entry[0] in _KEPT and _KEPT[entry[0]][2] is None]))
+    return {module: _KEPT[module] for module, _ in found if module in _KEPT}
 
 
 def _build_onednn(missing, rows):
@@ -194,8 +217,8 @@ def _build_fbgemm(missing, rows):
 class _rollout_packs:
     """Looks up or builds the packs at the first call: only then is the autocast dtype known."""
 
-    def __init__(self, model, found, rows):
-        self.model, self.found, self.rows = model, found, rows
+    def __init__(self, model, found, rows, room):
+        self.model, self.found, self.rows, self.room = model, found, rows, room
         self.dtype, self.library, self.packs = None, None, {}
 
     def get(self, module, dtype):
@@ -205,7 +228,8 @@ class _rollout_packs:
                 self.library = _pack_library(dtype, self.model, self.rows)
                 if self.library is not None:
                     found = self.found if self.library == "onednn" else [f for f in self.found if f[1] != "head"]
-                    self.packs = _kept_packs(found, self.library, self.rows) or {}
+                    self.packs = _kept_packs(found, self.library, self.rows)
+                    self.room[0] = min(self.room[0], _temporary_room(self.found))
             except Exception:
                 self.packs = {}
         return self.packs.get(module) if dtype == self.dtype else None
@@ -247,6 +271,7 @@ def _autocast_dtype():
 
 
 def _dense_forward(module, kind, forward, room):
+    """``room``: bytes that may still be unpacked, bytes that are."""
     kept = {}
     numel = module.in_features * module.out_features
 
@@ -262,11 +287,12 @@ def _dense_forward(module, kind, forward, room):
         weight = kept.get(key, None)
         if weight is None:
             if kept:
-                room[0] += numel * next(iter(kept))[0].itemsize
+                size = numel * next(iter(kept))[0].itemsize
+                room[:] = room[0] + size, room[1] - size
                 kept.clear()
             if numel * dtype.itemsize > room[0]:
                 return forward(x)
-            room[0] -= numel * dtype.itemsize
+            room[:] = room[0] - numel * dtype.itemsize, room[1] + numel * dtype.itemsize
             weight = kept[key] = _decode(module, kind, dtype)
         ENGAGED[0] += 1
         bias = None if module.bias is None else module.bias.to(dtype)
@@ -279,30 +305,32 @@ class dense_decode:
     def __init__(self, model, new_tokens = None, rows = None):
         self.model, self.new_tokens, self.rows = model, new_tokens, rows
         self.active = 0
-        self._patched = []
+        self._patched, self._room = [], [0, 0]
 
     def _eligible(self):
         if not _enabled() or not isinstance(self.model, torch.nn.Module) or \
                 (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS):
-            return [], [0]
+            return [], 0
         found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
-            return [], [0]
-        from .runtime import _local_world_size, available_ram
-        available = available_ram()
-        if available is None:
-            return [], [0]
-        # Every training process on this host reads the same free RAM and keeps its own weights.
-        room = min(_RAM_SHARE * available, available - _RAM_RESERVE) / _local_world_size()
-        return (found if room > 0 else []), [room]
+            return [], 0
+        from .runtime import allow_heap_trim, kept_beside_steps, ram_is_short
+        if ram_is_short():
+            release_kept_packs(self.model)
+            allow_heap_trim()  # the packs are free now, but still in the heap
+        room = _temporary_room(found)
+        if kept_beside_steps.as_before and room <= 0 and not any(module in _KEPT for module, _ in found):
+            return [], 0
+        return found, room
 
     def __enter__(self):
         try:
             found, room = self._eligible()
         except Exception:
-            found, room = [], [0]
+            found, room = [], 0
+        room = self._room = [room, 0]
         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
-        packs = _rollout_packs(self.model, found + head, self.rows)
+        packs = _rollout_packs(self.model, found + head, self.rows, room)
         for module, kind in found + head:
             before = module.__dict__.get("forward")
             unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
@@ -318,7 +346,8 @@ class dense_decode:
             if before is not None:
                 module.forward = before
         if self._patched:
-            from .runtime import _trim_if_idle
+            from .runtime import _trim_if_idle, kept_beside_steps
+            kept_beside_steps.unpacked = self._room[1]
             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
         self._patched = []
         return False
