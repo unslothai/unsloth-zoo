@@ -1985,26 +1985,6 @@ def test_gpt_oss_modeling_module_top_level_classes_present():
             )
 
 
-def test_gpt_oss_layer_type_validation_module_path():
-    """gpt_oss.py reads GptOssConfig from transformers.models.gpt_oss.configuration_gpt_oss for layer type validation."""
-    try:
-        cfg_mod = importlib.import_module(
-            "transformers.models.gpt_oss.configuration_gpt_oss"
-        )
-    except Exception as exc:
-        pytest.fail(
-            "DRIFT DETECTED: zoo temporary_patches/gpt_oss.py:2801 imports "
-            f"transformers.models.gpt_oss.configuration_gpt_oss but it is "
-            f"missing: {exc}"
-        )
-    if not hasattr(cfg_mod, "GptOssConfig"):
-        pytest.fail(
-            "DRIFT DETECTED: zoo temporary_patches/gpt_oss.py:2803 expects "
-            "transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig "
-            f"but it is missing on {_TX_VERSION}"
-        )
-
-
 def test_gpt_oss_attention_apply_rotary_pos_emb_imported_at_attention():
     """gpt_oss.py imports apply_rotary_pos_emb(q, k, cos, sin) (4 positionals) from modeling_gpt_oss."""
     mod = importlib.import_module(

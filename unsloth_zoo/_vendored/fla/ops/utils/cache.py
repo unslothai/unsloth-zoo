@@ -10,6 +10,7 @@ import enum
 import inspect
 import json
 import logging
+import math
 import os
 import re
 from functools import cache, lru_cache
@@ -85,11 +86,9 @@ def _cpu_budget() -> int:
         n = len(os.sched_getaffinity(0))
     except Exception:
         n = os.cpu_count() or 1
-    try:  # cgroup v2 CPU quota (containers), which affinity does not show
-        with open("/sys/fs/cgroup/cpu.max") as f:
-            quota, period = f.read().split()[:2]
-        if quota != "max":
-            n = min(n, max(1, -(-int(quota) // int(period))))
+    try:
+        from unsloth_zoo_downloads.hf_xet_tuning import cgroup_cpu_limit
+        n = min(n, max(1, math.ceil(cgroup_cpu_limit() or n)))
     except Exception:
         pass
     return n

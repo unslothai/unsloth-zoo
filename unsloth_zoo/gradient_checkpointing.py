@@ -969,7 +969,16 @@ pass
 # Thread-local, True only while checkpoint backward re-runs forward (MoE recompute policy reads it);
 # context manager always restores the prior value, is idempotent, safe under nesting and exceptions,
 # and never alters checkpointing.
-_GC_RECOMPUTE_TLS = threading.local()
+class _RecomputeState(threading.local):
+    """Both set from the start: Dynamo guards on whether an attribute exists, so a layer traced before the first
+    recompute of a thread was compiled again after it."""
+
+    def __init__(self):
+        self.active = False
+        self.function = None
+
+
+_GC_RECOMPUTE_TLS = _RecomputeState()
 
 
 def in_gradient_checkpoint_recompute() -> bool:

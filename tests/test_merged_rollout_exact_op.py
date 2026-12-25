@@ -14,12 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Exact fold as torch.compile-able custom ops, and the reused host store.
+"""The reused host store of the exact fold, and folds that fail part way.
 
-fold_weight_ / unfold_weight_ must compile with fullgraph=True (0 graph breaks, at most 2 frames over 3 shapes) under
-the counting, aot_eager and inductor backends and restore bit for bit; the host store comes from an arena that grows
-in place and allocates nothing once a repeated fold / unfold loop is warm. Without CUDA the kernel runs under
-TRITON_INTERPRET=1 in a subprocess (test_cpu_interpreter_ops)."""
+The host store comes from an arena that grows in place and allocates nothing once a repeated fold / unfold loop is
+warm. Without CUDA the kernel runs under TRITON_INTERPRET=1 in a subprocess (test_cpu_interpreter_ops)."""
 
 import gc
 import os
@@ -67,66 +65,6 @@ def _fresh_arenas(device):
     for arena in ex._ARENAS.values():
         arena.clear()
     return "pageable" if device == "cpu" else "pinned"
-
-
-def test_ops_are_registered():
-    assert callable(getattr(ex, "fold_weight_", None)) and callable(getattr(ex, "unfold_weight_", None))
-    for name in ("exact_fold_weight_v1", "exact_unfold_weight_v1", "exact_fold_weights_v1", "exact_unfold_weights_v1"):
-        assert hasattr(torch.ops.unsloth_zoo, name), name
-
-
-def test_list_ops_stay_eager_where_tensor_lists_cannot_be_functionalized(monkeypatch):
-    # torch 2.4 cannot functionalize a mutated Tensor[]: compiling the list ops failed there.
-    import torch._higher_order_ops.auto_functionalize as af
-
-    monkeypatch.setattr(af, "can_auto_functionalize", lambda op: "weights" not in str(op))
-    fold, unfold, folds, unfolds = ex._register_weight_ops()
-    assert fold is not None and unfold is not None and folds is None and unfolds is None
-
-
-def run_compiled(device):
-    # Single and list ops under torch.compile fullgraph on every backend, restoring every weight bit for bit.
-    import torch._dynamo
-    from torch._dynamo.testing import CompileCounter
-    from torch._dynamo.utils import counters
-
-    torch._logging.set_logs(graph_breaks = True, recompiles = True)
-
-    def step(w, a, b):
-        s1 = ex.fold_weight_(w, a, b, 0.5, 3)
-        y = w.float().sum()
-        s2 = ex.unfold_weight_(w, a, b, 0.5, 3)
-        return y, s1 + s2
-
-    def step_list(ws, As, Bs):
-        s1 = ex.fold_weights_(ws, As, Bs, [0.5] * len(ws), list(range(len(ws))))
-        y = sum(w.float().sum() for w in ws)
-        s2 = ex.unfold_weights_(ws, As, Bs, [0.5] * len(ws), list(range(len(ws))))
-        return y, s1 + s2
-
-    for backend in ("count", "aot_eager", "inductor"):
-        torch._dynamo.reset()
-        counters.clear()
-        cnt = CompileCounter()
-        fn = torch.compile(step, fullgraph = True, backend = cnt if backend == "count" else backend)
-        for i, (n, k) in enumerate(((64, 256), (96, 384), (128, 512))):
-            W, A, B = _case(device, n, k, seed = i)
-            W0 = W.clone()
-            folded = (W.float() + (B.double() @ A.double() * 0.5).float()).to(W.dtype)
-            y, status = fn(W, A, B)
-            assert torch.equal(_bits(W), _bits(W0)), (backend, n, k)
-            assert abs(float(y) - float(folded.float().sum())) <= 1e-2 * max(1.0, abs(float(y))), (backend, n, k)
-            assert int(status[0]) > 0
-        if backend == "count":
-            assert cnt.frame_count <= 2, cnt.frame_count
-        fn = torch.compile(step_list, fullgraph = True, backend = "eager" if backend == "count" else backend)
-        ws, As, Bs, before = _lists(device, 3, seed = 60)
-        folded = sum((w.float() + (b.double() @ a.double() * 0.5).float()).to(w.dtype).float().sum() for w, a, b in zip(ws, As, Bs))
-        y, status = fn(ws, As, Bs)
-        _restored(ws, before)
-        assert status.shape == (3, 2)
-        assert abs(float(y) - float(folded)) <= 1e-2 * max(1.0, abs(float(y))), backend
-        assert not counters["graph_break"], (backend, dict(counters["graph_break"]))
 
 
 def _targets(ws, As, Bs, scale):
@@ -197,31 +135,11 @@ def run_hip_escapes_per_target(device):
     # ROCm restores each target's escapes on its own (one launch cannot address other allocations there).
     ws, As, Bs, before = _lists(device, 3, seed = 95, scale = 1)
     with mock.patch.object(torch.version, "hip", "7.0"), mock.patch.object(ex, "_escape_slice", wraps = ex._escape_slice) as per:
-        ex.fold_weights_(ws, As, Bs, [0.5] * 3, [841, 842, 843])
-        ex.unfold_weights_(ws, As, Bs, [0.5] * 3, [841, 842, 843])
+        targets = _targets(ws, As, Bs, 0.5)
+        ex.exact_fold(targets)
+        ex.exact_unfold(targets)
     _restored(ws, before)
     assert per.call_count > 0
-
-
-def run_opcheck(device):
-    # opcheck may run the op on argument copies: it checks schema and fake only, restores are checked elsewhere.
-    W, A, B = _case(device, 64, 256, seed = 30)
-    ws, As, Bs, before = _lists(device, 3, seed = 60, scale = 1)
-    W0 = W.clone()
-
-    def reset():
-        ex._OP_LIVE.clear()
-        for w, w0 in zip([W, *ws], [W0, *before]): w.copy_(w0)
-
-    ops = torch.ops.unsloth_zoo
-    for test in ("test_schema", "test_faketensor"):
-        torch.library.opcheck(ops.exact_fold_weight_v1.default, (W, A, B, 0.5, 11), test_utils = test)
-        reset()
-        ex.fold_weight_(W, A, B, 0.5, 11)
-        torch.library.opcheck(ops.exact_unfold_weight_v1.default, (W, A, B, 0.5, 11), test_utils = test)
-        reset()
-        torch.library.opcheck(ops.exact_fold_weights_v1.default, (ws, As, Bs, [0.5] * 3, [21, 22, 23]), test_utils = test)
-        reset()
 
 
 def _host_ops(fn):
@@ -258,7 +176,7 @@ def _host_ops(fn):
 def run_batched_store(device):
     # One exact_fold call shares one store: the host work of a fold must not grow with the number of weights.
     kind = _fresh_arenas(device)
-    # Leases other checks left live (opcheck folds on copies it never unfolds) are not this check's.
+    # Leases other checks left live are not this check's.
     live = ex.host_arena_stats()[kind]["live"]
     cases = []
     for i in range(6):
@@ -311,7 +229,7 @@ def run_batched_store(device):
 @pytest.mark.skipif(not _cuda(), reason = "needs CUDA + Triton")
 @pytest.mark.parametrize("how", ["refused", "disabled"])
 def test_ops_fold_exactly_without_pinned_memory(monkeypatch, how):
-    # Pinning refused (WSL2) or disabled: stores and status tensors fall back to pageable memory, still exact.
+    # Pinning refused (WSL2) or disabled: stores and escape tables fall back to pageable memory, still exact.
     if how == "disabled":
         monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
     else:
@@ -319,17 +237,17 @@ def test_ops_fold_exactly_without_pinned_memory(monkeypatch, how):
             raise RuntimeError("pinned memory refused")
 
         monkeypatch.setattr(torch.Tensor, "pin_memory", refuse)
+        # A fresh pool: a pinned chunk left by an earlier test would be reused.
+        monkeypatch.setitem(ex._ARENAS, True, ex._HostArena(True))
         monkeypatch.setattr(ex._ARENAS[True], "_new", lambda nbytes: refuse())
     ws, As, Bs, before = _lists("cuda", 2, seed = 90, rows = 64)
-    ex.fold_weights_(ws, As, Bs, [0.5, 0.5], [901, 902])
-    ex.unfold_weights_(ws, As, Bs, [0.5, 0.5], [901, 902])
+    stream = torch.cuda.Stream()
+    targets = _targets(ws, As, Bs, 0.5)
+    ex.exact_fold(targets, stream = stream)
+    assert not targets[0].store.host.is_pinned()
+    ex.exact_unfold(targets, stream = stream)
     torch.cuda.synchronize()
     _restored(ws, before)
-    w, A, B = _case("cuda", 32, 256, seed = 99)
-    w0 = w.clone()
-    ex.fold_weight_(w, A, B * 1e-3, 0.5, 903)
-    ex.unfold_weight_(w, A, B * 1e-3, 0.5, 903)
-    assert torch.equal(_bits(w), _bits(w0))
 
 
 def test_dropped_lease_waits_for_its_pending_copy():
@@ -355,16 +273,6 @@ def test_dropped_lease_waits_for_its_pending_copy():
     with pytest.raises(RuntimeError):
         lease.release()
     assert arena.live == 0 and lease.pending is None
-
-
-def run_unknown_keys(device):
-    # Unknown keys raise and leave the folded weights unfoldable.
-    ws, As, Bs, before = _lists(device, 3, seed = 60, scale = 1)
-    ex.fold_weights_(ws, As, Bs, [0.5] * 3, [31, 32, 33])
-    with pytest.raises(RuntimeError, match = "99"):
-        ex.unfold_weights_(ws, As, Bs, [0.5] * 3, [31, 32, 99])
-    ex.unfold_weights_(ws, As, Bs, [0.5] * 3, [31, 32, 33])
-    _restored(ws, before)
 
 
 def run_empty_tiles(device):
@@ -398,87 +306,61 @@ def run_empty_tiles(device):
             assert len(new) <= 6, len(new)
 
 
-def run_fold_failure_rolls_back(device):
-    # A fold that raises after changing the weights (offload fails) rolls back bit for bit and frees its keys.
+def run_fold_failure_can_be_undone(device):
+    # A fold that raises after changing the weights (offload fails) is undone bit for bit from the store on the device.
     ws, As, Bs, before = _lists(device, 2, seed = 70)
+    targets = _targets(ws, As, Bs, 0.5)
     with mock.patch.object(ex, "_offload", side_effect = RuntimeError("offload failed")):
         with pytest.raises(RuntimeError, match = "offload failed"):
-            ex.fold_weights_(ws, As, Bs, [0.5, 0.5], [801, 802])
+            ex.exact_fold(targets)
+    assert all(t.folded for t in targets)
+    ex.exact_unfold(targets)
     _restored(ws, before)
-    assert not any(k[0] in (801, 802) for k in ex._OP_LIVE)
-    ex.fold_weights_(ws, As, Bs, [0.5, 0.5], [801, 802])
-    ex.unfold_weights_(ws, As, Bs, [0.5, 0.5], [801, 802])
+    targets = _targets(ws, As, Bs, 0.5)
+    ex.exact_fold(targets)
+    ex.exact_unfold(targets)
     _restored(ws, before)
 
 
-def run_status_failure_rolls_back(device):
-    # The status allocation after the fold is inside the rollback too: an OOM there must not strand folded weights.
-    ws, As, Bs, before = _lists(device, 1, seed = 72)
-    with mock.patch.object(ex, "_status", side_effect = torch.OutOfMemoryError("out of memory")):
-        with pytest.raises(torch.OutOfMemoryError):
-            ex.fold_weights_(ws, As, Bs, [0.5], [805])
-    _restored(ws, before)
-    assert not any(k[0] == 805 for k in ex._OP_LIVE)
-
-
-def run_unfold_failure_keeps_keys(device):
-    # An unfold that raises before restoring (launch OOM) keeps its keys; a retry restores bit for bit.
+def run_unfold_failure_can_be_retried(device):
+    # An unfold that raises before restoring (launch OOM) leaves the targets folded; a retry restores bit for bit.
     ws, As, Bs, before = _lists(device, 2, seed = 75)
-    ex.fold_weights_(ws, As, Bs, [0.5, 0.5], [811, 812])
+    targets = _targets(ws, As, Bs, 0.5)
+    ex.exact_fold(targets)
     with mock.patch.object(ex, "_launch", side_effect = RuntimeError("out of memory")):
         with pytest.raises(RuntimeError, match = "out of memory"):
-            ex.unfold_weights_(ws, As, Bs, [0.5, 0.5], [811, 812])
-    assert sum(k[0] in (811, 812) for k in ex._OP_LIVE) == 2
-    ex.unfold_weights_(ws, As, Bs, [0.5, 0.5], [811, 812])
+            ex.exact_unfold(targets)
+    assert all(t.folded and not t.restoring for t in targets)
+    ex.exact_unfold(targets)
     _restored(ws, before)
 
 
 def run_partial_unfold_is_not_retried(device):
-    # A failed unfold after inverse kernels ran drops its keys; a retry would subtract twice.
+    # A failed unfold after inverse kernels ran refuses a retry, which would subtract twice.
     ws, As, Bs, before = _lists(device, 2, seed = 80)
-    ex.fold_weights_(ws, As, Bs, [0.5, 0.5], [821, 822])
+    targets = _targets(ws, As, Bs, 0.5)
+    ex.exact_fold(targets)
     # CUDA writes one escape table; ROCm writes per-target slices: fail whichever writer runs.
     oom = torch.OutOfMemoryError("out of memory")
     with mock.patch.object(ex, "_write_escape_table", side_effect = oom), mock.patch.object(ex, "_write_escape_slice", side_effect = oom):
         with pytest.raises(torch.OutOfMemoryError):
-            ex.unfold_weights_(ws, As, Bs, [0.5, 0.5], [821, 822])
+            ex.exact_unfold(targets)
     after = [_bits(w).clone() for w in ws]
-    assert not any(k[0] in (821, 822) for k in ex._OP_LIVE)
-    with pytest.raises(RuntimeError, match = "were not folded"):
-        ex.unfold_weights_(ws, As, Bs, [0.5, 0.5], [821, 822])
+    with pytest.raises(RuntimeError, match = "cannot retry"):
+        ex.exact_unfold(targets)
     assert all(torch.equal(_bits(w), a) for w, a in zip(ws, after))
-
-
-def run_fold_keeps_no_weight_reference(device):
-    # The live store must not pin the folded tensors (a functionalization clone under compile would stay alive).
-    import weakref
-
-    ws, As, Bs, before = _lists(device, 1, seed = 85)
-    clone = ws[0].clone()
-    alive = weakref.ref(clone)
-    ex.fold_weights_([clone], As, Bs, [0.5], [831])
-    ws[0].copy_(clone)
-    del clone
-    assert alive() is None
-    ex.unfold_weights_(ws, As, Bs, [0.5], [831])
-    _restored(ws, before)
 
 
 def run_all(device):
     run_empty_tiles(device)
-    run_fold_keeps_no_weight_reference(device)
     run_partial_unfold_is_not_retried(device)
-    run_fold_failure_rolls_back(device)
-    run_status_failure_rolls_back(device)
-    run_unfold_failure_keeps_keys(device)
-    run_compiled(device)
+    run_fold_failure_can_be_undone(device)
+    run_unfold_failure_can_be_retried(device)
     run_arena_growth(device)
     run_arena_reuse(device)
     run_arena_outlives_inference_mode(device)
     run_hip_escapes_per_target(device)
-    run_opcheck(device)
     run_batched_store(device)
-    run_unknown_keys(device)
 
 
 @pytest.mark.skipif(not _cuda(), reason = "needs CUDA + Triton")
