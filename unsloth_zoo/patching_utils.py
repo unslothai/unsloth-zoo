@@ -191,6 +191,27 @@ def _drop_inductor_cache_dir_in_compile_location():
 pass
 
 
+def use_one_triton_cache_dir():
+    """Use Triton's own cache folder, not the temp folder torch would pick, since kernels there are lost on reboot."""
+    if "TRITON_CACHE_DIR" in os.environ or os.environ.get("UNSLOTH_ONE_TRITON_CACHE", "1").strip() == "0":
+        return False
+    path = os.path.join(os.environ.get("TRITON_HOME") or os.path.expanduser("~"), ".triton", "cache")
+    try:
+        import tempfile
+
+        os.makedirs(path, exist_ok = True)
+        with tempfile.TemporaryFile(dir = path):
+            pass
+        # Triton loads the launchers it builds from here with dlopen.
+        if hasattr(os, "ST_NOEXEC") and os.statvfs(path).f_flag & os.ST_NOEXEC:
+            return False
+    except OSError:
+        return False
+    os.environ["TRITON_CACHE_DIR"] = path
+    return True
+pass
+
+
 _ALLOW_CUSTOM_AUTOGRAD_ENV = "TORCHINDUCTOR_AUTOGRAD_CACHE_ALLOW_CUSTOM_AUTOGRAD"
 
 
@@ -216,6 +237,37 @@ def allow_custom_autograd_functions_in_aot_cache():
         except Exception:
             return False
     return getattr(functorch_config, name, False) is True
+pass
+
+
+_CACHEABLE_GRAPH_FUNCTIONS = ("unsloth.import_fixes._sdpa_math_only", "unsloth.import_fixes._sdpa_without_cudnn")
+
+
+def allow_sdpa_guards_in_aot_cache():
+    """Declare our SDPA guards cacheable; the value digests the guard file and SDPA switches, so an edit to either misses."""
+    if os.environ.get("UNSLOTH_CACHE_SDPA_GUARDS", "1").strip() == "0":
+        return False
+    import sys
+    fixes = sys.modules.get("unsloth.import_fixes")
+    if fixes is None:
+        return False
+    try:
+        import hashlib
+
+        import torch._inductor.config as inductor_config
+        from unsloth_zoo.torch_config import set_torch_config
+
+        marked = dict(inductor_config.unsafe_marked_cacheable_functions)
+        with open(fixes.__file__, "rb") as file:
+            digest = hashlib.sha256(file.read())
+        switches = sorted((k, v) for k, v in os.environ.items() if k.startswith("UNSLOTH_") and "SDPA" in k)
+        digest.update(repr((sys.platform, switches)).encode())
+        for name in _CACHEABLE_GRAPH_FUNCTIONS:
+            marked.setdefault(name, digest.hexdigest())
+        set_torch_config(inductor_config, "unsafe_marked_cacheable_functions", marked)
+    except Exception:
+        return False
+    return True
 pass
 
 
@@ -249,6 +301,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # config.memory_planning = True below: keep CI runs from failing on Inductor's own pool op.
     from unsloth_zoo.temporary_patches.common import allow_inductor_pool_aliasing
     allow_inductor_pool_aliasing()
+    use_one_triton_cache_dir()
     from unsloth_zoo.faster_tracing import patch_faster_tracing
     patch_faster_tracing()
 
@@ -315,6 +368,7 @@ def patch_torch_compile(debug = False, O3 = False, ignore_errors = True):
     # AOTAutograd cache env override was renamed. Set the current name too so
     # backward graphs are also cached on disk across process restarts.
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    allow_sdpa_guards_in_aot_cache()
     allow_custom_autograd_functions_in_aot_cache()
     from unsloth_zoo.inductor_libdevice_order import patch_libdevice_before_lookup
     patch_libdevice_before_lookup()
