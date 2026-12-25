@@ -31,7 +31,11 @@ _CAUGHT = ("ImportError", "ModuleNotFoundError", "Exception", "BaseException")
 
 def _targets(node):
     return {
-        n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        n.id
+        for child in ast.iter_child_nodes(node)
+        if not isinstance(child, (ast.stmt, ast.excepthandler))
+        for n in ast.walk(child)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
     }
 
 
@@ -60,9 +64,8 @@ def _defined(tree):
     return names, stars
 
 
-def _open(tree):
+def _open(text):
     """A module that fills or replaces itself while it runs: its names cannot be read."""
-    text = ast.unparse(tree)
     return "globals().update(" in text or "sys.modules[__name__] =" in text
 
 
@@ -84,9 +87,10 @@ class _Package:
             path = path / "__init__.py" if is_package else path.with_suffix(".py")
             self.modules[name] = None
             if path.is_file():
-                tree = ast.parse(path.read_text(encoding = "utf-8"))
+                text = path.read_text(encoding = "utf-8")
+                tree = ast.parse(text)
                 names, stars = _defined(tree)
-                if _open(tree):
+                if _open(text):
                     names.add("__getattr__")
                 self.modules[name] = (tree, names, stars, is_package)
         return self.modules[name]
@@ -183,7 +187,7 @@ def _installed(package):
 def test_every_name_imported_between_unsloth_modules_exists(package):
     core = _installed("unsloth")
     if package == "unsloth" and core is None:
-        pytest.skip("unsloth is not installed")
+        pytest.skip(reason = "unsloth is not installed, so its imports cannot be read")
     roots = {"unsloth_zoo": ROOT, **({"unsloth": core} if core else {})}
     missing, checked = _Package(package, **roots).missing()
     assert checked > 1000
@@ -195,7 +199,7 @@ def test_a_removed_function_is_reported(tmp_path):
     (package / "sub").mkdir(parents = True)
     (package / "__init__.py").write_text("from .a import *\n")
     (package / "a.py").write_text(
-        "try:\n    kept = 1\nexcept Exception:\n    pass\nif kept:\n    def also(): pass\n"
+        "try:\n    kept = 1\nexcept Exception:\n    pass\nif kept:\n    def also():\n        local = 1\n"
     )
     (package / "sub" / "__init__.py").write_text("")
     (tmp_path / "other").mkdir()
@@ -203,7 +207,7 @@ def test_a_removed_function_is_reported(tmp_path):
     (tmp_path / "other" / "filled.py").write_text("globals().update(vars(object))\n")
     (package / "sub" / "b.py").write_text(
         "def load():\n"
-        "    from ..a import also, gone, kept\n"
+        "    from ..a import also, gone, kept, local\n"
         "    from .. import kept, sub\n"
         "    from . import b, absent\n"
         "    from other import here, removed\n"
@@ -214,6 +218,7 @@ def test_a_removed_function_is_reported(tmp_path):
     missing, checked = _Package("pkg", pkg = tmp_path, other = tmp_path).missing()
     assert missing == [
         f"{Path('pkg/sub/b.py')}:2: gone is not in pkg.a",
+        f"{Path('pkg/sub/b.py')}:2: local is not in pkg.a",
         f"{Path('pkg/sub/b.py')}:4: absent is not in pkg.sub",
         f"{Path('pkg/sub/b.py')}:5: removed is not in other",
         f"{Path('pkg/sub/b.py')}:7: there is no other.moved",
