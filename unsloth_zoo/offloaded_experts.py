@@ -16,11 +16,11 @@
 """Routed experts of offloaded MoE layers for one generate: `offload_layers` keeps every layer's other weights on the
 card, and each forward reads only the experts its tokens are routed to, from a cache in GPU memory or from host RAM.
 
-The layers share two scratch stacks of the full size on the card, by turns. A hook in front of each experts module
-copies the routed rows to their own positions in one, so every backend reads the stack as usual; the other rows are stale
-and no token is routed to them. A forward of many tokens (a prompt) is routed to nearly every expert: it takes whole
-stacks, the next layer's while this one runs. A prompt needs the most memory, so the cache is made for the first small
-forward after it, in what is free then."""
+The layers share two scratch stacks of the full size on the card, by turns, or one where two do not fit. A hook in front
+of each experts module copies the routed rows to their own positions in one, so every backend reads the stack as usual;
+the other rows are stale and no token is routed to them. A forward of many tokens (a prompt) is routed to nearly every
+expert: it takes whole stacks, with two scratch stacks the next layer's while this one runs. A prompt needs the most
+memory, so the cache is made for the first small forward after it, in what is free then."""
 
 import inspect
 import itertools
@@ -28,7 +28,7 @@ import time
 
 import torch
 
-__all__ = ["OffloadedExperts", "expert_stacks"]
+__all__ = ["OffloadedExperts", "expert_stacks", "plan_scratch"]
 
 _SERIAL = itertools.count(1)
 # Names of the experts forward's (tokens, k) expert ids. An experts module without one keeps whole layers streaming.
@@ -87,6 +87,22 @@ def expert_stacks(block):
         if _rows_by_expert(block.params[k], _spec(block, k), experts) and _id_argument(m) is not None:
             out.setdefault(m, []).append(k)
     return out
+
+
+def plan_scratch(blocks, stacks, room):
+    """({card: scratch stacks}, {card: bytes left for the cache}, {card: bytes of one scratch stack}): two stacks where
+    `room` ({card: bytes}) has them, else one, which only prompts notice: no layer's stacks load ahead of it.
+    None when a card has no room for one."""
+    rest, whole = {}, {}
+    for b, s in zip(blocks, stacks):
+        taken = {k for ks in s.values() for k in ks}
+        rest[b.home] = rest.get(b.home, 0) + sum(_spec(b, k)[2] + 512 for k in range(len(b.params)) if k not in taken)
+        whole[b.home] = max(whole.get(b.home, 0), sum(-(-_spec(b, k)[2] // 256) * 256 for k in taken))
+    left = {d: room.get(d, 0) - rest[d] for d in whole}
+    if any(left[d] < n for d, n in whole.items()):
+        return None
+    count = {d: 1 if left[d] < 2 * n else 2 for d, n in whole.items()}
+    return count, {d: left[d] - count[d] * n for d, n in whole.items()}, whole
 
 
 def _words(t):
@@ -161,31 +177,24 @@ class OffloadedExperts:
         self.serial = next(_SERIAL)
         self.cut = None   # set while a decode step is captured
         self.views = []
-        left = dict(room)
-        rest = {}
-        for b, s in zip(blocks, stacks):
-            taken = {k for ks in s.values() for k in ks}
-            rest[b.home] = rest.get(b.home, 0) + sum(_spec(b, k)[2] + 512 for k in range(len(b.params)) if k not in taken)
-        whole = {}
-        for b, s in zip(blocks, stacks):
-            need = sum(-(-_spec(b, k)[2] // 256) * 256 for ks in s.values() for k in ks)
-            whole[b.home] = max(whole.get(b.home, 0), need)
+        plan = plan_scratch(blocks, stacks, room)
+        if plan is None:
+            raise MemoryError("no room for the experts' scratch stack")
+        self.scratch_stacks, left, whole = plan
         self.per_slot = {}   # a card with only dense layers is not in it
         for b, s in zip(blocks, stacks):
             for m, ks in s.items():
                 self.per_slot[b.home] = self.per_slot.get(b.home, 0) + sum(
                     _spec(b, k)[2] // m.num_experts for k in ks)
-        left = {d: left.get(d, 0) - rest[d] - 2 * whole[d] for d in whole}
-        if min(left.values()) < 0:
-            raise MemoryError("no room for the experts' scratch stacks")
         # Bytes the cache may take on a card now: the caller replaces it when it knows what else a generate needs.
         self.spare = left.get
         self.slots, self.cached, self.prompt_peak = dict.fromkeys(whole, 0), False, 0
-        scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(2)] for d, n in whole.items()}
+        scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(self.scratch_stacks[d])]
+                   for d, n in whole.items()}
         self.following, turn, last = {}, 0, None   # layer with experts -> the next one
         for i, (b, s) in enumerate(zip(blocks, stacks)):
             if s:
-                if turn:
+                if turn and self.scratch_stacks[b.home] > 1:
                     self.following[last] = i
                 last, turn = i, turn + 1
             views = [None] * len(b.params)
@@ -200,7 +209,7 @@ class OffloadedExperts:
                 e.source, e.scratch, e.cache, e.row_bytes = [], [], [], []
                 for k in ks:
                     shape, dtype, nbytes = _spec(b, k)
-                    raw = scratch[b.home][turn % 2][at:at + nbytes]
+                    raw = scratch[b.home][turn % self.scratch_stacks[b.home]][at:at + nbytes]
                     at += -(-nbytes // 256) * 256
                     views[k] = raw.view(dtype).view(shape)
                     row = nbytes // n
