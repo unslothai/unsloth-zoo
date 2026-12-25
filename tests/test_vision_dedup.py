@@ -192,6 +192,33 @@ def test_single_distinct_image_encodes_two(key, monkeypatch):
     torch.testing.assert_close(lp_head, lp_base, rtol = 1e-5, atol = 1e-5)
 
 
+@pytest.mark.parametrize("key", list(MODELS))
+def test_lone_image_is_paired_on_request(key, monkeypatch):
+    """pair_lone_images: an image on its own is encoded at batch 2 as well (grid layouts), with the same logprobs."""
+    proc, model = _load(key)
+    model = _peft(model, key, vision_lora = False)
+    model.train()
+    img = Image.new("RGB", (64, 64), (255, 40, 255))
+    msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Sum?"}]}]
+    prompt = proc.apply_chat_template(msgs, add_generation_prompt = True)
+    inputs = proc(text = [prompt + " answer 1"], images = [[img]], return_tensors = "pt")
+    tower = _tower(model)
+    vision_dedup.install_image_dedup(model)
+    calls = vision_dedup.DEDUP_STATS["deduped_calls"]
+    lp_one, grads_one, seen_one = _run(model, inputs, tower, monkeypatch, enabled = True)
+    assert vision_dedup.pair_lone_images(model) == 1
+    lp_pair, grads_pair, seen_pair = _run(model, inputs, tower, monkeypatch, enabled = True)
+    paired = "image_grid_thw" in inputs
+    assert sum(seen_one) == 1 and sum(seen_pair) == (2 if paired else 1), (seen_one, seen_pair)
+    torch.testing.assert_close(lp_pair, lp_one, rtol = 1e-5, atol = 1e-5)
+    for name in grads_one:
+        torch.testing.assert_close(grads_pair[name], grads_one[name], rtol = 1e-4, atol = 1e-6)
+    # Nothing was deduplicated, and the kill switch still wins.
+    assert vision_dedup.DEDUP_STATS["deduped_calls"] == calls
+    _, _, seen_off = _run(model, inputs, tower, monkeypatch, enabled = False)
+    assert sum(seen_off) == 1
+
+
 def test_self_check_catches_a_wrong_mapping():
     """The first-use self-check is structural: batch-size noise passes, swapped images do not."""
     torch.manual_seed(0)
