@@ -90,6 +90,39 @@ def test_the_kernel_gets_whole_scale_blocks_and_the_same_product(monkeypatch, dt
     assert calls == [(128, 128)] and bool(fp8.FAILED_SHAPES) == fail
 
 
+def test_the_scale_left_on_the_codes_does_not_round_them():
+    param, counts, dense = _case("cpu")
+    codes, x = param.data.view(torch.float8_e4m3fn), torch.randn(17, 64, dtype = torch.bfloat16)
+    scaled, top, block = fp8._row_scales_to_input(x, codes, param.packed_scales, counts, False, (1, 128))
+    tile = codes.float() * top[:, :1, :1]
+    assert block == (128, 128) and torch.equal(tile.to(torch.bfloat16).float(), tile)
+    expert = torch.repeat_interleave(torch.arange(4), counts.long())
+    want = torch.einsum("mn,mnk->mk", x.double(), (codes.double() * param.packed_scales.double())[expert])
+    got = torch.einsum("mn,mnk->mk", scaled.double(), tile.double()[expert])
+    assert (got - want).norm() <= 0.003 * want.norm()
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_zero_and_subnormal_row_scales_stay_finite(monkeypatch, device, dtype):
+    """Expert 0: a few rows of either kind next to normal ones. Expert 2: every scale zero. Expert 3: every scale subnormal."""
+    param, counts, _ = _case(device)
+    codes, scales = param.data.view(torch.float8_e4m3fn), param.packed_scales.clone()
+    scales[0, :4], scales[0, 4:8], scales[2], scales[3] = 0, 1e-40, 0, 1e-40
+    if device == "cpu":
+        calls = _record_launches(monkeypatch)
+    before = dict(fp8.FP8_FUSED_STATS)
+    x = torch.randn(17, 64, device = device).to(dtype)
+    scaled, top, _ = fp8._row_scales_to_input(x, codes, scales, counts, False, (1, 128))
+    assert torch.isfinite(scaled).all() and (scaled.abs() <= 2 * x.abs()).all()
+    assert (top > 0).all() and (top <= scales.amax(1, keepdim = True).clamp(min = 2.0 ** -126)).all() and (torch.frexp(top)[0] == 0.5).all()
+    out = fp8.fp8_block_grouped_mm(x, codes, scales, counts, False, (1, 128))
+    want = torch.einsum("mn,nk->mk", x[:5].float(), codes[0].float() * scales[0])
+    assert torch.isfinite(out).all() and (out[:5].float() - want).norm() <= 0.01 * want.norm()
+    assert (out[5:14] == 0).all() and (out[14:].abs() <= 1e-34).all()       # 64 terms of up to 448 * 1e-40 * |x|
+    assert calls == [(128, 128)] if device == "cpu" else fp8.FP8_FUSED_STATS["dx"] == before["dx"] + 1
+
+
 @pytest.mark.parametrize("block", [(8, 128), (1, 64)])
 def test_other_small_scale_blocks_keep_their_grid(monkeypatch, block):
     param = quantize_experts_fp8_block(torch.randn(4, 64, 128), block = block)

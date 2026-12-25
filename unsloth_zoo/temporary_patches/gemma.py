@@ -851,8 +851,9 @@ def patch_Gemma3Attention():
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
     torch_jit_is_tracing = torch.jit.is_tracing
-    from .sdpa_gqa import make_gqa_sdpa
+    from .sdpa_gqa import has_packed_documents, make_gqa_sdpa, make_packed_sdpa
     gqa_sdpa = make_gqa_sdpa()
+    packed_sdpa = make_packed_sdpa(gqa_sdpa, _gemma3_causal_window_mask, _prepare_gemma3_sdpa_attention_mask)
 
     def prepare(
         hidden_states,
@@ -1017,6 +1018,17 @@ def patch_Gemma3Attention():
                 sliding_window = getattr(self, "sliding_window", None),
                 **kwargs,
             )
+        elif (
+            past_key_value is None and getattr(self, "is_causal", True)
+            and has_packed_documents(kwargs.get("packed_seq_lengths"), bsz)
+        ):
+            # attention_mask, not its per layer cast: the packed mask check is cached on the tensor.
+            attn_output_fp32 = packed_sdpa(
+                query_states_fp32, key_states_fp32, value_states_fp32, attention_mask, kwargs["packed_seq_lengths"],
+                getattr(self, "sliding_window", None), self.attention_dropout if self.training else 0.0,
+                getattr(self, "scaling", None), getattr(self, "num_key_value_groups", 1) or 1,
+            )
+            attn_weights = None
         else:
             attn_mask_for_sdpa = _prepare_gemma3_sdpa_attention_mask(
                 attn_mask_for_sdpa,
@@ -1108,8 +1120,9 @@ def patch_Gemma3Attention_generic():
 
     _publish_boundary_helpers(transformers.models.gemma3.modeling_gemma3)
     torch_jit_is_tracing = torch.jit.is_tracing
-    from .sdpa_gqa import make_gqa_sdpa
+    from .sdpa_gqa import has_packed_documents, make_gqa_sdpa, make_packed_sdpa
     gqa_sdpa = make_gqa_sdpa()
+    packed_sdpa = make_packed_sdpa(gqa_sdpa, _gemma3_causal_window_mask, _prepare_gemma3_sdpa_attention_mask)
 
     def prepare(
         hidden_states,
@@ -1273,6 +1286,17 @@ def patch_Gemma3Attention_generic():
                 sliding_window = getattr(self, "sliding_window", None),
                 **kwargs,
             )
+        elif (
+            past_key_value is None and getattr(self, "is_causal", True)
+            and has_packed_documents(kwargs.get("packed_seq_lengths"), bsz)
+        ):
+            # attention_mask, not its per layer cast: the packed mask check is cached on the tensor.
+            attn_output_fp32 = packed_sdpa(
+                query_states_fp32, key_states_fp32, value_states_fp32, attention_mask, kwargs["packed_seq_lengths"],
+                getattr(self, "sliding_window", None), self.attention_dropout if self.training else 0.0,
+                getattr(self, "scaling", None), getattr(self, "num_key_value_groups", 1) or 1,
+            )
+            attn_weights = None
         else:
             attn_mask_for_sdpa = _prepare_gemma3_sdpa_attention_mask(
                 attn_mask_for_sdpa,
