@@ -210,7 +210,7 @@ class _rollout_packs:
                     self.packs = _kept_packs(found, self.library, self.rows)
                     # The layers without a pack are unpacked for this rollout, in what the packs left free.
                     from .runtime import room_for_copies
-                    self.room[0] = min(self.room[0], room_for_copies(_RAM_SHARE))
+                    self.room[0] = min(self.room[0], room_for_copies(_RAM_SHARE, temporary = True))
             except Exception:
                 self.packs = {}
         return self.packs.get(module) if dtype == self.dtype else None
@@ -297,7 +297,7 @@ class dense_decode:
         if ram_is_short():
             release_kept_packs(self.model)
         # Packs that exist, and weights kept for training, are used without any room.
-        return found, [room_for_copies(_RAM_SHARE)]
+        return found, [room_for_copies(_RAM_SHARE, temporary = True)]
 
     def __enter__(self):
         try:

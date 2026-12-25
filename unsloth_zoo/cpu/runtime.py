@@ -1391,14 +1391,16 @@ def copy_ram_reserve():
         return _COPY_RESERVE_MAX
 
 
-def room_for_copies(share, held = 0, available = None):
+def room_for_copies(share, held = 0, available = None, temporary = False):
     """Bytes this process may still use for second copies of frozen weights, which only save time. Copies of the same kind
-    already ``held`` count against ``share`` of the free RAM; copy_ram_reserve() stays free for everything else."""
+    already ``held`` count against ``share`` of the free RAM; copy_ram_reserve() stays free for everything else. A
+    ``temporary`` copy is gone after the rollout, so no training step has to fit beside it: it leaves 1 GB."""
     available = available_ram() if available is None else available
     if available is None:
         return 0
     world = _local_world_size()  # every training process on this host reads the same free RAM
-    return max(0, min(share * (available / world + held) - held, (available - copy_ram_reserve()) / world))
+    reserve = min(_COPY_RESERVE_MIN, copy_ram_reserve()) if temporary else copy_ram_reserve()
+    return max(0, min(share * (available / world + held) - held, (available - reserve) / world))
 
 
 def ram_is_short():

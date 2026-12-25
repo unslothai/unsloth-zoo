@@ -3542,7 +3542,7 @@ def _fp32_rollout_fits(model, rows = None, new_tokens = None):
                     if isinstance(m, Bf16StoredLinear) and m.weight.dtype == torch.bfloat16 and not m.weight.requires_grad)
     if extra == 0:
         return False
-    return extra <= room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0)
+    return extra <= room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0, temporary = True)
 
 
 # Train-mode rollouts of float32 weights under bf16 CPU autocast with the cast cache off (_disable_cpu_autocast_cache)
@@ -3566,7 +3566,7 @@ def _rollout_bf16_cache_linears(model):
     if not linears:
         return []
     extra = 2 * sum(m.weight.numel() for m in {id(m.weight): m for m in linears}.values())
-    if extra > room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0):
+    if extra > room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0, temporary = True):
         return []
     return linears
 

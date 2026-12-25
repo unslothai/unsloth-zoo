@@ -317,12 +317,24 @@ def test_the_ram_left_free(monkeypatch, usable, reserve):
     assert runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve() + 100)
     assert runtime.room_for_copies(0.5) == 100
+    assert runtime.room_for_copies(1, temporary = True) == int(reserve * 2 ** 30) - (1 << 30) + 100  # leaves 1 GB
 
 
 def test_the_limit_of_a_container_is_the_usable_ram(monkeypatch):
     from unsloth_zoo import memory_budget
     monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (5 << 30, 4 << 30))
     assert runtime.copy_ram_reserve() == 1 << 30
+
+
+def test_temporary_copies_leave_1_gb(monkeypatch):
+    """An 8 GB laptop with 1.6 GB free: nothing is kept, but a rollout still unpacks each weight only once."""
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 8 << 30)
+    monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve())
+    model, adapters = _lora("gguf")
+    for m in _packed(model):
+        m.decodes = 0
+    _generate(model)
+    assert {m.decodes for m in _packed(model)} == {1} and not dd._KEPT
 
 
 @pytest.mark.parametrize("limit", ["16 GB", "8 GB", "container"])
@@ -345,7 +357,7 @@ def test_without_room_nothing_is_kept(monkeypatch, limit):
         assert runtime.available_ram() <= 1 << 30
     else:
         monkeypatch.setattr(runtime, "_usable_ram", lambda: int(limit.split()[0]) << 30)
-        monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve())
+        monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 30)
     model, adapters = _lora("gguf")
     got, held = _grpo_like_run(model, adapters)
     assert set(held) == {0}
