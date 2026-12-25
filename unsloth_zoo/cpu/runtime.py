@@ -1374,17 +1374,15 @@ def available_ram():
 
 
 _COPY_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 3 << 30, 1 << 30, 0.2
-_COPY_GIVE_BACK = 3 << 29  # 1.5 GB
+_COPY_GIVE_BACK = 3 << 29
 
 
 def _usable_ram():
-    """Bytes of RAM this process may use at all: the computer's, or the limit of its container."""
     from unsloth_zoo.memory_budget import host_memory_bytes
     return host_memory_bytes()[0]
 
 
 def copy_ram_reserve():
-    """Bytes that second copies of weights leave free: 1.6 GB on an 8 GB laptop, 3 GB from 15 GB of RAM on."""
     try:
         return int(min(_COPY_RESERVE_MAX, max(_COPY_RESERVE_MIN, _COPY_RESERVE_SHARE * _usable_ram())))
     except Exception:
@@ -1392,9 +1390,7 @@ def copy_ram_reserve():
 
 
 def room_for_copies(share, held = 0, available = None, temporary = False):
-    """Bytes this process may still use for second copies of frozen weights, which only save time. Copies of the same kind
-    already ``held`` count against ``share`` of the free RAM; copy_ram_reserve() stays free for everything else. A
-    ``temporary`` copy is gone after the rollout, so no training step has to fit beside it: it leaves 1 GB."""
+    """Bytes for second copies of frozen weights; a ``temporary`` one, gone after the rollout, leaves 1 GB free."""
     available = available_ram() if available is None else available
     if available is None:
         return 0
@@ -1404,8 +1400,7 @@ def room_for_copies(share, held = 0, available = None, temporary = False):
 
 
 def ram_is_short():
-    """The training itself or other programs took RAM since the copies were made: they are given back. Always below the
-    reserve, or copies would be made and dropped in turns."""
+    """Free RAM fell since the copies were made: they are given back. Always under the reserve, or copies churn."""
     available = available_ram()
     return available is not None and available < min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
 

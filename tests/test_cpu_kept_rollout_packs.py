@@ -20,8 +20,7 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
-    monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())  # packs of an earlier test's model take room too
-
+    monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())
 
 @pytest.fixture
 def float32_cpu(monkeypatch):
@@ -209,7 +208,7 @@ def test_as_many_packs_as_fit_and_the_rest_unpacked_in_what_is_left(monkeypatch,
     for _ in range(3):
         got = _tokens(model, True, monkeypatch)
         assert 0 < held() <= share * size
-        assert rooms[-1] <= dd._RAM_SHARE * (free - held())  # read again beside the packs
+        assert rooms[-1] <= dd._RAM_SHARE * (free - held())
         assert torch.equal(got[0], want[0]) and torch.allclose(got[1], want[1], atol = 2e-3)
 
 

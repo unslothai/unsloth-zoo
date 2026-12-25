@@ -95,7 +95,6 @@ _TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both shar
 
 
 def _kept_room():
-    """Bytes this process may still keep between uses."""
     from .runtime import room_for_copies
     held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
                                     for module, entry in _KEPT.items() if entry[2] is not None)
@@ -208,7 +207,6 @@ class _rollout_packs:
                 if self.library is not None:
                     found = self.found if self.library == "onednn" else [f for f in self.found if f[1] != "head"]
                     self.packs = _kept_packs(found, self.library, self.rows)
-                    # The layers without a pack are unpacked for this rollout, in what the packs left free.
                     from .runtime import room_for_copies
                     self.room[0] = min(self.room[0], room_for_copies(_RAM_SHARE, temporary = True))
             except Exception:
@@ -296,7 +294,6 @@ class dense_decode:
         from .runtime import ram_is_short, room_for_copies
         if ram_is_short():
             release_kept_packs(self.model)
-        # Packs that exist, and weights kept for training, are used without any room.
         return found, [room_for_copies(_RAM_SHARE, temporary = True)]
 
     def __enter__(self):

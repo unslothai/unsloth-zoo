@@ -290,7 +290,6 @@ def test_trainer_train_keeps_them(monkeypatch, tmp_path):
 
 
 def _grpo_like_run(model, adapters, rounds = 5):
-    """Rollout, then a training step, as in GRPO; what is held in RAM after each."""
     out, held, layers = [], [], _packed(model)
 
     class Trainer:
@@ -308,17 +307,16 @@ def _grpo_like_run(model, adapters, rounds = 5):
 
 @pytest.mark.parametrize("usable, reserve", [(2, 1), (4, 1), (8, 1.6), (12, 2.4), (16, 3), (128, 3), (None, 3)])
 def test_the_ram_left_free(monkeypatch, usable, reserve):
-    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable * 2 ** 30)  # None: unreadable
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable * 2 ** 30)
     assert runtime.copy_ram_reserve() == int(reserve * 2 ** 30)
-    line = int(min(1.5, 0.9 * reserve) * 2 ** 30)  # where copies are given back
+    line = int(min(1.5, 0.9 * reserve) * 2 ** 30)
     monkeypatch.setattr(runtime, "available_ram", lambda: line + 10)
     assert not runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: line - 10)
     assert runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve() + 100)
     assert runtime.room_for_copies(0.5) == 100
-    assert runtime.room_for_copies(1, temporary = True) == int(reserve * 2 ** 30) - (1 << 30) + 100  # leaves 1 GB
-
+    assert runtime.room_for_copies(1, temporary = True) == int(reserve * 2 ** 30) - (1 << 30) + 100
 
 def test_the_limit_of_a_container_is_the_usable_ram(monkeypatch):
     from unsloth_zoo import memory_budget
@@ -327,7 +325,6 @@ def test_the_limit_of_a_container_is_the_usable_ram(monkeypatch):
 
 
 def test_temporary_copies_leave_1_gb(monkeypatch):
-    """An 8 GB laptop with 1.6 GB free: nothing is kept, but a rollout still unpacks each weight only once."""
     monkeypatch.setattr(runtime, "_usable_ram", lambda: 8 << 30)
     monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve())
     model, adapters = _lora("gguf")
@@ -339,7 +336,6 @@ def test_temporary_copies_leave_1_gb(monkeypatch):
 
 @pytest.mark.parametrize("limit", ["16 GB", "8 GB", "container"])
 def test_without_room_nothing_is_kept(monkeypatch, limit):
-    """No more free RAM than the reserve: the memory use, the work and the results of a run without copies."""
     names = ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS")
     for name in names:
         monkeypatch.setenv(name, "0")
@@ -381,7 +377,7 @@ def test_copies_are_given_back_when_ram_gets_short(monkeypatch):
         def training_step(*args):
             if self._room.step == 3:
                 assert dd._TRAINING_BYTES[0] > 0
-                free[0] = (1 << 29)  # another program takes the RAM
+                free[0] = (1 << 29)
             result = inner(*args)
             if free[0] < 1 << 30:
                 assert not any(m in dd._KEPT for m in _packed(model)) and not dd._TRAINING_BYTES[0]

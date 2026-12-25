@@ -227,8 +227,6 @@ def _packable(weight):
 
 
 def _prepare(model, partial = False):
-    """Packs for every eligible module (built in parallel where missing or stale), or None when they do not fit; with
-    ``partial``, for the modules that fit."""
     from .runtime import ram_is_short, room_for_copies
     if ram_is_short():
         release_fp16_decode(model)
