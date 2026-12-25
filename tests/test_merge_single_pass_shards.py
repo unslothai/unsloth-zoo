@@ -191,9 +191,11 @@ def _shard_bytes(tmp_path, tensors):
 def test_writer_matches_copy_then_overwrite_in_any_write_order(tmp_path, monkeypatch, kernel_copy, early):
     import json
     import mmap
+    from unsloth_zoo import saving_utils as S
     from unsloth_zoo.saving_utils import _SinglePassShardWriter
 
     monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", early)
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: True)
 
     torch.manual_seed(0)
     tensors = {f"t{i}": torch.randn(3 + i, 5, dtype = torch.bfloat16) for i in range(6)}
@@ -236,6 +238,7 @@ LINUX = pytest.mark.skipif(not hasattr(os, "fdatasync"), reason = "early writes 
 @pytest.mark.parametrize("ends", ["commit", "next write"])
 def test_a_failed_early_write_to_disk_is_never_published(tmp_path, monkeypatch, ends):
     """The kernel tells a failed write to one sync only, so the later sync in `commit` would pass."""
+    from unsloth_zoo import saving_utils as S
     from unsloth_zoo.saving_utils import _SinglePassShardWriter
 
     src = _shard_bytes(tmp_path, {"a": torch.zeros(4), "b": torch.ones(4)})
@@ -249,6 +252,7 @@ def test_a_failed_early_write_to_disk_is_never_published(tmp_path, monkeypatch, 
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(os, "fdatasync", full_disk)
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: True)
     monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", 1)
     writer = _SinglePassShardWriter(src, str(out))
     writer[size - 32: size - 16] = b"1" * 16
@@ -266,7 +270,10 @@ def test_a_failed_early_write_to_disk_is_never_published(tmp_path, monkeypatch, 
 @LINUX
 def test_close_waits_for_the_sync_that_still_runs(tmp_path, monkeypatch):
     import threading
+    from unsloth_zoo import saving_utils as S
     from unsloth_zoo.saving_utils import _SinglePassShardWriter
+
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: True)
 
     src = _shard_bytes(tmp_path, {"a": torch.zeros(4)})
     size, go, state = os.path.getsize(src), threading.Event(), []
@@ -278,6 +285,44 @@ def test_close_waits_for_the_sync_that_still_runs(tmp_path, monkeypatch):
     writer.close()
     assert state == [False]
     assert os.listdir(tmp_path) == ["src.safetensors"]
+
+
+@LINUX
+@pytest.mark.parametrize("ssd, cached, early", [(True, False, True), (False, True, True), (False, False, False)])
+def test_early_writes_never_compete_with_reads_for_a_hard_disk(tmp_path, monkeypatch, ssd, cached, early):
+    from unsloth_zoo import saving_utils as S
+
+    src = _shard_bytes(tmp_path, {"a": torch.zeros(4), "b": torch.ones(4)})
+    size, asked = os.path.getsize(src), []
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: ssd)
+    monkeypatch.setattr(S, "_in_page_cache", lambda fd, start, length: asked.append((start, length)) or cached)
+    monkeypatch.setattr(S._SinglePassShardWriter, "_EARLY", 16)
+    writer = S._SinglePassShardWriter(src, str(tmp_path / "out.safetensors"))
+    writer[size - 32: size - 16] = b"1" * 16
+    assert (writer._syncing is not None) == early
+    assert asked == ([] if ssd else [(size - 16, 16)])
+    writer[size - 16: size] = b"2" * 16
+    writer.commit()
+    writer.close()
+    assert open(tmp_path / "out.safetensors", "rb").read() == open(src, "rb").read()[:-32] + b"1" * 16 + b"2" * 16
+
+
+@LINUX
+def test_the_page_cache_is_asked_not_guessed(tmp_path):
+    from unsloth_zoo.saving_utils import _in_page_cache, _on_an_ssd
+
+    path, size = tmp_path / "f", 8 << 20
+    path.write_bytes(os.urandom(size))
+    with open(path, "r+b") as f:
+        os.fsync(f.fileno())
+        assert _in_page_cache(f.fileno(), 5000, size)
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        if _in_page_cache(f.fileno(), 0, size): pytest.skip(reason = "this file system keeps its files in RAM")
+        assert _in_page_cache(f.fileno(), size, size)  # nothing left to read
+        f.read()
+        assert _in_page_cache(f.fileno(), 0, size)
+        assert _on_an_ssd(f.fileno()) in (True, False)
+    assert not _in_page_cache(10 ** 6, 0, size) and not _on_an_ssd(10 ** 6)
 
 
 def test_writer_close_without_commit_leaves_destination(tmp_path):

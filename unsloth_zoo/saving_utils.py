@@ -11156,13 +11156,44 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
                 pass
 
 
+def _on_an_ssd(fd):
+    """True only where Linux says so: a container's own file system or a network disk stays unknown."""
+    try:
+        device = os.fstat(fd).st_dev
+        disk = os.path.realpath(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")
+        if not os.path.isdir(disk + "/queue"): disk = os.path.dirname(disk)  # a partition
+        with open(disk + "/queue/rotational") as f: return f.read().strip() == "0"
+    except Exception:
+        return False
+
+
+def _in_page_cache(fd, start, size):
+    """Whether nearly all of `size` bytes from `start` can be read without the disk. False when it cannot be told."""
+    try:
+        file = os.fstat(fd)
+        if os.geteuid() not in (0, file.st_uid): return False  # mincore tells strangers that every page is there
+        start -= start % mmap.ALLOCATIONGRANULARITY
+        size = min(size, file.st_size - start)
+        if size <= 0: return True
+        with mmap.mmap(fd, size, flags = mmap.MAP_PRIVATE, prot = mmap.PROT_READ | mmap.PROT_WRITE, offset = start) as view:
+            pages = np.zeros(-(-size // mmap.PAGESIZE), dtype = np.uint8)
+            first = ctypes.c_char.from_buffer(view)
+            failed = ctypes.CDLL(None).mincore(
+                ctypes.c_void_p(ctypes.addressof(first)), ctypes.c_size_t(size), ctypes.c_void_p(pages.ctypes.data))
+            del first
+        return not failed and float((pages & 1).mean()) > 0.9
+    except Exception:
+        return False
+
+
 class _SinglePassShardWriter:
     """Takes the merge loop's `mm[a:b] = bytes` writes and streams the source shard around them, so the
     output equals copy-then-overwrite but is written once. A write behind the cursor is still correct.
 
     The disk starts on what is there while the next weights are merged: left to the kernel, most of a shard waits in RAM
     for the sync in `commit`, which then holds up the merge. Linux only: on Windows the
-    median save was no faster and some took 2 to 3 times as long."""
+    median save was no faster and some took 2 to 3 times as long. And only where the merge does not need the same disk to
+    read its next weights: a hard disk that did both was 10% slower."""
     _CHUNK = 64 * 1024 * 1024
     _EARLY = 256 * 1024 * 1024
 
@@ -11171,7 +11202,7 @@ class _SinglePassShardWriter:
         self.destination = destination
         self._out = None
         self._staging = None
-        self._disk = self._syncing = None
+        self._disk = self._syncing = self._ssd = None
         self._synced = 0
         self._src = open(self.source_path, "rb")
         try:
@@ -11220,6 +11251,8 @@ class _SinglePassShardWriter:
             if not self._syncing.done(): return
             self._syncing.result()  # the kernel reports a failed write once: here, not to the sync in `commit`
         self._synced = self._cursor
+        if self._ssd is None: self._ssd = _on_an_ssd(self._out.fileno())
+        if not self._ssd and not _in_page_cache(self._src.fileno(), self._cursor, self._EARLY): return
         if self._disk is None:
             from concurrent.futures import ThreadPoolExecutor
             self._disk = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "unsloth-shard-sync")
