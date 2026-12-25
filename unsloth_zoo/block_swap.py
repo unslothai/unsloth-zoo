@@ -264,7 +264,9 @@ def _has_disk_ref(p):
 
 
 def _host_copy(t):
-    return t.detach().to("cpu", copy = True).contiguous()
+    t = t.detach()
+    # What is on the card gets a copy in any case.
+    return (_copies().to_ram(t) if t.device.type == "cuda" else t.to("cpu", copy = True)).contiguous()
 
 
 def _pow2_ceil(n):
@@ -5274,8 +5276,9 @@ def build_host_layers(make_layer, first_idx, count, tensors, device, compute_dty
     # Refuse before copying anything when the layers cannot fit in host RAM (sized on meta, no tensor read).
     _begin_host_session()
     try:
-        return _build_host_layers(make_layer, first_idx, count, tensors, device, compute_dtype, quantize_4bit,
-                                  skip_modules, prefix, bnb)
+        with _copies().fast_copies_to_ram():
+            return _build_host_layers(make_layer, first_idx, count, tensors, device, compute_dtype, quantize_4bit,
+                                      skip_modules, prefix, bnb)
     finally:
         _end_host_session()
 
