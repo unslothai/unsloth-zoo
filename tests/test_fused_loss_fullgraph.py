@@ -100,28 +100,54 @@ def test_preference_logps_explain_zero_breaks():
     assert explanation.graph_count == 1
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def _direct(states, weight, labels, mask, sliced):
+    hidden, targets, head = states.detach()[mask], labels[mask], weight.detach()
+    stats = []
+    for start in range(0, hidden.shape[0], 3):
+        logits = preference._chunk_logits(hidden[start:start + 3], head, None, (0.0, 0.0, 0.0))
+        mean, lse_sq = logits.mean(-1), (2.0 * logits).logsumexp(-1)
+        logp, lse = preference.target_logprob_(logits, targets[start:start + 3])
+        stats.append(torch.stack([logp, mean, lse_sq - 2.0 * lse, lse]))
+    stats = torch.cat(stats, 1) if stats else torch.zeros(4, 0)
+    logps, mean_logits, lssp = (torch.zeros(mask.shape).masked_scatter(mask, x) for x in stats[:3])
+    grad = torch.linspace(0.5, 1.5, mask.shape[-1]).expand(mask.shape)[mask]
+    ctx = preference._BackwardContext((True, weight.requires_grad, False), 3, (0.0, 0.0, 0.0), sliced)
+    if sliced:
+        grads = preference._sliced_backward(ctx, hidden, head, None, targets, stats[3], stats[0], grad)
+    else:
+        grads = preference._chunked_backward(ctx, hidden, head, None, targets, stats[0], grad)
+    grad_hidden = torch.zeros_like(states)
+    grad_hidden[mask] = grads[0]
+    return logps, mean_logits, lssp, (grad_hidden, grads[1])
+
+
+def _full_logits(states, weight, labels, mask):
+    logits = states @ weight.t()
+    logp = logits.log_softmax(-1)
+    picked = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+    return tuple(x * mask for x in (picked, logits.mean(-1).detach(), (2.0 * logp).logsumexp(-1).detach()))
+
+
+@pytest.mark.parametrize("dtype, rtol", [(torch.float32, 1e-5), (torch.bfloat16, 2e-2), (torch.float16, 3e-3)])
 @pytest.mark.parametrize("head_grad", [True, False])
-def test_preference_logps_matches_autograd_function_path(dtype, head_grad, monkeypatch):
-    # Matches autograd.Function bitwise, incl. vocab-sliced backward of trainable half heads.
-    legacy = getattr(preference, "_fused_linear_token_logps_function", None)
-    if legacy is None:
-        pytest.skip("no custom op path")
+def test_preference_logps_match_direct_loops_and_full_logits(dtype, rtol, head_grad, monkeypatch):
+    # Bitwise against the chunk loops, close to plain float64 autograd over the full logits.
     monkeypatch.setattr(preference, "_FUSED_LINEAR", False)
-    def old(states, weight, labels, mask):
-        out = legacy(states, weight, None, labels, mask, 0.0, 0.0, 0.0, 3, True, True)
-        return out["per_token_logps"], out["mean_logits"], out["log_sum_sq_probs"]
     # (64, 60) selects more than 2 * vocab rows, so a trainable half head takes the per chunk backward.
     for seq_len, valid in ((8, 6), (64, 60), (8, 0)):
-        a = _run(old, _inputs(seq_len, valid, dtype, head_grad = head_grad))
-        b = _run(_score, _inputs(seq_len, valid, dtype, head_grad = head_grad))
-        for x, y in zip(a[:3], b[:3]):
-            assert x.dtype == y.dtype and torch.equal(x, y)
-        for x, y in zip(a[3], b[3]):
-            assert (x is None) == (y is None)
+        inputs = _inputs(seq_len, valid, dtype, head_grad = head_grad)
+        sliced = head_grad and dtype != torch.float32 and seq_len == 8
+        want = _direct(*inputs, sliced)
+        states, weight = (x.detach().double().requires_grad_(x.requires_grad) for x in inputs[:2])
+        full = _run(_full_logits, (states, weight, *inputs[2:]))
+        got = _run(_score, inputs)
+        pairs = list(zip(got[:3] + got[3], want[:3] + want[3], full[:3] + full[3]))
+        for x, y, z in pairs:
+            assert (x is None) == (z is None) and (x is None) == (y is None)
             if x is not None:
                 assert x.dtype == y.dtype and torch.equal(x, y)
-    assert torch.count_nonzero(b[3][0][~_inputs(8, 0)[3]]) == 0
+                assert (x.double() - z).abs().max() <= rtol * z.abs().max()
+    assert torch.count_nonzero(got[3][0][~inputs[3]]) == 0
 
 
 def test_preference_logps_custom_op_opcheck():

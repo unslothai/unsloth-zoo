@@ -21,6 +21,7 @@ import numpy as np
 # on the missing file. See tests/test_relative_imports_resolve.py.
 from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap, _chunk_matmul, _resolve_chunk_size
 from .utils import (
+    live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
@@ -2376,7 +2377,7 @@ class ReferencePolicy:
     @property
     def state(self):
         """What a compiled step captures to read the reference afresh each call."""
-        return self.values if self.model is None else self.model.state
+        return self.values if self.model is None else live_state(self.model)
 
     @contextmanager
     def activate(self, model):

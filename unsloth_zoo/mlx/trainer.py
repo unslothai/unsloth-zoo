@@ -543,6 +543,7 @@ def _mlx_declared_iterable_length(dataset):
 
 from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
+    live_state,
     _config_get,
     is_mlx_norm_parameter_path,
     _validate_output_token_mask,
@@ -5850,6 +5851,9 @@ class MLXTrainer:
         """Inner training loop, separated for GC cleanup in finally block."""
         args = self.args
         model = self.model
+        if getattr(model, "_unsloth_unread_modules", ()):
+            from .loader import read_trained_weights
+            read_trained_weights(model)
         is_vlm = self._is_vlm
         distributed_world_size = self.distributed_world_size
         is_main_process = self.is_main_process
@@ -6630,7 +6634,7 @@ class MLXTrainer:
         _report_grad_norm = bool(getattr(args, "report_grad_norm", False))
         _compute_report_norm = _report_grad_norm and max_grad_norm <= 0
         state = [
-            model.state, optimizer.state, mx.random.state,
+            live_state(model), optimizer.state, mx.random.state,
             *_extra_compile_state,
         ]
         _layer_prefix = _layer_path_prefix(model)
@@ -7079,7 +7083,7 @@ class MLXTrainer:
             _uncompiled_step_fn = step_fn
             if _ddp_compile_local_grad:
                 _compile_state = [
-                    model.state, mx.random.state, *_extra_compile_state,
+                    live_state(model), mx.random.state, *_extra_compile_state,
                 ]
                 _main_print(
                     "Unsloth: mx.compile enabled for MLX DDP local "
@@ -8423,7 +8427,7 @@ class MLXTrainer:
                 if _eager_refetchable(batches):
                     batch_data = batches[scheduled_index]
                 state = [
-                    model.state, optimizer.state, mx.random.state,
+                    live_state(model), optimizer.state, mx.random.state,
                     *_extra_compile_state,
                 ]
                 local_error = None
@@ -8664,7 +8668,7 @@ class MLXTrainer:
                 _compile_scope = "fallback_eager"
                 _compile_fallback_reason = "grpo_vision_family_drift"
                 state = [
-                    model.state, optimizer.state, mx.random.state,
+                    live_state(model), optimizer.state, mx.random.state,
                     *_extra_compile_state,
                 ]
 
@@ -8773,7 +8777,7 @@ class MLXTrainer:
                     _compile_fallback_reason = "stream_signature_cap"
                     _stream_policy.armed = False
                     state = [
-                        model.state, optimizer.state, mx.random.state,
+                        live_state(model), optimizer.state, mx.random.state,
                         *_extra_compile_state,
                     ]
 
@@ -8874,7 +8878,7 @@ class MLXTrainer:
                         _restore_mlx_rng_key(rng_state_before)
                         _restore_compile_state(compile_state_before)
                         state = [
-                            model.state, optimizer.state, mx.random.state,
+                            live_state(model), optimizer.state, mx.random.state,
                             *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(

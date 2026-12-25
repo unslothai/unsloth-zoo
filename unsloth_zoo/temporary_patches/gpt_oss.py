@@ -44,7 +44,7 @@ from .common import (
 )
 from importlib.metadata import version as importlib_version
 from unsloth_zoo.decode_graph_state import in_graph_generate as _in_graph_generate
-from unsloth_zoo.utils import Version, _class_source
+from unsloth_zoo.utils import Version
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param
 try:
@@ -1303,62 +1303,6 @@ pass
 TEMPORARY_PATCHES.append(patch_gpt_oss)
 
 
-class ParameterModule(nn.Linear):
-    """Wraps 3D grouped_mm weights as 2D (Out, In) nn.Linear for PEFT; get_param() gives 3D."""
-
-    def __init__(
-        self, in_features, out_features, shape_3d, permute_to_2d, permute_to_3d
-    ):
-        super().__init__(in_features, out_features, bias=False)
-        self.shape_3d = shape_3d
-        self.permute_to_2d = permute_to_2d
-        self.permute_to_3d = permute_to_3d
-        # Caller must overwrite the randomly initialized weight.
-
-    def extra_repr(self):
-        return f"in_features={self.in_features}, out_features={self.out_features}, shape_3d={self.shape_3d}"
-
-    def get_param(self):
-        """Restore the 3D weight for Unsloth computation."""
-        # 2D (Out, In) -> view to (E, 2I, H) [shape_3d permuted by permute_to_2d] -> permute -> 3D
-        unflattened_shape = [self.shape_3d[i] for i in self.permute_to_2d]
-        return self.weight.view(*unflattened_shape).permute(*self.permute_to_3d).contiguous()
-
-    def set_weight_from_3d(self, weight_3d):
-        """Set the 2D weight from a 3D tensor."""
-        weight_2d = weight_3d.permute(*self.permute_to_2d).reshape(self.out_features, self.in_features)
-        self.weight.data.copy_(weight_2d)
-
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        # Checkpoint 'gate_up_proj' is 3D; load into 'gate_up_proj.weight' (2D)
-        key = prefix[:-1]
-
-        if key in state_dict:
-            val = state_dict[key]
-            val_2d = val.permute(*self.permute_to_2d).reshape(self.out_features, self.in_features)
-            state_dict[prefix + "weight"] = val_2d
-            del state_dict[key]
-
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
-
-
 def patch_gpt_oss_compiler_exports():
     model_name = os.environ.get("UNSLOTH_MODEL_NAME", "").replace("-", "_")
     if "gpt_oss" not in model_name:
@@ -1371,7 +1315,6 @@ def patch_gpt_oss_compiler_exports():
 
     # Export helpers so compiler-generated GPT-OSS modules can resolve symbols.
     m = transformers.models.gpt_oss.modeling_gpt_oss
-    m.ParameterModule = ParameterModule
     m.swiglu_torch_forward = swiglu_torch_forward
     m.dtype_from_config = dtype_from_config
     m.transformers_version = transformers_version
@@ -1380,107 +1323,6 @@ def patch_gpt_oss_compiler_exports():
     m._checkpoint_routing = _checkpoint_routing
     m._bnb4bit_training_out = _bnb4bit_training_out
 TEMPORARY_PATCHES.append(patch_gpt_oss_compiler_exports)
-
-
-class GptOssExperts(nn.Module):
-    """Mirrors transformers GptOssExperts with 3D stacked params for grouped_mm and split LoRA: gate_up_proj
-    (num_experts, hidden_size, 2 * expert_dim), gate_up_proj_bias (num_experts, 2 * expert_dim), down_proj
-    (num_experts, expert_dim, hidden_size), down_proj_bias (num_experts, hidden_size)."""
-
-    def __init__(self, config):
-        super().__init__()
-
-        self.num_experts = config.num_local_experts
-        self.hidden_size = config.hidden_size
-        self.expert_dim = config.intermediate_size
-        self.intermediate_size = config.intermediate_size  # Alias for compatibility
-        self.alpha = 1.702
-        self.limit = getattr(config, "swiglu_limit", 7.0)
-        self.dtype = dtype_from_config(config)
-
-        # gate_up_proj: 3D (E, H, 2I) -> 2D (E*2I, H); permute (0,2,1), reverse (0,2,1)
-        self.gate_up_proj = ParameterModule(
-            in_features=self.hidden_size,
-            out_features=self.num_experts * 2 * self.expert_dim,
-            shape_3d=(self.num_experts, self.hidden_size, 2 * self.expert_dim),
-            permute_to_2d=(0, 2, 1),
-            permute_to_3d=(0, 2, 1),
-        )
-        self.gate_up_proj.set_weight_from_3d(
-            torch.zeros(
-                self.num_experts,
-                self.hidden_size,
-                2 * self.expert_dim,
-                dtype=self.dtype,
-            )
-        )
-
-        self.gate_up_proj_bias = nn.Parameter(torch.zeros(self.num_experts, 2 * self.expert_dim, dtype=self.dtype))
-
-        # down_proj: 3D (E, I, H) -> 2D (H, E*I); permute (2,0,1), reverse (1,2,0)
-        self.down_proj = ParameterModule(
-            in_features=self.num_experts * self.expert_dim,
-            out_features=self.hidden_size,
-            shape_3d=(self.num_experts, self.expert_dim, self.hidden_size),
-            permute_to_2d=(2, 0, 1),
-            permute_to_3d=(1, 2, 0),
-        )
-        self.down_proj.set_weight_from_3d(
-            torch.empty(
-                self.num_experts, self.expert_dim, self.hidden_size, dtype=self.dtype
-            )
-        )
-
-        self.down_proj_bias = nn.Parameter(torch.zeros(self.num_experts, self.hidden_size, dtype=self.dtype))
-
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        """Converts checkpoint 3D gate_up_proj and down_proj tensors to the 2D .weight format that ParameterModule (an nn.Linear subclass) expects."""
-        gate_up_key = prefix + "gate_up_proj"
-        gate_up_weight_key = prefix + "gate_up_proj.weight"
-        if gate_up_key in state_dict and gate_up_weight_key not in state_dict:
-            val_3d = state_dict.pop(gate_up_key)
-            # 3D (E, H, 2I) -> permute (0,2,1) -> (E, 2I, H) -> reshape (E*2I, H)
-            val_2d = val_3d.permute(0, 2, 1).reshape(self.num_experts * 2 * self.expert_dim, self.hidden_size)
-            state_dict[gate_up_weight_key] = val_2d
-
-        down_key = prefix + "down_proj"
-        down_weight_key = prefix + "down_proj.weight"
-        if down_key in state_dict and down_weight_key not in state_dict:
-            val_3d = state_dict.pop(down_key)
-            # 3D (E, I, H) -> permute (2,0,1) -> (H, E, I) -> reshape (H, E*I)
-            val_2d = val_3d.permute(2, 0, 1).reshape(self.hidden_size, self.num_experts * self.expert_dim)
-            state_dict[down_weight_key] = val_2d
-
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
-
-    def forward(
-        self, hidden_states: torch.Tensor, router_indices=None, routing_weights=None
-    ) -> torch.Tensor:
-        """Forward using grouped_mm or loop fallback with LoRA support."""
-        router_indices, routing_weights = _checkpoint_routing(self, router_indices, routing_weights)
-        if _check_torch_grouped_mm_supported():
-            return forward_native_grouped_mm(self, hidden_states, router_indices, routing_weights)
-        return torch_native_forward(self, hidden_states, router_indices, routing_weights)
-
-
-pass
 
 
 class _RouterLinearParams(nn.Module):
@@ -2202,28 +2044,16 @@ def moe_forward_inference(self, hidden_states):
     num_experts = routing_weights.shape[1]
     X_rep = hidden_states.unsqueeze(0).expand(num_experts, -1, -1)
 
-    if hasattr(moe, "gate_up_projs"):
-        gate_up_list = [up_l(X_rep[e]) for e, up_l in enumerate(moe.gate_up_projs)]
-        gate_up = torch.stack(gate_up_list, dim=0)
-        dtype = torch.float32 if hidden_states.dtype != torch.bfloat16 else hidden_states.dtype
-        fused = swiglu_torch_forward(gate_up, moe.alpha, moe.limit, dtype=dtype)
+    gate_up_list = [up_l(X_rep[e]) for e, up_l in enumerate(moe.gate_up_projs)]
+    gate_up = torch.stack(gate_up_list, dim=0)
+    dtype = torch.float32 if hidden_states.dtype != torch.bfloat16 else hidden_states.dtype
+    fused = swiglu_torch_forward(gate_up, moe.alpha, moe.limit, dtype=dtype)
 
-        fused = fused.to(dtype)
-        device_type = fused.device.type if isinstance(fused.device.type, str) and fused.device.type != "mps" else "cpu"
-        with torch.autocast(device_type=device_type, enabled=False):
-            out_list = [down_l(fused[e].to(dtype)) for e, down_l in enumerate(moe.down_projs)]
-        outs = torch.stack(out_list, dim=0)
-    else:
-        # 3D parameter style: gate_up_proj (E, H, 2I); bmm (E, N, H) @ (E, H, 2I) -> (E, N, 2I)
-        gate_up = torch.bmm(X_rep, moe.gate_up_proj) + moe.gate_up_proj_bias[..., None, :]
-        dtype = torch.float32 if hidden_states.dtype != torch.bfloat16 else hidden_states.dtype
-        fused = swiglu_torch_forward(gate_up, moe.alpha, moe.limit, dtype=dtype)
-
-        fused = fused.to(dtype)
-        device_type = fused.device.type if isinstance(fused.device.type, str) and fused.device.type != "mps" else "cpu"
-        with torch.autocast(device_type=device_type, enabled=False):
-            # down_proj (E, I, H); bmm (E, N, I) @ (E, I, H) -> (E, N, H)
-            outs = torch.bmm(fused.to(dtype), moe.down_proj) + moe.down_proj_bias[..., None, :]
+    fused = fused.to(dtype)
+    device_type = fused.device.type if isinstance(fused.device.type, str) and fused.device.type != "mps" else "cpu"
+    with torch.autocast(device_type=device_type, enabled=False):
+        out_list = [down_l(fused[e].to(dtype)) for e, down_l in enumerate(moe.down_projs)]
+    outs = torch.stack(out_list, dim=0)
 
     rw = routing_weights.to(dtype).transpose(0, 1).unsqueeze(-1)
     mixed = (outs * rw).sum(dim=0)
@@ -2557,7 +2387,7 @@ def _byte_packed_not_mxfp4(param):
 
 
 def moe_forward_inference_bf16(self, hidden_states):
-    """Wrapper that extracts weights from ParameterModule before calling the compiled kernel."""
+    """Reads the expert weights, then calls the compiled kernel."""
     out = _mxfp4_ogs_decode(self, hidden_states)
     if out is not None:
         return out
@@ -2573,7 +2403,6 @@ def moe_forward_inference_bf16(self, hidden_states):
     router_scores, router_indices = moe_router_forward(self.router, hidden_states)
     routing_weights = router_scores
 
-    # Extract weights (ParameterModule wrapping nn.Linear vs direct 3D tensor) before compiled region
     gate_up_proj = moe.gate_up_proj
     if hasattr(gate_up_proj, "get_param"):
         gate_up_proj = gate_up_proj.get_param()
@@ -2644,28 +2473,6 @@ def moe_forward_inference_bf16(self, hidden_states):
 
 
 
-class GptOssMLP(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.router = GptOssTopKRouter(config)
-        self.experts = GptOssExperts(config)
-
-    def forward(self, hidden_states):
-        bsz, qlen, hd = hidden_states.shape
-        if qlen == 1 and not self.training:
-            return moe_forward_inference(self, hidden_states), None
-        router_out = self.router(hidden_states)
-        if isinstance(router_out, tuple) and len(router_out) == 3:
-            _, router_scores, router_indices = router_out
-        else:
-            router_scores, router_indices = router_out
-        routed_out = self.experts(hidden_states, router_indices=router_indices, routing_weights=router_scores)
-        return routed_out, router_scores
-
-
-pass
-
-
 # ============================================================================
 # GPT OSS MoE LoRA Support using grouped GEMM kernels
 # ============================================================================
@@ -2673,7 +2480,6 @@ pass
 from .moe_utils import (
     _check_grouped_gemm_available,
     _TORCH_GROUPED_MM_AVAILABLE,
-    _check_torch_grouped_mm_supported,
     native_moe_grouped_mm,
     _get_moe_lora_weights,
     _apply_lora_grouped_mm,
@@ -3627,44 +3433,6 @@ def patch_GptOssAttention():
 
     pass
 
-    def eager_attention_forward(
-        module: nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: Optional[torch.Tensor],
-        scaling: float,
-        dropout: float = 0.0,
-        **kwargs,
-    ):
-        key_states = repeat_kv(key, module.num_key_value_groups)
-        value_states = repeat_kv(value, module.num_key_value_groups)
-        key_states, value_states, attention_mask = _align_kv_to_mask(
-            key_states, value_states, attention_mask
-        )
-        attn_weights = matmul(query, key_states.transpose(2, 3))
-        attn_weights *= scaling
-        if attention_mask is not None:
-            causal_mask = attention_mask[:, :, :, : key_states.shape[-2]]
-            attn_weights += causal_mask
-
-        sinks = module.sinks.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)
-        combined_logits = torch.cat([attn_weights, sinks], dim=-1)
-
-        # This was not in the original implementation and slightly affect results; it prevents overflow in BF16/FP16
-        # when training with bsz>1 we clamp max values.
-        # combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
-        combined_logits[:] = F_softmax(combined_logits, dim=-1, dtype=torch.float32)
-        probs = combined_logits
-        scores = probs[..., :-1]  # we drop the sink here
-        attn_weights = F_dropout(scores, p=dropout, training=module.training, inplace=True)
-        attn_weights = attn_weights.to(value_states.dtype)
-        attn_output = matmul(attn_weights, value_states, out = query)
-        attn_output = attn_output.transpose(1, 2).contiguous()
-        return attn_output, None
-
-    pass
-
     def autograd_eager_attention_forward(
         module: nn.Module,
         query: torch.Tensor,
@@ -3694,11 +3462,7 @@ def patch_GptOssAttention():
     pass
 
     apply_rotary_pos_emb = torch_compile(apply_rotary_pos_emb)
-    if False:  # Version(torch.__version__) >= Version("2.10.0"):
-        eager_attention_forward = torch_compile(eager_attention_forward, dynamic=None, fullgraph=True)
-    else:
-        # Too many recompilation failures on 2.8.0, 2.9.0
-        eager_attention_forward = inplace_eager_attention_forward
+    eager_attention_forward = inplace_eager_attention_forward
 
     def forward_function(
         self,
@@ -4615,236 +4379,6 @@ def encode_conversations_with_harmony(
     harmony_decoded_text = harmony_encoding.decode(harmony_input_ids)
     return harmony_decoded_text, harmony_input_ids
 pass
-
-
-# Fix for transformers PR 40474: AutoConfig error 'GptOssConfig' object has no attribute 'max_position_embeddings' made model loading fail.
-try:
-    from transformers.configuration_utils import layer_type_validation
-
-    try:
-        from transformers.configuration_utils import PreTrainedConfig
-
-        PretrainedConfig = PreTrainedConfig
-    except:
-        from transformers.configuration_utils import PretrainedConfig
-
-    from transformers.modeling_rope_utils import rope_config_validation
-
-    class Old_GptOssConfig(PretrainedConfig):
-        r"""
-        This will yield a configuration to that of the BERT
-        [google-bert/bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) architecture.
-
-        """
-
-        model_type = "gpt_oss"
-        base_model_pp_plan = {
-            "embed_tokens": (["input_ids"], ["inputs_embeds"]),
-            "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
-            "norm": (["hidden_states"], ["hidden_states"]),
-        }
-        base_model_tp_plan = {
-            "layers.*.self_attn.q_proj": "colwise",
-            "layers.*.self_attn.k_proj": "colwise",
-            "layers.*.self_attn.v_proj": "colwise",
-            "layers.*.self_attn.o_proj": "rowwise",
-            "layers.*.self_attn.sinks": "local_rowwise",
-            "layers.*.mlp.experts": "gather",
-            "layers.*.mlp.router": "ep_router",
-            "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-            "layers.*.mlp.experts.gate_up_proj_bias": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj_bias": "grouped_gemm",
-        }
-
-        def __init__(
-            self,
-            num_hidden_layers: int = 36,
-            num_local_experts: int = 128,
-            vocab_size: int = 201088,
-            hidden_size: int = 2880,
-            intermediate_size: int = 2880,
-            head_dim: int = 64,
-            num_attention_heads: int = 64,
-            num_key_value_heads: int = 8,
-            sliding_window: int = 128,
-            rope_theta: float = 150000.0,
-            tie_word_embeddings=False,
-            hidden_act: str = "silu",
-            initializer_range: float = 0.02,
-            max_position_embeddings=131072,
-            rms_norm_eps: float = 1e-5,
-            rope_scaling={"rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0, "truncate": False},
-            attention_dropout: float = 0.0,
-            num_experts_per_tok=4,
-            router_aux_loss_coef: float = 0.9,
-            output_router_logits=False,
-            use_cache=True,
-            layer_types=None,
-            **kwargs,
-        ):
-            self.vocab_size = vocab_size
-            self.hidden_size = hidden_size
-            self.intermediate_size = intermediate_size
-            self.num_hidden_layers = num_hidden_layers
-            self.num_attention_heads = num_attention_heads
-            self.num_local_experts = num_local_experts
-            self.sliding_window = sliding_window
-            self.num_experts_per_tok = num_experts_per_tok
-            # for backward compatibility
-            if num_key_value_heads is None:
-                num_key_value_heads = num_attention_heads
-
-            self.num_key_value_heads = num_key_value_heads
-            self.hidden_act = hidden_act
-            self.initializer_range = initializer_range
-            self.rms_norm_eps = rms_norm_eps
-            self.rope_theta = rope_theta
-            self.rope_scaling = rope_scaling
-            self.attention_dropout = attention_dropout
-            self.head_dim = head_dim if head_dim is not None else self.hidden_size // self.num_attention_heads
-            self.layer_types = layer_types
-            if self.layer_types is None:
-                self.layer_types = ["sliding_attention" if bool((i + 1) % 2) else "full_attention" for i in range(self.num_hidden_layers)]
-            layer_type_validation(self.layer_types)
-
-            # Validates rotary position embedding parameters; for BC, copies a 'type' field in rope_scaling to 'rope_type'.
-            if self.rope_scaling is not None and "type" in self.rope_scaling:
-                self.rope_scaling["rope_type"] = self.rope_scaling["type"]
-            rope_config_validation(self)
-
-            self.attention_bias = True
-            self.max_position_embeddings = max_position_embeddings
-            self.router_aux_loss_coef = router_aux_loss_coef
-            self.output_router_logits = output_router_logits
-            self.use_cache = use_cache
-            super().__init__(
-                tie_word_embeddings=tie_word_embeddings,
-                **kwargs,
-            )
-
-    class GptOssConfig(PretrainedConfig):
-        r"""
-        This will yield a configuration to that of the BERT
-        [google-bert/bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) architecture.
-
-        """
-
-        model_type = "gpt_oss"
-        base_model_pp_plan = {
-            "embed_tokens": (["input_ids"], ["inputs_embeds"]),
-            "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
-            "norm": (["hidden_states"], ["hidden_states"]),
-        }
-        base_model_tp_plan = {
-            "layers.*.self_attn.q_proj": "colwise",
-            "layers.*.self_attn.k_proj": "colwise",
-            "layers.*.self_attn.v_proj": "colwise",
-            "layers.*.self_attn.o_proj": "rowwise",
-            "layers.*.self_attn.sinks": "local_rowwise",
-            "layers.*.mlp.experts": "gather",
-            "layers.*.mlp.router": "ep_router",
-            "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-            "layers.*.mlp.experts.gate_up_proj_bias": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj_bias": "grouped_gemm",
-        }
-
-        def __init__(
-            self,
-            num_hidden_layers: int = 36,
-            num_local_experts: int = 128,
-            vocab_size: int = 201088,
-            hidden_size: int = 2880,
-            intermediate_size: int = 2880,
-            head_dim: int = 64,
-            num_attention_heads: int = 64,
-            num_key_value_heads: int = 8,
-            sliding_window: int = 128,
-            rope_theta: float = 150000.0,
-            tie_word_embeddings=False,
-            hidden_act: str = "silu",
-            initializer_range: float = 0.02,
-            max_position_embeddings=131072,
-            rms_norm_eps: float = 1e-5,
-            rope_scaling={"rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0, "truncate": False},
-            attention_dropout: float = 0.0,
-            num_experts_per_tok=4,
-            router_aux_loss_coef: float = 0.9,
-            output_router_logits=False,
-            use_cache=True,
-            layer_types=None,
-            **kwargs,
-        ):
-            self.vocab_size = vocab_size
-            self.hidden_size = hidden_size
-            self.intermediate_size = intermediate_size
-            self.num_hidden_layers = num_hidden_layers
-            self.num_attention_heads = num_attention_heads
-            self.num_local_experts = num_local_experts
-            self.sliding_window = sliding_window
-            self.num_experts_per_tok = num_experts_per_tok
-            # for backward compatibility
-            if num_key_value_heads is None:
-                num_key_value_heads = num_attention_heads
-
-            self.num_key_value_heads = num_key_value_heads
-            self.hidden_act = hidden_act
-            self.initializer_range = initializer_range
-            self.rms_norm_eps = rms_norm_eps
-            self.rope_theta = rope_theta
-            self.rope_scaling = rope_scaling
-            self.attention_dropout = attention_dropout
-            self.head_dim = head_dim if head_dim is not None else self.hidden_size // self.num_attention_heads
-            self.layer_types = layer_types
-            if self.layer_types is None:
-                self.layer_types = [
-                    "sliding_attention" if bool((i + 1) % 2) else "full_attention" for i in range(self.num_hidden_layers)
-                ]
-            layer_type_validation(self.layer_types)
-            self.attention_bias = True
-            self.max_position_embeddings = max_position_embeddings
-            self.router_aux_loss_coef = router_aux_loss_coef
-            self.output_router_logits = output_router_logits
-            self.use_cache = use_cache
-
-            # Validates rotary position embedding parameters; for BC, copies a 'type' field in rope_scaling to 'rope_type'.
-            if self.rope_scaling is not None and "type" in self.rope_scaling:
-                self.rope_scaling["rope_type"] = self.rope_scaling["type"]
-            rope_config_validation(self)
-
-            self.attention_bias = True
-            self.max_position_embeddings = max_position_embeddings
-            self.router_aux_loss_coef = router_aux_loss_coef
-            self.output_router_logits = output_router_logits
-            self.use_cache = use_cache
-            super().__init__(
-                tie_word_embeddings=tie_word_embeddings,
-                **kwargs,
-            )
-
-    def patch_gpt_oss_config():
-        try:
-            import transformers.models.gpt_oss.configuration_gpt_oss
-
-            transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig
-        except Exception as e:
-            return raise_error("transformers.models.gpt_oss.configuration_gpt_oss", e)
-
-        try:
-            current_class = dedent(_class_source(transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig))
-            new_class = dedent(_class_source(Old_GptOssConfig))
-            new_class = new_class.replace("Old_GptOssConfig", "GptOssConfig")
-            if new_class == current_class:
-                logger.info("Unsloth: Updating GPT OSS Config to fix missing `max_position_embeddings`")
-                patch_function(transformers.models.gpt_oss.configuration_gpt_oss, "GptOssConfig", GptOssConfig)
-        except Exception as e:
-            return raise_error("transformers.models.gpt_oss.configuration_gpt_oss", e)
-
-    pass
-    TEMPORARY_PATCHES.append(patch_gpt_oss_config)
-except Exception as e:
-    raise_error("transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig", e)
 
 
 def patch_gpt_oss_init_weights_modulelist_fix():

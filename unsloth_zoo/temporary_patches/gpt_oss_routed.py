@@ -521,8 +521,8 @@ def routed_experts_forward(experts, hidden_states, router_indices, routing_weigh
 
 
 def _expert_weight_3d(p):
-    """[E, K, N] view of a gpt-oss expert weight: a 3D Parameter, or zoo's ParameterModule
-    (2D storage for PEFT) viewed without the copy get_param() makes."""
+    """[E, K, N] view of a gpt-oss expert weight: a 3D Parameter, or 2D storage with a
+    recorded shape_3d viewed without the copy get_param() makes."""
     if hasattr(p, "get_param") and hasattr(p, "shape_3d"):
         unflat = [p.shape_3d[i] for i in p.permute_to_2d]
         return p.weight.view(*unflat).permute(*p.permute_to_3d)
