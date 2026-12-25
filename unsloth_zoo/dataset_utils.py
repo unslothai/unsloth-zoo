@@ -4234,10 +4234,10 @@ class _SameRowsWhenPacked(Dataset):
         from datasets.fingerprint import Hasher
         dataset = _copy.copy(self)
         dataset.__class__ = Dataset
-        # datasets reuses cached rows whatever worker count made them (an older Unsloth's too), hence the new fingerprint.
+        # datasets reuses cached rows whatever worker count made them, so the fingerprint must change.
         dataset._fingerprint = Hasher.hash((self._fingerprint, "packed alike for any num_proc"))
         kwargs["batch_size"] = batch_size
-        # Packing fills within batches: for 1, 2, 4 or 8 workers the shared part (whole 8-batch units) splits on the boundaries one process uses.
+        # Packing fills within batches; whole 8-batch units let 1, 2, 4 or 8 workers split shared on the same batch edges.
         shared = _PACK_MAX_WORKERS * (batch_size or 0)
         shared = len(dataset) // shared * shared if shared > 0 else 0
         if not dataset.cache_files or shared < _PACK_MIN_ROWS_FOR_WORKERS:
