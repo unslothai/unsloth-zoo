@@ -349,9 +349,9 @@ def test_def_prefix_checker_matches_regex_on_modeling_files():
     assert checked > 1000
 
 
-def test_gpt_oss_config_classes():
+def test_gpt_oss_config_class():
     pytest.importorskip("transformers.models.gpt_oss.configuration_gpt_oss")
     from transformers.models.gpt_oss import configuration_gpt_oss
 
-    classes = [configuration_gpt_oss.GptOssConfig]
-    assert [_class_source(c) for c in classes] == [inspect.getsource(c) for c in classes]
+    config = configuration_gpt_oss.GptOssConfig
+    assert _class_source(config) == inspect.getsource(config)

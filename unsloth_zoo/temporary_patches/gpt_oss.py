@@ -2387,7 +2387,7 @@ def _byte_packed_not_mxfp4(param):
 
 
 def moe_forward_inference_bf16(self, hidden_states):
-    """Wrapper that extracts weights from ParameterModule before calling the compiled kernel."""
+    """Reads the expert weights, then calls the compiled kernel."""
     out = _mxfp4_ogs_decode(self, hidden_states)
     if out is not None:
         return out
@@ -2403,7 +2403,6 @@ def moe_forward_inference_bf16(self, hidden_states):
     router_scores, router_indices = moe_router_forward(self.router, hidden_states)
     routing_weights = router_scores
 
-    # Extract weights (ParameterModule wrapping nn.Linear vs direct 3D tensor) before compiled region
     gate_up_proj = moe.gate_up_proj
     if hasattr(gate_up_proj, "get_param"):
         gate_up_proj = gate_up_proj.get_param()
