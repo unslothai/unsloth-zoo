@@ -409,9 +409,9 @@ def test_accounting_reports_a_prefix_one_component_short(monkeypatch):
 
 
 def _tiny_vlm_in_hub_layout(family, base_dir):
-    """Tiny Gemma 3 / LLaVA saved like their Hub checkpoints (unsloth/gemma-3-4b-it, llava-hf/llava-1.5-7b-hf): the
-    vision tower under `vision_tower.vision_model.`, which Transformers 5.6+ loads as `model.vision_tower.`. Only 5.6+
-    `save_pretrained` writes the flat `vision_tower.`; older releases already write this layout."""
+    """Tiny Gemma 3 / LLaVA / LFM2-VL saved like their Hub checkpoints (unsloth/gemma-3-4b-it, llava-hf/llava-1.5-7b-hf,
+    LiquidAI/LFM2.5-VL-1.6B): the vision tower under `[model.]vision_tower.vision_model.`, which Transformers 5.6+ loads
+    as `model.vision_tower.`. Only 5.6+ `save_pretrained` writes the flat layout; older releases already write this one."""
     import transformers as T
     from safetensors.torch import load_file, save_file
 
@@ -419,10 +419,24 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
                 num_key_value_heads = 2, vocab_size = 64, max_position_embeddings = 64, head_dim = 8)
     vision = dict(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
                   image_size = 16, patch_size = 8, num_channels = 3)
+    flat = "vision_tower."
     if family == "gemma3":
         config = T.Gemma3Config(text_config = text, vision_config = vision)
-    else:
+    elif family == "llava":
         config = T.LlavaConfig(text_config = T.LlamaConfig(**text), vision_config = T.CLIPVisionConfig(**vision))
+    else:
+        # The composite keeps its own `model.` prefix on disk, with no top-level rename to hang a nested one on.
+        flat = "model.vision_tower."
+        config = T.AutoConfig.for_model("lfm2_vl")
+        for key, value in dict(hidden_size = 32, intermediate_size = 64, block_ff_dim = 64, num_hidden_layers = 2,
+                               num_attention_heads = 4, num_key_value_heads = 2, vocab_size = 64,
+                               layer_types = ["conv", "full_attention"], full_attn_idxs = [1]).items():
+            setattr(config.text_config, key, value)
+        for key, value in dict(hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2,
+                               num_attention_heads = 4).items():
+            setattr(config.vision_config, key, value)
+        config.projector_hidden_size, config.image_token_id = 32, 60
+    hub = flat + "vision_model."
     torch.manual_seed(H.SEED)
     model = T.AutoModelForImageTextToText.from_config(config).to(torch.float32)
     model.save_pretrained(base_dir, safe_serialization = True)
@@ -430,8 +444,7 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
         if not name.endswith(".safetensors"): continue
         path = os.path.join(base_dir, name)
         save_file({
-            ("vision_tower.vision_model." + key[len("vision_tower."):]
-             if key.startswith("vision_tower.") and not key.startswith("vision_tower.vision_model.") else key)
+            (hub + key[len(flat):] if key.startswith(flat) and not key.startswith(hub) else key)
             : tensor for key, tensor in load_file(path).items()
         }, path, metadata = {"format": "pt"})
     # Transformers loads it back to the same weights, so this is a layout it accepts.
@@ -441,7 +454,7 @@ def _tiny_vlm_in_hub_layout(family, base_dir):
     return model
 
 
-@pytest.mark.parametrize("family", ["gemma3", "llava"])
+@pytest.mark.parametrize("family", ["gemma3", "llava", "lfm2_vl"])
 def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family):
     """`vision_model.` is renamed on the Siglip / CLIP sub-model, not the composite class: the export kept the base
     vision tower and printed that the merge was complete."""
@@ -450,6 +463,9 @@ def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family)
     import transformers as T
     from peft import LoraConfig, get_peft_model
 
+    # Transformers 4 saves model_type `lfm2-vl`, which its own AutoConfig cannot load back.
+    if family == "lfm2_vl" and int(T.__version__.split(".")[0]) < 5:
+        pytest.skip("Transformers 4 cannot reload a saved lfm2_vl checkpoint")
     H.set_offline_cpu_env()
     base_dir, out_dir = os.path.join(str(tmp_path), "base"), os.path.join(str(tmp_path), "merged")
     model = _tiny_vlm_in_hub_layout(family, base_dir)
@@ -457,7 +473,7 @@ def test_vision_tower_lora_merges_from_a_hub_layout_checkpoint(tmp_path, family)
     peft_model = get_peft_model(model, LoraConfig(
         r = 8, lora_alpha = 16, lora_dropout = 0.0, bias = "none",
         target_modules = ["q_proj", "k_proj", "v_proj", "o_proj", "out_proj", "fc1", "fc2",
-                          "gate_proj", "up_proj", "down_proj"],
+                          "gate_proj", "up_proj", "down_proj", "w1", "w2", "w3"],
     ))
     H.seed_lora(peft_model)
     adapted = H.extract_adapted(peft_model)
