@@ -74,7 +74,8 @@ class _Swap:
 
 def test_resident_bytes_counts_only_pages_in_ram():
     n = 64 << 20
-    # Straight from the OS: torch.empty writes every page while an earlier test's deterministic mode is on.
+    # Straight from the OS: torch.empty can reuse written heap pages (CPU training turns glibc's mmap off), and it
+    # writes every page in deterministic mode.
     buf = torch.frombuffer(mmap.mmap(-1, n), dtype = torch.uint8)
     buf[:n // 2].fill_(1)
     held = _mod._resident_bytes(buf, n)
