@@ -521,3 +521,142 @@ def test_fused_gate_up_still_plans_the_down_stack(monkeypatch):
     # down only (gate_up fused), forward + backward, routed experts only
     assert stats["experts_dequantized"] == 2 * T * TOP_K and stats["experts_total"] == 2 * E
     monkeypatch.setattr(mu, "_nf4_fused_base_mm", real)
+
+
+def _oom_above(monkeypatch, limit, seen, backward_only = True):
+    """Dequantizing more than `limit` experts at once raises OOM (in backward only, by default) and `seen` records
+    how many each read decoded: the Colab L4 Mini run at 2048 tokens fit its 55-expert chunks in the forward, then
+    ran out of memory gathering the same chunk in the checkpoint recompute."""
+    real = mu._dequantize_bnb4bit_experts_once
+
+    def fake(param, experts, target_dtype = None):
+        n = len(range(*experts.indices(E))) if isinstance(experts, slice) else int(experts.numel())
+        backward = torch._C._current_graph_task_id() != -1
+        if n > limit and (backward or not backward_only):
+            raise torch.OutOfMemoryError("simulated: not enough free memory for this chunk")
+        seen.append((backward, n))
+        return real(param, experts, target_dtype)
+
+    monkeypatch.setattr(mu, "_dequantize_bnb4bit_experts_once", fake)
+    monkeypatch.setattr(mu, "_SELECTIVE_CHUNK_FIT", {}, raising = False)
+
+
+def test_recompute_chunk_that_runs_out_of_memory_is_halved(monkeypatch):
+    """Checkpointed experts with every expert routed and the stack capped to 5-expert chunks: the forward fits, the
+    recompute and dX cannot hold more than 2 experts. The chunks halve (5 -> 3 -> 2) instead of failing, the result
+    is the unchunked one bit for bit, and later calls on the device start at the size that fit."""
+    from torch.utils.checkpoint import checkpoint
+
+    monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising = False)
+    experts = _Experts(True)
+    hidden, top_k_index, top_k_weights, lora = _routed_all(64, monkeypatch)
+    base_out, base_grads = _run(experts, hidden, top_k_index, top_k_weights, lora, monkeypatch)
+
+    monkeypatch.setenv("UNSLOTH_MOE_DEQUANT_MAX_MB", str(5 * 2 * I * H * 2 / 2**20))
+    seen = []
+    _oom_above(monkeypatch, 2, seen)
+    real_forward = mu.forward_native_grouped_mm
+    monkeypatch.setattr(mu, "forward_native_grouped_mm", lambda self, h, idx, w: checkpoint(
+        real_forward, self, h, idx, w, use_reentrant = False,
+    ))
+    out, grads = _run(experts, hidden, top_k_index, top_k_weights, lora, monkeypatch)
+    assert torch.equal(out, base_out)
+    for got, want in zip(grads, base_grads):
+        assert torch.equal(got, want)
+    assert max(n for backward, n in seen if not backward) == 5
+    assert max(n for backward, n in seen if backward) == 2
+    assert mu.SELECTIVE_DEQUANT_STATS["oom_splits"] >= 1
+    fit = mu._SELECTIVE_CHUNK_FIT[(hidden.device.type, hidden.device.index)]
+    assert fit[0] == 2
+
+    # The next call starts at 2 experts per chunk with no new OOM, until the retry count runs out. Its pieces come
+    # from the plan's host offsets (no device read back), split once per plan.
+    seen.clear()
+    splits = mu.SELECTIVE_DEQUANT_STATS["oom_splits"]
+    calls = []
+    real_split = mu._split_selective_chunk
+    monkeypatch.setattr(mu, "_split_selective_chunk", lambda c, size, ends = None: (
+        calls.append(ends is not None), real_split(c, size, ends))[1])
+    _run(experts, hidden, top_k_index, top_k_weights, lora, monkeypatch)
+    monkeypatch.setattr(mu, "_split_selective_chunk", real_split)
+    assert max(n for _, n in seen) == 2
+    assert mu.SELECTIVE_DEQUANT_STATS["oom_splits"] == splits
+    assert calls and all(calls)
+    fit[1] = 1
+    seen.clear()
+    monkeypatch.setattr(mu, "forward_native_grouped_mm", real_forward)
+    with torch.no_grad():
+        mu.forward_native_grouped_mm(experts, hidden, top_k_index, top_k_weights)
+    assert max(n for _, n in seen) == 5
+    assert (hidden.device.type, hidden.device.index) not in mu._SELECTIVE_CHUNK_FIT
+
+
+def test_one_expert_that_does_not_fit_still_raises(monkeypatch):
+    monkeypatch.delenv("UNSLOTH_MOE_DEQUANT_MAX_MB", raising = False)
+    monkeypatch.setenv("UNSLOTH_MOE_DEQUANT_CHUNK_EXPERTS", "4")
+    experts = _Experts(False)
+    hidden, top_k_index, top_k_weights, _ = _routed_all(64, monkeypatch)
+    seen = []
+    _oom_above(monkeypatch, 0, seen, backward_only = False)
+    with pytest.raises(torch.OutOfMemoryError), torch.no_grad():
+        mu.forward_native_grouped_mm(experts, hidden, top_k_index, top_k_weights)
+    assert seen == []
+
+
+def _two_chunk_plan(rows_per_expert = 2):
+    """A selective plan over experts 0..3 in two chunks of 2, with the dense weights a provider slices from."""
+    torch.manual_seed(11)
+    weights = torch.randn(4, H, I, dtype = torch.bfloat16, device = DEVICE)
+    inputs = torch.randn(4 * rows_per_expert, H, dtype = torch.bfloat16, device = DEVICE)
+    ends = [rows_per_expert * (e + 1) for e in range(4)]
+    chunks, host = [], []
+    for lo in (0, 2):
+        row_lo = ends[lo] - rows_per_expert
+        offs = [ends[e] - row_lo for e in (lo, lo + 1)]
+        host.append(offs)
+        chunks.append((slice(lo, lo + 2), row_lo, ends[lo + 1], torch.tensor(offs, dtype = torch.int32, device = DEVICE)))
+    plan = mu._SelectiveDequantPlan(4, inputs.shape[0], chunks, host)
+    return inputs, weights, plan
+
+
+def test_cublas_alloc_failure_splits_and_other_errors_raise(monkeypatch):
+    """A cuBLAS workspace failure is an out-of-memory too and splits; any other error propagates untouched."""
+    monkeypatch.setattr(mu, "_SELECTIVE_CHUNK_FIT", {}, raising = False)
+    inputs, weights, plan = _two_chunk_plan()
+    want = mu._selective_grouped_mm(inputs, lambda ids: weights[ids], plan, False)
+
+    def provider(error):
+        def get(ids):
+            if len(range(*ids.indices(4))) > 1:
+                raise error
+            return weights[ids]
+        return get
+
+    plan.splits = None
+    got = mu._selective_grouped_mm(inputs, provider(RuntimeError("CUBLAS_STATUS_ALLOC_FAILED")), plan, False)
+    assert torch.equal(got, want)
+    mu._SELECTIVE_CHUNK_FIT.clear()
+    plan.splits = None
+    with pytest.raises(ValueError):
+        mu._selective_grouped_mm(inputs, provider(ValueError("not a memory error")), plan, False)
+    assert mu._SELECTIVE_CHUNK_FIT == {}
+
+
+def test_traced_call_keeps_the_plan_and_the_fit_table(monkeypatch):
+    """Under torch.compile the planned chunks run as planned: no host split, no write to the per-device fit."""
+    inputs, weights, plan = _two_chunk_plan()
+    key = (inputs.device.type, inputs.device.index)
+    fit = {key: [1, 5]}
+    monkeypatch.setattr(mu, "_SELECTIVE_CHUNK_FIT", fit, raising = False)
+    seen = []
+
+    def provider(ids):
+        seen.append(len(range(*ids.indices(4))))
+        return weights[ids]
+
+    with monkeypatch.context() as traced:
+        traced.setattr(mu.torch.compiler, "is_compiling", lambda: True)
+        mu._selective_grouped_mm(inputs, provider, plan, False)
+    assert seen == [2, 2]
+    assert fit == {key: [1, 5]}
+    assert plan.splits is None
