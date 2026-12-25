@@ -2413,6 +2413,55 @@ def test_text_eval_batches_score_the_remainder_rows(column):
         row_lengths(4, rows=dataset[:3])
 
 
+def test_text_pretokenized_trims_padding_before_truncation():
+    from unsloth_zoo.mlx.utils import create_batches, create_ordered_batches
+
+    # The pad ID doubles as EOS. Only the attention mask distinguishes them.
+    rows = [
+        {"input_ids": [9, 9, 1, 2, 9], "attention_mask": [0, 0, 1, 1, 1]},
+        {"input_ids": [3, 9, 9, 9, 9], "attention_mask": [1, 1, 0, 0, 0]},
+    ]
+    kwargs = dict(tokenizer=types.SimpleNamespace(pad_token_id=9), batch_size=2)
+    batch, lengths, labels = create_ordered_batches(
+        dataset=rows, dataset_order="sequential", max_seq_length=3, **kwargs,
+    )[0]
+    assert batch.tolist() == [[1, 2, 9], [3, 9, 9]]
+    assert lengths.tolist() == [[0, 3], [0, 2]]
+    assert labels is None
+    _, lengths, _ = create_batches(dataset=rows, max_seq_length=8, **kwargs)[0]
+    assert lengths.tolist() == [[0, 2], [0, 3]]
+
+
+def test_text_pretokenized_streaming_aligns_mask_columns():
+    from unsloth_zoo.mlx.utils import _MLXIterableTokenizedDatasetView
+
+    row = {
+        "input_ids": [9, 1, 2, 3, 4, 9], "attention_mask": [0, 1, 1, 1, 1, 0],
+        "labels": [-100, 11, 12, 13, 14, -100],
+        "assistant_masks": [0, 0, 1, 1, 1, 0], "completion_mask": [0, 0, 0, 1, 1, 0],
+    }
+    view = _MLXIterableTokenizedDatasetView(
+        iter([row]), types.SimpleNamespace(), max_seq_length=3, completion_only_loss=True,
+    )
+    result = next(iter(view))
+    assert result["input_ids"] == [1, 2, 3]
+    assert result["attention_mask"] == [1, 1, 1]
+    assert result["assistant_masks"] == [0, 1, 1]
+    assert result["completion_mask"] == [0, 0, 1]
+    assert result["labels"] == [-100, -100, 13]
+
+
+def test_text_pretokenized_does_not_join_disjoint_regions():
+    from unsloth_zoo.mlx.utils import create_batches
+
+    ids = [1, 2, 3, 4]
+    batch, _, _ = create_batches(
+        dataset=[{"input_ids": ids, "attention_mask": [0, 1, 0, 1]}],
+        tokenizer=types.SimpleNamespace(), batch_size=1, max_seq_length=8,
+    )[0]
+    assert batch.tolist() == [ids]
+
+
 def test_text_pretokenized_rejects_mixed_raw_rows():
     from unsloth_zoo.mlx.utils import create_batches
 

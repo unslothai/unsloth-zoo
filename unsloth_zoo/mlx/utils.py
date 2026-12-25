@@ -6341,9 +6341,8 @@ def _prepare_labeled_text_dataset(
     return formatted
 
 
-def _coerce_mlx_token_list(value, field_name, state=None):
-    """Converts a pretokenized token-id field to a list; with state, an MLX-valued field marks host_valued=False first,
-    since that conversion is MLX work the prefetch producer must reject."""
+def _materialize_mlx_token_field(value, field_name, state):
+    """Check for device work before converting a pretokenized field on the host."""
     if state is not None and _contains_mlx_values(value):
         if state.get("reject_mlx_valued"):
             raise ValueError(
@@ -6353,13 +6352,32 @@ def _coerce_mlx_token_list(value, field_name, state=None):
                 "(synchronous mode) for MLX-valued rows."
             )
         state["host_valued"] = False
-    if hasattr(value, "tolist"):
-        value = value.tolist()
+    return value.tolist() if hasattr(value, "tolist") else value
+
+
+def _coerce_mlx_token_list(value, field_name, state=None):
+    value = _materialize_mlx_token_field(value, field_name, state)
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"Unsloth MLX: pretokenized '{field_name}' must be a sequence.")
     if value and isinstance(value[0], (list, tuple)):
         raise ValueError(f"Unsloth MLX: pretokenized '{field_name}' must be one sequence.")
     return [int(token) for token in value]
+
+
+def _mlx_pretokenized_padding_slice(mask, length, state=None):
+    """Only strip padding around a single attended span. Other masks retain their previous behavior."""
+    if mask is None:
+        return None
+    mask = _materialize_mlx_token_field(mask, "attention_mask", state)
+    if not isinstance(mask, (list, tuple)) or len(mask) != length:
+        return None
+    kept = mask.count(1)
+    if not 0 < kept < length or kept + mask.count(0) != length:
+        return None
+    start = mask.index(1)
+    if 0 in mask[start:start + kept]:
+        return None
+    return slice(start, start + kept)
 
 
 def _mlx_text_pad_id(tokenizer):
@@ -6396,7 +6414,7 @@ def _tokenize_mlx_pretokenized_row(
     assistant_only_loss=False,
     state=None,
 ):
-    """Read input_ids plus optional labels/completion_mask from one text row."""
+    """Read pretokenized IDs and aligned labels, removing masked padding before truncation."""
     if not isinstance(item, Mapping) or "input_ids" not in item:
         return None
 
@@ -6451,6 +6469,13 @@ def _tokenize_mlx_pretokenized_row(
             assistant_mask=assistant_mask,
         )
 
+    # MLX text batches use lengths, not per-token attention masks. Trim before
+    # truncation and batching so pad tokens never consume context or become targets.
+    span = _mlx_pretokenized_padding_slice(item.get("attention_mask"), len(input_ids), state)
+    if span is not None:
+        input_ids = input_ids[span]
+        if labels is not None:
+            labels = labels[span]
     return input_ids, labels
 
 
@@ -6628,14 +6653,21 @@ class _MLXIterableTokenizedDatasetView:
             if labels is not None:
                 row["labels"] = list(labels)
             if isinstance(source, Mapping) and "input_ids" in source:
-                for field in ("completion_mask", "assistant_masks"):
+                start = 0
+                if row.get("attention_mask") is not None:
+                    span = _mlx_pretokenized_padding_slice(
+                        row["attention_mask"], len(source["input_ids"]),
+                    )
+                    if span is not None:
+                        start = span.start
+                for field in ("attention_mask", "completion_mask", "assistant_masks"):
                     mask = row.get(field)
                     if hasattr(mask, "tolist"):
                         mask = mask.tolist()
                     if isinstance(mask, (list, tuple)) and (
                         not mask or not isinstance(mask[0], (list, tuple))
                     ):
-                        row[field] = list(mask)[:len(input_ids)]
+                        row[field] = list(mask)[start:start + len(input_ids)]
             yield row
 
 
