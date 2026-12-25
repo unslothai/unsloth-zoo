@@ -192,10 +192,7 @@ pass
 
 
 def use_one_triton_cache_dir():
-    """Triton keeps kernels and tuning results in ~/.triton/cache, but torch points TRITON_CACHE_DIR at the temporary
-    folder when it builds its first compiled kernel: the same kernel is then built and tuned once per folder, and the
-    second one is gone after a reboot. Name Triton's own folder first. A user's folder, or a home that cannot be
-    written or is mounted noexec, changes nothing; UNSLOTH_ONE_TRITON_CACHE=0 turns it off."""
+    """Use Triton's own cache folder, not the temp folder torch would pick, since kernels there are lost on reboot."""
     if "TRITON_CACHE_DIR" in os.environ or os.environ.get("UNSLOTH_ONE_TRITON_CACHE", "1").strip() == "0":
         return False
     path = os.path.join(os.environ.get("TRITON_HOME") or os.path.expanduser("~"), ".triton", "cache")
