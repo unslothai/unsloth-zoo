@@ -132,6 +132,23 @@ def test_changed_weights_are_packed_again_and_for_inference_frees_them(monkeypat
     assert not any(m in dd._KEPT for m in model.modules())
 
 
+def test_a_new_weight_at_a_freed_address_is_packed_again(monkeypatch, float32_cpu):
+    """PEFT's merge / unmerge of a bitsandbytes layer replaces the weight; the allocator can hand out an old address."""
+    model = _model("gguf").train()
+    monkeypatch.setattr(dd, "_key", lambda module, kind: "reused address")
+    _generate(model)
+    layers = _layers(model)
+    packs = {m: dd._KEPT[m] for m in layers}
+    layer = model.model.layers[1].self_attn.q_proj
+    layer.weight_packed = torch.nn.Parameter(255 - layer.weight_packed, requires_grad = False)
+    before = dd.ENGAGED[0]
+    kept = _tokens(model, True, monkeypatch)
+    assert dd.ENGAGED[0] - before == 8 * len(layers)
+    assert [m for m in layers if dd._KEPT[m] is not packs[m]] == [layer]
+    want = _tokens(model, False, monkeypatch)
+    assert torch.equal(kept[0], want[0]) and torch.allclose(kept[1], want[1], atol = 2e-3)
+
+
 def test_training_forward_reads_the_4bit_weights(monkeypatch, float32_cpu):
     model = _model("gguf").train()
     _generate(model)

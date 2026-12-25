@@ -80,8 +80,8 @@ def _decode(module, kind, dtype):
     return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
 
 
-# 4-bit layer (or the LM head) -> (weight key, library, pack): its 16-bit weight in the matmul library's own layout, kept
-# between rollouts as the base is frozen. A pack of None: fp16 cannot hold this weight. Weak: a deepcopy carries none.
+# 4-bit layer (or the LM head) -> (weight key, library, pack, ref to the weight), kept between rollouts as the base is
+# frozen. A pack of None: fp16 cannot hold this weight. Weak: a deepcopy carries none.
 _KEPT = weakref.WeakKeyDictionary()
 _KEPT_RAM_SHARE = 0.35  # the unpacked float32 weights of a rollout may take half (_RAM_SHARE), so less is taken at the peak
 _FBGEMM_MAX_ROWS = 256  # longer prefills are faster through the layer's own forward
@@ -90,6 +90,15 @@ _FP16_ROW_ERROR = 2 ** -10  # rounding to fp16 is at most 2^-11 of a value; more
 
 def _kept_enabled():
     return os.environ.get("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _keep(module, key, library, pack, weight):
+    _KEPT[module] = (key, library, pack, weakref.ref(weight))
+
+
+def _is_current(entry, module, kind):
+    """The ref too: each PEFT merge / unmerge of a bitsandbytes layer makes a new weight, often at a freed one's address."""
+    return entry[3]() is _packed(module, kind) and entry[0] == _key(module, kind)
 
 
 def release_kept_packs(model):
@@ -128,9 +137,9 @@ def _dense_head(model):
 
 
 def _kept_packs(found, library, rows):
-    """{layer: (key, library, pack)} from _KEPT or built now; None when the missing ones do not fit in RAM."""
+    """{layer: entry} from _KEPT or built now; None when the missing ones do not fit in RAM."""
     missing = [(module, kind) for module, kind in found
-               if (_KEPT.get(module) or (None, None))[:2] != (_key(module, kind), library)]
+               if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
         from .runtime import _local_world_size, available_ram
         size, available = 2 * sum(module.in_features * module.out_features for module, _ in missing), available_ram()
@@ -145,7 +154,8 @@ def _kept_packs(found, library, rows):
 def _build_onednn(missing, rows):
     from .onednn_decode import _pack
     for module, kind in missing:
-        _KEPT[module] = (_key(module, kind), "onednn", _pack(_decode(module, kind, torch.bfloat16), torch.bfloat16, rows))
+        pack = _pack(_decode(module, kind, torch.bfloat16), torch.bfloat16, rows)
+        _keep(module, _key(module, kind), "onednn", pack, _packed(module, kind))
 
 
 def _build_fbgemm(missing, rows):
@@ -156,15 +166,15 @@ def _build_fbgemm(missing, rows):
     workers, waiting = max(1, torch.get_num_threads()), deque()
 
     def finish():
-        module, key, result = waiting.popleft()
-        _KEPT[module] = (key, "fbgemm", result.result())
+        module, key, source, result = waiting.popleft()
+        _keep(module, key, "fbgemm", result.result(), source)
     with _quantized_engine(_fbgemm_engine()), ThreadPoolExecutor(workers) as pool:
         for module, kind in missing:
-            weight, key = _decode(module, kind, torch.float32), _key(module, kind)
+            weight, key, source = _decode(module, kind, torch.float32), _key(module, kind), _packed(module, kind)
             if not _fits_fp16(weight):
-                _KEPT[module] = (key, "fbgemm", None)
+                _keep(module, key, "fbgemm", None, source)
                 continue
-            waiting.append((module, key, pool.submit(torch.ops.quantized.linear_prepack_fp16, weight, None)))
+            waiting.append((module, key, source, pool.submit(torch.ops.quantized.linear_prepack_fp16, weight, None)))
             if len(waiting) > workers:
                 finish()
         while waiting:
@@ -202,7 +212,7 @@ def _kept_forward(module, kind, own, dense, packs):
         dtype = module.compute_dtype if kind == "bnb" else autocast or x.dtype
         entry = packs.get(module, dtype) if autocast in (None, dtype) else None
         rows = x.numel() // x.shape[-1]
-        if entry is None or entry[2] is None or entry[0] != _key(module, kind):
+        if entry is None or entry[2] is None or not _is_current(entry, module, kind):
             return dense(x)
         if entry[1] == "fbgemm" and rows > _FBGEMM_MAX_ROWS:
             return own(x)
