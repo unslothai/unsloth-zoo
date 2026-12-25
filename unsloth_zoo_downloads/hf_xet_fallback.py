@@ -382,7 +382,8 @@ def _default_scrub_secrets(text: str, hf_token: Optional[str] = None) -> str:
     # Query stops at whitespace or a structural delimiter, so a URL in JSON or a dict repr keeps its
     # closing brace; signed values are percent-encoded so presigned URLs stay fully redacted.
     out = re.sub(
-        r"(https?://[^\s?]+)\?([^\s\"'()<>{}|[\]]*)", _redact_signed_query, out
+        # urllib3 names only the path: "Max retries exceeded with url: /repo/blob?X-Amz-Signature=..."
+        r"(https?://[^\s?]+|(?<=url: )/[^\s?]*)\?([^\s\"'()<>{}|[\]]*)", _redact_signed_query, out
     )
     return out
 
@@ -1636,6 +1637,56 @@ _TRANSIENT_ERROR_HINTS = (
 )
 
 
+# huggingface_hub reports a failed metadata request as one of these, raised from the real error
+_HUB_WRAPPER_ERROR_NAMES = frozenset({
+    "ValueError",               # "Force download failed due to the above error."
+    "LocalEntryNotFoundError",  # "An error happened while trying to locate the file on the Hub ..."
+    "IncompleteSnapshotError",
+})
+_HUB_FORCE_DOWNLOAD_TEXT_RE = re.compile(r"force.download", re.IGNORECASE)
+# By type: a failed DNS lookup or an empty ReadError has no wording a hint matches
+_NETWORK_ERROR_NAMES = frozenset({
+    "ConnectionError", "Timeout", "ChunkedEncodingError",       # requests
+    "NetworkError", "TimeoutException", "RemoteProtocolError",  # httpx, httpx2
+})
+_HTTP_CLIENT_PACKAGES = frozenset({"requests", "httpx", "httpx2"})
+
+
+def _hub_error_cause(exc: BaseException) -> Optional[BaseException]:
+    """The error a huggingface_hub wrapper was raised from, or None when exc is not such a wrapper."""
+    cause, seen = exc, set()
+    while (
+        type(cause).__name__ in _HUB_WRAPPER_ERROR_NAMES
+        and isinstance(cause.__cause__, Exception)
+        and id(cause) not in seen
+    ):
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return None if cause is exc else cause
+
+
+def _is_http_client_network_error(exc: BaseException) -> bool:
+    """True for a connection, DNS or timeout error of requests / httpx, whatever its wording."""
+    return any(
+        cls.__name__ in _NETWORK_ERROR_NAMES
+        and (cls.__module__ or "").split(".", 1)[0] in _HTTP_CLIENT_PACKAGES
+        for cls in type(exc).__mro__
+    )
+
+
+def _describe_download_error(exc: BaseException) -> str:
+    """'ClassName: message' for the parent, with the reason a huggingface_hub wrapper leaves out."""
+    text = f"{type(exc).__name__}: {exc}"
+    cause = _hub_error_cause(exc)
+    if cause is None:
+        return text
+    reason = f"{type(cause).__name__}: {cause}".strip().rstrip(":")
+    # The force is often ours, not the caller's, so its wrapper only hides the type callers catch
+    if type(exc).__name__ == "ValueError" and _HUB_FORCE_DOWNLOAD_TEXT_RE.search(str(exc)):
+        return reason
+    return text if str(cause) and str(cause) in text else f"{text} ({reason})"
+
+
 def _resolve_exception_class(type_name: str) -> "Optional[type]":
     """Maps a child's error class name back to its class so the parent re-raises the original type, including builtin OSError subclasses; unknown names give None."""
     if type_name == "OSError":
@@ -1723,6 +1774,10 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
     # spend an HTTP child and the purge; programming errors stay unlisted and get one HTTP attempt
     if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
         return False
+    # A wrapper's own type and wording are the same for a timeout, a 403 and offline mode
+    cause = _hub_error_cause(exc)
+    if cause is not None:
+        return _is_retryable_download_error(cause, on_xet = on_xet)
     # LocalEntryNotFoundError mixes offline misses and HEAD errors; retry only transient hints
     if name == "LocalEntryNotFoundError" and any(
         hint in f"{name}: {exc}".lower() for hint in _TRANSIENT_ERROR_HINTS
@@ -1749,6 +1804,8 @@ def _is_retryable_download_error(exc: BaseException, *, on_xet: bool) -> bool:
         if _HUB_CONSISTENCY_ERROR_RE.search(str(exc)):
             return True
         return isinstance(exc, (ConnectionError, TimeoutError, BrokenPipeError, BlockingIOError))
+    if _is_http_client_network_error(exc):
+        return True
     text = f"{name}: {exc}".lower()
     if any(hint in text for hint in _TRANSIENT_ERROR_HINTS):
         return True
@@ -1855,7 +1912,7 @@ def _download_child_entry(
         # Classify here, where status, errno and type are intact; the rung decides unrecognized errors, and only this child knows which rung it ran on
         result_queue.put({
             "ok": False,
-            "error": _scrub_in_child(f"{type(e).__name__}: {e}", token),
+            "error": _scrub_in_child(_describe_download_error(e), token),
             "retryable": _is_retryable_download_error(e, on_xet = not disable_xet),
         })
 
