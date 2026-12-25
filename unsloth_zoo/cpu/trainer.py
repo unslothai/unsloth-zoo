@@ -2674,7 +2674,6 @@ class _SingleBosPromptTokenizer:
 
 @contextlib.contextmanager
 def _same_rows_for_any_num_proc():
-    """TRL's own preparation packs with dataset_num_proc workers; see dataset_utils.same_rows_when_packed."""
     from trl.trainer import sft_trainer
     from unsloth_zoo.dataset_utils import same_rows_when_packed
     original = getattr(sft_trainer, "pack_dataset", None)

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Which documents share a packed row must not follow the worker count, which follows the CPUs and free RAM."""
-
 import inspect
 
 import pytest
@@ -67,7 +65,6 @@ def _rows(n = 2300):
 def _prepare(dataset, monkeypatch, workers, strategy = "bfd"):
     args = Args()
     args.packing_strategy = strategy
-    # The policy's answer, whatever this machine's CPUs and RAM would make of it.
     monkeypatch.setattr(dataset_num_proc, "get_dataset_num_proc", lambda *a, **k: workers)
     monkeypatch.setattr(dataset_utils, "pack_dataset", _pack, raising = False)
     out = dataset_utils.sft_prepare_dataset(Trainer(), dataset, Tokenizer(), args, True, None, "train")
@@ -78,7 +75,6 @@ def _prepare(dataset, monkeypatch, workers, strategy = "bfd"):
 def test_trainer_rows_are_the_same_for_any_worker_count(monkeypatch, strategy):
     monkeypatch.delenv("UNSLOTH_PACK_CACHE_DIR", raising = False)
     expected = _pack(_rows(), 64, strategy, {}).to_dict()
-    # The premise: TRL alone gives other rows with two workers.
     assert _pack(_rows(), 64, strategy, {"num_proc": 2}).to_dict() != expected
     for workers in (None, 1, 2, 3):
         assert _prepare(_rows(), monkeypatch, workers, strategy)["input_ids"] == expected["input_ids"]
@@ -99,12 +95,11 @@ def test_rows_another_worker_count_left_in_the_disk_cache_are_not_reused(tmp_pat
     packed = _alike(dataset, {"num_proc": 2})
     assert packed.to_dict()["input_ids"] == expected
     assert dataset._fingerprint == fingerprint and type(dataset) is type(packed) is Dataset
-    # A second start loads them, with another worker count too.
     assert _alike(load_from_disk(str(tmp_path / "rows")), {"num_proc": 3}).cache_files == packed.cache_files
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES)
-@pytest.mark.parametrize("n", [1600, 2300])  # a multiple of 8 batches, and one with a rest
+@pytest.mark.parametrize("n", [1600, 2300])
 def test_large_datasets_are_packed_by_workers_into_the_same_rows(monkeypatch, tmp_path, strategy, n):
     monkeypatch.setattr(dataset_utils, "_PACK_MIN_ROWS_FOR_WORKERS", 800)
     _rows(n).save_to_disk(str(tmp_path / "rows"))

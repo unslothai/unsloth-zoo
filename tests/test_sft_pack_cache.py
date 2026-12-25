@@ -139,7 +139,7 @@ def test_key_covers_settings_and_row_order(tmp_path):
     assert base == key(_rows().select_columns(["input_ids"]), 32, "bfd", {"num_proc": 1, "desc": "x"})
     assert base != key(rows, 64, "bfd", {"num_proc": 1})
     assert base != key(rows, 32, "wrapped", {"num_proc": 1})
-    assert base == key(rows, 32, "bfd", {"num_proc": 2})  # the rows do not depend on it
+    assert base == key(rows, 32, "bfd", {"num_proc": 2})
     assert base != key(rows, 32, "bfd", {"num_proc": 1, "batch_size": 10})
     assert base != key(rows.select(range(len(rows) - 1, -1, -1)), 32, "bfd", {"num_proc": 1})
     assert base != key(rows.select(range(len(rows) - 1)), 32, "bfd", {"num_proc": 1})

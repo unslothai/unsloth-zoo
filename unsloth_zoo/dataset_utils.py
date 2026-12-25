@@ -4229,22 +4229,19 @@ _PACK_MIN_ROWS_FOR_WORKERS = 40_000
 
 
 class _SameRowsWhenPacked(Dataset):
-    """A Dataset whose map (TRL's `pack_dataset` calls it once) gives the same rows for any num_proc."""
-
     def map(self, function = None, *args, num_proc = None, batch_size = 1000, **kwargs):
         from datasets import concatenate_datasets
         from datasets.fingerprint import Hasher
         dataset = _copy.copy(self)
         dataset.__class__ = Dataset
-        # `datasets` reuses cached rows whatever worker count packed them, also those of an older Unsloth: a new name.
+        # datasets reuses cached rows whatever worker count made them (an older Unsloth's too), hence the new fingerprint.
         dataset._fingerprint = Hasher.hash((self._fingerprint, "packed alike for any num_proc"))
         kwargs["batch_size"] = batch_size
-        # Rows are filled within one batch, and each worker starts its own batches at its first document. 1, 2, 4 or 8
-        # workers over a multiple of 8 batches all start where one process would; the rest is packed after them.
+        # Packing fills within batches: for 1, 2, 4 or 8 workers the shared part (whole 8-batch units) splits on the boundaries one process uses.
         shared = _PACK_MAX_WORKERS * (batch_size or 0)
-        shared = len(dataset) // shared * shared if shared > 0 else 0  # None or 0: the dataset is one batch
+        shared = len(dataset) // shared * shared if shared > 0 else 0
         if not dataset.cache_files or shared < _PACK_MIN_ROWS_FOR_WORKERS:
-            return dataset.map(function, *args, **kwargs)  # sooner done than the workers start
+            return dataset.map(function, *args, **kwargs)
         workers = min(num_proc or 1, _PACK_MAX_WORKERS)
         workers = 1 << (workers.bit_length() - 1)
         parts = [dataset.select(range(shared)).map(function, *args, num_proc = workers if workers > 1 else None, **kwargs)]
@@ -4254,8 +4251,6 @@ class _SameRowsWhenPacked(Dataset):
 
 
 def same_rows_when_packed(dataset):
-    """`dataset` for TRL's `pack_dataset`, so that which documents share a row never depends on the worker count: it
-    follows the CPUs and the free RAM, so a run trained on other rows on the next machine, or on another rank."""
     if type(dataset) is not Dataset:
         return dataset
     dataset = _copy.copy(dataset)
@@ -4275,7 +4270,7 @@ def _pack_cache_key(dataset, seq_length, strategy, map_kwargs):
     table = dataset.data.table if hasattr(dataset.data, "table") else dataset.data
     digest = xxhash.xxh3_128()
     import datasets as _datasets, trl as _trl
-    # batch_size sets the map batch boundaries that packing fills within; num_proc does not (same_rows_when_packed).
+    # batch_size sets the boundaries packing fills within; num_proc never changes the rows (same_rows_when_packed).
     settings = {k: v for k, v in (map_kwargs or {}).items() if k == "batch_size"}
     digest.update(_json.dumps([
         _PACK_CACHE_FORMAT, int(seq_length), str(strategy), settings, table.num_rows,
