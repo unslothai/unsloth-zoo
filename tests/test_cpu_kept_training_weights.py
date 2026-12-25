@@ -500,6 +500,24 @@ def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     assert kept.room(5 * gb) == 5 * gb
 
 
+@pytest.mark.parametrize("world", [1, 2, 4])
+def test_the_copies_of_all_local_processes_share_what_a_step_left_free(monkeypatch, world):
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: world)
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    kept, gb, copies = runtime._KeptBesideSteps(), 1 << 30, {}
+    kept.reset(training = True)
+    kept.note(3 * gb)  # 1 GB stays free
+    for _ in range(4):  # rollouts without a training step in between, such as an evaluation
+        missing = [(layer, gb // 16) for layer in range(64) if layer not in copies]
+        copies.update(dict.fromkeys(kept.fitting(missing, sum(copies.values()), lambda temporary: 64 * gb), gb // 16))
+        assert world * sum(copies.values()) == 2 * gb
+    kept.start_rollout(), kept.end_rollout()
+    kept.note(gb // 2)
+    kept.shrink(sorted(copies), copies.pop)
+    assert world * sum(copies.values()) == 3 * gb // 2 and kept.low == gb
+
+
 def test_the_rollout_inside_a_training_step_is_not_measured(monkeypatch):
     monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
     kept, gb, free, trims = runtime._KeptBesideSteps(), 1 << 30, [3 << 30], []

@@ -1539,7 +1539,8 @@ class _KeptBesideSteps:
         self.expected = None
 
     def changed(self, size):
-        """Copies of ``size`` bytes were made, or dropped if negative, since that step."""
+        """Copies of ``size`` bytes were made, or dropped if negative, since that step: by each local process."""
+        size *= _local_world_size()
         if self.low is not None:
             self.low -= size
         if self.rollout_low is not None:
@@ -1581,7 +1582,7 @@ class _KeptBesideSteps:
         for module in reversed(modules):
             if self.low >= _step_leaves():
                 break
-            self.changed(-drop(module) * _local_world_size())
+            self.changed(-drop(module))
         if self.low > before:
             self.expected = (before + self.low) / 2
 
