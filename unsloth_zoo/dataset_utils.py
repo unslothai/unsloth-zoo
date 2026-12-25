@@ -3603,7 +3603,7 @@ def _normalize_role_alias(role):
 pass
 
 
-# Only ever used to break a tie no value can break, so unconventional names are unaffected.
+# Conventional role and content fields in chat datasets.
 _ROLE_KEY_NAMES = ("role", "from")
 _CONTENT_KEY_NAMES = ("content", "value", "text")
 # Reasoning text that chat templates read next to the content of an assistant turn.
@@ -3800,33 +3800,26 @@ def standardize_data_formats(
     if not all_aliases.isdisjoint(tool_roles): tool_roles = ()
     all_aliases.update(tool_roles)
 
-    # Cardinality ties on small datasets pick content; the alias check then rejects user text.
-    alias_keys = [
-        key for key in keys
-        if set(_normalize_role_alias(value) for value in uniques[key]) <= all_aliases
-    ]
-
-    # Alias-only in both columns swaps roles silently; key names are the only tiebreak left.
+    # An unknown role paired with text like "assistant" must still fail role validation.
     named_role_keys = [key for key in keys if str(key).strip().lower() in _ROLE_KEY_NAMES]
-
-    if len(alias_keys) == 1:
-        role_key    = alias_keys[0]
-        content_key = keys[1] if keys[0] == role_key else keys[0]
-    elif len(alias_keys) == 2 and len(named_role_keys) == 1:
-        role_key    = named_role_keys[0]
-        content_key = keys[1] if keys[0] == role_key else keys[0]
+    if named_role_keys and any(str(key).strip().lower() in _CONTENT_KEY_NAMES for key in keys):
+        role_key = named_role_keys[0]
     else:
-        length_first  = len(set(uniques[keys[0]]))
-        length_second = len(set(uniques[keys[1]]))
-
-        if length_first < length_second:
-            role_key    = keys[0]
-            content_key = keys[1]
+        # Infer custom schemas from values, using a role name to break an alias tie.
+        alias_keys = [
+            key for key in keys
+            if all(_normalize_role_alias(value) in all_aliases for value in uniques[key])
+        ]
+        if len(alias_keys) == 1:
+            role_key = alias_keys[0]
+        elif len(alias_keys) == 2 and len(named_role_keys) == 1:
+            role_key = named_role_keys[0]
         else:
-            role_key    = keys[1]
-            content_key = keys[0]
+            first, second = keys
+            role_key = first if len(set(uniques[first])) < len(set(uniques[second])) else second
         pass
     pass
+    content_key = keys[1] if keys[0] == role_key else keys[0]
 
     roles = set(_normalize_role_alias(value) for value in uniques[role_key])
     leftover_aliases = (all_aliases | roles) - all_aliases
