@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Expert parallel gives each rank E / ep experts of every layer. The one-token decode loop calls the expert
-# kernels itself with expert ids 0 .. E - 1, so a split layer must go through its own forward instead.
+# The one-token decode loop calls kernels that index all E experts: a layer split over ranks must use its own forward.
 from __future__ import annotations
 
 import json
@@ -85,7 +84,7 @@ def _run(tmp_path, arg):
 def test_split_experts_decode_through_the_block(tmp_path):
     whole, split = _run(tmp_path, "whole"), _run(tmp_path, "split")
     assert whole["live"].startswith("unsloth_zoo") and split["live"].startswith("unsloth_zoo")
-    # 6 new tokens: the prompt gives the first, then 5 one-token steps over 2 layers.
-    assert whole["kernels"] >= 10 and whole["block"] == 0, whole  # one card keeps the kernels
+    # 5 one-token steps over 2 layers
+    assert whole["kernels"] >= 10 and whole["block"] == 0, whole
     assert split["kernels"] == 0 and split["block"] == 10, split
     assert whole["tokens"] == split["tokens"]

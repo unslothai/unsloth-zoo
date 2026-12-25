@@ -4086,8 +4086,7 @@ def patch_GptOssModel():
                 split = "_unsloth_tp_expert_shard" in decoder_layer.mlp.__dict__
                 routed = None if split else routed_mlp_forward(decoder_layer.mlp, hidden_states, epoch = routed_epoch)
                 if split:
-                    # Expert parallel: this rank holds E / ep experts, and the kernels below index all E.
-                    # The block's own forward sends each token to the rank that holds its expert.
+                    # This rank holds E / ep experts but the kernels below index all E; the block's forward routes across ranks.
                     hidden_states = decoder_layer.mlp(hidden_states)
                     if isinstance(hidden_states, tuple):
                         hidden_states = hidden_states[0]
