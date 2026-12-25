@@ -86,7 +86,7 @@ def _cpu_budget() -> int:
         n = len(os.sched_getaffinity(0))
     except Exception:
         n = os.cpu_count() or 1
-    try:  # cgroup CPU quota (containers), which affinity does not show
+    try:
         from unsloth_zoo_downloads.hf_xet_tuning import cgroup_cpu_limit
         n = min(n, max(1, math.ceil(cgroup_cpu_limit() or n)))
     except Exception:

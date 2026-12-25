@@ -96,22 +96,21 @@ def _proc_self_cgroup() -> list[str]:
 # Same rule as cgroup_path_in_mount in unsloth/_cgroup_path.py and Studio's utils/host_memory.py.
 @functools.lru_cache(maxsize = None)
 def cgroup_path_in_mount(root: str, relative: str) -> str:
-    """``relative`` as the mount at ``root`` shows it, which differs when the mount does not start at the cgroup root;
-    ``relative`` if nothing better is known."""
+    """``relative`` as the mount at ``root`` shows it, or ``relative`` itself if that is unknown."""
     base = "/"
     try:
         point = os.path.realpath(root)
         with open(PROC_SELF_MOUNTINFO, encoding = "utf-8", errors = "surrogateescape") as f:
             for line in f:
                 fields = line.split(" ")
-                if fields[4] == point:  # the last mount at a path wins
+                if fields[4] == point:
                     base = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[3])
     except (OSError, IndexError):
         return relative
     if relative == base or relative.startswith(base.rstrip("/") + "/"):
         return relative[len(base.rstrip("/")) :] or "/"
     if base.strip("/.") == "":
-        # "/../..": our group is two levels down under a name the namespace hides: find the one that lists our pid.
+        # "/../..": our group is two levels down under a name the namespace hides; find the one listing our pid.
         pid = str(os.getpid())
         name = glob.escape(relative.rstrip("/")) + "/cgroup.procs"
         for procs in glob.iglob(glob.escape(root) + "/*" * base.count("..") + name):
