@@ -404,20 +404,6 @@ import os, shutil, re, functools
 _EMPTY_CACHE_BYTES_THRESHOLD = 256 * 1024 * 1024
 
 
-def _torch_save_spool(tensor, path, pickle_module, pickle_protocol):
-    # Skip torch.save CRC32 (only our mmap load reads it back); torch < 2.6 keeps CRC32.
-    get_crc32 = getattr(torch.serialization, "get_crc32_options", None)
-    set_crc32 = getattr(torch.serialization, "set_crc32_options", None)
-    if get_crc32 is None or set_crc32 is None:
-        return torch.save(tensor, path, pickle_module = pickle_module, pickle_protocol = pickle_protocol)
-    previous = get_crc32()
-    set_crc32(False)
-    try:
-        return torch.save(tensor, path, pickle_module = pickle_module, pickle_protocol = pickle_protocol)
-    finally:
-        set_crc32(previous)
-
-
 @functools.lru_cache(maxsize = 1)
 def _active_merge_device():
     """Pick the active accelerator family for LoRA merge math, cached.
@@ -3112,18 +3098,127 @@ def _paramwrapper_expert_lora(converted_lora_weights, fused_base_name):
 pass
 
 
+_SHARDS_BEING_WRITTEN = []
+
+
+def _removes_unfinished_shards(func):
+    """A merge that fails leaves no half-written shard behind."""
+    @functools.wraps(func)
+    def merge(*args, **kwargs):
+        before = len(_SHARDS_BEING_WRITTEN)
+        try:
+            return func(*args, **kwargs)
+        except BaseException:
+            for shard in _SHARDS_BEING_WRITTEN[before:]: shard.discard()
+            raise
+        finally:
+            del _SHARDS_BEING_WRITTEN[before:]
+    return merge
+pass
+
+
+class _ShardOnDisk:
+    """The file `save_file` writes, one tensor at a time: `shard[name] = tensor` puts the bytes at their place in `path`,
+    so no more than that tensor is in RAM. `expected`: {name: (dtype, shape)}. A tensor that comes out different, or is
+    not in it, goes behind the others; `save` then writes the file once more, in order."""
+    _CHUNK = 64 * 1024 * 1024
+
+    def __init__(self, path, expected, metadata):
+        self.path, self.metadata = path, metadata
+        self._expected = expected
+        self._where = {}  # name: (dtype, shape, offset) of what was written
+        header, self._slots, self._end = self._layout(expected)
+        self._file = open(path, "w+b")
+        _SHARDS_BEING_WRITTEN.append(self)
+        self._file.write(header)
+
+    def _layout(self, entries):
+        """(header bytes, {name: offset in the file}, end of the file), as `save_file` lays `entries` out."""
+        # Its order of the dtypes depends on the safetensors version, so it is asked for it; then by name.
+        dtypes = list(dict.fromkeys(dtype for dtype, _ in entries.values()))
+        blob = safetensors.torch.save({str(i): torch.zeros(1, dtype = dtype) for i, dtype in enumerate(dtypes)})
+        probe = json.loads(blob[8 : 8 + int.from_bytes(blob[:8], "little")])
+        rank = {dtypes[int(i)]: n for n, i in enumerate(probe)}
+        names = sorted(entries, key = lambda name: (rank[entries[name][0]], name))
+        header, slots, offset = {"__metadata__": self.metadata}, {}, 0
+        for name in names:
+            dtype, shape = entries[name]
+            slots[name] = offset
+            size = int(np.prod(shape, dtype = np.int64)) * torch.empty(0, dtype = dtype).element_size()
+            header[name] = {
+                "dtype": probe[str(dtypes.index(dtype))]["dtype"], "shape": list(shape),
+                "data_offsets": [offset, offset + size],
+            }
+            offset += size
+        header = json.dumps(header, separators = (",", ":"), ensure_ascii = False).encode("utf-8")
+        header += b" " * (-len(header) % 8)
+        start = 8 + len(header)
+        return len(header).to_bytes(8, "little") + header, {k: start + v for k, v in slots.items()}, start + offset
+
+    def __setitem__(self, name, tensor):
+        tensor = tensor.detach()
+        kind = (tensor.dtype, tuple(tensor.shape))
+        offset = self._slots[name] if self._expected.get(name) == kind else self._end
+        data = tensor.cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        self._file.seek(offset)
+        self._file.write(memoryview(data))
+        if offset == self._end: self._end += data.nbytes
+        self._where[name] = (*kind, offset)
+
+    def __len__(self):
+        return len(self._where)
+
+    def save(self):
+        """Finishes the file at `path`."""
+        entries = {name: (dtype, shape) for name, (dtype, shape, _) in self._where.items()}
+        if entries != self._expected or any(self._slots[k] != w[2] for k, w in self._where.items()):
+            header, slots, _ = self._layout(entries)
+            other = self.path + ".unsloth_tmp"
+            precreate_private_temp(other, self.path)
+            try:
+                with open(other, "wb") as out:
+                    out.write(header)
+                    for name, start in sorted(slots.items(), key = lambda slot: slot[1]):
+                        dtype, shape, offset = self._where[name]
+                        size = int(np.prod(shape, dtype = np.int64)) * torch.empty(0, dtype = dtype).element_size()
+                        self._file.seek(offset)
+                        while size > 0:
+                            chunk = self._file.read(min(self._CHUNK, size))
+                            if not chunk: raise RuntimeError(f"Unsloth: unexpected EOF reading {self.path}")
+                            out.write(chunk)
+                            size -= len(chunk)
+                keep_mode(other, self.path)
+                self._file.close()
+                os.replace(other, self.path)
+            except BaseException:
+                try: os.remove(other)
+                except OSError: pass
+                raise
+        self._file.close()
+
+    def discard(self):
+        try: self._file.close()
+        except Exception: pass
+        try: os.remove(self.path)
+        except OSError: pass
+pass
+
+
+def _stored_as(entry):
+    """(dtype, shape) of a safetensors header entry."""
+    return SAFETENSORS_DTYPES[entry["dtype"]], tuple(entry["shape"])
+pass
+
+
 @torch.inference_mode
+@_removes_unfinished_shards
 def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, output_dtype, model_class_name, base_model_is_quantized=False, quant_type=None, biases=None, vocab_modules=None):
     # All Unsloth Zoo code licensed under LGPLv3
     # Merges LoRA and overwrites the safetensors file it was merged to
     filename_original = os.path.join(save_directory, filename)  # Original file path
     _assert_shard_is_inside(filename_original, save_directory)
-    tensors = OrderedDict()
     count = 0
     safetensor_keys_seen = set()
-    import psutil
-    import pickle
-    limit = 700 * 1024 * 1024  # 700MB
 
     # Convert lora_weights to safetensor format
     converted_lora_weights = _convert_lora_keys_to_safetensor_format(
@@ -3147,6 +3242,23 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
 
         # Set to track mxfp4 keys that have already been processed
         processed_mxfp4_keys = set()
+
+        # What the loop below is going to write, for the header of the new file.
+        header_metadata = _read_shard_header(filename_original)[1]
+        expected = {}
+        for key in safetensor_keys:
+            if key.endswith("_scales"): continue
+            dtype, shape = _stored_as(header_metadata[key])
+            if key.endswith("_blocks"):
+                key = key[:-len("_blocks")]
+                if key + "_scales" not in header_metadata: continue
+                shape = (shape[0], 32 * shape[2], shape[1]) if len(shape) == 4 else shape
+            if key in bias_overrides: shape = tuple(bias_overrides[key].shape)
+            expected[key] = (output_dtype or dtype, shape)
+        # In the same directory for the atomic rename.
+        with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
+            temp_filename_safetensors = tmpfile.name
+        tensors = _ShardOnDisk(temp_filename_safetensors, expected, {"format": "pt"})
 
         for key in safetensor_keys:
             if key in processed_mxfp4_keys:
@@ -3304,37 +3416,19 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
             if W is None:
                 continue
 
-            with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as temp_file:
-                temp_filename = temp_file.name
-                # Save the merged tensor to a unique temp file
-                _torch_save_spool(W.to(output_dtype), temp_filename, pickle, pickle.HIGHEST_PROTOCOL)
-                del W
-                # Load it back as a memory-mapped object. The OS will manage paging this from disk.
-                W = torch.load(temp_filename, map_location="cpu", mmap=True, weights_only=False)
-
-                # Clean up the temporary pickle file immediately after mmaping
-            try:
-                os.remove(temp_filename)
-            except OSError:
-                # On Windows, the mmap might keep a handle. The OS will clean it up.
-                pass
-
+            W = W.to(output_dtype)
             tensors[output_key] = W
 
             # Free VRAM only after a large dequant/merge, not every small tensor.
             if W.numel() * W.element_size() >= _EMPTY_CACHE_BYTES_THRESHOLD:
                 device_empty_cache()
 
+        tensors.save()
+
     # CRITICAL: Force cleanup to release file handles on Windows
     if os.name == 'nt':
         gc.collect()
         time.sleep(0.1)  # Give Windows a moment to release file handles
-
-    # Create a temporary file in the same directory for atomic rename
-    with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
-        temp_filename_safetensors = tmpfile.name
-
-    save_file(tensors, temp_filename_safetensors, metadata={"format": "pt"})  # Save to the temporary safetensors file
 
     # Replace the temporary file with the original file
     try:
@@ -3732,6 +3826,7 @@ def _collect_fp8_weight_keys(save_directory, filenames):
     return fp8_keys
 pass
 
+@_removes_unfinished_shards
 def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrite_fp8_keys):
     """Order-independent cleanup run AFTER every FP8 shard is rewritten: drop each companion
     scale of a weight that WAS FP8 before the rewrite (prerewrite_fp8_keys), even when the
@@ -3774,19 +3869,20 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
         if not drop:
             continue
         path = os.path.join(save_directory, filename)
-        tensors = OrderedDict()
-        with safe_open(path, framework = "pt", device = "cpu") as f:
-            for key in f.keys():
-                if key not in drop:
-                    tensors[key] = f.get_tensor(key).contiguous()
         with tempfile.NamedTemporaryFile(suffix = ".safetensors", dir = save_directory, delete = False) as tmp:
             tmp_path = tmp.name
-        save_file(tensors, tmp_path, metadata = {"format": "pt"})
+        kept = {k: _stored_as(v) for k, v in header.items() if k != "__metadata__" and k not in drop}
+        tensors = _ShardOnDisk(tmp_path, kept, {"format": "pt"})
+        with safe_open(path, framework = "pt", device = "cpu") as f:
+            for key in kept:
+                tensors[key] = f.get_tensor(key)
+        tensors.save()
         os.replace(tmp_path, path)
         removed.update(drop)
     return removed
 pass
 
+@_removes_unfinished_shards
 def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False, drop_kv_scales = False):
     # All Unsloth Zoo code licensed under LGPLv3
     # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard.
@@ -3794,7 +3890,6 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
         header_cache.pop(filename, None)  # pre-rewrites (compressed / float32) may have changed it
     filename_original = os.path.join(save_directory, filename)
     _assert_shard_is_inside(filename_original, save_directory)
-    tensors = OrderedDict()
     count = 0
     safetensor_keys_seen = set()
 
@@ -3910,6 +4005,41 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
         # the order-independent post-rewrite cleanup (_drop_resolved_fp8_scales_after_rewrite),
         # so it survives until that weight's shard has loaded it cross-shard.
 
+        def _lora_of(output_key):
+            lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
+            lora_stats = converted_lora_weights.get(lora_key, None)
+            if lora_stats is None and lora_key.endswith(".linear"):
+                lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
+            # Tied embeddings: fold an lm_head LoRA onto embed_tokens (shared base tensor).
+            if lora_stats is None and tie_word_embeddings and lora_key.endswith("embed_tokens"):
+                lm_head_key = lora_key[: -len("embed_tokens")] + "lm_head"
+                lora_stats = converted_lora_weights.get(lm_head_key, None)
+                if lora_stats is None and lm_head_key.startswith("model."):
+                    lora_stats = converted_lora_weights.get(lm_head_key[len("model."):], None)
+                if lora_stats is None and not lm_head_key.startswith("model."):
+                    lora_stats = converted_lora_weights.get("model." + lm_head_key, None)
+            return lora_key, lora_stats
+
+        # What the loop below is going to write, for the header of the new file.
+        expected = {}
+        for key in safetensor_keys:
+            if key in scale_keys_to_drop: continue
+            (dtype, shape), name = _stored_as(header_metadata[key]), key
+            if key in other_nvfp4_companions or (key.endswith(".scale") and _is_dot_scale_buffer(key[: -len(".scale")])):
+                expected[key] = (dtype, shape)
+                continue
+            if key.endswith(_NVFP4_PACKED_SUFFIX): name = key[: -len("_packed")]
+            packed = name != key or key in fp4_scale_of
+            if packed: shape = (*shape[:-1], 2 * shape[-1])
+            if packed or key in llm_int8_keys or header_metadata[key]["dtype"] in _FP8_HEADER_DTYPES or _lora_of(name)[1] is not None:
+                dtype = output_dtype
+            if name in bias_overrides:
+                shape = tuple(bias_overrides[name].shape)
+            expected[name] = (dtype, shape)
+        with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
+            temp_filename_safetensors = tmpfile.name
+        tensors = _ShardOnDisk(temp_filename_safetensors, expected, {"format": "pt"})
+
         for key in safetensor_keys:
             if key in scale_keys_to_drop:
                 continue
@@ -3945,18 +4075,7 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
                 W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale, output_dtype = output_dtype)
             merged = False
 
-            lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
-            lora_stats = converted_lora_weights.get(lora_key, None)
-            if lora_stats is None and lora_key.endswith(".linear"):
-                lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
-            # Tied embeddings: fold an lm_head LoRA onto embed_tokens (shared base tensor).
-            if lora_stats is None and tie_word_embeddings and lora_key.endswith("embed_tokens"):
-                lm_head_key = lora_key[: -len("embed_tokens")] + "lm_head"
-                lora_stats = converted_lora_weights.get(lm_head_key, None)
-                if lora_stats is None and lm_head_key.startswith("model."):
-                    lora_stats = converted_lora_weights.get(lm_head_key[len("model."):], None)
-                if lora_stats is None and not lm_head_key.startswith("model."):
-                    lora_stats = converted_lora_weights.get("model." + lm_head_key, None)
+            lora_key, lora_stats = _lora_of(output_key)
             W = _apply_vocab_override(W, vocab_overrides, lora_key, lora_stats)
             if lora_stats is not None:
                 if getattr(lora_stats, "lora_A", None) is None and getattr(lora_stats, "module", None) is not None:
@@ -3977,14 +4096,13 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
             # buffers (int64/bool/fp32, e.g. inv_freq) keep their dtype, as the in-place path does.
             write_dtype = output_dtype if (was_fp8 or merged) else W.dtype
             W = bias_overrides.get(output_key, W)
-            tensors[output_key] = W.to(device = "cpu", dtype = write_dtype).contiguous()
+            W = W.to(device = "cpu", dtype = write_dtype)
+            tensors[output_key] = W
+            large = W.numel() * W.element_size() >= _EMPTY_CACHE_BYTES_THRESHOLD
             del W
-            if tensors[output_key].numel() * tensors[output_key].element_size() >= _EMPTY_CACHE_BYTES_THRESHOLD:
-                device_empty_cache()
+            if large: device_empty_cache()
 
-        # Remove the dropped scale companions from the rewritten shard.
-        for sk in scale_keys_to_drop:
-            tensors.pop(sk, None)
+        tensors.save()
         for k in list(safetensor_keys):
             if k in scale_keys_to_drop:
                 safetensor_keys_seen.discard(k)
@@ -3997,9 +4115,6 @@ def _merge_and_overwrite_lora_fp8(save_directory, filename, lora_weights, output
         gc.collect()
         time.sleep(0.1)
 
-    with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
-        temp_filename_safetensors = tmpfile.name
-    save_file(tensors, temp_filename_safetensors, metadata={"format": "pt"})
     if header_cache is not None:
         header_cache.pop(filename, None)
     try:
@@ -5362,14 +5477,13 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
 pass
 
 
-def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, fp8_cleanup = False, spools = False):
+def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, fp8_cleanup = False):
     """Refuse a dequantizing merge the disk cannot finish before any shard is rewritten.
 
     prepare_saving sizes the in-memory (quantized) model. Shards are rewritten in order into a temp
     file beside each (the LoRA merge after it is in place), so the pass peaks at the earlier shards'
     growth plus the shard being written. The FP8 cleanup of a scale stored apart from its weight
-    rewrites again once every shard has grown: all growth plus the largest shard. `spools`: the
-    MXFP4 merge also holds each decoded tensor in a temp-dir file until the shard is written.
+    rewrites again once every shard has grown: all growth plus the largest shard.
     """
     element_size = torch.tensor([], dtype = output_dtype or torch.bfloat16).element_size()
     try:
@@ -5377,12 +5491,11 @@ def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, 
         headers = {f: _read_shard_header(p)[1] for f, p in paths.items() if os.path.isfile(p)}
         dtypes = {k: v.get("dtype") for h in headers.values() for k, v in h.items() if isinstance(v, dict)}
         growth, largest, one_pass = 0, 0, 0
-        copies = 2 if spools and os.stat(tempfile.gettempdir()).st_dev == os.stat(save_directory).st_dev else 1
         for filename in headers:
             new_size = _dequantized_shard_bytes(
                 paths[filename], element_size, fp4_experts, int_pack_bits, dtypes.get, dtypes.__contains__,
             )
-            one_pass = max(one_pass, growth + copies * new_size)
+            one_pass = max(one_pass, growth + new_size)
             growth += max(new_size - os.path.getsize(paths[filename]), 0)
             largest = max(largest, new_size)
         free = shutil.disk_usage(save_directory).free
@@ -5895,6 +6008,7 @@ def _decompress_int_packed(state, weights):
 pass
 
 
+@_removes_unfinished_shards
 def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype = None):
     dtype = output_dtype or torch.bfloat16
     device = _active_merge_device()
@@ -5909,9 +6023,16 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
         keys = list(f.keys())
     if not any(split(k)[0] is not None for k in keys):
         return
-    tensors = {}
+    header = _read_shard_header(path)[1]
+    expected = {}
+    for key in keys:
+        base, suffix = split(key)
+        if base is None: expected[key] = _stored_as(header[key])
+        elif suffix == "weight_packed": expected[base + ".weight"] = (dtype, tuple(plan["logical"][base]))
     with safe_open(path, framework = "pt", device = "cpu") as f:
         metadata = f.metadata() or {"format": "pt"}
+        precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
+        tensors = _ShardOnDisk(path + ".unsloth_tmp", expected, metadata)
         for key in keys:
             base, suffix = split(key)
             if base is None:
@@ -5931,9 +6052,8 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
                 state["weight_scale"] = state["weight_scale"].to(dtype)  # the decode is rounded to the dtype of the scale
             state = {k: v.to(device) for k, v in state.items()}
             weight = _decompress_int_packed(state, bases[base])
-            tensors[base + ".weight"] = weight.to(dtype).cpu().contiguous()
-    precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
-    save_file(tensors, path + ".unsloth_tmp", metadata = metadata)
+            tensors[base + ".weight"] = weight.to(dtype)
+    tensors.save()
     keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)  # the rewritten shard keeps the mode of the one it replaces
     os.replace(path + ".unsloth_tmp", path)
 pass
@@ -6114,6 +6234,7 @@ def _compressed_mxfp4_disk_view(save_directory, filenames, plan):
 pass
 
 
+@_removes_unfinished_shards
 def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype = None):
     from .mxfp4_dequant import mxfp4_dequantize_torch
 
@@ -6132,9 +6253,16 @@ def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype
         keys = list(f.keys())
     if not any(k.endswith(".weight_packed") or dropped(k) for k in keys):
         return
-    tensors = {}
+    header = _read_shard_header(path)[1]
+    expected = {}
+    for key in keys:
+        kind, shape = _stored_as(header[key])
+        if key.endswith(".weight_packed"): expected[key[: -len("_packed")]] = (dtype, (shape[0], 2 * shape[1]))
+        elif not dropped(key): expected[key] = (kind, shape)
     with safe_open(path, framework = "pt", device = "cpu") as f:
         metadata = f.metadata() or {"format": "pt"}
+        precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
+        tensors = _ShardOnDisk(path + ".unsloth_tmp", expected, metadata)
         for key in keys:
             base, _, suffix = key.rpartition(".")
             if dropped(key):
@@ -6161,9 +6289,8 @@ def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype
                     base_rows = _sample_rows(weight)
                     weight = _with_base_rows(weight + delta.to(weight.device), base_rows)
                     weight = _store_merged(weight, dtype, base + ".weight")
-            tensors[base + ".weight"] = weight.to(dtype).cpu().contiguous()
-    precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
-    save_file(tensors, path + ".unsloth_tmp", metadata = metadata)
+            tensors[base + ".weight"] = weight.to(dtype)
+    tensors.save()
     keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)  # the rewritten shard keeps the mode of the one it replaces
     os.replace(path + ".unsloth_tmp", path)
 pass
@@ -7316,7 +7443,6 @@ def merge_and_overwrite_lora(
             # Smallest width packs the most values per int32: mixed 4 / 8-bit groups never undercount.
             int_pack_bits = min(int(w.get("num_bits") or 4) for w in _ct_int_schemes) if _ct_int_schemes else None,
             fp8_cleanup = base_model_is_quantized and quant_type == "fp8",
-            spools = base_model_is_quantized and quant_type == "mxfp4",
         )
 
     if _ct_nvfp4_dequant and _int_rewrite is not None:
