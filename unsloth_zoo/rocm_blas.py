@@ -163,7 +163,7 @@ def _model_cards(model):
 def rocm_arch(torch_module, cards = None):
     """Arch for the process-wide BLAS choice over `cards`, unset: every visible one. "" if any is not RDNA, else an
     unmeasured arch if any, so the hipBLASLt training default needs every one of them measured. The graphics of an
-    older Ryzen does not count beside another card."""
+    older Ryzen, if only visible, does not count beside another card."""
     try:
         if not is_rocm_torch(torch_module):
             return ""
@@ -171,7 +171,8 @@ def rocm_arch(torch_module, cards = None):
         count = getattr(cuda, "device_count", None)
         count = max(int(count()), 1) if callable(count) else 1
         archs = sorted({_arch_name(cuda.get_device_properties(i)) for i in cards or range(count)})
-        archs = [arch for arch in archs if arch not in VEGA_IGPU_ARCHES] or archs
+        if not cards:
+            archs = [arch for arch in archs if arch not in VEGA_IGPU_ARCHES] or archs
     except Exception:
         return ""
     if len(archs) == 1:
@@ -196,10 +197,7 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
         torch_module = sys.modules.get("torch")
         if torch_module is None:
             return None
-    # The cards the model is on decide: a Ryzen's own graphics is often visible beside the card that trains.
-    cards = _model_cards(model)
-    if cards or "arch" not in ROCM_BLAS_STATE:
-        ROCM_BLAS_STATE["arch"] = rocm_arch(torch_module, cards)
+    ROCM_BLAS_STATE["arch"] = rocm_arch(torch_module, _model_cards(model))
     quantized = ROCM_BLAS_STATE["quantized"] = _is_quantized(model)
     backend = training_backend(ROCM_BLAS_STATE["arch"], user_pinned = ROCM_BLAS_STATE.get("user_pinned"),
                                hip_version = rocm_version(torch_module),
