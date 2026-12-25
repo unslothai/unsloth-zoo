@@ -60,7 +60,7 @@ if triton is not None:
 
     @triton.jit
     def _add_kernel(base_ptr, t_ptr, w_ptr, e_ptr, out_ptr, scale, N, W_E, W_R, W_D,
-                    R: tl.constexpr, R2: tl.constexpr, BLOCK: tl.constexpr):
+                    R: tl.constexpr, R2: tl.constexpr, BLOCK: tl.constexpr):  # as in _rank_kernel
         m = tl.program_id(0).to(tl.int64)
         r = tl.arange(0, R2)
         n = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -78,9 +78,9 @@ def _run(base, x, experts, first, second, first_strides, second_strides, rank, s
     t = torch.empty((M, rank), dtype = torch.float32, device = x.device)
     out = torch.empty_like(base, dtype = x.dtype)
     with torch.cuda.device(x.device):
-        _rank_kernel[(M,)](x, first, experts, t, D, *first_strides, rank, R2, 256, num_warps = 4)
+        _rank_kernel[(M,)](x, first, experts, t, D, *first_strides, rank, R2, 256, num_warps = 4, enable_fp_fusion = True)
         _add_kernel[(M, triton.cdiv(N, 256))](base, t, second, experts, out, scale, N, *second_strides, rank, R2, 256,
-                                              num_warps = 4)
+                                              num_warps = 4, enable_fp_fusion = True)
     ROUTED_LORA_STATS["kernel"] += 1
     return out
 
