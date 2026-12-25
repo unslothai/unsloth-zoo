@@ -388,3 +388,20 @@ def test_copies_are_given_back_when_ram_gets_short(monkeypatch):
     assert held[-4:] == [held[-4], 0, 0, 0] and held[5] > 0
     losses = [i for i, value in enumerate(want) if value.dim() == 0]
     assert all(torch.equal(got[i], want[i]) for i in losses)
+
+
+def test_the_ram_watcher_ends_when_copies_are_given_back(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")
+    model, adapters = _lora("gguf")
+
+    class Trainer:
+        def training_step(self):
+            return _steps(model, adapters, count = 1)
+    trainer = Trainer()
+    with kw.kept_training_weights(model, trainer) as kept:
+        monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+        trainer.training_step()
+        assert kept._room.thread.is_alive()
+        monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 29)
+        trainer.training_step()
+        assert not kept._room.thread.is_alive() and not dd._TRAINING_BYTES[0]

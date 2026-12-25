@@ -159,6 +159,7 @@ class kept_training_weights:
 
     def _give_back(self):
         """Between two steps only: a checkpoint recompute must find the weights its forward used."""
+        self._room.close()
         self._room.left = 0
         for module in self._patched:
             kept = getattr(module.__dict__.get("forward"), "_unsloth_kept_weight", None)
