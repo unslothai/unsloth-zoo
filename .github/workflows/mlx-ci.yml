@@ -145,6 +145,9 @@ jobs:
       - name: tests/test_mlx_lean_lora.py
         run: python -m pytest tests/test_mlx_lean_lora.py -v -rs
 
+      - name: tests/test_mlx_keep_layers.py
+        run: python -m pytest tests/test_mlx_keep_layers.py -v -rs
+
       - name: tests/test_mlx_save_over_source.py
         # Saving safetensors back over the file they were loaded from. mlx 0.32.1
         # made that fail, which is what took this job red on 2026-08-18.

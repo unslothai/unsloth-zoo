@@ -359,14 +359,6 @@
       "reason": "Second attempt only: the source is the loaded repo, the model was loaded with trust_remote_code, and code is pinned to the trusted commit."
     },
     {
-      "file": "unsloth_zoo/saving_utils.py",
-      "rule": "unsafe-deserialize",
-      "sink": "torch.load",
-      "digest": "2050c7fdd98e6c78",
-      "count": 1,
-      "reason": "Reads back a .pt file this function just wrote with torch.save into a temporary location; never a downloaded file."
-    },
-    {
       "file": "unsloth_zoo/sparse_mqa_kernel.py",
       "rule": "dynamic-import",
       "sink": "spec_from_file_location",
