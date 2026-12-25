@@ -250,12 +250,16 @@ def _stop_row_reader(sock, process):
         process.wait()
 
 
+# A cold row costs its reader about 30 us of kernel time, which two processes overlap; a third gains nothing.
+_ROW_READERS = 2
+
+
 class _RowReader:
-    """A single outstanding batch of mapped PLE rows, read in a separate process outside this one's GIL."""
+    """A single outstanding batch of mapped PLE rows, read in separate processes outside this one's GIL."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.sock = None
+        self.socks, self.stops, self.counts = [], [], []
         self.disabled = False
 
     def _start(self, tables):
@@ -264,26 +268,29 @@ class _RowReader:
         fds = {fd for table in fields for fd, _, _ in table}
         info = json.dumps(fields).encode()
         source = _row_reader_source()
-        parent, child = socket.socketpair()
-        try:
-            with child:
-                process = subprocess.Popen([sys.executable, "-I", "-S", "-c", source, str(child.fileno())],
-                                           pass_fds = (*fds, child.fileno()), stdin = subprocess.DEVNULL)
-        except BaseException:
-            parent.close()
-            raise
-        self.close = weakref.finalize(self, _stop_row_reader, parent, process)
-        self.sock = parent
-        parent.settimeout(5)
-        parent.sendall(struct.pack("I", len(info)) + info)
+        for _ in range(_ROW_READERS):
+            parent, child = socket.socketpair()
+            try:
+                with child:
+                    process = subprocess.Popen([sys.executable, "-I", "-S", "-c", source, str(child.fileno())],
+                                               pass_fds = (*fds, child.fileno()), stdin = subprocess.DEVNULL)
+            except BaseException:
+                parent.close()
+                raise
+            self.stops.append(weakref.finalize(self, _stop_row_reader, parent, process))
+            self.socks.append(parent)
+            parent.settimeout(5)
+            parent.sendall(struct.pack("I", len(info)) + info)
 
     def _release(self, complete):
         # A partial message would shift every subsequent reply, even after an interrupt.
         try:
             if not complete:
                 self.disabled = True
-                if self.sock is not None:
-                    self.close()
+                for sock in self.socks:   # every reader sees EOF before the first wait
+                    sock.close()
+                for stop in self.stops:
+                    stop()
         finally:
             self.lock.release()
 
@@ -294,9 +301,12 @@ class _RowReader:
         try:
             if self.disabled:
                 return False
-            if self.sock is None:
+            if not self.socks:
                 self._start(tables)
-            self.sock.sendall(bytes([len(pairs)]) + pairs.tobytes())
+            parts = np.array_split(pairs, len(self.socks))
+            self.counts = [len(part) for part in parts]
+            for sock, part in zip(self.socks, parts):
+                sock.sendall(bytes([len(part)]) + part.tobytes())
             sent = True
             return True
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -305,10 +315,10 @@ class _RowReader:
             if not sent:
                 self._release(False)
 
-    def receive(self, size):
+    def receive(self, row_bytes):
         data = None
         try:
-            data = _receive_exactly(self.sock, size)
+            data = b"".join([_receive_exactly(sock, count * row_bytes) for sock, count in zip(self.socks, self.counts)])
             return data
         except (OSError, EOFError):
             return None
@@ -1150,7 +1160,7 @@ class DiskEmbedding(nn.Module):
                 return None  # leave ordinary reads for the fill
 
             def collect(abandon):
-                data = reader.receive(len(miss) * ends[-1])
+                data = reader.receive(ends[-1])
                 if abandon:
                     return
                 if data is None:
