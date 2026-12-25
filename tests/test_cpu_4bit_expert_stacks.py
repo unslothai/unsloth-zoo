@@ -380,6 +380,23 @@ def test_merged_save_reloads_in_16bit(checkpoint, layout, tmp_path, monkeypatch)
 
 
 @_plain
+def test_a_merged_gpt_oss_kept_in_4bit_is_saved_dense(tmp_path, monkeypatch):
+    packed, dense = _write("gpt_oss", tmp_path)
+    model = _peft(_load(packed), target_modules = ["q_proj", "v_proj"])
+    _randomize(model)
+    model = model.merge_and_unload()
+    want = _logits(model)
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "0")
+    with pytest.raises(NotImplementedError, match = "Nothing was written"):  # it would write one tensor per expert
+        model.save_pretrained_merged(str(tmp_path / "copied"), _Tokenizer())
+    assert not (tmp_path / "copied").exists()
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1")
+    model.save_pretrained_merged(str(tmp_path / "merged"), _Tokenizer(), dtype = torch.float32)
+    assert load_file(str(tmp_path / "merged" / "model.safetensors")).keys() == load_file(dense + "/model.safetensors").keys()
+    assert torch.allclose(_logits(_load(str(tmp_path / "merged"), load_in_4bit = False)), want, atol = 1e-4)
+
+
+@_plain
 def test_dense_4bit_checkpoint_merges(tmp_path, monkeypatch):
     """No experts at all: transformers 5 keeps bitsandbytes' load operation as a conversion to reverse at the save, and it
     has no reverse, so the merged save of every -bnb-4bit repo was refused."""

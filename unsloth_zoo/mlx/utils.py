@@ -19486,6 +19486,15 @@ def _restore_mlx_model_state(model, snapshot):
     mx.clear_cache()
 
 
+def live_state(model):
+    """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
+    in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    if not unread or any(isinstance(value, mx.array) for value in model.values()):
+        return model.state
+    return {name: child for name, child in model.state.items() if name not in unread}
+
+
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
     adapter_state = getattr(model, "_unsloth_released_adapter_state", False)
     if getattr(model, "_unsloth_vision_released", False) and (whole_model or adapter_state):
@@ -19494,6 +19503,9 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
             f"Unsloth: this model's {what} were released for text-only use; "
             f"{action} needs the model loaded without drop_vision_weights."
         )
+    if whole_model and getattr(model, "_unsloth_unread_modules", ()):
+        from .loader import read_unread_weights
+        read_unread_weights(model)
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
