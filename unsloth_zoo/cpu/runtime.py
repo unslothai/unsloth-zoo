@@ -1394,7 +1394,6 @@ def available_ram():
 
 
 _COPY_RESERVE_MAX, _TRAINING_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 2 << 30, 3 << 30, 1 << 30, 0.2
-_STEP_LEAVES = 1 << 30
 _COPY_GIVE_BACK = 3 << 29  # 1.5 GB
 
 
@@ -1437,47 +1436,110 @@ def room_for(wanted, read):
     return read() if room < wanted and _trim_reused_heap() else room
 
 
+def _step_leaves():
+    """Bytes that a training step should leave free at its lowest moment: 0.5 GB with 4 GB of RAM, 1 GB from 10 GB on."""
+    return copy_ram_reserve() // 2
+
+
 class _KeptBesideSteps:
-    """Free RAM before a rollout does not tell what the training step after it needs. Where RAM is tight, the lowest free
-    RAM of each training step is noted: the next rollout keeps as many layers as would have left the step 1 GB."""
+    """Free RAM before a rollout does not tell what the training after it needs. Where RAM is tight, the lowest free RAM
+    of each training step is noted, without its rollout: a GRPO trainer generates inside of the step. The next rollout
+    keeps as many layers as would have left the training ``_step_leaves()``. In the same way the lowest free RAM of a
+    rollout decides how much the next one may unpack for its own length."""
 
     def __init__(self):
+        self.watcher = None
         self.reset()
 
     def reset(self):
-        self.low, self.new, self.partial = None, True, False
+        self._stop()
+        self.low, self.new, self.partial, self.in_step = None, True, False, False
+        self.expected, self.futile = None, False
+        self.rollout_low, self.unpacked, self.depth = None, 0, 0
 
-    def rollout(self):
+    def _stop(self):
+        watcher, self.watcher = self.watcher, None
+        if watcher is not None:
+            watcher.close()
+        return watcher
+
+    def _watch_if_tight(self, every = 0.05):
+        """Some layers did not fit, or it starts with less than twice the RAM that copies leave free."""
+        available = None if self.partial else available_ram()
+        if self.partial or available is not None and available < 2 * copy_ram_reserve():
+            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
+            from .kept_weights import _Room
+            self.watcher = _Room(every)
+            self.watcher.watch()
+        return self.watcher is not None
+
+    def start_step(self):
+        self._stop()
+        self.in_step = True
+        self._watch_step()
+
+    def _watch_step(self):
+        if not self._watch_if_tight() and self.new:
+            self.low = None
+
+    def end_step(self):
+        self.in_step, watcher = False, self._stop()
+        if watcher is not None:
+            self.note(watcher.low)
+
+    def start_rollout(self):
+        self.depth += 1
+        if self.depth > 1:  # PEFT's generate calls the model's
+            return
+        self._stop()
+        if self.in_step:
+            self._watch_if_tight(0.25)  # what a rollout unpacks stays until its end
         self.new, self.partial = True, False
 
-    def watch_this_step(self):
-        """Some layers did not fit, or the step starts with less than twice the RAM that copies leave free."""
-        available = None if self.partial else available_ram()
-        watch = self.partial or available is not None and available < 2 * copy_ram_reserve()
-        if watch:
-            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
-        elif self.new:
-            self.low = None
-        return watch
+    def end_rollout(self):
+        self.depth = max(0, self.depth - 1)
+        if self.depth:
+            return
+        watcher = self._stop()
+        self.rollout_low = None if watcher is None else watcher.low
+        if self.in_step:
+            allow_heap_trim()
+            self._watch_step()
+
+    def temporary_room(self, room):
+        """Of the ``room`` for weights unpacked for one rollout, what would have left the last one ``_step_leaves()``."""
+        if self.rollout_low is None:
+            return room
+        return max(0, min(room, self.unpacked + (self.rollout_low - _step_leaves()) / _local_world_size()))
 
     def note(self, low):  # gradient accumulation: several steps between two rollouts
         self.low = low if self.new else min(self.low, low)
         self.new = False
+        if self.expected is not None and low < self.expected:
+            self.futile = True  # something else took the RAM of the dropped copies: dropping more only costs time
+        self.expected = None
 
     def changed(self, size):
         """Copies of ``size`` bytes were made, or dropped if negative, since that step."""
         if self.low is not None:
             self.low -= size
+        if self.rollout_low is not None:
+            self.rollout_low -= size
 
     def room(self, room):
-        return room if self.low is None else max(0, min(room, (self.low - _STEP_LEAVES) / _local_world_size()))
+        return room if self.low is None else max(0, min(room, (self.low - _step_leaves()) / _local_world_size()))
 
     def shrink(self, modules, drop):
-        """Drops copies, the last layer first, until the last step would have left 1 GB."""
+        """Drops copies, the last layer first, until the last step would have left enough."""
+        if self.low is None or self.futile:
+            return
+        before = self.low
         for module in reversed(modules):
-            if self.low is None or self.low >= _STEP_LEAVES:
-                return
+            if self.low >= _step_leaves():
+                break
             self.changed(-drop(module) * _local_world_size())
+        if self.low > before:
+            self.expected = (before + self.low) / 2
 
 
 kept_beside_steps = _KeptBesideSteps()

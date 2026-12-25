@@ -460,7 +460,9 @@ def test_ram_is_short_reads_again_after_the_heap_was_trimmed(monkeypatch):
 
 def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
     kept, gb = runtime._KeptBesideSteps(), 1 << 30
+    rollout = lambda: (kept.start_rollout(), kept.end_rollout())
     assert kept.room(5 * gb) == 5 * gb  # before the first step
     kept.note(3 * gb)
     kept.note(2 * gb)  # the second half of the same step
@@ -468,22 +470,60 @@ def test_what_a_training_step_left_free_limits_new_copies(monkeypatch):
     assert kept.room(5 * gb) == gb and kept.room(gb // 2) == gb // 2
     kept.changed(gb // 2)
     assert kept.room(5 * gb) == gb // 2  # also for a second rollout before the next step
-    kept.rollout()
+    rollout()
     kept.note(3 * gb)
     assert kept.room(5 * gb) == 2 * gb
     copies = {name: gb // 4 for name in "abcd"}
     kept.shrink(list("abcd"), lambda name: copies.pop(name, 0))
     assert len(copies) == 4  # the step left enough
-    kept.rollout()
+    rollout()
     kept.note(gb // 2)
     assert kept.room(5 * gb) == 0
     kept.shrink(list("xabcdy"), lambda name: copies.pop(name, 0))
     assert set(copies) == {"a", "b"} and kept.room(5 * gb) == 0
-    kept.rollout()
+    rollout()
+    kept.note(5 * gb // 8)  # half a GB was dropped, an eighth arrived: something else takes the RAM
+    kept.shrink(list("abcd"), lambda name: copies.pop(name, 0))
+    assert kept.futile and set(copies) == {"a", "b"}
+    rollout()
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 * gb)
-    assert not kept.watch_this_step() and kept.room(5 * gb) == 5 * gb  # RAM is free again
-    monkeypatch.setattr(runtime, "available_ram", lambda: gb)
-    assert kept.watch_this_step()
+    kept.start_step()
+    assert kept.watcher is None and kept.room(5 * gb) == 5 * gb  # RAM is free again
+    kept.end_step()
+    assert kept.room(5 * gb) == 5 * gb
+
+
+def test_the_rollout_inside_a_training_step_is_not_measured(monkeypatch):
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 16 << 30)
+    kept, gb, free, trims = runtime._KeptBesideSteps(), 1 << 30, [3 << 30], []
+    monkeypatch.setattr(runtime, "available_ram", lambda: free[0])
+    monkeypatch.setattr(runtime, "_trim_reused_heap", lambda: trims.append(1))
+    kept.start_step()
+    assert kept.temporary_room(5 * gb) == 5 * gb  # no rollout yet
+    free[0] = gb // 4  # while the rollout holds 1 GB of unpacked weights
+    kept.start_rollout()
+    kept.start_rollout(), kept.end_rollout()  # PEFT's generate calls the model's
+    kept.unpacked = gb
+    kept._stop, stop = lambda: free.__setitem__(0, 2 * gb) or stop(), kept._stop
+    kept.end_rollout()
+    del kept._stop
+    assert kept.watcher is not None and kept.rollout_low == gb // 4
+    kept.end_step()
+    assert kept.low == 2 * gb and kept.watcher is None and len(trims) == 3
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
+    assert kept.temporary_room(5 * gb) == gb // 4  # 0.75 GB less, so that 1 GB stays free
+    assert kept.temporary_room(gb // 8) == gb // 8
+    kept.changed(-gb // 2)
+    assert kept.temporary_room(5 * gb) == 3 * gb // 4
+    kept.start_rollout()
+    kept.end_rollout()  # outside of a step, such as an evaluation
+    assert kept.watcher is None and kept.temporary_room(5 * gb) == 5 * gb
+
+
+@pytest.mark.parametrize("usable, leaves", [(4, 0.5), (8, 0.8), (10, 1), (64, 1)])
+def test_what_a_training_step_leaves(monkeypatch, usable, leaves):
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable << 30)
+    assert abs(runtime._step_leaves() - leaves * 2 ** 30) < 2
 
 
 @pytest.mark.parametrize("left_by_the_step, then", [(1 << 30, "same"), (3 << 30, "more"), ((1 << 30) - 20000, "fewer"), (1 << 20, "none")])

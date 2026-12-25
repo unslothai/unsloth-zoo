@@ -50,15 +50,16 @@ def _wanted(kind):
 class _Room:
     """Bytes the layers may still keep; None while a thread watches the free RAM of the first steps."""
 
-    def __init__(self):
+    def __init__(self, every = 0.05):
         self.left, self.low, self.seen, self.thread, self.stop = None, float("inf"), {}, None, threading.Event()
+        self.every = every  # seconds between two readings
         self.step = float("nan")  # counted if there is a trainer; nan equals no step
 
     def _watch(self):
         from .runtime import available_ram
         while True:
             self.low = min(self.low, available_ram() or 0)
-            if self.stop.wait(0.05):
+            if self.stop.wait(self.every):
                 return
 
     def watch(self):
@@ -160,15 +161,11 @@ class kept_training_weights:
             if ram_is_short():
                 self._give_back()
                 release_kept_packs(self.model)
-            if not kept_beside_steps.watch_this_step():
-                return original(*args, **kwargs)
-            watched = _Room()
-            watched.watch()
+            kept_beside_steps.start_step()
             try:
                 return original(*args, **kwargs)
             finally:
-                watched.close()
-                kept_beside_steps.note(watched.low)
+                kept_beside_steps.end_step()
         self.trainer.training_step = training_step
 
     def _give_back(self):

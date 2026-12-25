@@ -3627,7 +3627,6 @@ def _unpack_encoding_generate(generate):
         restore = False
         decode16 = None
         allow_heap_trim()
-        kept_beside_steps.rollout()
         if isinstance(self, torch.nn.Module) and not self.training:
             # Inference-only loads and for_inference: fp32 frozen weights (a training-time callback keeps bf16).
             _frozen_bf16_for(self, training = False)
@@ -3640,6 +3639,7 @@ def _unpack_encoding_generate(generate):
                 torch.set_num_threads(threads)
         except Exception:
             threads = None
+        kept_beside_steps.start_rollout()
         try:
             rows, new_tokens = _rollout_shape(self, args, kwargs) if isinstance(self, torch.nn.Module) else (None, None)
             fp32_copy = isinstance(self, torch.nn.Module) and self.training and \
@@ -3686,6 +3686,7 @@ def _unpack_encoding_generate(generate):
             if restore:
                 with torch.inference_mode(False):
                     set_bf16_stored_dtype(self, torch.bfloat16)
+            kept_beside_steps.end_rollout()
     wrapper._unsloth_cpu = True
     return wrapper
 

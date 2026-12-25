@@ -221,3 +221,15 @@ def test_the_output_layer_is_packed_last(monkeypatch):
     monkeypatch.setattr(dd, "_kept_room", lambda: size - 1)
     assert dd._kept_packs(found, "onednn", 2) == {}
     assert built == found[:-1]
+
+
+def test_which_weights_fp16_holds():
+    w = torch.randn(200, 64) * 0.02
+    assert dd._fits_fp16(w) and dd._fits_fp16(torch.zeros(3, 8)) and dd._fits_fp16(torch.full((3, 8), 65504.0))
+    for row, value in ((0, 1e6), (130, float("inf")), (199, float("nan"))):
+        bad = w.clone()
+        bad[row, 3] = value
+        assert not dd._fits_fp16(bad)
+    small = w.clone()
+    small[150] *= 1e-6
+    assert not dd._fits_fp16(small)

@@ -107,9 +107,9 @@ def _numel(found):
 
 def _temporary_room(found):
     """For the float32 weights of the layers without a pack, which one rollout unpacks."""
-    from .runtime import room_for, room_for_copies
+    from .runtime import kept_beside_steps, room_for, room_for_copies
     without = [(module, kind) for module, kind in found if module not in _KEPT and kind != "head"]
-    return room_for(4 * _numel(without), lambda: room_for_copies(_RAM_SHARE, temporary = True))
+    return kept_beside_steps.temporary_room(room_for(4 * _numel(without), lambda: room_for_copies(_RAM_SHARE, temporary = True)))
 
 
 def _kept_enabled():
@@ -139,10 +139,11 @@ def release_kept_packs(model):
 
 
 def _fits_fp16(weight):
-    half = weight.half().float()
-    if not bool(torch.isfinite(half).all()):
-        return False
-    return bool(((half - weight).norm(dim = 1) <= _FP16_ROW_ERROR * weight.norm(dim = 1)).all())
+    for rows in weight.split(64):  # in the cache: over ten times faster than the whole weight at once
+        error = rows.half().float().sub_(rows)
+        if not bool((error.norm(dim = 1) <= _FP16_ROW_ERROR * rows.norm(dim = 1)).all()):  # an infinity gives NaN
+            return False
+    return True
 
 
 def _pack_library(dtype, model, rows):
@@ -273,6 +274,7 @@ def _autocast_dtype():
 
 
 def _dense_forward(module, kind, forward, room):
+    """``room``: bytes that may still be unpacked, bytes that are."""
     kept = {}
     numel = module.in_features * module.out_features
 
@@ -288,11 +290,12 @@ def _dense_forward(module, kind, forward, room):
         weight = kept.get(key, None)
         if weight is None:
             if kept:
-                room[0] += numel * next(iter(kept))[0].itemsize
+                size = numel * next(iter(kept))[0].itemsize
+                room[:] = room[0] + size, room[1] - size
                 kept.clear()
             if numel * dtype.itemsize > room[0]:
                 return forward(x)
-            room[0] -= numel * dtype.itemsize
+            room[:] = room[0] - numel * dtype.itemsize, room[1] + numel * dtype.itemsize
             weight = kept[key] = _decode(module, kind, dtype)
         ENGAGED[0] += 1
         bias = None if module.bias is None else module.bias.to(dtype)
@@ -305,26 +308,27 @@ class dense_decode:
     def __init__(self, model, new_tokens = None, rows = None):
         self.model, self.new_tokens, self.rows = model, new_tokens, rows
         self.active = 0
-        self._patched = []
+        self._patched, self._room = [], [0, 0]
 
     def _eligible(self):
         if not _enabled() or not isinstance(self.model, torch.nn.Module) or \
                 (self.new_tokens is not None and self.new_tokens < _MIN_NEW_TOKENS):
-            return [], [0]
+            return [], 0
         found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
-            return [], [0]
+            return [], 0
         from .runtime import allow_heap_trim, ram_is_short
         if ram_is_short():
             release_kept_packs(self.model)
             allow_heap_trim()  # the packs are free now, but still in the heap
-        return found, [_temporary_room(found)]
+        return found, _temporary_room(found)
 
     def __enter__(self):
         try:
             found, room = self._eligible()
         except Exception:
-            found, room = [], [0]
+            found, room = [], 0
+        room = self._room = [room, 0]
         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
         packs = _rollout_packs(self.model, found + head, self.rows, room)
         for module, kind in found + head:
@@ -342,7 +346,8 @@ class dense_decode:
             if before is not None:
                 module.forward = before
         if self._patched:
-            from .runtime import _trim_if_idle
+            from .runtime import _trim_if_idle, kept_beside_steps
+            kept_beside_steps.unpacked = self._room[1]
             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
         self._patched = []
         return False
