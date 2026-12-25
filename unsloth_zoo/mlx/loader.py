@@ -10108,16 +10108,18 @@ def _leave_media_weights_unread(model, model_dir=None, text_only=True) -> None:
 
     if getattr(model, "language_model", None) is None:
         return
+    # LoRA, DoRA and exports match the exact class of a plain nn.Linear projector, so it keeps that and is read at load.
+    plain = lambda child: type(child).__module__.startswith("mlx.")
     shared = {id(module) for module in model.language_model.modules()}
     model._unsloth_unread_modules = frozenset(  # a tuple would become part of the module's state
         name for name, child in model.children().items()
         if name != "language_model" and callable(getattr(child, "modules", None))
         and not any(id(module) in shared for module in child.modules())
-        and (text_only or _used_as_a_whole(model, name)))
+        and (text_only or not plain(child) and _used_as_a_whole(model, name)))
     model._unsloth_unread_files = frozenset(
         (os.path.realpath(path), _vlm_file_identity(path)) for path in (Path(model_dir).glob("*.safetensors") if model_dir else ()))
     for name in model._unsloth_unread_modules:
-        if callable(getattr(type(model[name]), "__call__", None)):
+        if callable(getattr(type(model[name]), "__call__", None)) and not plain(model[name]):
             model[name].__class__ = _reads_when_called(type(model[name]))
             object.__setattr__(model[name], "_unsloth_unread_files", model._unsloth_unread_files)
 

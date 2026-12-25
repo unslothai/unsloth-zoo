@@ -27,12 +27,16 @@ loader = pytest.importorskip("unsloth_zoo.mlx.loader")
 utils = pytest.importorskip("unsloth_zoo.mlx.utils")
 
 
+class _Tower(nn.Linear):
+    pass
+
+
 class _Model(nn.Module):
     def __init__(self, path, tied = False):
         super().__init__()
         weights = mx.load(str(path))
         for name in ("language_model", "vision_tower", "audio_tower"):
-            self[name] = nn.Linear(512, 512, bias = False)
+            self[name] = _Tower(512, 512, bias = False)
             self[name].weight = weights[name]
         if tied:
             self.projector = self.language_model
@@ -157,6 +161,19 @@ def test_a_class_put_on_a_tower_after_the_load_stays(checkpoint, ahead):
         assert type(model.vision_tower) is Doubled
 
 
+@pytest.mark.parametrize("dora", [False, True])
+@pytest.mark.parametrize("text_only", [False, True])
+def test_a_plain_linear_projector_still_takes_lora_and_exports(checkpoint, text_only, dora):
+    model = _Model(checkpoint)
+    model.projector = nn.Linear(512, 512)
+    loader._leave_media_weights_unread(model, text_only = text_only)
+    assert ("projector" in model._unsloth_unread_modules) is text_only
+    model.projector = loader._mlx_lora_from_base(
+        model.projector, {"rank": 4, "scale": 1.0, "dropout": 0.0, "use_dora": dora},
+        specs = loader._mlx_lora_type_specs(), path = "projector")
+    assert utils._lora_module_types(model)[1] == {}
+
+
 @pytest.mark.parametrize("key, read", [("pixel_values", True), ("input_features", True), ("input_ids", False)])
 def test_training_on_images_or_clips_reads_them_before_the_first_step(checkpoint, key, read):
     model = _Model(checkpoint)
@@ -164,7 +181,7 @@ def test_training_on_images_or_clips_reads_them_before_the_first_step(checkpoint
     model.freeze()
     loader.read_trained_weights(model, {key: mx.ones((1, 4)), "pixel_values_videos": None})
     assert ("vision_tower" in utils.live_state(model)) is read
-    assert (type(model.vision_tower) is nn.Linear) is read
+    assert (type(model.vision_tower) is _Tower) is read
 
 
 def test_every_step_the_trainer_compiles_or_evaluates_uses_the_live_state():
