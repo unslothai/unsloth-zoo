@@ -16,6 +16,7 @@
 
 """A vision-language model leaves its vision and audio weights unread until something needs them, without losing them."""
 
+import gc
 import os
 import threading
 
@@ -50,8 +51,13 @@ def checkpoint(tmp_path):
     return path
 
 
+def _active_memory():
+    gc.collect()  # else a model of an earlier test can go while this one is measured
+    return mx.get_active_memory()
+
+
 def _held(model):
-    before = mx.get_active_memory()
+    before = _active_memory()
     loader._eval_in_chunks(loader._resident_parameters(model))
     return mx.get_active_memory() - before
 
@@ -102,7 +108,7 @@ def test_a_compiled_training_step_does_not_read_them(checkpoint):
         grads = nn.value_and_grad(model, lambda x: model.language_model(x).square().mean())(x)[1]
         model.language_model.weight = model.language_model.weight - grads["language_model"]["weight"]
 
-    before, held = mx.array(model.language_model.weight), mx.get_active_memory()
+    before, held = mx.array(model.language_model.weight), _active_memory()
     compiled = mx.compile(step, inputs = state, outputs = state)
     for _ in range(2):
         compiled(x)
@@ -134,7 +140,7 @@ def test_the_first_image_reads_only_what_it_uses(checkpoint, compiled):
     model.freeze()
     _held(model)
     assert isinstance(model.vision_tower, native) and type(model.vision_tower) is not native
-    held, step = mx.get_active_memory(), lambda x: model.vision_tower(x)
+    held, step = _active_memory(), lambda x: model.vision_tower(x)
     step = mx.compile(step, inputs = [utils.live_state(model)]) if compiled else step
     for _ in range(2):
         assert mx.array_equal(step(x), expected).item()
