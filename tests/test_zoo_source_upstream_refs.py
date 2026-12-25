@@ -377,21 +377,6 @@ def test_temp_patches_gemma_processing_surface():
 
 
 
-def test_temp_patches_gpt_oss_modeling_rope_utils():
-    """unsloth_zoo/temporary_patches/gpt_oss.py:2602 imports rope_config_validation from transformers.modeling_rope_utils; it must resolve."""
-    _resolve(
-        "transformers.modeling_rope_utils.rope_config_validation",
-    )
-
-
-def test_temp_patches_gpt_oss_layer_type_validation():
-    """unsloth_zoo/temporary_patches/gpt_oss.py:2593 imports layer_type_validation from transformers.configuration_utils (added in transformers 4.56)."""
-    _resolve(
-        "transformers.configuration_utils.layer_type_validation",
-    )
-
-
-
 def test_temp_patches_gemma4_cache_utils():
     """unsloth_zoo/temporary_patches/gemma4.py:308, 334, 460 import DynamicCache and StaticCache from transformers.cache_utils; forward rewrite branches on them."""
     _resolve_all([

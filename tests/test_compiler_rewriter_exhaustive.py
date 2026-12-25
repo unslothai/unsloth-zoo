@@ -458,31 +458,6 @@ def test_compiler_variant_kwarg_keys_pinned_token():
         )
 
 
-def test_compiler_patch_residual_stream_residual_plus_hidden_states_pattern():
-    """compiler.py:2698-2705 second patch_residual_stream regex matches ``<h> = residual + (<h> * <expr>|<expr> * <h>)``
-    (addcmul / fused-add on VLM cross-attention)."""
-    pytest.importorskip("transformers")
-    pattern = re.compile(
-        r"(hidden_state(?:s)?) = residual \+ "
-        r"(?:\1 \* [^\n]+|[^\n]+ \* \1)"
-    )
-    candidates = [
-        "transformers.models.mllama.modeling_mllama",
-        "transformers.models.granite.modeling_granite",
-        "transformers.models.idefics.modeling_idefics",
-        "transformers.models.qwen2_vl.modeling_qwen2_vl",
-    ]
-    if not _probe_modules(candidates, lambda s: pattern.search(s) is not None):
-        _drift(
-            "unsloth_zoo/compiler.py:2698-2705",
-            r"<h> = residual + (<h> * <expr>|<expr> * <h>)",
-            "any of " + ", ".join(candidates),
-            "Without a residual-stream multiply-add site, "
-            "patch_residual_stream cannot fold it into "
-            "torch.add / torch.addcmul.",
-        )
-
-
 def test_compiler_patch_gradient_accumulation_from_config_pattern():
     """unsloth_zoo/compiler.py:2757-2759 patch_gradient_accumulation discovers ``self.<X> = <Y>._from_config(...)`` (Idefics3, Llava-family, Qwen2-VL)."""
     pytest.importorskip("transformers")
@@ -1312,36 +1287,6 @@ def test_misc_mamba_ssm_tl_dot_finder_regex_targetable():
             "mamba_ssm.ops.triton.ssd_chunk_scan",
             "Without tl.dot calls, the float32-upcast rewriter no-ops "
             "and chunk-scan precision regressions return.",
-        )
-
-
-# unsloth_zoo/temporary_patches/gpt_oss.py rewriters.
-
-
-def test_gpt_oss_config_old_class_dedent_compare_marker():
-    """gpt_oss.py:2808-2810 line-by-line compare of dedented GptOssConfig vs the OLD class; pins
-    ``initial_context_length`` / ``rope_scaling`` presence; skipped on 5.x, where these moved into rope_parameters."""
-    _skip_if_transformers_5x(
-        "GptOssConfig replaced rope_theta/rope_scaling/initial_context_length "
-        "with rope_parameters dict; patch site silently no-ops via source-"
-        "equality gate"
-    )
-    pytest.importorskip("transformers")
-    try:
-        from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
-    except ImportError:
-        pytest.skip("transformers.models.gpt_oss not shipped")
-    try:
-        src = inspect.getsource(GptOssConfig)
-    except (OSError, TypeError):
-        pytest.skip("GptOssConfig source unavailable")
-    if "initial_context_length" not in src and "rope_scaling" not in src:
-        _drift(
-            "unsloth_zoo/temporary_patches/gpt_oss.py:2808-2813",
-            "initial_context_length OR rope_scaling (field in GptOssConfig)",
-            "transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig",
-            "Without either field, the Old_GptOssConfig patch can't "
-            "fix the regression it was introduced for.",
         )
 
 

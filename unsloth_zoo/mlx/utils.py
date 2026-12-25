@@ -7521,6 +7521,15 @@ def _vlm_size_factor(processor):
     return None
 
 
+def _vlm_clip_frames(processor):
+    """Frames per clip the processor takes at inference (Gemma 4: 32); None reads clips at 2 frames per second."""
+    video_processor = getattr(processor, "video_processor", None)
+    if video_processor is None:
+        return None
+    from unsloth_zoo.vision_utils import _fixed_frame_count
+    return _fixed_frame_count(video_processor)
+
+
 def _extract_vlm_media(
     item,
     messages,
@@ -7528,9 +7537,12 @@ def _extract_vlm_media(
     *,
     suppress_process_errors=False,
     size_factor=None,
+    clip_frames=None,
 ):
     """Returns (images, videos, video_kwargs); videos are decoded frame arrays, never paths."""
     factor_kwargs = {} if size_factor is None else {"size_factor": size_factor}
+    if clip_frames:
+        factor_kwargs["clip_frames"] = clip_frames
     images = []
     videos = []
     video_kwargs = {}
@@ -7660,6 +7672,7 @@ def _extract_vlm_media(
                 frames, fps = fetch_video(
                     _video_element_dict(video), return_video_sample_fps=True,
                     **({"image_factor": size_factor} if size_factor is not None else {}),
+                    **({"clip_frames": clip_frames} if clip_frames else {}),
                 )
                 decoded.append(frames)
                 sampled_fps.append(fps)
@@ -7691,7 +7704,9 @@ def _extract_vlm_images(
     return images
 
 
-def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size, size_factor=None):
+def _extract_vlm_pc_media(
+    item, prompt_messages, completion_messages, image_size, size_factor=None, clip_frames=None,
+):
     """Extract VLM PC media with CUDA's embedded-then-top-level preference."""
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
@@ -7703,6 +7718,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
             }
         images, videos, video_kwargs = _extract_vlm_media(
             item, messages, image_size, suppress_process_errors=True, size_factor=size_factor,
+            clip_frames=clip_frames,
         )
         if images or videos:
             return images, videos, video_kwargs
@@ -7730,7 +7746,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
     clips = item.get("videos") if item.get("videos") is not None else item.get("video")
     if clips is not None:
         _, videos, video_kwargs = _extract_vlm_media(
-            {"videos": clips}, [], image_size, size_factor=size_factor,
+            {"videos": clips}, [], image_size, size_factor=size_factor, clip_frames=clip_frames,
         )
     return _resize_vlm_images(images, image_size), videos, video_kwargs
 
@@ -10030,7 +10046,7 @@ def _collate_vlm_prompt_completion_batch(
             prompt_completion_text = _render_vlm_messages(processor, combined)
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor),
+                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
             prompt_text = _common_text_prefix(
                 prompt_text, prompt_completion_text,
@@ -10039,7 +10055,7 @@ def _collate_vlm_prompt_completion_batch(
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor),
+                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
             completion_text = str(completion)
 
@@ -10296,6 +10312,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             )
         images, videos, video_kwargs = _extract_vlm_media(
             item, messages, image_size, size_factor=_vlm_size_factor(processor),
+            clip_frames=_vlm_clip_frames(processor),
         )
         audio = _extract_vlm_audio(item, messages, processor)
         if raw is not item or isinstance(item, list):
@@ -19469,6 +19486,15 @@ def _restore_mlx_model_state(model, snapshot):
     mx.clear_cache()
 
 
+def live_state(model):
+    """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
+    in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    if not unread or any(isinstance(value, mx.array) for value in model.values()):
+        return model.state
+    return {name: child for name, child in model.state.items() if name not in unread}
+
+
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
     adapter_state = getattr(model, "_unsloth_released_adapter_state", False)
     if getattr(model, "_unsloth_vision_released", False) and (whole_model or adapter_state):
@@ -19477,6 +19503,9 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
             f"Unsloth: this model's {what} were released for text-only use; "
             f"{action} needs the model loaded without drop_vision_weights."
         )
+    if whole_model and getattr(model, "_unsloth_unread_modules", ()):
+        from .loader import read_unread_weights
+        read_unread_weights(model)
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,

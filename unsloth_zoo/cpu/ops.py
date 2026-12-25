@@ -1825,8 +1825,10 @@ def set_bf16_stored_dtype(model, dtype, frozen_only = False):
             if isinstance(copies, torch.nn.ModuleDict):
                 saved.update(id(m) for m in copies.modules())
     for module in model.modules():
-        weight = getattr(module, "weight", None)
-        if not isinstance(module, Bf16StoredLinear) or weight is None or weight.dtype == dtype:
+        if not isinstance(module, Bf16StoredLinear):
+            continue  # before its weight is read: a packed GGUF layer unpacks for that
+        weight = module.weight
+        if weight is None or weight.dtype == dtype:
             continue
         if dtype == torch.bfloat16:
             if not getattr(module, "_unsloth_upcast", False) or weight.requires_grad:

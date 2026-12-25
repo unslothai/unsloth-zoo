@@ -189,3 +189,18 @@ def test_an_error_inside_generate_restores_the_modules():
         with dd.dense_decode(model, 8):
             raise RuntimeError("stop")
     assert not any("forward" in m.__dict__ for m in model.modules())
+
+
+def test_switching_the_stored_dtype_unpacks_no_packed_layer():
+    """get_peft_model, for_inference and for_training run it over every module."""
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu.ops import Bf16StoredLinear, set_bf16_stored_dtype
+    model = _model("gguf")
+    model.lm_head = torch.nn.Linear(64, 64, bias = False).bfloat16().requires_grad_(False)
+    model.lm_head.__class__ = Bf16StoredLinear
+    model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
+    packed = [m for m in model.modules() if isinstance(m, PackedLinear)]
+    for m in packed:
+        m.decodes = 0
+    assert [set_bf16_stored_dtype(model, dtype) for dtype in (torch.float32, torch.bfloat16)] == [1, 1]
+    assert len(packed) == 14 and {m.decodes for m in packed} == {0}

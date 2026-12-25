@@ -1127,6 +1127,7 @@ def time_limit(seconds: float, *, strict: bool = True, leeway: float = 0.05):
 pass
 
 import multiprocessing as mp
+from multiprocessing import util as mp_util
 import traceback
 
 class RemoteTracebackError(RuntimeError):
@@ -1685,6 +1686,8 @@ _OPENENV_CHILDREN_LOCK = threading.Lock()
 # without a claim two launches both spawn and orphan one child.
 _OPENENV_RESERVED = set()
 
+_OPENENV_EXIT_PID = None
+
 
 def _reinit_openenv_lock_after_fork():
     """ Replace the registry lock in a forked child.
@@ -1718,9 +1721,22 @@ def _register_openenv_child(client_host, port, child):
     The spawning pid is recorded because poll() only means anything in the process
     that started the child; see _openenv_child_alive.
     """
+    global _OPENENV_EXIT_PID
     with _OPENENV_CHILDREN_LOCK:
         _OPENENV_CHILDREN[(client_host, port)] = (child, os.getpid())
         _OPENENV_RESERVED.discard((client_host, port))
+        if _OPENENV_EXIT_PID != os.getpid():
+            # Not atexit: forked multiprocessing workers skip that on older Pythons
+            mp_util.Finalize(None, _stop_openenv_children, exitpriority = -1)
+            _OPENENV_EXIT_PID = os.getpid()
+pass
+
+
+def _stop_openenv_children():
+    with _OPENENV_CHILDREN_LOCK:
+        children = [(key, child) for key, (child, owner_pid) in _OPENENV_CHILDREN.items() if owner_pid == os.getpid()]
+    for key, child in children:
+        _discard_openenv_child(*key, child)
 pass
 
 
@@ -1819,6 +1835,7 @@ _UVICORN_BIND_FAILED = ("address already in use", "error while attempting to bin
 # Trials to wait for the uvicorn bound announcement on an already-open port before falling back; only a reworded startup
 # log reaches this, and failing a legitimate launch to close a race is worse.
 _UVICORN_BOUND_GRACE_TRIALS = 300
+_OPENENV_HEALTH_TIMEOUTS = (1, 5)
 
 
 def _watch_openenv_child_output(child):
@@ -1842,8 +1859,13 @@ class _OpenEnvChildOutput:
         self.bound = False
         self.bind_failed = False
         self.tail = collections.deque(maxlen = keep_lines)
-        thread = threading.Thread(target = self._read, args = (child,), daemon = True)
-        thread.start()
+        self.thread = threading.Thread(target = self._read, args = (child,), daemon = True)
+        self.thread.start()
+
+    def describe(self):
+        self.thread.join(timeout = 0.5)
+        output = "".join(self.tail.copy()).strip()
+        return f"\nThe server's last output:\n{output}" if output else ""
 
     def _read(self, child):
         # A child with no stderr pipe is not an error; a raise here would be unhandled.
@@ -1961,85 +1983,88 @@ def launch_openenv(
                     try: process.close()
                     except: pass
                 return None
-            try:
-                request = requests.get(f"{localhost}/health", timeout = 0.1).content
+            for timeout in _OPENENV_HEALTH_TIMEOUTS:
+                try:
+                    request = requests.get(f"{localhost}/health", timeout = timeout).content
+                except Exception:
+                    request = None
+                if request is None:
+                    # requests turns a time_limit alarm into a read timeout: let the repeated alarm raise here
+                    time.sleep(0.05)
+                    continue
                 if b"healthy" not in request and hasattr(process, "close"):
                     try: process.close()
                     except: pass
-                    process = None
-                else:
-                    return process
-            except:
-                process = None
-        return process
-    openenv_process = check_openenv_works(openenv_process)
+                    return None
+                return process
+        return None
+
+    if openenv_process is not None:
+        with _OPENENV_CHILDREN_LOCK:
+            old_child, owner_pid = _OPENENV_CHILDREN.get((client_host, port), (None, None))
+        openenv_process = check_openenv_works(openenv_process)
+        if openenv_process is None and owner_pid == os.getpid():
+            _discard_openenv_child(client_host, port, old_child)
 
     trials = 0
+    child_output = None
+    def count_failed_try():
+        nonlocal trials
+        trials += 1
+        if trials == 30:
+            output = "" if child_output is None else child_output.describe()
+            raise TimeoutError(f"Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :({output}")
+
     while openenv_process is None:
         # Port ID must be less than uint16_MAX
         port = random.randint(9000, 65535-1)
         localhost = _openenv_url(client_host, port)
-        # Held already: uvicorn could not bind and we would talk to the holder.
-        if is_port_open(client_host, port):
-            trials += 1
-            if trials == 30:
-                raise TimeoutError("Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :(")
+        # A closed port may still be claimed by another launch of ours.
+        if is_port_open(client_host, port) or not _reserve_openenv_endpoint(client_host, port):
+            count_failed_try()
             continue
-        # A closed port says nothing about another launch of ours heading there.
-        if not _reserve_openenv_endpoint(client_host, port):
-            trials += 1
-            if trials == 30:
-                raise TimeoutError("Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :(")
-            continue
-        print(f"Unsloth: Creating new OpenEnv process at port = {port}", end = "")
+        openenv_child = None
         try:
+            print(f"Unsloth: Creating new OpenEnv process at port = {port}", end = "")
             openenv_child = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", server, "--host", host, "--port", str(port)],
                 env = environment,
-                stdout = subprocess.PIPE,
+                stdout = subprocess.DEVNULL, # Nobody reads it: a pipe would fill with access logs and hang the server
                 stderr = subprocess.PIPE,
                 text = True,
+                errors = "replace", # One undecodable byte would end the stderr reader
                 cwd = working_directory,
             )
+            _register_openenv_child(client_host, port, openenv_child)
+            child_output = _watch_openenv_child_output(openenv_child)
+            wait_trials = 0
+            while True:
+                if child_output.bound: break
+                if child_output.bind_failed or openenv_child.poll() is not None:
+                    _release_openenv_endpoint(client_host, port, openenv_child)
+                    break
+                if is_port_open(client_host, port) and wait_trials >= _UVICORN_BOUND_GRACE_TRIALS:
+                    break
+                time.sleep(0.01)
+                if wait_trials % 10 == 0:
+                    print(".", end = "")
+                wait_trials += 1
+                if wait_trials == 6000:
+                    raise TimeoutError(
+                        "Unsloth: We tried launching a new OpenEnv Localhost for 60 seconds, but we still failed :("
+                        + child_output.describe()
+                    )
+            print()
+            with _OPENENV_CHILDREN_LOCK:
+                entry = _OPENENV_CHILDREN.get((client_host, port), None)
+                ours = entry is not None and entry[0] is openenv_child
+            if ours:
+                openenv_process = check_openenv_works(openenv_class(base_url = localhost))
         except BaseException:
-            # Else the claim outlives the call and blocks the endpoint forever.
-            _release_openenv_endpoint(client_host, port)
-            raise
-        _register_openenv_child(client_host, port, openenv_child)
-        child_output = _watch_openenv_child_output(openenv_child)
-        wait_trials = 0
-        while True:
-            if child_output.bound: break
-            # A dead child, or one that reported losing the bind, never will.
-            if child_output.bind_failed or openenv_child.poll() is not None:
-                _release_openenv_endpoint(client_host, port, openenv_child)
-                break
-            if is_port_open(client_host, port) and wait_trials >= _UVICORN_BOUND_GRACE_TRIALS:
-                # Unrecognised startup log: accept the open port as before.
-                break
-            time.sleep(0.01)
-            if wait_trials % 10 == 0:
-                print(".", end = "")
-            wait_trials += 1
-            if wait_trials == 6000:
-                _discard_openenv_child(client_host, port, openenv_child)
-                raise TimeoutError("Unsloth: We tried launching a new OpenEnv Localhost for 60 seconds, but we still failed :(")
-        print()
-        with _OPENENV_CHILDREN_LOCK:
-            entry = _OPENENV_CHILDREN.get((client_host, port), None)
-            ours = entry is not None and entry[0] is openenv_child
-        if not ours:
             _discard_openenv_child(client_host, port, openenv_child)
-            trials += 1
-            if trials == 30:
-                raise TimeoutError("Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :(")
-            continue
-        openenv_process = openenv_class(base_url = localhost)
-        openenv_process = check_openenv_works(openenv_process)
-        if openenv_process is not None: break
-        _discard_openenv_child(client_host, port, openenv_child)
-        trials += 1
-        if trials == 30:
-            raise TimeoutError("Unsloth: We tried launching a new OpenEnv process 30 times, but we still failed :(")
+            raise
+        if openenv_process is None:
+            _discard_openenv_child(client_host, port, openenv_child)
+            count_failed_try()
     if openenv_process is not None:
         return port, openenv_process
