@@ -245,6 +245,10 @@ def test_sdk_wheel_without_version_hip_is_rocm(monkeypatch):
     # Any non-RDNA device: leave torch's choice alone.
     (("gfx1151", "gfx942"), "", None, None),
     (("gfx942", "gfx1151"), "", None, None),
+    # The graphics of an older Ryzen does not count beside a Radeon card.
+    (("gfx1201", "gfx90c"), "gfx1201", "rocblas", None),
+    (("gfx90c", "gfx1151"), "gfx1151", "rocblas", "hipblaslt"),
+    (("gfx90c",), "gfx90c", None, None),
 ])
 def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp, train):
     monkeypatch.setattr(rb.sys, "platform", "linux")
@@ -255,6 +259,25 @@ def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp,
     assert rb.import_backend(arch) == imp
     monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
     assert rb.apply_training_blas_backend(torch) == train
+
+
+@pytest.mark.parametrize("cards, train", [
+    ((0,), "hipblaslt"),   # the second card is only visible
+    ((1,), None),
+    ((0, 1), None),
+    ((), None),            # nothing on a card yet: every visible card counts
+])
+def test_the_cards_of_the_model_decide_for_training(monkeypatch, cards, train):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    torch, calls = _fake_torch(("gfx1151", "gfx1036"))
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {"arch": rb.rocm_arch(torch), "user_pinned": False})
+    weight = lambda kind, index: types.SimpleNamespace(device = types.SimpleNamespace(type = kind, index = index))
+    weights = [weight("cpu", None), *(weight("cuda", i) for i in cards)]
+    model = types.SimpleNamespace(parameters = lambda: iter(weights))
+    assert rb.apply_training_blas_backend(torch, model = model) == train
+    assert calls == (["cublaslt"] if train else [])
 
 
 def _gfx1151(monkeypatch, wired = True):
