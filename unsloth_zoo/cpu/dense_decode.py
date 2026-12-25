@@ -132,7 +132,7 @@ def _dense_head(model):
 
 
 def _kept_packs(found, library, rows):
-    missing =[(module, kind) for module, kind in found
+    missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
         from .runtime import _local_world_size, available_ram
