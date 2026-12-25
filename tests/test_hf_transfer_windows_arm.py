@@ -67,13 +67,13 @@ def _fake_ctypes(*, native_machine = None, call_fails = False, api_absent = Fals
 
 def _resolve(
     *, platform_name, machine, environ, offline = False, ctypes_module = None, hf_transfer_installed = True,
-    hub_version = "0.34.0",
+    hub_version = "0.34.0", modules = None,
 ):
     """Execute the enablement logic against a fake platform and return the env."""
     detect, assign, enable = _statements()
     env = dict(environ)
     namespace = {
-        "sys": types.SimpleNamespace(platform = platform_name),
+        "sys": types.SimpleNamespace(platform = platform_name, modules = modules or {}),
         "platform": types.SimpleNamespace(machine = lambda: machine),
         "os": types.SimpleNamespace(environ = env),
         "_offline_env": offline,
@@ -257,6 +257,25 @@ class TestHfTransferNotInstalled:
     def test_missing_hf_transfer_leaves_the_flag_off(self):
         env = _resolve(platform_name = "linux", machine = "x86_64", environ = {}, hf_transfer_installed = False)
         assert "HF_HUB_ENABLE_HF_TRANSFER" not in env
+
+    @pytest.mark.parametrize("hub_loaded", [False, True])
+    @pytest.mark.parametrize("value", ["1", "true"])
+    def test_a_flag_without_the_package_is_turned_off(self, value, hub_loaded):
+        constants = types.SimpleNamespace(HF_HUB_ENABLE_HF_TRANSFER = True)
+        loaded = {"huggingface_hub.constants": constants} if hub_loaded else {}
+        env = _resolve(
+            platform_name = "linux", machine = "x86_64", environ = {"HF_HUB_ENABLE_HF_TRANSFER": value},
+            hf_transfer_installed = False, modules = loaded,
+        )
+        assert env["HF_HUB_ENABLE_HF_TRANSFER"] == "0"
+        assert constants.HF_HUB_ENABLE_HF_TRANSFER is not hub_loaded
+
+    def test_hub_1_ignores_the_flag_so_it_stays(self):
+        env = _resolve(
+            platform_name = "linux", machine = "x86_64", environ = {"HF_HUB_ENABLE_HF_TRANSFER": "1"},
+            hf_transfer_installed = False, hub_version = "1.0.0",
+        )
+        assert env["HF_HUB_ENABLE_HF_TRANSFER"] == "1"
 
     def test_installed_hf_transfer_still_turns_it_on(self):
         env = _resolve(platform_name = "linux", machine = "x86_64", environ = {})
