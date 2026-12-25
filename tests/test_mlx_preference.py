@@ -4009,7 +4009,7 @@ def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, o
     import dataclasses, numpy as np, torch, mlx.core as mx  # noqa: E401
     from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_entropy_bonus_weights, grpo_parse_rollout_rs, grpo_rollout_old_fill_unscored
     from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, entropy_terms, grpo_rollout_rs_keep, grpo_stats, grpo_terms
-    from unsloth_zoo.mlx.grpo_objectives import parse_rollout_rs
+    from unsloth_zoo.mlx.grpo import parse_rollout_rs
     gamma = pytest.importorskip("trl", minversion="1.0") and pytest.importorskip("trl.trainer.grpo_trainer").GRPOTrainer.get_gamma_weights if loss_type == "vespo" else None  # noqa: E501
     g = torch.Generator().manual_seed(1)
     rows, width, k, spg, items = 4, 6, 2, 3, 17.0
@@ -4051,7 +4051,7 @@ def test_grpo_rollout_weights_match_unsloth_cuda(loss_type, level, mode, clip, o
 def test_grpo_rollout_rejection_parses_and_warns_as_unsloth_cuda(monkeypatch, tmp_path):
     from unsloth_zoo.rl_replacements import grpo_parse_rollout_rs
     from unsloth_zoo.mlx.grpo import GRPOObjective, grpo_objective, grpo_retained_rs, make_grpo_loss_fn
-    from unsloth_zoo.mlx.grpo_objectives import parse_rollout_rs
+    from unsloth_zoo.mlx.grpo import parse_rollout_rs
     from unsloth_zoo.mlx.trainer import MLXGRPOConfig, MLXGRPOTrainer
     config = MLXGRPOConfig(loss_type="dapo")
     for spec in (("", ""), ("token_k3, seq_mean_k1,token_k3", "2.0, 0.5_1.5"), ("seq_max_k2", "3"), ("seq_sum_k1", "4")):
@@ -4209,7 +4209,7 @@ def test_grpo_warns_on_a_large_mismatch_and_on_truncation_as_unsloth_cuda(monkey
 def test_grpo_score_centering_matches_unsloth_cuda(mode, clip):
     import numpy as np, torch, mlx.core as mx, unsloth_zoo.rl_replacements as cuda  # noqa: E401
     from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_score_centering, grpo_terms
-    from unsloth_zoo.mlx.grpo_objectives import score_centering_metrics
+    from unsloth_zoo.mlx.grpo import score_centering_metrics
     g, (rows, width, k, vocab) = torch.Generator().manual_seed(5), (3, 5, 4, 9)
     logits = torch.randn(rows, width, vocab, generator=g) * 2
     ids = torch.rand(rows, width, vocab, generator=g).argsort(-1)[..., :k]  # distinct per row and position
@@ -4245,7 +4245,7 @@ def test_grpo_score_centering_matches_unsloth_cuda(mode, clip):
 @pytest.mark.parametrize("weights", [[1.5e-4, 1e-4], [1 + 1e-4, 1 - 1e-4]])  # far below 1, and near it
 def test_grpo_rollout_weight_spread_survives_float32(weights):
     import numpy as np, torch, mlx.core as mx, unsloth_zoo.rl_replacements as cuda  # noqa: E401
-    from unsloth_zoo.mlx.grpo_objectives import rollout_extremes, rollout_mismatch_metrics, rollout_mismatch_sums
+    from unsloth_zoo.mlx.grpo import rollout_extremes, rollout_mismatch_metrics, rollout_mismatch_sums
     zeros, mask, w = torch.zeros(2, 128), torch.ones(2, 128), torch.tensor(weights)[:, None]
     expected = cuda.grpo_rollout_mismatch_metrics(cuda.grpo_rollout_mismatch_stats(zeros, zeros, mask, w.double()))
     got = rollout_mismatch_metrics(np.array(rollout_mismatch_sums(*(mx.array(t.numpy()) for t in (zeros, zeros, mask, w)))), [0] * 5)
@@ -4261,7 +4261,7 @@ def test_grpo_rollout_bypass_resolves_delta_and_importance_sampling_as_cuda(monk
     config = _grpo_config(tmp_path, loss_type="reinforce")
     bounds = lambda: (lambda o: (o.delta, o.vllm_importance_sampling_mode, o.vllm_importance_sampling_clip_min, o.vllm_importance_sampling_clip_max))(grpo_objective(config, rollout_logps_as_old=True))  # noqa: E501, E731
     assert grpo_objective(config).delta is None is grpo_objective(config, importance_sampling=True).delta and bounds() == (3.0, "token_truncate", 0.0, 2.0)  # noqa: E501
-    import numpy as np, mlx.core as mx, unsloth_zoo.mlx.grpo_objectives as objectives  # noqa: E401
+    import numpy as np, mlx.core as mx, unsloth_zoo.mlx.grpo as objectives  # noqa: E401
     assert np.allclose(np.array(objectives.importance_weights(mx.array([[0.5, math.inf], [math.inf, -math.inf]]), mx.array([[1.0, 0.0], [1.0, 1.0]]), "sequence_mask", 0.5, 2.0)), [[math.exp(0.5)], [1.0]])  # an infinity masked out, or cancelled, as CUDA  # noqa: E501
     config.vllm_importance_sampling_clip_max, config.vllm_importance_sampling_mode, config.delta = 4.0, "sequence_mask", 1.5
     assert bounds() == (1.5, "sequence_mask", None, 4.0) and (lambda o: (o.vllm_importance_sampling_mode, o.vllm_importance_sampling_clip_max))(grpo_objective(config, importance_sampling=True)) == ("sequence_mask", 4.0)  # noqa: E501
@@ -4279,7 +4279,7 @@ def test_grpo_rollout_bypass_resolves_delta_and_importance_sampling_as_cuda(monk
 def test_grpo_entropy_mask_takes_torch_quantile():
     import torch
     import mlx.core as mx
-    from unsloth_zoo.mlx.grpo_objectives import high_entropy_mask
+    from unsloth_zoo.mlx.grpo import high_entropy_mask
     top = lambda e, m, q: ((e * m >= torch.quantile(e[m.bool()], 1 - q)) & m.bool() if m.any() else m.bool()).float().tolist()  # TRL's get_high_entropy_mask  # noqa: E501, E731
     ent = (torch.rand(3, 4, generator=torch.Generator().manual_seed(0)) * 4).round() / 4  # ties, some at the threshold
     for n, q in [(n, q) for n in range(13) for q in (0.0, 0.2, 0.5, 0.75, 1.0)]:
@@ -4326,7 +4326,7 @@ def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     import numpy as np
     import mlx.core as mx
     from unsloth_zoo.mlx.grpo import GRPOObjective, GRPOSampling, _response_mask, completion_logps, grpo_metric_values, grpo_score_centering, make_grpo_loss_fn  # noqa: E501
-    from unsloth_zoo.mlx.grpo_objectives import score_centering_metrics
+    from unsloth_zoo.mlx.grpo import score_centering_metrics
 
     class Model:
         def __call__(self, ids):

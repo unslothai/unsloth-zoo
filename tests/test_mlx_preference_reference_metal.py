@@ -339,7 +339,7 @@ def test_qwen35_image_features_match_the_tower_over_every_copy():
 
 def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
     from unsloth_zoo.mlx.grpo import GRPOObjective, _reduce, grpo_terms
-    from unsloth_zoo.mlx.grpo_objectives import clamp, policy_term
+    from unsloth_zoo.mlx.grpo import clamp, policy_term
 
     assert mx.grad(lambda x: clamp(x, -1.0, 1.0).sum())(mx.array([-1.0, 1.0, 2.0])).tolist() == [1.0, 1.0, 0.0]
     one = mx.array([[1.0]])  # the delta cap at ratio = delta, as torch.clamp(max=delta)
