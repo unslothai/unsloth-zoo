@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""KTO's mismatched pairs and unpaired rows (KTO, BCO) must not follow the worker count of the map that builds them."""
-
 import pytest
 from datasets import Dataset, load_from_disk
 
@@ -27,18 +25,17 @@ trl_data_utils = pytest.importorskip("trl.data_utils")
 
 @pytest.fixture(autouse = True)
 def _patched(monkeypatch):
-    monkeypatch.setattr(Dataset, "map", Dataset.map)  # put back what was there
+    monkeypatch.setattr(Dataset, "map", Dataset.map)  # monkeypatch restores this map at teardown, undoing the patch below
     patch_datasets_map_same_rows()
 
 
 def add_kl_completion_ids(examples):
-    """TRL 1.x KTOTrainer._prepare_dataset's nested function: the completions rotated by one within the batch."""
     examples["KL_completion_ids"] = [examples["completion_ids"][-1]] + examples["completion_ids"][:-1]
     return examples
 
 
 def _stock(dataset, function, **kwargs):
-    """The same map under a name that is not taken: plain `datasets`."""
+    """Plain `datasets` map: the lambda's name keeps the patch from applying."""
     return dataset.map(lambda batch: function(batch), batched = True, **kwargs)
 
 
@@ -54,7 +51,6 @@ def _pairs(n):
 
 def test_kto_pairs_are_the_same_for_any_worker_count():
     expected = _stock(_rows(103), add_kl_completion_ids, batch_size = 4).to_dict()
-    # The premise: stock workers start batches elsewhere.
     assert _stock(_rows(103), add_kl_completion_ids, batch_size = 4, num_proc = 3).to_dict() != expected
     for workers in (None, 1, 2, 3, 5):
         out = _rows(103).map(add_kl_completion_ids, batched = True, batch_size = 4, num_proc = workers)
@@ -74,9 +70,8 @@ def test_unpaired_rows_keep_their_order_for_any_worker_count():
 def test_a_large_dataset_on_disk_keeps_its_workers(tmp_path, monkeypatch):
     n = 4203
     _rows(n).save_to_disk(str(tmp_path / "rows"))
-    load = lambda: load_from_disk(str(tmp_path / "rows")).shuffle(seed = 3)  # TRL shuffles before it pairs
+    load = lambda: load_from_disk(str(tmp_path / "rows")).shuffle(seed = 3)
     expected = _stock(load(), add_kl_completion_ids, batch_size = 4).to_dict()
-    # An older Unsloth left the pairs of 3 workers in the cache: stock `datasets` hands them to one process too.
     pairs = dict(function = add_kl_completion_ids, batched = True, batch_size = 4)
     for workers in (3, None):
         assert Dataset.map.__wrapped__(load(), num_proc = workers, **pairs).to_dict() != expected
@@ -90,11 +85,11 @@ def test_a_large_dataset_on_disk_keeps_its_workers(tmp_path, monkeypatch):
         out = load().map(add_kl_completion_ids, batched = True, batch_size = 4, num_proc = workers)
         assert out.to_dict() == expected
         files.append(out.cache_files)
-    assert seen[:3] == [(n, 3), (4192, 2), (11, None)]  # the call, then the shared part and the rest
-    assert files[0] == files[1] == files[2]  # a second start finds the first one's rows
+    assert seen[:3] == [(n, 3), (4192, 2), (11, None)]
+    assert files[0] == files[1] == files[2]
 
 
 def test_other_maps_are_left_alone(monkeypatch):
     monkeypatch.setattr(dataset_utils, "same_rows_when_packed", None)
     assert _rows(5).map(lambda x: x, num_proc = 2).to_dict() == _rows(5).to_dict()
-    assert patch_datasets_map_same_rows() is None  # already there
+    assert patch_datasets_map_same_rows() is None

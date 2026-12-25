@@ -14,21 +14,17 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""TRL maps whose result depends on where a batch starts give the same rows for any `dataset_num_proc`."""
-
 import functools
 
 __all__ = ["patch_datasets_map_same_rows"]
 
 from .common import TEMPORARY_PATCHES
 
-# KTO's mismatched pairs (TRL 1.x, 0.2x), and unpairing (KTO, BCO), which writes a batch's chosen rows, then its rejected.
+# Maps whose rows depend on where a batch starts: KTO's mismatched pairs, and unpairing (a batch's chosen rows, then its rejected).
 _DEPEND_ON_THE_BATCH_START = {"add_kl_completion_ids", "_get_kl_dataset", "_unpair_row"}
 
 
 def patch_datasets_map_same_rows():
-    """Every worker of a map starts its own batches, so those rows followed the CPUs and the free RAM of a machine, and
-    could differ between the ranks of a run. See dataset_utils.same_rows_when_packed."""
     try:
         from datasets import Dataset
     except Exception:
