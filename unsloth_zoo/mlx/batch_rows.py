@@ -151,7 +151,7 @@ class BatchRowTables:
                 self.slow = True
                 self.put_back()
                 self.report("Unsloth: the disk of this checkpoint is slow, so the per-layer embeddings are back in memory.")
-        elif not self.slow and not self._fits():
+        elif not self.slow and (self.forced or not self._fits()):
             self.move()
         _PEAK.mark()
         self.clock = time.perf_counter()

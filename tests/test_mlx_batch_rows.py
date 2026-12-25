@@ -224,11 +224,13 @@ def test_a_whole_model_save_gets_the_table_and_an_adapter_save_does_not_need_it(
     from unsloth_zoo.mlx import utils
 
     table = model.table
-    with batch_rows.tables_on_disk(model, lambda *_: None):
+    with batch_rows.tables_on_disk(model, lambda *_: None) as tables:
         utils.refuse_released_vision(model, "saving", whole_model = False)
         assert model.table is not table
         utils.refuse_released_vision(model, "saving")
         assert model.table is table
+        tables.after_step()
+        assert tables.on_disk()  # asked for, so the next step reads from disk again
 
 
 @pytest.mark.parametrize("change", ["delete", "replace"])
