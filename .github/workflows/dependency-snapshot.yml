@@ -18,11 +18,12 @@ on:
       - 'unsloth_zoo/vllm_bnb.py'
       - '.github/workflows/dependency-snapshot.yml'
   schedule:
-    - cron: '37 6 * * *'   # 06:27 UTC daily, off the cron rush: new releases move the ranges
+    - cron: '37 6 * * *'   # 06:37 UTC daily, off the cron rush: new releases move the ranges
   workflow_dispatch:
 
+# One at a time, whatever started it: every run reads both branches, and the last one sent wins.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 permissions:

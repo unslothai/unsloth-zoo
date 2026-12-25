@@ -46,7 +46,8 @@ def snapshot(tmp_path, monkeypatch):
         return {(ds.base_name(s), "1.0") for s in specs} | {(f"extra-{i}", "2.0") for i in range(80)}
 
     monkeypatch.setattr(ds, "resolve", resolve)
-    (tmp_path / "pyproject.toml").write_text((REPO_ROOT / "pyproject.toml").read_text())
+    project = (REPO_ROOT / "pyproject.toml").read_text(encoding = "utf-8")
+    (tmp_path / "pyproject.toml").write_text(project, encoding = "utf-8")
     (tmp_path / "unsloth_zoo").mkdir()
     (tmp_path / "unsloth_zoo" / "vllm_bnb.py").write_text('SPEC = "vllm-bnb-plugin==9.9"')
     return ds.build(REPO_ROOT, tmp_path, SHA, "refs/heads/main", ds.REPOSITORY)
@@ -133,6 +134,8 @@ def test_the_workflow_is_safe_to_hold_a_write_token():
     triggers = document.get(True) or document.get("on")
     assert set(triggers) == {"push", "schedule", "workflow_dispatch"}
     assert set(triggers["push"]["branches"]) == {"main", "pip"}
+    assert {"pyproject.toml", *ds.CODE_INSTALLS} <= set(triggers["push"]["paths"])
+    assert "github.ref" not in document["concurrency"]["group"], "an older run could be sent last"
     assert document["permissions"] == {"contents": "read"}
     build, submit = document["jobs"]["build"], document["jobs"]["submit"]
     assert "permissions" not in build and submit["permissions"] == {"contents": "write"}
