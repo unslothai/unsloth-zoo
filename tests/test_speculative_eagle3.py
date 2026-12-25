@@ -709,7 +709,54 @@ def test_trainer_without_padding_matches_the_padded_mask_path(tmp_path):
     assert torch.equal(full, none)
 
 
-def test_compute_loss_drops_the_draft_mask_only_without_padding(tmp_path, monkeypatch):
+@pytest.mark.parametrize("amp", [False, True])
+def test_right_padding_shares_bias_and_preserves_gradients(tmp_path, monkeypatch, amp):
+    target = _target()
+    drafter = _drafter(target).train()
+    args = Eagle3TrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True)
+    ids = torch.randint(0, VOCAB, (4, 17))
+    trainer = UnslothEagle3Trainer(model = drafter, target_model = target, args = args,
+                                   train_dataset = Dataset.from_list([{"input_ids": ids[0].tolist()}]))
+    mask = torch.arange(17)[None, :] < torch.tensor([17, 11, 2, 1])[:, None]
+    labels = ids.clone()  # padding intentionally not marked -100
+    labels[0, :5] = -100
+    keep = mask[:, 1:] & (labels[:, 1:] != -100)
+    seen = _record_draft_masks(drafter, monkeypatch)
+    params = [p for p in drafter.parameters() if p.requires_grad]
+    with torch.autocast("cpu", dtype = torch.bfloat16, enabled = amp):
+        aux, cap = _aux(target, drafter, ids, mask)
+        kwargs = dict(final_hidden = cap["final"][:, 1:], lm_head_weight = target.lm_head.weight, loss_mask = keep)
+        ref, stats = drafter(aux, ids, mask, 3, loss_kwargs = kwargs)
+    expected = torch.autograd.grad(ref, params)
+    full_bytes = seen[0].untyped_storage().nbytes()
+    seen.clear()
+    with torch.autocast("cpu", dtype = torch.bfloat16, enabled = amp):
+        loss = trainer.compute_loss(drafter, dict(input_ids = ids, labels = labels, attention_mask = mask))
+    assert seen[0].untyped_storage().nbytes() * len(ids) == full_bytes
+    assert trainer._eagle3_log[-1] == stats
+    assert torch.equal(loss, ref)
+    for got, want in zip(torch.autograd.grad(loss, params), expected):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float64])
+def test_unscored_padding_does_not_enter_the_loss(dtype):
+    target = _target()
+    drafter = _drafter(target).to(dtype)
+    # The padded rows sum to more than fp16 can represent. Step 1 has no supervised rows.
+    hidden = [torch.full((2, 16, 64), 64.0, dtype = dtype, requires_grad = True) for _ in range(2)]
+    mask = torch.zeros(2, 16, dtype = torch.bool)
+    mask[0, 0] = True
+    loss, stats = eagle3_chunked_loss(drafter, hidden, torch.zeros_like(hidden[0]), target.lm_head.weight,
+                                      mask, normalizer = 1)
+    assert stats["count"] == [1, 0] and torch.isfinite(loss)
+    assert loss.dtype == (torch.float64 if dtype == torch.float64 else torch.float32)
+    loss.backward()
+    assert torch.isfinite(hidden[0].grad).all() and not hidden[0].grad[~mask].any()
+    assert not hidden[1].grad.any()
+
+
+def test_compute_loss_shares_draft_mask_only_for_valid_prefixes(tmp_path, monkeypatch):
     import unsloth_zoo.speculative.eagle3 as eagle3
     target = _target()
     drafter = _drafter(target)
@@ -733,18 +780,20 @@ def test_compute_loss_drops_the_draft_mask_only_without_padding(tmp_path, monkey
     ones = torch.ones_like(ids)
     padded = ones.clone()
     padded[1, 11:] = 0
+    holes = padded.clone()
+    holes[1, 5] = 0
     labels = ids.masked_fill(padded == 0, -100)
     for model, n in ((drafter, torch.tensor(30)), (torch.nn.DataParallel(drafter), torch.tensor([30, 30]))):
         args._n_gpu = 1 if model is drafter else 2
-        for mask in (ones, padded):
+        for mask in (ones, padded, holes):
             seen["draft"].clear()
             seen["target"].clear()
             trainer.compute_loss(model, {"input_ids": ids, "labels": labels, "attention_mask": mask}, num_items_in_batch = n)
             assert seen["target"][0] is mask
-            if mask is ones:
-                assert seen["draft"] == [None]
+            if mask is holes:
+                assert torch.equal(seen["draft"][0], holes)
             else:
-                assert torch.equal(seen["draft"][0], padded)
+                assert seen["draft"] == [None]
     with pytest.raises(ValueError, match = "right-padded"):
         trainer.compute_loss(drafter, {"input_ids": ids, "labels": ids, "attention_mask": padded.flip(-1)})
 

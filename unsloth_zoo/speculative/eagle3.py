@@ -640,7 +640,9 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
         mask = loss_mask[:, k:].bool()
         rows, trows = h[mask], th[mask]
         n = int(rows.shape[0])
-        kl_sum = rows.new_zeros((), dtype = torch.float32) + 0.0 * hidden.sum()
+        # Keep empty steps connected without summing unscored padding (which can overflow in fp16).
+        acc_dtype = torch.promote_types(rows.dtype, torch.float32)
+        kl_sum = rows.new_zeros((), dtype = acc_dtype) if n else rows.sum(dtype = acc_dtype)
         hit_sum = 0
         for start in range(0, n, chunk_rows):
             kl, hits = checkpoint(chunk_kl, rows[start:start + chunk_rows], trows[start:start + chunk_rows],
@@ -728,10 +730,13 @@ class UnslothEagle3Trainer(Trainer):
         labels = inputs.get("labels", input_ids)
         draft_mask = attention_mask
         if attention_mask is not None:
-            left_pad, padded = torch.stack(((attention_mask[:, 0] == 0).any(), (attention_mask == 0).any())).tolist()
+            # Scored rows see only a causal prefix and their own recurrent keys. Right padding
+            # cannot affect them, but a masked key before a real token still needs a per-row mask.
+            holes = ((attention_mask[:, :-1] == 0) & (attention_mask[:, 1:] != 0)).any()
+            left_pad, holes = torch.stack(((attention_mask[:, 0] == 0).any(), holes)).tolist()
             if left_pad:
                 raise ValueError("Unsloth: UnslothEagle3Trainer needs right-padded batches.")
-            if not padded:
+            if not holes:
                 draft_mask = None
         drafter = self.accelerator.unwrap_model(model)
         ids = _aux_capture_ids(drafter.aux_layer_ids, self._num_layers)
