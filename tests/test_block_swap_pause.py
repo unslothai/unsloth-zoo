@@ -49,6 +49,8 @@ class _Anything:
 
 @pytest.fixture
 def device(monkeypatch):
+    # A busy runner can have less free RAM than the reserve, which refuses any offload.
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 << 30, 32 << 30))
     if torch.cuda.is_available():
         return torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")

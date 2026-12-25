@@ -238,6 +238,7 @@ def test_spill_dir_skips_ram_filesystems_and_refuses_without_room(monkeypatch, t
 
 
 def test_host_limit_caps_the_host_fit(monkeypatch):
+    monkeypatch.setattr(_mod, "_host_free", lambda: (64 << 30, 32 << 30))
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", "1MB")
     _mod._check_host_fit([400_000, 400_000])
     with pytest.raises(ValueError, match = "At most 2 layers"):
