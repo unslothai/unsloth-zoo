@@ -4210,3 +4210,104 @@ def probe_split_verify_steel():
                     got_s = split_verify_attention(q, kt, vt, scale, window_size = win)
                     err_s = mx.abs(got_s.astype(mx.float32) - want).max().item()
                     assert err_s <= 0.02 * mx.abs(want).max().item(), (dtype, "strided", err_s)
+
+
+_BANDED_MASK_T1_TG = 256
+_BANDED_MASK_T1_H_TILE = 4
+_BANDED_MASK_T1_MAX_D_REL = 32
+_BANDED_MASK_T1_SOURCE = r"""
+  const int B = rel_shape[0];
+  const int H = rel_shape[2];
+  const int S = geo[0];
+  const int q_offset = geo[1];
+  const int S1 = S + 1;
+  const uint bh_blk = threadgroup_position_in_grid.z;
+  const int h_blocks = (H + H_TILE - 1) / H_TILE;
+  const int b = (int)bh_blk / h_blocks;
+  const int h0 = ((int)bh_blk % h_blocks) * H_TILE;
+  const int h_cnt = min((int)H_TILE, H - h0);
+  const int lid = (int)thread_position_in_threadgroup.x;
+  const int64_t j_tg_lo = (int64_t)threadgroup_position_in_grid.x * TG;
+  const int64_t j_tg_hi = min(j_tg_lo + (int64_t)TG - 1, (int64_t)S - 1);
+  const int active_extent = (SLIDING > 0 && SLIDING < REL_EXTENT) ? (int)SLIDING : (int)REL_EXTENT;
+  const int band_lo = max(0, q_offset - active_extent + 1);
+  const bool touches_band = (j_tg_lo <= (int64_t)q_offset) && (j_tg_hi >= (int64_t)band_lo);
+
+  threadgroup float r_smem[H_TILE * D_REL];
+  if (touches_band) {
+    for (int idx = lid; idx < h_cnt * D_REL; idx += TG) {
+      int lh = idx / D_REL;
+      int d = idx % D_REL;
+      int64_t rbase = (int64_t)b * rel_strides[0] + (int64_t)(h0 + lh) * rel_strides[2]
+                      + (int64_t)d * rel_strides[3];
+      r_smem[idx] = (float)rel[rbase];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  const int64_t j64 = j_tg_lo + lid;
+  if (j64 >= (int64_t)S1) return;
+  const int j = (int)j64;
+  const int pad_b = HAS_PAD ? pad[(int64_t)b * pad_strides[0]] : 0;
+  const size_t base_bh = (size_t)b * H + (size_t)h0;
+
+  if (j == S) {
+    for (int lh = 0; lh < h_cnt; ++lh) {
+      out[(base_bh + lh) * (size_t)S1 + (size_t)j] =
+          sink[(int64_t)b * sink_strides[0] + (int64_t)(h0 + lh) * sink_strides[1]];
+    }
+  } else if (HAS_PAD && j < pad_b) {
+    const T v = (T)(-1e30f);
+    for (int lh = 0; lh < h_cnt; ++lh) out[(base_bh + lh) * (size_t)S1 + (size_t)j] = v;
+  } else {
+    const int dist = q_offset - j;
+    if (dist < 0 || (SLIDING > 0 && dist >= (int)SLIDING)) {
+      const T v = (T)(-1e30f);
+      for (int lh = 0; lh < h_cnt; ++lh) out[(base_bh + lh) * (size_t)S1 + (size_t)j] = v;
+    } else if (dist < (int)REL_EXTENT) {
+      float pv[D_REL];
+      const int64_t p_s0 = proj_strides[0];
+      const int64_t p_col = (int64_t)dist * proj_strides[1];
+      for (uint d = 0; d < D_REL; ++d) {
+        pv[d] = (float)proj[(int64_t)d * p_s0 + p_col];
+      }
+      for (int lh = 0; lh < h_cnt; ++lh) {
+        float acc = 0.0f;
+        const threadgroup float* rp = r_smem + lh * D_REL;
+        for (uint d = 0; d < D_REL; ++d) acc += rp[d] * pv[d];
+        out[(base_bh + lh) * (size_t)S1 + (size_t)j] = (T)acc;
+      }
+    } else {
+      const T v = (T)0;
+      for (int lh = 0; lh < h_cnt; ++lh) out[(base_bh + lh) * (size_t)S1 + (size_t)j] = v;
+    }
+  }
+"""
+
+
+@functools.cache
+def _banded_mask_t1_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_banded_mask_t1",
+        input_names = ["rel", "proj", "sink", "pad", "geo"],
+        output_names = ["out"],
+        source = _BANDED_MASK_T1_SOURCE,
+        ensure_row_contiguous = False,
+    )
+
+
+def banded_mask_with_sink(rel, proj, sinks, offset, size, sliding, extent, left_padding):
+    """Single-query (LQ=1) banded relative-bias mask with trailing sink column, bitwise matching mlx-vlm's _mask_v2_kernel."""
+    B, _, H, d_rel = rel.shape
+    tg, h_tile = _BANDED_MASK_T1_TG, _BANDED_MASK_T1_H_TILE
+    geo = mx.array([size, offset], mx.int32)
+    padded = left_padding is not None
+    return _banded_mask_t1_kernel()(
+        inputs = [rel, proj, sinks, left_padding if padded else geo, geo],
+        template = [("T", rel.dtype), ("D_REL", d_rel), ("REL_EXTENT", extent), ("SLIDING", sliding),
+                    ("HAS_PAD", padded), ("TG", tg), ("H_TILE", h_tile)],
+        grid = (((size + 1 + tg - 1) // tg) * tg, 1, B * ((H + h_tile - 1) // h_tile)),
+        threadgroup = (tg, 1, 1),
+        output_shapes = [(B, H, 1, size + 1)],
+        output_dtypes = [rel.dtype],
+    )[0]
