@@ -595,6 +595,7 @@ from .utils import (
     load_optimizer_state,
     save_trainer_state,
     load_trainer_state,
+    restore_trainer_rng,
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
     _get_transformer_layers,
@@ -8357,6 +8358,8 @@ class MLXTrainer:
                 )
             elif fast_forward_error is not None:
                 raise fast_forward_error
+
+        restore_trainer_rng(ts)
 
         def _run_ddp_local_step(batch_data, prev_state, do_update):
             """Run local DDP work, then synchronize failures before collectives."""

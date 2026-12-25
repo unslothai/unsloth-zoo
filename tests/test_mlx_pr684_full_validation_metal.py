@@ -37,13 +37,13 @@ def _chat_dataset(n=12):
     ]
 
 
-def _make_text_trainer(tmp_path, dataset, **config_overrides):
+def _make_text_trainer(tmp_path, dataset, lora_dropout=0, **config_overrides):
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     model, tokenizer = FastMLXModel.from_pretrained(TEXT_MODEL, max_seq_length=256)
     # Pinned: an omitted random_state draws a new adapter per call (#3872), and these tests compare runs in one process.
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0, random_state=3407)
+    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=lora_dropout, random_state=3407)
     config = dict(
         per_device_train_batch_size=2,
         gradient_accumulation_steps=1,
@@ -71,13 +71,14 @@ def _assert_finite(hist):
 
 
 @metal_only
-def test_resume_from_checkpoint_matches_fresh_run(tmp_path):
-    """Stop+resume reproduces the fresh run's losses step for step."""
+@pytest.mark.parametrize("noise", [{}, {"lora_dropout": 0.1}, {"neftune_noise_alpha": 5.0}])
+def test_resume_from_checkpoint_matches_fresh_run(tmp_path, noise):
+    """Stop+resume reproduces the fresh run's losses step for step, random draws included."""
     fresh_dir = tmp_path / "fresh"
     resume_dir = tmp_path / "resume"
 
     trainer = _make_text_trainer(
-        fresh_dir, _chat_dataset(), max_steps=6, save_steps=3,
+        fresh_dir, _chat_dataset(), max_steps=6, save_steps=3, **noise,
     )
     trainer.train()
     fresh_hist = list(trainer._train_loss_history)
@@ -94,7 +95,7 @@ def test_resume_from_checkpoint_matches_fresh_run(tmp_path):
 
     # Fresh process state: new base model, same seeds, resume from step 3.
     resumed = _make_text_trainer(
-        resume_dir, _chat_dataset(), max_steps=6, save_steps=0,
+        resume_dir, _chat_dataset(), max_steps=6, save_steps=0, **noise,
     )
     resumed.train(resume_from_checkpoint=ckpt)
     resumed_hist = list(resumed._train_loss_history)

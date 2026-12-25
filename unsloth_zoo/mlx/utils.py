@@ -15802,12 +15802,13 @@ def load_optimizer_state(optimizer, path):
 
 def save_trainer_state(trainer_state, path):
     """Save scalar trainer state (global_step, train_loss_history, best_metric, best_step (may be null),
-    es_patience_counter) to trainer_state.json, kept apart from the safetensors blob as they are not tensors."""
+    es_patience_counter) and MLX's random key to trainer_state.json, kept apart from the safetensors blob as they are
+    not tensors."""
     import json
     import os
     os.makedirs(path, exist_ok=True)
     with open(f"{path}/trainer_state.json", "w") as f:
-        json.dump(trainer_state, f, indent=2)
+        json.dump({**trainer_state, "mlx_rng_key": _mlx_rng_key()}, f, indent=2)
 
 
 def load_trainer_state(path):
@@ -15815,6 +15816,12 @@ def load_trainer_state(path):
     import json
     with open(f"{path}/trainer_state.json", "r") as f:
         return json.load(f)
+
+
+def restore_trainer_rng(trainer_state):
+    """Go on with the checkpoint's random key, as HF's rng_state.pth does: without it a resumed run repeats step 1's
+    dropout masks and NEFTune noise. A checkpoint saved before the key was changes nothing."""
+    _restore_mlx_rng_key(trainer_state.get("mlx_rng_key"))
 
 
 def _reject_mixed_lora_dora(model):
