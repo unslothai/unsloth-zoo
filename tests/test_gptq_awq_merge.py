@@ -154,6 +154,20 @@ def test_the_default_16_bit_export_and_an_earlier_one_in_the_folder(tmp_path, na
         _check(peft_model, decoded, str(tmp_path / "out"), torch.bfloat16)
 
 
+@pytest.mark.parametrize("name", ["gptq_act_order", "awq"])
+def test_an_adapter_on_some_layers_only(tmp_path, name):
+    """The other packed layers are decoded too, and hold exactly the decoded weight."""
+    from peft import LoraConfig, get_peft_model
+    peft_model, folder, decoded = _checkpoint(tmp_path, *VARIANTS[name], 2)
+    model = get_peft_model(peft_model.unload(), LoraConfig(r = 4, target_modules = ["v_proj", "down_proj"], layers_to_transform = [1]))
+    H.seed_lora(model)
+    assert len(H.extract_adapted(model)) == 2
+    _merge(model, folder, str(tmp_path / "out"))
+    _check(model, decoded, str(tmp_path / "out"), torch.float32)
+    merged = H.read_safetensors_dir(str(tmp_path / "out"))
+    assert sum(torch.equal(merged[k], v) for k, v in decoded.items()) == len(decoded) - 2
+
+
 def test_layers_with_another_bit_width(tmp_path):
     """gptqmodel's `dynamic` gives single layers other bits; the shapes tell them."""
     peft_model, folder, decoded = _checkpoint(tmp_path, {"quant_method": "gptq", "bits": 4, "dynamic": {"+:x": {"bits": 8}}}, dict(sym = False), mixed = True)
