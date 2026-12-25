@@ -35,7 +35,7 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
-    PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
+    PromptVideo, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _media_inputs, _preference_ids,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens,
 )
 from .utils import (
@@ -646,10 +646,7 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
             or key in rebuilt or key.startswith("_unsloth_")
         ):
             continue
-        shape = getattr(value, "shape", None)
-        if key in _VLM_TOKEN_SPAN_KEYS or (
-            shape is not None and len(shape) >= 2 and tuple(shape[:2]) == ids.shape
-        ):
+        if _follows_prompt_layout(key, value, ids.shape):
             raise NotImplementedError(
                 f"Unsloth MLX GRPO: {type(processor).__name__} returns {key!r} aligned "
                 "with the prompt as it laid it out, which a rollout re-lays. This "
