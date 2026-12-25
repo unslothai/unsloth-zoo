@@ -27,6 +27,7 @@ import gc
 import collections
 import heapq
 import threading
+import time
 import weakref
 from torch.multiprocessing.reductions import StorageWeakRef
 from .utils import _get_dtype, Version, is_distributed
@@ -481,6 +482,28 @@ def _host_tight(block):
     return available - block < max(_PIN_TRIM_MIN_BYTES, int(total * _PIN_TRIM_FRACTION))
 
 
+# Reading free RAM (/proc, cgroup files) takes up to 1 ms and every offloaded layer input asks, so one reading
+# serves this many seconds, less every block granted since. Near the trim threshold each block reads again.
+_RAM_READING_SECONDS = 0.5
+_RAM_READING = [None, 0, 0]   # when, total, available less the blocks granted since
+
+
+def _recent_reading_has_room(block):
+    """True when RAM is not tight (_host_tight) by a recent reading: `block` needs no trim and fits."""
+    now = time.monotonic()
+    if _RAM_READING[0] is None or not 0 <= now - _RAM_READING[0] < _RAM_READING_SECONDS:
+        try:
+            from .memory_budget import host_memory_bytes
+            _RAM_READING[:] = now, *host_memory_bytes()
+        except Exception:
+            _RAM_READING[0] = None
+            return False
+    left = _RAM_READING[2] - block
+    if left < max(_PIN_TRIM_MIN_BYTES, int(_RAM_READING[1] * _PIN_TRIM_FRACTION)): return False
+    _RAM_READING[2] = left
+    return True
+
+
 def _drain_host_events():
     # A tiny pinned allocation processes completed copy events (host_memory_stats does not).
     try: drain = torch.empty(1, dtype = torch.uint8, device = "cpu", pin_memory = True)
@@ -669,10 +692,12 @@ def _reserve_pinned_counted(nbytes, block):
     if GC_PINNED_CAP is None:
         GC_PINNED_CAP = _compute_pinned_cap(held)
     if GC_PINNED_CAP == _PIN_PER_BLOCK:
-        _trim_idle_pinned(block, counted = True)
-        if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
-            _warn_host_ram_full()
-            return False
+        if not _recent_reading_has_room(block):
+            _trim_idle_pinned(block, counted = True)
+            if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
+                _warn_host_ram_full()
+                return False
+            _RAM_READING[2] -= block
     elif GC_PINNED_CAP >= 0 and held + block > GC_PINNED_CAP:
         if not _counted_slow_path_fits(block):
             _warn_pinned_cap()

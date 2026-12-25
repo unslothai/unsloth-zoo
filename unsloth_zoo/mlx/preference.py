@@ -2530,6 +2530,14 @@ _SHARED_PROMPT_MODEL_TYPES = ("llama", "qwen2", "qwen3")
 _SHARED_PROMPT_VLM_MODEL_TYPES = ("qwen3_5", "gemma4")
 
 
+def shared_prompt_rung(tokens):
+    """The most leading tokens to share out of `tokens`: a multiple of 32, from 128 on one of four lengths per doubling,
+    so that prompts of every length up to 8192 tokens add at most 28 compiled shapes per width."""
+    tokens = max(tokens, 0)
+    step = 1 << max(tokens.bit_length() - 3, 5)
+    return tokens // step * step
+
+
 def _warn_shared_prompt(message):
     """A UserWarning at the caller's line that a fresh registry keeps the default filter from deduplicating."""
     f = sys._getframe(1)

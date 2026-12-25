@@ -3240,7 +3240,7 @@ def test_grpo_first_passes_keep_the_old_log_probs_a_forward_scores(tmp_path, mon
         model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, lora_dropout=0, max_seq_length=128)
         trainer = MLXGRPOTrainer(model, tok, [{"prompt": "apples " * 40 * prefix + f"Count apples {i}."} for i in range(8)], reward_funcs=lambda prompts, completion_ids, **_: [0.0 if dead and p.endswith(("1.", "3.", "5.", "7.")) else float(len(c) + c[0]) for p, c in zip(prompts, completion_ids)], args=MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "run"), max_steps=2 * spg * iterations // accum, per_device_train_batch_size=2, num_generations=2, steps_per_generation=spg, gradient_accumulation_steps=accum, num_iterations=iterations,  # noqa: E501
-            max_completion_length=6, max_seq_length=128, prefix_grouper=prefix, loss_type="dapo", beta=beta, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
+            max_completion_length=6, max_seq_length=128, prefix_grouper=None if prefix else False, loss_type="dapo", beta=beta, learning_rate=1e-3, lr_scheduler_type="constant", warmup_steps=0,  # noqa: E501
             logging_steps=1, seed=0, compile=compiled, shuffle_dataset=False))
         trainer.train()
         return trainer
@@ -3522,7 +3522,7 @@ def test_grpo_shared_prefix_matches_each_row_alone(monkeypatch, family, checkpoi
     packed = np.zeros((len(rows), 128), dtype=np.int32)
     for index, row in enumerate(rows):
         packed[index, :len(row)] = row
-    prefix = g.GRPOBatchPlan._prefix_ids(SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _processor=None), packed, lengths)  # noqa: E501
+    prefix = g.GRPOBatchPlan._prefix_ids(SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=None), packed, lengths)  # noqa: E501
     assert prefix.shape == (2, 32)
     logps, weights = g.grpo_logps(0.7, _make_preference_cce_scorer(model, temperature=0.7), differentiated=True), mx.array(rng.normal(size=(len(rows), 127)).astype(np.float32))  # noqa: E501
 
@@ -3625,7 +3625,7 @@ def test_vision_grpo_shared_prefix_matches_each_row_alone(monkeypatch, tmp_path,
     for index, row in enumerate(rows):
         packed[index, :len(row)] = row
     vision = lambda batch, lengths, media, features=None: g._grpo_vision_batch(processor, model._config, batch, lengths, media)  # noqa: E731
-    plan = SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _processor=processor, _model_config=model._config, _inputs=vision)  # noqa: E501
+    plan = SimpleNamespace(_prefix=True, num_generations=size, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=processor, _model_config=model._config, _inputs=vision)  # noqa: E501
     prefix = g.GRPOBatchPlan._prefix_ids(plan, packed, lengths, media)
     assert prefix is not None and prefix["input_ids"].shape[0] == 2 and ("pixel_values" in prefix) == image
     temperature = 1.0 if config["model_type"] == "gemma4" else 0.7  # a softcapped head scores at temperature 1 only

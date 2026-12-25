@@ -283,6 +283,7 @@ def test_low_ram_growth_fallback_frees_the_old_pinned_block(gc_module, monkeypat
     torch._C._host_emptyCache()
     fits = {"ok": True}
     monkeypatch.setattr(gc_module, "_block_fits_host_ram", lambda block: fits["ok"])
+    monkeypatch.setattr(gc_module, "_recent_reading_has_room", lambda block: False, raising = False)
     held = lambda: int(torch.cuda.host_memory_stats()["allocated_bytes.current"])
     before = held()
     slot = gc_module._new_host_buffer(1 << 20, torch.uint8)       # 1 MiB pinned block

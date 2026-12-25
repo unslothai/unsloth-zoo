@@ -1194,7 +1194,9 @@ def _packed_default_max_rows(capability):
 # Cards measured on their own, NVFP4 experts only (other sm_89 cards differ: the L4 gains nothing at 128 rows).
 # RTX 4090, LoRA steps of 8 Qwen4-35B-A3B layers: 28% less time at 32 rows per expert, 19% at 64, 10% at 128, 3% at
 # 256 (there with 1.1 GiB more peak memory, hence 192).
-_NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192}
+# RTX 3090, the same experts alone (forward and input gradient): 7% less time at 64 rows, 14% at 96, 6% at 128, equal at
+# 160, 5% more at 192.
+_NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192, "NVIDIA GeForce RTX 3090": 160}
 
 
 def packed_grouped_mm_max_rows(device = None, fmt = None):
