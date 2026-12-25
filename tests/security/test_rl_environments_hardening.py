@@ -1072,6 +1072,7 @@ import http.server, sys, time
 delays = []
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     def do_GET(self):
         path, _, query = self.path.partition("?")
         if path == "/slow_next": delays[:] = [float(x) for x in query.split(",")]
@@ -1088,6 +1089,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     def handle_error(self, *args): pass # A client that stopped waiting
     def server_bind(self): self.socket.bind(self.server_address) # The stock one looks up the host name
+if "broken" in sys.argv[1]: sys.exit("ModuleNotFoundError: No module named 'broken_env'")
 host, port = sys.argv[sys.argv.index("--host") + 1], int(sys.argv[sys.argv.index("--port") + 1])
 server = Server((host, port), Handler)
 print(f"INFO:     Uvicorn running on http://{host}:{port}", file = sys.stderr, flush = True)
@@ -1162,6 +1164,63 @@ def test_the_time_limit_stops_a_slow_check_and_keeps_the_server(real_server):
             real_server.launch(real_server.port, real_server.client)
     assert real_server.started[0].poll() is None and len(real_server.started) == 1
     assert real_server.launch(real_server.port, real_server.client) == (real_server.port, real_server.client)
+
+
+@pytest.mark.skipif(not hasattr(signal, "setitimer"), reason = "time_limit needs SIGALRM")
+def test_a_time_limit_in_the_last_health_request_keeps_the_server(real_server, monkeypatch):
+    monkeypatch.setattr(rl_env, "_OPENENV_HEALTH_TIMEOUTS", (0.1, 5))
+    _slow_next(real_server, 0.9, 0.9)
+    with pytest.raises(BaseException, match = "Timed out"):
+        with rl_env.time_limit(0.4):
+            real_server.launch(real_server.port, real_server.client)
+    assert real_server.started[0].poll() is None and len(real_server.started) == 1
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+@pytest.mark.parametrize("where", ["waiting", "client"])
+def test_an_interrupted_launch_leaves_no_server(real_server, monkeypatch, error, where):
+    def fail(*args, **kwargs): raise error()
+    if where == "waiting":
+        monkeypatch.setattr(rl_env, "time", types.SimpleNamespace(sleep = fail))
+    else:
+        real_server.launch.keywords["openenv_class"] = fail
+    with pytest.raises(error):
+        real_server.launch()
+    assert len(real_server.started) == 2
+    assert real_server.started[1].wait(timeout = 10) is not None
+    assert list(rl_env._OPENENV_CHILDREN) == [("127.0.0.1", real_server.port)] and not rl_env._OPENENV_RESERVED
+    assert real_server.started[0].poll() is None
+
+
+def test_a_server_that_cannot_start_shows_its_error(real_server):
+    with pytest.raises(TimeoutError, match = "30 times(?s:.*)No module named 'broken_env'"):
+        real_server.launch(server = "broken:app")
+
+
+def test_the_server_stops_when_its_process_exits_with_an_error(tmp_path):
+    (tmp_path / "uvicorn.py").write_text(_FAKE_UVICORN)
+    (tmp_path / "train.py").write_text("""
+import importlib.util, os, sys, types
+spec = importlib.util.spec_from_file_location("rl_env", sys.argv[1])
+rl_env = importlib.util.module_from_spec(spec)
+sys.modules["rl_env"] = rl_env
+spec.loader.exec_module(rl_env)
+port, _ = rl_env.launch_openenv(
+    working_directory = sys.argv[2], environment = dict(os.environ), openenv_class = types.SimpleNamespace)
+print("PORT", port, flush = True)
+raise RuntimeError("training failed")
+""")
+    # No pipes: a server left behind would hold them open
+    with open(tmp_path / "log", "w+") as log:
+        code = subprocess.call(
+            [sys.executable, str(tmp_path / "train.py"), rl_env.__file__, str(tmp_path)],
+            stdout = log, stderr = log, timeout = 120,
+        )
+        log.seek(0)
+        output = log.read()
+    assert code == 1 and "training failed" in output, output
+    port = int(output.split("PORT ")[1].split()[0])
+    assert not rl_env.is_port_open("127.0.0.1", port)
 
 
 def test_a_worker_giving_up_does_not_stop_its_parents_server(monkeypatch, tmp_path):
