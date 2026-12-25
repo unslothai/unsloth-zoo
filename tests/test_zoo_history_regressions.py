@@ -225,7 +225,6 @@ def test_gpt_oss_patched_model_forward_has_flex_attention_guard():
 
 
 def test_gpt_oss_eager_attention_aligns_kv_to_mask():
-    """Check each forward separately, not by global callsite count, so a shared closure still passes."""
     import ast
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss as _M
