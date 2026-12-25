@@ -22,6 +22,10 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 keep = pytest.importorskip("unsloth_zoo.mlx._keep_layers")
 
+from mlx_simulation import mlx_is_simulated
+
+real_mlx = pytest.mark.skipif(mlx_is_simulated(), reason="needs real mlx, not the simulation shim")
+
 SIZES = (1024, 16, 2048, 1024, 12 * 3072)
 
 
@@ -97,6 +101,7 @@ def test_a_measured_bound_too_low_is_raised(machine):
     assert kept[0] == before > kept[1] and machine.active + 8e8 + (kept[1] + 1) * 1202 * 3e5 < 9e9 * 1.15
 
 
+@real_mlx
 @pytest.mark.parametrize("sizes", [None, SIZES])
 def test_a_batch_that_shares_its_prompt_does_not_set_the_bound_for_one_that_does_not(machine, sizes):
     ids, shape = mx.zeros((4, 601), mx.int32), (4, 601, 0)
@@ -113,6 +118,7 @@ def test_a_batch_that_shares_its_prompt_does_not_set_the_bound_for_one_that_does
     assert (kept > 0 or sizes is None) and machine.active + 8e8 + (1 + kept) * layer <= 9e9
 
 
+@real_mlx
 def test_the_estimate_counts_trained_weights_and_needs_half_precision():
     import mlx.nn as nn
 
@@ -170,6 +176,7 @@ def test_the_estimate_is_above_what_layers_held(config, rows, width, held):
     assert held < planner.layer / (rows * width) < 2 * held
 
 
+@real_mlx
 def test_media_needs_its_own_measurement(machine):
     planner = keep.KeepLayers(28, "auto", 12e9, 16)
     _run(machine, planner, [(2, 601, 0)] * 3, 6e4)
@@ -180,6 +187,7 @@ def test_media_needs_its_own_measurement(machine):
     assert keep.batch_shape((mx.zeros((2, 7), mx.int32), None, batch)) == (2, 7, 300)
 
 
+@real_mlx
 @pytest.mark.parametrize("compiled", [False, True])
 def test_kept_layers_change_no_loss_or_gradient(compiled):
     pytest.importorskip("mlx_lm")
