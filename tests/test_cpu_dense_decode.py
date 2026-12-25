@@ -87,6 +87,7 @@ def _generate(model, **kwargs):
 @pytest.fixture(autouse = True)
 def _ram(monkeypatch):
     monkeypatch.delenv("UNSLOTH_CPU_DENSE_DECODE", raising = False)
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "0")  # tests/test_cpu_kept_rollout_packs.py
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
 
 

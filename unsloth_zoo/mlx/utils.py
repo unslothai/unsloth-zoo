@@ -26,6 +26,7 @@ import contextlib
 import contextvars
 import copy
 import dis
+import functools
 import inspect
 import itertools
 import importlib
@@ -1108,6 +1109,43 @@ def remove_gradient_checkpointing(model):
     vt_layers = _get_vision_encoder_layers(model)
     if vt_layers is not None and len(vt_layers) > 0:
         _unpatch_layer_class_gc(type(vt_layers[0]))
+
+
+@functools.lru_cache(maxsize=None)
+def _add_lora():
+    return mx.compile(lambda y, z, scale: y + (scale * z).astype(y.dtype), shapeless=True)
+
+
+@contextlib.contextmanager
+def lean_lora_calls():
+    """Run mlx-lm's LoRALinear with fewer Metal launches, to the same bits: the scale, cast and sum fuse into one, and
+    projections that share an input (q / k / v, gate / up) share its cast to float32. A decode step on a few
+    rows spends about a third of its time in those launches. Layers in training, which draw dropout, run mlx-lm's own
+    call. UNSLOTH_MLX_LEAN_LORA=0 turns this off. The caller holds the generation lock."""
+    from mlx_lm.tuner.lora import LoRALinear
+    stock = LoRALinear.__call__
+    if (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") == "0"
+            or (stock.__module__, stock.__qualname__) != ("mlx_lm.tuner.lora", "LoRALinear.__call__")):
+        yield
+        return
+    add, last = _add_lora(), [None, None]
+
+    def call(self, x):
+        # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
+        if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
+            return stock(self, x)
+        if last[0] is not x:
+            last[:] = x, x.astype(mx.float32)
+        y, z = self.linear(x), (last[1] @ self.lora_a) @ self.lora_b
+        return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
+
+    LoRALinear.__call__ = call
+    try:
+        yield
+    finally:
+        if LoRALinear.__call__ is call:
+            LoRALinear.__call__ = stock
+        last[:] = None, None
 
 
 # Families whose decoder layers mix tokens only inside one of these children, with no position-dependent backbone input.
