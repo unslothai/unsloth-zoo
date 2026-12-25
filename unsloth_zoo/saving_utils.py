@@ -4301,7 +4301,8 @@ def get_torch_storage_size_new(x, element_size):
         mod = x.module
         # modules_to_save: use the saved weight shape directly
         saved_w = _get_modules_to_save_weight(mod)
-        if saved_w is None and (_is_packed_gguf_linear(mod) or _is_packed_nvfp4_linear(mod)):
+        if saved_w is None and (_is_packed_gguf_linear(mod) or _is_packed_nvfp4_linear(mod) or hasattr(mod, "qweight")):
+            # `qweight`: GPTQ / AWQ, where gptqmodel's `weight` is a stand-in that only knows its shape.
             return int(mod.in_features) * int(mod.out_features) * element_size
         if saved_w is None and hasattr(mod, "weight"):
             saved_w = mod.weight

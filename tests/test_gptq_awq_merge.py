@@ -185,6 +185,13 @@ def test_layers_with_a_bias_that_peft_holds_twice(tmp_path):
     _check(peft_model, decoded, str(tmp_path / "out"), torch.float32)
 
 
+def test_the_size_of_a_layer_whose_weight_only_knows_its_shape():
+    """gptqmodel's TorchLinear: `weight` is no tensor, so asking it for numel() ended the merge."""
+    from types import SimpleNamespace
+    layer = SimpleNamespace(in_features = 128, out_features = 64, qweight = torch.zeros(16, 64), weight = SimpleNamespace(shape = (64, 128)))
+    assert saving_utils.get_torch_storage_size_new(saving_utils.LoraStats(layer, None, None, 0), 2) == 128 * 64 * 2
+
+
 def test_an_unknown_layout_stops_before_a_shard_is_changed(tmp_path):
     peft_model, folder, _ = _checkpoint(tmp_path, *VARIANTS["awq"])
     tensors = H.read_safetensors_dir(folder)
