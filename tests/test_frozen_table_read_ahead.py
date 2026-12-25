@@ -209,6 +209,18 @@ def test_few_rows_are_split_over_threads_only_when_the_drive_is_read(tmp_path, m
     assert torch.equal(out, full[ids]) and bool(pools) == cold
 
 
+@pytest.fixture
+def compiling(monkeypatch):
+    """CI turns torch.compile off with UNSLOTH_COMPILE_DISABLE=1, read when unsloth_zoo is imported."""
+    from unsloth_zoo.temporary_patches import utils
+
+    monkeypatch.setattr(utils, "UNSLOTH_COMPILE_DISABLE", False)
+    monkeypatch.setattr(torch._dynamo.config, "disable", False)
+    torch._dynamo.reset()
+    yield
+    torch._dynamo.reset()
+
+
 def _table_with_compiled_ids(tmp_path, backend):
     from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback
 
@@ -220,7 +232,7 @@ def _table_with_compiled_ids(tmp_path, backend):
     return torch.nn.ModuleList([module]), hashed
 
 
-def test_the_background_thread_compiles_nothing(tmp_path):
+def test_the_background_thread_compiles_nothing(tmp_path, compiling):
     compiled_in = []
 
     def backend(gm, example_inputs):
@@ -238,7 +250,7 @@ def test_the_background_thread_compiles_nothing(tmp_path):
     assert compiled_in == [threading.current_thread().name]
 
 
-def test_reading_ahead_does_not_change_how_a_training_step_runs(tmp_path):
+def test_reading_ahead_does_not_change_how_a_training_step_runs(tmp_path, compiling):
     """torch >= 2.13: while a thread compiles, every thread sees is_compiling(). A forward that ran uncompiled for that
     long and a recompute that ran compiled saved other tensors (CheckpointError)."""
     from torch._dynamo.backends.registry import lookup_backend
@@ -246,17 +258,21 @@ def test_reading_ahead_does_not_change_how_a_training_step_runs(tmp_path):
 
     from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback
 
-    compiling, done = threading.Event(), threading.Event()
+    started, done = threading.Event(), threading.Event()
 
     def slow_backend(gm, example_inputs):
-        compiling.set()
+        started.set()
         done.wait(60)
         return gm
 
     model, _ = _table_with_compiled_ids(tmp_path, slow_backend)
-    partition = lookup_backend("aot_eager_decomp_partition")
+    partition, graphs = lookup_backend("aot_eager_decomp_partition"), []
 
-    @torch_compile_with_fallback(fullgraph=True, dynamic=True, backend=partition)
+    def backend(gm, example_inputs, **kwargs):
+        graphs.append(gm)
+        return partition(gm, example_inputs, **kwargs)
+
+    @torch_compile_with_fallback(fullgraph=True, dynamic=True, backend=backend)
     def layer(x, w):
         for _ in range(4):
             x = x / (x.sum(-1, keepdim=True) + 1.0)
@@ -267,9 +283,10 @@ def test_reading_ahead_does_not_change_how_a_training_step_runs(tmp_path):
 
     x, w = torch.rand(3, 8), torch.rand(8, 8, requires_grad=True)
     step(x, w).sum().backward()  # compiled before, as in a later step
+    assert graphs
     want, w.grad = w.grad, None
     fts.frozen_table_read_ahead(model)(torch.arange(1, 9).view(2, 4))
-    compiling.wait(3)
+    started.wait(3)
     try:
         out = step(x, w)
     finally:
