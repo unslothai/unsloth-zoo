@@ -38,6 +38,7 @@ from .preference import (
     PromptVideo, _VLM_TOKEN_SPAN_KEYS, _chat_template, _make_preference_cce_scorer, _media_inputs, _preference_ids,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
+from .batch_rows import reads_batch_rows
 from .utils import (
     live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
@@ -357,7 +358,8 @@ def _scored_as_step(logps, step_compiled):
                 if key not in compiled:
                     run = lambda batch, lengths, indices, prefix: mx.value_and_grad(
                         lambda anchor: (anchor, logps(model, batch, lengths, indices, prefix)))(mx.array(0.0))[0][1]
-                    compiled[key] = mx.compile(run, inputs=[live_state(model), mx.random.state], outputs=[mx.random.state])
+                    compiled[key] = reads_batch_rows(model, mx.compile(
+                        run, inputs=[live_state(model), mx.random.state], outputs=[mx.random.state]))
                 return compiled[key](batch, lengths, indices, prefix)
             except Exception as error:
                 # Scoring runs while a batch is fetched, outside the step's compile fallback: score eagerly instead.

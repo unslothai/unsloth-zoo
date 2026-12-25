@@ -19489,6 +19489,8 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
     if whole_model and getattr(model, "_unsloth_unread_modules", ()):
         from .loader import read_unread_weights
         read_unread_weights(model)
+    if whole_model and getattr(model, "_unsloth_batch_rows", None) is not None:
+        model._unsloth_batch_rows.put_back()
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,

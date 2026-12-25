@@ -632,6 +632,7 @@ from ._keep_layers import (
     KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
     trained_bytes,
 )
+from .batch_rows import reads_batch_rows, tables_on_disk
 from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
@@ -5722,7 +5723,8 @@ class MLXTrainer:
             # Only rank 0 opens W&B / TensorBoard so DDP runs don't double-log.
             if self.is_main_process:
                 self._setup_report_to_callbacks()
-            return self._train_inner()
+            with tables_on_disk(model, _main_print) if self.distributed_world_size <= 1 else contextlib.nullcontext() as self._batch_rows:
+                return self._train_inner()
         finally:
             # The correction belongs to this run only.
             if getattr(self, "_audio_merge_patched", False):
@@ -7100,11 +7102,11 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = _recomputing(mx.compile(
+                    _compiled_local_grad_step = reads_batch_rows(model, _recomputing(mx.compile(
                         _local_grad_step,
                         inputs=_compile_state,
                         outputs=_compile_state,
-                    ), _compile_state)
+                    ), _compile_state))
                 except BaseException as e:
                     # Ordinary failures fall back to eager, but an interrupt
                     # must abort through the consensus instead of silently
@@ -7164,7 +7166,7 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state)
+                    step_fn = reads_batch_rows(model, _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
@@ -8972,6 +8974,8 @@ class MLXTrainer:
             mx.eval(*eval_targets)
             if _keep_layers is not None and _grpo_skip is None:
                 _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
+            if self._batch_rows is not None:
+                self._batch_rows.after_step()
             self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)
