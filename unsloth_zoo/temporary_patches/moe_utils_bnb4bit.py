@@ -897,7 +897,7 @@ def patch_peft_param_wrapper_merge_4bit():
     try:
         import bitsandbytes as bnb
         from bitsandbytes.nn import Params4bit
-    except ImportError:
+    except Exception:  # also one that does not fit this torch
         return
 
     if getattr(ParamWrapper.merge, "_unsloth_4bit_moe_patched", False):
