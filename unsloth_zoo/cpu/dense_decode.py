@@ -36,7 +36,8 @@ def _enabled():
 
 
 def _kind(module):
-    if "forward" in module.__dict__:  # an instance forward (a hook that wraps it) would be bypassed
+    # An instance forward (a hook that wraps it) would be bypassed; kept_weights' only answers from the same weight.
+    if "forward" in module.__dict__ and not hasattr(module.__dict__["forward"], "_unsloth_kept_weight"):
         return None
     if getattr(module, "_unsloth_gguf_packed_linear", False):
         packed = module._parameters.get("weight_packed", None)
@@ -74,10 +75,14 @@ def _decode(module, kind, dtype):
         return module.dequantize_weight(dtype)
     if kind == "head":
         return module.weight.detach().to(dtype)
-    from bitsandbytes.functional import dequantize_4bit
+    import bitsandbytes.functional as bnb_functional
+    # Unsloth's own bitsandbytes hands over a decode it keeps, so that the weight is not in RAM twice.
+    hand_over = getattr(bnb_functional, "dequantize_4bit_to_keep", None)
+    if hand_over is not None:
+        return hand_over(module.weight.data, module.weight.quant_state, dtype).reshape(module.weight.quant_state.shape)
     state = copy.copy(module.weight.quant_state)
     state.dtype = dtype
-    return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
+    return bnb_functional.dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
 
 
 # layer -> (key, library, pack, ref to the weight); a None pack means fp16 cannot hold the weight.
@@ -85,6 +90,20 @@ _KEPT = weakref.WeakKeyDictionary()
 _KEPT_RAM_SHARE = 0.35  # below _RAM_SHARE: the rollout's unpacked float32 weights also sit in RAM at the peak
 _FBGEMM_MAX_ROWS = 256
 _FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error means values underflow
+
+
+_TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both share _KEPT_RAM_SHARE
+
+
+def _kept_room():
+    """Bytes this process may still keep between uses: _KEPT_RAM_SHARE of the RAM that is free without what it keeps."""
+    from .runtime import _local_world_size, available_ram
+    available = available_ram()
+    if available is None:
+        return 0
+    held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
+                                    for module, entry in _KEPT.items() if entry[2] is not None)
+    return _KEPT_RAM_SHARE * (available / _local_world_size() + held) - held
 
 
 def _kept_enabled():
@@ -135,9 +154,7 @@ def _kept_packs(found, library, rows):
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
-        from .runtime import _local_world_size, available_ram
-        size, available = 2 * sum(module.in_features * module.out_features for module, _ in missing), available_ram()
-        if available is None or size * _local_world_size() > _KEPT_RAM_SHARE * available:
+        if 2 * sum(module.in_features * module.out_features for module, _ in missing) > _kept_room():
             return None
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():
@@ -287,15 +304,19 @@ class dense_decode:
         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
         packs = _rollout_packs(self.model, found + head, self.rows)
         for module, kind in found + head:
-            dense = module.forward if kind == "head" else _dense_forward(module, kind, module.forward, room)
+            before = module.__dict__.get("forward")
+            unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
+            dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
             module.forward = _kept_forward(module, kind, module.forward, dense, packs)
-            self._patched.append(module)
+            self._patched.append((module, before))
         self.active = len(self._patched)
         return self
 
     def __exit__(self, *exc):
-        for module in self._patched:
+        for module, before in self._patched:
             module.__dict__.pop("forward", None)
+            if before is not None:
+                module.forward = before
         if self._patched:
             from .runtime import _trim_if_idle
             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
