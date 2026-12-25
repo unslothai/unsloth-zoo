@@ -118,7 +118,7 @@ def test_load_vllm_starts_an_in_process_metal_engine_on_the_loaded_checkpoint(mo
     engine = vllm_utils.load_vllm(model, max_seq_length=512, gpu_memory_utilization=0.3, max_lora_rank=32, seed=7)
     assert engine.kwargs == dict(
         model="/snap/qwen", max_model_len=512, gpu_memory_utilization=0.3, seed=7, trust_remote_code=False,
-        enable_lora=True, max_lora_rank=32, max_loras=1,
+        logprobs_mode="processed_logprobs", enable_lora=True, max_lora_rank=32, max_loras=1,
     )
     # trust_remote_code=True at from_pretrained reaches vLLM and the model_file guard of the engine's own load.
     from unsloth_zoo.mlx.loader import _MLX_MODEL_FILE_TRUST
@@ -136,6 +136,47 @@ def test_load_vllm_starts_an_in_process_metal_engine_on_the_loaded_checkpoint(mo
     assert "enable_lora" not in full.kwargs and len(created) == 3
     vllm_utils.attach_vllm_engine(model, engine)
     assert model.vllm_engine is engine and model.fast_generate("hi")[0] == "generated"
+
+
+def test_image_prompts_need_an_engine_that_runs_the_whole_vision_model(monkeypatch):
+    text = types.SimpleNamespace(vocab_size=64, video_token_index=7)
+    config = types.SimpleNamespace(image_token_id=9, audio_token_id=64, get_text_config=lambda: text)
+    for limit, expected in ((999, (7, 9)), (0, None)):  # none: an engine that refuses images
+        media = types.SimpleNamespace(get_limit_per_prompt=lambda kind: limit)
+        served = types.SimpleNamespace(hf_config=config, multimodal_config=media)
+        engine = types.SimpleNamespace(llm_engine=types.SimpleNamespace(vllm_config=types.SimpleNamespace(model_config=served)))
+        assert vllm_utils._image_placeholders(engine) == expected
+    # The engine leaves a LoRA on the vision layers out.
+    from unsloth_zoo.mlx import utils
+    model = types.SimpleNamespace(vllm_engine=types.SimpleNamespace(_unsloth_placeholder_ids=(7, 9)))
+    for names, expected in ((["language_model.q"], (7, 9)), (["language_model.q", "vision_tower.q"], None)):
+        monkeypatch.setattr(utils, "iter_mlx_lora_modules", lambda model: [(name, None) for name in names])
+        assert vllm_utils.image_placeholders(model) == expected
+
+
+def test_untruncated_logprobs_report_the_row_before_the_filters(monkeypatch):
+    import torch
+
+    class Sampler:  # vllm-metal's, in the parts that matter: every step edits the logits in place
+        @staticmethod
+        def apply_temperature(logits, temperature):
+            return logits.div_(temperature)
+
+        def sample(self, logits, temperature, logprobs=True):
+            logits = self.apply_temperature(logits, temperature)
+            logits[:, 0] = -float("inf")
+            return logits.argmax(-1), logits.log_softmax(-1) if logprobs else None
+    original = dict(vars(Sampler))
+    for name in ("vllm_metal", "vllm_metal.v1"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "vllm_metal.v1.model_runner", types.SimpleNamespace(Sampler=Sampler))
+    rows, sampler = torch.tensor([[3.0, 1.0, 2.0], [0.0, 5.0, 1.0]]), Sampler()
+    with vllm_utils.untruncated_logprobs():
+        sampled, logprobs = sampler.sample(rows.clone(), 2.0)
+        assert sampler.sample(rows.clone(), 2.0, logprobs=False)[1] is None
+    assert sampled.tolist() == [2, 1] and torch.equal(logprobs, (rows / 2).log_softmax(-1))
+    assert vars(Sampler)["sample"] is original["sample"] and type(vars(Sampler)["apply_temperature"]) is staticmethod
+    assert torch.isinf(sampler.sample(rows.clone(), 2.0)[1][:, 0]).all()
 
 
 def _tiny(seed, width=128, dtype="bfloat16"):
@@ -170,8 +211,13 @@ def test_an_in_process_engine_shares_only_matching_weights(monkeypatch, width, d
     for item in (("vllm_metal", types.SimpleNamespace(v1=v1)), ("vllm_metal.v1", v1), ("vllm_metal.v1.model_lifecycle", life), ("vllm_metal.multimodal.gemma4.sidecar", types.SimpleNamespace(Gemma4VisionSidecar=Sidecar))):
         monkeypatch.setitem(sys.modules, *item)
     monkeypatch.setattr(sys.modules["vllm"], "LLM", lambda **kw: types.SimpleNamespace(kwargs=kw, models=(life.mlx_lm_load_model(kw["model"])[0], life.mlx_vlm_load_model(kw["model"]), Sidecar.load(kw["model"]))))
+    monkeypatch.setattr(vllm_utils, "_image_placeholders", lambda engine: (9,))
     (engine, vision, sidecar), types_of = (llm := vllm_utils.load_vllm(model, max_seq_length=64)).models, lambda m: [(p, type(x)) for p, x in m.named_modules()]
     assert llm.kwargs.get("dtype") == (dtype if multiprocess == "0" else None) and (not quant or types_of(engine) == bare) and vllm_utils._training_dtype(engine) == getattr(mx, dtype if multiprocess == "0" else "bfloat16")
+    placeholders = lambda engine: getattr(engine, "_unsloth_placeholder_ids", None)
+    assert placeholders(llm) is None  # vision towers beside a text model take no image prompts
+    monkeypatch.setattr(sys.modules["vllm"], "LLM", lambda **kw: types.SimpleNamespace(vision=life.mlx_vlm_load_model(kw["model"])))
+    assert placeholders(vllm_utils.load_vllm(model, max_seq_length=64)) == ((9,) if multiprocess == "0" else None)
     trained = {id(a) for _, a in tree_flatten(lm.parameters())}
     aliased = [id(array) in trained for e in (engine, vision, sidecar) for _, array in tree_flatten(e.parameters())]
     assert calls[:2 * len(loads)] == loads * 2 and life.mlx_lm_load_model is original and Sidecar.load.__func__.__name__ == "<lambda>" and all(aliased) == (loads == [True]) == any(aliased) == getattr(model, "_unsloth_vllm_shared", False)

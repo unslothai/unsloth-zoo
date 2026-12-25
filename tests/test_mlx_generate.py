@@ -405,7 +405,7 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
         def next_generated(self):
             events = super().next_generated()
             for event in events:
-                event.token, event.logprobs = self.steps, mx.array([-9.0, -0.1, -0.2, -0.3]) * (event.uid - 100)
+                event.token, event.logprobs = self.steps, mx.array([-0.05 if self.steps == event.uid - 100 == 1 else -9.0 - self.steps, -0.1, -0.2, -0.3]) * (event.uid - 100)
                 event.finish_reason = event.finish_reason and finish
             return events
     def rows(**defaults):
@@ -419,8 +419,18 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
     monkeypatch.setattr(_CharTokenizer, "detokenizer", property(lambda _: pytest.fail("detokenized")))
     ids_only = rows(token_ids_only=True, logprob_arrays=True)
     for scale, (ids, text) in enumerate(zip(ids_only, plain), 1):  # each row its own log-probs, a stopping id's too
-        assert (ids.token_ids, ids.text, ids.logprobs, len(text.logprobs), ids.logprob_array.tolist()) == (text.token_ids, "", [], 3 - (finish == "stop"), pytest.approx([-0.1 * scale, -0.2 * scale, -0.3 * scale]))  # noqa: E501
+        assert (ids.token_ids, ids.text, ids.logprobs, len(text.logprobs), ids.logprob_array.tolist(), ids.logprob_head) == (text.token_ids, "", [], 3 - (finish == "stop"), pytest.approx([-0.1 * scale, -0.2 * scale, -0.3 * scale]), None)  # noqa: E501
     with pytest.raises(ValueError, match="token_ids_only"): GenerationDefaults(token_ids_only=True, stop_strings=("x",))  # noqa: E701
+    if importlib.import_module("mlx_simulation").mlx_is_simulated():  # the shim leaves argpartition out; a sort is one
+        monkeypatch.setattr(mx, "argpartition", lambda a, kth, axis: mx.argsort(a, axis=axis), raising=False)
+    for k in (2, 6):  # each row's and step's own best k; past the vocabulary, -1 / -inf
+        for scale, (head, row) in enumerate(zip(rows(token_ids_only=True, logprob_arrays=True, logprob_top_k=k), ids_only), 1):
+            ids = [[-1, -1, 0, 1, 2, 3]] * 3 if k == 6 else [[0, 1] if scale == 1 else [1, 2], [1, 2], [1, 2]]
+            values = [{-1: -float("inf"), 0: (-0.05 if step == scale == 1 else -9.0 - step) * scale, 1: -0.1 * scale, 2: -0.2 * scale, 3: -0.3 * scale} for step in (1, 2, 3)]
+            pairs = [sorted(zip(*token)) for token in zip(head.logprob_head[0].tolist(), head.logprob_head[1].tolist())]
+            assert (head.token_ids, head.logprob_array.tolist(), pairs) == (row.token_ids, pytest.approx(row.logprob_array.tolist()), [[(i, pytest.approx(value[i])) for i in step] for step, value in zip(ids, values)])  # each log-prob's own step, a stopping id's too  # noqa: E501
+    with pytest.raises(ValueError, match="needs logprob_arrays"): GenerationDefaults(logprob_top_k=2)  # noqa: E701
+    with pytest.raises(TypeError, match="logprob_top_k"): GenerationDefaults(logprob_top_k=None)  # noqa: E701
 
 
 def test_metal_limit_snapshots_leave_a_held_wired_limit_alone(monkeypatch):
@@ -448,6 +458,20 @@ def test_metal_limit_snapshots_leave_a_held_wired_limit_alone(monkeypatch):
     sets.clear()
     generate_module._snapshot_metal_limits()
     assert sets == [("memory", 7), ("cache", 6), ("wired", 3)]
+
+
+def test_draw_filter_draws_from_the_filtered_row_on_every_sampler_route(monkeypatch):
+    import mlx.core as mx, unsloth_zoo.mlx.generate as engine  # noqa: E401
+    drawn, argmax = [], lambda logprobs: mx.argmax(logprobs, axis=-1)
+    Generator = type("Generator", (_OpenBatchGenerator,), {"insert": lambda self, prompts, max_tokens=None, samplers=None, logits_processors=None: drawn.extend(samplers) or _OpenBatchGenerator.insert(self, prompts, max_tokens),
+                                                     "next_generated": lambda self: [setattr(event, "logprobs", mx.array(event.logprobs)) or event for event in _OpenBatchGenerator.next_generated(self)]})  # noqa: E501
+    monkeypatch.setattr(engine, "_BatchedDraws", type("Shared", (), {"serves": staticmethod(lambda _: True), "__init__": lambda self, _: None, "register": lambda *_: None, "release": lambda *_: None, "__call__": lambda self, logprobs: argmax(logprobs)}))  # noqa: E501
+    for batched, params in ((True, SamplingParams(temperature=1.0, seed=1)), (False, SamplingParams(temperature=0.0, seed=1)), (False, SamplingParams())):  # shared, seeded, make_sampler  # noqa: E501
+        adapter = object.__new__(_TextBatchAdapter)
+        adapter.model, adapter.tokenizer, adapter.batch_generator_type, adapter.make_sampler, adapter.sample_utils = object(), _CharTokenizer(), Generator, lambda **_: argmax, None  # noqa: E501
+        adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, batched_draws=batched, draw_filter=lambda logprobs: mx.where(mx.arange(4) == 0, -mx.inf, logprobs))  # noqa: E501
+        _results(adapter.stream([GenerationRequest(prompt_token_ids=[9], sampling=params)] * (1 + batched)))
+    assert drawn[0] is drawn[1] and [sampler(mx.array([[0.0, -1.0, -2.0, -3.0]])).item() for sampler in drawn] == [1] * 4 and pytest.raises(ValueError, GenerationDefaults, draw_filter=argmax) and pytest.raises(TypeError, GenerationDefaults, logprob_arrays=True, draw_filter=1)  # noqa: E501
 
 
 def test_generation_mode_releases_lock_when_limit_restore_raises(monkeypatch):
@@ -529,7 +553,7 @@ def _vlm_stub(*, events):
         __dataclass_fields__ = dict.fromkeys(("uid", "token", "finish_reason", "token_logprob"))
         def __init__(self, uid, token, finish_reason):
             self.uid, self.token, self.finish_reason = uid, token, finish_reason
-            self.token_logprob = -0.5
+            self.token_logprob, self.top_logprobs = -token / 2, [(token, -token / 2)]
     class Generator:
         GenerationBatch = types.SimpleNamespace(Response=_Response)
         def __init__(self, model, processor, **kwargs):
@@ -838,6 +862,12 @@ def test_vlm_adapter_isolates_detokenizers_and_reads_scalar_logprobs():
     adapter.defaults = GenerationDefaults(token_ids_only=True)
     stub = _vlm_stub(events=[[(0, 1, None)], [(0, 3, "stop")]])(object(), object())
     assert [(r.token_ids, r.text, r.logprobs) for r in _results(adapter._drive(stub, [0], [0]))] == [([1], "", [])]
+    # Recorded log-probs and heads run through the stop token, which is scored but not emitted.
+    adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, logprob_top_k=2)
+    inf = float("inf")
+    stub = _vlm_stub(events=[[(0, 1, None), (1, 2, None)], [(0, 3, "length"), (1, 4, "stop")]])(None, None)
+    assert [(r.token_ids, r.logprob_array.tolist(), *(part.tolist() for part in r.logprob_head)) for r in _results(adapter._drive(stub, [0, 1], [0, 1]))] == [  # noqa: E501
+        ([1, 3], [-0.5, -1.5], [[1, -1], [3, -1]], [[-0.5, -inf], [-1.5, -inf]]), ([2], [-1.0, -2.0], [[2, -1], [4, -1]], [[-1.0, -inf], [-2.0, -inf]])]  # padded to k  # noqa: E501
 
 
 def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
@@ -847,15 +877,15 @@ def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
     monkeypatch.setattr(engine, "_batched_draws_match", lambda: True)
     adapter = engine._VLMBatchAdapter.__new__(engine._VLMBatchAdapter)
     adapter.defaults = GenerationDefaults(token_ids_only=True, batched_draws=True, share_prompt_prefill=True, logits_warp=warp)
-    adapter.constructor_params = {"sampler", "compute_logprobs"}
+    adapter.constructor_params = {"sampler", "compute_logprobs", "top_logprobs_k"}
     adapter.processor, adapter.sample_utils, adapter.make_sampler = types.SimpleNamespace(tokenizer=_CriteriaTokenizer()), None, lambda **k: None
     adapter._wired_limit, adapter._chunked_prefill_kwargs = contextlib.nullcontext, lambda **kw: {}
     adapter._split_prompt_kwargs = lambda kw, n: [{"row": row} for row in range(n)]
     adapter._drive = lambda generator, uids, indices, sampler, **k: seen.update(sampler=sampler, counts=k) or iter(())
     adapter.model = types.SimpleNamespace(config=None, language_model=None, get_input_embeddings=lambda ids, pixels, **k: (
         seen.update(embed=(ids.tolist(), pixels.tolist())), types.SimpleNamespace(to_dict=dict))[1])
-    adapter.generator_type = lambda *a, **k: types.SimpleNamespace(insert=lambda ids, max_tokens, prompt_kwargs: (
-        seen.update(ctor=k, insert=(ids, prompt_kwargs)), list(range(len(ids))))[1])
+    adapter.generator_type = lambda *a, **k: seen.update(ctor=k) or types.SimpleNamespace(insert=lambda ids, max_tokens, prompt_kwargs: (
+        seen.update(insert=(ids, prompt_kwargs)), list(range(len(ids))))[1])
     shared, other = {"pixel_values": np.full((1, 2), 7)}, {"pixel_values": np.full((1, 2), 8)}
     list(adapter._run_chunk([GenerationRequest(prompt_token_ids=(1, 2), vision_inputs=inputs, sampling=SamplingParams(
         temperature=1.0, seed=seed)) for seed, inputs in enumerate((shared, other, shared))], [0, 1, 2]))
@@ -865,6 +895,9 @@ def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
     seen["sampler"]._keys.draw = lambda uids, logprobs: (uids, logprobs)  # the keyed draw itself is covered on Metal
     uids, drawn = seen["sampler"](np.zeros((3, 4)))
     assert uids == [0, 1, 2] and (drawn == 1).all()
+    adapter.defaults = GenerationDefaults(token_ids_only=True, logprob_arrays=True, logprob_top_k=2, draw_filter=warp)
+    with pytest.raises(ValueError, match="computes no log-probs"): list(adapter._run_chunk([GenerationRequest(prompt_token_ids=(1, 2), vision_inputs=other)], [0]))  # noqa: E501, E701
+    assert seen["ctor"]["compute_logprobs"] and seen["ctor"]["top_logprobs_k"] == 2 and seen["ctor"]["sampler"]._warp is warp
 
 
 def test_vlm_runs_a_whole_group_through_one_generator():
@@ -1346,6 +1379,9 @@ def test_audio_requests_reach_the_fallback_through_the_public_entry_point(monkey
     with pytest.raises(ValueError, match="audio with other media"):
         engine.generate_batch(model, object(),
                               [GenerationRequest(prompt="p", image=object(), audio="a.wav")])
+    for batch, options, match in ((False, {}, "not a BatchStream"), (True, {"logits_warp": abs}, "takes no logits_warp")):
+        with pytest.raises(ValueError, match=match): engine._validate_vlm_defaults(GenerationDefaults(logprob_arrays=True, **options), batch=batch)  # noqa: E501, E701
+    with pytest.raises(ValueError, match="or logprob_arrays"): engine.generate_batch(model, object(), request, defaults=GenerationDefaults(logprob_arrays=True))  # noqa: E501, E701
 
 
 def test_audio_requests_decode_alone_while_the_rest_of_the_batch_still_batches():
