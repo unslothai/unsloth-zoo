@@ -19,7 +19,7 @@
 import json
 
 import pytest
-from datasets import Dataset, Features, Value
+from datasets import Dataset, Features, IterableDataset, Value
 
 from unsloth_zoo.dataset_utils import standardize_data_formats
 
@@ -101,11 +101,10 @@ def test_a_null_tool_calls_column_is_plain_data(streaming):
     data = Dataset.from_list([{"conversations": plain}] * 12, features = features)
     out = standardize_data_formats(data.to_iterable_dataset() if streaming else data, _Processor())
     assert all(set(turn) == {"role", "content"} for row in out for turn in row["conversations"])
-    if not streaming:
-        result = {"role": "tool", "content": "18", "tool_calls": None}
-        data = Dataset.from_list([{"conversations": [*plain, result]}], features = features)
-        with pytest.raises(TypeError, match = "not in aliases"):
-            standardize_data_formats(data)
+    result = {"role": "tool", "content": "18", "tool_calls": None}
+    data = Dataset.from_list([{"conversations": [*plain, result]}], features = features)
+    with pytest.raises(TypeError, match = "not in aliases"):
+        standardize_data_formats(data.to_iterable_dataset() if streaming else data)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -126,15 +125,27 @@ def test_results_without_a_call_are_refused():
         standardize_data_formats(Dataset.from_dict({"conversations": [turns]}))
 
 
-def test_openai_calls_after_the_sample_are_kept():
+@pytest.mark.parametrize("source", ["map", "stream", "stream_without_features"])
+def test_openai_calls_after_the_sample_are_kept(source):
     call = {"id": "call00001", "type": "function", "function": {"name": "weather", "arguments": '{"city": "Paris"}'}}
     plain = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
     result = {"role": "tool", "content": "18", "tool_call_id": "call00001"}
     turns = [plain[0], {"role": "assistant", "content": None, "tool_calls": [call]}, result]
-    rows = standardize_data_formats(Dataset.from_list([{"conversations": c} for c in [plain] * 12 + [turns]]))
-    assert rows[-1]["conversations"][1]["tool_calls"] == [call]
-    assert rows[-1]["conversations"][1]["content"] == ""
-    assert rows[-1]["conversations"][2] == {**result, "tool_calls": None}
+    lonely = [*plain, {"role": "tool", "content": "18"}]
+
+    def run(last):
+        rows = [{"conversations": c} for c in [plain] * 12 + [turns, last]]
+        if source == "stream_without_features":
+            data = IterableDataset.from_generator(lambda: iter(rows))
+        else:
+            data = Dataset.from_list(rows)
+            data = data.to_iterable_dataset() if source == "stream" else data
+        return list(standardize_data_formats(data))[12]["conversations"]
+
+    kept = [{key: value for key, value in turn.items() if value is not None} for turn in run(plain)]
+    assert kept == [plain[0], {**turns[1], "content": ""}, result]
+    with pytest.raises(ValueError, match = "no `tool_calls` turn before it: '18'"):
+        run(lonely)
 
 
 def test_aliases_of_the_caller_win_and_plain_data_gets_no_new_fields():

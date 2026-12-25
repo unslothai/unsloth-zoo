@@ -3655,11 +3655,14 @@ def _link_tool_turns(convo):
     # All Unsloth Zoo code licensed under LGPLv3
     n_calls = 0
     after_call = False
+    has_call = False
     for i, turn in enumerate(convo):
-        if turn["role"] == "observation":
-            if not after_call:
+        has_call = has_call or bool(turn.get("tool_calls"))
+        if turn["role"] in ("observation", "tool"):
+            call = "function_call" if turn["role"] == "observation" else "tool_calls"
+            if not (after_call if call == "function_call" else has_call):
                 raise ValueError(
-                    f"Unsloth: An `observation` turn has no `function_call` turn before it: {turn['content'][:200]!r}. "
+                    f"Unsloth: A result turn has no `{call}` turn before it: {turn['content'][:200]!r}. "
                     f"Fix these rows or leave them out with `dataset.filter`."
                 )
             continue
@@ -3752,11 +3755,12 @@ def standardize_data_formats(
     tool_keys = ()
     has_calls = "role" in uniques and ("tool_calls" in uniques or "tool_calls" in (turn_features or ()))
     if has_calls:
-        if isinstance(dataset, IterableDataset):
-            has_calls = not any(type(value) is str for value in uniques.get("tool_calls", ()))
-        else:
-            # A column of nulls is plain data.
+        # A column of nulls is plain data.
+        has_calls = any(isinstance(value, list) for value in uniques.get("tool_calls", ()))
+        if not has_calls and not isinstance(dataset, IterableDataset):
             has_calls = any(isinstance(message.get("tool_calls"), list) for message in _turns_of(dataset))
+    # A stream cannot be searched first, so each later conversation is checked for calls.
+    late_calls = isinstance(dataset, IterableDataset) and "role" in uniques and not has_calls
     if has_calls:
         tool_keys = _TOOL_KEY_NAMES
         for key in tool_keys: uniques.pop(key, None)
@@ -3850,6 +3854,7 @@ def standardize_data_formats(
                     f"whitespace; give each role aliases that differ by more than that."
                 )
             aliases_mapping[key] = role
+    if late_calls: aliases_mapping.setdefault("tool", "tool")
 
     system_column = None
     if include_system_column:
@@ -3881,6 +3886,9 @@ def standardize_data_formats(
         lookup = aliases_mapping.get
         for convo in convos:
             new_convo = []
+            keep_keys = tool_keys
+            if late_calls and any(isinstance(message.get("tool_calls"), list) for message in convo):
+                keep_keys = _TOOL_KEY_NAMES
             for message in convo:
                 raw_role = message[role_key]
                 role = lookup(raw_role)
@@ -3899,15 +3907,15 @@ def standardize_data_formats(
                     pass
                 pass
                 text = message[content_key]
-                if text is None and tool_keys and message.get("tool_calls"): text = ""
+                if text is None and keep_keys and message.get("tool_calls"): text = ""
                 if type(text) is not str:
                     raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
                 x = {"role" : role, "content" : text}
-                for key in tool_keys:
+                for key in keep_keys:
                     if message.get(key) is not None: x[key] = message[key]
                 new_convo.append(x)
             pass
-            if any(x["role"] in _TOOL_ROLE_NAMES for x in new_convo):
+            if any(x["role"] in (*_TOOL_ROLE_NAMES, "tool") for x in new_convo):
                 if not has_tool_turns and not isinstance(dataset, IterableDataset):
                     # The first batch of 1000 may have fixed the columns without tool_calls.
                     raise TypeError(
