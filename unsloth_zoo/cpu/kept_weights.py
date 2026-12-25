@@ -17,7 +17,7 @@
 """LoRA training on a frozen 4-bit / packed GGUF base unpacks every weight twice per step (forward and input gradient).
 While Trainer.train runs and RAM is free, each layer keeps the weight it unpacked instead, from its third forward on: the
 steps before show how much RAM is free at their peak. Rollout packs (dense_decode.py) and these weights together take at
-most _KEPT_RAM_SHARE of the free RAM and leave COPY_RAM_RESERVE free, these weights also at the peak of a step."""
+most _KEPT_RAM_SHARE of the free RAM and leave copy_ram_reserve() free, these weights also at the peak of a step."""
 
 import functools
 import os
@@ -69,8 +69,8 @@ class _Room:
         if self.seen[module] <= _WATCHED_FORWARDS:
             return False
         self.close()
-        from .runtime import COPY_RAM_RESERVE, _local_world_size
-        self.left = max(0, min(_kept_room(), (self.low - COPY_RAM_RESERVE) / _local_world_size()))
+        from .runtime import _local_world_size, copy_ram_reserve
+        self.left = max(0, min(_kept_room(), (self.low - copy_ram_reserve()) / _local_world_size()))
         return True
 
     def close(self):

@@ -39,7 +39,7 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import (
     available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
-    patch_bnb_cpu_dequant_4bit,
+    patch_bnb_cpu_dequant_4bit, room_for_copies,
 )
 from .dense_decode import dense_decode, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
@@ -3542,10 +3542,7 @@ def _fp32_rollout_fits(model, rows = None, new_tokens = None):
                     if isinstance(m, Bf16StoredLinear) and m.weight.dtype == torch.bfloat16 and not m.weight.requires_grad)
     if extra == 0:
         return False
-    available = available_ram()
-    # Every training process on this host reads the same free RAM and makes its own copy.
-    from .runtime import _local_world_size
-    return available is not None and extra * _local_world_size() <= _FP32_ROLLOUT_RAM_SHARE * available
+    return extra <= room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0)
 
 
 # Train-mode rollouts of float32 weights under bf16 CPU autocast with the cast cache off (_disable_cpu_autocast_cache)
@@ -3569,9 +3566,7 @@ def _rollout_bf16_cache_linears(model):
     if not linears:
         return []
     extra = 2 * sum(m.weight.numel() for m in {id(m.weight): m for m in linears}.values())
-    available = available_ram()
-    from .runtime import _local_world_size
-    if available is None or extra * _local_world_size() > _FP32_ROLLOUT_RAM_SHARE * available:
+    if extra > room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0):
         return []
     return linears
 
@@ -3641,16 +3636,16 @@ def _unpack_encoding_generate(generate):
             threads = None
         try:
             rows, new_tokens = _rollout_shape(self, args, kwargs) if isinstance(self, torch.nn.Module) else (None, None)
+            fp32_copy = isinstance(self, torch.nn.Module) and self.training and \
+                _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
             if isinstance(self, torch.nn.Module) and self.training and fp16_decode_wanted(self, rows):
                 # Train-mode rollouts on x86 without native bf16: frozen projections and the LM head decode through
                 # fp16 packs (2 bytes per weight read, fp32 math), built on the rollout threads, instead of the
                 # per-call bf16 upcast or the fp32 copy below.
-                decode16 = fp16_decode(self).__enter__()
+                decode16 = fp16_decode(self, partial = not fp32_copy).__enter__()
                 if not decode16.active:
                     decode16 = None
-            fp32_copy = False
             if decode16 is None and isinstance(self, torch.nn.Module) and self.training:
-                fp32_copy = _frozen_bf16_mode(self) == "training" and _fp32_rollout_fits(self, rows, new_tokens)
                 # Packs of only some layers would keep the others from the fp32 copy.
                 decode16 = onednn_decode(self, rows, whole = fp32_copy).__enter__()
                 if not decode16.active:

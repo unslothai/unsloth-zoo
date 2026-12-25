@@ -226,8 +226,9 @@ def _packable(weight):
     return True
 
 
-def _prepare(model):
-    """Packs for every eligible module (built in parallel where missing or stale), or None when they do not fit."""
+def _prepare(model, partial = False):
+    """Packs for every eligible module (built in parallel where missing or stale), or None when they do not fit; with
+    ``partial``, for the modules that fit."""
     from .runtime import ram_is_short, room_for_copies
     if ram_is_short():
         release_fp16_decode(model)
@@ -244,8 +245,16 @@ def _prepare(model):
         stale.append((module, is_head, key, owner))
     if stale:
         # RAM first: before any check or pack allocates, for every weight that would need one.
-        if 2 * sum(module.weight.numel() for module, _, _, _ in stale) > room_for_copies(_RAM_SHARE):
+        held = 2 * sum(module.weight.numel() for module, *_ in ready)
+        room, fitting = room_for_copies(_RAM_SHARE, held), []
+        for entry in sorted(stale, key = lambda entry: entry[1]):  # the output layer last: it saves the least per byte
+            size = 2 * entry[0].weight.numel()
+            if size <= room:
+                room -= size
+                fitting.append(entry)
+        if len(fitting) < len(stale) and not partial:
             return ready or None
+        stale = fitting
     todo = []
     for entry in stale:
         if _packable(entry[0].weight):
@@ -335,14 +344,14 @@ class fp16_decode:
     """Context manager: inside, eligible modules of ``model`` answer no-grad calls of at most _MAX_ROWS rows from
     their fp16 packs; on exit each module's own forward is back. ``active`` is False when nothing was packed."""
 
-    def __init__(self, model):
-        self.model = model
+    def __init__(self, model, partial = False):
+        self.model, self.partial = model, partial
         self.active = False
         self._patched = []
 
     def __enter__(self):
         try:
-            ready = _prepare(self.model) if fp16_decode_wanted(self.model) else None
+            ready = _prepare(self.model, self.partial) if fp16_decode_wanted(self.model) else None
         except Exception:
             ready = None
         for module, owner, key, parts in ready or ():

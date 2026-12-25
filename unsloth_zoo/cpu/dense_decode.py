@@ -150,12 +150,18 @@ def _kept_packs(found, library, rows):
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
-        if 2 * sum(module.in_features * module.out_features for module, _ in missing) > _kept_room():
-            return None
+        for module, _ in missing:
+            _KEPT.pop(module, None)
+        room, fitting = _kept_room(), []
+        for module, kind in missing:  # the output layer last: it saves the least per byte
+            size = 2 * module.in_features * module.out_features
+            if size <= room:
+                room -= size
+                fitting.append((module, kind))
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():
-            (_build_onednn if library == "onednn" else _build_fbgemm)(missing, rows)
-    return {module: _KEPT[module] for module, _ in found}
+            (_build_onednn if library == "onednn" else _build_fbgemm)(fitting, rows)
+    return {module: _KEPT[module] for module, _ in found if module in _KEPT}
 
 
 def _build_onednn(missing, rows):
@@ -190,8 +196,8 @@ def _build_fbgemm(missing, rows):
 class _rollout_packs:
     """Looks up or builds the packs at the first call: only then is the autocast dtype known."""
 
-    def __init__(self, model, found, rows):
-        self.model, self.found, self.rows = model, found, rows
+    def __init__(self, model, found, rows, room):
+        self.model, self.found, self.rows, self.room = model, found, rows, room
         self.dtype, self.library, self.packs = None, None, {}
 
     def get(self, module, dtype):
@@ -201,7 +207,10 @@ class _rollout_packs:
                 self.library = _pack_library(dtype, self.model, self.rows)
                 if self.library is not None:
                     found = self.found if self.library == "onednn" else [f for f in self.found if f[1] != "head"]
-                    self.packs = _kept_packs(found, self.library, self.rows) or {}
+                    self.packs = _kept_packs(found, self.library, self.rows)
+                    # The layers without a pack are unpacked for this rollout, in what the packs left free.
+                    from .runtime import room_for_copies
+                    self.room[0] = min(self.room[0], room_for_copies(_RAM_SHARE))
             except Exception:
                 self.packs = {}
         return self.packs.get(module) if dtype == self.dtype else None
@@ -296,7 +305,7 @@ class dense_decode:
         except Exception:
             found, room = [], [0]
         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
-        packs = _rollout_packs(self.model, found + head, self.rows)
+        packs = _rollout_packs(self.model, found + head, self.rows, room)
         for module, kind in found + head:
             before = module.__dict__.get("forward")
             unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None

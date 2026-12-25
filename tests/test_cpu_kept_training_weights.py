@@ -125,10 +125,10 @@ def test_as_many_layers_as_fit(monkeypatch, limit):
     model, adapters = _lora("gguf")
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
     if limit == "share":
-        monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
+        monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
         monkeypatch.setattr(runtime, "available_ram", lambda: int(sum(sizes) / 2 / dd._KEPT_RAM_SHARE))
     else:
-        low = iter([runtime.COPY_RAM_RESERVE + sum(sizes) // 2])
+        low = iter([runtime.copy_ram_reserve() + sum(sizes) // 2])
         monkeypatch.setattr(runtime, "available_ram", lambda: next(low, 64 << 30))
     want = _steps(*_lora("gguf"))
     with kw.kept_training_weights(model):
@@ -161,14 +161,16 @@ def test_packs_and_training_weights_share_the_room(monkeypatch):
     model, adapters = _lora("gguf")
     layers = _packed(model)
     total = sum(m.in_features * m.out_features for m in layers)
-    held = {"packs": 0}
-    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
+    held, built = {"packs": 0}, []
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     free = int(5 * total / dd._KEPT_RAM_SHARE)  # room for the float32 weights (4 bytes) and half the packs (2 bytes)
     monkeypatch.setattr(runtime, "available_ram", lambda: free - dd._TRAINING_BYTES[0] - held["packs"])
     with kw.kept_training_weights(model):
         _steps(model, adapters)
         assert dd._TRAINING_BYTES[0] == 4 * total and abs(dd._kept_room() - total) <= 2
-        assert dd._kept_packs([(m, "gguf") for m in layers], "fbgemm", 2) is None
+        monkeypatch.setattr(dd, "_build_fbgemm", lambda fitting, rows: built.extend(m for m, _ in fitting))
+        dd._kept_packs([(m, "gguf") for m in layers], "fbgemm", 2)
+        assert 0 < sum(2 * m.in_features * m.out_features for m in built) <= total + 2
     assert dd._TRAINING_BYTES[0] == 0
     for m in layers:
         monkeypatch.setitem(dd._KEPT, m, (None, "fbgemm", object()))
@@ -304,9 +306,23 @@ def _grpo_like_run(model, adapters, rounds = 5):
     return out, held
 
 
-@pytest.mark.parametrize("limit", ["free RAM", "cgroup"])
-def test_with_3_gb_free_nothing_is_kept(monkeypatch, limit):
-    """An 8 GB laptop with 3 GB free, or a container limited to it: the memory use, work and results without copies."""
+@pytest.mark.parametrize("usable, reserve", [(2, 1), (4, 1), (8, 1.6), (12, 2.4), (16, 3), (128, 3), (None, 3)])
+def test_the_ram_left_free(monkeypatch, usable, reserve):
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: usable * 2 ** 30)  # None: unreadable
+    assert runtime.copy_ram_reserve() == int(reserve * 2 ** 30)
+    monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve() + 100)
+    assert runtime.room_for_copies(0.5) == 100
+
+
+def test_the_limit_of_a_container_is_the_usable_ram(monkeypatch):
+    from unsloth_zoo import memory_budget
+    monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (5 << 30, 4 << 30))
+    assert runtime.copy_ram_reserve() == 1 << 30
+
+
+@pytest.mark.parametrize("limit", ["16 GB", "8 GB", "container"])
+def test_without_room_nothing_is_kept(monkeypatch, limit):
+    """No more free RAM than the reserve: the memory use, the work and the results of a run without copies."""
     names = ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS")
     for name in names:
         monkeypatch.setenv(name, "0")
@@ -314,15 +330,17 @@ def test_with_3_gb_free_nothing_is_kept(monkeypatch, limit):
     want, _ = _grpo_like_run(plain, adapters)
     for name in names:
         monkeypatch.delenv(name)
-    if limit == "cgroup":
+    if limit == "container":
         monkeypatch.undo()
         for name in names:
             monkeypatch.delenv(name, raising = False)
-        monkeypatch.setattr(runtime, "_cgroup_memory_headroom", lambda: 3 << 30)
+        monkeypatch.setattr(runtime, "_cgroup_memory_headroom", lambda: 1 << 30)
+        monkeypatch.setattr(runtime, "_usable_ram", lambda: 5 << 30)
         monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())
-        assert runtime.available_ram() <= 3 << 30
+        assert runtime.available_ram() <= 1 << 30
     else:
-        monkeypatch.setattr(runtime, "available_ram", lambda: 3 << 30)
+        monkeypatch.setattr(runtime, "_usable_ram", lambda: int(limit.split()[0]) << 30)
+        monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve())
     model, adapters = _lora("gguf")
     got, held = _grpo_like_run(model, adapters)
     assert set(held) == {0}

@@ -1373,24 +1373,37 @@ def available_ram():
     return available
 
 
-COPY_RAM_RESERVE = 3 << 30  # an 8 GB laptop with 3 GB free gets no copies: today's memory use, and no swapping
-COPY_RAM_SHORT = 1 << 30
+_COPY_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 3 << 30, 1 << 30, 0.2
 
 
-def room_for_copies(share, held = 0):
+def _usable_ram():
+    """Bytes of RAM this process may use at all: the computer's, or the limit of its container."""
+    from unsloth_zoo.memory_budget import host_memory_bytes
+    return host_memory_bytes()[0]
+
+
+def copy_ram_reserve():
+    """Bytes that second copies of weights leave free: 1.6 GB on an 8 GB laptop, 3 GB from 15 GB of RAM on."""
+    try:
+        return int(min(_COPY_RESERVE_MAX, max(_COPY_RESERVE_MIN, _COPY_RESERVE_SHARE * _usable_ram())))
+    except Exception:
+        return _COPY_RESERVE_MAX
+
+
+def room_for_copies(share, held = 0, available = None):
     """Bytes this process may still use for second copies of frozen weights, which only save time. Copies of the same kind
-    already ``held`` count against ``share`` of the free RAM, and COPY_RAM_RESERVE stays free for everything else."""
-    available = available_ram()
+    already ``held`` count against ``share`` of the free RAM; copy_ram_reserve() stays free for everything else."""
+    available = available_ram() if available is None else available
     if available is None:
         return 0
     world = _local_world_size()  # every training process on this host reads the same free RAM
-    return max(0, min(share * (available / world + held) - held, (available - COPY_RAM_RESERVE) / world))
+    return max(0, min(share * (available / world + held) - held, (available - copy_ram_reserve()) / world))
 
 
 def ram_is_short():
     """Other programs took the RAM since the copies were made: they are given back."""
     available = available_ram()
-    return available is not None and available < COPY_RAM_SHORT
+    return available is not None and available < _COPY_RESERVE_MIN
 
 
 def cpu_capabilities():

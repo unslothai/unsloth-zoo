@@ -215,7 +215,7 @@ def test_rollout_without_packs_keeps_the_fp32_copy(no_bf16, monkeypatch):
     monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
     from unsloth_zoo.cpu import loader
     model = _tiny_llama()
-    monkeypatch.setattr(no_bf16, "_prepare", lambda model: None)
+    monkeypatch.setattr(no_bf16, "_prepare", lambda model, partial: None)
     monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda model, rows = None, new_tokens = None: True)
     seen = []
     stored = [m for m in model.modules() if type(m).__name__ == "Bf16StoredLinear"]
@@ -399,8 +399,8 @@ def test_ram_check_counts_every_local_rank(no_bf16, monkeypatch):
     from unsloth_zoo.cpu import runtime
     model = _tiny_llama()
     need = 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model))
-    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
-    monkeypatch.setattr(runtime, "COPY_RAM_SHORT", 0)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
+    monkeypatch.setattr(runtime, "_COPY_RESERVE_MIN", 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: int(need / no_bf16._RAM_SHARE) + 1)
     monkeypatch.setattr(runtime, "_local_world_size", lambda: 2)
     _generate(model)

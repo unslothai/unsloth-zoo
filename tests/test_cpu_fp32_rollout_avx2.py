@@ -167,6 +167,8 @@ def test_fp32_rollout_copy_counts_every_local_training_process(avx2_host, monkey
     from unsloth_zoo.cpu.ops import Bf16StoredLinear
     model = _tiny_bf16_llama()
     extra = 2 * sum(m.weight.numel() for m in model.modules() if isinstance(m, Bf16StoredLinear))
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(avx2_host, "available_ram", lambda: int(extra / avx2_host._FP32_ROLLOUT_RAM_SHARE) * 2)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     assert avx2_host._fp32_rollout_fits(model, 8, 64) is True

@@ -103,9 +103,7 @@ def test_no_packs(monkeypatch, float32_cpu, why):
     if why == "switch":
         monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "0")
     if why == "RAM":
-        size = 2 * sum(m.in_features * m.out_features for m in _layers(model))
-        monkeypatch.setattr(runtime, "available_ram", lambda: (2 << 30) + 4 * size - 1)
-        monkeypatch.setattr(dd, "_KEPT_RAM_SHARE", 0.25 * size / (size + (1 << 29)))
+        monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 64 << 30)
     with dd.dense_decode(model, 8, 65 if why == "rows" else 2) as ctx:
         assert ctx.active == 14
     assert not any(m in dd._KEPT for m in model.modules())
@@ -192,3 +190,34 @@ def test_weights_are_checked_and_packed_once(monkeypatch, float32_cpu):
     for _ in range(3):
         _generate(model)
     assert len(checks) == len(_layers(model)) and dd._KEPT[layer][2] is None
+
+
+@pytest.mark.parametrize("share", [0.3, 0.9])
+def test_as_many_packs_as_fit_and_the_rest_unpacked_in_what_is_left(monkeypatch, float32_cpu, share):
+    model = _model("gguf").train()
+    want = _tokens(model, False, monkeypatch)
+    size = 2 * sum(m.in_features * m.out_features for m in _layers(model))
+    held = lambda: sum(2 * m.in_features * m.out_features for m in _layers(model) if m in dd._KEPT)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
+    monkeypatch.setattr(runtime, "_COPY_RESERVE_MIN", 0)
+    free = int(share * size / dd._KEPT_RAM_SHARE)
+    monkeypatch.setattr(runtime, "available_ram", lambda: free - held())
+    rooms, original = [], runtime.room_for_copies
+    monkeypatch.setattr(runtime, "room_for_copies", lambda *a, **k: rooms.append(original(*a, **k)) or rooms[-1])
+    for _ in range(3):
+        got = _tokens(model, True, monkeypatch)
+        packs = [m for m in _layers(model) if m in dd._KEPT]
+        assert 0 < held() <= share * size and len(packs) < len(_layers(model))
+        assert rooms[-1] <= dd._RAM_SHARE * (free - held())  # read again beside the packs
+        assert torch.equal(got[0], want[0]) and torch.allclose(got[1], want[1], atol = 2e-3)
+
+
+def test_the_output_layer_is_packed_last(monkeypatch):
+    model = _model("gguf").train()
+    built = []
+    monkeypatch.setattr(dd, "_build_onednn", lambda fitting, rows: built.extend(fitting))
+    found = [(m, "gguf") for m in _layers(model)] + [(model.lm_head, "head")]
+    size = 2 * sum(m.in_features * m.out_features for m, _ in found)
+    monkeypatch.setattr(dd, "_kept_room", lambda: size - 1)
+    assert dd._kept_packs(found, "onednn", 2) == {}
+    assert built == found[:-1]
