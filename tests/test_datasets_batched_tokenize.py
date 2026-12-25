@@ -94,7 +94,6 @@ def _class(name):
 
 
 def _behind_a_transform(name):
-    """TRL puts a transform on reward (0.24-0.29) and DPO (0.29) data, which the patch leaves alone."""
     return not MODERN and "with_transform(" in inspect.getsource(_class(name)[0])
 
 
@@ -211,7 +210,7 @@ def test_another_tokenizer_goes_row_by_row(together, monkeypatch):
     tokenizer.chat_template = CHAT
     expected = _row_by_row(monkeypatch, "DPO", _rows(True), tokenizer)
     assert _prepare("DPO", _rows(True), tokenizer).to_dict() == expected.to_dict()
-    # The batched form runs once, differs from row by row here, and is discarded.
+    # The batched form differs from row by row here, so it is discarded.
     assert together == ([] if _behind_a_transform("DPO") else [45])
 
 
