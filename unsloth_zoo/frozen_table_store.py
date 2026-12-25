@@ -2030,6 +2030,8 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
             tables.append((weakref.ref(store), ids_of))
     if not tables:
         return None
+    from .temporary_patches.utils import uncompiled_in_this_thread
+
     waiting = threading.BoundedSemaphore(64)  # gradient accumulation collates all its micro-batches at once
 
     def read(tokens, lengths):
@@ -2037,7 +2039,9 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
             for ref, ids_of in tables:
                 store = ref()
                 if store is not None:
-                    store.read_ahead(ids_of(tokens, lengths))
+                    with uncompiled_in_this_thread():
+                        ids = ids_of(tokens, lengths)
+                    store.read_ahead(ids)
         except Exception:
             pass
         finally:
