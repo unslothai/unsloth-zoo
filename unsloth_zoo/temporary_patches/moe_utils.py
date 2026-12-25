@@ -45,11 +45,7 @@ UNSLOTH_COMPILE_LOCATION = os.environ.get(
 try:
     import bitsandbytes as bnb
     from bitsandbytes.nn import Params4bit
-    # unsloth_zoo installs a permissive bitsandbytes stub wherever the real package is
-    # absent, macOS arm64 among others, and every attribute of that stub resolves to a
-    # placeholder object rather than a class. `isinstance(x, Params4bit)` against one
-    # raises TypeError: isinstance() arg 2 must be a type, so a non-class Params4bit has
-    # to count as no bitsandbytes at all. On a real install this is just True.
+    # The zoo's bitsandbytes stub has placeholder objects, not classes: a non-class means no bitsandbytes.
     HAS_BNB = isinstance(Params4bit, type)
     if not HAS_BNB:
         Params4bit = None
