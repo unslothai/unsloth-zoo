@@ -88,6 +88,20 @@ _FBGEMM_MAX_ROWS = 256
 _FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error means values underflow
 
 
+_TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both share _KEPT_RAM_SHARE
+
+
+def _kept_room():
+    """Bytes this process may still keep between uses: _KEPT_RAM_SHARE of the RAM that is free without what it keeps."""
+    from .runtime import _local_world_size, available_ram
+    available = available_ram()
+    if available is None:
+        return 0
+    held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
+                                    for module, entry in _KEPT.items() if entry[2] is not None)
+    return _KEPT_RAM_SHARE * (available / _local_world_size() + held) - held
+
+
 def _kept_enabled():
     return os.environ.get("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "").strip().lower() not in ("0", "false", "no", "off")
 
@@ -136,9 +150,7 @@ def _kept_packs(found, library, rows):
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
-        from .runtime import _local_world_size, available_ram
-        size, available = 2 * sum(module.in_features * module.out_features for module, _ in missing), available_ram()
-        if available is None or size * _local_world_size() > _KEPT_RAM_SHARE * available:
+        if 2 * sum(module.in_features * module.out_features for module, _ in missing) > _kept_room():
             return None
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():

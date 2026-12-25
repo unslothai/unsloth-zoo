@@ -15,30 +15,30 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """LoRA training on a frozen 4-bit / packed GGUF base unpacks every weight twice per step (forward and input gradient).
-While Trainer.train runs and RAM is free, each layer keeps the weight it unpacked at its first forward instead."""
+While Trainer.train runs and RAM is free, each layer keeps the weight it unpacked at its first forward instead. Rollout
+packs (dense_decode.py) and these weights together take at most _KEPT_RAM_SHARE of the free RAM."""
 
 import os
 
 import torch
 import torch.nn.functional as F
 
-from .dense_decode import _COMPUTE_DTYPES, _autocast_dtype, _decode, _key, _kind
+from .dense_decode import _COMPUTE_DTYPES, _TRAINING_BYTES, _autocast_dtype, _decode, _kept_room, _key, _kind
 
 __all__ = ["kept_training_weights", "ENGAGED"]
 
 ENGAGED = [0]
-
-_RAM_SHARE = 0.25  # the activations may take half of the free RAM, and rollouts want their packs
 
 
 def _enabled():
     return os.environ.get("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "").strip().lower() not in ("0", "false", "no", "off")
 
 
-def _room():
-    from .runtime import _local_world_size, available_ram
-    available = available_ram()
-    return 0 if available is None else _RAM_SHARE * available / _local_world_size()
+def _drop(kept):
+    size = kept[2].numel() * kept[2].element_size()
+    _TRAINING_BYTES[0] -= size
+    kept[:] = None, None, None
+    return size
 
 
 def _kept_forward(module, kind, own, room):
@@ -62,15 +62,15 @@ def _kept_forward(module, kind, own, room):
                 if not x.numel() or dtype not in _COMPUTE_DTYPES or not torch.is_grad_enabled():
                     return own(x)
                 if room[0] is None:
-                    room[0] = _room()
+                    room[0] = _kept_room()
                 if kept[2] is not None:
-                    room[0] += numel * kept[0].itemsize
-                    kept[:] = None, None, None
+                    room[0] += _drop(kept)
                 if numel * dtype.itemsize > room[0]:
                     return own(x)
-                room[0] -= numel * dtype.itemsize
                 with torch.inference_mode(False), torch.no_grad():
                     kept[:] = dtype, key, _decode(module, kind, dtype)
+                room[0] -= numel * dtype.itemsize
+                _TRAINING_BYTES[0] += numel * dtype.itemsize
                 weight = kept[2]
             ENGAGED[0] += 1
         if weight is None:
@@ -99,7 +99,10 @@ class kept_training_weights:
 
     def __exit__(self, *exc):
         for module in self._patched:
-            if hasattr(module.__dict__.get("forward"), "_unsloth_kept_weight"):
+            kept = getattr(module.__dict__.get("forward"), "_unsloth_kept_weight", None)
+            if kept is not None:
+                if kept[2] is not None:
+                    _drop(kept)
                 del module.__dict__["forward"]
         self._patched = []
         return False

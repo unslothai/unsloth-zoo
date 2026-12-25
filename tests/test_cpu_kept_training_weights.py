@@ -1,5 +1,5 @@
 """Training on a frozen 4-bit / packed GGUF base on a CPU: each weight is unpacked once and kept while train() runs and
-RAM is free (at most 25%). The losses and gradients are the same bits as without, and leaving frees the weights."""
+RAM is free (with the rollout packs, at most 35% of it). The losses and gradients are the same bits as without, and leaving frees the weights."""
 
 import gc
 import weakref
@@ -92,7 +92,7 @@ def test_nothing_is_kept(monkeypatch, why):
 def test_as_many_layers_as_fit(monkeypatch):
     model, adapters = _lora("gguf")
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
-    monkeypatch.setattr(runtime, "available_ram", lambda: 4 * sum(sizes) // 2)
+    monkeypatch.setattr(runtime, "available_ram", lambda: int(sum(sizes) / 2 / dd._KEPT_RAM_SHARE))
     want = _steps(*_lora("gguf"))
     with kw.kept_training_weights(model):
         got = _steps(model, adapters)
@@ -117,6 +117,28 @@ def test_rollouts_inside_training(monkeypatch):
         model(input_ids = ids, labels = ids).loss.backward()
         assert {m.decodes for m in _packed(model)} == {0}
     assert torch.equal(inside[0], tokens) and torch.equal(inside[1], logits)
+
+
+def test_packs_and_training_weights_share_the_room(monkeypatch):
+    """Free RAM shrinks by what is kept, so the 35% are of the RAM that would be free without it."""
+    model, adapters = _lora("gguf")
+    layers = _packed(model)
+    total = sum(m.in_features * m.out_features for m in layers)
+    held = {"packs": 0}
+    free = int(5 * total / dd._KEPT_RAM_SHARE)  # room for the float32 weights (4 bytes) and half the packs (2 bytes)
+    monkeypatch.setattr(runtime, "available_ram", lambda: free - dd._TRAINING_BYTES[0] - held["packs"])
+    with kw.kept_training_weights(model):
+        _steps(model, adapters)
+        assert dd._TRAINING_BYTES[0] == 4 * total and abs(dd._kept_room() - total) <= 2
+        assert dd._kept_packs([(m, "gguf") for m in layers], "fbgemm", 2) is None
+    assert dd._TRAINING_BYTES[0] == 0
+    for m in layers:
+        monkeypatch.setitem(dd._KEPT, m, (None, "fbgemm", object()))
+    held["packs"] = 2 * total
+    with kw.kept_training_weights(model):
+        _steps(model, adapters)
+        assert 0 < dd._TRAINING_BYTES[0] <= 3 * total
+    assert dd._TRAINING_BYTES[0] == 0
 
 
 def test_a_changed_weight_is_unpacked_again_and_leaving_frees_them():
