@@ -19507,7 +19507,10 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         model._unsloth_batch_rows.put_back()
     if whole_model and (getattr(model, "_unsloth_unread_modules", ()) or getattr(model, "_unsloth_unread_tables", ())):
         from .loader import read_unread_weights
+        tables = getattr(model, "_unsloth_unread_tables", ())
         read_unread_weights(model)
+        if tables:
+            model._unsloth_tables_read_to_save = tables
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
@@ -19619,6 +19622,10 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         readme = path / "README.md"
         if not readme.exists():
             readme.write_text("---\nlibrary_name: mlx\ntags:\n- mlx\n- unsloth\n---\n")
+
+    if getattr(caller_model, "_unsloth_tables_read_to_save", ()) and not dequantize:
+        from .batch_rows import forget_ngram_tables
+        forget_ngram_tables(caller_model, path)
 
     print(f"Unsloth: Merged model saved to {path}")
 

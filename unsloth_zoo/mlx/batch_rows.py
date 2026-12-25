@@ -242,7 +242,6 @@ class BatchRowTables:
         self.clock = time.perf_counter()
 
     def move(self):
-        from .loader import _any_thread_streams, _default_streams
         from .offload import DiskEmbedding, _replace_module, _RowTable
 
         owners, unread = dict(self.model.named_modules()), getattr(self.model, "_unsloth_unread_tables", ())
@@ -251,7 +250,7 @@ class BatchRowTables:
                 parts, quantization, store = _stored_parts(self.model._src_path, path, module)
                 if parts is None:
                     continue
-                tables, lazy = [_RowTable(store, names, 0, casts) for _, (names, casts) in parts], []
+                tables = [_RowTable(store, names, 0, casts) for _, (names, casts) in parts]
                 if path not in unread and not all(_as_stored(table, part) for table, (part, _) in zip(tables, parts)):
                     continue
                 files = {store.specs[name][0]: None for _, (names, _) in parts for name in names.values()}
@@ -261,12 +260,7 @@ class BatchRowTables:
                 disk = DiskEmbedding(tables, quantization, dims, normalize_zero=hashed)
                 object.__setattr__(disk, "_read", self._watched(disk._read, files))
                 replacement = NgramRowEmbedding(disk, owners[path.rpartition(".")[0]]) if hashed else BatchRowEmbedding(disk, rows)
-                if path not in unread:
-                    with _default_streams(_any_thread_streams()):  # a save may bring them back on another thread
-                        for part, (names, _) in parts:
-                            for field, name in names.items():
-                                value = mx.load(store.specs[name][0], format="safetensors")[name]
-                                lazy.append((part, field, value.astype(part[field].dtype) if value.dtype != part[field].dtype else value))
+                lazy = _lazy(parts, store) if path not in unread else []
             except (OSError, KeyError, ValueError) as error:
                 warnings.warn(f"Unsloth: kept the table at {path} in memory: {error}", stacklevel=2)
                 continue
@@ -319,6 +313,17 @@ def _stored_parts(folder, path, module):
     parts, quantization, reason = _ple_parts(
         store, path, module, lambda _, dtype: dtype if mx.issubdtype(dtype, mx.floating) else None)
     return (parts, quantization, store) if reason is None else (None, None, None)
+
+
+def _lazy(parts, store):
+    """`(part, field, value)` of a table's tensors as arrays still in the checkpoint, on any thread's streams."""
+    from .loader import _any_thread_streams, _default_streams
+
+    with _default_streams(_any_thread_streams()):  # a save may bring them back on another thread
+        found = [(part, field, mx.load(store.specs[name][0], format="safetensors")[name])
+                 for part, (names, _) in parts for field, name in names.items()]
+        return [(part, field, value if value.dtype == part[field].dtype else value.astype(part[field].dtype))
+                for part, field, value in found]
 
 
 def _ngram_tables(model):
@@ -381,7 +386,7 @@ def leave_ngram_tables(model, folder):
     """Paths of the large n-gram tables that can stay unread, as lazy arrays, until something calls or saves them."""
     paths = set()
     for path, module in _ngram_tables(model) if isinstance(model, nn.Module) else ():
-        if _bytes(module) >= _MIN_TABLE_BYTES and _stored_parts(str(folder), path, module)[0] is not None:
+        if "_unsloth_native" not in vars(type(module)) and _bytes(module) >= _MIN_TABLE_BYTES and _stored_parts(str(folder), path, module)[0] is not None:
             # A dict: a forward that is undone afterwards (`_call_restoring_module_state`) does not undo what it read.
             object.__setattr__(module, "_unsloth_unread", {
                 "model": weakref.ref(model), "path": path, "folder": str(folder), "disk": None, "rows": 0, "read": False})
@@ -403,6 +408,22 @@ def read_ngram_tables(model, share=None):
         module.__class__ = vars(type(module)).get("_unsloth_native", type(module))
         module.__dict__["_unsloth_unread"].update(read=True, disk=None)
     model._unsloth_unread_tables = frozenset(unread) - found.keys()
+
+
+def forget_ngram_tables(model, saved_to):
+    """After a save that read tables the load had left unread: leave them again, unless it wrote into their folder."""
+    paths, model._unsloth_tables_read_to_save = getattr(model, "_unsloth_tables_read_to_save", ()), ()
+    for path, module in _ngram_tables(model) if paths else ():
+        folder = module.__dict__.get("_unsloth_unread", {}).get("folder")
+        if path not in paths or os.path.realpath(folder) == os.path.realpath(saved_to):
+            continue
+        parts, _, store = _stored_parts(folder, path, module)
+        for part, field, value in _lazy(parts, store) if parts is not None else ():
+            part[field] = value
+        model._unsloth_unread_tables |= leave_ngram_tables(model, folder)
+    run = getattr(model, "_unsloth_batch_rows", None)
+    if run is not None and getattr(model, "_unsloth_unread_tables", ()):
+        run.move()  # the next step of the run it interrupted takes its rows from disk again
 
 
 def _stamp(fd):
