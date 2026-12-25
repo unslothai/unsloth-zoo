@@ -10043,6 +10043,14 @@ def read_unread_weights(model) -> None:
         _eval_in_chunks(model[name].parameters())
 
 
+def read_trained_weights(model) -> None:
+    """Read the unread modules when one of them trains (LoRA on a vision tower): a compiled step has to hold those."""
+    from mlx.utils import tree_flatten
+
+    if any(tree_flatten(model[name].trainable_parameters()) for name in getattr(model, "_unsloth_unread_modules", ())):
+        read_unread_weights(model)
+
+
 def _resident_parameters(model):
     """``model``'s parameters but the tables mlx-vlm reads row by row from disk (DeepSeek V4.1's Engram) and the
     modules a text-only load left unread."""

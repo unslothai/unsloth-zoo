@@ -107,6 +107,17 @@ def test_a_compiled_training_step_does_not_read_them(checkpoint):
     assert mx.get_active_memory() - held >= 3 * 512 * 512 * 4
 
 
+def test_a_module_that_trains_is_read(checkpoint):
+    model = _Model(checkpoint)
+    loader._leave_media_weights_unread(model)
+    model.freeze()
+    loader.read_trained_weights(model)
+    assert set(utils.live_state(model)) == {"language_model"}
+    model.audio_tower.unfreeze()
+    loader.read_trained_weights(model)
+    assert {"language_model", "vision_tower", "audio_tower"} <= set(utils.live_state(model))
+
+
 def test_every_step_the_trainer_compiles_or_evaluates_uses_the_live_state():
     import inspect
     import re
