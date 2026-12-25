@@ -227,7 +227,7 @@ def _packable(weight):
 
 
 def _prepare(model, partial = False):
-    from .runtime import ram_is_short, room_for_copies
+    from .runtime import ram_is_short, room_for, room_for_copies
     if ram_is_short():
         release_fp16_decode(model)
     stale, ready = [], []
@@ -244,7 +244,8 @@ def _prepare(model, partial = False):
     if stale:
         # RAM first: before any check or pack allocates, for every weight that would need one.
         held = 2 * sum(module.weight.numel() for module, *_ in ready)
-        room, fitting = room_for_copies(_RAM_SHARE, held), []
+        wanted = 2 * sum(module.weight.numel() for module, *_ in stale)
+        room, fitting = room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held)), []
         for entry in sorted(stale, key = lambda entry: entry[1]):  # the output layer last: it saves the least per byte
             size = 2 * entry[0].weight.numel()
             if size <= room:

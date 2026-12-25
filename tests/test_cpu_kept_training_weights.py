@@ -308,13 +308,13 @@ def _grpo_like_run(model, adapters, rounds = 5):
 
 
 @pytest.mark.parametrize("usable, rollouts, training", [
-    (2, 1, 1), (4, 1, 1), (8, 1.6, 1.6), (12, 2, 2.4), (16, 2, 3), (128, 2, 3), (None, 2, 3),  # None: unreadable
+    (2, 1, 1), (4, 1, 1), (8, 1.6, 1.6), (12, 2, 2.4), (16, 2, 3), (128, 2, 3), (None, 2, 3),
 ])
 def test_the_ram_left_free(monkeypatch, usable, rollouts, training):
     monkeypatch.setattr(runtime, "_usable_ram", lambda: usable * 2 ** 30)
     assert runtime.copy_ram_reserve() == int(rollouts * 2 ** 30)
     assert runtime.training_ram_reserve() == int(training * 2 ** 30)
-    line = int(min(1.5, 0.9 * rollouts) * 2 ** 30)  # where copies are given back: under both, or they come and go in turns
+    line = int(min(1.5, 0.9 * rollouts) * 2 ** 30)
     assert line < runtime.copy_ram_reserve() <= runtime.training_ram_reserve()
     monkeypatch.setattr(runtime, "available_ram", lambda: line + 10)
     assert not runtime.ram_is_short()
@@ -322,7 +322,7 @@ def test_the_ram_left_free(monkeypatch, usable, rollouts, training):
     assert runtime.ram_is_short()
     monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve() + 100)
     assert runtime.room_for_copies(0.5) == 100
-    assert runtime.room_for_copies(1, temporary = True) == int(rollouts * 2 ** 30) - (1 << 30) + 100  # leaves 1 GB
+    assert runtime.room_for_copies(1, temporary = True) == int(rollouts * 2 ** 30) - (1 << 30) + 100
 
 
 @pytest.mark.parametrize("usable, free, kept", [
@@ -431,3 +431,53 @@ def test_the_ram_watcher_ends_when_copies_are_given_back(monkeypatch):
         monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 29)
         trainer.training_step()
         assert not kept._room.thread.is_alive() and not dd._TRAINING_BYTES[0]
+
+
+def test_the_heap_a_training_run_reuses_counts_as_free(monkeypatch):
+    """cpu_heap_reuse keeps freed blocks resident. Without room for the next copies they go back to the system first."""
+    import resource
+    if runtime._heap_reuse_eligible()[0] is None:
+        pytest.skip(reason = "no glibc heap reuse here")
+
+    def resident():
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * resource.getpagesize()
+    size = 256 << 20
+    with runtime.cpu_heap_reuse() as (engaged, _):
+        assert engaged
+        before = resident()
+        blocks = [torch.ones(size // 32, dtype = torch.uint8) for _ in range(32)]
+        end = torch.ones(1 << 20, dtype = torch.uint8)  # the freed blocks are not the end of the heap
+        full = resident()
+        del blocks
+        assert full - before > 0.9 * size and resident() > full - 0.1 * size
+        limit = full + (16 << 20)
+        runtime.allow_heap_trim()
+        assert runtime.room_for(0, lambda: limit - resident()) < 0.2 * size  # nothing wanted: left as it is
+        assert runtime.room_for(size // 2, lambda: limit - resident()) > 0.8 * size
+        assert end is not None
+
+
+def test_the_heap_is_trimmed_once_per_rollout_and_per_training_step(monkeypatch):
+    calls = []
+    libc = type("Libc", (), {"malloc_trim": lambda self, pad: calls.append(1) or 1})()
+    monkeypatch.setattr(runtime, "_heap_reuse_eligible", lambda: (libc, "test"))
+    monkeypatch.setattr(runtime, "_HEAP_REUSE_DEPTH", 1)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 20)  # short all the time
+    _, held = _grpo_like_run(*_lora("gguf"), rounds = 3)
+    assert set(held) == {0} and 3 * 2 <= len(calls) <= 3 * 3
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    calls.clear()
+    _grpo_like_run(*_lora("gguf"), rounds = 4)
+    assert len(calls) <= 1  # before the free RAM of the first steps is watched
+
+
+def test_ram_is_short_reads_again_after_the_heap_was_trimmed(monkeypatch):
+    readings = iter([1 << 20, 64 << 30])
+    monkeypatch.setattr(runtime, "available_ram", lambda: next(readings))
+    monkeypatch.setattr(runtime, "_trim_reused_heap", lambda: True)
+    assert not runtime.ram_is_short()
+    monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 20)
+    assert runtime.ram_is_short()
+    monkeypatch.setattr(runtime, "available_ram", lambda: None)
+    assert not runtime.ram_is_short()

@@ -66,6 +66,8 @@ class _Room:
             return True
         self.seen[module] = self.seen.get(module, 0) + 1
         if self.thread is None:
+            from .runtime import _trim_reused_heap
+            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
             self.thread = threading.Thread(target = self._watch, daemon = True)
             self.thread.start()
         if self.seen[module] <= _WATCHED_FORWARDS:
@@ -146,11 +148,12 @@ class kept_training_weights:
             return
         self._room.step = 0
 
-        from .runtime import ram_is_short
+        from .runtime import allow_heap_trim, ram_is_short
 
         @functools.wraps(original)
         def training_step(*args, **kwargs):
             self._room.step += 1
+            allow_heap_trim()
             if ram_is_short():
                 self._give_back()
                 release_kept_packs(self.model)

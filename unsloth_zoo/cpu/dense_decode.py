@@ -101,6 +101,17 @@ def _kept_room():
     return room_for_copies(_KEPT_RAM_SHARE, held)
 
 
+def _numel(found):
+    return sum(module.in_features * module.out_features for module, _ in found)
+
+
+def _temporary_room(found):
+    """For the float32 weights of the layers without a pack, which one rollout unpacks."""
+    from .runtime import room_for, room_for_copies
+    without = [(module, kind) for module, kind in found if module not in _KEPT and kind != "head"]
+    return room_for(4 * _numel(without), lambda: room_for_copies(_RAM_SHARE, temporary = True))
+
+
 def _kept_enabled():
     return os.environ.get("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "").strip().lower() not in ("0", "false", "no", "off")
 
@@ -146,12 +157,13 @@ def _dense_head(model):
 
 
 def _kept_packs(found, library, rows):
+    from .runtime import room_for
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
         for module, _ in missing:
             _KEPT.pop(module, None)
-        room, fitting = _kept_room(), []
+        room, fitting = room_for(2 * _numel(missing), _kept_room), []
         for module, kind in missing:  # the output layer last: it saves the least per byte
             size = 2 * module.in_features * module.out_features
             if size <= room:
@@ -207,8 +219,7 @@ class _rollout_packs:
                 if self.library is not None:
                     found = self.found if self.library == "onednn" else [f for f in self.found if f[1] != "head"]
                     self.packs = _kept_packs(found, self.library, self.rows)
-                    from .runtime import room_for_copies
-                    self.room[0] = min(self.room[0], room_for_copies(_RAM_SHARE, temporary = True))
+                    self.room[0] = min(self.room[0], _temporary_room(self.found))
             except Exception:
                 self.packs = {}
         return self.packs.get(module) if dtype == self.dtype else None
@@ -291,10 +302,11 @@ class dense_decode:
         found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
             return [], [0]
-        from .runtime import ram_is_short, room_for_copies
+        from .runtime import allow_heap_trim, ram_is_short
         if ram_is_short():
             release_kept_packs(self.model)
-        return found, [room_for_copies(_RAM_SHARE, temporary = True)]
+            allow_heap_trim()  # the packs are free now, but still in the heap
+        return found, [_temporary_room(found)]
 
     def __enter__(self):
         try:

@@ -38,8 +38,8 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from .runtime import (
-    available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
-    patch_bnb_cpu_dequant_4bit, room_for_copies,
+    allow_heap_trim, available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
+    patch_bnb_cpu_dequant_4bit, room_for, room_for_copies,
 )
 from .dense_decode import dense_decode, release_kept_packs
 from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
@@ -3533,6 +3533,10 @@ def _rollout_shape(model, args, kwargs):
     return rows, (int(new_tokens) if new_tokens is not None else None)
 
 
+def _room_for_rollout_copy(extra):
+    return room_for(extra, lambda: room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0, temporary = True))
+
+
 def _fp32_rollout_fits(model, rows = None, new_tokens = None):
     """True when a train-mode rollout should decode through an fp32 copy of the frozen bf16 projections (Apple
     Silicon always, AVX2-only x86 for wide, long rollouts) and that copy (2 more bytes per weight) fits in RAM."""
@@ -3542,7 +3546,7 @@ def _fp32_rollout_fits(model, rows = None, new_tokens = None):
                     if isinstance(m, Bf16StoredLinear) and m.weight.dtype == torch.bfloat16 and not m.weight.requires_grad)
     if extra == 0:
         return False
-    return extra <= room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0, temporary = True)
+    return extra <= _room_for_rollout_copy(extra)
 
 
 # Train-mode rollouts of float32 weights under bf16 CPU autocast with the cast cache off (_disable_cpu_autocast_cache)
@@ -3566,7 +3570,7 @@ def _rollout_bf16_cache_linears(model):
     if not linears:
         return []
     extra = 2 * sum(m.weight.numel() for m in {id(m.weight): m for m in linears}.values())
-    if extra > room_for_copies(_FP32_ROLLOUT_RAM_SHARE, available = available_ram() or 0, temporary = True):
+    if extra > _room_for_rollout_copy(extra):
         return []
     return linears
 
@@ -3622,6 +3626,7 @@ def _unpack_encoding_generate(generate):
                 kwargs.setdefault(key, value)
         restore = False
         decode16 = None
+        allow_heap_trim()
         if isinstance(self, torch.nn.Module) and not self.training:
             # Inference-only loads and for_inference: fp32 frozen weights (a training-time callback keeps bf16).
             _frozen_bf16_for(self, training = False)

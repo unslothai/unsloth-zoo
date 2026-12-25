@@ -120,7 +120,7 @@ class onednn_decode:
         if not _enabled() or not isinstance(model, torch.nn.Module) or not model.training \
                 or rows is None or not 2 <= rows <= _MAX_ROWS or _has_packed_layers(model):
             return []
-        from .runtime import cpu_bf16_supported, ram_is_short, room_for_copies
+        from .runtime import cpu_bf16_supported, ram_is_short, room_for, room_for_copies
         dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         if not _available(dtype):
             return []
@@ -143,8 +143,9 @@ class onednn_decode:
         if not todo:
             return ready
         held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
-        room = room_for_copies(_RAM_SHARE, held)
-        if self.whole and sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize > room:
+        wanted = sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize
+        room = room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held))
+        if self.whole and wanted > room:
             return []
         for module, owner, key in todo:
             room -= module.weight.numel() * dtype.itemsize

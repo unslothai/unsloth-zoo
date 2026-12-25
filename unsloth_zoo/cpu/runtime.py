@@ -1147,6 +1147,26 @@ def _trim_if_idle():
         libc.malloc_trim(0)
 
 
+_TRIM_ALLOWED = [True]
+
+
+def allow_heap_trim():
+    """At the start of a rollout or a training step: each may trim once, also when free RAM stays short."""
+    _TRIM_ALLOWED[0] = True
+
+
+def _trim_reused_heap():
+    """Inside a heap reuse scope: whether malloc_trim(0) gave the system memory that nobody uses, but that counts as used."""
+    libc, _ = _heap_reuse_eligible()
+    if libc is None or not _TRIM_ALLOWED[0]:
+        return False
+    with _HEAP_REUSE_LOCK:
+        if _HEAP_REUSE_DEPTH == 0 and not (_ALLOCATOR_FITTED is not None and _ALLOCATOR_FITTED[0]):
+            return False
+        _TRIM_ALLOWED[0] = False
+        return libc.malloc_trim(0) == 1
+
+
 def _schedule_heap_trim():
     # Weakref callback, run mid-dealloc, maybe from gc under _HEAP_REUSE_LOCK: take no lock, trim later on a timer.
     # Never at interpreter shutdown (its last gc runs _gc_trim): Python 3.10 / 3.11 wait forever for the thread to start.
@@ -1410,10 +1430,16 @@ def room_for_copies(share, held = 0, available = None, temporary = False):
     return max(0, min(share * (available / world + held) - held, (available - reserve) / world))
 
 
+def room_for(wanted, read):
+    """The room ``read()`` finds; if ``wanted`` bytes do not fit, once more after the unused heap went to the system."""
+    room = read()
+    return read() if room < wanted and _trim_reused_heap() else room
+
+
 def ram_is_short():
     """Free RAM fell since the copies were made: they are given back. Always under the reserve, or copies churn."""
-    available = available_ram()
-    return available is not None and available < min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
+    line = min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
+    return room_for(line, lambda: line if (available := available_ram()) is None else available) < line
 
 
 def cpu_capabilities():
