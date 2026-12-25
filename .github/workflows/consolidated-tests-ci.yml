@@ -970,6 +970,9 @@ jobs:
       - name: tests/test_mlx_resume_adapter_mismatch.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_resume_adapter_mismatch.py -v -rs
 
+      - name: tests/test_mlx_lean_lora.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_lean_lora.py -v -rs
+
       - name: tests/test_mlx_shape_guard.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
 

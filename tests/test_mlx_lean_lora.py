@@ -48,7 +48,50 @@ def test_the_bits_are_those_of_the_stock_call(dtype, quantized):
     assert all(a.dtype == b.dtype == dtype and mx.array_equal(a, b).item() for a, b in zip(expected, got))
 
 
-def test_a_shared_input_is_cast_once(monkeypatch):
+DTYPES = [mx.bfloat16, mx.float16, mx.float32]
+
+
+@pytest.mark.parametrize("adapter", DTYPES)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_mixed_dtypes_keep_the_stock_bits(dtype, adapter):
+    layer = _layer(dtype)
+    layer.lora_a, layer.lora_b = layer.lora_a.astype(adapter), layer.lora_b.astype(adapter)
+    for x in (mx.random.normal((4, 7, 64)).astype(d) for d in DTYPES):
+        expected = layer(x)
+        with utils.lean_lora_calls():
+            got = layer(x)
+        assert got.dtype == expected.dtype and mx.array_equal(got, expected).item(), x.dtype
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_every_projection_of_a_model_takes_the_fused_add(dtype, quantized, monkeypatch):
+    from mlx_lm.models import llama
+    from mlx_lm.tuner.utils import linear_to_lora_layers
+    from unsloth_zoo.mlx.generate import generation_mode
+    model = llama.Model(llama.ModelArgs(
+        model_type = "llama", hidden_size = 64, num_hidden_layers = 3, intermediate_size = 128, num_attention_heads = 4,
+        rms_norm_eps = 1e-5, vocab_size = 128, tie_word_embeddings = False))
+    model.set_dtype(dtype)
+    if quantized:
+        nn.quantize(model, group_size = 32, bits = 4)
+    names = [f"self_attn.{p}_proj" for p in "qkvo"] + [f"mlp.{p}_proj" for p in ("gate", "up", "down")]
+    linear_to_lora_layers(model, 3, {"rank": 4, "scale": 0.5, "dropout": 0.0, "keys": names})
+    for _, module in model.named_modules():
+        if type(module) is lora.LoRALinear:
+            module.lora_b = mx.random.normal(module.lora_b.shape)
+    model.eval()
+    tokens, fused, add = mx.array([[1, 2, 3]]), [], utils._add_lora()
+    expected = model(tokens)
+    mx.eval(expected)
+    monkeypatch.setattr(utils, "_add_lora", lambda: lambda *args: fused.append(1) or add(*args))
+    with generation_mode(model):
+        got = model(tokens)
+        mx.eval(got)
+    assert len(fused) == 3 * len(names) and mx.array_equal(got, expected).item()
+
+
+def test_a_shared_input_is_cast_once():
     casts, layers = [], [_layer() for _ in range(3)]
 
     class Input:  # counts the casts of one projection input
