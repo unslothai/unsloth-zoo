@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 import sys
 
@@ -2280,6 +2281,92 @@ def _relative_stock(q, k, v, rel, proj, sinks, sliding, extent, padding, offset 
     return mx.fast.scaled_dot_product_attention(q, k, v, scale = q.shape[-1] ** -0.5, mask = mask)
 
 
+def _relative_reference(sliding, extent):
+    return lambda q, k, v, rel, proj, sinks, offset, padding: _relative_stock(q, k, v, rel, proj, sinks, sliding,
+                                                                              extent, padding, offset = offset)
+
+
+_SWEEP_GEOMETRIES = {
+    "a": (128, 64, 64, 48, {}), "b": (130, 70, 0, 40, {}), "c": (64, 0, 0, 16, {}), "d": (192, 128, 32, 24, {}),
+    "e": (150, 90, 64, 48, {"strided": True, "padding": (0, 70, 5)}), "f": (77, 50, 32, 24, {"before": 30}),
+    "g": (200, 100, 0, 48, {"padding": (150, 3)}), "h": (300, 1023, 1024, 1024, {"before": 500}),
+}
+# Builds that compiled wrong on an M5 (NAX) under mlx 0.32.5 and 0.33.0, by (head_dim, d_rel).
+_NAX_WRONG_BUILDS = {(64, 16): "abdf", (64, 24): "acdef", (64, 31): "abcdefgh", (64, 32): "acdefg", (96, 24): "efh",
+                     (96, 31): "abcdefg", (96, 32): "bcefgh", (128, 31): "f", (128, 32): "bf"}
+
+
+def test_relative_probe_refuses_exactly_the_builds_that_differ_from_stock(monkeypatch):
+    pytest.importorskip("mlx_vlm.models.inkling.language")
+    from unsloth_zoo.mlx import attention
+
+    inkling = [(128, 16, geometry, True)
+               for geometry in ((130, 70, 512, 512, {}), (150, 90, 0, 1024, {}), (150, 90, 0, 1024, {"padding": (3, 0)}))]
+    builds = [(D, d_rel, _SWEEP_GEOMETRIES[g], False) for (D, d_rel), gs in _NAX_WRONG_BUILDS.items() for g in gs]
+    misjudged, launch = [], attention._relative_launch
+
+    def probe(route, batch, proj, sliding, extent):
+        seen, reference = [], _relative_reference(sliding, extent)
+        accepted = attention.relative_attention_probe(route, batch, proj, route.head_dim ** -0.5,
+                                                      lambda *args: seen.append(args) or reference(*args))
+        q, k, v, rel, _, sinks = seen[0][:6]
+        mask = q.nbytes // q.shape[3] * k.shape[2]
+        assert attention.relative_attention_probe_bytes(route, batch) == (
+            3 * q.nbytes + k.nbytes + v.nbytes + rel.nbytes + sinks.nbytes + 2 * mask)
+        return accepted
+
+    for D, d_rel, (tokens, history, sliding, extent, options), own in builds + inkling:
+        options = dict(options)
+        before = options.pop("before", 0)
+        route, exact = None, []
+        for more, extra in ((0, 0), (64, 32)):
+            operands = _relative_operands(tokens + more, history + extra, sliding, extent, head_dim = D, d_rel = d_rel,
+                                          **options)
+            q, k, v, rel, proj, sinks, _, _, padding = operands
+            call = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
+            assert route in (None, call)
+            route = call
+            offset = k.shape[2] - 1 - tokens - more - before
+            actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, D ** -0.5, offset)
+            expected = _relative_stock(*operands, offset = offset)
+            exact.append(mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item())
+        accepted = probe(route, q.shape[0], proj, sliding, extent)
+        if accepted != all(exact) or not (accepted or (route.family == "nax" and not own)):
+            misjudged.append((route, accepted, exact))
+    assert not misjudged
+    # Whatever this GPU's compiler does, a build differing in one output value is refused.
+    monkeypatch.setattr(attention, "_relative_launch",
+                        lambda *args: (lambda out: out.at[-1, 2, -2, 0].add(1))(launch(*args)))
+    for D, d_rel, (tokens, history, sliding, extent, options), _ in inkling:
+        q, k, v, rel, proj, sinks, _, _, padding = _relative_operands(tokens, history, sliding, extent, **options)
+        route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
+        assert probe(route, q.shape[0], proj, sliding, extent) is False
+
+
+def test_relative_probe_reaches_every_key_block_and_tail():
+    from unsloth_zoo.mlx import attention
+
+    for (bq, bk), extent, sliding, align_q, align_k, padded, batch in itertools.product(
+            ((64, 32), (32, 32), (32, 16)), (16, 48, 1024), (0, 64, 1024), (False, True), (False, True), (False, True),
+            (1, 3, 8)):
+        route = attention.RelativeRoute("nax", mx.bfloat16, bq, bk, 128, 16, extent, sliding, align_q, align_k, padded, ())
+        B, heads, kv_heads, rows, keys, offset, padding = attention._relative_probe_geometry(route, batch)
+        band = max(extent, sliding)
+        assert heads % kv_heads == 0 and heads > kv_heads > 1
+        assert rows >= 2 * bq and offset - band + 1 >= bk
+        assert -(-(offset + bq) // bk) * bk + bk <= keys - 1
+        assert offset + rows - 1 >= (keys - 1) // bk * bk
+        assert (rows % bq == 0) == align_q and (keys % bk == 0) == align_k
+        assert align_q or rows % bq % 16 > 8
+        assert align_k or keys % bk > 1
+        assert B > 1
+        if padded:
+            assert len(padding) == B and (B < 8) == (batch < 8)
+            assert any(p % bk and p < offset - band for p in padding) and any(offset < p < offset + rows for p in padding)
+        else:
+            assert padding == ()
+
+
 @pytest.mark.parametrize("tokens,history,sliding,extent,options", [
     (9, 30, 16, 12, {}), (77, 50, 32, 24, {}), (128, 64, 64, 48, {}), (128, 63, 64, 48, {}), (300, 1023, 1024, 1024, {}),
     (200, 100, 0, 48, {"padding": (150, 3), "sink": math.nan}), (200, 100, 64, 48, {"padding": (37, 0), "sink": -math.inf}),
@@ -2288,6 +2375,10 @@ def _relative_stock(q, k, v, rel, proj, sinks, sliding, extent, padding, offset 
     (150, 90, 64, 48, {"strided": True, "head_dim": 64}), (77, 50, 32, 24, {"before": 30}), (128, 64, 64, 48, {"before": 32}),
     (130, 70, 50, 40, {"head_dim": 96, "d_rel": 5, "before": 9}), (200, 100, 0, 48, {"padding": (150, 3), "before": 64}),
     (150, 90, 64, 48, {"strided": True, "head_dim": 64, "before": 20}), (300, 1023, 1024, 1024, {"before": 500}),
+    (130, 70, 512, 512, {}), (150, 90, 0, 1024, {}),
+    (2048, 0, 1024, 1024, {"own": True}), (2048, 0, 0, 1024, {"own": True}), (72, 2902, 1024, 1024, {"own": True}),
+    (1879, 1095, 1024, 1024, {"before": 72, "own": True}), (1398, 2601, 0, 1024, {"before": 553, "own": True}),
+    (553, 3446, 0, 1024, {"own": True}), (64, 40, 16, 12, {"before": -40, "sink": -math.inf}),
 ])
 def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sliding, extent, options):
     pytest.importorskip("mlx_vlm.models.inkling.language")
@@ -2295,17 +2386,31 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
 
     options = dict(options)
     before = options.pop("before", 0)   # a query tile ending this many rows before the last query
-    operands = _relative_operands(tokens, history, sliding, extent, **options)
-    q, k, v, rel, proj, sinks, sliding, extent, padding = operands
-    offset = k.shape[2] - 1 - tokens - before
-    route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
-    assert attention._relative_kernel(route.family) is not None, (
-        f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
-    actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, q.shape[-1] ** -0.5, offset)
-    expected = _relative_stock(*operands, offset = offset)
-    mx.eval(actual, expected)
-    assert actual.shape == expected.shape and actual.dtype == expected.dtype
-    assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+    own = options.pop("own", False)
+    route = None
+    # A build its probe accepts must match on calls that keep the build: more queries, more history, an earlier tile.
+    for more, extra, earlier in ((0, 0, 0), (64, 32, 0), (0, 0, 7)):
+        if earlier > history - before:
+            continue
+        operands = _relative_operands(tokens + more, history + extra, sliding, extent, **options)
+        q, k, v, rel, proj, sinks, _, _, padding = operands
+        offset = k.shape[2] - 1 - tokens - more - before - earlier
+        call = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, padding)
+        if route is None:
+            route = call
+            assert attention._relative_kernel(route.family) is not None, (
+                f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
+            if not attention.relative_attention_probe(route, q.shape[0], proj, q.shape[-1] ** -0.5,
+                                                      _relative_reference(sliding, extent)):
+                assert not own, route
+                assert route.family == "nax"   # some NAX builds compute wrong values; a refused build keeps the stock call
+                return
+        assert call == route
+        actual = attention.relative_attention(route, q, k, v, rel, proj, sinks, padding, q.shape[-1] ** -0.5, offset)
+        expected = _relative_stock(*operands, offset = offset)
+        mx.eval(actual, expected)
+        assert actual.shape == expected.shape and actual.dtype == expected.dtype
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
 @pytest.mark.parametrize("tokens,options", [
@@ -2361,17 +2466,22 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             patch.setattr(attention, "relative_attention_route", lambda *args: seen.append(args) or route(*args))
             patch.setattr(inference, "_RELATIVE_PROBE_BYTES", 0)
             run(1, 0, tokens = 40, size = 70)
-            # The probe fits exactly in its output, a copy of each operand and a one-byte-per-element tile.
+            assert list(inference._RELATIVE_VERDICTS.values()) == [False]
+            inference._RELATIVE_VERDICTS.clear()
+            # The probe fits exactly in its output, a copy of each operand, a one-byte-per-element tile and the class probe.
             q, k, v, rel, proj, sinks, _, _, padding = seen[-1]
-            fits = q.nbytes + sum(a.nbytes for a in (q, k, v, rel, proj, sinks, padding)) + inference._RELATIVE_PROBE_TILE
-            patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits - 1)
-            run(1, 0, tokens = 40, size = 70)
+            probe = attention.relative_attention_probe_bytes(route(*seen[-1]), q.shape[0])
+            fits = q.nbytes + sum(a.nbytes for a in (q, k, v, rel, proj, sinks, padding)) + inference._RELATIVE_PROBE_TILE + probe
+            for budget in (probe, fits - 1):
+                patch.setattr(inference, "_RELATIVE_PROBE_BYTES", budget)
+                run(1, 0, tokens = 40, size = 70)
+                assert not inference._RELATIVE_VERDICTS
             patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits)
-            run(1, 1, tokens = 40, size = 70)
+            run(2, 1, tokens = 40, size = 70)
             patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)  # two tiles at their own offsets
             run(0, 2, tokens = 40, size = 70)
         run(0, 1, tokens = 40, size = 70)
-        run(1, 1, tokens = 40, size = 70, padding = None)
+        run(2, 1, tokens = 40, size = 70, padding = None)
         base = nn.Linear(case.inputs()[0].shape[-1], 2)
         base.set_dtype(mx.bfloat16)
         layer.sink_proj = base.train()  # an unadapted submodule that is training
@@ -2382,7 +2492,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
         run(1, 0, tokens = 40, size = 70)
         layer.sink_proj = sink
         layer.sliding = 0
-        run(1, 1, tokens = 33, size = 60)
+        run(2, 1, tokens = 33, size = 60)
         run(0, 1, tokens = 33, size = 60)
         with monkeypatch.context() as patch:
             patch.setattr(layer, "modules", None)  # a refused call does not walk the layer
@@ -2391,7 +2501,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             patch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
             run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)  # stock's libraries; device padding
         with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE = 0):  # needs the fused library for it still unbuilt
-            run(1, 1, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
+            run(2, 1, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
             run(1, 0, tokens = 33, size = 60, batch = 8, padding = (1, 0) * 4)
         with monkeypatch.context() as patch:
             trace = inference._SCOPED_MOE_TRACE.set(True)
@@ -2434,7 +2544,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
             assert not fused and verdicts == known
         # A warm call allocates less than one copy of the sink-extended mask it no longer builds.
         tokens, size = 2048, 2100
-        run(1, 1, tokens = tokens, size = size)
+        run(2, 1, tokens = tokens, size = size)
         x, cache = case.inputs(tokens = tokens, size = size)
         mx.eval(x)
         mx.synchronize()
@@ -2470,13 +2580,31 @@ def test_relative_inference_keeps_stock_after_a_mismatch(banded_case, monkeypatc
 
     monkeypatch.setattr(inference, "_settled", interleaved)
     with inference.proven_banded_attention(layer):
-        for checks in (1 + concurrent, 1):
+        for checks in (2 * (1 + concurrent), 1):
             x, cache = case.inputs(tokens = 40, size = 70)
             case.delegates.clear()
             actual = layer(x, cache = cache)
             assert len(case.delegates) == checks
             assert mx.array_equal(actual.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
     assert list(inference._RELATIVE_VERDICTS.values()) == [False]
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+def test_relative_inference_keeps_stock_when_its_class_probe_differs(banded_case, monkeypatch):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    probes = []
+    monkeypatch.setattr(attention, "relative_attention_probe", lambda *args: probes.append(1) or False)
+    with inference.proven_banded_attention(layer):
+        for _ in range(2):
+            x, cache = case.inputs(tokens = 40, size = 70)
+            case.delegates.clear()
+            actual = layer(x, cache = cache)
+            assert len(case.delegates) == 1
+            assert mx.array_equal(actual.view(mx.uint8), case.stock(layer, x, cache).view(mx.uint8)).item()
+    assert list(inference._RELATIVE_VERDICTS.values()) == [False] and len(probes) == 1
 
 
 @pytest.mark.parametrize("banded_case", [128], indirect = True)
