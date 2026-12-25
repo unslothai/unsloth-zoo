@@ -1853,3 +1853,24 @@ def test_repack_batch_cuts_evals_and_handles_partial_record_groups_and_rollback(
         mp.setattr(repack, "_install_one", lambda proj, *a: False if proj is rb_all[1] else orig_install(proj, *a))
         repack.repack_target(rb_root)
     assert counts[0] == 1 and [type(p) is repack.RepackedLinear for p in rb_all] == [False, False, True, True]
+
+
+@pytest.mark.parametrize("bits,group_size", [(4, 64), (4, 32), (4, 128), (8, 64)])
+def test_packed_target_never_unpacks_at_one_to_eight_rows(bits, group_size):
+    mx.random.seed(0)
+    p = _qlinear(1024, 512, bits=bits, group_size=group_size, freeze=True)
+    x = (mx.random.normal((8, 1024), key=mx.random.key(41)) * 0.5).astype(mx.bfloat16)
+    stock4 = p(x[:4][None])
+    mx.eval(stock4)
+    tile = matmul.lane_pack(p.weight, p.scales, p.biases, group_size, bits=bits)
+    q = repack.RepackedLinear(tile, mx.bfloat16, p.get("bias"), group_size=group_size, bits=bits)
+    q._adopt_target(p)
+    vars(p)["_unsloth_repacked_target"] = True
+    try:
+        mx.eval(p(x[:4][None]))
+        with patch.object(repack.RepackedAffineProjection, "borrow", side_effect=AssertionError("unpacked")):
+            outs = {rows: p(x[:rows][None]) for rows in range(1, 9)}
+            mx.eval(outs)
+        assert mx.allclose(outs[4], stock4, atol=0.05, rtol=0.02).item()
+    finally:
+        repack._restore(p)

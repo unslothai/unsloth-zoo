@@ -4043,6 +4043,11 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                 exact = _exact_forward(native, short)
                 if exact is not None and inference._bindings_intact(exact[1]):
                     return exact[0](self, x)
+            if (vars(self).get("_unsloth_repacked_target") and not vars(self).get("_unsloth_singleton_scopes")
+                    and 2 <= (rows := x.size // x.shape[-1]) <= 8):
+                exact = _exact_forward(native, False)
+                if exact is not None and inference._bindings_intact(exact[1]):
+                    return self._small_row_forward(x, rows)
         return native(self, x)
 
     def _direct(self, x):
