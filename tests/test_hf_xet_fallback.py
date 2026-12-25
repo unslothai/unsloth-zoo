@@ -1064,6 +1064,35 @@ def test_http_stall_still_raises_on_the_first_verdict(monkeypatch):
     assert [c.disable_xet for c in fake.calls] == [False, True]
 
 
+SILENT = "Download did not start (https transport) -- no data after 90s"
+
+
+def test_a_silent_hub_gets_a_second_http_process_only_without_a_xet_one(monkeypatch):
+    """A download that began on Xet has had its second process by the time HTTP is silent too."""
+    monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0")
+    fake = _install(monkeypatch, [("stall", SILENT.replace("https", "xet")), ("stall", SILENT)])
+    with pytest.raises(xf.DownloadStallError):
+        xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
+    assert [c.disable_xet for c in fake.calls] == [False, True]
+
+    monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
+    fake = _install(monkeypatch, [("stall", SILENT), ("ok", "/cache/x")])
+    assert xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None) == "/cache/x"
+    assert [c.disable_xet for c in fake.calls] == [True, True]
+
+
+@pytest.mark.parametrize("verdict, attempts", [
+    ("Download appears stalled (https transport) -- no progress for 180s", "2"), (SILENT, "1"),
+])
+def test_a_frozen_http_transfer_and_a_budget_of_one_are_not_tried_again(monkeypatch, verdict, attempts):
+    monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
+    monkeypatch.setenv("UNSLOTH_HTTP_ATTEMPTS", attempts)
+    fake = _install(monkeypatch, [("stall", verdict)])
+    with pytest.raises(xf.DownloadStallError):
+        xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
+    assert len(fake.calls) == 1
+
+
 def test_http_attempts_knob_of_one_restores_the_single_http_rung(monkeypatch):
     monkeypatch.setenv("UNSLOTH_HTTP_ATTEMPTS", "1")
     fake = _install(

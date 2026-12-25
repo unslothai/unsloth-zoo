@@ -178,6 +178,8 @@ PEER_SUPPRESSION_CEILING = 3600.0
 DEFAULT_HEARTBEAT_INTERVAL = 30.0
 DEFAULT_GRACE_PERIOD = 10.0
 _POLL_INTERVAL = 0.5
+# Pauses before the same question goes to a silent Hub again; all of them end before DEFAULT_CONNECT_TIMEOUT.
+_ASK_AGAIN_PAUSES = (10.0, 20.0, 30.0)
 
 
 def _env_seconds(name: str, default: float) -> float:
@@ -214,7 +216,7 @@ def xet_attempts() -> int:
 
 
 def http_attempts() -> int:
-    """HTTP attempts from UNSLOTH_HTTP_ATTEMPTS; retry only transient failures, never a stall."""
+    """HTTP attempts from UNSLOTH_HTTP_ATTEMPTS; retry only transient failures and a Hub that never answered."""
     raw = os.environ.get("UNSLOTH_HTTP_ATTEMPTS")
     if not raw:
         return DEFAULT_HTTP_ATTEMPTS
@@ -251,6 +253,11 @@ def is_data_phase_stall(message: str) -> bool:
     """True if a watchdog verdict fired after bytes flowed; the pre-first-byte 'did not start' wording is excluded, so a
     reworded verdict fails cheaply (no retry); the health tracker shares this rule."""
     return "did not start" not in (message or "")
+
+
+def _is_silent_hub_stall(message: str) -> bool:
+    """True if a watchdog verdict fired while no file was in transfer: before the first byte or between two files."""
+    return "did not start" in message or "did not resume" in message
 
 
 # Serializes the parent env and __main__.__file__ mutation around a child spawn so concurrent downloads cannot see each other's transport env.
@@ -1846,6 +1853,53 @@ def _child_download(*, kind: str, params: dict, token: Optional[str], repo_type:
     )
 
 
+def _ask_again_while_silent(ask: Callable[[], Any]) -> Any:
+    """ask(), and once more beside it after each pause in which the Hub stayed silent. The first outcome counts, so a
+    slow answer is never cut."""
+    outcomes: Any = queue.SimpleQueue()
+
+    def _run() -> None:
+        try:
+            outcomes.put((ask(), None))
+        except BaseException as e:  # noqa: BLE001 - raised again below
+            outcomes.put((None, e))
+
+    for pause in (*_ASK_AGAIN_PAUSES, None):
+        threading.Thread(target = _run, name = "unsloth-hf-ask", daemon = True).start()
+        try:
+            value, error = outcomes.get(timeout = pause)
+        except queue.Empty:
+            continue
+        if error is not None:
+            raise error
+        return value
+
+
+def _ask_the_hub_again_while_silent() -> None:
+    """In the child: one hung connection must not cost the download. The hub lists a repo without any timeout, and after
+    a first silent request for a file (10 s) it waits 60 s on the next one."""
+    try:
+        from huggingface_hub import HfApi, file_download
+    except Exception:
+        return
+    repo_info, list_repo_tree = HfApi.repo_info, HfApi.list_repo_tree
+    HfApi.repo_info = lambda *args, **kwargs: _ask_again_while_silent(lambda: repo_info(*args, **kwargs))
+    HfApi.list_repo_tree = lambda *args, **kwargs: _ask_again_while_silent(
+        lambda: list(list_repo_tree(*args, **kwargs))
+    )
+    metadata = getattr(file_download, "_get_metadata_or_catch_error", None)
+    if metadata is None:
+        return
+
+    def _get_metadata_or_catch_error(*args, **kwargs):
+        # Only hub >= 1 passes this, for its second and patient request; the first one ends by itself after 10 s.
+        if not kwargs.get("retry_on_errors"):
+            return metadata(*args, **kwargs)
+        return _ask_again_while_silent(lambda: metadata(*args, **kwargs))
+
+    file_download._get_metadata_or_catch_error = _get_metadata_or_catch_error
+
+
 def _download_child_entry(
     *,
     kind: str,
@@ -1909,6 +1963,7 @@ def _download_child_entry(
         while True:
             time.sleep(3600)
 
+    _ask_the_hub_again_while_silent()
     try:
         path = _child_download(kind = kind, params = params, token = token, repo_type = repo_type)
         result_queue.put({"ok": True, "path": path})
@@ -3107,6 +3162,24 @@ def _download_with_xet_fallback(
             pending_xet_failure = pending_xet_failure or _xet_failure_reason("Xet download stalled")
             _flush_pending_failure()
             disable_xet = True
+            continue
+        # No byte at all within connect_timeout: a new process often gets one at once. A download that began on Xet has
+        # had its second process by now, and a transfer that froze later has waited out the patient HTTP threshold.
+        if (
+            not xet_used
+            and http_used < http_budget
+            and _is_silent_hub_stall(payload or "")
+            and not (cancel_event is not None and cancel_event.is_set())
+        ):
+            logger.warning(
+                "The Hub did not answer for '%s' -- trying again (attempt %d of %d)",
+                label, http_used + 1, http_budget,
+            )
+            _safe_status(
+                on_status,
+                f"{label}: no answer from the Hub, trying again (attempt {http_used + 1} of {http_budget})",
+            )
+            _wait_before_http_retry(cancel_event)
             continue
         # An HTTP stall says nothing about Xet; a held Xet stall still counts at the final exit
         if pending_needs_http_success:
