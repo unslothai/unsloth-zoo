@@ -1,0 +1,204 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""PEFT's Linear forward (FastModel, vision models): a small LoRA keeps its effect on a bfloat16 base.
+
+The base output used to be rounded to bfloat16 before the LoRA term was added, which dropped a LoRA term under half a
+rounding step. Now the LoRA term is written first and the base product adds itself onto it.
+"""
+import copy
+
+import pytest
+import torch
+from torch import nn
+
+import unsloth_zoo  # noqa: F401
+from unsloth_zoo.compiler import _patch_lora_first, patch_lora_forwards
+
+peft = pytest.importorskip("peft")
+from peft.tuners.lora.layer import Linear as LoraLinear
+
+BF16 = torch.bfloat16
+K, N, R = 256, 192, 8
+
+
+@pytest.fixture(scope="module", autouse=True)
+def patched(tmp_path_factory):
+    before = LoraLinear.forward
+    patch_lora_forwards({})
+    assert "lora_first_forward" in LoraLinear.forward.__code__.co_names
+    yield
+    LoraLinear.forward = before
+
+
+def _layer(size=2e-4, bias=False, dropout=0.0, base_bias=False, dtype=BF16):
+    torch.manual_seed(0)
+    base = nn.Linear(K, N, bias=base_bias)
+    config = peft.LoraConfig(r=R, lora_alpha=R, target_modules=["0"], lora_dropout=dropout, lora_bias=bias)
+    layer = peft.get_peft_model(nn.Sequential(base), config, autocast_adapter_dtype=False).base_model.model[0]
+    A, B = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+    with torch.no_grad():
+        B.normal_()
+        B.mul_(size * base.weight.norm() / (B @ A).norm())
+        if bias:
+            layer.lora_B["default"].bias.normal_(std=0.01)
+    layer.to(dtype).train()
+    return layer
+
+
+def _x(rows=2048):
+    return torch.randn(2, rows, K, generator=torch.Generator().manual_seed(1)).to(BF16)
+
+
+def _grads(layer, x):
+    x = x.clone().requires_grad_(True)
+    y = layer(x)
+    dy = torch.randn(y.shape, generator=torch.Generator().manual_seed(2)).to(y.dtype)
+    params = [p for p in layer.parameters() if p.requires_grad]
+    return [y.detach(), *torch.autograd.grad(y, [x, *params], dy)]
+
+
+def _exact(layer, x):
+    exact = copy.deepcopy(layer).float()
+    return _grads(exact, x.float())
+
+
+@pytest.fixture
+def first(monkeypatch):
+    """Counts the calls that used the new order."""
+    calls = []
+    globals_ = LoraLinear.forward.__globals__
+    real = globals_["lora_first_forward"]
+
+    def spy(*args):
+        out = real(*args)
+        calls.append(out is not None)
+        return out
+
+    monkeypatch.setitem(globals_, "lora_first_forward", spy)
+    return calls
+
+
+@pytest.mark.parametrize("base_bias", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+def test_a_small_lora_keeps_its_effect(first, bias, base_bias):
+    layer, x = _layer(bias=bias, base_bias=base_bias), _x()
+    got, want = _grads(layer, x), _exact(layer, x)
+    assert first[0]
+    A, B = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+    term = (x.float() @ A.float().t()) @ B.float().t()
+    with torch.no_grad():
+        saved = B.clone()
+        B.zero_()
+        off = layer(x)
+        B.copy_(saved)
+    kept = ((got[0].float() - off.float()) * term).sum() / term.square().sum()
+    assert 0.9 < kept < 1.1
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+
+
+def test_dropout_draws_the_same_mask(first, monkeypatch):
+    layer, x = _layer(size=0.1, dropout=0.5), _x()
+    torch.manual_seed(3)
+    new = _grads(layer, x)
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first", False)
+    torch.manual_seed(3)
+    old = _grads(layer, x)
+    assert first == [True, False]
+    for a, b in zip(new, old):
+        assert (a.float() - b.float()).norm() < 0.01 * b.float().norm()
+
+
+def _hooked(layer):
+    layer.base_layer.register_forward_hook(lambda module, args, output: output)
+
+
+def _two_adapters(layer):
+    layer.update_layer("second", R, lora_alpha=R, config=peft.LoraConfig(r=R)) if "config" in (
+        LoraLinear.update_layer.__code__.co_varnames
+    ) else layer.update_layer("second", R, R, 0.0, True, False)
+    layer.to(BF16)
+    layer.set_adapter(["default", "second"])
+
+
+def _trained_base(layer):
+    layer.base_layer.weight.requires_grad_(True)
+
+
+def _own_forward(layer):
+    layer.base_layer.forward = layer.base_layer.forward
+
+
+@pytest.mark.parametrize("change", [_hooked, _two_adapters, _trained_base, _own_forward])
+def test_what_keeps_pefts_order(first, change):
+    layer, x = _layer(size=0.1), _x(8)
+    change(layer)
+    layer(x)
+    assert first == [False]
+
+
+def test_one_token_of_a_reply_and_float32_keep_pefts_order(first):
+    layer = _layer().eval()
+    with torch.no_grad():
+        layer(_x(1))
+        layer(_x(4))
+        layer.float()(_x(4).float())
+    assert first == [False, True, False]
+
+
+def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
+    import sys
+    import types
+
+    utils = types.SimpleNamespace(LORA_FUSED_PASSES=False)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
+    layer = _layer()
+    layer(_x(8))
+    utils.LORA_FUSED_PASSES = True
+    layer(_x(8))
+    assert first == [False, True]
+
+
+def test_a_base_with_its_own_product(first):
+    """4-bit and int8 bases: Unsloth sets _unsloth_lora_add beside its own forward."""
+    layer, x = _layer(), _x(16)
+    base = layer.base_layer
+    weight = base.weight
+    base.forward = lambda x: x @ weight.t()
+    base._unsloth_lora_add = lambda x: lambda delta: torch.addmm(delta, x, weight.t())
+    want = _grads(_layer(), x)
+    for a, b in zip(_grads(layer, x), want):
+        assert torch.equal(a, b)
+    base._unsloth_lora_add = lambda x: None
+    layer(x)
+    assert first == [True, True, False]
+
+
+def test_compiled_step_gives_the_same_gradients():
+    if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    layer, x = _layer(), _x(32)
+    want = _grads(layer, x)
+    compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
+    compiled.parameters = layer.parameters
+    for a, b in zip(_grads(compiled, x), want):
+        assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
+
+
+def test_an_unknown_source_is_left_alone():
+    source = "def unsloth_forward(self, x, *args, **kwargs):\n    return x\n"
+    assert _patch_lora_first(source) == source
