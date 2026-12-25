@@ -239,6 +239,53 @@ def test_gemma4_experts_are_saved_as_stacks(tmp_path, kind, shards, scenario):
 
 
 @needs_v5
+@pytest.mark.parametrize("scenario", ["experts", "attention"])
+def test_a_shard_with_whole_stacks_is_written_once(tmp_path, monkeypatch, scenario):
+    """The decoded experts go straight into the stacks, and the file is the one the second pass would give."""
+    from unsloth_zoo import expert_stacks, saving_utils
+    written = []
+    write = expert_stacks._write
+    monkeypatch.setattr(expert_stacks, "_write", lambda *args: written.append(args[1]) or write(*args))
+    (tmp_path / "once").mkdir(), (tmp_path / "twice").mkdir()
+    once = _case("gemma4", "nvfp4", 1, scenario, tmp_path / "once")
+    assert not written and once[1] == once[0]
+    monkeypatch.setattr(saving_utils, "stacked_layout", lambda *args: None)
+    _case("gemma4", "nvfp4", 1, scenario, tmp_path / "twice")
+    assert written == ["model.safetensors"]
+    files = [(tmp_path / run / "merged" / "model.safetensors").read_bytes() for run in ("once", "twice")]
+    assert files[0] == files[1]
+
+
+@needs_v5
+def test_which_shards_take_the_stacks_right_away():
+    from unsloth_zoo.expert_stacks import stacked_layout
+
+    def model(transposed = False):
+        experts = torch.nn.Module()
+        for name, (e, rows, columns) in {"gate_up_proj": (3, 4, 5), "down_proj": (3, 5, 2)}.items():
+            experts.register_parameter(name, torch.nn.Parameter(torch.empty(e, *((columns, rows) if transposed else (rows, columns)))))
+        out = torch.nn.Module()
+        out.experts = experts
+        return out
+
+    header, offset = {"__metadata__": {"format": "pt"}, "norm.weight": {"dtype": "BF16", "shape": [5], "data_offsets": [0, 10]}}, 10
+    for e in range(3):
+        for proj, shape in (("down_proj", [5, 2]), ("gate_proj", [2, 5]), ("up_proj", [2, 5])):
+            header[f"layers.0.experts.{e}.{proj}.weight"] = {"dtype": "BF16", "shape": shape, "data_offsets": [offset, offset + 20]}
+            offset += 20
+    out, offsets, end = stacked_layout(header, model(), ["layers.1.experts.0.up_proj.weight"])
+    assert list(out) == ["__metadata__", "norm.weight", "layers.0.experts.gate_up_proj", "layers.0.experts.down_proj"]
+    assert end == offset and out["layers.0.experts.gate_up_proj"] == {"dtype": "BF16", "shape": [3, 4, 5], "data_offsets": [10, 130]}
+    assert [offsets[f"layers.0.experts.{e}.{p}.weight"] for e in range(3) for p in ("gate_proj", "up_proj", "down_proj")] == \
+        [10, 30, 130, 50, 70, 150, 90, 110, 170]
+    # Not one after the other, in another shard too, or not all there: left to stack_per_expert_weights.
+    assert stacked_layout(header, model(transposed = True)) is None
+    assert stacked_layout(header, model(), ["layers.0.experts.3.up_proj.weight"]) is None
+    assert stacked_layout({k: v for k, v in header.items() if ".1.up_proj" not in k}, model()) is None
+    assert stacked_layout({"norm.weight": header["norm.weight"]}, model()) is None
+
+
+@needs_v5
 @pytest.mark.parametrize("family", [f for f in _MODELS if f != "gemma4"])
 def test_other_models_load_what_is_written(tmp_path, family):
     kind = "nvfp4" if family in ("qwen3_5_moe", "glm4_moe_lite") else "block_fp8"  # as our repositories
@@ -313,6 +360,7 @@ def test_a_save_that_would_load_random_experts_stops(tmp_path, monkeypatch):
     from unsloth_zoo import saving_utils
 
     monkeypatch.setattr(saving_utils, "stack_per_expert_weights", lambda *args: {})
+    monkeypatch.setattr(saving_utils, "stacked_layout", lambda *args: None)
     with pytest.raises(RuntimeError, match = r"random numbers, for example .*experts\.down_proj.*Save the LoRA adapter"):
         _case("gemma4", "nvfp4", 1, "experts", tmp_path)
 

@@ -58,7 +58,7 @@ __all__ = [
 try:
     import bitsandbytes as bnb
     from bitsandbytes.nn import Params4bit
-    # isinstance on zoo's bnb stub placeholders raises TypeError, so non-class means no bnb.
+    # The zoo's bnb stub has placeholder objects, not classes: a non-class means no bnb.
     HAS_BNB = isinstance(Params4bit, type)
     if not HAS_BNB:
         Params4bit = None

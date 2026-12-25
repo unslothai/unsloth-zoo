@@ -976,6 +976,9 @@ jobs:
       - name: tests/test_mlx_lean_lora.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_lean_lora.py -v -rs
 
+      - name: tests/test_mlx_keep_layers.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_keep_layers.py -v -rs
+
       - name: tests/test_mlx_shape_guard.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_shape_guard.py -v -rs
 
