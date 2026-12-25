@@ -879,6 +879,14 @@ def _attention_layers(model):
             yield attn
 
 
+def _layer_device(attn, weight):
+    """Where the layer runs. The int8 / FP8 LoRA bases keep q_proj's 16-bit weight in host RAM: ask the others then."""
+    device = getattr(weight, "device", None)
+    if device is not None and device.type == "cpu":
+        device = next((p.device for p in attn.parameters() if p.device.type == "cuda"), device)
+    return device
+
+
 def _layers_dense_ok(model, mode, fallback_dtype):
     budget = None
     for attn in _attention_layers(model):
@@ -888,7 +896,7 @@ def _layers_dense_ok(model, mode, fallback_dtype):
         budget = b if budget is None else min(budget, b)
         if mode != "force":
             weight = getattr(getattr(attn, "q_proj", None), "weight", None)
-            device = getattr(weight, "device", None)
+            device = _layer_device(attn, weight)
             dtype = fallback_dtype or getattr(weight, "dtype", None)
             if dtype not in (torch.float16, torch.bfloat16):
                 # Packed 4-bit / quantized q_proj (uint8 storage): queries come out in the hidden-state dtype.
