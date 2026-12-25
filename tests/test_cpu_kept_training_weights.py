@@ -352,6 +352,7 @@ def test_the_limit_of_a_container_is_the_usable_ram(monkeypatch):
 
 
 def test_temporary_copies_leave_1_gb(monkeypatch):
+    monkeypatch.setattr(runtime, "_FEW_COPIES", 0)  # as before, all layers of this tiny model would be kept
     monkeypatch.setattr(runtime, "_usable_ram", lambda: 8 << 30)
     monkeypatch.setattr(runtime, "available_ram", lambda: runtime.copy_ram_reserve())
     model, adapters = _lora("gguf")
@@ -434,14 +435,19 @@ def test_the_ram_watcher_ends_when_copies_are_given_back(monkeypatch):
         assert not kept._room.thread.is_alive() and not dd._TRAINING_BYTES[0]
 
 
-def test_the_heap_is_trimmed_once_per_rollout_and_per_training_step(monkeypatch):
+@pytest.mark.parametrize("few, least, most", [(0, 3 * 2, 3 * 3), (runtime._FEW_COPIES, 1, 2)])
+def test_the_heap_is_trimmed_once_per_rollout_and_per_training_step(monkeypatch, few, least, most):
+    """Or only until the first rollout has found room for hardly any copy."""
     calls = []
+    monkeypatch.setattr(runtime, "_FEW_COPIES", few)
+    if few and runtime.cpu_bf16_supported():
+        pytest.skip(reason = "a float32 model wants no copies on a CPU with bf16")
     libc = type("Libc", (), {"malloc_trim": lambda self, pad: calls.append(1) or 1})()
     monkeypatch.setattr(runtime, "_heap_reuse_eligible", lambda: (libc, "test"))
     monkeypatch.setattr(runtime, "_HEAP_REUSE_DEPTH", 1)
     monkeypatch.setattr(runtime, "available_ram", lambda: 1 << 20)  # short all the time
     _, held = _grpo_like_run(*_lora("gguf"), rounds = 3)
-    assert set(held) == {0} and 3 * 2 <= len(calls) <= 3 * 3
+    assert set(held) == {0} and least <= len(calls) <= most
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
     calls.clear()
     _grpo_like_run(*_lora("gguf"), rounds = 4)
