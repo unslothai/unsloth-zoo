@@ -94,25 +94,23 @@ def _proc_self_cgroup() -> list[str]:
 
 
 # Same rule as cgroup_path_in_mount in unsloth/_cgroup_path.py and Studio's utils/host_memory.py.
-@functools.lru_cache(maxsize = None)  # the search reads every group on the host, and offloading asks per layer
+@functools.lru_cache(maxsize = None)
 def cgroup_path_in_mount(root: str, relative: str) -> str:
-    """``relative``, a path from /proc/self/cgroup, as the mount at ``root`` shows it. They differ when the mount starts
-    inside the tree (a group bound over /sys/fs/cgroup) or above this cgroup namespace (docker run -v
-    /sys/fs/cgroup:/sys/fs/cgroup); ``relative`` itself when they agree or nothing better is known."""
+    """``relative`` as the mount at ``root`` shows it, which differs when the mount does not start at the cgroup root; ``relative`` if nothing better is known."""
     base = "/"
     try:
         point = os.path.realpath(root)
         with open(PROC_SELF_MOUNTINFO, encoding = "utf-8", errors = "surrogateescape") as f:
             for line in f:
                 fields = line.split(" ")
-                if fields[4] == point:  # the last mount at a path hides the ones before it
+                if fields[4] == point:  # the last mount at a path wins
                     base = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[3])
     except (OSError, IndexError):
         return relative
     if relative == base or relative.startswith(base.rstrip("/") + "/"):
         return relative[len(base.rstrip("/")) :] or "/"
     if base.strip("/.") == "":
-        # "/../..": our group is two levels below the mount under a name the namespace hides, so find the one we are in.
+        # "/../..": the namespace hides our path, so find the group whose cgroup.procs lists our pid.
         pid = str(os.getpid())
         name = glob.escape(relative.rstrip("/")) + "/cgroup.procs"
         for procs in glob.iglob(glob.escape(root) + "/*" * base.count("..") + name):

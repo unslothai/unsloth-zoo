@@ -844,9 +844,9 @@ def test_an_empty_xet_log_directory_is_not_read_as_permission_to_go_fast():
 
 @pytest.mark.skipif(os.name != "posix", reason = "Linux mount paths")
 @pytest.mark.parametrize("base, member, group, own", [
-    ("/tenant", "/tenant/job", "job", "job"),              # only a part of the tree is mounted
-    ("/../..", "/", "system.slice/docker-1.scope", "system.slice/docker-1.scope"),  # -v /sys/fs/cgroup:/sys/fs/cgroup
-    ("/../..", "/init.scope", "system.slice/docker-1.scope", "system.slice/docker-1.scope/init.scope"),  # and systemd
+    ("/tenant", "/tenant/job", "job", "job"),
+    ("/../..", "/", "system.slice/docker-1.scope", "system.slice/docker-1.scope"),  # docker run -v /sys/fs/cgroup:/sys/fs/cgroup
+    ("/../..", "/init.scope", "system.slice/docker-1.scope", "system.slice/docker-1.scope/init.scope"),
 ])
 def test_limits_when_the_mount_does_not_start_at_the_cgroup_root(monkeypatch, tmp_path, base, member, group, own):
     from unsloth_zoo.cpu import runtime
