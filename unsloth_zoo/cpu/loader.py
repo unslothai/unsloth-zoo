@@ -54,7 +54,8 @@ from unsloth_zoo.quantization_skip_names import (
 from .ops import (
     Bf16StoredLinear, _inner_model_name, patch_causal_conv1d_fallback, patch_chunked_causal_lm_loss, set_bf16_stored_dtype,
     patch_cpu_router_aux_ga, patch_weight_converter_kwargs,
-    store_frozen_linears_in_bf16,
+    bf16_tables_wanted, keep_tables_in_bf16, map_tables_from_cache, release_mapped_tables, store_frozen_linears_in_bf16,
+    widen_trainable_tables,
 )
 
 _DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -1328,6 +1329,87 @@ def _emulated_dtype(dtype):
     return dtype == torch.bfloat16 or (dtype == torch.float16 and not cpu_fp16_supported())
 
 
+def _has_per_layer_table(model_name, config = None, **kwargs):
+    from transformers import __version__
+    from unsloth_zoo.utils import Version
+    if Version(__version__) < Version("5.0.0"):
+        return False  # its _init_weights cannot recompute the buffers a bf16 load rounds (_refine_rounded_buffers)
+    try:
+        if config is None:
+            from transformers import AutoConfig
+            config = AutoConfig.from_pretrained(model_name, **kwargs)
+        text = getattr(config, "get_text_config", lambda: config)()
+        return bool(getattr(text, "vocab_size_per_layer_input", None) and getattr(text, "hidden_size_per_layer_input", None))
+    except Exception:
+        return False
+
+
+def _map_cached_tables(model, model_name, revision, cache_dir = None, **_):
+    from huggingface_hub import try_to_load_from_cache
+    folder = os.fspath(model_name) if os.path.isdir(model_name) else None
+
+    def resolve(filename):
+        if folder is not None:
+            path = os.path.join(folder, filename)
+            return path if os.path.isfile(path) else None
+        path = try_to_load_from_cache(model_name, filename, cache_dir = cache_dir, revision = revision)
+        return path if isinstance(path, str) else None
+    try:
+        if folder is not None:
+            _release_tables_before_saves()  # first: a table is never mapped without it
+        return map_tables_from_cache(model, resolve)
+    except Exception:
+        return 0
+
+
+def _release_tables_before_saves():
+    """Patches the class, not one model, so every save_pretrained first releases tables mapped from its target folder."""
+    from transformers import PreTrainedModel
+    original = PreTrainedModel.save_pretrained
+    if getattr(original, "_unsloth_releases_tables", False):
+        return
+
+    @functools.wraps(original)
+    def save_pretrained(self, save_directory, *args, **kwargs):
+        release_mapped_tables(save_directory)
+        return original(self, save_directory, *args, **kwargs)
+    save_pretrained._unsloth_releases_tables = True
+    PreTrainedModel.save_pretrained = save_pretrained
+
+
+def _refine_rounded_buffers(model):
+    """Recomputes in fp32 the init-time buffers a bf16 load rounded; one that would not round to the loaded value is left alone."""
+    saved = set(model.state_dict().keys())
+    refined, owners = 0, {}
+    for prefix, module in model.named_modules():
+        # The nearest model computes them, as in transformers: Gemma 3n's text model reads its own hidden_size.
+        owner = owners[prefix] = module if hasattr(module, "_init_weights") else owners.get(prefix.rpartition(".")[0], model)
+        loaded = {name: value for name, value in module._buffers.items()
+                  if value is not None and value.dtype == torch.bfloat16 and f"{prefix}.{name}" not in saved}
+        if not loaded:
+            continue
+        wide = {}
+        if isinstance(module, torch.nn.Embedding):
+            scale = getattr(module, "scalar_embed_scale", None) or module.embedding_dim ** 0.5
+            wide = {name: torch.tensor(scale) for name, value in loaded.items() if value.dim() == 0}
+        elif not module._parameters and hasattr(owner, "_init_weights"):
+            try:
+                for name, value in loaded.items():
+                    module._buffers[name] = value.float()
+                with torch.no_grad():
+                    owner._init_weights(module)
+                wide = {name: module._buffers[name] for name in loaded}
+            except Exception:
+                wide = {}
+            module._buffers.update(loaded)
+        for name, value in wide.items():
+            if value.dtype == torch.float32 and value.shape == loaded[name].shape \
+                    and torch.equal(value.bfloat16(), loaded[name]):
+                module._buffers[name] = value
+                refined += 1
+    return refined
+
+
 def _compute_4bit_model_in(model, dtype):
     """Run a bitsandbytes 4-bit model in `dtype` where the CPU emulates its own: a -bnb-4bit checkpoint brings a bfloat16
     compute dtype, and transformers 5 keeps its unquantized weights in the stored dtype whatever dtype was asked for."""
@@ -1343,7 +1425,10 @@ def _compute_4bit_model_in(model, dtype):
             if _emulated_dtype(getattr(owner, name, None)):
                 setattr(owner, name, dtype)
                 count += 1
+    tables = keep_tables_in_bf16(model) if dtype == torch.float32 else ()
     for tensor in itertools.chain(model.parameters(), model.buffers()):
+        if id(tensor) in tables:
+            continue
         # Not the packed weights: bnb_4bit_quant_storage = bfloat16 keeps their bytes in a 16-bit float tensor.
         if tensor.dtype != dtype and _emulated_dtype(tensor.dtype) and type(tensor).__name__ != "Params4bit":
             tensor.data = tensor.data.to(dtype)  # same Parameter object, so a tied lm_head stays tied
@@ -1718,8 +1803,18 @@ class FastCPUModel:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", FutureWarning)
                 setattr(kwargs["config"], "rope_scaling", kwargs.pop("rope_scaling"))
+        # bf16 load: fp32 doubles Gemma 4 E2B's 4.7 GB table (21 GB at peak for 4-bit); compute is widened later.
+        upcast_4bit = (
+            use_4bit and dtype == torch.float32 and not cpu_bf16_supported() and not auto_dtype and not full_finetuning
+            and bf16_tables_wanted()
+            and _checkpoint_dtype(model_name, token = token, revision = revision,
+                                  trust_remote_code = trust_remote_code, **probe_kwargs) == torch.bfloat16
+            and _has_per_layer_table(model_name, config = kwargs.get("config"), token = token, revision = revision,
+                                     trust_remote_code = trust_remote_code, **probe_kwargs)
+        )
         load_kwargs = dict(
-            **{_DTYPE_KWARG: "auto" if auto_dtype else (torch.bfloat16 if frozen_bf16 or frozen_fp32 else dtype)},
+            **{_DTYPE_KWARG: "auto" if auto_dtype
+               else (torch.bfloat16 if frozen_bf16 or frozen_fp32 or upcast_4bit else dtype)},
             device_map = "cpu",
             token = token,
             revision = revision,
@@ -1750,6 +1845,8 @@ class FastCPUModel:
                 gc.collect()
                 kwargs.pop("quantization_config", None)
                 use_4bit, skipped_4bit = False, "bnb_load_failed"
+                if upcast_4bit:
+                    load_kwargs[_DTYPE_KWARG] = dtype
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
         if packed_experts is not None and use_4bit:
             packed_experts.finish(model, None if auto_dtype else dtype)
@@ -1771,6 +1868,8 @@ class FastCPUModel:
             elif use_4bit and _emulated_dtype(dtype):
                 dtype = _resolve_dtype(None)
         if use_4bit:
+            if upcast_4bit:
+                _refine_rounded_buffers(model)
             _compute_4bit_model_in(model, dtype)
         if full_finetuning:
             _print_full_finetuning_precision(dtype, master_choice, master_fit)
@@ -1830,8 +1929,9 @@ class FastCPUModel:
             model.config.pad_token_id = tokenizer.pad_token_id
 
         if frozen_fp32:
+            tables = keep_tables_in_bf16(model)
             for tensor in itertools.chain(model.parameters(), model.buffers()):
-                if tensor.dtype == torch.bfloat16:
+                if tensor.dtype == torch.bfloat16 and id(tensor) not in tables:
                     tensor.data = tensor.data.float()
         # Quantizing (or upcasting) read the whole checkpoint through its mmap; the pages no tensor uses stay in RSS.
         from .runtime import _trim_if_idle, release_checkpoint_pages
@@ -1842,6 +1942,8 @@ class FastCPUModel:
             # Generation upcasts them back to fp32 unless UNSLOTH_CPU_FROZEN_BF16=1 forced the storage: the per-call
             # upcast costs decode speed (about 3x per projection at one token), training pays nothing for it.
             model._unsloth_cpu_frozen_bf16 = "forced" if frozen_env in ("1", "true", "yes", "on") else "training"
+        if sys.platform == "win32":
+            _map_cached_tables(model, model_name, revision, **hub_kwargs)
         patch_causal_conv1d_fallback(model)
         # Also for a checkpoint that ships its own 4-bit quantization_config.
         _disable_bnb_cpu_weight_packing(model)
@@ -1915,6 +2017,7 @@ class FastCPUModel:
                     model, adapter_name, is_trainable = True, **hub, **adapter_layout_kwargs(model, adapter_name, **hub),
                 )
             _portable_wrapped_linear_targets(model)
+            widen_trainable_tables(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
         return model, tokenizer
@@ -2232,6 +2335,7 @@ class FastCPUModel:
         if mlp:
             _warn_frozen_expert_stacks(peft_model, requested_targets)
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
+        widen_trainable_tables(peft_model)
         _apply_cpu_lora_dtype(peft_model, lora_dtype)
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length
@@ -4746,6 +4850,7 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     if save_method not in ("lora", "merged_16bit", "merged_float32"):
         # An unknown name would fall through every dtype branch and silently save the model's native dtype.
         raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
+    release_mapped_tables(save_directory)
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
