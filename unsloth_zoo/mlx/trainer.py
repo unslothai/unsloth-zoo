@@ -6105,6 +6105,9 @@ class MLXTrainer:
             )
             if compaction_report is not None:
                 _compile_shape_guard_report = compaction_report
+            if len(batches) and getattr(model, "_unsloth_unread_modules", ()):
+                from .loader import read_trained_weights
+                read_trained_weights(model, batches[0])
         # Shared by the preflight and prepared paths: batch_iter is the
         # streaming producer when active, None otherwise.
         _prefetch_active = bool(

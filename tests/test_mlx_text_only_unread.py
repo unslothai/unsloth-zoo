@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A text-only load of a vision-language model leaves the vision and audio weights unread, without losing them."""
+"""A vision-language model leaves its vision and audio weights unread until something needs them, without losing them."""
 
 import os
 import threading
@@ -121,6 +121,52 @@ def test_a_module_that_trains_is_read(checkpoint):
     assert {"language_model", "vision_tower", "audio_tower"} <= set(utils.live_state(model))
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_the_first_image_reads_only_what_it_uses(checkpoint, compiled):
+    model, stored, x = _Model(checkpoint), mx.load(str(checkpoint)), mx.ones((1, 512))
+    expected, native, size = x @ stored["vision_tower"].T, type(model.vision_tower), 512 * 512 * 4
+    mx.eval(expected)
+    loader._leave_media_weights_unread(model)
+    model.freeze()
+    _held(model)
+    assert isinstance(model.vision_tower, native) and type(model.vision_tower) is not native
+    held, step = mx.get_active_memory(), lambda x: model.vision_tower(x)
+    step = mx.compile(step, inputs = [utils.live_state(model)]) if compiled else step
+    for _ in range(2):
+        assert mx.array_equal(step(x), expected).item()
+        assert type(model.vision_tower) is native
+        mx.clear_cache()
+        assert size <= mx.get_active_memory() - held < 1.5 * size  # the audio tower stays unread
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+def test_a_class_put_on_a_tower_after_the_load_stays(checkpoint, ahead):
+    model, x = _Model(checkpoint), mx.ones((1, 512))
+    loader._leave_media_weights_unread(model)
+
+    class Doubled(type(model.vision_tower)):
+        def __call__(self, x):
+            return 2 * super().__call__(x)
+
+    model.vision_tower.__class__ = Doubled
+    if ahead:
+        loader.read_unread_weights(model)
+    expected = 2 * (x @ mx.load(str(checkpoint))["vision_tower"].T)
+    for _ in range(2):
+        assert mx.array_equal(model.vision_tower(x), expected).item()
+        assert type(model.vision_tower) is Doubled
+
+
+@pytest.mark.parametrize("key, read", [("pixel_values", True), ("input_features", True), ("input_ids", False)])
+def test_training_on_images_or_clips_reads_them_before_the_first_step(checkpoint, key, read):
+    model = _Model(checkpoint)
+    loader._leave_media_weights_unread(model)
+    model.freeze()
+    loader.read_trained_weights(model, {key: mx.ones((1, 4)), "pixel_values_videos": None})
+    assert ("vision_tower" in utils.live_state(model)) is read
+    assert (type(model.vision_tower) is nn.Linear) is read
+
+
 def test_every_step_the_trainer_compiles_or_evaluates_uses_the_live_state():
     import inspect
     import re
@@ -225,3 +271,29 @@ def test_a_compiled_step_updates_the_module_that_trains(checkpoint, name):
     sums = [compiled().item() for _ in range(3)]
     assert sums[0] < sums[1] < sums[2]
     assert mx.allclose(model[name].weight, before + 3, atol = 1e-5).item()
+
+
+def test_the_first_image_reads_them_on_another_thread_and_refuses_a_checkpoint_written_in_place(checkpoint):
+    streams, x = loader._any_thread_streams(), mx.ones((1, 512))
+    with loader._default_streams(streams):
+        model = _Model(checkpoint)
+    loader._leave_media_weights_unread(model, checkpoint.parent)
+    expected = x @ mx.load(str(checkpoint))["vision_tower"].T
+    mx.eval(expected)
+
+    def first_image():
+        out = model.vision_tower(x)
+        mx.eval(out)
+        return out
+
+    if streams:
+        found = _on_another_thread(first_image)
+        assert not isinstance(found, Exception), found
+        assert mx.array_equal(found, expected).item()
+    modified = checkpoint.stat().st_mtime_ns
+    with open(checkpoint, "r+b") as file:
+        file.write(b"\1" * 64)
+    os.utime(checkpoint, ns = (modified + 10**9,) * 2)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match = "was written to"):
+            model.audio_tower(x)
