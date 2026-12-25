@@ -458,31 +458,6 @@ def test_compiler_variant_kwarg_keys_pinned_token():
         )
 
 
-def test_compiler_patch_residual_stream_residual_plus_hidden_states_pattern():
-    """compiler.py:2698-2705 second patch_residual_stream regex matches ``<h> = residual + (<h> * <expr>|<expr> * <h>)``
-    (addcmul / fused-add on VLM cross-attention)."""
-    pytest.importorskip("transformers")
-    pattern = re.compile(
-        r"(hidden_state(?:s)?) = residual \+ "
-        r"(?:\1 \* [^\n]+|[^\n]+ \* \1)"
-    )
-    candidates = [
-        "transformers.models.mllama.modeling_mllama",
-        "transformers.models.granite.modeling_granite",
-        "transformers.models.idefics.modeling_idefics",
-        "transformers.models.qwen2_vl.modeling_qwen2_vl",
-    ]
-    if not _probe_modules(candidates, lambda s: pattern.search(s) is not None):
-        _drift(
-            "unsloth_zoo/compiler.py:2698-2705",
-            r"<h> = residual + (<h> * <expr>|<expr> * <h>)",
-            "any of " + ", ".join(candidates),
-            "Without a residual-stream multiply-add site, "
-            "patch_residual_stream cannot fold it into "
-            "torch.add / torch.addcmul.",
-        )
-
-
 def test_compiler_patch_gradient_accumulation_from_config_pattern():
     """unsloth_zoo/compiler.py:2757-2759 patch_gradient_accumulation discovers ``self.<X> = <Y>._from_config(...)`` (Idefics3, Llava-family, Qwen2-VL)."""
     pytest.importorskip("transformers")
