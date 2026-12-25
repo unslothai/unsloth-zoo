@@ -58,9 +58,8 @@ def _rel(got, want):
     return ((got.double() - want).abs() / want.abs()).max().item()
 
 
-def _paths(monkeypatch, compact):
+def _paths(monkeypatch):
     monkeypatch.setattr(module, "_FUSED_LINEAR", False)
-    monkeypatch.setattr(module, "_HAS_CUSTOM_OP", compact and module._HAS_CUSTOM_OP)
 
 
 # (head dtype, trainable head, expected backward, logp tolerance, gradient tolerance)
@@ -74,10 +73,8 @@ CASES = [
 
 @pytest.mark.parametrize("vocab", [1000, 32000])
 @pytest.mark.parametrize("dtype, trainable, path, logp_tol, grad_tol", CASES)
-@pytest.mark.parametrize("compact", [True, False])
-def test_fused_linear_token_logps_margin_sweep(monkeypatch, vocab, dtype, trainable, path, logp_tol, grad_tol,
-                                               compact):
-    _paths(monkeypatch, compact)
+def test_fused_linear_token_logps_margin_sweep(monkeypatch, vocab, dtype, trainable, path, logp_tol, grad_tol):
+    _paths(monkeypatch)
     calls = []
     real = module._sliced_backward
     monkeypatch.setattr(module, "_sliced_backward", lambda *a: calls.append(1) or real(*a))
@@ -106,7 +103,7 @@ def test_fused_linear_token_logps_margin_sweep(monkeypatch, vocab, dtype, traina
                                                     (torch.bfloat16, True, "sliced")])
 def test_identity_head_logit_gradients(monkeypatch, dtype, trainable, path):
     # W = I: the hidden gradient is d logp / d logits, target and non-target entries.
-    _paths(monkeypatch, True)
+    _paths(monkeypatch)
     vocab = 1000
     gen = torch.Generator().manual_seed(3)
     z = -torch.rand(N_TARGETS, vocab, generator = gen, dtype = torch.float64)

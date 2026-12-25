@@ -131,7 +131,7 @@ def test_routed_gemm_matches_reference(T):
     ref = torch.einsum("pk,pkn->pn", x.float().repeat_interleave(TOP_K, 0), w.float()[flat]) + b.float()[flat]
     got = routed_bf16_gemm(x, flat, w, b, row_div = TOP_K)
     torch.testing.assert_close(got, ref, atol = 2e-3, rtol = 2e-3)
-    # Transposed storage (zoo's ParameterModule view) gives the same result.
+    # Transposed storage (2D weight with a recorded shape_3d) gives the same result.
     wt = w.transpose(1, 2).contiguous().transpose(1, 2)
     torch.testing.assert_close(routed_bf16_gemm(x, flat, wt, b, row_div = TOP_K), got, atol = 1e-4, rtol = 1e-4)
 
