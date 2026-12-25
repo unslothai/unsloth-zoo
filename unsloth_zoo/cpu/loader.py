@@ -4915,6 +4915,14 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     release_mapped_tables(save_directory)
     if save_method != "lora":
         _release_rollout_packs(model)  # they would sit beside the export; the next rollout packs again
+    if save_method != "lora" and _quant_method_of(getattr(model, "config", None)) in ("gptq", "awq"):
+        # The GPU route's merge: it decodes the packed weights shard by shard, on any device.
+        from unsloth_zoo.saving_utils import merge_and_overwrite_lora
+        merge_and_overwrite_lora(
+            lambda name, *args, **kwargs: name, model, save_directory = save_directory,
+            output_dtype = grid or (torch.float32 if save_method == "merged_float32" else _merged_16bit_dtype(model)),
+        )
+        return
     if kwargs.get("safe_serialization", True) and _stream_merged_save(
         model, save_directory, save_method, kwargs.get("max_shard_size"), grid = grid,
     ):
