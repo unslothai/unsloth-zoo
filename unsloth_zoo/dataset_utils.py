@@ -3612,6 +3612,87 @@ _REASONING_KEY_NAMES = ("reasoning_content", "reasoning", "thinking")
 _SYSTEM_COLUMN_NAMES = ("system", "system_prompt", "system_instruction")
 
 
+# ShareGPT's tool roles beside human / gpt. Not `tool`: there the call before it is plain text, and templates that look
+# for the call (Gemma 4) leave out its result.
+_TOOL_ROLE_NAMES = ("function_call", "observation")
+# What OpenAI turns carry beside role and content.
+_TOOL_KEY_NAMES = ("tool_calls", "tool_call_id", "name")
+
+
+def _tool_calls_from_text(text):
+    """ShareGPT's function_call text, one JSON call or a list of them, as OpenAI tool_calls."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        calls = _json.loads(text)
+        calls = calls if isinstance(calls, list) else [calls]
+        functions = []
+        for call in calls:
+            arguments = call.get("arguments")
+            if arguments is None:
+                if "parameters" in call: raise ValueError
+                arguments = {}
+            if not isinstance(_json.loads(arguments) if isinstance(arguments, str) else arguments, dict):
+                raise ValueError
+            if not isinstance(arguments, str):
+                # A string: Arrow would give each call the argument names of all others.
+                arguments = _json.dumps(arguments, ensure_ascii = False)
+            if not isinstance(call["name"], str) or not call["name"].strip():
+                raise ValueError
+            functions.append({"name" : call["name"], "arguments" : arguments})
+        if not functions:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError(
+            f"Unsloth: A `function_call` turn must be JSON with a `name` and `arguments`, but found {text[:200]!r}. "
+            f"Fix these rows or leave them out with `dataset.filter`."
+        ) from None
+    return functions
+pass
+
+
+def _link_tool_turns(convo):
+    """Turns function_call into assistant tool_calls and observation into tool turns, linked by id in order."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    n_calls = 0
+    after_call = False
+    has_call = False
+    for i, turn in enumerate(convo):
+        has_call = has_call or bool(turn.get("tool_calls"))
+        if turn["role"] in ("observation", "tool"):
+            call = "function_call" if turn["role"] == "observation" else "tool_calls"
+            if not (after_call if call == "function_call" else has_call):
+                raise ValueError(
+                    f"Unsloth: A result turn has no `{call}` turn before it: {turn['content'][:200]!r}. "
+                    f"Fix these rows or leave them out with `dataset.filter`."
+                )
+            continue
+        after_call = turn["role"] == "function_call"
+        if not after_call:
+            continue
+        # Nine letters or digits, as Mistral's templates require.
+        calls = [
+            {"id" : f"call{n_calls + j:05d}", "type" : "function", "function" : function}
+            for j, function in enumerate(_tool_calls_from_text(turn["content"]), 1)
+        ]
+        n_calls += len(calls)
+        turn.update(role = "assistant", content = "", tool_calls = calls)
+        results = []
+        for later in convo[i + 1:]:
+            if later["role"] != "observation": break
+            results.append(later)
+        # One result for several calls belongs to no single one.
+        if len(results) == len(calls):
+            for result, call in zip(results, calls): result["tool_call_id"] = call["id"]
+    for turn in convo:
+        if turn["role"] == "observation": turn["role"] = "tool"
+pass
+
+
+def _turns_of(dataset):
+    return (turn for row in dataset.select_columns(["conversations"]) for turn in row["conversations"])
+pass
+
+
 def standardize_data_formats(
     dataset,
     tokenizer             = None,
@@ -3626,6 +3707,8 @@ def standardize_data_formats(
 
     The alias lists map source role names onto "system"/"user"/"assistant".
     Text conversations keep reasoning_content / reasoning / thinking strings for the chat template.
+    function_call turns become assistant tool_calls and observation turns tool results, unless the alias lists name
+    them. OpenAI turns keep their tool_calls.
     A system, system_prompt or system_instruction column beside the turns becomes the system turn of each
     conversation that has none. include_system_column = False leaves it out. The column itself is kept.
     """
@@ -3654,10 +3737,10 @@ def standardize_data_formats(
     reasoning_keys = ()
     turn_features  = None
     names = set(str(key).strip().lower() for key in uniques)
-    if not is_vlm and not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
+    if not names.isdisjoint(_ROLE_KEY_NAMES) and not names.isdisjoint(_CONTENT_KEY_NAMES):
         turns = (getattr(dataset, "features", None) or {}).get("conversations")
         turn_features = turns[0] if isinstance(turns, list) else getattr(turns, "feature", None)
-        reasoning_keys = _REASONING_KEY_NAMES
+        reasoning_keys = () if is_vlm else _REASONING_KEY_NAMES
         if isinstance(turn_features, dict):
             reasoning_keys = tuple(
                 key for key in reasoning_keys
@@ -3666,6 +3749,23 @@ def standardize_data_formats(
         for key in reasoning_keys:
             if all(value is None or type(value) is str for value in uniques.get(key, ())):
                 uniques.pop(key, None)
+    pass
+
+    # OpenAI turns: a call's content may be null, and the first call may come after the sample.
+    tool_keys = ()
+    has_calls = "role" in uniques and ("tool_calls" in uniques or "tool_calls" in (turn_features or ()))
+    if has_calls:
+        # A column of nulls is plain data.
+        has_calls = any(isinstance(value, list) for value in uniques.get("tool_calls", ()))
+        if not has_calls and not isinstance(dataset, IterableDataset):
+            has_calls = any(isinstance(message.get("tool_calls"), list) for message in _turns_of(dataset))
+    # A stream cannot be searched first, so each later conversation is checked for calls.
+    late_calls = isinstance(dataset, IterableDataset) and "role" in uniques and not has_calls
+    if has_calls:
+        tool_keys = _TOOL_KEY_NAMES
+        for key in tool_keys: uniques.pop(key, None)
+        if any(type(value) is str for value in uniques.get("content", ())):
+            uniques["content"] = [value for value in uniques["content"] if value is not None]
     pass
 
     # Null / numeric per-turn metadata (SlimOrca, OpenHermes-2.5 "weight") is never the role or the text.
@@ -3695,6 +3795,10 @@ def standardize_data_formats(
         _normalize_role_alias(alias)
         for alias in (aliases_for_system + aliases_for_user + aliases_for_assistant)
     )
+    # A caller who gives one of these roles another meaning decides for all of them.
+    tool_roles = ("tool",) if tool_keys else _TOOL_ROLE_NAMES
+    if not all_aliases.isdisjoint(tool_roles): tool_roles = ()
+    all_aliases.update(tool_roles)
 
     # Cardinality ties on small datasets pick content; the alias check then rejects user text.
     alias_keys = [
@@ -3733,7 +3837,7 @@ def standardize_data_formats(
     pass
 
     # Normalizing can merge aliases kept apart (Human, human); refuse, don't silently relabel.
-    aliases_mapping = {}
+    aliases_mapping = {role: role for role in tool_roles}
     for group, role in (
         (aliases_for_system, "system"),
         (aliases_for_user, "user"),
@@ -3750,6 +3854,7 @@ def standardize_data_formats(
                     f"whitespace; give each role aliases that differ by more than that."
                 )
             aliases_mapping[key] = role
+    if late_calls: aliases_mapping.setdefault("tool", "tool")
 
     system_column = None
     if include_system_column:
@@ -3764,6 +3869,14 @@ def standardize_data_formats(
             f"pass `include_system_column = False`."
         )
 
+    # Later rows of a plain dataset cannot add columns to the turns, so look before the first batch fixes them.
+    has_tool_turns = bool(tool_keys) or not roles.isdisjoint(tool_roles)
+    if not has_tool_turns and tool_roles and "tools" in column_names and not isinstance(dataset, IterableDataset):
+        has_tool_turns = any(
+            type(message[role_key]) is str and _normalize_role_alias(message[role_key]) in tool_roles
+            for message in _turns_of(dataset)
+        )
+
     # Normalise only on a miss; memo capped at _ALIAS_MEMO_LIMIT so a dataset cannot grow it.
     _ALIAS_MEMO_LIMIT = 64
 
@@ -3773,6 +3886,9 @@ def standardize_data_formats(
         lookup = aliases_mapping.get
         for convo in convos:
             new_convo = []
+            keep_keys = tool_keys
+            if late_calls and any(isinstance(message.get("tool_calls"), list) for message in convo):
+                keep_keys = _TOOL_KEY_NAMES
             for message in convo:
                 raw_role = message[role_key]
                 role = lookup(raw_role)
@@ -3791,12 +3907,24 @@ def standardize_data_formats(
                     pass
                 pass
                 text = message[content_key]
+                if text is None and keep_keys and message.get("tool_calls"): text = ""
                 if type(text) is not str:
                     raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
-                if is_vlm: text = [ {"type" : "text", "text" : text} ]
                 x = {"role" : role, "content" : text}
+                for key in keep_keys:
+                    if message.get(key) is not None: x[key] = message[key]
                 new_convo.append(x)
             pass
+            if any(x["role"] in (*_TOOL_ROLE_NAMES, "tool") for x in new_convo):
+                if not has_tool_turns and not isinstance(dataset, IterableDataset):
+                    # The first batch of 1000 may have fixed the columns without tool_calls.
+                    raise TypeError(
+                        "Unsloth: Tool turns first appear after the sampled rows. Add a `tools` column to the dataset, "
+                        "or move a row with tool turns to the front."
+                    )
+                _link_tool_turns(new_convo)
+            if is_vlm:
+                for x in new_convo: x["content"] = [ {"type" : "text", "text" : x["content"]} ]
             all_convos.append(new_convo)
         pass
         # A separate pass, so data without reasoning pays nothing per turn.
@@ -3841,10 +3969,16 @@ def standardize_data_formats(
         else:
             dataset_map_kwargs['num_proc'] = get_dataset_num_proc(num_proc)
         dataset_map_kwargs['desc'] = "Unsloth: Standardizing formats"
-        if reasoning_keys and isinstance(turn_features, dict):
-            # Else the first batch fixes the type, and one without reasoning drops it from all later batches.
-            turn = {"role" : Value("string"), "content" : Value("string")}
+        if (reasoning_keys or has_tool_turns) and isinstance(turn_features, dict):
+            # Else the first batch fixes the type, and one without reasoning or calls drops them from all later batches.
+            text = Value("string")
+            turn = {"role" : text, "content" : [ {"type" : text, "text" : text} ] if is_vlm else text}
             turn.update((key, turn_features[key]) for key in reasoning_keys)
+            if tool_keys:
+                turn.update((key, turn_features[key]) for key in tool_keys if key in turn_features)
+            elif has_tool_turns:
+                call = {"id" : text, "type" : text, "function" : {"name" : text, "arguments" : text}}
+                turn.update(tool_calls = [call], tool_call_id = text)
             dataset_map_kwargs['features'] = Features({**dataset.features, "conversations" : [turn]})
 
     return dataset.map(
