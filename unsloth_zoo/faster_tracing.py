@@ -161,6 +161,8 @@ def _nonlocals_only(func):
 def _generated_block(lines, func):
     """inspect.getblock of a kernel Inductor wrote, without tokenizing it. None where the plain rule (the block ends at
     the first line that is not indented) might not hold."""
+    import dis
+
     start = 0
     # Its decorators: "@...(", indented arguments, ")".
     while start < len(lines) and lines[start][0] in "@) ":
@@ -182,7 +184,7 @@ def _generated_block(lines, func):
     if last == start or lines[last].lstrip().startswith("#"):
         return None
     # Code past the block: the unindented line was inside a bracket.
-    if max(line or 0 for _, _, line in func.__code__.co_lines()) > func.__code__.co_firstlineno + last:
+    if max(line for _, line in dis.findlinestarts(func.__code__) if line) > func.__code__.co_firstlineno + last:
         return None
     return lines[: last + 1]
 
