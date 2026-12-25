@@ -1,0 +1,518 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""RX 9070 / R9700: hipBLASLt gets a folder whose size tables no longer name the matmul kernels with wrong results."""
+
+import importlib.util
+import os
+import pathlib
+import struct
+import subprocess
+import sys
+import types
+import zlib
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+_spec = importlib.util.spec_from_file_location("_rocm_gemm_tables_under_test", ROOT / "unsloth_zoo" / "rocm_gemm_tables.py")
+gt = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gt)
+
+GOOD, BAD = "Cijk_Ailk_Bljk_BBS_BH_MT64x64x32_MI16x16x1_SN", "Cijk_Ailk_Bljk_BBS_BH_MT128x128x32_MI16x16x1_SN"
+OTHER = "Cijk_Ailk_Bljk_BBS_BH_MT16x16x32_MI16x16x1_SN"
+NAME = "TensileLibrary_BB_BB_HA_Bias_SAV_UA_Type_BB_HPA_Contraction_l_Ailk_Bljk_Cijk_Dijk_gfx1201.dat"
+
+
+def pack(x):
+    """msgpack as Tensile writes it: the shortest form, numbers of kernels in 5 bytes."""
+    if isinstance(x, dict):
+        assert len(x) < 16
+        return bytes([0x80 | len(x)]) + b"".join(pack(k) + pack(v) for k, v in x.items())
+    if isinstance(x, list):
+        return b"\xdc" + struct.pack(">H", len(x)) + b"".join(map(pack, x)) if len(x) > 15 else \
+            bytes([0x90 | len(x)]) + b"".join(map(pack, x))
+    if isinstance(x, str):
+        b = x.encode()
+        return (bytes([0xa0 | len(b)]) if len(b) < 32 else b"\xd9" + bytes([len(b)])) + b
+    if isinstance(x, float):
+        return b"\xcb" + struct.pack(">d", x)
+    if x < 128:
+        return bytes([x])
+    if x < 256:
+        return b"\xcc" + bytes([x])
+    return b"\xcd" + struct.pack(">H", x) if x < 65536 else b"\xce" + struct.pack(">I", x)
+
+
+def unpack(b, i = 0):
+    t = b[i]
+    if t < 0x80:
+        return t, i + 1
+    if t in (0xcc, 0xcd, 0xce):
+        n = {0xcc: 1, 0xcd: 2, 0xce: 4}[t]
+        return int.from_bytes(b[i + 1:i + 1 + n], "big"), i + 1 + n
+    if t == 0xcb:
+        return struct.unpack(">d", b[i + 1:i + 9])[0], i + 9
+    if 0xa0 <= t < 0xc0 or t == 0xd9:
+        n, i = (t & 31, i + 1) if t != 0xd9 else (b[i + 1], i + 2)
+        return b[i:i + n].decode(), i + n
+    if t >> 4 == 8:
+        out, i = {}, i + 1
+        for _ in range(t & 15):
+            k, i = unpack(b, i)
+            out[k], i = unpack(b, i)
+        return out, i
+    n, i = (t & 15, i + 1) if t != 0xdc else (int.from_bytes(b[i + 1:i + 3], "big"), i + 3)
+    out = []
+    for _ in range(n):
+        x, i = unpack(b, i)
+        out.append(x)
+    return out, i
+
+
+def library(kernels, table, matching = "GridBasedMatching"):
+    solutions = [{"name": n, "kernelName": n, "index": i, "ideals": {}, "linearModel": {}} for i, n in kernels.items()]
+    rows = [{"predicate": {"type": matching}, "library": {"type": "Matching", "table": table, "distance": "x"}}]
+    return pack({"solutions": solutions, "library": {"type": "Problem", "rows": rows}})
+
+
+KERNELS = {107283: GOOD, 107284: BAD, 107285: OTHER, 107286: GOOD}
+TABLE = [
+    {"key": [512, 1024, 1, 16384], "index": 107284},
+    {"key": [512, 1024, 1, 8192], "index": 107286},
+    {"key": [64, 64, 1, 32], "index": 107283},
+    {"key": [100, 90, 1, 32], "index": 107284, "speed": 2.5},
+    {"key": [4096, 16, 1, 1024], "index": 107285},
+] + [{"key": [n, 7, 1, 200], "index": 107285} for n in range(1, 20)]
+
+
+def table_of(data):
+    return unpack(data)[0]["library"]["rows"][0]["library"]["table"]
+
+
+def test_only_the_bad_entries_change():
+    data = library(KERNELS, TABLE)
+    assert table_of(data) == TABLE
+    new = gt.patched_table(data)
+    assert len(new) == len(data)
+    before, after = unpack(data)[0], unpack(new)[0]
+    assert after["solutions"] == before["solutions"]
+    want = [dict(e) for e in TABLE]
+    want[0]["index"], want[3]["index"] = 107286, 107283  # the nearest size that uses a good kernel
+    assert table_of(new) == want
+
+
+def test_second_name_of_a_kernel():
+    """ROCm 10.2 names the source of a kernel too."""
+    data = library(KERNELS, TABLE)
+    for name in (GOOD, BAD, OTHER):
+        one = pack("kernelName") + pack(name)
+        data = data.replace(one, one[:-1] + one[-1:] + pack("customKernel") + pack({"name": name + "1_v2"}))
+    data = data.replace(b"\x85\xa4name" + pack(GOOD), b"\x86\xa4name" + pack(GOOD))
+    for name in (BAD, OTHER):
+        data = data.replace(b"\x85\xa4name" + pack(name), b"\x86\xa4name" + pack(name))
+    assert unpack(data)[0]["solutions"][1]["customKernel"] == {"name": BAD + "1_v2"}
+    assert table_of(gt.patched_table(data)) == table_of(gt.patched_table(library(KERNELS, TABLE)))
+
+
+def test_rocm_10_layout(install):
+    """A subfolder per chip and compressed tables."""
+    torch, source, root = install
+    for p in list(source.iterdir()):
+        chip = source / ("gfx1200" if "gfx1200" in p.name else "gfx1201")
+        chip.mkdir(exist_ok = True)
+        (chip / (p.name + ".zlib")).write_bytes(zlib.compress(p.read_bytes()))
+        p.unlink()
+    env = {}
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = lambda _: None) == "tables"
+    folder = pathlib.Path(env[gt.LIBPATH])
+    # One flat folder: hipBLASLt does not look into the chip's subfolder where the variable is set.
+    assert sorted(p.name for p in folder.iterdir()) == list(gt._files(source))
+    assert not any(p.is_dir() for p in folder.iterdir())
+    new = zlib.decompress((folder / (NAME + ".zlib")).read_bytes())
+    assert new == gt.patched_table(library(KERNELS, TABLE)) and gt.entries_left(new) == []
+    assert len(gt.entries_left(library(KERNELS, TABLE))) == 2
+
+
+def test_not_needed_is_remembered(install, monkeypatch):
+    torch, source, root = install
+    clean = library({1000: GOOD, 1001: OTHER}, [{"key": [4, 4, 1, 4], "index": 1001}])
+    for p in source.iterdir():
+        if "_BB_" in p.name:
+            p.write_bytes(clean)
+    env, said = {}, []
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = said.append) == "not needed"
+    monkeypatch.setattr(gt, "patched_table", None)
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = said.append) == "not needed"
+    assert env == {} and said == []
+
+
+def test_one_line_per_run(install, monkeypatch):
+    """It names the ROCm, what to do and the switch. Workers of the same run stay silent."""
+    torch, _, root = install
+    torch.version = types.SimpleNamespace(hip = "7.13.99004", rocm = "7.13.0")
+    said = []
+    assert gt.protect(torch, {"gfx1201"}, {}, root, say = said.append) == "tables"
+    assert gt.protect(torch, {"gfx1201"}, {"LOCAL_RANK": "1"}, root, say = said.append) == "tables"
+    monkeypatch.setattr(gt.multiprocessing, "parent_process", lambda: "a process")
+    assert gt.protect(torch, {"gfx1201"}, {}, root, say = said.append) == "tables"
+    assert len(said) == 1 and "\n" not in said[0]
+    assert "ROCm 7.13.0" in said[0] and "ROCm 7.14 or newer" in said[0] and f"{gt.ENV}=0" in said[0]
+
+
+def test_child_with_its_own_rocm(install):
+    torch, _, root = install
+    env = {"PATH": "/bin"}
+    gt.protect(torch, {"gfx1201"}, env, root, say = lambda _: None)
+    assert gt.LIBPATH in env and gt.without_our_tables(env, root) == {"PATH": "/bin"}
+    mine = {gt.LIBPATH: "/my/own"}
+    assert gt.without_our_tables(mine, root) == mine
+
+
+START = """
+import importlib.util, sys, types
+spec = importlib.util.spec_from_file_location("gt", sys.argv[1])
+gt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gt)
+env = {}
+sys.stdin.readline()
+print(gt.protect(types.SimpleNamespace(__file__ = sys.argv[2]), {"gfx1201"}, env, sys.argv[3], say = lambda _: None), env[gt.LIBPATH])
+"""
+
+
+def test_many_processes_at_once(install):
+    torch, source, root = install
+    run = [subprocess.Popen([sys.executable, "-c", START, gt.__file__, torch.__file__, root], stdin = subprocess.PIPE,
+                            stdout = subprocess.PIPE, text = True) for _ in range(6)]
+    for p in run:
+        p.stdin.write("\n")
+        p.stdin.flush()
+    got = {p.communicate(timeout = 120)[0].strip() for p in run}
+    assert len(got) == 1 and all(p.returncode == 0 for p in run)
+    how, folder = got.pop().split(" ", 1)
+    assert how == "tables" and os.listdir(root) == [os.path.basename(folder)]
+    assert list(gt._files(folder)) == list(gt._files(source))
+
+
+def test_no_bad_kernel_no_change():
+    data = library({1000: GOOD, 1001: OTHER}, [{"key": [4, 4, 1, 4], "index": 1001}])
+    assert gt.patched_table(data) is data
+
+
+def test_list_of_exact_sizes_without_a_good_kernel():
+    table = [{"key": [1280, 77, 1, 1280], "index": 107284, "speed": 1.5}, {"key": [128, 5, 1, 9], "index": 107285, "speed": 1.0}]
+    data = library({107284: BAD, 107285: OTHER}, table, "EqualityMatching")
+    got = table_of(gt.patched_table(data))
+    assert got == [{"key": [0, 0, 0, 0], "index": 107284, "speed": 1.5}, table[1]]
+
+
+@pytest.mark.parametrize("data", [
+    library({107284: BAD, 107285: OTHER}, [{"key": [4, 4, 1, 4], "index": 107284}]),  # no good kernel, nearest size wins
+    library(KERNELS, [{"key": [4, 4, 1, 4], "index": 107999}]),  # a kernel the file does not list
+    library(KERNELS, TABLE).replace(b"\xa6ideals", b"\xa6idealz"),
+    library(KERNELS, TABLE).replace(b"\x92\xa3key", b"\x92\xa3kex", 1) + b"\xa3key",  # an entry of another form
+])
+def test_unknown_layout_is_refused(data):
+    with pytest.raises(ValueError):
+        gt.patched_table(data)
+
+
+@pytest.fixture
+def install(tmp_path):
+    """A torch with hipBLASLt's files beside it."""
+    folder = tmp_path / "site" / "torch" / "lib" / "hipblaslt" / "library"
+    folder.mkdir(parents = True)
+    (folder / NAME).write_bytes(library(KERNELS, TABLE))
+    (folder / NAME.replace("BB", "SS")).write_bytes(library(KERNELS, TABLE))
+    (folder / NAME.replace("gfx1201", "gfx1200")).write_bytes(library(KERNELS, TABLE))
+    (folder / "TensileLibrary_lazy_gfx1201.dat").write_bytes(b"lazy")
+    (folder / "Kernels.so-000-gfx1201.hsaco").write_bytes(b"code")
+    return types.SimpleNamespace(__file__ = str(tmp_path / "site" / "torch" / "__init__.py")), folder, str(tmp_path / "cache")
+
+
+def test_folder(install):
+    torch, source, root = install
+    before = {p.name: p.read_bytes() for p in source.iterdir()}
+    env = {}
+    assert gt.protect(torch, {"gfx1201", "gfx1036"}, env, root) == "tables"
+    folder = pathlib.Path(env[gt.LIBPATH])
+    assert gt.USE_HIPBLASLT not in env and folder.parent == pathlib.Path(root)
+    assert {p.name for p in folder.iterdir()} == set(before)
+    changed = [p.name for p in folder.iterdir() if p.read_bytes() != before[p.name]]
+    assert changed == [NAME]
+    assert {p.name: p.read_bytes() for p in source.iterdir()} == before
+    # A second start finds the folder; a new version of the library gets a new one.
+    stamp = folder.stat().st_mtime_ns
+    again = {gt.LIBPATH: str(folder)}  # inherited from a parent process
+    assert gt.protect(torch, {"gfx1201"}, again, root) == "tables" and again == env
+    assert folder.stat().st_mtime_ns == stamp and len(os.listdir(root)) == 1
+    # The same size and date with other contents is another version.
+    stamp, data = (source / NAME).stat().st_mtime_ns, (source / NAME).read_bytes()
+    (source / NAME).write_bytes(library(KERNELS, [{**TABLE[0], "index": 107286}, *TABLE[1:]]))
+    assert (source / NAME).stat().st_size == len(data)
+    os.utime(source / NAME, ns = (stamp, stamp))
+    assert gt.protect(torch, {"gfx1201"}, again, root) == "tables" and again != env
+
+
+def test_no_symbolic_links(install, monkeypatch):
+    def refuse(*_a, **_k):
+        raise OSError("privilege not held")
+    monkeypatch.setattr(gt.os, "symlink", refuse)
+    torch, source, root = install
+    env = {}
+    assert gt.protect(torch, {"gfx1201"}, env, root) == "tables"
+    assert len(os.listdir(env[gt.LIBPATH])) == len(os.listdir(source))
+
+
+@pytest.mark.parametrize("env, how", [
+    ({gt.ENV: "0"}, "off"), ({gt.ENV: "rocblas"}, "rocblas"), ({gt.LIBPATH: "/my/own"}, "user"), ({gt.USE_HIPBLASLT: "1"}, "user"),
+])
+def test_switches(install, env, how):
+    torch, _, root = install
+    before = dict(env)
+    assert gt.protect(torch, {"gfx1201"}, env, root) == how
+    assert env == ({**before, gt.USE_HIPBLASLT: "0"} if how == "rocblas" else before)
+
+
+def test_other_cards_are_left_alone(install):
+    env = {}
+    assert gt.protect(install[0], {"gfx1151", "gfx1100", "gfx90a"}, env, install[2]) is None and env == {}
+
+
+@pytest.mark.parametrize("asked, how", [(None, None), ("1", None), ("0", None), ("all", "tables"), ("rocblas", "rocblas")])
+def test_rx_9060_only_if_asked(install, asked, how):
+    """Same kernels by name, but no wrong product was seen there."""
+    env = {} if asked is None else {gt.ENV: asked}
+    assert gt.protect(install[0], {"gfx1200"}, env, install[2], say = lambda _: None) == how
+    assert len(env) == (asked is not None) + (how is not None)
+
+
+@pytest.mark.parametrize("hip, rocm, version, how", [
+    ("7.14.60850", "7.14.1", "2.11.0+rocm7.14.1", "not needed"), ("7.17.26434", None, "2.16.0+rocm10.2", "not needed"),
+    ("8.0.1", None, "3.0.0", "not needed"), ("7.13.99004", "7.13.0", "2.11.0+rocm7.13.0", "tables"),
+    ("7.2.26015", None, "2.14.1+rocm7.2", "tables"), (None, None, "2.11.0", "tables")])
+def test_newer_rocm_is_left_alone(install, hip, rocm, version, how):
+    """From ROCm 7.14 on, no product was wrong with the kernels that hipBLASLt chooses itself."""
+    torch, _, root = install
+    torch.version, torch.__version__ = types.SimpleNamespace(hip = hip, rocm = rocm), version
+    for asked in ("1", "all"):
+        env, said = {gt.ENV: asked}, []
+        assert gt.protect(torch, {"gfx1201"}, env, root, say = said.append) == how
+        assert (gt.LIBPATH in env) == (how == "tables") == len(said)
+        assert not said or rocm is None or f"ROCm {rocm}" in said[0]
+        assert not said or "+rocm" not in version or f"ROCm {version.split('+rocm')[1]}" in said[0]
+    env = {gt.ENV: "rocblas"}
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = lambda _: None) == "rocblas"
+
+
+def test_which_good_kernel(monkeypatch):
+    """A timed size names its kernel by settings, under this file's number and up to 3 of them renamed; else the neighbours."""
+    kernels = {**KERNELS, 107283: GOOD + "_LDSB1_CLR1_EPS0_SIA3_SS0", 107286: GOOD + "_LDSB0_CLR0_EPS1_SIA1_SS1"}
+    old = library(kernels, TABLE)
+
+    def chosen(*timed):  # for 512 x 1024 x 16384
+        monkeypatch.setattr(gt, "PREFERRED", timed)
+        new = gt.patched_table(old)
+        assert gt._proven(old, new)
+        return gt._read_table(new)[1][0][1]
+
+    size = (512, 1000, 16000)
+    assert chosen() == 107286
+    assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107283
+    assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SUM1_VWA1_PGR2", (size,))) == 107283
+    assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_SUM1_VWA1_PGR2_NLCA1", (size,))) == 107286  # 4 of 6 are not found
+    assert chosen(("Alik_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107286  # another layout
+    assert chosen(("Ailk_Bljk", "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", ((8, 8, 32),))) == 107286  # timed at a size far away
+    assert chosen(("Ailk_Bljk", "MT64x64x64_LDSB1_CLR1_EPS0_SIA3_SS0", (size,))) == 107286  # another tile
+    first, second = "MT64x64x32_LDSB1_CLR1_EPS0_SIA3_SS0", "MT64x64x32_LDSB0_CLR0_EPS1_SIA1_SS1"
+    for lines, number in (((first, second), 107283), ((second, first), 107286), (("MT64x64x64_SS0", first), 107283)):
+        assert chosen(*(("Ailk_Bljk", name, (size,)) for name in lines)) == number  # the first one that this file has
+    assert gt._most_used([5, 7, 7, 5, 9]) == 5 and gt._most_used([5, 7, 7]) == 7
+
+
+def test_proof_of_a_changed_table():
+    """Whatever the ROCm version: only sizes of bad kernels may change, to good kernels the table already uses."""
+    old = library(KERNELS, TABLE)
+    new = gt.patched_table(old)
+    assert gt._proven(old, new) and not gt._proven(old, old)
+    kernels, entries = gt._read_table(old)
+    good = {e[1] for e in entries if gt._is(kernels[e[1]], gt.GOOD)}
+    other = next(n for n, name in kernels.items() if not gt._is(name, gt.GOOD) and not gt._is(name, gt.BAD))
+    bad = next(e for e in entries if gt._is(kernels[e[1]], gt.BAD))
+    fine = next(e for e in entries if e[1] in good)
+
+    def number(entry, value):
+        out = bytearray(new)
+        out[entry[2] + 1:entry[3]] = value.to_bytes(entry[3] - entry[2] - 1, "big")
+        return bytes(out)
+
+    assert not gt._proven(old, number(bad, bad[1]))  # still bad
+    assert not gt._proven(old, number(bad, other))  # a family nobody has tested
+    assert not gt._proven(old, number(bad, 60000))  # no such kernel
+    assert not gt._proven(old, number(fine, next(g for g in good if g != fine[1]) if len(good) > 1 else other))
+    assert not gt._proven(old, new[:-1]) and not gt._proven(old, new + b"x")
+    name = new.index(b"Cijk_")
+    assert not gt._proven(old, new[:name + 6] + bytes([new[name + 6] ^ 1]) + new[name + 7:])
+
+
+@pytest.mark.parametrize("damage", ["check", "layout", "missing", "read-only"])
+def test_falls_back_to_rocblas(install, monkeypatch, damage):
+    torch, source, root = install
+    if damage == "check":
+        monkeypatch.setattr(gt, "patched_table", lambda data: data[:-1] + b"?")
+    elif damage == "layout":
+        (source / NAME).write_bytes(library(KERNELS, TABLE).replace(b"\xa6ideals", b"\xa6idealz"))
+    elif damage == "missing":
+        torch = types.SimpleNamespace(__file__ = os.path.join(root, "nowhere", "torch", "__init__.py"))
+        monkeypatch.setattr(gt, "library_folder", lambda _t: None)
+    else:
+        def refuse(*_a, **_k):
+            raise PermissionError("read-only")
+        monkeypatch.setattr(gt.tempfile, "mkdtemp", refuse)
+    env = {}
+    assert gt.protect(torch, {"gfx1201"}, env, root) == "rocblas"
+    assert env == {gt.USE_HIPBLASLT: "0"} and gt.STATE["error"]
+    assert not os.path.isdir(root) or os.listdir(root) == []
+
+
+class Card:
+    """torch with a card that has run products (used) or not, and the kernel names a profile would show."""
+
+    bfloat16, version = "bf16", None
+
+    def __init__(self, file, used, bad):
+        self.__file__, self.bad, self.made = file, bad, []
+        self.cuda = types.SimpleNamespace(is_initialized = lambda: True, device_count = lambda: 1,
+                                          max_memory_allocated = lambda _i: 512 if used else 0)
+
+    def ones(self, *size, **kw):
+        self.made.append((size, kw["dtype"]))
+        x = types.SimpleNamespace(sum = lambda: types.SimpleNamespace(item = lambda: 512.0))
+        return type("T", (), {"__matmul__": lambda a, b: x})()
+
+
+@pytest.mark.parametrize("asked", ["1", "rocblas"])
+@pytest.mark.parametrize("used, bad", [(False, True), (True, False), (True, None), (True, True)])
+def test_products_before_the_import(install, monkeypatch, asked, used, bad):
+    """Import alone runs nothing on the card. If products ran before it, the kernel of one is looked at."""
+    torch, _, root = install
+    looked = []
+    monkeypatch.setattr(gt, "_runs_bad_kernel", lambda t: looked.append(1) or t.bad)
+    env, said, card = {gt.ENV: asked}, [], Card(torch.__file__, used, bad)
+    how = gt.protect(card, {"gfx1201"}, env, root, say = lambda _: None)
+    name, value = (gt.LIBPATH, env[gt.LIBPATH]) if how == "tables" else (gt.USE_HIPBLASLT, "0")
+    assert env == {gt.ENV: asked, name: value}
+    gt.check_late(card, env, say = said.append)
+    assert card.made == [] and len(looked) == used
+    assert env == ({gt.ENV: asked} if used else {gt.ENV: asked, name: value})
+    if used and bad:
+        assert gt.STATE["how"] == "too late" and len(said) == 1 and said[0].endswith(f"start Python with {name}={value}")
+    else:
+        assert gt.STATE["how"] == how and said == []
+
+
+def on(*devices):
+    """A model with one weight on each device."""
+    return types.SimpleNamespace(parameters = lambda: iter([types.SimpleNamespace(device = types.SimpleNamespace(type = d)) for d in devices]))
+
+
+@pytest.mark.parametrize("asked", ["1", "rocblas"])
+def test_settle(install, asked):
+    """One small product reads the setting, then it leaves the environment. Not before the model is on a card."""
+    torch, _, root = install
+    env, card = {gt.ENV: asked}, Card(torch.__file__, True, True)
+    gt.protect(card, {"gfx1201"}, env, root, say = lambda _: None)
+    assert not gt.settle(card, on("cpu", "meta"), env) and len(env) == 2 and card.made == []
+    assert gt.settle(card, on("cpu", "cuda"), env) and env == {gt.ENV: asked} and card.made == [((8, 8), "bf16")]
+    assert not gt.settle(card, on("cuda"), env) and len(card.made) == 1
+
+
+def test_settle_leaves_the_rest(install):
+    torch, _, root = install
+    failing = types.SimpleNamespace(ones = lambda *_a, **_k: 1 / 0, bfloat16 = None, __file__ = torch.__file__)
+    env = {}
+    assert gt.protect(failing, {"gfx1201"}, env, root, say = lambda _: None) == "tables"
+    assert not gt.settle(failing, on("cuda"), env) and gt.LIBPATH in env  # the first product that works will read it
+    mine = {gt.LIBPATH: "/my/own"}
+    assert gt.protect(torch, {"gfx1201"}, mine, root) == "user"
+    assert not gt.settle(Card(torch.__file__, False, False), on("cuda"), mine) and mine == {gt.LIBPATH: "/my/own"}
+    gt.STATE.clear()
+    assert gt.protect(torch, {"gfx1100"}, root = root) is None
+    assert not gt.settle(torch, on("cuda"))  # os.environ takes names only
+
+
+@pytest.mark.parametrize("asked", ["1", "rocblas"])
+def test_worker_processes_get_the_setting_after_settle(install, asked):
+    """vLLM's engine runs in processes that do not import unsloth. It may start before or after a model has settled."""
+    torch, _, root = install
+    env, card = {gt.ENV: asked}, Card(torch.__file__, False, False)
+    gt.protect(card, {"gfx1201"}, env, root, say = lambda _: None)
+    protected = dict(env)
+    with gt.for_children(env):
+        assert env == protected
+    assert env == protected and len(env) == 2  # not read here yet: it stays
+    assert gt.settle(card, on("cuda"), env) and env == {gt.ENV: asked}
+    child = "import os; print(os.environ.get('HIPBLASLT_TENSILE_LIBPATH') or os.environ.get('ROCBLAS_USE_HIPBLASLT'))"
+    with pytest.raises(RuntimeError), gt.for_children(env):
+        assert env == protected
+        run = subprocess.run([sys.executable, "-c", child], env = dict(os.environ, **env), capture_output = True, text = True)
+        assert run.stdout.strip() == next(v for k, v in protected.items() if k != gt.ENV)
+        raise RuntimeError("the engine did not start")
+    assert env == {gt.ENV: asked}
+    # `vllm serve` is started by the caller of load_vllm: then it stays until the next model has settled.
+    assert gt.put_back(env) and env == protected and not gt.put_back(env)
+    assert gt.settle(card, on("cuda"), env) and env == {gt.ENV: asked}
+
+
+def test_vllm_starts_inside_for_children():
+    source = (ROOT / "unsloth_zoo" / "vllm_utils.py").read_text(encoding = "utf-8")
+    start = source.index("rocm_gemm_tables.for_children():")
+    assert start < source.index("AsyncLLMEngine.from_engine_args(", start) < source.index("llm = LLM(**engine_args)", start) < start + 1500
+    assert "        if return_args:\n            rocm_gemm_tables.put_back()" in source
+
+
+def test_other_cards_run_nothing(install, monkeypatch):
+    """No product, no profiler and no variable on a card that is not affected, even if it is in use before the import."""
+    torch, _, root = install
+    seen = []
+    monkeypatch.setattr(gt, "_runs_bad_kernel", lambda _t: seen.append("profile"))
+    env, card = {}, Card(torch.__file__, True, True)
+    for how, archs, start in ((None, {"gfx1100"}, {}), ("off", {"gfx1201"}, {gt.ENV: "0"}), ("user", {"gfx1201"}, {gt.LIBPATH: "/mine"})):
+        gt.STATE.clear()
+        env = dict(start)
+        assert gt.protect(card, archs, env, root, say = seen.append) == how
+        gt.check_late(card, env, say = seen.append)
+        with gt.for_children(env):
+            assert env == start
+        assert not gt.settle(card, on("cuda"), env) and env == start and card.made == seen == []
+
+
+def test_every_loader_settles(monkeypatch):
+    from unsloth_zoo import tokenizer_utils
+
+    seen = []
+    monkeypatch.setattr(tokenizer_utils.rocm_gemm_tables, "settle", lambda _torch, model: seen.append(model))
+    model = object()
+    assert tokenizer_utils.patch_tokenizer(model, None) == (model, None) and seen == [model]
+    assert tokenizer_utils.patch_tokenizer(None, None) == (None, None) and seen == [model]
+
+
+def test_slow_kernels_do_not_help_where_hipblaslt_is_wanted(install):
+    torch, source, root = install
+    env, said = {gt.ENV: "rocblas", "TORCH_BLAS_PREFER_HIPBLASLT": "1"}, []
+    before = dict(env)
+    assert gt.protect(torch, {"gfx1201"}, env, root, say = said.append) == "unprotected"
+    assert env == before and "TORCH_BLAS_PREFER_HIPBLASLT" in said[0]

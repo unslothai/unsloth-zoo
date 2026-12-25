@@ -62,6 +62,7 @@ import textwrap
 import types
 from functools import partial
 from .utils import _get_dtype, get_quant_type, Version, _config_get
+from . import rocm_gemm_tables
 from ._gc_passes import collect_garbage
 from .empty_model import *
 from .vllm_qwen4_exp import (
@@ -8962,6 +8963,7 @@ def load_vllm(
 
         # Quick exit. The finally below restores the patch on the way out.
         if return_args:
+            rocm_gemm_tables.put_back()  # `vllm serve` is started next and does not import unsloth
             _warn_padded_vocab_for_serve(config)
             # No engine is built here, so nothing will ever reach delete_vllm to lift the
             # block, and the failure arm below is not reached either. Hand flashinfer back
@@ -9040,7 +9042,7 @@ def load_vllm(
             reduces_before = _EXTERNAL_LAUNCHER_MEMORY_REDUCES
             loaded = False
             try:
-                with inkling2_profile_split_scope(config):
+                with inkling2_profile_split_scope(config), rocm_gemm_tables.for_children():
                     if use_async:
                         llm = AsyncLLMEngine.from_engine_args(AsyncEngineArgs(**engine_args))
                     else:
