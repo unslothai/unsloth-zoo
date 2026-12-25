@@ -149,7 +149,6 @@ jobs:
         run: python -m pytest tests/test_mlx_keep_layers.py -v -rs
 
       - name: tests/test_mlx_text_only_unread.py
-        # Skipped under the torch stand-in on Linux: lazily read weights need MLX's own memory counters and streams.
         run: python -m pytest tests/test_mlx_text_only_unread.py -v -rs
 
       - name: tests/test_mlx_compile_reports.py
