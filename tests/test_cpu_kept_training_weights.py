@@ -25,6 +25,7 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(runtime, "kept_beside_steps", runtime._KeptBesideSteps())
     monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())  # packs of an earlier test's model take room too
 
 
@@ -520,6 +521,57 @@ def test_the_rollout_inside_a_training_step_is_not_measured(monkeypatch):
     assert kept.watcher is None and kept.temporary_room(5 * gb) == 5 * gb
 
 
+def test_when_hardly_any_copy_fits_it_is_as_before(monkeypatch):
+    """0.6B in 32 bits, 3 GB free of 8: the output layer stays as on a computer with more RAM, nothing watches or trims."""
+    gb, free, trims = 1 << 30, [int(1.42 * 2 ** 30)], []
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 8 << 30)
+    monkeypatch.setattr(runtime, "_local_world_size", lambda: 1)
+    monkeypatch.setattr(runtime, "available_ram", lambda: free[0])
+    monkeypatch.setattr(runtime, "_trim_reused_heap", lambda: trims.append(1) and False)
+    kept = runtime._KeptBesideSteps()
+    kept.reset(training = True)
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    head, layers = [("head", int(0.29 * gb))], [(i, gb // 200) for i in range(196)]
+    room = lambda share: lambda temporary: runtime.room_for_copies(share, temporary = temporary)
+    kept.start_step()
+    kept.start_rollout()
+    assert kept.fitting(head, 0, room(0.25)) == {"head"} and kept.as_before
+    assert kept.fitting(layers, 0, room(0.35)) == set()  # not all of them fit
+    kept.end_rollout()
+    kept.end_step()
+    count = len(trims)
+    free[0] = gb // 3
+    runtime.allow_heap_trim()
+    assert not runtime._TRIM_ALLOWED[0] and not runtime.ram_is_short()
+    kept.start_step()
+    kept.start_rollout()
+    assert kept.watcher is None
+    kept.shrink(["head"], lambda layer: pytest.fail("dropped"))
+    kept.end_rollout()
+    kept.end_step()
+    assert len(trims) == count and kept.low is None
+    kept.reset()  # the next training
+    assert not kept.as_before
+    free[0] = int(1.25 * gb)  # a container with 3.5 GB: the output layer does not fit either way, a part of the others does
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 7 << 29)
+    assert kept.fitting(head, 0, room(0.25)) == set() and not kept.as_before
+    assert 40 < len(kept.fitting(layers, 0, room(0.35))) < 60 and not kept.as_before
+    free[0] = int(1.05 * gb)
+    kept.reset()
+    assert kept.fitting(layers, 0, room(0.35)) == set() and kept.as_before
+    kept.reset()
+    assert len(kept.fitting(layers, 0, room(0.35), partly_before = True)) == 10
+    free[0] = 2 * gb  # room for more, but this training has decided
+    assert kept.fitting(layers, 0, room(0.35)) == set()
+    kept.start_rollout(), kept.end_rollout()  # outside of a training, each rollout decides
+    assert len(kept.fitting(layers, 0, room(0.35))) > 40 and not kept.as_before
+    kept.note(gb // 4)
+    kept.changed(-gb // 4)
+    assert kept.fitting(head, 0, room(0.25)) == set() and not kept.as_before  # dropped because a step had too little
+    monkeypatch.undo()
+    runtime.allow_heap_trim()
+
+
 @pytest.mark.parametrize("usable, leaves", [(4, 0.5), (8, 0.8), (10, 1), (64, 1)])
 def test_what_a_training_step_leaves(monkeypatch, usable, leaves):
     monkeypatch.setattr(runtime, "_usable_ram", lambda: usable << 30)
@@ -540,7 +592,7 @@ def test_the_training_step_decides_how_many_layers_stay(monkeypatch, left_by_the
     layers, in_step, counts = _packed(model), [False], []
     monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "0")
     monkeypatch.setattr(runtime, "available_ram", lambda: left_by_the_step if in_step[0] else 64 << 30)
-    monkeypatch.setattr(dd, "_kept_room", lambda: 3 * 2 * max(m.in_features * m.out_features for m in layers))
+    monkeypatch.setattr(dd, "_kept_room", lambda temporary = False: 3 * 2 * max(m.in_features * m.out_features for m in layers))
     watch = kw._Room.watch
     monkeypatch.setattr(kw._Room, "watch", lambda self: in_step.__setitem__(0, True) or watch(self))
 

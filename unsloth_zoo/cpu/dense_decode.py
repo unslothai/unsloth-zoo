@@ -94,11 +94,11 @@ _FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error 
 _TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both share _KEPT_RAM_SHARE
 
 
-def _kept_room():
+def _kept_room(temporary = False):
     from .runtime import room_for_copies
     held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
                                     for module, entry in _KEPT.items() if entry[2] is not None)
-    return room_for_copies(_KEPT_RAM_SHARE, held)
+    return room_for_copies(_KEPT_RAM_SHARE, held, temporary = temporary)
 
 
 def _numel(found):
@@ -167,21 +167,17 @@ def _dense_head(model):
 
 
 def _kept_packs(found, library, rows):
-    from .runtime import kept_beside_steps, room_for
+    from .runtime import kept_beside_steps
     kept_beside_steps.shrink([module for module, _ in found], _drop)
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
         for module, _ in missing:
             _KEPT.pop(module, None)
-        room, fitting = kept_beside_steps.room(room_for(2 * _numel(missing), _kept_room)), []
-        for module, kind in missing:  # the output layer last: it saves the least per byte
-            size = 2 * module.in_features * module.out_features
-            if size <= room:
-                room -= size
-                fitting.append((module, kind))
-        kept_beside_steps.partial |= len(fitting) < len(missing)
-        kept_beside_steps.changed(2 * _numel(fitting))
+        # The output layer is the last one: it saves the least per byte.
+        layers = kept_beside_steps.fitting([(entry[0], 2 * _numel([entry])) for entry in missing],
+                                           2 * (_numel(found) - _numel(missing)), _kept_room)
+        fitting = [entry for entry in missing if entry[0] in layers]
         # inference_mode(False): the packs outlive a caller's inference_mode.
         with torch.inference_mode(False), torch.no_grad():
             (_build_onednn if library == "onednn" else _build_fbgemm)(fitting, rows)

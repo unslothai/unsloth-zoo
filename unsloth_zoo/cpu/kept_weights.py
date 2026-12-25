@@ -187,7 +187,7 @@ class kept_training_weights:
         else:
             self.trainer = None
         from .runtime import kept_beside_steps
-        kept_beside_steps.reset()
+        kept_beside_steps.reset(training = True)
         if self.trainer is not None:
             self._count_steps()
         return self

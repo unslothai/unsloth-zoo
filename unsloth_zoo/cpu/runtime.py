@@ -1152,7 +1152,7 @@ _TRIM_ALLOWED = [True]
 
 def allow_heap_trim():
     """At the start of a rollout or a training step: each may trim once, also when free RAM stays short."""
-    _TRIM_ALLOWED[0] = True
+    _TRIM_ALLOWED[0] = not kept_beside_steps.as_before
 
 
 def _trim_reused_heap():
@@ -1401,6 +1401,7 @@ def available_ram():
 
 _COPY_RESERVE_MAX, _TRAINING_RESERVE_MAX, _COPY_RESERVE_MIN, _COPY_RESERVE_SHARE = 2 << 30, 3 << 30, 1 << 30, 0.2
 _COPY_GIVE_BACK = 3 << 29  # 1.5 GB
+_FEW_COPIES = 0.1  # of the wanted bytes
 
 
 def _usable_ram():
@@ -1451,17 +1452,21 @@ class _KeptBesideSteps:
     """Free RAM before a rollout does not tell what the training after it needs. Where RAM is tight, the lowest free RAM
     of each training step is noted, without its rollout: a GRPO trainer generates inside of the step. The next rollout
     keeps as many layers as would have left the training ``_step_leaves()``. In the same way the lowest free RAM of a
-    rollout decides how much the next one may unpack for its own length."""
+    rollout decides how much the next one may unpack for its own length.
+
+    If hardly any copy fits (``_FEW_COPIES``), all of this costs more than it saves. Until the training ends, copies are
+    then made ``as_before`` it existed: all or none, within their share of the free RAM, and they stay."""
 
     def __init__(self):
         self.watcher = None
         self.reset()
 
-    def reset(self):
+    def reset(self, training = False):
         self._stop()
+        self.training = training
         self.low, self.new, self.partial, self.in_step = None, True, False, False
         self.expected, self.futile = None, False
-        self.rollout_low, self.unpacked, self.depth = None, 0, 0
+        self.rollout_low, self.unpacked, self.depth, self.as_before = None, 0, 0, False
 
     def _stop(self):
         watcher, self.watcher = self.watcher, None
@@ -1471,6 +1476,8 @@ class _KeptBesideSteps:
 
     def _watch_if_tight(self, every = 0.05):
         """Some layers did not fit, or it starts with less than twice the RAM that copies leave free."""
+        if self.as_before:
+            return False
         available = None if self.partial else available_ram()
         if self.partial or available is not None and available < 2 * copy_ram_reserve():
             _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
@@ -1498,6 +1505,7 @@ class _KeptBesideSteps:
         if self.depth > 1:  # PEFT's generate calls the model's
             return
         self._stop()
+        self.as_before &= self.training
         if self.in_step:
             self._watch_if_tight(0.25)  # what a rollout unpacks stays until its end
         self.new, self.partial = True, False
@@ -1535,6 +1543,31 @@ class _KeptBesideSteps:
     def room(self, room):
         return room if self.low is None else max(0, min(room, (self.low - _step_leaves()) / _local_world_size()))
 
+    def fitting(self, missing, held, room, partly = True, partly_before = False):
+        """The layers of ``missing``, (layer, bytes), that get a copy beside ``held`` bytes: all or none if not
+        ``partly``. ``room(temporary)`` reads the room for them, with only 1 GB left free if ``temporary``."""
+        wanted = sum(size for _, size in missing)
+
+        def fit(left, partly):
+            found = set()
+            for layer, size in missing if partly or wanted <= left else ():
+                if size <= left:
+                    left -= size
+                    found.add(layer)
+            return found, sum(size for layer, size in missing if layer in found)
+        if not self.as_before:
+            found, made = fit(self.room(room_for(wanted, lambda: room(False))), partly)
+            self.partial |= made < wanted
+            # A single one, the output layer, decides only before the first measured step: it is also dropped first.
+            if held + made < _FEW_COPIES * (held + wanted) and \
+                    (len(missing) > 1 or self.low is None and wanted <= room(True)):
+                self._stop()
+                self.as_before, self.low, self.rollout_low, _TRIM_ALLOWED[0] = True, None, None, False
+        if self.as_before:
+            found, made = fit(room(True), partly and partly_before)
+        self.changed(made)
+        return found
+
     def shrink(self, modules, drop):
         """Drops copies, the last layer first, until the last step would have left enough."""
         if self.low is None or self.futile:
@@ -1553,6 +1586,8 @@ kept_beside_steps = _KeptBesideSteps()
 
 def ram_is_short():
     """Free RAM fell since the copies were made: they are given back. Always under the reserve, or copies churn."""
+    if kept_beside_steps.as_before:
+        return False
     line = min(_COPY_GIVE_BACK, 0.9 * copy_ram_reserve())
     return room_for(line, lambda: line if (available := available_ram()) is None else available) < line
 

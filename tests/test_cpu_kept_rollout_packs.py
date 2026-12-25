@@ -20,6 +20,7 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    monkeypatch.setattr(runtime, "kept_beside_steps", runtime._KeptBesideSteps())
     monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())
 
 @pytest.fixture
@@ -218,7 +219,7 @@ def test_the_output_layer_is_packed_last(monkeypatch):
     monkeypatch.setattr(dd, "_build_onednn", lambda fitting, rows: built.extend(fitting))
     found = [(m, "gguf") for m in _layers(model)] + [(model.lm_head, "head")]
     size = 2 * sum(m.in_features * m.out_features for m, _ in found)
-    monkeypatch.setattr(dd, "_kept_room", lambda: size - 1)
+    monkeypatch.setattr(dd, "_kept_room", lambda temporary = False: size - 1)
     assert dd._kept_packs(found, "onednn", 2) == {}
     assert built == found[:-1]
 

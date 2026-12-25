@@ -124,7 +124,7 @@ class onednn_decode:
         if not _enabled() or not isinstance(model, torch.nn.Module) or not model.training \
                 or rows is None or not 2 <= rows <= _MAX_ROWS or _has_packed_layers(model):
             return []
-        from .runtime import cpu_bf16_supported, kept_beside_steps, ram_is_short, room_for, room_for_copies
+        from .runtime import cpu_bf16_supported, kept_beside_steps, ram_is_short, room_for_copies
         dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         if not _available(dtype):
             return []
@@ -148,20 +148,18 @@ class onednn_decode:
         if not todo:
             return ready
         held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
-        wanted = sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize
-        room = kept_beside_steps.room(room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held)))
-        kept_beside_steps.partial |= wanted > room
-        if self.whole and wanted > room:
+        fitting = kept_beside_steps.fitting(
+            [(module, module.weight.numel() * dtype.itemsize) for module, _, _ in todo], held,
+            lambda temporary: room_for_copies(_RAM_SHARE, held, temporary = temporary), not self.whole, partly_before = True)
+        if self.whole and len(fitting) < len(todo):
             return []
         for module, owner, key in todo:
-            room -= module.weight.numel() * dtype.itemsize
-            if room < 0:
-                break
+            if module not in fitting:
+                continue
             # inference_mode(False): the packs outlive a caller's inference_mode.
             with torch.inference_mode(False), torch.no_grad():
                 packed = _pack(module.weight, dtype, rows)
             _PACKS[module] = (key, dtype, rows, packed)
-            kept_beside_steps.changed(module.weight.numel() * dtype.itemsize)
             ready.append((module, owner, key, dtype, packed))
         return ready
 

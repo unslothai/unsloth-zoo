@@ -227,7 +227,7 @@ def _packable(weight):
 
 
 def _prepare(model, partial = False):
-    from .runtime import kept_beside_steps, ram_is_short, room_for, room_for_copies
+    from .runtime import kept_beside_steps, ram_is_short, room_for_copies
     if ram_is_short():
         release_fp16_decode(model)
     kept_beside_steps.shrink(list(model.modules()), _drop)
@@ -245,18 +245,12 @@ def _prepare(model, partial = False):
     if stale:
         # RAM first: before any check or pack allocates, for every weight that would need one.
         held = 2 * sum(module.weight.numel() for module, *_ in ready)
-        wanted = 2 * sum(module.weight.numel() for module, *_ in stale)
-        room, fitting = kept_beside_steps.room(room_for(wanted, lambda: room_for_copies(_RAM_SHARE, held))), []
-        for entry in sorted(stale, key = lambda entry: entry[1]):  # the output layer last: it saves the least per byte
-            size = 2 * entry[0].weight.numel()
-            if size <= room:
-                room -= size
-                fitting.append(entry)
-        kept_beside_steps.partial |= len(fitting) < len(stale)
-        if len(fitting) < len(stale) and not partial:
+        stale.sort(key = lambda entry: entry[1])  # the output layer last: it saves the least per byte
+        fitting = kept_beside_steps.fitting([(entry[0], 2 * entry[0].weight.numel()) for entry in stale], held,
+                                            lambda temporary: room_for_copies(_RAM_SHARE, held, temporary = temporary), partial)
+        stale = [entry for entry in stale if entry[0] in fitting]
+        if not stale:
             return ready or None
-        kept_beside_steps.changed(2 * sum(entry[0].weight.numel() for entry in fitting))
-        stale = fitting
     todo = []
     for entry in stale:
         if _packable(entry[0].weight):
