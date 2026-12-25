@@ -592,10 +592,12 @@ def test_a_push_through_the_folder_the_model_was_loaded_from(tmp_path):
         table.weight.data = f.get_tensor("table")
     ops._MAPPED_TABLES[table] = os.path.realpath(file)
     want = table.weight.detach().clone()
+    file.chmod(0o600)
     with loader._pushes_merged(model, "merged_16bit") as pushed:
         pushed.save_pretrained(str(folder))
     assert table not in ops._MAPPED_TABLES and torch.equal(table.weight, want)
     assert sorted(f.name for f in folder.glob("*.safetensors*")) == ["model.safetensors"]
+    assert os.name == "nt" or (folder / "model.safetensors").stat().st_mode & 0o777 == 0o600
 
 
 def test_a_model_that_cannot_stream_is_pushed_from_a_copy(hub, monkeypatch, tmp_path):

@@ -5005,9 +5005,14 @@ def _pushes_merged(model, save_method):
             # transformers 4.x uploads from ./<repo name> when that folder exists: the live model may be mapped from it.
             release_mapped_tables(directory)
             names = os.listdir(merged)
+            earlier = [os.path.join(directory, name) for name in _weight_file_stats(directory)]
             for name in names:
-                shutil.move(os.path.join(merged, name), os.path.join(directory, name + ".tmp"))
-                os.replace(os.path.join(directory, name + ".tmp"), os.path.join(directory, name))
+                source, final = os.path.join(merged, name), os.path.join(directory, name)
+                temporary = final + ".unsloth-tmp"
+                keep_mode(source, final, like = earlier)
+                precreate_private_temp(temporary, next((p for p in (final, *earlier) if os.path.isfile(p)), final))
+                shutil.move(source, temporary)
+                os.replace(temporary, final)
             _remove_stale_weights(directory, [name for name in names if name.endswith(".safetensors")])
         vars(base)["save_pretrained"] = save_pretrained
         try:
