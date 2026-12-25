@@ -1112,7 +1112,7 @@ def real_server(tmp_path):
         patch.setattr(rl_env.subprocess, "Popen", popen)
         try:
             port, client = launch()
-            del started[:-1] # A port that another program took costs the launch one child per try
+            del started[:-1]
             yield types.SimpleNamespace(launch = launch, port = port, client = client, started = started)
         finally:
             for child in children:
