@@ -234,3 +234,15 @@ def test_which_weights_fp16_holds():
     small = w.clone()
     small[150] *= 1e-6
     assert not dd._fits_fp16(small)
+
+
+def test_packs_of_changed_weights_take_the_room_of_the_old_ones(float32_cpu):
+    model, kept = _model("gguf").train(), runtime.kept_beside_steps
+    found = [(m, "gguf") for m in _layers(model)]
+    kept.reset(training = True)
+    kept.note(runtime._step_leaves() + 2 * dd._numel(found))
+    for _ in range(3):
+        assert len(dd._kept_packs(found, "fbgemm", 2)) == len(found)
+        assert kept.low == runtime._step_leaves() and not kept.as_before
+        for module, entry in dd._KEPT.items():
+            dd._KEPT[module] = (None, *entry[1:])

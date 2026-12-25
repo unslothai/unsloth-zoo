@@ -172,8 +172,7 @@ def _kept_packs(found, library, rows):
     missing = [(module, kind) for module, kind in found
                if (entry := _KEPT.get(module)) is None or entry[1] != library or not _is_current(entry, module, kind)]
     if missing:
-        for module, _ in missing:
-            _KEPT.pop(module, None)
+        kept_beside_steps.changed(-sum(_drop(module) for module, _ in missing))
         # The output layer is the last one: it saves the least per byte.
         layers = kept_beside_steps.fitting([(entry[0], 2 * _numel([entry])) for entry in missing],
                                            2 * (_numel(found) - _numel(missing)), _kept_room)

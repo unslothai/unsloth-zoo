@@ -466,3 +466,16 @@ def test_gate(monkeypatch, env, machine, bf16, available, expected):
     model = torch.nn.Linear(4, 4).train()
     assert fp16_decode.fp16_decode_wanted(model) is expected
     assert fp16_decode.fp16_decode_wanted(model.eval()) is False
+
+
+def test_packs_of_changed_weights_take_the_room_of_the_old_ones(no_bf16, monkeypatch):
+    from unsloth_zoo.cpu import runtime
+    model, kept = _tiny_llama(), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
+    kept.reset(training = True)
+    kept.note(runtime._step_leaves() + 2 * sum(m.weight.numel() for m, _, _ in no_bf16._candidates(model)))
+    for _ in range(3):
+        assert len(no_bf16._prepare(model)) == 15 and kept.low == runtime._step_leaves() and not kept.as_before
+        for module, entry in no_bf16._PACKS.items():
+            no_bf16._PACKS[module] = (None, entry[1])

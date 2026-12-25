@@ -195,3 +195,14 @@ def test_models_with_packed_layers_take_no_ram(dtype, kind):
         layer.__class__ = type("Linear4bit", (torch.nn.Linear,), {})
     _generate(model)
     assert onednn_decode.ENGAGED[0] == 0 and not _packs(model)
+
+
+def test_packs_for_another_number_of_rows_take_the_room_of_the_old_ones(dtype, monkeypatch):
+    model, kept = _model(dtype), runtime._KeptBesideSteps()
+    monkeypatch.setattr(runtime, "kept_beside_steps", kept)
+    kept.reset(training = True)
+    size = dtype.itemsize * sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model))
+    kept.note(runtime._step_leaves() + size)
+    for rows in (2, 4, 2, 4):
+        with onednn_decode.onednn_decode(model, rows):
+            assert len(_packs(model)) == 15 and kept.low == runtime._step_leaves() and not kept.as_before

@@ -142,8 +142,7 @@ class onednn_decode:
             if cached is not None and cached[:3] == (key, dtype, rows):
                 ready.append((module, owner, key, dtype, cached[3]))
                 continue
-            if cached is not None:
-                del _PACKS[module]
+            kept_beside_steps.changed(-_drop(module))
             todo.append((module, owner, key))
         if not todo:
             return ready

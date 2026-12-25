@@ -239,8 +239,7 @@ def _prepare(model, partial = False):
             if cached[1] is not None:  # None: checked before and not packable (fp32 values, out of range)
                 ready.append((module, owner, key, cached[1]))
             continue
-        if cached is not None:  # the weight changed (merged, reloaded, edited in place): pack it again
-            del _PACKS[module]
+        kept_beside_steps.changed(-_drop(module))  # the weight changed (merged, reloaded, edited in place): pack it again
         stale.append((module, is_head, key, owner))
     if stale:
         # RAM first: before any check or pack allocates, for every weight that would need one.
