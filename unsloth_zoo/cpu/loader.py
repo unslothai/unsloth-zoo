@@ -4673,7 +4673,8 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     """Writes the merged checkpoint shard by shard from the live model (peak RSS about the model plus one shard,
     instead of a full deepcopy). Same tensors, names, dtypes and config as merge_and_unload().save_pretrained().
     `grid`: 16-bit dtype a later step casts the weights to; merged ones are rounded to its values already here, so that
-    the cast keeps the LoRA. Returns False when the model needs the copying path."""
+    the cast keeps the LoRA, and tensors that hold only such values are written in it (half the size). Returns False when
+    the model needs the copying path."""
     # Merge the live 4-bit base only on request: it differs from the 16-bit originals, which the CPU path never reloads.
     if getattr(getattr(model, "config", None), "quantization_config", None) is not None:
         if (save_method not in ("merged_16bit", "merged_float32")
@@ -4764,6 +4765,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         seen.add(storage)
         owner = out.rsplit(".", 1)[0]
         stored = owner in bf16_stored and out.endswith(".weight") and tensor.dtype == torch.bfloat16
+        on_grid = False
         if out in bias_updates:
             # PEFT scales the whole B(A(x)) output, bias included.
             delta, scale = bias_updates[out]
@@ -4779,14 +4781,15 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             rounded = dtype if dtype == torch.float32 and kept_fp32(out) else grid or target or dtype
             if tensor.ndim == 2 and rounded in (torch.bfloat16, torch.float16):
                 make = functools.partial(_merged_weight_16bit, lora[owner], rounded, out)
-                dtype = rounded
+                dtype, on_grid = rounded, rounded == grid
             else:
                 make = functools.partial(_merged_weight, lora[owner], to_float, target == torch.float32)
-        elif stored:
+        elif stored and tensor.dtype != grid:
             make, dtype = (lambda t = tensor: t.detach().float()), torch.float32
         else:
-            make, dtype = (lambda t = tensor: t.detach()), tensor.dtype
-        if target is not None and dtype.is_floating_point and not (dtype == torch.float32 and kept_fp32(out)):
+            make, dtype, on_grid = (lambda t = tensor: t.detach()), tensor.dtype, tensor.dtype == grid
+        if target is not None and not on_grid and dtype.is_floating_point and \
+                not (dtype == torch.float32 and kept_fp32(out)):
             dtype = target
         entries.append((out, make, dtype, tensor.numel(), tuple(tensor.shape)))
     entries = fuse_per_expert_entries(entries)
