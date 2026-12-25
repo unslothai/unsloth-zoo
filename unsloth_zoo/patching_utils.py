@@ -219,17 +219,15 @@ def allow_custom_autograd_functions_in_aot_cache():
 pass
 
 
-# Unsloth's own functions that Dynamo keeps as one call (torch._dynamo.allow_in_graph). AOTAutograd traces through them.
 _CACHEABLE_GRAPH_FUNCTIONS = ("unsloth.import_fixes._sdpa_math_only", "unsloth.import_fixes._sdpa_without_cudnn")
 
 
 def allow_sdpa_guards_in_aot_cache():
-    """torch caches no graph that holds a function it does not know. Declare our SDPA guards cacheable: torch keys the
-    card and itself, the value set here keys the guards' code and our SDPA switches. An entry the user set wins."""
+    """Declare our SDPA guards cacheable; the value digests the guard file and SDPA switches, so an edit to either misses."""
     if os.environ.get("UNSLOTH_CACHE_SDPA_GUARDS", "1").strip() == "0":
         return False
     import sys
-    fixes = sys.modules.get("unsloth.import_fixes")  # finding its spec would import all of unsloth
+    fixes = sys.modules.get("unsloth.import_fixes")
     if fixes is None:
         return False
     try:
@@ -247,7 +245,7 @@ def allow_sdpa_guards_in_aot_cache():
             marked.setdefault(name, digest.hexdigest())
         set_torch_config(inductor_config, "unsafe_marked_cacheable_functions", marked)
     except Exception:
-        return False  # torch < 2.7
+        return False
     return True
 pass
 
