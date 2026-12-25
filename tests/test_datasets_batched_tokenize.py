@@ -94,6 +94,7 @@ def _class(name):
 
 
 def _behind_a_transform(name):
+    """TRL puts a transform on reward (0.24-0.29) and DPO (0.29) data, which the patch leaves alone."""
     return not MODERN and "with_transform(" in inspect.getsource(_class(name)[0])
 
 
