@@ -334,3 +334,33 @@ def test_bias_pointer_table_follows_recast(monkeypatch):
     t4, kind4 = M._bias_args(tb)
     assert len(calls) == 3 and kind4 == M.LORA_KINDS[torch.float32] and t4.tolist() == [p.data_ptr() for p in params]
     assert M._bias_args(tb)[0] is t4 and len(calls) == 3
+
+
+def test_rocm_keys_see_the_storage_size(monkeypatch):
+    # Triton on ROCm compiles 32 bit offsets for a storage below 2 GiB: a view of a larger one needs its own plan.
+    small = torch.empty(8, device = "meta")
+    large = torch.empty((1 << 31) + 64, dtype = torch.uint8, device = "meta")[:32].view(torch.float32)
+    monkeypatch.setattr(L._Tensor, "data_ptr", lambda self: 0)
+    monkeypatch.setattr(L, "_HIP", True)
+    assert L._spec(small) != L._spec(large)
+    monkeypatch.setattr(L, "_HIP", False)
+    assert L._spec(small) == L._spec(large)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+def test_gguf_decode_same_bits_on_both_launches(monkeypatch):
+    if not L._ENABLED:
+        pytest.skip("fast launch off for this Triton")
+    from unsloth_zoo.gguf_kernels import ops
+    from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes
+    packed = torch.randint(0, 64, (ggml_packed_bytes(T.Q4_K, (32, 1024)),), dtype = torch.uint8, device = "cuda")
+    decode = lambda: ops._dequant_triton(packed, int(T.Q4_K), (32, 1024), torch.float16)
+    monkeypatch.setattr(L, "_PLANS", {})
+    monkeypatch.setattr(L, "_KERNEL_OK", {})
+    monkeypatch.setattr(ops, "_GGUF_FAST_LAUNCH", False)
+    reference = decode()
+    monkeypatch.setattr(ops, "_GGUF_FAST_LAUNCH", True)
+    before = L.FAST_LAUNCH_STATS["fast"]
+    outs = [decode() for _ in range(4)]
+    assert L.FAST_LAUNCH_STATS["fast"] - before == 2 and L._ENABLED
+    assert all(torch.equal(out.view(torch.int16), reference.view(torch.int16)) for out in outs)
