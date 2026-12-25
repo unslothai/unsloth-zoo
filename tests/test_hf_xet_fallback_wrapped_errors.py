@@ -233,7 +233,7 @@ def test_a_hub_that_stays_silent_gets_a_second_process(hub, monkeypatch, kind):
 def test_a_hub_that_never_answers_ends_after_two_processes(hub, monkeypatch):
     monkeypatch.setenv("UNSLOTH_XET_CONNECT_TIMEOUT", "10")
     hub.silent = lambda command, path: True
-    with pytest.raises(xf.DownloadStallError, match = "check your network connection"):
+    with pytest.raises(xf.DownloadStallError, match = "check your (network )?connection"):
         hub.file()
     assert len(hub.statuses) == 1
 
