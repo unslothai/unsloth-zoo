@@ -1637,30 +1637,29 @@ _TRANSIENT_ERROR_HINTS = (
 )
 
 
-# huggingface_hub reports a failed metadata request as one of these, raised from the real error
+# huggingface_hub raises these for a failed metadata request, chained to the real error
 _HUB_WRAPPER_ERROR_NAMES = frozenset({
-    "LocalEntryNotFoundError",  # "An error happened while trying to locate the file on the Hub ..."
+    "LocalEntryNotFoundError",
     "IncompleteSnapshotError",
 })
 _HUB_FORCE_DOWNLOAD_TEXT_RE = re.compile(r"force.download", re.IGNORECASE)
-# By type: a failed DNS lookup or an empty ReadError has no wording a hint matches
+# By type: DNS failures and empty ReadErrors carry no wording a hint can match
 _NETWORK_ERROR_NAMES = frozenset({
-    "ConnectionError", "Timeout", "ChunkedEncodingError",       # requests
-    "NetworkError", "TimeoutException", "RemoteProtocolError",  # httpx, httpx2
+    "ConnectionError", "Timeout", "ChunkedEncodingError",
+    "NetworkError", "TimeoutException", "RemoteProtocolError",
 })
 _HTTP_CLIENT_PACKAGES = frozenset({"requests", "httpx", "httpx2"})
 
 
 def _is_hub_wrapper(exc: BaseException) -> bool:
     name = type(exc).__name__
-    # "Force download failed due to the above error."; any other ValueError speaks for itself
+    # "Force download failed due to the above error."; other ValueErrors are not wrappers
     return name in _HUB_WRAPPER_ERROR_NAMES or (
         name == "ValueError" and _HUB_FORCE_DOWNLOAD_TEXT_RE.search(str(exc)) is not None
     )
 
 
 def _hub_error_cause(exc: BaseException) -> Optional[BaseException]:
-    """The error a huggingface_hub wrapper was raised from, or None when exc is not such a wrapper."""
     cause, seen = exc, set()
     while (
         _is_hub_wrapper(cause)
@@ -1673,7 +1672,6 @@ def _hub_error_cause(exc: BaseException) -> Optional[BaseException]:
 
 
 def _is_http_client_network_error(exc: BaseException) -> bool:
-    """True for a connection, DNS or timeout error of requests / httpx, whatever its wording."""
     return any(
         cls.__name__ in _NETWORK_ERROR_NAMES
         and (cls.__module__ or "").split(".", 1)[0] in _HTTP_CLIENT_PACKAGES
@@ -1682,13 +1680,12 @@ def _is_http_client_network_error(exc: BaseException) -> bool:
 
 
 def _describe_download_error(exc: BaseException) -> str:
-    """'ClassName: message' for the parent, with the reason a huggingface_hub wrapper leaves out."""
     text = f"{type(exc).__name__}: {exc}"
     cause = _hub_error_cause(exc)
     if cause is None:
         return text
     reason = f"{type(cause).__name__}: {cause}".strip().rstrip(":")
-    # The force is often ours, not the caller's, so its wrapper only hides the type callers catch
+    # The force is often ours, so this wrapper only hides the type callers catch
     if type(exc).__name__ == "ValueError":
         return reason
     return text if str(cause) and str(cause) in text else f"{text} ({reason})"

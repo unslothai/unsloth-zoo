@@ -15,8 +15,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""huggingface_hub hides a failed metadata request in a ValueError (forced download) or a LocalEntryNotFoundError. The
-retry decision and the message must come from the error inside, checked here with real downloads from a local server."""
+"""A huggingface_hub wrapper's retry decision and message must come from the error inside; tested over a local HTTP server."""
 
 from __future__ import annotations
 
@@ -86,8 +85,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class _Hub:
-    """A Hub whose answers are switched while a download runs."""
-
     def __init__(self, monkeypatch, cache_dir):
         self.mode, self.requests, self.statuses = "ok", [], []
         self.release = threading.Event()
@@ -97,7 +94,7 @@ class _Hub:
         self._server.daemon_threads = True
         self._server.hub = self
         threading.Thread(target = self._server.serve_forever, daemon = True).start()
-        # The download runs in a spawned child, which reads these when it imports huggingface_hub.
+        # A spawned download child reads these when it imports huggingface_hub.
         for key, value in {
             "HF_ENDPOINT": f"http://127.0.0.1:{self._server.server_address[1]}",
             "HF_HUB_ETAG_TIMEOUT": "1",
