@@ -2738,7 +2738,7 @@ def test_every_inference_scope_is_registered_and_every_generation_path_enters_th
     with generate_module.generation_mode(model):
         assert entered == [(model, (("", stub),))]
     calls = [node for node in ast.walk(ast.parse(inspect.getsource(loader)))
-             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "inference_scopes"]
+             if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_reply_scopes"]
     # The loader's generate sites run no speculative verify rounds.
     assert [ast.literal_eval(call.args[1]) for call in calls] == [("vision",), ()]
 
