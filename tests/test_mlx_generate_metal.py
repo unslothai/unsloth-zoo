@@ -6061,7 +6061,7 @@ def test_repacked_vocabulary_restores_the_shared_projection_once(monkeypatch):
           patch.object(draft, "_eligible", return_value = True)):
         assert mx.array_equal(draft(1, x, [], 3, None), mx.argmax(expected, axis = -1)).item()
         admit.return_value = None
-        with patch.object(inference, "draft_tree", side_effect = lambda _, h, a, ids, values, *rest: (ids, values)):
+        with patch.object(inference, "draft_tree", side_effect = lambda _, h, a, ids, values, *rest, **options: (ids, values)):
             ids, values = draft.tree(1, x, [], 3, 3)
         top = mx.argsort(expected, axis = -1)[..., -2:]
         assert mx.array_equal(mx.sort(ids, axis = -1), mx.sort(top, axis = -1)).item()
