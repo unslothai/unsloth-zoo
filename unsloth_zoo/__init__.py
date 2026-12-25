@@ -99,6 +99,15 @@ if (
     and _hub_supports_hf_transfer()
 ):
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+elif (
+    not _hf_transfer_installed
+    and os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "").upper() in ("1", "ON", "YES", "TRUE")
+    and _hub_supports_hf_transfer()
+):
+    # Set by a notebook or a user, but Unsloth no longer installs hf_transfer: download without it instead of not at all.
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+    if "huggingface_hub.constants" in sys.modules: # Read once, when Hub was imported.
+        sys.modules["huggingface_hub.constants"].HF_HUB_ENABLE_HF_TRANSFER = False
 
 if os.environ.get("UNSLOTH_STABLE_DOWNLOADS", "0") == "1":
     os.environ["HF_HUB_ETAG_TIMEOUT"] = "30" # Default is 10 seconds
