@@ -2259,6 +2259,39 @@ class BlockSwap:
         for key in set(keys):
             self.free[key] = [self._new_slot(key) for _ in range(min(self.depth + 1, keys.count(key)))]
 
+    def pause(self):
+        """Between steps only. False, changing nothing, unless every layer is a plain host copy."""
+        if not self.can_extend():
+            return False
+        self.unlift()
+        self._sync_copies()
+        for b in self.blocks:
+            b.evict()
+        self._remove_hooks()
+        self.free, self._slab_views = {}, {}
+        return True
+
+    def resume(self, layers):
+        """After pause(), with the swapped weights back in `layers`."""
+        self._install_hooks(layers)
+        self._refill_pool()
+
+    def host_weights(self):
+        return [(m, name, b.params[k], b.host[k]) for b in self.blocks for m, name, k in b.where]
+
+    def discard(self):
+        """remove() for weights that go away with the swap: nothing is copied back to the card."""
+        self._sync_copies()
+        experts = self.__dict__.pop("_experts", None)
+        self.__dict__.pop("_lifted", None)
+        for b in self.blocks:
+            for t, e in zip(b.params, b.empties):
+                t.data = e
+        if experts is not None:
+            experts.close()
+        self.blocks = []
+        self.remove()
+
     def can_extend(self):
         """Every swapped layer is a plain copy in host RAM (no disk tier, no encoded or card-resident copy)."""
         return bool(self.blocks) and not (
