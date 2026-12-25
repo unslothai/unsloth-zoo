@@ -413,6 +413,30 @@ def test_cuda_triton_kernel_compiles_without_graph_breaks(monkeypatch):
         torch.testing.assert_close(got.float(), want.float(), rtol = 2e-2, atol = 1e-4)
 
 
+@pytest.mark.skipif(not _CUDA, reason = "CUDA backends")
+@pytest.mark.parametrize("dtype", _cuda_dtypes())
+@pytest.mark.parametrize("b,s,h,n,k", [(1, 300, 64, 600, 512), (2, 90, 40, 90, 33)])
+def test_cuda_two_kernel_backward_is_as_exact_as_one_kernel(monkeypatch, dtype, b, s, h, n, k):
+    import unsloth_zoo.sparse_mqa_kernel as mk
+    if mk._split_bwd_config(torch.device("cuda", 0), h, 512) is None:
+        pytest.skip("64 KB of shared memory: one kernel stays")
+    d, scale = 512, 512 ** -0.5
+    q, kv, sink, idxs = _inputs(b, s, h, d, n, k, dtype, "cuda", empty_rows = [(0, 1)])
+    go = torch.randn(b, s, h, d, device = "cuda", dtype = dtype)
+    ran, split_bwd = [], mk._launch_split_bwd
+    monkeypatch.setattr(mk, "_launch_split_bwd", lambda *a: ran.append(split_bwd(*a)) or ran[-1])
+    kernel = lambda q, kv, sink: sa.sparse_attn(q, kv, sink, idxs, scale, backend = "triton")
+    two = _grads(kernel, q, kv, sink, go)
+    monkeypatch.setattr(mk, "_split_bwd_config", lambda *a: None)
+    one = _grads(kernel, q, kv, sink, go)
+    assert ran == [True, False]
+    ref = _grads(lambda q, kv, sink: sa.sparse_attn_reference(q, kv, sink, idxs, scale),
+                 q.double(), kv.double(), sink.double(), go.double())
+    for label, x, y, r in zip(("out", "dq", "dkv", "dsink"), two, one, ref):
+        err, base = (x.double() - r).norm().item(), (y.double() - r).norm().item()
+        assert err <= 1.05 * base + 1e-6 * r.norm().item(), (label, err, base)
+
+
 _INTERP = """
 import os, sys
 os.environ["TRITON_INTERPRET"] = "1"
@@ -440,8 +464,29 @@ for (b, s, h, d, n, k, sink_on) in ((1, 7, 3, 16, 9, 5, True), (2, 5, 17, 32, 11
     want = [ref] + list(torch.autograd.grad(ref, ref_leaves, go.double()))
     worst = max(worst, max(float((x.double() - y).abs().max()) for x, y in zip(got, want)))
     assert out[0, 1].abs().max() == 0
-# The D-split backward (64 KB parts at head_dim 512), forced at a small head_dim.
 import unsloth_zoo.sparse_mqa_kernel as mk
+# The two-kernel backward (head_dim 512, more than one head block), forced at a small head_dim: heads and slots not a
+# multiple of the tiles, a row without a slot, one index row shared by two batches.
+calls, split_bwd = [], mk._launch_split_bwd
+mk._launch_split_bwd = lambda *a: calls.append(split_bwd(*a)) or calls[-1]
+for config, (b, g, s, h, d, n, k) in (((16, 4), (1, 1, 6, 40, 16, 30, 21)), ((32, 4), (2, 2, 5, 17, 32, 50, 40))):
+    mk._split_bwd_config = lambda device, h, d, config = config: config
+    q = torch.randn(b * g, s, h, d, requires_grad = True)
+    kv = torch.randn(b * g, n, d, requires_grad = True)
+    idx = torch.stack([torch.stack([torch.randperm(n)[:k] for _ in range(s)]) for _ in range(b)])
+    idx = torch.where(torch.rand(idx.shape) < 0.25, -1, idx).int()
+    idx[0, 1] = -1
+    go = torch.randn(b * g, s, h, d)
+    out = sparse_mqa_attention(q, kv, None, idx, d ** -0.5)
+    got = [out] + list(torch.autograd.grad(out, [q, kv], go))
+    ref_leaves = [t.detach().double().requires_grad_() for t in (q, kv)]
+    ref = sa.sparse_attn_reference(*ref_leaves, torch.full((h,), float("-inf"), dtype = torch.float64),
+                                   idx.repeat_interleave(g, 0), d ** -0.5)
+    want = [ref] + list(torch.autograd.grad(ref, ref_leaves, go.double()))
+    worst = max(worst, max(float((x.double() - y).abs().max()) for x, y in zip(got, want)))
+assert calls == [True, True], calls
+mk._split_bwd_config = lambda device, h, d: None
+# The D-split backward (64 KB parts at head_dim 512), forced at a small head_dim.
 mk._configs = lambda device, d, backward: ((16, 4, 1, d // 4),) if backward else ((16, 4, 1, d),)
 mk._CHOSEN.clear()
 b, s, h, d, n, k = 1, 6, 5, 64, 13, 18
