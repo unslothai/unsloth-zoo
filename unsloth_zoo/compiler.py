@@ -8126,18 +8126,10 @@ def unsloth_compile_transformers(
 
     import transformers.trainer
 
-    items_in_trainer = dir(transformers.trainer)
-    good_items = []
-    for item in items_in_trainer:
-        if item != "logger" and not item.startswith("__") and item in inner_training_loop:
-            good_items.append(item)
-    pass
-    # Under its own name: a plain `logger` would replace this module's and drop its warnings when Transformers is set to errors only.
-    good_items.append("logger as trainer_logger")
-    exec(
-        "from transformers.trainer import (" + ", ".join(x for x in good_items) + ")",
-        globals(),
-    )
+    # Not exec'd into this module's globals: Trainer's `logger` and `logging` would replace the ones used here.
+    loop_globals = globals() | {
+        name: value for name, value in vars(transformers.trainer).items() if not name.startswith("__")
+    }
 
     start = re.search(
         r"logger\.info\([\"\'].+?Running training", inner_training_loop
@@ -8200,10 +8192,8 @@ def unsloth_compile_transformers(
         "is_torch_xla_available()",
         "False",
     )
-    inner_training_loop = re.sub(r"(?<![\w.])logger\b", "trainer_logger", inner_training_loop)
-    exec(inner_training_loop, globals())
-    # Defined by the exec(inner_training_loop, globals()) directly above.
-    Trainer._inner_training_loop = _fast_inner_training_loop  # noqa: F821
+    exec(inner_training_loop, loop_globals)
+    Trainer._inner_training_loop = loop_globals["_fast_inner_training_loop"]
 
     # All other functions
     if compile_function_calls:
