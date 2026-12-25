@@ -290,8 +290,8 @@ class _TiedHeadGradLink:
 
 
 def _summed_rows(grad, inverse, count):
-    """The gradient rows of `count` distinct tokens. torch's CPU kernel adds in the gradient's own dtype: a bfloat16 sum
-    stops growing after some hundred equal terms, so a token seen that often would lose up to half its gradient."""
+    """The gradient rows of `count` distinct tokens. torch adds in the gradient's own dtype, and a bfloat16 sum stops
+    growing after some hundred equal terms."""
     wide = grad.float() if grad.dtype in (torch.bfloat16, torch.float16) else grad
     return torch.ops.aten.embedding_dense_backward(wide, inverse, count, -1, False)
 
@@ -300,7 +300,7 @@ def _embedding_gradient(grad, input_ids, num_weights, padding_idx):
     if grad.dtype not in (torch.bfloat16, torch.float16):
         return torch.ops.aten.embedding_dense_backward(grad, input_ids, num_weights, padding_idx, False)
     ids = input_ids.reshape(-1)
-    grad = grad.reshape(ids.numel(), -1)
+    grad = grad.reshape(ids.numel(), grad.shape[-1])
     if padding_idx >= 0:
         keep = ids != padding_idx
         ids, grad = ids[keep], grad[keep]
@@ -323,20 +323,27 @@ class _Float32SummedEmbedding(torch.autograd.Function):
         return None, _embedding_gradient(grad_output, input_ids, ctx.num_weights, ctx.padding_idx), None
 
 
-def _summed_embedding_forward(self, input_ids):
-    weight = self.weight
-    if weight.dtype not in (torch.bfloat16, torch.float16) or not weight.requires_grad or not torch.is_grad_enabled() \
-            or weight.device.type != "cpu" or torch.compiler.is_compiling():
-        return type(self).forward(self, input_ids)
-    return _Float32SummedEmbedding.apply(input_ids, weight, self.padding_idx)
+def sum_embedding_gradients_in_float32():
+    """Patches F.embedding, which scaled embeddings (Gemma) and direct callers go through as well. Idempotent."""
+    original = F.embedding
+    if hasattr(original, "_unsloth_float32_sum"):
+        return
 
+    @functools.wraps(original)
+    def embedding(input, weight, padding_idx = None, max_norm = None, norm_type = 2.0, scale_grad_by_freq = False,
+                  sparse = False):
+        # Exact types: a DTensor or a fake tensor keeps torch's own backward.
+        if type(weight) not in (torch.nn.Parameter, torch.Tensor) or weight.device.type != "cpu" \
+                or weight.dtype not in (torch.bfloat16, torch.float16) or not weight.requires_grad \
+                or not torch.is_grad_enabled() or max_norm is not None or scale_grad_by_freq or sparse \
+                or torch.compiler.is_compiling() or torch._C._are_functorch_transforms_active():
+            return original(input, weight, padding_idx, max_norm, norm_type, scale_grad_by_freq, sparse)
+        if padding_idx is not None and -weight.shape[0] <= padding_idx < 0:
+            padding_idx += weight.shape[0]
+        return _Float32SummedEmbedding.apply(input, weight, padding_idx)
 
-def sum_embedding_gradients_in_float32(model):
-    """Full finetuning with bfloat16 weights: plain embeddings add up the gradient of repeated tokens in float32."""
-    for module in model.modules():
-        if type(module) is torch.nn.Embedding and "forward" not in vars(module) and module.max_norm is None \
-                and not module.scale_grad_by_freq and not module.sparse:
-            module.forward = types.MethodType(_summed_embedding_forward, module)
+    embedding._unsloth_float32_sum = True
+    F.embedding = embedding
 
 
 class _TiedEmbedding(torch.autograd.Function):
@@ -385,8 +392,7 @@ def _tied_embedding_link(model, head_weight, input_ids, inputs_embeds):
     if config is not None and getattr(config, "get_text_config", lambda: config)() is not config:
         return None
     embed =model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
-    if type(embed) is not torch.nn.Embedding or embed.weight is not head_weight or \
-            getattr(vars(embed).get("forward"), "__func__", _summed_embedding_forward) is not _summed_embedding_forward:
+    if type(embed) is not torch.nn.Embedding or embed.weight is not head_weight or "forward" in vars(embed):
         return None
     if embed.max_norm is not None or embed.scale_grad_by_freq or embed.sparse or input_ids.dtype not in (torch.long, torch.int):
         return None
