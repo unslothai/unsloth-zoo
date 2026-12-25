@@ -301,3 +301,19 @@ def test_a_spec_less_hf_transfer_stub_reads_as_not_installed(monkeypatch):
     monkeypatch.setitem(sys.modules, "hf_transfer", stub)
     assert _probe()() is False
 
+
+@pytest.mark.parametrize("group", ["dependencies", "core"])
+def test_windows_x64_lists_hf_xet_and_hf_transfer_is_gone(group):
+    # huggingface_hub 0.x leaves hf-xet out on Windows x64, so without this pin nothing there downloads in parallel.
+    tomllib = pytest.importorskip("tomllib")
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    with open(os.path.join(_REPO_ROOT, "pyproject.toml"), "rb") as f:
+        project = tomllib.load(f)["project"]
+    listed = project["dependencies"] if group == "dependencies" else project["optional-dependencies"][group]
+    by_name = {canonicalize_name(r.name): r for r in map(Requirement, listed)}
+    assert "hf-transfer" not in by_name
+    marker = by_name["hf-xet"].marker
+    assert marker.evaluate({"sys_platform": "win32", "platform_machine": "AMD64"})
+    assert not marker.evaluate({"sys_platform": "linux", "platform_machine": "x86_64"})
