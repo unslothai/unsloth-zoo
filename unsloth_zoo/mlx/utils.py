@@ -1139,7 +1139,7 @@ _LORA_SOURCE = """
         out[row * N + n] = T(float(y[row * N + n]) + float(T(scale[0] * delta)));
     }
 """
-_LORA_THREADS, _LORA_MAX_ROWS, _LORA_MAX_RANK = 256, 64, 64
+_LORA_THREADS, _LORA_ROWS, _LORA_MAX_RANK = 256, range(2, 65), 64  # mx.matmul is as fast on a single row
 
 
 @functools.lru_cache(maxsize=None)
@@ -1176,7 +1176,7 @@ def _lora_launch_works(dtype, rank):
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
-    waits take longer than the arithmetic. One-token steps apply the adapter in one launch (`_LORA_SOURCE`), which
+    waits take longer than the arithmetic. One-token steps of 2 to 64 rows apply the adapter in one launch (`_LORA_SOURCE`), which
     rounds differently from mx.matmul but not worse; UNSLOTH_MLX_LORA_KERNEL=0 turns that off. Elsewhere, and where
     `call` drafts tokens and needs every block width to agree, the bits are mlx-lm's own: the scale, cast and sum fuse
     into one, and projections that share an input (q / k / v, gate / up) share its cast to float32. Layers in training,
@@ -1196,7 +1196,7 @@ def lean_lora_calls(call=None):
         if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
             return stock(self, x)
         y = self.linear(x)
-        if (single and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] <= _LORA_MAX_ROWS and y.dtype == x.dtype
+        if (single and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
                 and self.lora_b.dtype == mx.float32 and self.lora_a.shape[1] <= _LORA_MAX_RANK
                 and _lora_launch_works(x.dtype, self.lora_a.shape[1])):
             return _lora_launch(x, y, self.lora_a, self.lora_b, self.scale)

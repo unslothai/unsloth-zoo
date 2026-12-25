@@ -192,10 +192,10 @@ def test_each_row_is_independent_of_the_batch():
 
 
 @metal
-def test_blocks_drafts_wide_batches_and_the_switch_keep_the_stock_bits(monkeypatch):
+def test_other_shapes_drafts_and_the_switch_keep_the_stock_bits(monkeypatch):
     layer, seen = _layer(rank = 8), _launches(monkeypatch)
     one, block = (mx.random.normal((2, n, 64)).astype(mx.bfloat16) for n in (1, 6))
-    wide = mx.random.normal((utils._LORA_MAX_ROWS + 1, 1, 64)).astype(mx.bfloat16)
+    wide, lone = (mx.random.normal((rows, 1, 64)).astype(mx.bfloat16) for rows in (65, 1))
     utils._lora_launch_works(mx.bfloat16, 8)
     seen.clear()
 
@@ -204,7 +204,7 @@ def test_blocks_drafts_wide_batches_and_the_switch_keep_the_stock_bits(monkeypat
         with utils.lean_lora_calls(call):
             return mx.array_equal(layer(x), expected).item() and not seen
 
-    assert same(block) and same(wide) and same(one, ("batch", "speculative")) and same(one, "speculative")
+    assert same(block) and same(wide) and same(lone) and same(one, ("batch", "speculative")) and same(one, "speculative")
     monkeypatch.setenv("UNSLOTH_MLX_LORA_KERNEL", "0")
     assert same(one)
     monkeypatch.delenv("UNSLOTH_MLX_LORA_KERNEL")
