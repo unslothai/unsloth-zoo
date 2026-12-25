@@ -77,7 +77,12 @@ def resolve(specs: list, platform: str, no_deps: bool = False) -> set:
         command = ["uv", "pip", "compile", str(source), "--quiet", "--no-config", "--no-build"]
         command += ["--python-platform", platform, "--python-version", PYTHON]
         command += ["--no-header", "--no-annotate", *(["--no-deps"] if no_deps else [])]
-        env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.0"}
+        env = {
+            **os.environ,
+            "MACOSX_DEPLOYMENT_TARGET": "15.0",
+            # Any Python can resolve for another one; the workflow's egress block refuses the download.
+            "UV_PYTHON_DOWNLOADS": "never",
+        }
         for attempt in range(3):
             done = subprocess.run(command, capture_output = True, text = True, env = env, cwd = tmp)
             if done.returncode == 0:
