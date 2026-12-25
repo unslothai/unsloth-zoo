@@ -7247,6 +7247,7 @@ def merge_and_overwrite_lora(
         _exports_in_place = os.path.realpath(save_directory) == os.path.realpath(model_name)
         if (safe_tensor_index_files or _exports_in_place) and os.path.exists(_local_index_path):
             _validated_index_bytes = _reject_unsafe_shard_index(_local_index_path)
+    _index_copied = False
     # ONLY download/copy the original index if we are NOT dequantizing a quantized model
     if not _is_quant_dequant and not needs_splitting:
         if is_local_path:
@@ -7280,6 +7281,7 @@ def merge_and_overwrite_lora(
             # Download from HF
             if safe_tensor_index_files and _hub_index_path is not None:
                 _copy_file_from_source(_hub_index_path, save_directory, "model.safetensors.index.json")
+                _index_copied = True
             elif safe_tensor_index_files:
                 snapshot_download(
                     repo_id = model_name,
@@ -7355,7 +7357,8 @@ def merge_and_overwrite_lora(
             snapshot_download(
                 repo_id = model_name,
                 local_dir = save_directory,
-                allow_patterns = safe_tensor_index_files + [f for f in safetensors_list if f not in _stale_shards],
+                allow_patterns = ([] if _index_copied else safe_tensor_index_files)
+                    + [f for f in safetensors_list if f not in _stale_shards],
                 local_dir_use_symlinks = False,
                 cache_dir = _hf_cache_dir,
                 token = token,

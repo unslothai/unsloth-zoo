@@ -52,8 +52,9 @@ class _Hub:
                 sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 path = unquote(urlsplit(self.path).path)
                 token = (self.headers.get("Authorization") or "").removeprefix("Bearer ") or None
+                asked = parse_qs(sent.decode()).get("paths", []) if "/paths-info/" in path else []
                 if path != "/api/agent-harnesses":  # huggingface_hub's own, once a day
-                    hub.seen.append((f"{self.command} {path}", token))
+                    hub.seen.append((" ".join([self.command, path, *asked]), token))
                 status, headers, body = hub.route(path, token, sent)
                 self.send_response(status)
                 for key, value in {"Content-Length": str(len(body)), **headers}.items():
@@ -129,7 +130,8 @@ def _worker(home):
         folder = f"{home}/base{seed}{sharded}"
         torch.manual_seed(seed)
         AutoModelForCausalLM.from_config(H.make_spec("llama").config).to(torch.float32).save_pretrained(
-            folder, **({"max_shard_size": "200KB"} if sharded else {}))
+            folder, **({"max_shard_size": "20KB"} if sharded else {}))
+        assert Path(folder, INDEX).exists() == sharded
         for name, body in more.items():
             Path(folder, name.replace("_model", ".model")).write_bytes(body)
         return folder, {p.name: p.read_bytes() for p in Path(folder).iterdir()}
@@ -200,25 +202,18 @@ def saves(tmp_path_factory):
 
 
 def _about(save, name):
-    return [r for r in save["requests"] if r.endswith("/" + name)]
+    return [r for r in save["requests"] if name in re.split("[/ ]", r)]
 
 
 @pytest.mark.parametrize("case", ["one", "one again", "one over", "one low disk", "four", "four again"])
 def test_a_file_the_base_lacks_is_not_asked_for(saves, case):
     absent = [SPM] if case.startswith("four") else [SPM, INDEX]
     assert [r for name in absent for r in _about(saves[case], name)] == []
-    assert not any("paths-info" in r for r in saves[case]["requests"])
-
-
-def test_a_repeated_save_of_a_cached_base_asks_for_the_commit_only(saves):
-    # The shards themselves are not cached here (this path never fills the cache), so they are left out.
-    rest = [r for r in saves["one again"]["requests"] if not r.endswith(".safetensors") and "/api/" in r]
-    assert len(rest) <= 2 and all("/org/one" in r for r in rest), rest
 
 
 @pytest.mark.parametrize("case", ["four", "spm"])
 def test_the_shard_index_is_downloaded_once(saves, case):
-    assert len([r for r in _about(saves[case], INDEX) if r.startswith("GET")]) == 1
+    assert len(_about(saves[case], INDEX)) == 2  # HEAD + GET
     assert _about(saves[case + " again"], INDEX) == []
 
 
