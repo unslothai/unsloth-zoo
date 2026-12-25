@@ -170,3 +170,14 @@ def test_autocast_around_the_forward_decides_the_dtype(monkeypatch):
     model.model.forward = forward
     _generate(model)
     assert seen == [torch.bfloat16]
+
+
+def test_weights_are_checked_and_packed_once(monkeypatch, float32_cpu):
+    model = _model("gguf").train()
+    layer = model.model.layers[0].mlp.up_proj
+    layer.scale, layer.low = layer.scale * 1e-7, layer.low * 1e-7  # this one stays in float32
+    checks, original = [], dd._fits_fp16
+    monkeypatch.setattr(dd, "_fits_fp16", lambda weight: checks.append(1) or original(weight))
+    for _ in range(3):
+        _generate(model)
+    assert len(checks) == len(_layers(model)) and dd._KEPT[layer][2] is None
