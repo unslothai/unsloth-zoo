@@ -86,6 +86,25 @@ def _embed(model, rows, **media):
     return out.inputs_embeds
 
 
+def test_a_compiled_step_does_not_capture_the_positions_a_model_kept():
+    import mlx.nn as nn
+    from unsloth_zoo.mlx.utils import without_kept_positions
+
+    model, x, traces = nn.Linear(4, 4), mx.ones((1, 4)), []
+    model._position_ids = model._rope_deltas = None
+
+    def step(x):
+        traces.append(1)
+        model._position_ids = x  # as some models' forwards leave them
+        return model(x)
+    compiled = without_kept_positions(model, mx.compile(
+        without_kept_positions(model, step), inputs=[model.state], outputs=[model.state]))
+    for kept in (None, mx.zeros((3, 9)), None):  # a generation between steps leaves both
+        model._position_ids = model._rope_deltas = kept
+        assert mx.allclose(compiled(x), model(x)) and model._position_ids is None
+    assert len(traces) == 1
+
+
 @pytest.mark.parametrize("build", [_qwen35, _qwen25], ids=["qwen3_5", "qwen2_5_vl"])
 @pytest.mark.parametrize("training", [True, False], ids=["train", "eval"])
 def test_mixed_batch_rows_embed_as_they_do_alone(build, training):

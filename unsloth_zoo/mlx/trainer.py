@@ -583,6 +583,7 @@ from .utils import (
     _compile_state_snapshot,
     _restore_compile_state,
     recompute_in_backward,
+    without_kept_positions,
     iterate_vlm_training_batches,
     normalize_mlx_chat_template,
     normalize_vlm_processor_chat_template,
@@ -7061,11 +7062,11 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = _recomputing(mx.compile(
-                        _local_grad_step,
+                    _compiled_local_grad_step = without_kept_positions(model, _recomputing(mx.compile(
+                        without_kept_positions(model, _local_grad_step),
                         inputs=_compile_state,
                         outputs=_compile_state,
-                    ), _compile_state)
+                    ), _compile_state))
                 except BaseException as e:
                     # Ordinary failures fall back to eager, but an interrupt
                     # must abort through the consensus instead of silently
@@ -7125,7 +7126,8 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state)
+                    step_fn = without_kept_positions(model, _recomputing(
+                        mx.compile(without_kept_positions(model, step_fn), inputs=state, outputs=state), state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
