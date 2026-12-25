@@ -83,7 +83,7 @@ def _decode(module, kind, dtype):
 # 4-bit layer (or the LM head) -> (weight key, library, pack): its 16-bit weight in the matmul library's own layout, kept
 # between rollouts as the base is frozen. A pack of None: fp16 cannot hold this weight. Weak: a deepcopy carries none.
 _KEPT = weakref.WeakKeyDictionary()
-_KEPT_RAM_SHARE = 0.25
+_KEPT_RAM_SHARE = 0.35  # the unpacked float32 weights of a rollout may take half (_RAM_SHARE), so less is taken at the peak
 _FBGEMM_MAX_ROWS = 256  # longer prefills are faster through the layer's own forward
 _FP16_ROW_ERROR = 2 ** -10  # rounding to fp16 is at most 2^-11 of a value; more means values too small for it
 

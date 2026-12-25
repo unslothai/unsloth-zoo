@@ -2,7 +2,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 """CPU rollouts of 4-bit and packed GGUF models: the 16-bit weights stay packed between train-mode generates (bf16
-through oneDNN, else fp16 through FBGEMM with float32 maths) when they take at most a quarter of the free RAM."""
+through oneDNN, else fp16 through FBGEMM with float32 maths) when they take at most 35% of the free RAM."""
 
 import copy
 
