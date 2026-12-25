@@ -4066,14 +4066,14 @@ def test_a_qwen4_sparse_tree_preps_its_indexer_rows_in_one_kernel(qwen4, monkeyp
                 assert _bits(logits, stock) and list(inference._QSA_INDEX_PREP_VERDICTS.values()) == [False]
 
 
-def _glimmer_round_model(monkeypatch, dtype = mx.float32, vocab_size = 128):
+def _glimmer_round_model(monkeypatch, dtype = mx.float32, vocab_size = 128, heads = (2, 1, 64)):
     from mlx_vlm.models.muse_glimmer.config import TextConfig
     from mlx_vlm.models.muse_glimmer.language import LanguageModel
 
     monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising = False)
     mx.random.seed(0)
-    model = LanguageModel(TextConfig(hidden_size = 128, intermediate_size = 256, head_dim = 64, vocab_size = vocab_size,
-                                     num_hidden_layers = 2, num_attention_heads = 2, num_key_value_heads = 1,
+    model = LanguageModel(TextConfig(hidden_size = 128, intermediate_size = 256, head_dim = heads[2], vocab_size = vocab_size,
+                                     num_hidden_layers = 2, num_attention_heads = heads[0], num_key_value_heads = heads[1],
                                      sliding_window = 16))
     model.eval()
     model.set_dtype(dtype)
@@ -4207,6 +4207,110 @@ def test_glimmer_round_commit_retains_each_rows_verified_kv(format, lengths, tic
             row = layer.extract(i)
             assert row.offset == offset
             assert _bits(getattr(row, name)[..., -row.size():, :], wanted)
+
+
+@pytest.mark.parametrize("dtype, lengths, pieces, route", [
+    (mx.bfloat16, (23, 9), [8], "split"), (mx.float16, (9, 23, 14), [3], "split"),
+    (mx.bfloat16, (9, 23), [5], "off"), (mx.bfloat16, (9, 23), [8], "slower"), (mx.float32, (23, 9), [8], "fp32"), (mx.bfloat16, (23,), [8], "stock"),
+    (mx.bfloat16, (23, 9), [13], "split"), (mx.float16, (9, 23, 14), [8, 3], "split"), (mx.bfloat16, (23, 9), [8, 5], "off"),
+])
+def test_glimmer_round_attends_each_requests_own_keys(dtype, lengths, pieces, route, monkeypatch):
+    from mlx_vlm.models import cache
+    from mlx_vlm.models.muse_glimmer import language
+    from unsloth_zoo.mlx import inference, speculative as S
+
+    if not hasattr(cache, "RaggedBatchKVCache") or not hasattr(language, "_verify_attention"):
+        pytest.skip("Needs mlx-vlm's ragged full cache and grouped verify attention")
+    monkeypatch.setenv("UNSLOTH_MLX_SPLIT_VERIFY_ATTENTION", str(int(route != "off")))
+    monkeypatch.setattr(inference.attention, "split_batch_pays", lambda *args: route != "slower")
+    if route == "split" and not inference.attention.split_tree_attention_ready(max(pieces)):
+        pytest.skip("Needs the split kernel")
+    lm, rows, width, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), len(lengths), sum(pieces), []
+    engine, histories = S.SpeculativeEngine(lm, _rounds_only()), []
+    for uid, length in enumerate(lengths):
+        engine.add(row := _glimmer_round_row(lm, uid, length))
+        histories.append(list(row.prompt))
+    kernel, sdpa = inference.attention.split_verify_attention, mx.fast.scaled_dot_product_attention
+    monkeypatch.setattr(inference.attention, "split_verify_attention", lambda q, *args, mask, **kwargs: seen.append(mask.shape[:2]) or kernel(q, *args, mask = mask, **kwargs))
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", lambda q, *args, **kwargs: seen.append(q.shape[1:3]) or sdpa(q, *args, **kwargs))
+    shape = {"split": lambda piece: (rows, piece), "stock": lambda piece: (32, piece)}.get(route, lambda piece: (4, 8 * piece))   # regrouped heads
+    for keeps in ((1, 3, 2)[:rows], None):   # uneven commits leave each request its own write position
+        block = mx.random.randint(1, 100, (rows, width), key = mx.random.key(width))
+        with inference.fused_centered_decoder(lm):
+            logits, _, txn = engine._verify(block)
+        assert seen == [shape(piece) for piece in pieces for _ in lm.layers]
+        for tokens, ids, got in zip(histories, block.tolist(), logits):
+            assert mx.allclose(got, lm(mx.array([tokens + ids])).logits[0, -width:], atol = 2e-5 if dtype == mx.float32 else 0.02).item()
+        if keeps:
+            txn.commit(keeps)
+            histories = [tokens + ids[:keep] for tokens, ids, keep in zip(histories, block.tolist(), keeps)]
+        seen.clear()
+
+
+# 260 keys are past the split kernel's cutoff for more than 8 rows, 23 below it.
+@pytest.mark.parametrize("dtype, prompt, width, passes, split", [
+    (mx.bfloat16, 260, 16, [16], [16]), (mx.float16, 260, 11, [11], [11]), (mx.bfloat16, 23, 16, [16], []),
+    (mx.bfloat16, 260, 18, [8, 8, 2], []), (mx.float32, 260, 11, [8, 3], []),
+])
+def test_glimmer_round_of_one_request_reads_a_wide_block_in_one_pass(dtype, prompt, width, passes, split, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import inference, speculative as S
+
+    if not inference.attention.split_tree_attention_ready(16):
+        pytest.skip("Needs the split kernel at 16 rows")
+    lm, seen = _glimmer_round_model(monkeypatch, dtype, heads = (32, 2, 128)), []
+    engine = S.SpeculativeEngine(lm, _rounds_only())
+    engine.add(row := _glimmer_round_row(lm, 0, prompt))   # past the 16-row window
+    history, call, launched, kernel = list(row.prompt), type(lm).__call__, [], inference.attention.split_verify_attention
+    monkeypatch.setattr(inference.attention, "split_verify_attention", lambda q, *args, **kwargs: launched.append(q.shape[2]) or kernel(q, *args, **kwargs))
+    # What loading a model installs.
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", inference.attention.fused_sdpa_over(mx.fast.scaled_dot_product_attention))
+    monkeypatch.setattr(type(lm), "__call__", lambda self, ids, *args, **kwargs: seen.append(ids.shape[1]) or call(self, ids, *args, **kwargs))
+    for keep in (3, width):
+        block = mx.random.randint(1, 100, (1, width), key = mx.random.key(keep))
+        with inference.fused_centered_decoder(lm):
+            logits, _, txn = engine._verify(block)
+        assert seen == passes and launched == split
+        history += block[0].tolist()
+        want = lm(mx.array([history])).logits[0, -width:]
+        assert mx.allclose(logits[0], want, atol = 2e-5 if dtype == mx.float32 else 0.02).item()
+        txn.commit([keep])
+        history = history[: len(history) - width + keep]
+        seen.clear()
+        launched.clear()
+
+
+@pytest.mark.parametrize("change", ["lose", "gain"])
+def test_glimmer_round_splits_wrapped_caches_after_a_request_leaves_or_joins(change, monkeypatch):
+    from mlx_vlm.models import cache
+    from unsloth_zoo.mlx import inference, speculative as S
+
+    if not hasattr(cache, "RaggedBatchKVCache") or not inference.attention.split_tree_attention_ready():
+        pytest.skip("Needs mlx-vlm's ragged full cache and the split kernel")
+    monkeypatch.setattr(inference.attention, "split_batch_pays", lambda *args: True)
+    lm, seen = _glimmer_round_model(monkeypatch, mx.bfloat16, heads = (32, 2, 128)), []
+    engine, rows = S.SpeculativeEngine(lm, _rounds_only()), [_glimmer_round_row(lm, uid, length) for uid, length in enumerate((23, 9, 18, 12))]
+    for row in rows[:3]:
+        engine.add(row)
+    steps = mx.random.randint(1, 100, (3, 10), key = mx.random.key(0))
+    for step in range(10):
+        mx.eval(lm(steps[:, step : step + 1], cache = engine.cache).logits)
+    histories = [row.prompt + ids for row, ids in zip(rows, steps.tolist())]
+    assert [entry.rotated for entry in engine.cache if isinstance(entry, cache.BatchRotatingKVCache)] == [True]
+    if change == "lose":
+        engine.remove(0)
+        del histories[0]
+    else:
+        engine.add(rows[3])
+        histories.append(rows[3].prompt)
+    kernel = inference.attention.split_verify_attention
+    monkeypatch.setattr(inference.attention, "split_verify_attention", lambda q, *args, mask, **kwargs: seen.append(mask.shape[:2]) or kernel(q, *args, mask = mask, **kwargs))
+    block = mx.random.randint(1, 100, (len(histories), 8), key = mx.random.key(1))
+    with inference.fused_centered_decoder(lm):
+        logits = engine._verify(block)[0]
+    assert seen == [(len(histories), 8)] * 2
+    for tokens, ids, got in zip(histories, block.tolist(), logits):
+        assert mx.allclose(got, lm(mx.array([tokens + ids])).logits[0, -8:], atol = 0.02).item()
 
 
 @pytest.mark.parametrize("stop_uid", [0, 1])
