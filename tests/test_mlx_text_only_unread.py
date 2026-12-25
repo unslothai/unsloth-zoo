@@ -102,9 +102,9 @@ def test_a_compiled_training_step_does_not_read_them(checkpoint):
         mx.eval(utils.live_state(model))
     mx.clear_cache()
     assert not mx.array_equal(model.language_model.weight, before).item()  # the step still updates the model
-    assert mx.get_active_memory() - held < 512 * 512 * 4
+    assert mx.get_active_memory() - held < 1.5 * 512 * 512 * 4  # `before` is one array, the unread weights are two
     mx.eval(model.state)  # what the trainer did before
-    assert mx.get_active_memory() - held >= 2 * 512 * 512 * 4
+    assert mx.get_active_memory() - held >= 3 * 512 * 512 * 4
 
 
 def test_every_step_the_trainer_compiles_or_evaluates_uses_the_live_state():
