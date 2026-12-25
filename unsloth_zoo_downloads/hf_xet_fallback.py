@@ -61,6 +61,7 @@ import signal
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -1886,51 +1887,95 @@ def _child_download(*, kind: str, params: dict, token: Optional[str], repo_type:
     )
 
 
+_ASKING = threading.local()
+
+
+def _the_hub_is_not_silent() -> None:
+    """Marks this thread's question as answered in part, or refused with a wait: asking beside it only adds load."""
+    not_silent = getattr(_ASKING, "not_silent", None)
+    if not_silent is not None:
+        not_silent.set()
+
+
 def _ask_again_while_silent(ask: Callable[[], Any]) -> Any:
-    """ask(), and once more beside it after each pause in which the Hub stayed silent. The first outcome counts, so a
-    slow answer is never cut."""
+    """ask(), and once more beside it after each pause in which the Hub stayed silent. The first answer counts, so a
+    slow one is never cut; a transient error only counts once no other request is still waiting."""
     outcomes: Any = queue.SimpleQueue()
+    not_silent = threading.Event()
 
     def _run() -> None:
+        _ASKING.not_silent = not_silent
         try:
-            outcomes.put((ask(), None))
+            value = ask()
+            # The hub returns the error of a file request as the last item
+            last = value[-1] if isinstance(value, tuple) and value else None
+            outcomes.put((value, last if isinstance(last, Exception) else None, False))
         except BaseException as e:  # noqa: BLE001 - raised again below
-            outcomes.put((None, e))
+            outcomes.put((None, e, True))
 
+    waiting = 0
     for pause in (*_ASK_AGAIN_PAUSES, None):
-        threading.Thread(target = _run, name = "unsloth-hf-ask", daemon = True).start()
-        try:
-            value, error = outcomes.get(timeout = pause)
-        except queue.Empty:
-            continue
-        if error is not None:
-            raise error
-        return value
+        if not not_silent.is_set():
+            threading.Thread(target = _run, name = "unsloth-hf-ask", daemon = True).start()
+            waiting += 1
+        deadline = None if pause is None else time.monotonic() + pause
+        while True:
+            try:
+                value, error, raised = outcomes.get(
+                    timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                )
+            except queue.Empty:
+                break
+            waiting -= 1
+            if error is not None and waiting and _is_retryable_download_error(error, on_xet = False):
+                continue
+            if raised:
+                raise error
+            return value
 
 
 def _ask_the_hub_again_while_silent() -> None:
     """In the child: one hung connection must not cost the download. The hub lists a repo without any timeout, and after
-    a first silent request for a file (10 s) it waits 60 s on the next one."""
+    a first silent request for a file (10 s) it waits 60 s on the next one. A name this hub lacks stays unpatched."""
     try:
         from huggingface_hub import HfApi, file_download
+        from huggingface_hub.utils import _http
     except Exception:
         return
-    repo_info, list_repo_tree = HfApi.repo_info, HfApi.list_repo_tree
-    HfApi.repo_info = lambda *args, **kwargs: _ask_again_while_silent(lambda: repo_info(*args, **kwargs))
-    HfApi.list_repo_tree = lambda *args, **kwargs: _ask_again_while_silent(
-        lambda: list(list_repo_tree(*args, **kwargs))
-    )
+    repo_info = getattr(HfApi, "repo_info", None)
+    list_repo_tree = getattr(HfApi, "list_repo_tree", None)
     metadata = getattr(file_download, "_get_metadata_or_catch_error", None)
-    if metadata is None:
-        return
+    hub_time = getattr(_http, "time", None)
 
-    def _get_metadata_or_catch_error(*args, **kwargs):
-        # Only hub >= 1 passes this, for its second and patient request; the first one ends by itself after 10 s.
-        if not kwargs.get("retry_on_errors"):
-            return metadata(*args, **kwargs)
-        return _ask_again_while_silent(lambda: metadata(*args, **kwargs))
+    if hasattr(hub_time, "sleep"):
+        # The hub sleeps here between its own retries, after a 429 for as long as the Hub asked for
+        def _sleep(seconds):
+            _the_hub_is_not_silent()
+            hub_time.sleep(seconds)
 
-    file_download._get_metadata_or_catch_error = _get_metadata_or_catch_error
+        _http.time = types.SimpleNamespace(**{**vars(hub_time), "sleep": _sleep})
+
+    if repo_info is not None:
+        HfApi.repo_info = lambda *args, **kwargs: _ask_again_while_silent(lambda: repo_info(*args, **kwargs))
+
+    if list_repo_tree is not None:
+        def _list(*args, **kwargs):
+            entries = []
+            for entry in list_repo_tree(*args, **kwargs):
+                _the_hub_is_not_silent()
+                entries.append(entry)
+            return entries
+
+        HfApi.list_repo_tree = lambda *args, **kwargs: _ask_again_while_silent(lambda: _list(*args, **kwargs))
+
+    if metadata is not None:
+        def _get_metadata_or_catch_error(*args, **kwargs):
+            # Only hub >= 1 passes this, for its second and patient request; the first one ends by itself after 10 s.
+            if not kwargs.get("retry_on_errors"):
+                return metadata(*args, **kwargs)
+            return _ask_again_while_silent(lambda: metadata(*args, **kwargs))
+
+        file_download._get_metadata_or_catch_error = _get_metadata_or_catch_error
 
 
 def _download_child_entry(
@@ -3210,8 +3255,8 @@ def _download_with_xet_fallback(
             _flush_pending_failure()
             disable_xet = True
             continue
-        # No byte at all within connect_timeout: a new process often gets one at once. A download that began on Xet has
-        # had its second process by now, and a transfer that froze later has waited out the patient HTTP threshold.
+        # Silent with no file in transfer: a new process often gets an answer at once, and finished files stay. A download
+        # that began on Xet has had its second process by now; a frozen transfer waited out the patient HTTP threshold.
         if (
             not xet_used
             and http_used < http_budget
