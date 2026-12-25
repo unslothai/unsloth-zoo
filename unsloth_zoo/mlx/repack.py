@@ -1215,14 +1215,13 @@ struct UnslothQuantizedBlockLoaderStaged {
         biases(scales + 32) {}
 
   void fetch(const int k) thread {
+    // One address a thread: at 3, 5 and 6 bits an address a word costs a division a word.
+    constexpr int words = group_size * bits / 32;
+    const int at = k + bj * pack_factor, g = at / group_size, first = at % group_size * bits / 32;
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < n_words; i++) {
-      constexpr int words = group_size * bits / 32;
-      const int word = (k + bj * pack_factor) * bits / 32 + i;
-      const auto group = (const device uint32_t*)(src + word / words * (32 * group_size * bits / 8 + 64 * int(sizeof(T))));
-      raw[i] = group[word % words];
+      raw[i] = ((const device uint32_t*)(src + (g + i / words) * (32 * group_size * bits / 8 + 64 * int(sizeof(T)))))[first + i % words];
     }
-    const int g = (k + bj * pack_factor) / group_size;
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < n_groups; i++) {
       scale[i] = scales[(g + i) * (32 * group_size * bits / 8 + 64 * int(sizeof(T))) / int(sizeof(T))];
