@@ -222,11 +222,11 @@ def test_gpt_oss_patched_model_forward_has_flex_attention_guard():
     )
 
 
-# 5.x KV pre-alloc exceeds the mask: both eager forwards must call _align_kv_to_mask (PR 691).
+# 5.x KV pre-alloc exceeds the mask: every eager forward must call _align_kv_to_mask (PR 691).
 
 
 def test_gpt_oss_eager_attention_aligns_kv_to_mask():
-    """Both eager forwards must call the KV alignment helper; checked per function, not by global callsite count, so a shared closure still passes."""
+    """Every eager forward must call the KV alignment helper; checked per function, not by global callsite count, so a shared closure still passes."""
     import ast
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss as _M
@@ -240,18 +240,25 @@ def test_gpt_oss_eager_attention_aligns_kv_to_mask():
     )
 
     tree = ast.parse(src)
+    # Found by name ending, so adding or removing a variant needs no change here.
     forwards = {
         node.name: ast.unparse(node)
         for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef)
-        and node.name in ("eager_attention_forward", "inplace_eager_attention_forward")
+        if isinstance(node, ast.FunctionDef) and node.name.endswith("eager_attention_forward")
     }
-    expected = {"eager_attention_forward", "inplace_eager_attention_forward"}
-    missing_defs = expected - set(forwards)
-    assert not missing_defs, (
-        f"patch_GptOssAttention must define {sorted(expected)}; "
-        f"missing: {sorted(missing_defs)}."
-    )
+    aliases = {
+        target.id: node.value.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    used = {
+        node.id for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id.endswith("eager_attention_forward")
+    }
+    unchecked = {name for name in used if aliases.get(name, name) not in forwards}
+    assert used and not unchecked, f"eager forwards this test cannot find: {sorted(unchecked) or 'all'}"
 
     missing_calls = [
         name for name, body in forwards.items()
