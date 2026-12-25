@@ -11335,19 +11335,28 @@ class MLXDecisionTrainer:
                 mx.set_cache_limit(prior)
             MLXTrainer._restore_memory_limits(limits)
 
+    def _step_layout(self):
+        size, accumulation = self.args.per_device_train_batch_size, max(1, self.args.gradient_accumulation_steps)
+        # A Clef or d1 runs one record at a time, so micro-batches save no memory and only skew how much a question weighs.
+        return (size * accumulation, 1) if hasattr(self.model, "decision_step") else (size, accumulation)
+
     def _epoch_batches(self, epoch):
         args, lengths = self.args, [len(item["input_ids"]) for item in self.train_dataset]
         rng = random.Random(args.seed + epoch)
-        if max(1, args.gradient_accumulation_steps) > 1:
-            return self._batches(None, args.per_device_train_batch_size, _length_grouped_batches(lengths, args.per_device_train_batch_size, rng))
+        batch_size, accumulation = self._step_layout()
+        if accumulation > 1:
+            return self._batches(None, batch_size, _length_grouped_batches(lengths, batch_size, rng))
         # With one micro-batch per step, length grouping would make each step one question type.
         order = list(range(len(lengths)))
         rng.shuffle(order)
-        return self._batches(order, args.per_device_train_batch_size)
+        if args.gradient_accumulation_steps > 1:
+            # The longest first, as when grouping by length, so an out-of-memory shows early.
+            order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
+        return self._batches(order, batch_size)
 
     def _train(self, resume = None):
         args, model, items = self.args, self.model, self.train_dataset
-        batch_size, accumulation = args.per_device_train_batch_size, max(1, args.gradient_accumulation_steps)
+        _, accumulation = self._step_layout()
         steps_per_epoch = math.ceil(len(self._epoch_batches(0)) / accumulation)
         max_steps = args.max_steps if args.max_steps > 0 else math.ceil(args.num_train_epochs * steps_per_epoch)
         multiplier = self._schedule_multiplier(max_steps)
@@ -11373,7 +11382,7 @@ class MLXDecisionTrainer:
         # As transformers does, each run counts from zero, so a trainer can train again.
         state, self.control = _MLXTrainerState(), _MLXTrainerControl()
         self.state = state
-        state.max_steps, state.logging_steps, state.train_batch_size = max_steps, logging_steps, batch_size
+        state.max_steps, state.logging_steps, state.train_batch_size = max_steps, logging_steps, args.per_device_train_batch_size
         # The intervals a DefaultFlowCallback steps by; one this run does not use never comes round.
         state.eval_steps, state.save_steps = eval_steps or max_steps + 1, save_steps or max_steps + 1
         state.num_train_epochs, state.epoch = math.ceil(max_steps / steps_per_epoch), 0.0
