@@ -595,18 +595,30 @@ def test_a_refused_merge_leaves_no_repo_on_the_hub(hub, monkeypatch):
     assert hub == [[]]
 
 
-def test_a_merged_save_frees_the_rollout_packs(monkeypatch, tmp_path):
+@pytest.mark.parametrize("export", ["save", "push", "push of a model with its own save", "gguf"])
+def test_every_merged_export_frees_the_rollout_packs_first(monkeypatch, tmp_path, export):
     """They stay after train(), so that a second train() need not pack again, but not beside an export."""
     from unsloth_zoo.cpu import dense_decode, fp16_decode, loader, onednn_decode
     model = _lora_llama(torch.bfloat16)
-    layer = model.get_base_model().model.layers[0].mlp.down_proj.get_base_layer()
-    for packs in (dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS):
+    base = model.get_base_model()
+    layer = base.model.layers[0].mlp.down_proj.get_base_layer()
+    kinds = dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS
+    for packs in kinds:
         packs[layer] = (None, None, object())
     loader.save_pretrained_merged(model, str(tmp_path / "lora"), save_method = "lora")
-    assert layer in dense_decode._KEPT
-    held = []
-    original = loader._stream_merged_save
-    monkeypatch.setattr(loader, "_stream_merged_save", lambda *a, **k: held.append(
-        [layer in p for p in (dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS)]) or original(*a, **k))
-    loader.save_pretrained_merged(model, str(tmp_path / "merged"))
-    assert held == [[False] * 3]
+    assert all(layer in packs for packs in kinds)
+
+    class Stop(Exception):
+        pass
+
+    def merge(*args, **kwargs):
+        raise Stop(*[layer in packs for packs in kinds])
+    monkeypatch.setattr(loader, "_stream_merged_save", merge)
+    monkeypatch.setattr(loader, "_merged_copy", merge)
+    if export == "push of a model with its own save":
+        base.save_pretrained = lambda *args, **kwargs: None
+    run = {"save": lambda: loader.save_pretrained_merged(model, str(tmp_path / "x")),
+           "gguf": lambda: loader.save_pretrained_gguf(model, str(tmp_path / "x"), quantization_method = "q4_k_m")}
+    with pytest.raises(Stop) as stop:
+        run.get(export, lambda: loader.push_to_hub_merged(model, "user/repo"))()
+    assert stop.value.args == (False, False, False)

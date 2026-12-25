@@ -4993,6 +4993,8 @@ def _pushes_merged(model, save_method):
     on the Hub, and its save_pretrained moves them into the upload folder: no merged copy of the model in RAM."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     if save_method == "lora" or not isinstance(base, torch.nn.Module) or "save_pretrained" in vars(base):
+        if save_method != "lora":
+            _release_rollout_packs(model)
         yield _merged_copy(model, save_method)[0]
         return
     with tempfile.TemporaryDirectory() as merged:
