@@ -5217,6 +5217,43 @@ def test_fast_verify_joins_a_glimmers_projections_on_the_lane_kernel(rows, monke
     assert type(mlp) is native and not any(name.startswith("_unsloth_lane") for _, module in model.named_modules() for name in vars(module))
 
 
+@pytest.mark.parametrize("group_size,bits,product_bits,width", [
+    (64, 4, 5, 320), (64, 5, 4, 320), (64, 2, 4, 320), (32, 3, 8, 1024), (32, 6, 4, 320), (32, 2, 4, 320), (128, 4, 4, 1024),
+])
+def test_fast_verify_hands_a_glimmer_layer_its_lane_tables(group_size, bits, product_bits, width, monkeypatch):
+    from unsloth_zoo.mlx import matmul, nax
+    if not matmul.lane_qmm_available() or nax.nax_available():
+        pytest.skip("needs an Apple GPU whose lanes read tables")
+    _, model = _glimmer(hidden_size = width)
+    nn.quantize(model, group_size, bits, class_predicate = lambda path, module: isinstance(module, nn.Linear) and (
+        {"group_size": group_size, "bits": product_bits} if path.endswith(("o_proj", "down_proj")) else True))
+    model.eval()
+    layer, reads, call = model.model.layers[1], [], matmul._lane_simd_dense
+
+    def read(x, weights, *, operands = None, **kwargs):
+        if operands is not None:
+            reads.append((len(weights), kwargs["bits"]))
+        return call(x, weights, operands = operands, **kwargs)
+
+    monkeypatch.setattr(matmul, "_lane_simd_dense", read)
+    products, pair = [(1, product_bits)] * 2, [(2, bits)] * (decode._dense_simd_half(group_size, bits) is not None)
+    for rows in (4, 5, 8, 9):
+        x = mx.random.normal((1, rows, width), key = mx.random.key(rows)).astype(mx.bfloat16)
+        with decode.inference_scopes(model, ("speculative",)):
+            mx.eval(layer(x))
+        with decode.inference_scopes(model, ("speculative",), fast_verify = True):
+            with monkeypatch.context() as patch:
+                patch.setattr(decode, "_dense_simd_tables_available", lambda _: False)
+                for _ in range(2):   # the first settles each projection's check of this shape
+                    expected = layer(x)
+                    mx.eval(expected)
+            assert not reads
+            _equal(layer(x), expected)
+            assert reads == ([products[0], *pair, products[1]] if rows in (5, 8) else [])
+            assert getattr(decode._VERIFY_STATE, "dense_simd_norm", None) is None
+            reads.clear()
+
+
 @pytest.mark.parametrize("axis", ["queries", "keys"])
 def test_a_batchs_broadcast_mask_stays_with_the_stock_attention(axis, monkeypatch):
     from mlx_vlm.models.cache import KVCache
