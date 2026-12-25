@@ -1286,7 +1286,7 @@ def test_qsa_block_selection_picks_argpartitions_set(kind, threads, monkeypatch)
                                                    ("applegpu_g15s", 1024), ("applegpu_g17p", 1024), ("", 512)])
 def test_qsa_block_selection_fits_the_gpu_family(architecture, threads, monkeypatch):
     from unsloth_zoo.mlx import attention
-    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": architecture})
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"architecture": architecture})
     attention._select_threads.cache_clear()
     try:
         assert attention._select_threads() == threads

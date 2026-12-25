@@ -4440,7 +4440,7 @@ def _build():
     sources = hashlib.sha256()
     for name in files:
         sources.update(Path(__file__).with_name(name + ".py").read_bytes())
-    device = mx.device_info()
+    device = mx.device_info(mx.gpu)
     return nax._probe_build(), device.get("device_name"), device.get("architecture"), sources.hexdigest()
 
 

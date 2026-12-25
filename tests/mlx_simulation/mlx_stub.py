@@ -312,7 +312,7 @@ def reset_peak_memory():
         torch.cuda.reset_peak_memory_stats()
 
 
-def device_info():
+def device_info(device=None):
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         return {

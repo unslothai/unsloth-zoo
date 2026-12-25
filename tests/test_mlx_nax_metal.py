@@ -43,7 +43,7 @@ def test_nax_detection_mirrors_mlx(monkeypatch, architecture, release, expected)
     monkeypatch.setattr(nax.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(nax.mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(nax.platform, "mac_ver", lambda: (release, ("", "", ""), ""))
-    monkeypatch.setattr(nax.mx, "device_info", lambda: {"architecture": architecture})
+    monkeypatch.setattr(nax.mx, "device_info", lambda *_: {"architecture": architecture})
     nax._nax_gpu.cache_clear()
     try:
         assert nax._nax_gpu() is expected
@@ -189,3 +189,21 @@ def test_gpu_generation_reads_the_architecture(monkeypatch):
     for architecture, generation in (("applegpu_g17s", 17), ("applegpu_g18p", 18), ("air64_v27", None), ("", None)):
         monkeypatch.setattr(nax, "_gpu_architecture", lambda: architecture)
         assert nax._gpu_generation() == generation, architecture
+
+
+def test_gpu_property_helpers_describe_the_gpu_under_a_cpu_default():
+    from unsloth_zoo.mlx import attention, inference, nax
+
+    helpers = (nax._gpu_architecture, nax._nax_gpu, inference._gpu_class, inference._gpu_generation, attention._select_threads)
+    device, seen = mx.default_device(), []
+    try:
+        for default in (mx.gpu, mx.cpu):  # first use under each default device
+            for h in helpers[1:]:
+                h.cache_clear()
+            mx.set_default_device(default)
+            seen.append([h() for h in helpers])
+    finally:
+        mx.set_default_device(device)
+        for h in helpers[1:]:
+            h.cache_clear()
+    assert seen[1] == seen[0], seen
