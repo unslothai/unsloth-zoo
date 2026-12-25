@@ -4982,6 +4982,11 @@ class MLXTrainer:
         configured["recommended_working_set_gb"] = float(recommended_gb)
         return configured
 
+    def _tables_on_disk(self, report):
+        if self.distributed_world_size > 1:
+            return contextlib.nullcontext()
+        return tables_on_disk(self.model, report, generates=self.preference_kind == "grpo")
+
     def _limit_buffer_cache(self):
         """Keep no more freed buffers than one step uses. MLX keeps up to its memory limit, which batches of many
         lengths fill within a few steps, and macOS then compresses memory the run or other apps still need."""
@@ -5723,7 +5728,7 @@ class MLXTrainer:
             # Only rank 0 opens W&B / TensorBoard so DDP runs don't double-log.
             if self.is_main_process:
                 self._setup_report_to_callbacks()
-            with tables_on_disk(model, _main_print) if self.distributed_world_size <= 1 else contextlib.nullcontext() as self._batch_rows:
+            with self._tables_on_disk(_main_print) as self._batch_rows:
                 return self._train_inner()
         finally:
             # The correction belongs to this run only.

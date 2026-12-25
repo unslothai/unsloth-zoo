@@ -236,14 +236,15 @@ def _raise_if_changed(files):
 
 
 @contextlib.contextmanager
-def tables_on_disk(model, report=print):
-    """Let a training run read its per-layer embedding tables from the checkpoint when they do not fit."""
+def tables_on_disk(model, report=print, generates=False):
+    """Let a training run read its per-layer embedding tables from the checkpoint when they do not fit. A run that
+    `generates` its batches does so only on request: each token waits for its row, 23% of a GRPO step on an M5 Max."""
     from .offload import ple_sites
 
     setting = os.environ.get("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto").strip().lower()
     forced, folder = setting in ("1", "on"), getattr(model, "_src_path", None)
     sites = []
-    if setting not in ("0", "off") and (forced or _has_metal()) and folder and os.path.isdir(str(folder)):
+    if setting not in ("0", "off") and (forced or _has_metal() and not generates) and folder and os.path.isdir(str(folder)):
         sites = [(path, module) for path, module in (ple_sites(model) if isinstance(model, nn.Module) else ())
                  if type(module).__name__ != "ShardedEmbedding" and not tree_flatten(module.trainable_parameters())
                  and (forced or sum(value.nbytes for _, value in tree_flatten(module.parameters())) >= _MIN_TABLE_BYTES)]

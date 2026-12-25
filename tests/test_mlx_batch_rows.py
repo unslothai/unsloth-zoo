@@ -163,7 +163,6 @@ def test_a_table_that_fits_is_never_read_from_disk(model, auto):
 @pytest.mark.parametrize("name, swap, moves", [
     ("1 x 512 tokens", (0.508, 0.0, 0.205, 0.115, 0.095, 0.0, 0.0), None),
     ("1 x 2048 tokens", (0.0,) * 6, None),
-    ("GRPO, 4 completions of 256 tokens", (0.0,) * 5, None),
     ("2 x 2048 tokens", (0.982, 0.8, 0.622, 0.733, 0.551), 3),
     ("2 x 2048 tokens, second run", (0.597, 0.499, 0.349, 0.441, 0.408), 3),
 ])
@@ -174,6 +173,24 @@ def test_the_choice_on_a_7_gb_mac(model, auto, name, swap, moves):
             auto.swap = amount * GB * scale
             tables.after_step()
             assert bool(tables.on_disk()) is (moves is not None and number >= moves), (name, number)
+
+
+@pytest.mark.parametrize("trainer, moves", [("MLXTrainer", True), ("MLXDPOTrainer", True), ("MLXGRPOTrainer", False)])
+def test_only_a_run_that_generates_its_batches_keeps_the_table_whatever_it_needs(model, auto, monkeypatch, trainer, moves):
+    from unsloth_zoo.mlx import trainer as trainers
+
+    cls = getattr(trainers, trainer)
+    monkeypatch.setattr(cls, "distributed_world_size", 1)
+    run = cls.__new__(cls)
+    run.model, auto.peak = model, 5 * GB
+    with run._tables_on_disk(auto.said.append) as tables:
+        assert (tables is not None) is moves
+        if moves:
+            tables.after_step()
+            assert tables.on_disk()
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "1")
+    with run._tables_on_disk(auto.said.append) as tables:
+        assert tables.on_disk()
 
 
 @pytest.mark.parametrize("peak, swap, steps", [(5 * GB, 0, 1), (3 * GB, GB, 3)])
