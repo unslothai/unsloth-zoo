@@ -107,7 +107,10 @@ def built(monkeypatch):
 @pytest.mark.parametrize("impl", [pytest.param("forward_native_grouped_mm", marks = grouped), "forward_native_moe_loop"])
 @pytest.mark.parametrize("layout", ["rank_major", "grouped_by_expert"])
 @pytest.mark.parametrize("transposed", [False, True])
-def test_a_token_gets_the_output_of_the_whole_stacks(monkeypatch, graph_step, built, impl, layout, transposed):
+@pytest.mark.parametrize("square", [False, True])
+def test_a_token_gets_the_output_of_the_whole_stacks(monkeypatch, graph_step, built, impl, layout, transposed, square):
+    if square:
+        monkeypatch.setitem(globals(), "I", H // 2)     # gate_up maps H to H: only PEFT's flags say which factor is first
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", layout)
     monkeypatch.setattr(Experts, "forward_impl", staticmethod(getattr(mu, impl)))
     model = _peft_model(transposed)
@@ -136,6 +139,22 @@ def test_long_prompts_single_rows_and_other_readers_see_the_whole_stacks(graph_s
             built.clear()
             torch.testing.assert_close(model(*batch), want, rtol = 1e-5, atol = 1e-6)
             assert built == [E] * 2
+
+
+def test_the_wrapper_builds_the_stacks_itself_for_batches_that_need_them_all():
+    from types import SimpleNamespace as N
+    from unsloth_zoo.decode_graph_state import graph_decode_step, graph_generate
+    from unsloth_zoo.packed_experts import quantize_experts_nvfp4
+    rows = torch.randn(E, 32, 32)
+    stacks = dict(packed = quantize_experts_nvfp4(rows), dense = nn.Parameter(rows), nf4 = nn.Parameter(rows))
+    stacks["nf4"].quant_state = N(shape = rows.shape)
+    card, cpu = (N(device = torch.device(d)) for d in ("cuda", "cpu"))
+    ask = lambda kind, n, x = card: mu._generation_lora_pays(N(num_experts = E, down_proj = stacks[kind]), "down_proj", x, (torch.zeros(1, n),), {})
+    lazy = lambda kind, **kw: [n for n in range(3 * E) if ask(kind, n, **kw)]
+    assert lazy("packed") == list(range(2, E // 3 + 1)) and lazy("dense") == lazy("nf4") == list(range(2, E + 1))
+    assert lazy("dense", x = cpu) == list(range(3 * E))
+    with graph_generate(), graph_decode_step():
+        assert lazy("packed") == list(range(2, E)) and lazy("dense") == lazy("nf4") == list(range(2, E + 1))
 
 
 def test_outside_a_cuda_graph_only_small_batches_of_packed_stacks_read_the_routed_rows():
@@ -201,7 +220,7 @@ def test_the_kernels_read_the_stored_factors(monkeypatch, device, rank_major, re
     rows, cols = (second, first.transpose(1, 2)) if reversed_factors else (first.transpose(1, 2), second)   # [E, r, width]
     A = rows.reshape(E * rank, -1).to(device)
     B = (cols.transpose(0, 1) if rank_major else cols).reshape(E * rank, -1).t().contiguous().to(device)
-    args = (base, x if device == "cuda" else _AsCuda(x), e, A, B, E, 0.5, rank_major)
+    args = (base, x if device == "cuda" else _AsCuda(x), e, A, B, E, 0.5, rank_major, not reversed_factors)
     before = dict(RL.ROUTED_LORA_STATS)
     with torch.no_grad():
         out = RL.routed_lora_add(*args)
@@ -213,7 +232,10 @@ def test_the_kernels_read_the_stored_factors(monkeypatch, device, rank_major, re
 
 @pytest.mark.parametrize("layout", ["rank_major", "grouped_by_expert"])
 @pytest.mark.parametrize("transposed", [False, True])
-def test_the_routed_kernels_get_views_of_the_stored_factors(monkeypatch, layout, transposed):
+@pytest.mark.parametrize("square", [False, True])
+def test_the_routed_kernels_get_views_of_the_stored_factors(monkeypatch, layout, transposed, square):
+    if square:
+        monkeypatch.setitem(globals(), "I", H // 2)
     from unsloth_zoo.temporary_patches import moe_routed
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", layout)
     model = _peft_model(transposed)
@@ -262,7 +284,7 @@ def _share_kept(fmt, compiled, bf16_base, device):
         base = want.to(torch.float32) if device == "cpu" else RL.routed_base_fp32(x, offsets, counts, **given)
         if bf16_base:
             base = base.to(dtype)
-        return base, RL.routed_lora_add(base, x, e, A, B, E, scale, True)
+        return base, RL.routed_lora_add(base, x, e, A, B, E, scale, True, True)
 
     if compiled:
         token = torch.compile(token, backend = "aot_eager", fullgraph = True)

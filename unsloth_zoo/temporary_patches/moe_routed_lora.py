@@ -148,22 +148,22 @@ def _strides(weight, expert_rows, num_experts, rank, rank_major):
     return [cols, num_experts * cols, rows] if rank_major else [rank * cols, cols, rows]
 
 
-def routed_lora_add(base, x, experts, weight_A, weight_B, num_experts, scale, rank_major):
-    """base [M, out] + the LoRA of x [M, in], row m on expert experts[m], in x's dtype. None where it cannot run or would guess."""
+def routed_lora_add(base, x, experts, weight_A, weight_B, num_experts, scale, rank_major, a_first):
+    """base [M, out] + the LoRA of x [M, in], row m on expert experts[m], in x's dtype. None where it cannot run.
+    a_first: lora_A is the factor applied first, else lora_B."""
     if not (x.is_cuda and moe_triton_kernels_available(x.device)) or torch.is_grad_enabled() or triton is None:
         return None
     rank = weight_A.shape[0] // num_experts
     width_in, width_out = x.shape[1], base.shape[1]
-    # Which factor is applied first shows in the widths; a square stack does not say.
-    if width_in == width_out or not 0 < rank <= MAX_RANK or not isinstance(scale, (int, float)) \
-            or {weight_A.shape[1], weight_B.shape[0]} != {width_in, width_out} or x.dtype not in _DTYPES \
+    if not 0 < rank <= MAX_RANK or not isinstance(scale, (int, float)) \
+            or (weight_A.shape[1], weight_B.shape[0]) != ((width_in, width_out) if a_first else (width_out, width_in)) or x.dtype not in _DTYPES \
             or base.dtype not in _DTYPES or weight_A.dtype not in _DTYPES or weight_B.dtype not in _DTYPES \
             or weight_A.device != x.device or weight_B.device != x.device \
             or type(weight_A) not in _PLAIN or type(weight_B) not in _PLAIN:
         return None
     A = (weight_A, _strides(weight_A, True, num_experts, rank, rank_major))
     B = (weight_B, _strides(weight_B, False, num_experts, rank, rank_major))
-    (first, first_strides), (second, second_strides) = (A, B) if weight_A.shape[1] == width_in else (B, A)
+    (first, first_strides), (second, second_strides) = (A, B) if a_first else (B, A)
     args = (base.contiguous(), x.contiguous(), experts, first, second, first_strides, second_strides, rank, float(scale))
     if torch.compiler.is_compiling():
         return None if _OP is None else _OP(*args)

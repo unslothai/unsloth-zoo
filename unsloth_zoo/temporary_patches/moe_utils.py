@@ -4167,6 +4167,26 @@ def _is_one_expert_stack(wrapper, num_experts) -> bool:
     return len(shape) == 3
 
 
+def _lora_a_takes_the_input(wrapper, dim_A, dim_B, input_dim, output_dim):
+    """Whether lora_A is the factor applied first (True) or lora_B (False); None when the widths match neither."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    if input_dim is None or output_dim is None:
+        return None
+    canonical_match = dim_A == input_dim and dim_B == output_dim
+    reversed_match = dim_A == output_dim and dim_B == input_dim
+    if canonical_match and reversed_match:
+        # Square stacks match both readings by shape, and which layouts PEFT swaps changed in 0.19.0 / 0.19.1: neither flag decides alone.
+        swapped = bool(getattr(wrapper, "_did_swap_in_out_features", False))
+        base = wrapper.get_base_layer() if hasattr(wrapper, "get_base_layer") else None
+        stored_in_out = (
+            getattr(base, "is_transposed", None) is True
+            or bool(getattr(base, "_unsloth_grouped_mm_format", False))
+        )
+        return swapped != stored_in_out
+    return True if canonical_match else False if reversed_match else None
+
+
 def extract_moe_lora_weights_for_grouped_mm(
     wrapper,
     weight_A: torch.Tensor,
@@ -4198,45 +4218,10 @@ def extract_moe_lora_weights_for_grouped_mm(
         if output_dim is None:
             output_dim = inferred_output_dim
 
-    canonical_match = (
-        input_dim is not None
-        and output_dim is not None
-        and dim_A == input_dim
-        and dim_B == output_dim
-    )
-    reversed_match = (
-        input_dim is not None
-        and output_dim is not None
-        and dim_A == output_dim
-        and dim_B == input_dim
-    )
-
-    if canonical_match and reversed_match:
-        # Square stacks match both readings by shape, and which layouts PEFT swaps changed in 0.19.0 / 0.19.1: neither flag decides alone.
-        swapped = bool(getattr(wrapper, "_did_swap_in_out_features", False))
-        base = wrapper.get_base_layer() if hasattr(wrapper, "get_base_layer") else None
-        stored_in_out = (
-            getattr(base, "is_transposed", None) is True
-            or bool(getattr(base, "_unsloth_grouped_mm_format", False))
-        )
-        if swapped != stored_in_out:
-            first_weight, second_weight = _canonical_lora_weights_for_grouped_mm(
-                weight_A, weight_B, num_experts, rank_per_expert, dim_A, dim_B,
-            )
-        else:
-            first_weight, second_weight = _reversed_lora_weights_for_grouped_mm(
-                weight_A, weight_B, num_experts, rank_per_expert, dim_A, dim_B,
-            )
-        return first_weight, second_weight, scaling, num_experts
-
-    if canonical_match:
-        first_weight, second_weight = _canonical_lora_weights_for_grouped_mm(
-            weight_A, weight_B, num_experts, rank_per_expert, dim_A, dim_B,
-        )
-        return first_weight, second_weight, scaling, num_experts
-
-    if reversed_match:
-        first_weight, second_weight = _reversed_lora_weights_for_grouped_mm(
+    order = _lora_a_takes_the_input(wrapper, dim_A, dim_B, input_dim, output_dim)
+    if order is not None:
+        weights_for_grouped_mm = _canonical_lora_weights_for_grouped_mm if order else _reversed_lora_weights_for_grouped_mm
+        first_weight, second_weight = weights_for_grouped_mm(
             weight_A, weight_B, num_experts, rank_per_expert, dim_A, dim_B,
         )
         return first_weight, second_weight, scaling, num_experts
@@ -4293,26 +4278,29 @@ class _GenerationLora:
 
     def in_place(self, width_in, width_out):
         """The whole LoRA as strided views of the stored factors, for kernels that read any strides: (first [E, in, r],
-        second [E, r, out], scaling, num_experts). None where the widths do not say which factor comes first."""
+        second [E, r, out], scaling, num_experts). None where the widths are not the factors'."""
         name, E = self.adapter_name, self.wrapper.num_experts
         A, B = self.wrapper.lora_A[name].weight, self.wrapper.lora_B[name].weight
-        if width_in == width_out or {A.shape[1], B.shape[0]} != {width_in, width_out}:
+        order = _lora_a_takes_the_input(self.wrapper, A.shape[1], B.shape[0], width_in, width_out)
+        if order is None:
             return None
         rows = A.view(E, -1, A.shape[1])                                        # [E, r, width]
         if _resolve_moe_lora_b_layout(None) == LORA_B_LAYOUT_RANK_MAJOR:
             columns = B.view(B.shape[0], -1, E).permute(2, 1, 0)
         else:
             columns = B.view(B.shape[0], E, -1).permute(1, 2, 0)
-        first, second = (rows, columns) if A.shape[1] == width_in else (columns, rows)
+        first, second = (rows, columns) if order else (columns, rows)
         return first.transpose(1, 2), second, self.wrapper.scaling[name], E
 
     def add_rows(self, base, inputs, experts):
         """base [M, out] plus the LoRA's output for inputs [M, in], row m on expert experts[m], in the inputs' dtype."""
         name, wrapper = self.adapter_name, self.wrapper
-        if _ROUTED_LORA_ADD is not None:
+        A, B = wrapper.lora_A[name].weight, wrapper.lora_B[name].weight
+        order = _lora_a_takes_the_input(wrapper, A.shape[1], B.shape[0], inputs.shape[1], base.shape[1])
+        if _ROUTED_LORA_ADD is not None and order is not None:
             out = _ROUTED_LORA_ADD(
-                base, inputs, experts, wrapper.lora_A[name].weight, wrapper.lora_B[name].weight, wrapper.num_experts,
-                wrapper.scaling[name], _resolve_moe_lora_b_layout(None) == LORA_B_LAYOUT_RANK_MAJOR,
+                base, inputs, experts, A, B, wrapper.num_experts, wrapper.scaling[name],
+                _resolve_moe_lora_b_layout(None) == LORA_B_LAYOUT_RANK_MAJOR, order,
             )
             if out is not None:
                 return out
@@ -5905,7 +5893,8 @@ def _patched_param_wrapper_forward(
         # Extract LoRA for this parameter and stash on the experts module
         # (not base_layer): _unsloth_lora_gate_up_proj / _unsloth_lora_down_proj.
         adapter_name = active[0] if active is not None and len(active) == 1 else None
-        if torch.is_grad_enabled() or not _reads_generation_lora(self, adapter_name):
+        if torch.is_grad_enabled() or not _reads_generation_lora(self, adapter_name) \
+                or not _generation_lora_pays(experts_module, param_name, x, args, kwargs):
             lora_data = _extract_lora_from_wrapper(self, adapter_name)
         else:
             lora_data = _GenerationLora(self, adapter_name)
@@ -5955,6 +5944,31 @@ def _reads_generation_lora(wrapper, adapter_name):
     A, B = lora_A[adapter_name].weight, wrapper.lora_B[adapter_name].weight
     return num_experts > 1 and A.dim() == B.dim() == 2 and A.shape[0] == B.shape[1] and A.shape[0] % num_experts == 0 \
         and A.shape[0] > 0
+
+
+def _generation_lora_pays(experts_module, name, x, args, kwargs):
+    """Whether a forward will read less than the whole stacks for this batch. If not, they are built here as before: here
+    a compiled layer fuses the copies, in the experts forward each is a launch of its own."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+    if x.device.type == "cpu":
+        return True
+    index = args[0] if args else kwargs.get("top_k_index", None)
+    param = getattr(experts_module, name, None)
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if not isinstance(index, torch.Tensor) or not isinstance(param, torch.Tensor):
+        return False
+    rows, num_experts = index.numel(), getattr(experts_module, "num_experts", 0)
+    if not isinstance(rows, int) or not 1 < rows <= num_experts:
+        return False
+    if rows < num_experts and _in_graph_decode_step():
+        return True
+    if is_packed_expert_param(param):
+        return 3 * rows <= num_experts
+    from unsloth_zoo.temporary_patches.moe_routed import bf16_routes, nf4_routes
+    if getattr(param, "quant_state", None) is not None:
+        return nf4_routes(num_experts, rows)
+    return bf16_routes(False, index.shape[0], rows)
 
 
 # Store original ParamWrapper.get_delta_weight for fallback
