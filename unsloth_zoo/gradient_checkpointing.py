@@ -482,8 +482,8 @@ def _host_tight(block):
     return available - block < max(_PIN_TRIM_MIN_BYTES, int(total * _PIN_TRIM_FRACTION))
 
 
-# Free RAM is read from /proc and the cgroup files (0.6 to 1 ms on a busy host), and every offloaded layer input asks. One reading
-# serves this many seconds, less every block granted since; close to the trim threshold each block reads again.
+# Reading free RAM (/proc, cgroup files) takes up to 1 ms and every offloaded layer input asks, so one reading
+# serves this many seconds, less every block granted since. Near the trim threshold each block reads again.
 _RAM_READING_SECONDS = 0.5
 _RAM_READING = [None, 0, 0]   # when, total, available less the blocks granted since
 
@@ -697,6 +697,7 @@ def _reserve_pinned_counted(nbytes, block):
             if not _block_fits_host_ram(block) and not (_empty_host_cache() and _block_fits_host_ram(block)):
                 _warn_host_ram_full()
                 return False
+            _RAM_READING[2] -= block
     elif GC_PINNED_CAP >= 0 and held + block > GC_PINNED_CAP:
         if not _counted_slow_path_fits(block):
             _warn_pinned_cap()

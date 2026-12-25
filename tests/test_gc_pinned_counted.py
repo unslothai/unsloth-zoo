@@ -83,6 +83,7 @@ def gc_module(monkeypatch):
     monkeypatch.setattr(gc_module, "_PINNED_LIVE", {}, raising = False)
     monkeypatch.setattr(gc_module, "_PINNED_RELEASED", 0, raising = False)
     monkeypatch.setattr(gc_module, "_HOST_HELD_BASELINE", None, raising = False)
+    monkeypatch.setattr(gc_module, "_RAM_READING", [None, 0, 0], raising = False)
     monkeypatch.setattr(gc_module, "DEVICE_TYPE", "cuda", raising = False)
     monkeypatch.delenv("UNSLOTH_GC_PINNED_MAX_GB", raising = False)
     # A host's own pinned knob would seed the policy these tests set through `allocator`.
@@ -307,7 +308,6 @@ def ram(monkeypatch, gc_module):
         return 64 * GIB, state["available"]
     monkeypatch.setattr(memory_budget, "host_memory_bytes", read)
     monkeypatch.setattr(gc_module.time, "monotonic", lambda: state["now"])
-    monkeypatch.setattr(gc_module, "_RAM_READING", [None, 0, 0])
     return state
 
 
@@ -328,6 +328,18 @@ def test_blocks_granted_since_the_reading_count_and_tight_ram_is_read_again(gc_m
     ram["now"] += 2 * gc_module._RAM_READING_SECONDS
     ram["available"] = 12 * GIB
     assert not gc_module._recent_reading_has_room(MIB) and ram["reads"] == 2
+
+
+def test_a_large_block_granted_by_a_fresh_reading_counts_too(monkeypatch, gc_module, allocator, ram):
+    # 40 GiB free, blocks of 30 GiB then 5 GiB: the last ones would leave under 1 GiB.
+    allocator("pinned_max_round_threshold_mb:1")
+    gc_module.GC_PINNED_CAP = gc_module._PIN_PER_BLOCK
+    monkeypatch.setattr(gc_module, "_empty_host_cache", lambda: False)
+    granted = []
+    for size in (30 * GIB, 5 * GIB, 5 * GIB, 5 * GIB):
+        granted.append(gc_module._reserve_pinned(size))
+        if granted[-1]: ram["available"] -= size
+    assert granted == [True, True, False, False] and ram["available"] == 5 * GIB
 
 
 def test_an_unreadable_host_takes_the_old_path(monkeypatch, gc_module, ram):
