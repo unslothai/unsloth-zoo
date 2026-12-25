@@ -222,8 +222,6 @@ def test_gpt_oss_patched_model_forward_has_flex_attention_guard():
     )
 
 
-
-
 def test_gpt_oss_eager_attention_aligns_kv_to_mask():
     import ast
     import inspect
