@@ -28,7 +28,7 @@ import torch
 __all__ = ["modelopt_format", "decode_modelopt_weights", "drop_modelopt_quantization_config"]
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_COMPANIONS = (".weight_scale_2", ".weight_scale", ".input_scale", ".output_scale")
+_COMPANIONS = (".weight_scale_2", ".weight_scale_inv", ".weight_scale", ".input_scale", ".output_scale")
 _KV_CACHE_SCALE = re.compile(r"\.[qkv]_scale$")
 _LOCK = threading.RLock()
 _ACTIVE = {"loads": 0, "restore": None}
@@ -170,7 +170,11 @@ class _Checkpoint:
 
     def decode(self, key):
         stored, scale, out = self.dtype(key), self.dtype(key + "_scale"), None
-        if stored == "F8_E4M3" and scale is not None:
+        if stored == "F8_E4M3" and self.dtype(key + "_scale_inv") == "U8":
+            # MXFP8: one power of two per 32 weights, stored as its exponent + 127 (255 is NaN, which no weight uses).
+            scale = "U8"
+            out = _decode_fp8(self.read(key), torch.exp2(self.read(key + "_scale_inv").float() - 127))
+        elif stored == "F8_E4M3" and scale is not None:
             out = _decode_fp8(self.read(key), self.read(key + "_scale"))
         elif stored == "U8" and scale == "F8_E4M3" and key + "_scale_2" in self.tensors:
             out = _decode_nvfp4(self.read(key), self.read(key + "_scale"), self.read(key + "_scale_2"))

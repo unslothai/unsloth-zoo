@@ -59,6 +59,15 @@ def _pack_fp8(weight, scheme):
     return {"weight": codes, "weight_scale": scale}, codes.float() * full
 
 
+def _pack_mxfp8(weight):
+    """One power of two per 32 weights, stored as its exponent + 127."""
+    groups = weight.float().view(weight.shape[0], -1, 32)
+    exponent = torch.floor(torch.log2(groups.abs().amax(-1) / 448)) + 1
+    codes = (groups / torch.exp2(exponent)[..., None]).to(torch.float8_e4m3fn)
+    decoded = (codes.float() * torch.exp2(exponent)[..., None]).view(weight.shape)
+    return {"weight": codes.view(weight.shape), "weight_scale_inv": (exponent + 127).to(torch.uint8)}, decoded
+
+
 def _pack_nvfp4(weight):
     rows, cols = weight.shape
     groups = weight.float().view(rows, -1, 16)
@@ -98,13 +107,14 @@ def _checkpoint(folder, algo = "FP8", scheme = "tensor", standalone = True, moe 
         if not base.endswith("_proj"):
             tensors[key], decoded[key] = value.contiguous(), value.float()
             continue
-        packed, decoded[key] = _pack_nvfp4(value) if algo == "NVFP4" else _pack_fp8(value, scheme)
+        packed, decoded[key] = _pack_nvfp4(value) if algo == "NVFP4" else _pack_mxfp8(value) if algo == "MXFP8" else \
+            _pack_fp8(value, scheme)
         tensors.update({f"{base}.{name}": tensor.contiguous() for name, tensor in packed.items()})
         tensors[base + ".input_scale"] = torch.tensor(0.05)
         for name in "kv":
             if base.endswith(f"self_attn.{name}_proj"):
                 tensors[f"{base}.{name}_scale"] = torch.tensor(0.0625)
-    weight_map = {k: _SHARDS[k.endswith("_scale") or "lm_head" in k] for k in tensors}
+    weight_map = {k: _SHARDS[k.endswith(("_scale", "_scale_inv")) or "lm_head" in k] for k in tensors}
     for shard in _SHARDS:
         save_file({k: v for k, v in tensors.items() if weight_map[k] == shard}, os.path.join(folder, shard), metadata = {"format": "pt"})
     with open(os.path.join(folder, "model.safetensors.index.json"), "w") as f:
@@ -151,7 +161,7 @@ def _saved(model, folder):
 @pytest.mark.parametrize("standalone", [True, False])
 @pytest.mark.parametrize("algo, scheme, moe", [
     ("FP8", "tensor", False), ("FP8", "row", False), ("FP8", "block", False), ("FP8", "tensor", True),
-    ("NVFP4", None, False), ("NVFP4", None, True),
+    ("NVFP4", None, False), ("NVFP4", None, True), ("MXFP8", None, False),
 ])
 def test_weights_are_decoded_with_their_scales(algo, scheme, moe, standalone, load, tmp_path):
     decoded = _checkpoint(tmp_path / "in", algo, scheme, standalone, moe)
