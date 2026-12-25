@@ -182,6 +182,91 @@ def _sparse_mqa_bwd(
     tl.store(DQ + q_row + offs_d[None, :], (dq * scale).to(DQ.dtype.element_ty), mask = h_ok[:, None])
 
 
+@triton.jit(do_not_specialize = ["S", "N", "TOPK", "H", "IDX_GROUP", "stride_ib", "stride_is", "stride_lb"])
+def _sparse_mqa_bwd_dq(
+    Q, KV, IDX, DO, LSE, DELTA, DQ,
+    S, N, TOPK, H, IDX_GROUP,
+    stride_qb, stride_qs, stride_qh,
+    stride_kvb, stride_kvn,
+    stride_ib, stride_is,
+    stride_lb, stride_ls,
+    scale,
+    D: tl.constexpr,  # head dim (power of two, 16..512)
+    BLOCK_H: tl.constexpr,  # query heads per program (16, the tl.dot minimum)
+    BLOCK_K: tl.constexpr,  # index slots per tile
+):
+    # The query half of _sparse_mqa_bwd, no atomics. DO has Q's strides.
+    t = tl.program_id(0).to(tl.int64)
+    offs_h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    b = tl.program_id(2).to(tl.int64)
+    h_ok = offs_h < H
+    offs_d = tl.arange(0, D)
+    row = b * stride_qb + t * stride_qs + offs_h.to(tl.int64)[:, None] * stride_qh + offs_d[None, :]
+    q = tl.load(Q + row, mask = h_ok[:, None], other = 0.0)
+    do = tl.load(DO + row, mask = h_ok[:, None], other = 0.0)
+    lrow = b * stride_lb + t * stride_ls + offs_h
+    lse = tl.load(LSE + lrow, mask = h_ok, other = float("inf"))
+    delta = tl.load(DELTA + lrow, mask = h_ok, other = 0.0)
+    dq = tl.zeros((BLOCK_H, D), tl.float32)
+    idx_row = IDX + (b // IDX_GROUP) * stride_ib + t * stride_is
+    kv_base = KV + b * stride_kvb
+    for k0 in tl.range(0, TOPK, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        idx = tl.load(idx_row + offs_k, mask = offs_k < TOPK, other = -1)
+        valid = (idx >= 0) & (idx < N)
+        kv = tl.load(kv_base + idx.to(tl.int64)[:, None] * stride_kvn + offs_d[None, :],
+                     mask = valid[:, None], other = 0.0)
+        s = tl.dot(q, tl.trans(kv))
+        dp = tl.dot(do, tl.trans(kv))
+        p = tl.where(valid[None, :], tl.exp(s * scale - lse[:, None]), 0.0)
+        dq += tl.dot((p * (dp - delta[:, None])).to(kv.dtype), kv)
+    tl.store(DQ + row, (dq * scale).to(DQ.dtype.element_ty), mask = h_ok[:, None])
+
+
+@triton.jit(do_not_specialize = ["S", "N", "TOPK", "H", "IDX_GROUP", "stride_ib", "stride_is", "stride_lb"])
+def _sparse_mqa_bwd_dkv(
+    Q, KV, IDX, DO, LSE, DELTA, DKV,
+    S, N, TOPK, H, IDX_GROUP,
+    stride_qb, stride_qs, stride_qh,
+    stride_kvb, stride_kvn,
+    stride_ib, stride_is,
+    stride_lb, stride_ls,
+    stride_dkb, stride_dkn,
+    scale,
+    D: tl.constexpr,  # head dim (power of two, 16..512)
+    BLOCK_H: tl.constexpr,  # query heads per step of the loop (16, the tl.dot minimum)
+    BLOCK_K: tl.constexpr,  # index slots per program
+):
+    # The key + value half: one program per (token, slot tile) sums over all heads in registers, so every gathered
+    # element takes one atomic add per token instead of one per head block.
+    t = tl.program_id(0).to(tl.int64)
+    offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+    b = tl.program_id(2).to(tl.int64)
+    offs_d = tl.arange(0, D)
+    idx = tl.load(IDX + (b // IDX_GROUP) * stride_ib + t * stride_is + offs_k, mask = offs_k < TOPK, other = -1)
+    valid = (idx >= 0) & (idx < N)
+    if tl.max(valid.to(tl.int32), 0) > 0:
+        rows = idx.to(tl.int64)
+        kv = tl.load(KV + b * stride_kvb + rows[:, None] * stride_kvn + offs_d[None, :],
+                     mask = valid[:, None], other = 0.0)
+        dkv = tl.zeros((BLOCK_K, D), tl.float32)
+        for hb in tl.range(0, tl.cdiv(H, BLOCK_H)):
+            offs_h = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+            h_ok = offs_h < H
+            row = b * stride_qb + t * stride_qs + offs_h.to(tl.int64)[:, None] * stride_qh + offs_d[None, :]
+            q = tl.load(Q + row, mask = h_ok[:, None], other = 0.0)
+            do = tl.load(DO + row, mask = h_ok[:, None], other = 0.0)
+            lrow = b * stride_lb + t * stride_ls + offs_h
+            lse = tl.load(LSE + lrow, mask = h_ok, other = float("inf"))
+            delta = tl.load(DELTA + lrow, mask = h_ok, other = 0.0)
+            s = tl.dot(q, tl.trans(kv))
+            dp = tl.dot(do, tl.trans(kv))
+            p = tl.where(valid[None, :], tl.exp(s * scale - lse[:, None]), 0.0)
+            ds = p * (dp - delta[:, None])
+            dkv += tl.dot(tl.trans(p.to(kv.dtype)), do) + tl.dot(tl.trans(ds.to(kv.dtype)), q) * scale
+        tl.atomic_add(DKV + b * stride_dkb + rows[:, None] * stride_dkn + offs_d[None, :], dkv, mask = valid[:, None])
+
+
 @triton.jit(do_not_specialize = ["S", "H", "W", "stride_lb"])
 def _window_fwd(
     Q, KV, OC, LSEC, SINK, OUT, LSE,
@@ -490,6 +575,40 @@ def _check_deterministic():
         warnings.warn(_NONDETERMINISTIC_BWD, stacklevel = 3)
 
 
+_SPLIT_REFUSED = set()
+
+
+def _split_bwd_config(device, h, d):
+    """(BLOCK_K, num_warps) of the two-kernel backward, None where one kernel stays: with one head block the atomic
+    adds are the same either way, and at head_dim 512 the two need 96 KB of shared memory."""
+    if d < 512 or h <= _BLOCK_H or _shared_memory(device) < 96 * 1024:
+        return None
+    return 32, 8
+
+
+def _launch_split_bwd(q, kv, idx, grad_out, lse, delta, dq, dkv, group, scale):
+    """dq, then dkv, each in a kernel of its own; False when one kernel should do both."""
+    b, s, h, d = q.shape
+    key = (q.device.type, q.device.index, d, q.dtype)
+    config = _split_bwd_config(q.device, h, d)
+    if config is None or key in _SPLIT_REFUSED:
+        return False
+    k, (block_k, warps) = idx.shape[-1], config
+    sizes = (s, kv.shape[1], k, h, group, q.stride(0), q.stride(1), q.stride(2), kv.stride(0), kv.stride(1),
+             idx.stride(0), idx.stride(1), lse.stride(0), lse.stride(1))
+    const = dict(D = d, BLOCK_H = _BLOCK_H, BLOCK_K = block_k, num_warps = warps, num_stages = 1, enable_fp_fusion = True)
+    try:
+        with _device_ctx(q.device):
+            _sparse_mqa_bwd_dq[(s, triton.cdiv(h, _BLOCK_H), b)](
+                q, kv, idx, grad_out, lse, delta, dq, *sizes, scale, **const)
+            _sparse_mqa_bwd_dkv[(s, triton.cdiv(k, block_k), b)](
+                q, kv, idx, grad_out, lse, delta, dkv, *sizes, dkv.stride(0), dkv.stride(1), scale, **const)
+    except triton.runtime.errors.OutOfResources:   # refused before the key gradient is touched by its kernel
+        _SPLIT_REFUSED.add(key)
+        return False
+    return True
+
+
 def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
     _check_deterministic()
     b, s, h, d = q.shape
@@ -501,7 +620,7 @@ def _index_bwd(q, kv, idx, grad_out, lse, delta, scale):
     lse, delta = lse.contiguous(), delta.contiguous()
     dq = q.new_empty(q.shape)
     dkv = torch.zeros(kv.shape, device = kv.device, dtype = torch.float32)
-    if s and b:
+    if s and b and not _launch_split_bwd(q, kv, idx, grad_out, lse, delta, dq, dkv, group, scale):
         _launch(_sparse_mqa_bwd, lambda split: (s, triton.cdiv(h, _BLOCK_H) * (d // split), b), (
                 q, kv, idx, grad_out, lse, delta, dq, dkv,
                 s, kv.shape[1], idx.shape[-1], h, group,
