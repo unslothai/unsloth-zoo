@@ -94,12 +94,11 @@ def _class(name):
 
 
 def _behind_a_transform(name):
-    """TRL puts a transform on reward (0.24 to 0.29) and DPO (0.29) data: the patch leaves such data alone."""
+    """TRL puts a transform on reward (0.24-0.29) and DPO (0.29) data, which the patch leaves alone."""
     return not MODERN and "with_transform(" in inspect.getsource(_class(name)[0])
 
 
 def _limits(config, **limits):
-    """TRL 0.29 has neither a prompt nor a completion limit any more."""
     return {k: v for k, v in limits.items() if k in config.__dataclass_fields__}
 
 
@@ -147,7 +146,7 @@ def _same(got, expected):
 @pytest.mark.parametrize("name", ["DPO", "KTO", "Reward", "ORPO", "CPO"])
 def test_equal_to_row_by_row(name, chat, bos, together, monkeypatch):
     tokenizer = _tokenizer(bos)
-    # 0.2x cannot unpair more columns for KTO, and its reward trainer reads tools as JSON only from 0.29 on.
+    # 0.2x can't unpair more KTO columns; its reward trainer reads tools as JSON only from 0.29.
     tools = {"DPO": True, "KTO": MODERN, "Reward": "json.loads(" in inspect.getsource(_class("Reward")[0])}
     rows = _rows(chat, tools = tools.get(name, False))
     if name == "Reward" and not MODERN and not chat:
@@ -157,7 +156,7 @@ def test_equal_to_row_by_row(name, chat, bos, together, monkeypatch):
     _same(_prepare(name, rows, tokenizer), expected)
     if _behind_a_transform(name):
         assert not together
-    elif name != "KTO" or MODERN:  # TRL 0.2x hands the tokenizer whole batches of KTO rows itself
+    elif name != "KTO" or MODERN:  # TRL 0.2x hands the tokenizer whole KTO batches itself
         assert sum(together) == (90 if name == "KTO" else 45)
 
 
@@ -212,7 +211,7 @@ def test_another_tokenizer_goes_row_by_row(together, monkeypatch):
     tokenizer.chat_template = CHAT
     expected = _row_by_row(monkeypatch, "DPO", _rows(True), tokenizer)
     assert _prepare("DPO", _rows(True), tokenizer).to_dict() == expected.to_dict()
-    # Tried once, found different, not used.
+    # The batched form runs once, differs from row by row here, and is discarded.
     assert together == ([] if _behind_a_transform("DPO") else [45])
 
 
