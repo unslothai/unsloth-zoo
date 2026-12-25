@@ -19,6 +19,7 @@ HF_XET_HIGH_PERFORMANCE raises the cap to 64GB, so bounding memory needs it off;
 
 from __future__ import annotations
 
+import functools
 import glob
 import logging
 import os
@@ -93,6 +94,7 @@ def _proc_self_cgroup() -> list[str]:
 
 
 # Same rule as cgroup_path_in_mount in unsloth/_cgroup_path.py and Studio's utils/host_memory.py.
+@functools.lru_cache(maxsize = None)  # the search reads every group on the host, and offloading asks per layer
 def cgroup_path_in_mount(root: str, relative: str) -> str:
     """``relative``, a path from /proc/self/cgroup, as the mount at ``root`` shows it. They differ when the mount starts
     inside the tree (a group bound over /sys/fs/cgroup) or above this cgroup namespace (docker run -v
@@ -112,12 +114,12 @@ def cgroup_path_in_mount(root: str, relative: str) -> str:
     if base.strip("/.") == "":
         # "/../..": our group is two levels below the mount under a name the namespace hides, so find the one we are in.
         pid = str(os.getpid())
-        for directory in glob.iglob(glob.escape(root) + "/*" * base.count("..")):
-            path = os.path.normpath(directory + relative)
+        name = glob.escape(relative.rstrip("/")) + "/cgroup.procs"
+        for procs in glob.iglob(glob.escape(root) + "/*" * base.count("..") + name):
             try:
-                with open(os.path.join(path, "cgroup.procs"), encoding = "utf-8") as f:
+                with open(procs, encoding = "utf-8") as f:
                     if pid in f.read().split():
-                        return path[len(root) :]
+                        return os.path.normpath(os.path.dirname(procs))[len(root) :]
             except OSError:
                 continue
     return relative

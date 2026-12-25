@@ -1325,8 +1325,10 @@ def _cgroup_memory_headroom():
         return None
     if path is None:
         return None
+    from unsloth_zoo_downloads.hf_xet_tuning import cgroup_path_in_mount
+
     headroom = None
-    parts = [part for part in path.strip("/").split("/") if part]
+    parts = [part for part in cgroup_path_in_mount(_CGROUP_ROOT, path).split("/") if part]
     for depth in range(len(parts), -1, -1):
         base = os.path.join(_CGROUP_ROOT, *parts[:depth])
         try:
