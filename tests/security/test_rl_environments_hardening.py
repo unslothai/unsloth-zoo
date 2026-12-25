@@ -1064,9 +1064,7 @@ def test_startup_timeout_stops_the_child(monkeypatch, tmp_path):
     assert rl_env._OPENENV_CHILDREN == {} and rl_env._OPENENV_RESERVED == set()
 
 
-# --- a server in use must neither hang nor be dropped for one slow answer ------
-
-# Stands in for uvicorn (CI has none): access log on stdout, the rest on stderr, the same announcement.
+# Stands in for uvicorn, which CI does not install.
 _FAKE_UVICORN = """
 import http.server, sys, time
 delays = []
@@ -1099,7 +1097,7 @@ server.serve_forever()
 
 @pytest.fixture
 def real_server(tmp_path):
-    """Launch a real server process through launch_openenv; `started` lists every child it ever spawned."""
+    """`started` lists every child it ever spawned."""
     (tmp_path / "uvicorn.py").write_text(_FAKE_UVICORN)
     launch = functools.partial(
         rl_env.launch_openenv, working_directory = str(tmp_path), environment = dict(os.environ),
@@ -1125,7 +1123,6 @@ def _slow_next(server, *delays):
 
 
 def test_the_access_log_cannot_block_the_server(real_server):
-    """uvicorn logs each request to stdout, so an unread pipe hung it after about 1,000 normal ones."""
     with requests.Session() as session:
         for index in range(300):
             path = f"/step?{'x' * 400}"
@@ -1157,7 +1154,6 @@ def test_a_server_given_up_on_is_stopped(real_server, monkeypatch):
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason = "time_limit needs SIGALRM")
 def test_the_time_limit_stops_a_slow_check_and_keeps_the_server(real_server):
-    """requests turns the alarm's TimeoutError into its own read timeout, which must not count as a dead server."""
     _slow_next(real_server, 0.9, 0.9)
     with pytest.raises(BaseException, match = "Timed out"):
         with rl_env.time_limit(0.3):

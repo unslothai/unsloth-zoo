@@ -2019,7 +2019,7 @@ def launch_openenv(
         # Port ID must be less than uint16_MAX
         port = random.randint(9000, 65535-1)
         localhost = _openenv_url(client_host, port)
-        # An open port is someone else's; a closed one may still be claimed by another launch of ours.
+        # A closed port may still be claimed by another launch of ours.
         if is_port_open(client_host, port) or not _reserve_openenv_endpoint(client_host, port):
             count_failed_try()
             continue
