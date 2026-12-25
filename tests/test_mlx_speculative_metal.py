@@ -3829,7 +3829,7 @@ def test_qwen4_tree_rounds_keep_the_reply_and_each_committed_paths_history(qwen4
         sequence, commit, held = ids[0] + expected, inference.tree_commit, []
 
         def checked(transaction, cache, path):
-            held.append(len(found := inference.tree_index_rows(cache)) == 2 * len(qsa) and (submitted.keys() >= set(map(id, found))) != inference._verify_nax_gpu())
+            held.append(len(found := inference.tree_index_rows(cache)) == 2 * len(qsa) and submitted.keys() >= set(map(id, found)))
             commit(transaction, cache, path)
             fed = cache[qsa[0]].offset
             held.append(cache[ple][3].tolist() == [sequence[fed - 2 : fed]] and all(
