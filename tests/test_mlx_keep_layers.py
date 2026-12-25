@@ -97,6 +97,22 @@ def test_a_measured_bound_too_low_is_raised(machine):
     assert kept[0] == before > kept[1] and machine.active + 8e8 + (kept[1] + 1) * 1202 * 3e5 < 9e9 * 1.15
 
 
+@pytest.mark.parametrize("sizes", [None, SIZES])
+def test_a_batch_that_shares_its_prompt_does_not_set_the_bound_for_one_that_does_not(machine, sizes):
+    ids, shape = mx.zeros((4, 601), mx.int32), (4, 601, 0)
+    batch = (ids, mx.zeros((4, 2)), None, mx.zeros((1, 512), mx.int32))
+    ratio = keep.shared_prompt_ratio(batch)
+    assert ratio == pytest.approx(2404 / (512 + 4 * 89))
+    assert keep.shared_prompt_ratio((ids, batch[1], ids)) == keep.shared_prompt_ratio({"input_ids": ids}) == 1
+    planner, layer = keep.KeepLayers(28, "auto", 9e9, 16, sizes), 2404 * 1.5e5
+    for step in range(20):
+        kept = planner.choose(shape, 60 - step)
+        machine.peak = machine.active + 8e8 + (1 + kept) * layer / ratio
+        planner.observe(shape, ratio)
+    kept = planner.choose(shape, 40)
+    assert (kept > 0 or sizes is None) and machine.active + 8e8 + (1 + kept) * layer <= 9e9
+
+
 def test_the_estimate_counts_trained_weights_and_needs_half_precision():
     import mlx.nn as nn
 

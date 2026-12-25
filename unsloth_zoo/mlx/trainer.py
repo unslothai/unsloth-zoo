@@ -627,7 +627,10 @@ from .utils import (
     _distributed_global_batch_size,
     _rank_slice_distributed_batch,
 )
-from ._keep_layers import KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, trained_bytes
+from ._keep_layers import (
+    KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
+    trained_bytes,
+)
 from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
@@ -8958,7 +8961,7 @@ class MLXTrainer:
                 )
             mx.eval(*eval_targets)
             if _keep_layers is not None and _grpo_skip is None:
-                _keep_layers.observe(_keep_shape)
+                _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
             self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)

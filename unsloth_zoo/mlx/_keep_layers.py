@@ -61,6 +61,16 @@ def batch_shape(batch):
     return (*ids.shape[:2], media)
 
 
+def shared_prompt_ratio(batch):
+    """Tokens of the whole batch over those that run when its last part is a prompt the rows share."""
+    if isinstance(batch, Mapping):
+        return 1.0
+    ids, prefix = (part["input_ids"] if isinstance(part, Mapping) else part for part in (batch[0], batch[-1]))
+    if not isinstance(prefix, mx.array) or prefix.ndim != 2 or prefix.shape[0] >= ids.shape[0]:
+        return 1.0
+    return ids.size / (ids.size - (ids.shape[0] - prefix.shape[0]) * prefix.shape[1])
+
+
 class _Peak:
     """MLX has one peak counter: restart() clears it per step, `before` keeps earlier peaks for mx.get_peak_memory."""
 
@@ -169,20 +179,21 @@ class KeepLayers:
             self.kept[shape] = fits
         return self.kept[shape]
 
-    def observe(self, shape):
+    def observe(self, shape, shared=1.0):
         if self.fixed is not None:
             return
         added = max(1, _get_peak_memory() - self.active)
         self.changes.setdefault(shape, 0)
+        whole = added * shared  # the next batch of this shape may not share its prompt
         if self.rest is None:
-            self.rest, self.layer, self.seen = added, added, shape
+            self.rest, self.layer, self.seen = whole, whole, shape
             return
         rest, kept = self._rest_at(self.rest, self.seen, shape), self.kept[shape]
         short = added / (rest + kept * self._layer_at(self.layer, self.seen, shape))
         if short > 1:
             self.rest, self.layer, rest = self.rest * short, self.layer * short, rest * short
-        rest = min(added, rest)
-        layer = min(added / max(kept, 1), self._layer_at(self.layer, self.seen, shape))
+        rest = min(whole, rest)
+        layer = min(whole / max(kept, 1), self._layer_at(self.layer, self.seen, shape))
         if shape[0] * shape[1] >= self.seen[0] * self.seen[1] and shape[2] >= self.seen[2]:
             self.rest, self.layer, self.seen = rest, layer, shape
         else:
