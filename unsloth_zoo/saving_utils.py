@@ -28,6 +28,7 @@ __all__ = [
 import warnings
 from .peft_utils import get_lora_layer_modules
 from .utils import _get_dtype, Version
+from .host_copy import fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
@@ -3179,7 +3180,7 @@ class _ShardOnDisk:
         tensor = tensor.detach()
         kind = (tensor.dtype, tuple(tensor.shape))
         offset = self._slots[name] if self._expected.get(name) == kind else self._end
-        data = tensor.cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        data = to_ram(tensor).contiguous().reshape(-1).view(torch.uint8).numpy()
         self._file.seek(offset)
         self._file.write(memoryview(data))
         if offset == self._end: self._end += data.nbytes
@@ -4223,7 +4224,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             # buffers (int64/bool/fp32, e.g. inv_freq) keep their dtype, as the in-place path does.
             write_dtype = output_dtype if (was_fp8 or merged) else W.dtype
             W = bias_overrides.get(output_key, W)
-            W = W.to(device = "cpu", dtype = write_dtype)
+            W = to_ram(W) if W.dtype == write_dtype else W.to(device = "cpu", dtype = write_dtype)
             tensors[output_key] = W
             large = W.numel() * W.element_size() >= _EMPTY_CACHE_BYTES_THRESHOLD
             del W
@@ -6636,6 +6637,7 @@ pass
 
 
 @torch.inference_mode
+@fast_copies_to_ram()
 def merge_and_overwrite_lora(
     get_model_name,
     model,
@@ -11318,7 +11320,7 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         expected_size = index_R - index_L
 
-        tensor_formatted = tensor.to(output_dtype).contiguous().cpu()
+        tensor_formatted = to_ram(tensor.to(output_dtype).contiguous())
 
         tensor_bytes = tensor_formatted.untyped_storage().nbytes()
 
