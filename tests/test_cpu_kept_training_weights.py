@@ -68,7 +68,8 @@ def _packed(model):
 
 @pytest.mark.parametrize("autocast", [False, True])
 @pytest.mark.parametrize("kind", ["gguf", "bnb"])
-def test_same_losses_and_gradients(kind, autocast):
+def test_same_losses_and_gradients(monkeypatch, kind, autocast):
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")  # nf4 on Linux too
     want = _steps(*_lora(kind), autocast = autocast)
     model, adapters = _lora(kind)
     if kind == "bnb" and autocast:
@@ -86,6 +87,23 @@ def test_same_losses_and_gradients(kind, autocast):
     if kind == "gguf":
         assert {m.decodes for m in _packed(model)} == {2 + 1}  # two watched steps
     assert not any("forward" in m.__dict__ for m in model.modules())
+
+
+@pytest.mark.parametrize("platform, setting, kept", [
+    ("linux", None, {"gguf"}), ("darwin", None, {"gguf"}), ("win32", None, {"gguf", "bnb"}),
+    ("linux", "1", {"gguf", "bnb"}), ("win32", "0", set()), ("linux", "0", set()),
+])
+def test_nf4_is_kept_by_default_only_on_windows(monkeypatch, platform, setting, kept):
+    from types import SimpleNamespace
+    monkeypatch.setattr(kw, "sys", SimpleNamespace(platform = platform))
+    if setting is not None:
+        monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", setting)
+    for kind in ("gguf", "bnb"):
+        model, adapters = _lora(kind)
+        before = kw.ENGAGED[0]
+        with kw.kept_training_weights(model):
+            _steps(model, adapters)
+        assert (kw.ENGAGED[0] > before) == (kind in kept), kind
 
 
 @pytest.mark.parametrize("why", ["switch", "RAM"])

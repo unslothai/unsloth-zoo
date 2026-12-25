@@ -20,6 +20,7 @@ steps before show how much RAM is free at their peak. Rollout packs (dense_decod
 most _KEPT_RAM_SHARE of the free RAM, and these weights leave _RESERVE free at the peak."""
 
 import os
+import sys
 import threading
 
 import torch
@@ -35,8 +36,12 @@ _RESERVE = 3 << 30  # an 8 GB laptop keeps few weights or none
 _WATCHED_FORWARDS = 2  # of one layer: a second forward of the same step (checkpoint recompute, rejected answers) counts
 
 
-def _enabled():
-    return os.environ.get("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "").strip().lower() not in ("0", "false", "no", "off")
+def _wanted(kind):
+    """bitsandbytes unpacks nf4 so fast on Linux that keeping it gains 0 to 6% of a step: not worth 2 to 4 bytes per weight."""
+    setting = os.environ.get("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "").strip().lower()
+    if setting in ("0", "false", "no", "off"):
+        return False
+    return setting in ("1", "true", "yes", "on") or kind != "bnb" or sys.platform == "win32"
 
 
 class _Room:
@@ -127,10 +132,10 @@ class kept_training_weights:
         self.model, self._patched, self._room = model, [], _Room()
 
     def __enter__(self):
-        if _enabled() and isinstance(self.model, torch.nn.Module):
+        if isinstance(self.model, torch.nn.Module):
             for module in self.model.modules():
                 kind = _kind(module)
-                if kind is not None and "forward" not in module.__dict__:
+                if kind is not None and "forward" not in module.__dict__ and _wanted(kind):
                     module.forward = _kept_forward(module, kind, module.forward, self._room)
                     self._patched.append(module)
         return self
