@@ -46,6 +46,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.datasets_folder_metadata",
     "unsloth_zoo.temporary_patches.datasets_batched_tokenize",
     "unsloth_zoo.temporary_patches.datasets_same_rows",
+    "unsloth_zoo.temporary_patches.datasets_token_columns",
     "unsloth_zoo.temporary_patches.deepseek_v3_moe",
     "unsloth_zoo.temporary_patches.deepseek_v4",
     "unsloth_zoo.temporary_patches.deepseek_v41",
