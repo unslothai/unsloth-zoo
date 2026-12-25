@@ -7817,11 +7817,15 @@ pass
 
 
 def _with_submodel_renames(mapping, dropped_prefixes):
-    r"""Add `^<source>.<rest>.<prefix>` -> `<module path>` under each literal top-level rename that covers a
-    sub-model dropping `<prefix>` (`^vision_tower\.vision_model` -> `model.vision_tower`). It reverses onto
-    the same target after the top-level rename, so a backed flat key still wins."""
+    r"""Add `^<module path>.<prefix>` -> `<module path>` for each sub-model dropping `<prefix>`
+    (LFM2-VL: `^model\.vision_tower\.vision_model`), and `^<source>.<rest>.<prefix>` -> `<module path>` under
+    each literal top-level rename that covers it (`^vision_tower\.vision_model` -> `model.vision_tower`). They
+    reverse onto the same target after the top-level rename, so a backed flat key still wins."""
+    top_level = list(mapping.items())
     for path, prefixes in (dropped_prefixes or {}).items():
-        for pattern, target in list(mapping.items()):
+        for prefix in prefixes:
+            mapping.setdefault("^" + re.escape(f"{path}.{prefix}"), path)
+        for pattern, target in top_level:
             literal = _pattern_literal_prefix(pattern)
             if not literal or pattern != "^" + re.escape(literal): continue
             live = target.rstrip(".")
