@@ -64,16 +64,24 @@ def model(request, tmp_path, monkeypatch):
     return model
 
 
+def _compiled(model, batches):
+    """What a compiled call of the table in memory gives: on some CPUs MLX rounds a 4-bit row differently there."""
+    step = mx.compile(lambda ids: model(ids), inputs = [model.state])
+    rows = [step(ids) for ids in batches]
+    mx.eval(rows)
+    return rows
+
+
 def test_eager_and_compiled_calls_see_the_same_rows(model):
     batches = [mx.array([[1, 5, 5, 4095], [0, 7, 9, 1]]), mx.array([[2, 3, 1000, 4095], [8, 8, 8, 0]])]
-    expected = [model(ids) for ids in batches]
+    expected, compiled = [model(ids) for ids in batches], _compiled(model, batches)
     mx.eval(expected)
     with batch_rows.tables_on_disk(model, lambda *_: None) as moved:
         assert moved.on_disk() and isinstance(model.table, batch_rows.BatchRowEmbedding)
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
-        for ids, rows in zip(batches * 2, expected * 2):
+        for ids, rows, compiled_rows in zip(batches * 2, expected * 2, compiled * 2):
             assert mx.array_equal(model(ids), rows).item()
-            assert mx.array_equal(step(ids), rows).item()
+            assert mx.array_equal(step(ids), compiled_rows).item()
 
 
 def test_a_compiled_call_with_rows_nobody_read_is_not_silently_wrong(model):
@@ -196,8 +204,7 @@ def test_only_a_run_that_generates_its_batches_keeps_the_table_whatever_it_needs
 @pytest.mark.parametrize("peak, swap, steps", [(5 * GB, 0, 1), (3 * GB, GB, 3)])
 def test_a_table_leaves_after_steps_that_needed_more_than_there_is(model, auto, peak, swap, steps):
     ids = mx.array([[1, 5, 4095], [0, 7, 1]])
-    expected = model(ids)
-    mx.eval(expected)
+    expected, = _compiled(model, [ids])
     with batch_rows.tables_on_disk(model, auto.said.append) as tables:
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         auto.peak, auto.swap = peak, swap
@@ -290,8 +297,7 @@ def test_rows_already_read_are_not_read_again(model):
 def test_more_rows_than_fit_keep_those_of_the_batch(model, monkeypatch):
     monkeypatch.setattr(batch_rows, "_HELD_ROWS", 8)
     batches = [mx.array([list(range(start, start + count))]) for start, count in ((1, 5), (4, 6), (100, 6), (1, 40), (60, 3))]
-    expected = [model(ids) for ids in batches]
-    mx.eval(expected)
+    expected = _compiled(model, batches)
     with batch_rows.tables_on_disk(model, lambda *_: None):
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         for ids, rows in zip(batches, expected):
