@@ -97,37 +97,6 @@ def _mix_order_reduction_is_buggy():
 pass
 
 
-def _gather_index_check_is_buggy():
-    """NVIDIA: with Inductor's index bounds check (tl.device_assert), one compiled gather read the wrong rows on sm_120
-    (DeepSeek-V4.1 float32 logits 61% off, Triton 3.8). UNSLOTH_COMPILED_INDEX_CHECK=1 keeps it on."""
-    if os.environ.get("UNSLOTH_COMPILED_INDEX_CHECK", "0") == "1": return False
-    if torch.version.cuda is None: return False
-    return hasattr(torch._inductor.config, "assert_indirect_indexing")
-pass
-
-
-def _wrap_codegen_keep_explicit_asserts(original):
-    """With the index check off Inductor builds with debug = False, where Triton drops every tl.device_assert. Kernels
-    holding a torch._assert_async (labels outside the vocabulary) keep debug on."""
-    @functools.wraps(original)
-    def codegen_kernel(self, *args, **kwargs):
-        code = original(self, *args, **kwargs)
-        if "tl.device_assert(" not in code: return code
-        return code.replace("'assert_indirect_indexing': False", "'assert_indirect_indexing': True")
-    codegen_kernel._unsloth_keeps_explicit_asserts = True
-    return codegen_kernel
-pass
-
-
-def _keep_explicit_asserts():
-    from torch._inductor.codegen.triton import TritonKernel
-    from torch._inductor.codegen.triton_combo_kernel import ComboKernel
-    for cls in (TritonKernel, ComboKernel):
-        if not getattr(cls.codegen_kernel, "_unsloth_keeps_explicit_asserts", False):
-            cls.codegen_kernel = _wrap_codegen_keep_explicit_asserts(cls.codegen_kernel)
-pass
-
-
 def _rand4x_is_buggy():
     """2.13 / 2.14 tl.rand4x dropout gives a different mask under no_grad, so a reentrant checkpoint
     recompute mismatches its forward. 2.15 adds config.use_rand4x (off); TORCHINDUCTOR_USE_RAND4X=1 keeps it."""
@@ -236,15 +205,6 @@ def apply_inductor_correctness_workarounds():
         except Exception as error:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: Could not disable Inductor mix-order reduction: {error}")
-    if _gather_index_check_is_buggy():
-        try:
-            from unsloth_zoo.torch_config import set_torch_config
-            set_torch_config(torch._inductor.config, "assert_indirect_indexing", False)
-            _keep_explicit_asserts()
-            active.append("gather_index_check")
-        except Exception as error:
-            if UNSLOTH_ENABLE_LOGGING:
-                logger.warning(f"Unsloth: Could not turn off Inductor's index bounds check: {error}")
     if _rand4x_is_buggy():
         try:
             from torch._inductor.codegen.triton import TritonOverrides

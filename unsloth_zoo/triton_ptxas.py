@@ -21,16 +21,28 @@ newer, even when it is older than the ptxas-blackwell Triton bundles. Triton the
 and every later sm_100+ compile uses it, so kernels needing a newer PTX ISA (the MXFP4 hardware e2m1 convert, PTX
 9.2) silently fall back, or fail to compile once picked. flashinfer keeps an existing value, so pinning the bundled
 path here, before vLLM pulls flashinfer in, keeps Triton's default. A newer system ptxas is left for flashinfer to
-choose; a user-set value is never touched."""
+choose; a user-set value is never touched.
+
+RTX 50 / RTX PRO Blackwell / DGX Spark (sm_120, sm_121): ptxas of CUDA 12.8 to 13.4 calls one routine per 64-bit
+remainder and drops a result when two of them are live, so a compiled gather reads the wrong row (one block holding two
+rows, sizes passed as int64). The PTX is right. fix_sm120_remainder rewrites `rem` as a - (a / b) * b, which is exact.
+On Linux it does so in a small script in front of ptxas: Inductor's compile workers inherit its path, and
+Triton hashes its version text into every cache key. Windows compiles in this process, so there Triton is patched."""
 
 from __future__ import annotations
 
+import functools
+import hashlib
+import inspect
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 
-__all__ = ["keep_newest_blackwell_ptxas"]
+__all__ = ["fix_sm120_remainder", "keep_newest_blackwell_ptxas", "rewrite_remainder"]
 
 _ENV = "TRITON_PTXAS_BLACKWELL_PATH"
 
@@ -72,5 +84,148 @@ def keep_newest_blackwell_ptxas():
             return None
         os.environ[_ENV] = bundled
         return bundled
+    except Exception:
+        return None
+
+
+_REMAINDER_TAG = "unsloth/sm12x-remainder-1"
+_REMAINDER = re.compile(
+    r"^([ \t]*)(@!?%\w+[ \t]+)?rem\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);", re.MULTILINE)
+_REMAINDER_NEW = (
+    r"\1{ .reg .b64 %uslq, %uslp; div.\3 %uslq, \5, \6; mul.lo.\3 %uslp, %uslq, \6; \2sub.\3 \4, \5, %uslp; }")
+# The same rewrite for sed; a failing sed must fail the compile, since the version text promises the rewrite.
+_WRAPPER = r"""#!/bin/sh
+# Written by unsloth_zoo/triton_ptxas.py: ptxas with 64-bit remainders kept on sm_120 / sm_121.
+ptxas=@PTXAS@
+file= arch=
+for arg in "$@"; do
+    case "$arg" in
+        --version) "$ptxas" "$@" && echo "@TAG@"; exit ;;
+        --gpu-name=sm_12*) arch=1 ;;
+        *.ptx) file=$arg ;;
+    esac
+done
+if [ -n "$arch" ] && [ -n "$file" ] && grep -q "rem\.[su]64" "$file"; then
+    sed -E -i 's/^([ \t]*)(@!?%[A-Za-z0-9_]+[ \t]+)?rem\.([su]64)[ \t]+([^,;]+),[ \t]*([^,;]+),[ \t]*([^,;]+);/\1{ .reg .b64 %uslq, %uslp; div.\3 %uslq, \5, \6; mul.lo.\3 %uslp, %uslq, \6; \2sub.\3 \4, \5, %uslp; }/' "$file" || exit 1
+fi
+exec "$ptxas" "$@"
+"""
+
+
+def rewrite_remainder(ptx):
+    """PTX with every 64-bit remainder written as a - (a / b) * b."""
+    return _REMAINDER.sub(_REMAINDER_NEW, ptx)
+
+
+def _any_sm12x():
+    import torch
+    from unsloth_zoo.rocm_build import is_rocm_torch
+    if is_rocm_torch(torch) or getattr(torch.version, "cuda", None) is None or not torch.cuda.is_available():
+        return False
+    return any(torch.cuda.get_device_capability(i)[0] == 12 for i in range(torch.cuda.device_count()))
+
+
+def _tag_fx_cache(tag):
+    # A cached FX graph brings its binaries along and starts them by path, past Triton's cache key.
+    try:
+        import torch.compiler.config as config
+        tags = [t for t in config.cache_key_tag.split(",") if t]
+        if tag not in tags:
+            from unsloth_zoo.torch_config import set_torch_config
+            set_torch_config(config, "cache_key_tag", ",".join(tags + [tag]))
+    except Exception:
+        pass  # torch without the setting
+
+
+def _ptxas_for_sm120(triton):
+    """(environment variable, path) of the ptxas Triton runs for sm_120."""
+    tool = triton["get_ptxas"]
+    takes_arch = bool(inspect.signature(tool).parameters)
+    if not takes_arch:
+        name = "TRITON_PTXAS_PATH"  # Triton 3.4 / 3.5: one ptxas for every card
+        try:  # Inductor names torch's own ptxas here before its first kernel, and only if nothing is set
+            from torch._inductor.runtime.compile_tasks import _set_triton_ptxas_path
+            _set_triton_ptxas_path()
+        except Exception:
+            pass
+        found = tool()
+    else:
+        old_layout = "knobs" not in triton  # Triton 3.3 keeps the dash
+        name = "TRITON_PTXAS-BLACKWELL_PATH" if old_layout else _ENV
+        found = tool(120)
+        if not old_layout and not os.environ.get(_ENV):
+            # flashinfer leaves a set variable alone, so make its choice for it: a CUDA 13+ system ptxas.
+            # keep_newest_blackwell_ptxas ran first and has set the variable if the system one is older.
+            from importlib.util import find_spec
+            system = shutil.which("ptxas") if find_spec("flashinfer") is not None else None
+            version = _system_ptxas_version(system) if system else None
+            if version is not None and version[0] >= 13:
+                return name, system
+    return name, found[0] if isinstance(found, tuple) else found.path
+
+
+def _write_wrapper(ptxas):
+    """Path of a working wrapper for `ptxas`, else None."""
+    text = _WRAPPER.replace("@PTXAS@", shlex.quote(ptxas)).replace("@TAG@", _REMAINDER_TAG)
+    name = "unsloth-ptxas-" + hashlib.sha256(text.encode()).hexdigest()[:16]
+    home = os.environ.get("TRITON_HOME") or os.path.expanduser("~")
+    # Beside Triton's own cache; a fresh private folder where that is read-only or noexec.
+    for folder in (lambda: os.path.join(home, ".triton", "unsloth"), lambda: tempfile.mkdtemp(prefix = "unsloth_ptxas_")):
+        try:
+            folder = folder()
+            os.makedirs(folder, exist_ok = True)
+            path = os.path.join(folder, name)
+            handle, part = tempfile.mkstemp(dir = folder)
+            with os.fdopen(handle, "w") as f:
+                f.write(text)
+            os.chmod(part, 0o755)
+            os.replace(part, path)
+            out = subprocess.run([path, "--version"], capture_output = True, text = True, timeout = 30).stdout
+            if _REMAINDER_TAG in out and _version_tuple(out):
+                return path
+        except Exception:
+            continue
+    return None
+
+
+def _patch_triton_backend(backend):
+    make_cubin, key = backend.make_cubin, backend.hash
+
+    @functools.wraps(make_cubin)
+    def fixed_make_cubin(self, src, *args, **kwargs):
+        return make_cubin(self, rewrite_remainder(src) if self.target.arch // 10 == 12 else src, *args, **kwargs)
+
+    def fixed_hash(self):
+        return key(self) + (f"-{_REMAINDER_TAG}" if self.target.arch // 10 == 12 else "")
+
+    backend.make_cubin, backend.hash, backend._unsloth_remainder = fixed_make_cubin, fixed_hash, True
+
+
+def fix_sm120_remainder():
+    """Returns "ptxas" or "triton" (where the rewrite sits), else None. Never raises. UNSLOTH_SM120_REMAINDER_FIX=0: off."""
+    try:
+        if os.environ.get("UNSLOTH_SM120_REMAINDER_FIX", "1") == "0" or not _any_sm12x():
+            return None
+        from triton.backends import backends
+        backend = backends["nvidia"].compiler
+        if getattr(backend, "_unsloth_remainder", False):
+            return "triton"
+        # Triton 3.3 loads this module a second time, outside sys.modules; the class knows the one in use.
+        triton = backend.make_cubin.__globals__
+        where = None
+        if sys.platform != "win32":
+            name, ptxas = _ptxas_for_sm120(triton)
+            # A child process inherits the variable, and with it the wrapper.
+            wrapper = ptxas if os.path.basename(ptxas).startswith("unsloth-ptxas-") else _write_wrapper(ptxas)
+            if wrapper is not None:
+                os.environ[name] = wrapper
+                for cached in (*map(triton.get, ("_path_to_binary", "get_ptxas", "get_ptxas_version")), backend.hash):
+                    getattr(cached, "cache_clear", lambda: None)()
+                where = "ptxas"
+        if where is None:
+            _patch_triton_backend(backend)
+            where = "triton"
+        _tag_fx_cache(_REMAINDER_TAG)
+        return where
     except Exception:
         return None
