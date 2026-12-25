@@ -1291,7 +1291,11 @@ def _data_uri_head(source: str) -> bytes:
 
 
 def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample_fps: bool = False, clip_frames: Optional[int] = None) -> Union[torch.Tensor, list[Image.Image]]:
-    """`clip_frames`: frames per clip the processor takes at inference (`_fixed_frame_count`); None reads `FPS` frames per second."""
+    """`clip_frames`: frames per clip the processor takes at inference (`_fixed_frame_count`). The clip is then read at
+    that count and keeps its size, as the processor resizes it itself; None reads `FPS` frames per second and resizes here."""
+    keep_size = bool(clip_frames) and all(ele.get(k) is None for k in (
+        "min_pixels", "max_pixels", "total_pixels", "resized_height", "resized_width",
+    ))
     if isinstance(ele["video"], str):
         if clip_frames and all(ele.get(k) is None for k in ("fps", "nframes", "min_frames", "max_frames")):
             ele = dict(ele, min_frames = clip_frames, max_frames = clip_frames)
@@ -1343,6 +1347,9 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
                 try: os.unlink(downloaded)
                 except OSError: pass
 
+        if keep_size:
+            return (video, sample_fps) if return_video_sample_fps else video
+
         nframes, _, height, width = video.shape
         min_pixels = ele.get("min_pixels", VIDEO_MIN_PIXELS)
         total_pixels = ele.get("total_pixels", VIDEO_TOTAL_PIXELS)
@@ -1379,10 +1386,10 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
         process_info.pop("type", None)
         process_info.pop("video", None)
         images = [
-            fetch_image({"image": video_element, **process_info}, size_factor=image_factor)
+            fetch_image({"image": video_element, **process_info}, size_factor=None if keep_size else image_factor)
             for video_element in ele["video"]
    ]
-        nframes = ceil_by_factor(len(images), FRAME_FACTOR)
+        nframes = len(images) if clip_frames else ceil_by_factor(len(images), FRAME_FACTOR)
         if len(images) < nframes:
             images.extend([images[-1]] * (nframes - len(images)))
         if return_video_sample_fps:
@@ -2696,7 +2703,7 @@ class UnslothVisionDataCollator:
         ]
 
     def _clip_frames(self):
-        return _fixed_frame_count(getattr(self.processor, "video_processor", None))
+        return _fixed_frame_count(getattr(getattr(self, "processor", None), "video_processor", None))
 
     def _extract_images_videos_for_example(self, example, messages):
         # images=None means no column value: fall back to images embedded in the messages, as the PC path does.

@@ -151,7 +151,20 @@ def test_a_file_is_sampled_like_the_processor_samples_it(monkeypatch, total, hin
 def test_processors_without_a_fixed_count_keep_two_frames_per_second(monkeypatch):
     _fake_decoder(monkeypatch, 150)
     messages = [{"content": [{"type": "video", "video": "clip.mp4"}]}]
-    assert vu.process_vision_info(messages)[1][0].shape[0] == 10
+    clip = vu.process_vision_info(messages)[1][0]
+    assert clip.shape[0] == 10 and clip.shape[-1] > 56   # resized here, as before
+
+
+def test_a_fixed_count_processor_does_the_only_resize(monkeypatch):
+    _fake_decoder(monkeypatch, 150)
+    part = {"type": "video", "video": "clip.mp4"}
+    size = lambda **hints: vu.process_vision_info([{"content": [{**part, **hints}]}], clip_frames = 32)[1][0].shape[-2:]
+    assert size() == (56, 56)
+    assert size(resized_height = 112, resized_width = 112) == (112, 112)   # asked for in the message
+    from PIL import Image
+    frames = [Image.new("RGB", (50, 40), (i, 0, 0)) for i in range(3)]
+    clip = vu.process_vision_info([{"content": [{"type": "video", "video": frames}]}], clip_frames = 32)[1][0]
+    assert [frame.size for frame in clip] == [(50, 40)] * 3   # an odd count gets no copy of its last frame either
 
 
 def test_a_custom_sampler_keeps_its_own_frame_count(monkeypatch):
