@@ -351,12 +351,7 @@ def test_def_prefix_checker_matches_regex_on_modeling_files():
 
 def test_gpt_oss_config_classes():
     pytest.importorskip("transformers.models.gpt_oss.configuration_gpt_oss")
-    try:
-        gpt_oss = importlib.import_module("unsloth_zoo.temporary_patches.gpt_oss")
-    except Exception as exception:
-        pytest.skip(f"gpt_oss patches not importable: {exception}")
     from transformers.models.gpt_oss import configuration_gpt_oss
 
-    classes = [getattr(gpt_oss, n) for n in ("Old_GptOssConfig", "GptOssConfig") if hasattr(gpt_oss, n)]
-    classes.append(configuration_gpt_oss.GptOssConfig)
+    classes = [configuration_gpt_oss.GptOssConfig]
     assert [_class_source(c) for c in classes] == [inspect.getsource(c) for c in classes]

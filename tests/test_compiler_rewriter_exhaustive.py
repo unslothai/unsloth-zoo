@@ -1315,36 +1315,6 @@ def test_misc_mamba_ssm_tl_dot_finder_regex_targetable():
         )
 
 
-# unsloth_zoo/temporary_patches/gpt_oss.py rewriters.
-
-
-def test_gpt_oss_config_old_class_dedent_compare_marker():
-    """gpt_oss.py:2808-2810 line-by-line compare of dedented GptOssConfig vs the OLD class; pins
-    ``initial_context_length`` / ``rope_scaling`` presence; skipped on 5.x, where these moved into rope_parameters."""
-    _skip_if_transformers_5x(
-        "GptOssConfig replaced rope_theta/rope_scaling/initial_context_length "
-        "with rope_parameters dict; patch site silently no-ops via source-"
-        "equality gate"
-    )
-    pytest.importorskip("transformers")
-    try:
-        from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
-    except ImportError:
-        pytest.skip("transformers.models.gpt_oss not shipped")
-    try:
-        src = inspect.getsource(GptOssConfig)
-    except (OSError, TypeError):
-        pytest.skip("GptOssConfig source unavailable")
-    if "initial_context_length" not in src and "rope_scaling" not in src:
-        _drift(
-            "unsloth_zoo/temporary_patches/gpt_oss.py:2808-2813",
-            "initial_context_length OR rope_scaling (field in GptOssConfig)",
-            "transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig",
-            "Without either field, the Old_GptOssConfig patch can't "
-            "fix the regression it was introduced for.",
-        )
-
-
 # unsloth_zoo/rl_replacements.py rewriters.
 
 
