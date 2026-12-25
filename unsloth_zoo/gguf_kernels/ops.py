@@ -585,9 +585,25 @@ def _autocast_off(t):
         return contextlib.nullcontext()
 
 
+# Unsloth's kernel for a few rows in one launch, set by unsloth: (rows it takes for (device index, ggml type, N, K),
+# the product or None for (x [M, K], packed, ggml type, N, bias)).
+ONE_LAUNCH = [None]
+
+
+@torch.compiler.assume_constant_result
+def _one_launch_rows(index, ggml_type, N, K):
+    kernel = ONE_LAUNCH[0]
+    return 0 if kernel is None else kernel[0](index, ggml_type, N, K)
+
+
 def _linear_impl(x, packed, ggml_type, shape, bias, trans_b):
     """trans_b: y = x @ W^T (+ bias), W = (N, K). Else: y = x @ W."""
     N, K = shape
+    if trans_b and ONE_LAUNCH[0] is not None and x.is_cuda and x.dtype != torch.float32 and x.numel():
+        if x.numel() <= K * _one_launch_rows(x.device.index or 0, ggml_type, N, K):
+            y = ONE_LAUNCH[0][1](x.reshape(-1, K), packed, ggml_type, N, _bias_like(bias, x))
+            if y is not None:
+                return y.reshape(*x.shape[:-1], N)
     inner, outer = (K, N) if trans_b else (N, K)
     lead = x.shape[:-1]
     x2 = x.reshape(-1, inner)
@@ -660,6 +676,9 @@ def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
         M = M * d
     if M == 1:
         return False
+    one_launch = _one_launch_rows(x.device.index or 0, ggml_type, int(shape[0]), int(shape[1]))
+    if one_launch and x.dtype != torch.float32:
+        return not M <= max(one_launch, _linear_fused_rows(x, ggml_type, shape, compiled = True))
     return not M <= _linear_fused_rows(x, ggml_type, shape, compiled = True)
 
 
