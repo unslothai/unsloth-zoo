@@ -120,10 +120,12 @@ class onednn_decode:
         if not _enabled() or not isinstance(model, torch.nn.Module) or not model.training \
                 or rows is None or not 2 <= rows <= _MAX_ROWS or _has_packed_layers(model):
             return []
-        from .runtime import _local_world_size, available_ram, cpu_bf16_supported
+        from .runtime import cpu_bf16_supported, ram_is_short, room_for_copies
         dtype = torch.bfloat16 if cpu_bf16_supported() else torch.float32
         if not _available(dtype):
             return []
+        if ram_is_short():
+            release_onednn_decode(model)
         from .ops import Bf16StoredLinear
         autocast = _autocast_dtype()
         ready, todo = [], []
@@ -138,13 +140,10 @@ class onednn_decode:
             if cached is not None:
                 del _PACKS[module]
             todo.append((module, owner, key))
-        available = available_ram() if todo else None
-        if available is None:
+        if not todo:
             return ready
-        # Local training processes share the free RAM; the share also counts packs kept from earlier rollouts.
-        world = _local_world_size()
         held = sum(module.weight.numel() for module, *_ in ready) * dtype.itemsize
-        room = _RAM_SHARE * (available / world + held) - held
+        room = room_for_copies(_RAM_SHARE, held)
         if self.whole and sum(module.weight.numel() for module, _, _ in todo) * dtype.itemsize > room:
             return []
         for module, owner, key in todo:

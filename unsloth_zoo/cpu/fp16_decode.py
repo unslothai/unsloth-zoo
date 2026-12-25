@@ -228,6 +228,9 @@ def _packable(weight):
 
 def _prepare(model):
     """Packs for every eligible module (built in parallel where missing or stale), or None when they do not fit."""
+    from .runtime import ram_is_short, room_for_copies
+    if ram_is_short():
+        release_fp16_decode(model)
     stale, ready = [], []
     for module, is_head, owner in _candidates(model):
         key = _key(module, owner)
@@ -241,11 +244,7 @@ def _prepare(model):
         stale.append((module, is_head, key, owner))
     if stale:
         # RAM first: before any check or pack allocates, for every weight that would need one.
-        from .runtime import _local_world_size, available_ram
-        extra = 2 * sum(module.weight.numel() for module, _, _, _ in stale)
-        available = available_ram()
-        # Every training process on this host reads the same free RAM and builds its own packs.
-        if available is None or extra * _local_world_size() > _RAM_SHARE * available:
+        if 2 * sum(module.weight.numel() for module, _, _, _ in stale) > room_for_copies(_RAM_SHARE):
             return ready or None
     todo = []
     for entry in stale:

@@ -17,7 +17,7 @@
 """LoRA training on a frozen 4-bit / packed GGUF base unpacks every weight twice per step (forward and input gradient).
 While Trainer.train runs and RAM is free, each layer keeps the weight it unpacked instead, from its third forward on: the
 steps before show how much RAM is free at their peak. Rollout packs (dense_decode.py) and these weights together take at
-most _KEPT_RAM_SHARE of the free RAM, and these weights leave _RESERVE free at the peak."""
+most _KEPT_RAM_SHARE of the free RAM and leave COPY_RAM_RESERVE free, these weights also at the peak of a step."""
 
 import functools
 import os
@@ -34,7 +34,6 @@ __all__ = ["kept_training_weights", "ENGAGED"]
 
 ENGAGED = [0]
 
-_RESERVE = 3 << 30  # an 8 GB laptop keeps few weights or none
 _WATCHED_FORWARDS = 2  # of one layer: a second forward of the same step (checkpoint recompute, rejected answers) counts
 
 
@@ -70,8 +69,8 @@ class _Room:
         if self.seen[module] <= _WATCHED_FORWARDS:
             return False
         self.close()
-        from .runtime import _local_world_size
-        self.left = max(0, min(_kept_room(), (self.low - _RESERVE) / _local_world_size()))
+        from .runtime import COPY_RAM_RESERVE, _local_world_size
+        self.left = max(0, min(_kept_room(), (self.low - COPY_RAM_RESERVE) / _local_world_size()))
         return True
 
     def close(self):
@@ -145,11 +144,23 @@ class kept_training_weights:
             return
         self._room.step = 0
 
+        from .runtime import ram_is_short
+
         @functools.wraps(original)
         def training_step(*args, **kwargs):
             self._room.step += 1
+            if _TRAINING_BYTES[0] and ram_is_short():
+                self._give_back()
             return original(*args, **kwargs)
         self.trainer.training_step = training_step
+
+    def _give_back(self):
+        """Between two steps only: a checkpoint recompute must find the weights its forward used."""
+        self._room.left = 0
+        for module in self._patched:
+            kept = getattr(module.__dict__.get("forward"), "_unsloth_kept_weight", None)
+            if kept is not None and kept[2] is not None:
+                _drop(kept)
 
     def __enter__(self):
         if isinstance(self.model, torch.nn.Module):

@@ -1373,6 +1373,26 @@ def available_ram():
     return available
 
 
+COPY_RAM_RESERVE = 3 << 30  # an 8 GB laptop with 3 GB free gets no copies: today's memory use, and no swapping
+COPY_RAM_SHORT = 1 << 30
+
+
+def room_for_copies(share, held = 0):
+    """Bytes this process may still use for second copies of frozen weights, which only save time. Copies of the same kind
+    already ``held`` count against ``share`` of the free RAM, and COPY_RAM_RESERVE stays free for everything else."""
+    available = available_ram()
+    if available is None:
+        return 0
+    world = _local_world_size()  # every training process on this host reads the same free RAM
+    return max(0, min(share * (available / world + held) - held, (available - COPY_RAM_RESERVE) / world))
+
+
+def ram_is_short():
+    """Other programs took the RAM since the copies were made: they are given back."""
+    available = available_ram()
+    return available is not None and available < COPY_RAM_SHORT
+
+
 def cpu_capabilities():
     import torch
     return {

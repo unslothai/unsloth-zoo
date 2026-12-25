@@ -106,6 +106,8 @@ def test_calls_that_keep_the_stock_path(dtype, monkeypatch, case):
 def test_part_of_the_weights_when_ram_is_short(dtype, monkeypatch):
     model = _model(dtype)
     first = model.model.layers[0].self_attn.q_proj.weight.numel() * dtype.itemsize
+    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_SHORT", 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: int(first / onednn_decode._RAM_SHARE))
     with onednn_decode.onednn_decode(model, 4) as ctx:
         assert ctx.active == 1
@@ -116,6 +118,8 @@ def test_the_ram_share_covers_packs_kept_from_earlier_rollouts(dtype, monkeypatc
     total = sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model)) * dtype.itemsize
     def held():
         return sum(m.weight.numel() for m in _packs(model)) * dtype.itemsize
+    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_SHORT", 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: 2 * total - held())
     for _ in range(4):
         _generate(model)
@@ -155,6 +159,8 @@ def test_packs_of_some_layers_do_not_replace_the_fp32_copy(monkeypatch, fits):
     model._unsloth_frozen_bf16_storage = True
     total = 4 * sum(m.weight.numel() for m, _, _ in onednn_decode._candidates(model))
     monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_SHORT", 0)
     monkeypatch.setattr(runtime, "available_ram", lambda: total * (8 if fits else 2))
     monkeypatch.setattr(loader, "_frozen_bf16_mode", lambda model: "training")
     monkeypatch.setattr(loader, "_fp32_rollout_fits", lambda *a: True)

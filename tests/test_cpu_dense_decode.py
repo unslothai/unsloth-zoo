@@ -120,19 +120,22 @@ def test_weights_that_do_not_fit_decode_per_token(monkeypatch, dtype):
     packed = [m for m in model.modules() if isinstance(m, PackedLinear)]
     room = dtype.itemsize * sum(m.in_features * m.out_features for m in packed[:3])
     monkeypatch.setattr(runtime, "available_ram", lambda: int(room / dd._RAM_SHARE) + 8)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_SHORT", 0)
     with dd.dense_decode(model, 8), torch.no_grad():
         for m in packed:
             x = torch.randn(1, m.in_features, dtype = dtype)
             for _ in range(3):
                 m(x)
     assert [m.decodes for m in packed] == [1] * 3 + [3] * (len(packed) - 3)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 1 << 40)
-    with dd.dense_decode(model, 8) as ctx:
-        assert ctx.active == 0
-    monkeypatch.setattr(runtime, "available_ram", lambda: None)
-    with dd.dense_decode(model, 8) as ctx:
-        assert ctx.active == 0
+    for free, reserve in ((lambda: 64 << 30, 1 << 40), (lambda: None, 0)):
+        monkeypatch.setattr(runtime, "available_ram", free)
+        monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", reserve)
+        packed[0].decodes = 0
+        with dd.dense_decode(model, 8), torch.no_grad():
+            for _ in range(3):
+                packed[0](torch.randn(1, packed[0].in_features, dtype = dtype))
+        assert packed[0].decodes == 3
 
 
 def test_a_second_dtype_replaces_the_kept_weight_and_its_ram(monkeypatch):
@@ -140,7 +143,8 @@ def test_a_second_dtype_replaces_the_kept_weight_and_its_ram(monkeypatch):
     layer = next(m for m in model.modules() if isinstance(m, PackedLinear))
     room = 4 * layer.in_features * layer.out_features
     monkeypatch.setattr(runtime, "available_ram", lambda: int(room / dd._RAM_SHARE) + 8)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_SHORT", 0)
     before = dd.ENGAGED[0]
     with dd.dense_decode(model, 8), torch.no_grad():
         for dtype in (torch.float32, torch.bfloat16, torch.float32):

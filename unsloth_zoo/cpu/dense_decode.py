@@ -26,7 +26,6 @@ __all__ = ["dense_decode", "ENGAGED"]
 ENGAGED = [0]
 
 _RAM_SHARE = 0.5
-_RAM_RESERVE = 1 << 30
 _MIN_NEW_TOKENS = 3
 _COMPUTE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -96,14 +95,11 @@ _TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both shar
 
 
 def _kept_room():
-    """Bytes this process may still keep between uses: _KEPT_RAM_SHARE of the RAM that is free without what it keeps."""
-    from .runtime import _local_world_size, available_ram
-    available = available_ram()
-    if available is None:
-        return 0
+    """Bytes this process may still keep between uses."""
+    from .runtime import room_for_copies
     held = _TRAINING_BYTES[0] + sum(2 * module.in_features * module.out_features
                                     for module, entry in _KEPT.items() if entry[2] is not None)
-    return _KEPT_RAM_SHARE * (available / _local_world_size() + held) - held
+    return room_for_copies(_KEPT_RAM_SHARE, held)
 
 
 def _kept_enabled():
@@ -288,13 +284,11 @@ class dense_decode:
         found = [(module, kind) for module in self.model.modules() if (kind := _kind(module)) is not None]
         if not found:
             return [], [0]
-        from .runtime import _local_world_size, available_ram
-        available = available_ram()
-        if available is None:
-            return [], [0]
-        # Every training process on this host reads the same free RAM and keeps its own weights.
-        room = min(_RAM_SHARE * available, available - _RAM_RESERVE) / _local_world_size()
-        return (found if room > 0 else []), [room]
+        from .runtime import ram_is_short, room_for_copies
+        if ram_is_short():
+            release_kept_packs(self.model)
+        # Packs that exist, and weights kept for training, are used without any room.
+        return found, [room_for_copies(_RAM_SHARE)]
 
     def __enter__(self):
         try:

@@ -125,10 +125,10 @@ def test_as_many_layers_as_fit(monkeypatch, limit):
     model, adapters = _lora("gguf")
     sizes = [4 * m.in_features * m.out_features for m in _packed(model)]
     if limit == "share":
-        monkeypatch.setattr(kw, "_RESERVE", 0)
+        monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
         monkeypatch.setattr(runtime, "available_ram", lambda: int(sum(sizes) / 2 / dd._KEPT_RAM_SHARE))
     else:
-        low = iter([kw._RESERVE + sum(sizes) // 2])
+        low = iter([runtime.COPY_RAM_RESERVE + sum(sizes) // 2])
         monkeypatch.setattr(runtime, "available_ram", lambda: next(low, 64 << 30))
     want = _steps(*_lora("gguf"))
     with kw.kept_training_weights(model):
@@ -162,7 +162,7 @@ def test_packs_and_training_weights_share_the_room(monkeypatch):
     layers = _packed(model)
     total = sum(m.in_features * m.out_features for m in layers)
     held = {"packs": 0}
-    monkeypatch.setattr(kw, "_RESERVE", 0)
+    monkeypatch.setattr(runtime, "COPY_RAM_RESERVE", 0)
     free = int(5 * total / dd._KEPT_RAM_SHARE)  # room for the float32 weights (4 bytes) and half the packs (2 bytes)
     monkeypatch.setattr(runtime, "available_ram", lambda: free - dd._TRAINING_BYTES[0] - held["packs"])
     with kw.kept_training_weights(model):
@@ -285,3 +285,72 @@ def test_trainer_train_keeps_them(monkeypatch, tmp_path):
     trainer.model = _lora("gguf")[0]
     trainer.train()
     assert seen == [[True] * 14] and not any("forward" in m.__dict__ for m in trainer.model.modules())
+
+
+def _grpo_like_run(model, adapters, rounds = 5):
+    """Rollout, then a training step, as in GRPO; what is held in RAM after each."""
+    out, held = [], []
+
+    class Trainer:
+        def training_step(self):
+            return _steps(model, adapters, count = 1)
+    trainer = Trainer()
+    with kw.kept_training_weights(model, trainer):
+        for _ in range(rounds):
+            tokens, logits = _generate(model)
+            held.append(sum(e[2] is not None for e in dd._KEPT.values()))
+            out += [tokens, logits] + trainer.training_step()
+            held.append(dd._TRAINING_BYTES[0])
+    return out, held
+
+
+@pytest.mark.parametrize("limit", ["free RAM", "cgroup"])
+def test_with_3_gb_free_nothing_is_kept(monkeypatch, limit):
+    """An 8 GB laptop with 3 GB free, or a container limited to it: the memory use, work and results without copies."""
+    names = ("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS")
+    for name in names:
+        monkeypatch.setenv(name, "0")
+    plain, adapters = _lora("gguf")
+    want, _ = _grpo_like_run(plain, adapters)
+    for name in names:
+        monkeypatch.delenv(name)
+    if limit == "cgroup":
+        monkeypatch.undo()
+        for name in names:
+            monkeypatch.delenv(name, raising = False)
+        monkeypatch.setattr(runtime, "_cgroup_memory_headroom", lambda: 3 << 30)
+        monkeypatch.setattr(dd, "_KEPT", weakref.WeakKeyDictionary())
+        assert runtime.available_ram() <= 3 << 30
+    else:
+        monkeypatch.setattr(runtime, "available_ram", lambda: 3 << 30)
+    model, adapters = _lora("gguf")
+    got, held = _grpo_like_run(model, adapters)
+    assert set(held) == {0}
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+    assert [m.decodes for m in _packed(model)] == [m.decodes for m in _packed(plain)]
+
+
+def test_copies_are_given_back_when_ram_gets_short(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "1")
+    free = [64 << 30]
+    monkeypatch.setattr(runtime, "available_ram", lambda: free[0])
+    monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+    want, _ = _grpo_like_run(*_lora("gguf"))
+    model, adapters = _lora("gguf")
+    step = kw.kept_training_weights._count_steps
+
+    def shrinking(self):
+        step(self)
+        inner = self.trainer.training_step
+
+        def training_step(*args):
+            if self._room.step == 3:
+                assert dd._TRAINING_BYTES[0] > 0
+                free[0] = (1 << 30) - 1  # another program takes the RAM
+            return inner(*args)
+        self.trainer.training_step = training_step
+    monkeypatch.setattr(kw.kept_training_weights, "_count_steps", shrinking)
+    got, held = _grpo_like_run(model, adapters)
+    assert held[-4:] == [held[-4], 0, 0, 0] and held[5] > 0
+    losses = [i for i, value in enumerate(want) if value.dim() == 0]
+    assert all(torch.equal(got[i], want[i]) for i in losses)
