@@ -6,6 +6,7 @@ train() runs and RAM is free (with the rollout packs at most 35% of it, and 3 GB
 and gradients are the same bits as without, and leaving frees the weights."""
 
 import gc
+import os
 import weakref
 
 import pytest
@@ -435,13 +436,12 @@ def test_the_ram_watcher_ends_when_copies_are_given_back(monkeypatch):
 
 def test_the_heap_a_training_run_reuses_counts_as_free(monkeypatch):
     """cpu_heap_reuse keeps freed blocks resident. Without room for the next copies they go back to the system first."""
-    import resource
     if runtime._heap_reuse_eligible()[0] is None:
         pytest.skip(reason = "no glibc heap reuse here")
 
     def resident():
         with open("/proc/self/statm") as f:
-            return int(f.read().split()[1]) * resource.getpagesize()
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE")
     size = 256 << 20
     with runtime.cpu_heap_reuse() as (engaged, _):
         assert engaged
