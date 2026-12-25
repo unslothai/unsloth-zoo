@@ -692,6 +692,12 @@ def _load_offloaded_module(module):
     return hook
 
 
+def _move_weight(module, device):
+    weight = module.weight
+    if weight.device != device:
+        module.weight = torch.nn.Parameter(weight.to(device), requires_grad = weight.requires_grad)
+
+
 def patch_model_and_tokenizer(
     model,
     tokenizer,
@@ -966,7 +972,7 @@ def patch_model_and_tokenizer(
     except: old_output_embedding = torch.zeros(0)
 
     # New rows need the real weights: load what accelerate offloads, and offload the grown modules again at the end.
-    offload_again = []
+    offload_again, output_device = [], old_output_embedding.device
     if is_torch_embedding and (tokenizer is not None) and (len(tokenizer) > old_input_embedding.shape[0]):
         for get_module in (model.get_input_embeddings, model.get_output_embeddings):
             hook = _load_offloaded_module(get_module())
@@ -1060,6 +1066,9 @@ def patch_model_and_tokenizer(
     if offload_again:
         from accelerate.hooks import add_hook_to_module
         for get_module, hook in offload_again: add_hook_to_module(get_module(), hook)
+        # A tied lm_head that was not offloaded took the table grown in RAM: it has no hook, so it needs its card back.
+        if is_tied and old_output_embedding.numel() != 0 and output_device.type != "meta":
+            _move_weight(model.get_output_embeddings(), output_device)
 
     # For pipeline parallel models, we need to set the device for each layer for easier access later
     x, found_layers = get_model(model)

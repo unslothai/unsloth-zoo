@@ -703,7 +703,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
         with _gathered_dtensor_weights(model, sharded):
             return fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES, eps)
     offloaded = [_undecorated(m) for m in (embeddings, lm_head) if not getattr(m, "_unsloth_packed_lm_head", False)
-                 and m.weight.device.type == "meta"]
+                 and getattr(m.weight, "is_meta", False)]
     if offloaded:
         # accelerate keeps them in RAM or on disk and leaves an empty weight in the module.
         with _loaded_offloaded_weights(offloaded) as loaded:
