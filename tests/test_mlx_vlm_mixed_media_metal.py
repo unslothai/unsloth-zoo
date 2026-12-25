@@ -24,6 +24,8 @@ mx = pytest.importorskip("mlx.core")
 if "mlx_simulation" in str(getattr(mx, "__file__", "")) or platform.machine() != "arm64":
     pytest.skip("requires Apple Silicon Metal", allow_module_level=True)
 
+from unsloth_zoo.mlx.utils import _vlm_encodes_both_media  # noqa: E402
+
 IMAGE, VIDEO, START, END = 60, 61, 62, 63
 IMAGE_GRID, VIDEO_GRID = [1, 4, 4], [2, 4, 4]   # 4 and 8 merged tokens
 
@@ -33,7 +35,7 @@ def _qwen35():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen3_5" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen3_5")
     return qwen3_5.Model(config.ModelConfig(
         model_type="qwen3_5", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO,
         vision_start_token_id=START, vision_end_token_id=END,
@@ -50,7 +52,7 @@ def _qwen25():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen2_5_vl" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen2_5_vl")
     return qwen2_5_vl.Model(config.ModelConfig(
         model_type="qwen2_5_vl", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO,
         vision_start_token_id=START, vision_end_token_id=END,
@@ -143,7 +145,7 @@ def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen3_vl" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen3_vl")
     mx.random.seed(0)
     model = qwen3_vl.Model(config.ModelConfig(
         model_type="qwen3_vl", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO, image_token_index=IMAGE,
