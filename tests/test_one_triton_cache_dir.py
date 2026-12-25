@@ -4,6 +4,7 @@
 """patching_utils.use_one_triton_cache_dir: kernels used before and after the first compile share Triton's own folder."""
 
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -50,3 +51,11 @@ def test_a_home_that_cannot_be_written_changes_nothing(monkeypatch, _home):
     monkeypatch.setenv("TRITON_HOME", str(_home / "file"))   # a file where the folder should go: fails for root too
     assert not patching_utils.use_one_triton_cache_dir()
     assert "TRITON_CACHE_DIR" not in os.environ
+
+
+@pytest.mark.parametrize("flags, applied", [(8, False), (0, True)])
+def test_a_home_mounted_noexec_changes_nothing(monkeypatch, _home, flags, applied):
+    monkeypatch.setattr(os, "ST_NOEXEC", 8, raising = False)
+    monkeypatch.setattr(os, "statvfs", lambda path: SimpleNamespace(f_flag = flags), raising = False)
+    assert patching_utils.use_one_triton_cache_dir() is applied
+    assert ("TRITON_CACHE_DIR" in os.environ) is applied
