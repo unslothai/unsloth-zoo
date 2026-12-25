@@ -163,7 +163,7 @@ def test_rewrite_reaches_the_machine_code(tmp_path, where):
     no_wrapper = "tp._write_wrapper = lambda ptxas: (None, 'no shell')\n" if where == "triton" else ""
     out = _run(no_wrapper + _BUILD, tmp_path)
     assert out[-4:] == [where, "True", "False", "False"]
-    assert ("shell)." in out) == (where == "triton")  # says why
+    assert ("shell)." in out) == (where == "triton" and sys.platform != "win32")  # says why
 
 
 def test_a_failure_builds_as_before(tmp_path):
