@@ -163,6 +163,19 @@ def test_weights_are_decoded_with_their_scales(algo, scheme, moe, standalone, lo
         torch.testing.assert_close(got[key], weight, rtol = 1e-6, atol = 0)
 
 
+def test_the_second_spelling_of_the_method_is_read_too(load, tmp_path):
+    decoded = _checkpoint(tmp_path / "in", standalone = False)
+    path = tmp_path / "in" / "config.json"
+    config = json.loads(path.read_text())
+    config["quantization_config"]["quant_method"] = "modelopt_mixed"
+    path.write_text(json.dumps(config))
+    model = load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32)
+    assert getattr(model.config, "quantization_config", None) is None
+    got = _saved(model, tmp_path / "out")
+    for key, weight in decoded.items():
+        torch.testing.assert_close(got[key], weight, rtol = 1e-6, atol = 0)
+
+
 @pytest.mark.parametrize("native_bf16", [True, False])
 def test_the_default_4bit_request_loads_decoded_dense_weights(native_bf16, load, tmp_path, monkeypatch):
     from unsloth_zoo.cpu import loader
