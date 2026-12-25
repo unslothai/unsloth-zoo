@@ -95,3 +95,27 @@ def test_layers_to_transform_wins_over_finetune_last_n_layers():
     peft_model = FastCPUModel.get_peft_model(_qwen3(), r = 4, target_modules = "all-linear", layers_to_transform = [0],
                                              finetune_last_n_layers = 1, use_gradient_checkpointing = False)
     assert _lora_modules(peft_model) == _layer(0, ATTENTION | MLP)
+
+
+def _with_numbered_experts(model):
+    import torch
+    for layer in model.model.layers:
+        layer.mlp.experts = torch.nn.ModuleList(
+            torch.nn.ModuleDict({"up_proj": torch.nn.Linear(32, 32)}) for _ in range(3))
+    return model
+
+
+@pytest.mark.parametrize("request_, layers", [
+    ({"layers_to_transform": [1]}, [1]),
+    ({"layers_to_transform": 0}, [0]),
+    ({"layers_to_transform": []}, [0, 1, 2]),
+    ({"finetune_last_n_layers": 2}, [1, 2]),
+])
+def test_layer_filter_is_not_read_as_the_expert_index(request_, layers):
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    peft_model = FastCPUModel.get_peft_model(_with_numbered_experts(_qwen3()), r = 4,
+                                             target_modules = ["q_proj", "up_proj"],
+                                             use_gradient_checkpointing = False, **request_)
+    assert _lora_modules(peft_model) == set().union(*(
+        _layer(i, {"q_proj", "up_proj"}) | {f"model.layers.{i}.mlp.experts.{e}.up_proj" for e in range(3)}
+        for i in layers))

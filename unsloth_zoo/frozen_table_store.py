@@ -60,17 +60,21 @@ __all__ = [
     "bind_frozen_tables",
     "install_frozen_table_load_hook",
     "iter_frozen_table_modules",
+    "frozen_table_read_ahead",
 ]
 
 from contextlib import contextmanager
+import contextvars
 import copy
 import functools
 import hashlib
 import json
 import mmap
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -92,6 +96,8 @@ FROZEN_TABLE_STATS = {
     "bytes_read_est": 0,
     "resident_gathers": 0,
     "promoted_to_ram": 0,
+    "read_ahead_rows": 0,
+    "read_ahead_used": 0,
 }
 _STATS_LOCK = threading.Lock()
 _STEP = [0]
@@ -171,6 +177,9 @@ _ST_DTYPES = {
     "F32": (torch.float32, 4),
     "F64": (torch.float64, 8),
 }
+for _name, _size in (("uint16", 2), ("uint32", 4), ("uint64", 8)):
+    if hasattr(torch, _name):
+        _ST_DTYPES[f"U{8 * _size}"] = (getattr(torch, _name), _size)
 if hasattr(torch, "float8_e4m3fn"):
     _ST_DTYPES["F8_E4M3"] = (torch.float8_e4m3fn, 1)
 if hasattr(torch, "float8_e5m2"):
@@ -775,6 +784,54 @@ def _available_host_bytes() -> int:
         return 0
 
 
+_SAVE_FOLDER = contextvars.ContextVar("_unsloth_frozen_table_save_folder", default=None)
+
+
+@contextmanager
+def decoded_tables_beside(folder):
+    token = _SAVE_FOLDER.set(os.fspath(folder) if folder else None)
+    try:
+        yield
+    finally:
+        _SAVE_FOLDER.reset(token)
+
+
+def _decoded_table_folder(nbytes: int) -> Optional[str]:
+    folder, available = _SAVE_FOLDER.get(), _available_host_bytes()
+    if nbytes <= _SMALL_TABLE_BYTES or folder is None or not available or nbytes <= 0.5 * available:
+        return None
+    os.makedirs(folder, exist_ok=True)
+    free = shutil.disk_usage(folder).free
+    if free < 2 * nbytes:
+        if nbytes <= 0.9 * available:
+            return None
+        raise RuntimeError(
+            f"Unsloth: saving this model decodes a lookup table of {nbytes / 2**30:.0f} GiB. That needs "
+            f"{2 * nbytes / 2**30:.0f} GiB of free disk space in {folder} (half of it only during the save), and "
+            f"{free / 2**30:.0f} GiB are free. Save the LoRA adapter instead, or save to a larger disk.")
+    return folder
+
+
+def decoded_table_buffer(shape, dtype) -> torch.Tensor:
+    """Uninitialized CPU tensor; if over half the free RAM, a mapped and already-deleted file (its pages can leave RAM)."""
+    shape = tuple(int(d) for d in shape)
+    nbytes = int(np.prod(shape, dtype=np.int64)) * torch.empty((), dtype=dtype).element_size()
+    folder = _decoded_table_folder(nbytes)
+    if folder is None:
+        return torch.empty(shape, dtype=dtype)
+    try:
+        with tempfile.TemporaryFile(dir=folder, prefix=".unsloth_table_") as f:
+            f.truncate(nbytes)
+            mapped = mmap.mmap(f.fileno(), nbytes)
+    except OSError as e:  # some network / FUSE folders cannot be mapped
+        if nbytes > 0.9 * _available_host_bytes():
+            raise RuntimeError(
+                f"Unsloth: a lookup table of {nbytes / 2**30:.0f} GiB does not fit in the RAM and {folder} cannot hold "
+                f"it in a mapped file ({e}). Save to a local disk instead.") from e
+        return torch.empty(shape, dtype=dtype)
+    return torch.frombuffer(mapped, dtype=dtype).view(shape)
+
+
 _SMALL_TABLE_BYTES = 256 << 20
 _READ_CHUNK_BYTES = 64 << 10
 _READ_POOL = [None, 0]
@@ -814,6 +871,39 @@ def _read_pool(threads: int) -> ThreadPoolExecutor:
 # Stores resolved to "ram": their prefetched pages are reclaimable page cache, which free RAM does not subtract.
 _RAM_STORES = weakref.WeakSet()
 _PROMOTE_LOCK = threading.Lock()
+
+
+# Rows per read-ahead task, and tasks at a time: the drive sees this many reads at once.
+_AHEAD_ROWS = 128
+_AHEAD_THREADS = 32
+# Rows read ahead are kept until this many newer bytes were: the page cache drops 4 KB pages first when RAM is short.
+_AHEAD_KEEP_BYTES = 256 << 20
+_AHEAD_POOLS: list = [None, None]
+
+
+def _reset_ahead_pools_in_child():
+    _AHEAD_POOLS[:] = [None, None]
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_ahead_pools_in_child)
+
+
+class _ReadAhead:
+    """The rows of one later batch: sorted unique ids, and per plane their bytes once ``done``."""
+
+    def __init__(self, ids):
+        self.ids, self.rows, self.done, self.pid = ids, None, threading.Event(), os.getpid()
+
+
+def _ahead_pool(readers: bool = True) -> ThreadPoolExecutor:
+    """The read-ahead's readers, or the one thread that hashes a batch's ids and waits for them."""
+    with _READ_POOL_LOCK:
+        i = 0 if readers else 1
+        if _AHEAD_POOLS[i] is None:
+            _AHEAD_POOLS[i] = ThreadPoolExecutor(
+                max_workers=_AHEAD_THREADS if readers else 1, thread_name_prefix="unsloth_frozen_ahead")
+        return _AHEAD_POOLS[i]
 
 
 def _host_claims() -> Optional[int]:
@@ -951,6 +1041,7 @@ class FrozenTableStore:
         self._staging_event = None
         self._staging_lock = threading.Lock()
         self._device_planes: Dict[str, torch.Tensor] = {}
+        self._ahead: Tuple[_ReadAhead, ...] = ()
         self.madvise_calls: List[Tuple[str, int, int, int]] = []
 
         paths, files = [], []
@@ -1024,6 +1115,7 @@ class FrozenTableStore:
                 s.view = None
         self._device_planes.clear()
         self._staging.clear()
+        self._ahead = ()
         if self._pool is not None:
             self._pool.shutdown(wait=True)   # no worker may still read a descriptor released below
             self._pool = None
@@ -1223,9 +1315,21 @@ class FrozenTableStore:
             if b > a:
                 yield s, uniq[a:b] - s.row_start, a, b
 
+    @staticmethod
+    def _drive_is_read(segments) -> bool:
+        """Whether rows spread over ``segments`` come from the drive: threads only slow down cached ones."""
+        some = segments[::-(-len(segments) // 8)]
+        t0 = time.perf_counter()
+        for s, local, a, b in some:
+            np.take(s.view.numpy(), local[::-(-(b - a) * len(some) // 8)].numpy(), axis=0)
+        return time.perf_counter() - t0 > 1e-4
+
     def _read_mmap(self, plane: _Plane, uniq: torch.Tensor, out: torch.Tensor):
         step = max(64, _READ_CHUNK_BYTES // max(1, plane.row_bytes))
         segments = list(self._segments(plane, uniq))
+        few = max(8, uniq.numel() // self.read_threads)
+        if self.mode == "disk" and few < step and self._drive_is_read(segments):
+            step = few  # still one read per thread at once
         n = min(self.read_threads, sum(-(-(b - a) // step) for _, _, a, b in segments))
         # Every caller of this store shares read_threads readers (two gathers at once would otherwise double them).
         # Keyed by pid: a forked child must not inherit slots (or the semaphore's lock) held by parent threads.
@@ -1347,6 +1451,57 @@ class FrozenTableStore:
         step = (len(jobs) + n - 1) // n
         _run_all(self._pool, work, [jobs[i: i + step] for i in range(0, len(jobs), step)])
 
+    def read_ahead(self, ids: torch.Tensor):
+        """Read the rows of these CPU ids, so the lookup that needs them later does not wait for the drive. Any thread;
+        it never takes the slots a lookup reads through."""
+        if self._device_planes:
+            return
+        warm = getattr(self, "warm_stats", None)
+        if warm is not None and warm["seconds"] is not None and "error" not in warm:
+            return  # the whole table was read already
+        uniq = torch.unique(ids.reshape(-1).long(), sorted=True)
+        if uniq.numel() == 0 or int(uniq[0]) < 0 or int(uniq[-1]) >= self.num_rows:
+            return
+        room = _AHEAD_KEEP_BYTES - uniq.numel() * self.row_bytes
+        if room < 0:
+            return
+        batch = _ReadAhead(uniq)
+        kept = [batch]
+        for old in self._ahead:  # newest first
+            room -= old.ids.numel() * self.row_bytes
+            if room < 0:
+                break
+            kept.append(old)
+        self._ahead = tuple(kept)  # replaced, never changed: a lookup walks it without a lock
+        try:
+            rows, tasks = {}, []
+            for name, plane in self.planes.items():
+                out = rows[name] = torch.empty((uniq.numel(), plane.row_bytes), dtype=torch.uint8)
+                for s, local, a, b in self._segments(plane, uniq):
+                    tasks += [(s.view, *part) for part in zip(local.split(_AHEAD_ROWS), out[a:b].split(_AHEAD_ROWS))]
+            # numpy.take as in _read_mmap: GIL-free, and the faults of each thread are one more read in the drive's queue.
+            _run_all(_ahead_pool(), lambda task: np.take(
+                task[0].numpy(), task[1].numpy(), axis=0, out=task[2].numpy()), tasks)
+            batch.rows = rows
+            _bump(read_ahead_rows=uniq.numel())
+        finally:
+            batch.done.set()
+
+    def _rows_read_ahead(self, uniq: torch.Tensor):
+        """(rows by plane, where each id of ``uniq`` is in them, which ids they lack) from the batch read ahead that
+        holds most of ``uniq``, or None. A read of these rows still under way is waited for, not repeated."""
+        for batch in self._ahead:
+            if batch.pid != os.getpid():
+                continue
+            at = torch.searchsorted(batch.ids, uniq).clamp_(max=batch.ids.numel() - 1)
+            lacks = batch.ids[at] != uniq
+            if int(lacks.sum()) * 2 > uniq.numel():
+                continue
+            batch.done.wait()
+            if batch.rows is not None:
+                return batch.rows, at, lacks
+        return None
+
     def gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device) -> Dict[str, torch.Tensor]:
         """Raw uint8 rows for sorted unique int64 CPU ids, on ``device``."""
         pin = device.type == "cuda" and torch.cuda.is_available()
@@ -1358,16 +1513,26 @@ class FrozenTableStore:
 
     def _gather_raw_unique(self, uniq_cpu: torch.Tensor, device: torch.device, pin: bool) -> Dict[str, torch.Tensor]:
         out = {}
+        ahead = self._rows_read_ahead(uniq_cpu) if self._ahead and not self._device_planes else None
+        if ahead is not None:
+            held, at, lacks = ahead
+            missing = uniq_cpu[lacks]
+            _bump(read_ahead_used=uniq_cpu.numel() - missing.numel())
         for name, plane in self.planes.items():
             if name in self._device_planes:
                 dev_plane = self._device_planes[name]
                 out[name] = dev_plane.index_select(0, uniq_cpu.to(dev_plane.device, non_blocking=True)).to(device)
                 continue
             buf = self._staging_buffer(plane, uniq_cpu.numel(), pin)
-            if self.reader == "pread":
-                self._read_pread(plane, uniq_cpu, buf)
+            read = self._read_pread if self.reader == "pread" else self._read_mmap
+            if ahead is None:
+                read(plane, uniq_cpu, buf)
             else:
-                self._read_mmap(plane, uniq_cpu, buf)
+                np.take(held[name].numpy(), at.numpy(), axis=0, out=buf.numpy())
+                if missing.numel():
+                    rest = torch.empty((missing.numel(), plane.row_bytes), dtype=torch.uint8)
+                    read(plane, missing, rest)
+                    buf.numpy()[lacks.numpy()] = rest.numpy()
             out[name] = buf.to(device, non_blocking=True) if pin else (buf if device.type == "cpu" else buf.to(device))
         if pin:
             # Record on the destination card's stream; the current device may be another card.
@@ -1527,7 +1692,7 @@ class UnslothFrozenTableEmbedding(nn.Module):
 
     def _decode_all(self, chunk_rows: int = 1 << 20) -> torch.Tensor:
         store = self.frozen_table_store
-        out = torch.empty((self.num_embeddings, *self.row_shape), dtype=self.table_dtype)
+        out = decoded_table_buffer((self.num_embeddings, *self.row_shape), self.table_dtype)
         for lo in range(0, self.num_embeddings, chunk_rows):
             ids = torch.arange(lo, min(lo + chunk_rows, self.num_embeddings))
             out[lo:lo + ids.numel()] = store.gather(ids, dtype=self.table_dtype).cpu()
@@ -1850,6 +2015,52 @@ def iter_frozen_table_modules(model: nn.Module):
             yield name, module
 
 
+def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], None]]:
+    """A function that takes a batch the model will see later (its CPU ``input_ids``, or a mapping with them) and reads
+    the table rows it looks up in the background, or None when no table of ``model`` is read from host memory or disk.
+
+    A table module with ``_unsloth_ids_of_tokens`` (input_ids, packed_seq_lengths or None -> row ids) takes part. Only
+    a hint: a row it misses is read by the lookup, as without it. ``UNSLOTH_FROZEN_TABLE_READ_AHEAD=0`` turns it off."""
+    if os.environ.get("UNSLOTH_FROZEN_TABLE_READ_AHEAD", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    tables = []
+    for _, module in iter_frozen_table_modules(model):
+        store, ids_of = module.frozen_table_store, getattr(module, "_unsloth_ids_of_tokens", None)
+        if hasattr(store, "read_ahead") and ids_of is not None and store.mode != "gpu":
+            tables.append((weakref.ref(store), ids_of))
+    if not tables:
+        return None
+    waiting = threading.BoundedSemaphore(64)  # gradient accumulation collates all its micro-batches at once
+
+    def read(tokens, lengths):
+        try:
+            for ref, ids_of in tables:
+                store = ref()
+                if store is not None:
+                    store.read_ahead(ids_of(tokens, lengths))
+        except Exception:
+            pass
+        finally:
+            waiting.release()
+
+    def hint(batch):
+        try:
+            tokens, lengths = (batch, None) if isinstance(batch, torch.Tensor) else (
+                batch["input_ids"], batch.get("packed_seq_lengths"))
+            if not isinstance(tokens, torch.Tensor) or tokens.device.type != "cpu" or tokens.dim() != 2:
+                return
+        except Exception:
+            return
+        if waiting.acquire(blocking=False):  # reads that fall this far behind help nobody
+            try:
+                lengths = None if lengths is None else torch.as_tensor(lengths).tolist()
+                _ahead_pool(readers=False).submit(read, tokens.clone(), lengths)
+            except Exception:
+                waiting.release()
+
+    return hint
+
+
 # ----------------------------------------------------------------------------------------------
 # Binding to a checkpoint
 # ----------------------------------------------------------------------------------------------
@@ -2058,6 +2269,49 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
     return make_fp8_tensor_scaled_decode(st_dtype, scale), {"weight_scale": scale.reshape(tuple(scale.shape))}
 
 
+# Set on an nn.Embedding whose checkpoint may store it as fp8 rows and one weight_scale (UNSLOTH_FROZEN_TABLE=gpu).
+SCALED_TABLE_MARK = "_unsloth_maybe_scaled_fp8"
+
+
+@torch.no_grad()
+def scale_fp8_embeddings(model: nn.Module, checkpoint_files, quantizer=None) -> List[str]:
+    """Multiply marked embeddings loaded from fp8 rows by the checkpoint's ``weight_scale``. transformers casts the
+    fp8 rows to the load dtype and drops the scale unless its own fp8 quantizer runs. Returns the scaled names."""
+    marked = [(n, m) for n, m in model.named_modules()
+              if type(m) is nn.Embedding and getattr(m, SCALED_TABLE_MARK, False)]
+    if not marked or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
+        return []
+    method = getattr(getattr(quantizer, "quantization_config", None), "quant_method", None)
+    if str(getattr(method, "value", method)) == "fp8":
+        return []  # FP8Embedding or the dequantizing load applied it
+    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
+    done = []
+    for name, module in marked:
+        found = _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)
+        if not found:
+            continue
+        planes, suffixes = {"weight": [k for k, _ in found]}, {"weight": [x for _, x in found]}
+        try:
+            _, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes)
+        except RuntimeError as e:
+            prefix = found[0][0][: len(found[0][0]) - len(found[0][1])]
+            scales = [k for k in keys if k.startswith(prefix) and "scale" in k[len(prefix):]]
+            if not scales:
+                continue  # rows stored without a scale hold their values
+            raise RuntimeError(f"Unsloth: {name} is stored as fp8 rows with {scales[:2]}, which cannot be applied: "
+                               "only one per-tensor weight_scale is supported.") from e
+        setattr(module, SCALED_TABLE_MARK, False)
+        weight = module.weight
+        # A layer of another pipeline stage is a stand-in without storage.
+        if not extras or weight.is_meta or not all(weight.stride()):
+            continue
+        scale = extras["weight_scale"].reshape(()).to(device=weight.device, dtype=weight.dtype)
+        for rows in weight.data.split(1 << 20):
+            rows.mul_(scale)
+        done.append(name)
+    return done
+
+
 _LOAD_HOOK_INSTALLED = [False]
 _FULL_SAVE = [0]
 
@@ -2092,6 +2346,7 @@ def install_frozen_table_load_hook() -> bool:
         return True
 
     def _bind_after_load(model, checkpoint_files, quantizer):
+        scale_fp8_embeddings(model, checkpoint_files, quantizer)
         unbound = [n for n, m in iter_frozen_table_modules(model) if not m.is_bound]
         if unbound:
             if not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
@@ -2209,10 +2464,11 @@ def _install_save_guard(PreTrainedModel):
     @functools.wraps(original)
     def save_pretrained(self, save_directory, *args, **kwargs):
         _check_save_target(self, save_directory)
-        if not _prepare_full_table_save(self, args, kwargs):
-            return original(self, save_directory, *args, **kwargs)
-        with full_table_export():
-            return original(self, save_directory, *args, **kwargs)
+        with decoded_tables_beside(save_directory):
+            if not _prepare_full_table_save(self, args, kwargs):
+                return original(self, save_directory, *args, **kwargs)
+            with full_table_export():
+                return original(self, save_directory, *args, **kwargs)
 
     save_pretrained._unsloth_frozen_table_guard = True
     PreTrainedModel.save_pretrained = save_pretrained

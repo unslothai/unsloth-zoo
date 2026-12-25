@@ -15,10 +15,11 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """GRPO packed logp keeps its sliding-window length cap, except for models that split packed rows into one row per
-document themselves (Unsloth's DeepSeek-V4.1 sets _unsloth_packed_rows_per_document)."""
+document themselves and models unsloth has checked to keep the window."""
 
 import ast
 import inspect
+import sys
 from types import SimpleNamespace
 
 import unsloth_zoo.rl_replacements as rr
@@ -61,6 +62,33 @@ def test_sliding_window_still_caps_ordinary_models():
 
 def test_models_that_split_rows_per_document_skip_the_cap():
     assert _gate()(_model(128, per_document = True), 300) is True
+
+
+def test_checked_models_skip_the_cap():
+    model = _model(128)
+    model.config._attn_implementation = "sdpa"
+    model._unsloth_packed_rows_keep_window = False
+    assert _gate()(model, 300) is False
+    model._unsloth_packed_rows_keep_window = "sdpa"
+    assert _gate()(model, 300) is True
+    model.config._attn_implementation = "eager"
+    assert _gate()(model, 300) is False
+
+
+def test_reference_rows_run_through_unsloths_uncompiled_forward(monkeypatch):
+    calls = []
+
+    def model(**inputs):
+        calls.append(("plain", inputs))
+        return "plain"
+
+    monkeypatch.delitem(sys.modules, "unsloth.utils.packing", raising = False)
+    assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "plain"
+    assert rr.grpo_first_packed_batch_diff(model, None, None, None) is None
+    packing = SimpleNamespace(packing_reference_forward = lambda model, **inputs: calls.append(("once", inputs)) or "once")
+    monkeypatch.setitem(sys.modules, "unsloth.utils.packing", packing)
+    assert rr.grpo_packing_reference_forward(model, input_ids = 1) == "once"
+    assert calls == [("plain", {"input_ids": 1}), ("once", {"input_ids": 1})]
 
 
 def test_per_document_bins_cap_the_repadded_tokens():

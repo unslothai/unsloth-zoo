@@ -901,6 +901,17 @@ pass
 # Formats whose rows hand back the stored integers unchanged; anything else uses the per-row scan.
 _ARROW_LABEL_SCAN_FORMATS = (None, "python", "numpy", "np", "torch", "pt")
 
+def _any_per_row(flags, offsets):
+    import numpy as np
+    rows = np.zeros(len(offsets) - 1, dtype = bool)
+    # reduceat over non-empty rows only: an empty segment would return its start element.
+    nonempty = offsets[1:] != offsets[:-1]
+    if flags.size:
+        rows[nonempty] = np.logical_or.reduceat(flags, offsets[:-1][nonempty])
+    return rows
+pass
+
+
 def _fully_masked_rows_from_arrow(dataset, batch_size = 10_000):
     """Fully masked `labels` row indices via Arrow; None unless a flat signed-int list column without null tokens."""
     try:
@@ -925,11 +936,7 @@ def _fully_masked_rows_from_arrow(dataset, batch_size = 10_000):
             offsets = np.asarray(column.offsets, dtype = np.int64)
             first, last = int(offsets[0]), int(offsets[-1])
             kept = np.asarray(values.slice(first, last - first)) != -100
-            # reduceat over non-empty rows only: an empty segment would return its start element.
-            nonempty = offsets[1:] != offsets[:-1]
-            masked = np.ones(n, dtype = bool)
-            if kept.size:
-                masked[nonempty] = ~np.logical_or.reduceat(kept, offsets[:-1][nonempty] - first)
+            masked = ~_any_per_row(kept, offsets - first)
             if column.null_count:
                 masked &= np.asarray(column.is_valid())
             dropped.extend((np.flatnonzero(masked) + start).tolist())
@@ -3912,6 +3919,40 @@ def _batched_columns(dataset):
 pass
 
 
+def _rows_with_target(*masks):
+    import numpy as np
+    import pyarrow as pa
+    offsets = target = None
+    for mask in masks:
+        column = mask.combine_chunks()
+        if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)): break
+        values = column.flatten()
+        if column.null_count or values.null_count or not pa.types.is_integer(values.type): break
+        ends = np.asarray(column.offsets, dtype = np.int64)
+        ends = ends - ends[0]
+        if offsets is not None and not np.array_equal(offsets, ends): break
+        kept = np.asarray(values) != 0
+        offsets, target = ends, kept if target is None else target & kept
+    else:
+        return _any_per_row(target, offsets).tolist()
+    return [any(map(all, zip(*row))) for row in zip(*(mask.to_pylist() for mask in masks))]
+pass
+
+
+def _drop_rows_without_target(dataset, mask_columns):
+    """Drop rows with no token where all `mask_columns` are set; a map-style Dataset that loses no rows is returned as-is, since a no-op filter's indices mapping makes later maps gather row by row."""
+    if _batched_columns(dataset):
+        kept = dataset.with_format("arrow").filter(_rows_with_target, batched = True, input_columns = mask_columns)
+        kept = kept.with_format(None, columns = dataset._format_columns, output_all_columns = dataset._output_all_columns)
+    elif len(mask_columns) == 1:
+        column = mask_columns[0]
+        kept = dataset.filter(lambda row: any(row[column]))
+    else:
+        kept = dataset.filter(lambda row: any(map(all, zip(*(row[x] for x in mask_columns)))))
+    return dataset if isinstance(dataset, Dataset) and len(kept) == len(dataset) else kept
+pass
+
+
 # Prompt ids that must continue pc_ids after a skipped span; a shorter unmatched tail counts as a merge.
 _PROMPT_COMPLETION_ANCHOR = 4
 
@@ -4325,7 +4366,7 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
-    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
@@ -4637,7 +4678,8 @@ def sft_prepare_dataset(
                     template_kwargs = dict(example.get("chat_template_kwargs") or {})
                     if training_chat_template is not None:
                         template_kwargs["chat_template"] = training_chat_template
-                    tools = _row_tools(example)
+                    # Match TRL. Llama renders tool instructions even for an empty list.
+                    tools = _row_tools(example) or None
                     prompt = _clean_messages(example["prompt"])
                     completion = _clean_messages(example["completion"])
                     prompt_ids = processing_class.apply_chat_template(
@@ -4742,27 +4784,9 @@ def sft_prepare_dataset(
             if pc_completion_only is None:
                 pc_completion_only = getattr(args, "completion_only_loss", None)
             pc_completion_only = pc_completion_only is None or pc_completion_only
-            if assistant_only_loss and pc_completion_only:
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda assistant_masks, completion_mask: [
-                            any(a and c for a, c in zip(row_a, row_c))
-                            for row_a, row_c in zip(assistant_masks, completion_mask)
-                        ],
-                        batched = True, input_columns = ["assistant_masks", "completion_mask"],
-                    )
-                else:
-                    dataset = dataset.filter(
-                        lambda row: any(a and c for a, c in zip(row["assistant_masks"], row["completion_mask"]))
-                    )
-            elif assistant_only_loss or pc_completion_only:
-                target_mask = "assistant_masks" if assistant_only_loss else "completion_mask"
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda masks: [any(row) for row in masks], batched = True, input_columns = [target_mask],
-                    )
-                else:
-                    dataset = dataset.filter(lambda row: any(row[target_mask]))
+            target_masks = ["assistant_masks"] if assistant_only_loss else []
+            if pc_completion_only: target_masks.append("completion_mask")
+            if target_masks: dataset = _drop_rows_without_target(dataset, target_masks)
         elif do_messages:
             truncate_messages = do_truncation and isinstance(max_seq_length, int) and max_seq_length > 0 and \
                 not locals().get("_unsloth_wrapped_packing", False)
@@ -4787,7 +4811,8 @@ def sft_prepare_dataset(
                 if training_chat_template is not None:
                     template_kwargs["chat_template"] = training_chat_template
                 messages = _clean_messages(example["messages"])
-                tools = _row_tools(example)
+                # Keep this in both map functions so datasets invalidates old tokenized rows.
+                tools = _row_tools(example) or None
                 processed = processing_class.apply_chat_template(
                     messages, tools = tools,
                     tokenize = True, return_dict = True,
@@ -4850,13 +4875,7 @@ def sft_prepare_dataset(
                     )
             if assistant_only_loss:
                 # Truncation can drop every assistant token; such a row has no target.
-                if _batched_columns(dataset):
-                    dataset = dataset.filter(
-                        lambda assistant_masks: [any(row) for row in assistant_masks],
-                        batched = True, input_columns = ["assistant_masks"],
-                    )
-                else:
-                    dataset = dataset.filter(lambda row: any(row["assistant_masks"]))
+                dataset = _drop_rows_without_target(dataset, ["assistant_masks"])
         else:
             if use_desc: _tokenize_map_kwargs["desc"] = f'Unsloth: Tokenizing ["{dataset_text_field}"]'
             import warnings as _w

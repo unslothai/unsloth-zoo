@@ -28,6 +28,7 @@ import math
 import os
 import sys
 import types
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -1607,6 +1608,136 @@ _BF16_STORED_PROJECTIONS = frozenset((
 ))
 
 
+_BF16_TABLE_MIN_NUMEL = 1 << 28
+
+
+@functools.cache
+def _bf16_table_class(base):
+    class Bf16StoredTable(base):
+        """Frozen bf16 weight, fp32 output: base's forward runs in fp32 on the batch's rows, so Gemma's scale rounds as in fp32."""
+        _unsloth_bf16_table = True
+
+        def forward(self, input_ids, *args, **kwargs):
+            weight = self.weight
+            if weight.dtype != torch.bfloat16 or weight.requires_grad or not isinstance(input_ids, torch.Tensor):
+                return super().forward(input_ids, *args, **kwargs)
+            ids, index = torch.unique(input_ids, return_inverse = True)
+            # A view of self, so self's hooks run once; padding_idx indexes the whole table, not these rows.
+            rows = object.__new__(base)
+            rows.__dict__ = {**self.__dict__, "padding_idx": None,
+                             "_parameters": {**self._parameters, "weight": weight.index_select(0, ids).float()}}
+            return base.forward(rows, index, *args, **kwargs)
+
+    Bf16StoredTable.__name__, Bf16StoredTable.__qualname__ = base.__name__, base.__qualname__
+    Bf16StoredTable.__module__ = base.__module__
+    return Bf16StoredTable
+
+
+def bf16_tables_wanted():
+    return os.environ.get("UNSLOTH_CPU_BF16_TABLES", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def map_tables_from_cache(model, resolve):
+    """Maps kept tables copy-on-write from the cached checkpoint, so Windows holds no private RAM copy of them."""
+    import json
+    import mmap
+    import struct
+    tables = {name: module for name, module in model.named_modules()
+              if getattr(module, "_unsloth_bf16_table", False) and module.weight.dtype == torch.bfloat16
+              and not module.weight.requires_grad}
+    if not tables:
+        return 0
+    index = resolve("model.safetensors.index.json")
+    if index is not None:
+        with open(index, encoding = "utf-8") as f:
+            files = {key: resolve(name) for key, name in json.load(f)["weight_map"].items()}
+    else:
+        files = None
+    headers, mapped = {}, 0
+
+    def header(path):
+        if path not in headers:
+            with open(path, "rb") as f:
+                size = struct.unpack("<Q", f.read(8))[0]
+                headers[path] = (8 + size, json.loads(f.read(size)))
+        return headers[path]
+    single = resolve("model.safetensors") if files is None else None
+    if files is None:
+        files = {} if single is None else {key: single for key in header(single)[1] if key != "__metadata__"}
+    for name, module in tables.items():
+        leaf = name.rsplit(".", 1)[-1] + ".weight"
+        keys = [key for key in files if key == leaf or key.endswith("." + leaf)]
+        if len(keys) != 1 or files[keys[0]] is None:
+            continue
+        path, weight = files[keys[0]], module.weight
+        start, entries = header(path)
+        entry = entries[keys[0]]
+        if entry["dtype"] != "BF16" or list(entry["shape"]) != list(weight.shape):
+            continue
+        begin = start + entry["data_offsets"][0]
+        base = begin // mmap.ALLOCATIONGRANULARITY * mmap.ALLOCATIONGRANULARITY
+        with open(path, "rb") as f:
+            view = mmap.mmap(f.fileno(), begin - base + 2 * weight.numel(), access = mmap.ACCESS_COPY, offset = base)
+        table = torch.frombuffer(view, dtype = torch.bfloat16, count = weight.numel(), offset = begin - base).view(weight.shape)
+        rows = torch.linspace(0, weight.shape[0] - 1, 64).long()
+        if torch.equal(table[rows].view(torch.int16), weight.detach()[rows].view(torch.int16)):
+            weight.data = table
+            _MAPPED_TABLES[module] = os.path.realpath(path)
+            mapped += 1
+    return mapped
+
+
+_MAPPED_TABLES = weakref.WeakKeyDictionary()
+
+
+def release_mapped_tables(folder):
+    """Windows refuses to replace a mapped file, so this copies the tables mapped from a file in ``folder`` into RAM first."""
+    released = 0
+    for module, path in list(_MAPPED_TABLES.items()):
+        try:
+            inside = os.path.samefile(folder, os.path.dirname(path)) or any(
+                os.path.realpath(entry.path) == path for entry in os.scandir(folder) if entry.is_symlink())
+        except (OSError, TypeError):
+            continue
+        if inside:
+            module.weight.data = module.weight.data.clone()
+            del _MAPPED_TABLES[module]
+            released += 1
+    return released
+
+
+def widen_trainable_tables(model):
+    widened = 0
+    for module in model.modules():
+        weight = module._parameters.get("weight", None) if getattr(module, "_unsloth_bf16_table", False) else None
+        if weight is not None and weight.requires_grad and weight.dtype == torch.bfloat16:
+            weight.data = weight.data.float()
+            widened += 1
+    return widened
+
+
+def keep_tables_in_bf16(model):
+    """Keeps large frozen embedding tables (not token embeddings or the LM head) in bf16; returns their weights' ids."""
+    if not bf16_tables_wanted():
+        return set()
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    try:  # its dtype is what transformers reports as the model's
+        inputs = model.get_input_embeddings()
+    except Exception:
+        inputs = None
+    skipped = {id(getattr(m, "weight", None)) for m in (head, inputs)}
+    kept = set()
+    for module in model.modules():
+        weight = module._parameters.get("weight", None) if isinstance(module, torch.nn.Embedding) else None
+        if weight is None or id(weight) in skipped or weight.dtype != torch.bfloat16 or weight.device.type != "cpu" \
+                or weight.numel() < _BF16_TABLE_MIN_NUMEL or module.max_norm is not None or "forward" in module.__dict__:
+            continue
+        module.__class__ = _bf16_table_class(type(module))
+        weight.requires_grad_(False)
+        kept.add(id(weight))
+    return kept
+
+
 def store_frozen_linears_in_bf16(model):
     """fp32 training of a bf16 checkpoint: frozen attention / MLP projections stay bf16 (lossless), the rest fp32."""
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
@@ -1616,8 +1747,9 @@ def store_frozen_linears_in_bf16(model):
                 and name.rsplit(".", 1)[-1] in _BF16_STORED_PROJECTIONS:
             module.__class__ = Bf16StoredLinear
             stored.add(id(module.weight))
+    tables = keep_tables_in_bf16(model)
     for param in model.parameters():
-        if id(param) not in stored and param.dtype == torch.bfloat16:
+        if id(param) not in stored and id(param) not in tables and param.dtype == torch.bfloat16:
             param.data = param.data.float()
     for buffer in model.buffers():
         if buffer.dtype == torch.bfloat16:
@@ -1667,6 +1799,25 @@ def cpu_causal_conv1d(hidden_states, weight, bias = None, activation = None, **k
         from transformers.activations import ACT2FN
         out = ACT2FN[activation](out)
     return out.to(hidden_states.dtype)
+
+
+def patch_weight_converter_kwargs():
+    """The CPU twin of patch_transformers_weight_converter_kwargs: drops the arguments only peft 0.19 passes."""
+    try:
+        from transformers.core_model_loading import WeightConverter
+    except ImportError:
+        return
+    original = WeightConverter.__init__
+    if getattr(original, "_unsloth_kwargs_patched", False):
+        return
+    known = set(inspect.signature(original).parameters)
+
+    @functools.wraps(original)
+    def init(self, *args, **kwargs):
+        return original(self, *args, **{k: v for k, v in kwargs.items() if k in known})
+
+    init._unsloth_kwargs_patched = True
+    WeightConverter.__init__ = init
 
 
 def patch_cpu_router_aux_ga(model):
