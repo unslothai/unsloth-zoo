@@ -1397,7 +1397,7 @@ def apply_cpu_security_patches():
     # Guards: deepseek_v41 (DeepSeek-V4.1 port fixes; no-op without it), fp8_partial_block_dequant
     # and hybrid_sliding_masks, fp8_unscaled_guard, nvfp4_expert_global_scale and gemma3_text_rows (only once the module
     # they patch, or import, is imported).
-    names = ["datasets_folder_metadata", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
+    names = ["datasets_folder_metadata", "datasets_same_rows", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
     if "transformers.modeling_utils" in sys.modules:
         names += ["fp8_unscaled_guard", "nvfp4_expert_global_scale"]
     if "transformers.models.gemma3.modeling_gemma3" in sys.modules:

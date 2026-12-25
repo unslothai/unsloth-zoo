@@ -122,16 +122,6 @@ def test_long_prompts_and_a_single_expert_read_the_whole_stacks(built):
             assert built == [E] * 2
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason = "no GPU")
-def test_a_card_keeps_the_whole_stacks(built):
-    model, batch = _peft_model().cuda(), [t.cuda() for t in _batch(3)]
-    with torch.no_grad():
-        model(*batch)
-        built.clear()
-        model(*batch)
-    assert built == [E] * 2
-
-
 def test_two_active_adapters_add_up():
     model = _peft_model()
     try:

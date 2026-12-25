@@ -1951,7 +1951,8 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # ScaleRL options; None reads CUDA Unsloth's UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE / UNSLOTH_GRPO_LOSS_AGGREGATION.
     zero_variance_exclude: bool | None = field(default=None, kw_only=True)
     loss_aggregation: str | None = field(default=None, kw_only=True)
-    # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
+    # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER; unset, on
+    # for the text models it fits.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
 

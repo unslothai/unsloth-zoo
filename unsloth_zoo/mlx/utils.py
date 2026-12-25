@@ -1131,34 +1131,103 @@ def _add_lora():
     return mx.compile(lambda y, z, scale: y + (scale * z).astype(y.dtype), shapeless=True)
 
 
+# One threadgroup per row: its threads add up x @ A, then each writes y + scale * (z @ B) for its share of the outputs.
+_LORA_SOURCE = """
+    uint t = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.y;
+    device const T* values = x + row * D;
+    float z[R];
+    for (uint k = 0; k < R; k++) z[k] = 0;
+    for (uint d = t; d < D; d += THREADS) {
+        float v = float(values[d]);
+        for (uint k = 0; k < R; k++) z[k] = fma(v, a[d * R + k], z[k]);
+    }
+    threadgroup float sums[32 * R];
+    for (uint k = 0; k < R; k++) sums[simdgroup_index_in_threadgroup * R + k] = simd_sum(z[k]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 0; k < R; k++) {
+        z[k] = 0;
+        for (uint g = 0; g < simdgroups_per_threadgroup; g++) z[k] += sums[g * R + k];
+    }
+    for (uint n = t; n < N; n += THREADS) {
+        float delta = 0;
+        for (uint k = 0; k < R; k++) delta = fma(z[k], b[k * N + n], delta);
+        out[row * N + n] = T(float(y[row * N + n]) + float(T(scale[0] * delta)));
+    }
+"""
+_LORA_THREADS, _LORA_ROWS, _LORA_MAX_RANK = 256, range(2, 65), 64  # mx.matmul is as fast on a single row
+_LORA_DRAFTING = [0]  # open contexts that draft tokens: a nested one also stops the launches of the context around it
+
+
+@functools.lru_cache(maxsize=None)
+def _lora_kernel():
+    return mx.fast.metal_kernel(name="unsloth_lora_decode", input_names=["x", "y", "a", "b", "scale"],
+                                output_names=["out"], source=_LORA_SOURCE)
+
+
+def _lora_launch(x, y, a, b, scale):
+    (width, rank), outputs = a.shape, y.shape[-1]
+    return _lora_kernel()(
+        inputs=[x, y, a, b, mx.array([scale], mx.float32)],
+        template=[("T", y.dtype), ("D", width), ("N", outputs), ("R", rank), ("THREADS", _LORA_THREADS)],
+        grid=(_LORA_THREADS, x.size // width, 1), threadgroup=(_LORA_THREADS, 1, 1),
+        output_shapes=[y.shape], output_dtypes=[y.dtype])[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _lora_launch_works(dtype, rank):
+    """Whether this GPU runs the kernel for `rank` and agrees with mx.matmul to the rounding of `dtype`."""
+    if not mx.metal.is_available() or mx.default_device().type != mx.gpu:
+        return False
+    x, y, a, b = (mx.random.normal(shape, key=mx.random.key(i))
+                  for i, shape in enumerate(((3, 1, 320), (3, 1, 352), (320, rank), (rank, 352))))
+    x, y = x.astype(dtype), y.astype(dtype)
+    try:
+        want = y.astype(mx.float32) + 0.01 * ((x.astype(mx.float32) @ a) @ b)
+        off = mx.abs(_lora_launch(x, y, a, b, 0.01).astype(mx.float32) - want).max() / mx.abs(want).max()
+        return off.item() < 0.01
+    except Exception:
+        return False
+
+
 @contextlib.contextmanager
-def lean_lora_calls():
-    """Run mlx-lm's LoRALinear with fewer Metal launches, to the same bits: the scale, cast and sum fuse into one, and
-    projections that share an input (q / k / v, gate / up) share its cast to float32. A decode step on a few
-    rows spends about a third of its time in those launches. Layers in training, which draw dropout, run mlx-lm's own
-    call. UNSLOTH_MLX_LEAN_LORA=0 turns this off. The caller holds the generation lock."""
+def lean_lora_calls(call=None):
+    """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
+    waits take longer than the arithmetic. One-token steps of 2 to 64 rows apply the adapter in one launch (`_LORA_SOURCE`), which
+    rounds differently from mx.matmul but not worse; UNSLOTH_MLX_LORA_KERNEL=0 turns that off. Elsewhere, and where
+    `call` drafts tokens and needs every block width to agree, the bits are mlx-lm's own: the scale, cast and sum fuse
+    into one, and projections that share an input (q / k / v, gate / up) share its cast to float32. Layers in training,
+    which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
+    generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
     stock = LoRALinear.__call__
-    if (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") == "0"
-            or (stock.__module__, stock.__qualname__) != ("mlx_lm.tuner.lora", "LoRALinear.__call__")):
-        yield
-        return
-    add, last = _add_lora(), [None, None]
+    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
+               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    add, last = _add_lora() if install else None, [None, None]
+    single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
+    drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
-    def call(self, x):
+    def lean(self, x):
         # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
         if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
             return stock(self, x)
+        y = self.linear(x)
+        if (single and not _LORA_DRAFTING[0] and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
+                and self.lora_b.dtype == mx.float32 and self.lora_a.shape[1] <= _LORA_MAX_RANK
+                and _lora_launch_works(x.dtype, self.lora_a.shape[1])):
+            return _lora_launch(x, y, self.lora_a, self.lora_b, self.scale)
         if last[0] is not x:
             last[:] = x, x.astype(mx.float32)
-        y, z = self.linear(x), (last[1] @ self.lora_a) @ self.lora_b
+        z = (last[1] @ self.lora_a) @ self.lora_b
         return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
 
-    LoRALinear.__call__ = call
+    _LORA_DRAFTING[0] += drafts
+    if install:
+        LoRALinear.__call__ = lean
     try:
         yield
     finally:
-        if LoRALinear.__call__ is call:
+        _LORA_DRAFTING[0] -= drafts
+        if LoRALinear.__call__ is lean:
             LoRALinear.__call__ = stock
         last[:] = None, None
 
