@@ -222,11 +222,10 @@ def test_gpt_oss_patched_model_forward_has_flex_attention_guard():
     )
 
 
-# 5.x KV pre-alloc exceeds the mask: every eager forward must call _align_kv_to_mask (PR 691).
 
 
 def test_gpt_oss_eager_attention_aligns_kv_to_mask():
-    """Every eager forward must call the KV alignment helper; checked per function, not by global callsite count, so a shared closure still passes."""
+    """Check each forward separately, not by global callsite count, so a shared closure still passes."""
     import ast
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss as _M
@@ -240,7 +239,6 @@ def test_gpt_oss_eager_attention_aligns_kv_to_mask():
     )
 
     tree = ast.parse(src)
-    # Found by name ending, so adding or removing a variant needs no change here.
     forwards = {
         node.name: ast.unparse(node)
         for node in ast.walk(tree)
