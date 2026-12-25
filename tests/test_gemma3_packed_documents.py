@@ -14,6 +14,9 @@ import unsloth_zoo.temporary_patches.gemma as gemma
 from unsloth_zoo.temporary_patches import sdpa_gqa
 
 LENGTHS = (21, 33, 9, 34, 1)
+# The forced float32 path rounds queries and keys to fp16, so the last bit of a CPU matmul moves a logit by up to 1.4e-4.
+# Documents that mix move one by 0.4.
+LOGIT_ATOL = 1e-3
 
 
 @pytest.fixture(params = ["generic", "forced_float32"])
@@ -55,13 +58,14 @@ def test_each_document_reads_only_itself(model):
     documents = _documents()
     alone = torch.cat([model(input_ids = d[None], use_cache = False).logits[0] for d in documents])
     packed = _packed(model, documents)
-    torch.testing.assert_close(packed, alone, atol = 1e-4, rtol = 1e-4)
+    torch.testing.assert_close(packed, alone, atol = LOGIT_ATOL, rtol = 0)
     changed = _packed(model, [_documents(2)[0]] + documents[1:])
     assert torch.equal(changed[LENGTHS[0]:], packed[LENGTHS[0]:])
     weights = [p for p in model.parameters() if p.requires_grad]
     for got, want in zip(torch.autograd.grad(packed.square().sum(), weights),
                          torch.autograd.grad(alone.square().sum(), weights)):
-        torch.testing.assert_close(got, want, atol = 1e-3, rtol = 1e-3)
+        # Up to 3e-4 of the largest gradient on AVX2; documents that mix are off by 0.4 of it.
+        torch.testing.assert_close(got, want, atol = 1e-3 * float(want.abs().max()), rtol = 0)
 
 
 @pytest.mark.parametrize("implementation", ["sdpa", "eager"])
@@ -104,7 +108,7 @@ def test_a_padded_tail_is_its_own_document(model):
     documents = _documents()
     packed = _packed(model, documents)
     padded = _packed(model, documents + [torch.zeros(7, dtype = torch.long)])
-    torch.testing.assert_close(padded[:sum(LENGTHS)], packed, atol = 1e-5, rtol = 1e-5)
+    torch.testing.assert_close(padded[:sum(LENGTHS)], packed, atol = LOGIT_ATOL, rtol = 0)
     mask = (torch.arange(sum(LENGTHS) + 7) < sum(LENGTHS)).long()[None]
     masked = _packed(model, documents + [torch.zeros(7, dtype = torch.long)], attention_mask = mask)
     assert torch.equal(masked[:sum(LENGTHS)], padded[:sum(LENGTHS)])
