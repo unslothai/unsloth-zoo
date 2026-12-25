@@ -17,6 +17,8 @@
 """Video decoding without decord / torchcodec / torchvision.io.read_video (gone in recent torchvision, e.g. 0.29): an
 Apple Silicon MLX install has neither torchvision nor PyAV, only mlx-vlm's opencv-python."""
 
+from types import SimpleNamespace
+
 import pytest
 
 np = pytest.importorskip("numpy")
@@ -243,3 +245,47 @@ def test_resize_without_torchvision_matches_torchvision(monkeypatch):
     got = vision_utils._resize_video(video, 28, 56)
     assert got.dtype == want.dtype and got.shape == want.shape
     assert torch.equal(got, want)
+
+
+def _video_processor(**attributes):
+    from transformers.video_processing_utils import BaseVideoProcessor
+
+    video_processor = type("VideoProcessor", (), {"sample_frames": BaseVideoProcessor.sample_frames})()
+    video_processor.__dict__.update(attributes)
+    return SimpleNamespace(video_processor = video_processor)
+
+
+@pytest.mark.parametrize("hints, start", [
+    ({}, 0), ({"nframes": 4}, 0), ({"nframes": 4, "video_start": 1.0, "video_end": 2.5}, 10),
+])
+@pytest.mark.parametrize("attributes", [
+    {}, {"do_sample_frames": True, "num_frames": 3},
+], ids = ["takes the clip as it is", "fixed count (Gemma 4)"])
+@pytest.mark.parametrize("reader, module", [("_read_video_cv2", "cv2"), ("_read_video_torchvision", "av")])
+def test_the_times_written_next_to_the_frames_are_true(monkeypatch, clip, reader, module, attributes, hints, start):
+    pytest.importorskip(module)
+    monkeypatch.setattr(vision_utils, "_torchvision_read_video", lambda: None)
+    monkeypatch.setattr(vision_utils, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
+    monkeypatch.setattr(vision_utils, "_VIDEO_RATE_FROM_METADATA", True)
+    read = getattr(vision_utils, reader)
+    every_frame, _ = read({"video": clip, "nframes": FRAMES})
+    video, rate = read({"video": clip, **hints})
+    ((video,),), kwargs = vision_utils.video_processor_kwargs(_video_processor(**attributes), [[video]], [rate])
+    metadata, = kwargs["video_metadata"]
+    # Processors write frames_indices / fps into the prompt: the 10 fps file must show that frame at that time.
+    written = torch.tensor(metadata["frames_indices"]) / metadata["fps"]
+    assert torch.equal(every_frame[start + (written * 10).round().long()], video)
+    if not attributes:  # Qwen2.5-VL reads the rate from these three, as before
+        assert len(metadata["frames_indices"]) / metadata["total_num_frames"] * metadata["fps"] == pytest.approx(rate)
+
+
+def test_a_processor_that_samples_again_keeps_its_rate(monkeypatch, clip):
+    # GLM-4V and Kimi pick from these frames by the rate: a corrected one makes them repeat a frame or ask for too many.
+    pytest.importorskip("cv2")
+    monkeypatch.setattr(vision_utils, "_PROCESSOR_TAKES_VIDEO_METADATA", True)
+    monkeypatch.setattr(vision_utils, "_VIDEO_RATE_FROM_METADATA", True)
+    video, rate = vision_utils._read_video_cv2({"video": clip})
+    _, kwargs = vision_utils.video_processor_kwargs(_video_processor(do_sample_frames = True, fps = 2), [[video]], [rate])
+    metadata, = kwargs["video_metadata"]
+    assert "do_sample_frames" not in kwargs
+    assert metadata["fps"] == rate and metadata["frames_indices"] == list(range(len(video)))

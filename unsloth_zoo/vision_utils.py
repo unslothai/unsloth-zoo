@@ -939,16 +939,28 @@ def _read_video_torchvision(
     total_frames, video_fps = (info["total_frames"] if sampled else video.size(0)), video_fps
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: torchvision:  {video_path=}, {total_frames=}, {video_fps=}, time={time.time() - st:.3f}s")
-    nframes = smart_nframes(ele, total_frames=total_frames, video_fps=video_fps)
-    sample_fps = nframes / max(total_frames, 1e-6) * video_fps
+    indices = _sample_frame_indices(ele, total_frames, video_fps)
     if not sampled:
-        video = video[_sample_frame_indices(ele, total_frames, video_fps)]
-    return video, sample_fps
+        video = video[indices]
+    return video, _sampled_fps(indices.tolist(), total_frames, video_fps)
 
 
 def _sample_frame_indices(ele: dict, total_frames: int, video_fps: float) -> torch.Tensor:
     nframes = smart_nframes(ele, total_frames=total_frames, video_fps=video_fps)
     return torch.linspace(0, total_frames - 1, nframes).round().long()
+
+
+class _SampledFps(float):
+    """Frames per second left after sampling. `source`: which frames of the clip were taken, its length in frames, its fps."""
+    source = None
+
+
+def _sampled_fps(indices: list, total_frames: int, video_fps: float) -> _SampledFps:
+    rate = _SampledFps(len(indices) / max(total_frames, 1e-6) * video_fps)
+    if video_fps > 0 and indices[-1] > indices[0]:
+        # Counted from the first frame: a part cut out with `video_start` starts at 0.
+        rate.source = [i - indices[0] for i in indices], total_frames, video_fps
+    return rate
 
 
 def is_decord_available() -> bool:
@@ -1030,8 +1042,7 @@ def _read_video_decord(
     video = torch.from_numpy(video).permute(0, 3, 1, 2)  # asnumpy() returns a fresh array
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: decord:  {video_path=}, {total_frames=}, {video_fps=}, time={time.time() - st:.3f}s")
-    sample_fps = nframes / max(total_frames, 1e-6) * video_fps
-    return video, sample_fps
+    return video, _sampled_fps(idx, total_frames, video_fps)
 
 
 def is_torchcodec_available() -> bool:
@@ -1070,7 +1081,6 @@ def _read_video_torchcodec(
     )
     nframes = smart_nframes(ele, total_frames=total_frames, video_fps=video_fps)
     idx = torch.linspace(start_frame, end_frame, nframes).round().long().tolist()
-    sample_fps = nframes / max(total_frames, 1e-6) * video_fps
     video = decoder.get_frames_at(indices=idx).data
     # Ensure channel-first layout (T, C, H, W). torchcodec returns NHWC.
     if hasattr(video, "ndim") and video.ndim == 4:
@@ -1079,7 +1089,7 @@ def _read_video_torchcodec(
             video = video.permute(0, 3, 1, 2).contiguous()
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: torchcodec:  {video_path=}, {total_frames=}, {video_fps=}, time={time.time() - st:.3f}s")
-    return video, sample_fps
+    return video, _sampled_fps(idx, total_frames, video_fps)
 
 
 def _resize_video(video: torch.Tensor, height: int, width: int) -> torch.Tensor:
@@ -1164,21 +1174,21 @@ def _read_video_cv2(
                 seen += 1
                 while cap.grab():
                     seen += 1
-                return [], len(idx), seen, span, nframes, video_fps
-            return frames, len(idx), seen, span, nframes, video_fps
+                return [], idx, seen, span, video_fps
+            return frames, idx, seen, span, video_fps
         finally:
             cap.release()
 
-    frames, want, seen, span, nframes, video_fps = _decode(None)
-    if len(frames) < want and seen > 0:
+    frames, idx, seen, span, video_fps = _decode(None)
+    if len(frames) < len(idx) and seen > 0:
         # CAP_PROP_FRAME_COUNT is a container estimate; resample on the frames that decoded.
-        frames, want, seen, span, nframes, video_fps = _decode(seen)
-    if len(frames) < want:
-        raise ValueError(f"Unsloth: OpenCV decoded {len(frames)} of {want} frames from `{video_path}`.")
+        frames, idx, seen, span, video_fps = _decode(seen)
+    if len(frames) < len(idx):
+        raise ValueError(f"Unsloth: OpenCV decoded {len(frames)} of {len(idx)} frames from `{video_path}`.")
     video = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: cv2:  {video_path=}, {span=}, {video_fps=}, time={time.time() - st:.3f}s")
-    return video, nframes / max(span, 1e-6) * video_fps
+    return video, _sampled_fps(idx, span, video_fps)
 
 
 VIDEO_READER_BACKENDS = {
@@ -1468,6 +1478,8 @@ def video_processor_kwargs(processor, videos, fps):
     are sampled down to that count here instead and the processor told not to resample.
     Rate samplers (Qwen3-VL, 2 fps) would thin a clip whose message asked for a higher `fps`, so
     they are told the same (see `_second_sampling_loses_frames`).
+    Most processors write each frame's time (`frames_indices` / `fps`) into the prompt. The n frames read from a file span
+    n - 1 gaps, so a clock of 1 / rate per frame runs slow: a file is described by the frames that were read (`_SampledFps`).
     """
     flat = [v for per_example in videos for v in per_example]
     fps = list(fps) if isinstance(fps, (list, tuple)) else ([fps] * len(flat) if fps is not None else [])
@@ -1478,6 +1490,9 @@ def video_processor_kwargs(processor, videos, fps):
     # Processors that count the frames per clip take short clips as they are; older ones stack the clips into one
     # tensor, so there every clip gets exactly cap frames and short ones repeat some.
     stacks = "num_frames_per_video" not in (getattr(video_processor, "model_input_names", None) or ())
+    as_is = bool(cap) or _second_sampling_loses_frames(video_processor, fps)
+    # A processor that samples these frames again picks them by the rate, so there the rate stays as it was.
+    exact = as_is or not getattr(video_processor, "do_sample_frames", False)
     metadata, new_videos, i = [], [], 0
     for per_example in videos:
         kept = []
@@ -1487,21 +1502,25 @@ def video_processor_kwargs(processor, videos, fps):
             if cap and (n > cap or (n < cap and stacks)):
                 indices = torch.linspace(0, n - 1, cap).round().long().tolist()
                 video = video[indices] if hasattr(video, "shape") else [video[j] for j in indices]
-            rate = float(fps[i])
+            rate, source = float(fps[i]), getattr(fps[i], "source", None)
             i += 1
-            metadata.append({
+            entry = {
                 "total_num_frames": n,
                 "fps": rate,
                 "duration": n / rate if rate > 0 else None,
                 "frames_indices": indices,
-            })
+            }
+            if exact and source is not None and len(source[0]) == n:
+                picked, total_frames, file_fps = source
+                entry.update(total_num_frames = total_frames, fps = file_fps, frames_indices = [picked[j] for j in indices])
+            metadata.append(entry)
             kept.append(video)
         new_videos.append(kept)
     kwargs = {"video_metadata": metadata}
     if not _VIDEO_RATE_FROM_METADATA:
         # transformers 4.x Qwen2.5-VL still takes the rate from fps= and ignores the metadata
         kwargs["fps"] = collapse_fps(fps)
-    if cap or _second_sampling_loses_frames(video_processor, fps):
+    if as_is:
         kwargs["do_sample_frames"] = False
     return new_videos, kwargs
 
