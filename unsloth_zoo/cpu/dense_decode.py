@@ -16,6 +16,7 @@
 
 import copy
 import os
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -77,6 +78,95 @@ def _decode(module, kind, dtype):
     return dequantize_4bit(module.weight.data, quant_state = state).reshape(state.shape).to(dtype)
 
 
+# module -> (weight key, kind of pack, pack): the unpacked weights of 4-bit layers in the matmul library's own 16-bit
+# layout, kept between rollouts (the base is frozen). Weak, so a deepcopy or a freed model carries none.
+_KEPT = weakref.WeakKeyDictionary()
+_KEPT_RAM_SHARE = 0.25
+
+
+def _kept_enabled():
+    return os.environ.get("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "").strip().lower() not in ("0", "false", "no", "off")
+
+
+def release_kept_packs(model):
+    return sum(_KEPT.pop(module, None) is not None for module in model.modules())
+
+
+def _pack_kind(rows, found, model):
+    """The library that packs this model's 4-bit weights here: "onednn" (bf16), "fbgemm" (fp16, fp32 maths) or None."""
+    if not _kept_enabled() or not model.training or rows is None or not 1 <= rows <= 64:
+        return None
+    module, kind = found[0]
+    if kind == "bnb":
+        dtype = module.compute_dtype
+    else:
+        dtype = _autocast_dtype() or next((p.dtype for p in model.parameters() if p.requires_grad), None)
+    from .runtime import cpu_bf16_supported
+    if dtype == torch.bfloat16 and cpu_bf16_supported():
+        from .onednn_decode import _available
+        return "onednn" if rows >= 2 and _available(torch.bfloat16) else None
+    if dtype == torch.float32 and not cpu_bf16_supported():
+        from .fp16_decode import fp16_decode_available
+        return "fbgemm" if fp16_decode_available() else None
+    return None
+
+
+def _build_packs(found, how, rows):
+    """{module: (key, how, pack)} for every 4-bit layer, from _KEPT or new; None when they do not fit in RAM."""
+    from .runtime import _local_world_size, available_ram
+    missing = [(module, kind) for module, kind in found
+               if (_KEPT.get(module) or (None, None))[:2] != (_key(module, kind), how)]
+    if missing:
+        size = 2 * sum(module.in_features * module.out_features for module, _ in missing)
+        available = available_ram()
+        if available is None or size * _local_world_size() > _KEPT_RAM_SHARE * available:
+            return None
+    if how == "onednn":
+        from .onednn_decode import _pack
+        with torch.inference_mode(False), torch.no_grad():
+            for module, kind in missing:
+                _KEPT[module] = (_key(module, kind), how, _pack(_decode(module, kind, torch.bfloat16), torch.bfloat16, rows))
+    elif missing:
+        import collections
+        from concurrent.futures import ThreadPoolExecutor
+        from .fp16_decode import _fbgemm_engine, _quantized_engine
+        workers, waiting = max(1, torch.get_num_threads()), collections.deque()
+        with torch.inference_mode(False), torch.no_grad(), _quantized_engine(_fbgemm_engine()), ThreadPoolExecutor(workers) as pool:
+            for module, kind in missing:
+                weight = _decode(module, kind, torch.float32)
+                waiting.append((module, _key(module, kind), pool.submit(torch.ops.quantized.linear_prepack_fp16, weight, None)))
+                if len(waiting) > workers:
+                    done, key, result = waiting.popleft()
+                    _KEPT[done] = (key, how, result.result())
+            for done, key, result in waiting:
+                _KEPT[done] = (key, how, result.result())
+    return {module: _KEPT[module] for module, _ in found}
+
+
+def _kept_forward(module, kind, forward, entry):
+    key, how, pack = entry
+    dtype = torch.bfloat16 if how == "onednn" else torch.float32
+    multiply, fp16 = torch.ops.mkldnn._linear_pointwise, torch.ops.quantized.linear_dynamic_fp16
+
+    def wrapped(x, *args, **kwargs):
+        if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel() or _key(module, kind) != key \
+                or (_autocast_dtype() or dtype) != dtype or (kind == "gguf" and (_autocast_dtype() or x.dtype) != dtype) \
+                or (kind == "bnb" and module.compute_dtype != dtype):
+            return forward(x, *args, **kwargs)
+        ENGAGED[0] += 1
+        bias = None if module.bias is None else module.bias.to(dtype)
+        rows = x.to(dtype).reshape(-1, x.shape[-1]).contiguous()
+        if how == "onednn":
+            y = multiply(rows, pack, bias, "none", [], "")
+        else:
+            y = fp16(rows, pack)
+            if bias is not None:
+                y += bias
+        y = y.view(*x.shape[:-1], y.shape[-1])
+        return y.to(x.dtype) if kind == "bnb" else y
+    return wrapped
+
+
 def _autocast_dtype():
     try:
         return torch.get_autocast_dtype("cpu") if torch.is_autocast_enabled("cpu") else None
@@ -114,8 +204,8 @@ def _dense_forward(module, kind, forward, room):
 
 
 class dense_decode:
-    def __init__(self, model, new_tokens = None):
-        self.model, self.new_tokens = model, new_tokens
+    def __init__(self, model, new_tokens = None, rows = None):
+        self.model, self.new_tokens, self.rows = model, new_tokens, rows
         self.active = 0
         self._patched = []
 
@@ -139,8 +229,16 @@ class dense_decode:
             found, room = self._eligible()
         except Exception:
             found, room = [], [0]
+        packs = None
+        if found:
+            try:
+                how = _pack_kind(self.rows, found, self.model)
+                packs = _build_packs(found, how, self.rows) if how else None
+            except Exception:
+                packs = None
         for module, kind in found:
-            module.forward = _dense_forward(module, kind, module.forward, room)
+            module.forward = _dense_forward(module, kind, module.forward, room) if packs is None else \
+                _kept_forward(module, kind, module.forward, packs[module])
             self._patched.append(module)
         self.active = len(self._patched)
         return self
