@@ -263,6 +263,8 @@ jobs:
             echo "unsloth install attempt $attempt failed, retrying in 15s"; sleep 15
           done
           pip install pytest==9.0.3 pyyaml==6.0.2
+          # Only vLLM brings msgspec, and the LoRA request test compares against its structs.
+          pip install msgspec
           # gguf is not a dependency of the zoo, and unsloth goes in --no-deps, so
           # without this every test that reads a GGUF back skips at
           # `pytest.importorskip("gguf")`: 73 of them, the whole post conversion

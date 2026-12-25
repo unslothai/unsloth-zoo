@@ -82,7 +82,6 @@ dependencies = [
     "hf_transfer ; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "pillow",
     "regex",
-    "msgspec",
     "typing_extensions",
     "filelock",
     # Imported at module level by llama_cpp, rl_environments and vision_utils. It used to arrive
@@ -141,7 +140,6 @@ core = [
     "cut_cross_entropy ; python_version >= '3.10'",
     "pillow",
     "regex",
-    "msgspec",
     "typing_extensions",
     "filelock",
     # Imported at module level by llama_cpp, rl_environments and vision_utils. It used to arrive
