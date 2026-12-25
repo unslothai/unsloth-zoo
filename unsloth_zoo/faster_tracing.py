@@ -144,11 +144,65 @@ def plain_stack_texts():
     return True
 
 
+_SYNTHESIZED = "_unsloth_synthesized"
+
+
+def one_tensor_per_kind():
+    """For every new operation the FakeTensor cache builds the result a second time, symbolic shape included, only to
+    compare its dispatch keys with the first one: 0.3 ms, 21,700 times in a first step of Gemma 4 E2B. The keys do not
+    depend on the shape, so one such tensor per kind is enough."""
+    import functools
+    import inspect
+    import re
+
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
+
+    info = FakeTensorMode._get_output_info_for_cache_entry
+    if getattr(info, _FLAG, False):
+        return True
+    build = FakeTensorMode._output_from_cache_entry
+    source = inspect.getsource(info)
+    # The second tensor must be used for its keys and nothing else.
+    if (source.count("self._output_from_cache_entry(") != 1 or len(re.findall(r"\bsynth_output\b", source)) != 2
+            or "torch._C._dispatch_key_set(synth_output)" not in source):
+        return False
+
+    def reuse(mode, state, entry, *rest):   # torch 2.15 dropped an argument
+        outputs = getattr(entry, "output_infos", None)
+        metadata = outputs[0].metadata if outputs else None
+        if metadata is None or metadata.layout is not torch.strided:
+            return build(mode, state, entry, *rest)
+        kind = (metadata.dtype, metadata.device, metadata.requires_grad, metadata.is_conj, metadata.is_neg,
+                outputs[0].view_idx is not None, torch.is_inference_mode_enabled())
+        known = mode.__dict__.setdefault(_SYNTHESIZED, {})
+        if kind not in known:
+            known[kind] = build(mode, state, entry, *rest)
+        return known[kind]
+
+    @functools.wraps(info)
+    def checked_once(self, *args, **kwargs):
+        output = args[-1] if args else None
+        if kwargs or (isinstance(output, torch.Tensor) and has_free_unbacked_symbols(output)):
+            return info(self, *args, **kwargs)   # building it may fail for sizes that depend on data: torch's check
+        # On the mode, not the class: a cache hit still builds its tensor.
+        self.__dict__["_output_from_cache_entry"] = functools.partial(reuse, self)
+        try:
+            return info(self, *args, **kwargs)
+        finally:
+            del self.__dict__["_output_from_cache_entry"]
+
+    setattr(checked_once, _FLAG, True)
+    FakeTensorMode._get_output_info_for_cache_entry = checked_once
+    return True
+
+
 def patch_faster_tracing():
     """Idempotent; a step that this torch does not offer is left out."""
     if not _enabled():
         return False
-    for step in (raise_sympy_cache, fewer_collections_while_compiling, plain_stack_texts):
+    for step in (raise_sympy_cache, fewer_collections_while_compiling, plain_stack_texts, one_tensor_per_kind):
         try:
             step()
         except Exception as error:
