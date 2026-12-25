@@ -1451,7 +1451,6 @@ _SHARDS_BEING_WRITTEN = []
 
 
 def _removes_unfinished_shards(func):
-    """A merge that fails leaves no half-written shard behind."""
     @functools.wraps(func)
     def merge(*args, **kwargs):
         try:
@@ -1491,8 +1490,6 @@ def _merge_and_overwrite_lora(
     decoder = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Merges LoRA and overwrites the safetensors file it was merged to (written from source_path when given; `decoder`,
-    # a `_fp8_shard_decoder`, decodes a quantized shard as the merge reads it)
     if base_model_is_quantized and quant_type == "mxfp4" and save_method != "mxfp4":
         if UNSLOTH_ENABLE_LOGGING:
             logger.info("mxfp4 quantized model detected. Using safe rewrite strategy (requires temporary disk space).")
@@ -3195,7 +3192,6 @@ class _ShardOnDisk:
         return name in self._where
 
     def put(self, names, offset, data):
-        """Writes `data`, the bytes of the tensors `names`, at their place: `offset` in the file."""
         self._file.seek(offset)
         self._file.write(data)
         for name in names: self._where[name] = (*self._expected[name], self._slots[name])
@@ -3245,15 +3241,12 @@ pass
 
 
 class _DecodedShard:
-    """A quantized shard as its 16-bit file, for `_merge_and_overwrite_lora`: a tensor is decoded when it is read, and a
-    merged one goes to its place in `tensors` (a `_ShardOnDisk`). `decode(name)`: one tensor of the 16-bit file."""
     def __init__(self, tensors, decode):
         self._tensors, self._decode = tensors, decode
         self.length_of_header = tensors.length_of_header
         self.header_metadata = tensors.header_metadata  # with __metadata__, which a rewrite for a grown vocabulary keeps
         entries = {k: v["data_offsets"] for k, v in self.header_metadata.items() if k != "__metadata__"}
         starts = sorted((8 + self.length_of_header + start, stop, k) for k, (start, stop) in entries.items())
-        # The tensors inside each entry: itself, or the experts of a stack.
         self._inside, self._names = {k: [] for k in entries}, {start: k for start, _, k in starts}
         for name, slot in tensors._slots.items():
             owner = name if name in self._inside else starts[bisect.bisect_right(starts, (slot, float("inf"))) - 1][2]
@@ -3926,8 +3919,6 @@ def _collect_fp8_weight_keys(save_directory, filenames, sources = None):
 pass
 
 def _fp8_shards_the_merge_can_decode(save_directory, filenames, sources, model):
-    """The shards that hold every scale of their FP8 / NVFP4 weights and the whole stack of their experts: decoding and
-    merging them takes one pass. The others are decoded first, all of them, and merged after that."""
     try:
         headers = {f: _read_shard_header(sources.get(f) or os.path.join(save_directory, f))[1] for f in filenames}
     except (OSError, ValueError):
@@ -4009,7 +4000,6 @@ pass
 def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False, drop_kv_scales = False, model = None, sources = None, result = None):
     # All Unsloth Zoo code licensed under LGPLv3
     # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard (read from `sources` when it is there).
-    # The block gets the shard as a `_DecodedShard` and may merge into it; what it did not write is decoded and written after it.
     sources = {} if sources is None else sources
     result = [] if result is None else result
     if header_cache is not None:
@@ -4174,7 +4164,6 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
         )
 
         def _decode(name):
-            """(tensor `name` of the 16-bit file, whether it was quantized)"""
             key = stored[name]
             if key in other_nvfp4_companions or (key.endswith(".scale") and _is_dot_scale_buffer(key[: -len(".scale")])):
                 # A module's own `.scale` buffer beside a canonical weight scale: kept as is, even when FP8-typed.
@@ -4268,7 +4257,6 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
 
 @_removes_unfinished_shards
 def _merge_and_overwrite_lora_fp8(*args, **kwargs):
-    """`_fp8_shard_decoder` from end to end: (LoRAs merged, keys of the shard)."""
     result = []
     with _fp8_shard_decoder(*args, result = result, **kwargs): pass
     return tuple(result)
@@ -7611,7 +7599,7 @@ def merge_and_overwrite_lora(
             and any(isinstance(k, str) and (".experts" in k or ".moe" in k) for k in lora_weights)):
         if UNSLOTH_ENABLE_LOGGING:
             logger.info("FP8 MoE-expert LoRA detected: dequantizing to 16bit, then merging experts.")
-        # A shard on its own is decoded while its LoRAs are merged; a trained tensor the base never had needs the decoded files first.
+        # Single pass unless a trained tensor the base never had needs the decoded files first.
         if _single_pass_merge and not _unbacked_trained_tensors(
             lora_weights,
             _disk_module_shapes(save_directory, final_safetensors_list, sources = _deferred_sources)[0],

@@ -204,7 +204,7 @@ def test_a_merge_reads_and_writes_the_decoded_shard(tmp_path):
         assert sorted(shard.keys()) == names and shard.header_metadata["__metadata__"] == META
         assert all(torch.equal(shard.get_tensor(name), ref[name]) for name in names)
         file = su._MergedShardReader(shard, shard)
-        for _ in range(2):  # a second LoRA on a tensor adds to the first
+        for _ in range(2):
             merged = file.get_tensor(names[1]) + 1
             assert su._write_tensor_direct_torch(
                 shard, shard.header_metadata, shard.length_of_header, names[1], merged, torch.bfloat16, required = True)

@@ -266,7 +266,6 @@ def test_a_shard_with_whole_stacks_is_written_once(tmp_path, monkeypatch, scenar
     ("qwen3_moe", "block_fp8", 1, 0), ("qwen3_moe", "nvfp4", 4, 0),
 ])
 def test_an_expert_lora_is_merged_while_the_shard_is_decoded(tmp_path, monkeypatch, family, kind, shards, grow):
-    """One pass where a shard holds its scales and stacks, else two: the files are the same."""
     from unsloth_zoo import saving_utils
     decoded, in_place = [], []
     decode, shard = saving_utils._fp8_shard_decoder, saving_utils._InPlaceShard
@@ -279,7 +278,7 @@ def test_an_expert_lora_is_merged_while_the_shard_is_decoded(tmp_path, monkeypat
         (tmp_path / run).mkdir()
         out = _case(family, kind, shards, "experts", tmp_path / run, grow = grow, reload = False)
         assert len(decoded) == shards
-        # Overwritten after they were decoded: all of them without the single pass, else those that share a stack or a scale.
+        # Overwritten in place: every shard without the single pass, else only those sharing a stack or scale.
         assert len(in_place) == shards if run == "0" else len(in_place) < shards or (family, shards) == ("gemma4", 3)
         files.append({name: open(os.path.join(out, name), "rb").read() for name in sorted(os.listdir(out))})
     assert files[0] == files[1] and sum(name.endswith(".safetensors") for name in files[0]) == shards
