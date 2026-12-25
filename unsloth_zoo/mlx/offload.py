@@ -989,6 +989,8 @@ class DiskEmbedding(nn.Module):
         object.__setattr__(self, "_ram", ram)
         object.__setattr__(self, "_advised_decode", False)
         object.__setattr__(self, "_tree_reader", None)
+        object.__setattr__(self, "_stageable", len(widths) == 1 and all(
+            not table.resident and all(field.apart is None for field in table.fields) for table in tables))
         object.__setattr__(self, "_planes", None)
         object.__setattr__(self, "_plane_start", 0)
         object.__setattr__(self, "_plane_files", None if cache is None else _plane_files(tables))
@@ -1016,10 +1018,7 @@ class DiskEmbedding(nn.Module):
         return values.reshape(*x.shape, self.dims)
 
     def _can_stage(self, count):
-        widths = [f.row_bytes for f in self._tables[0].fields]
-        return (count <= _STAGED_ROWS and not any(table.resident for table in self._tables)
-                and not any(f.apart is not None for table in self._tables for f in table.fields)
-                and all([f.row_bytes for f in table.fields] == widths for table in self._tables))
+        return count <= _STAGED_ROWS and self._stageable
 
     def _staged(self, x, *, submitted = None):
         """(lookup, fill): fill runs first; None when x is too big or a table is resident."""

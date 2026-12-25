@@ -1163,6 +1163,7 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     from unsloth_zoo.mlx import _memory, ane
 
     table, module = _ram_table(tmp_path, fraction = 0.5)
+    assert table._staged(mx.array([[3]])) is None   # its first rows are in memory
     cache = table._ram
     cache.step = 200
     monkeypatch.setattr(_memory, "_squeezed_bytes", lambda: 0)  # other apps' load on this Mac
