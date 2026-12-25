@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
 """Training on a frozen 4-bit / packed GGUF base on a CPU: from the third step on, each unpacked weight is kept while
 train() runs and RAM is free (with the rollout packs at most 35% of it, and 2 GB stay free at a step's peak). The losses and gradients are the same bits as without, and leaving frees the weights."""
 
