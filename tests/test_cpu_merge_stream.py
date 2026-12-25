@@ -527,3 +527,86 @@ def test_a_light_embedding_lora_survives_the_block_writer():
         saved = torch.frombuffer(bytearray(out.getvalue()), dtype = torch.bfloat16).view(base.shape).float()
         kept[rounded] = float(((saved - base) * delta).sum() / delta.square().sum())
     assert 0.9 < kept[torch.bfloat16] < 1.1 and kept[torch.float32] < 0.8, kept
+
+
+@pytest.fixture
+def hub(monkeypatch, tmp_path):
+    """transformers' upload, stopped before the Hub: the files of each push land in tmp_path / <n>."""
+    import shutil
+    from types import SimpleNamespace
+    from transformers.utils import hub as hf_hub
+    pushed = []
+
+    def upload(self, folder, repo_id, *args, **kwargs):
+        target = tmp_path / f"push{len(pushed)}"
+        shutil.copytree(folder, target)
+        pushed.append((target, repo_id, kwargs.get("revision")))
+        return SimpleNamespace(pr_revision = None, repo_url = SimpleNamespace(repo_id = repo_id))
+    created = []
+    create = lambda repo_id, **kwargs: created.append(repo_id) or SimpleNamespace(repo_id = repo_id)
+    monkeypatch.setattr(hf_hub.PushToHubMixin, "_upload_modified_files", upload)
+    if hasattr(hf_hub, "create_repo"):
+        monkeypatch.setattr(hf_hub, "create_repo", create)
+    if hasattr(hf_hub, "hf_api"):
+        monkeypatch.setattr(hf_hub, "hf_api", lambda *a, **k: SimpleNamespace(create_repo = create))
+    monkeypatch.setattr(hf_hub, "create_and_tag_model_card", lambda *a, **k: SimpleNamespace(save = lambda path: None))
+    monkeypatch.chdir(tmp_path)
+    pushed.append(created)
+    return pushed
+
+
+@pytest.mark.parametrize("dtype", [None, "float32"])
+@pytest.mark.parametrize("base", [torch.bfloat16, torch.float32])
+def test_a_merged_push_uploads_the_same_files_without_copying_the_model(hub, monkeypatch, tmp_path, base, dtype):
+    import copy
+    from unsloth_zoo.cpu import loader
+    model = _lora_llama(base)
+    method = "merged_float32" if dtype else "merged_16bit"
+    loader._merged_copy(model, method)[0].save_pretrained(tmp_path / "before")
+    weights = {k: v.clone() for k, v in model.state_dict().items()}
+    copies, deepcopy = [], copy.deepcopy
+    monkeypatch.setattr(copy, "deepcopy", lambda x, *a: (copies.append(x) if isinstance(x, torch.nn.Module) else None) or deepcopy(x, *a))
+    loader.push_to_hub_merged(model, "user/repo", revision = "branch", **({"dtype": dtype} if dtype else {}))
+    (folder, repo, revision), = hub[1:]
+    assert not copies and (repo, revision) == ("user/repo", "branch")
+    want = {f.name: f.read_bytes() for f in (tmp_path / "before").iterdir()}
+    assert {f.name: f.read_bytes() for f in folder.iterdir()} == want
+    assert "save_pretrained" not in vars(model.get_base_model())
+    assert all(torch.equal(v, weights[k]) for k, v in model.state_dict().items())
+
+
+def test_a_model_that_cannot_stream_is_pushed_from_a_copy(hub, monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
+    model = _lora_llama(torch.bfloat16)
+    loader.save_pretrained_merged(model, str(tmp_path / "saved"))
+    loader.push_to_hub_merged(model, "user/repo")
+    assert (hub[1][0] / "model.safetensors").read_bytes() == (tmp_path / "saved" / "model.safetensors").read_bytes()
+
+
+def test_a_refused_merge_leaves_no_repo_on_the_hub(hub, monkeypatch):
+    from unsloth_zoo.cpu import loader
+
+    def refuse(*args, **kwargs):
+        raise NotImplementedError("4-bit")
+    monkeypatch.setattr(loader, "_stream_merged_save", refuse)
+    with pytest.raises(NotImplementedError):
+        loader.push_to_hub_merged(_lora_llama(), "user/repo")
+    assert hub == [[]]
+
+
+def test_a_merged_save_frees_the_rollout_packs(monkeypatch, tmp_path):
+    """They stay after train(), so that a second train() need not pack again, but not beside an export."""
+    from unsloth_zoo.cpu import dense_decode, fp16_decode, loader, onednn_decode
+    model = _lora_llama(torch.bfloat16)
+    layer = model.get_base_model().model.layers[0].mlp.down_proj.get_base_layer()
+    for packs in (dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS):
+        packs[layer] = (None, None, object())
+    loader.save_pretrained_merged(model, str(tmp_path / "lora"), save_method = "lora")
+    assert layer in dense_decode._KEPT
+    held = []
+    original = loader._stream_merged_save
+    monkeypatch.setattr(loader, "_stream_merged_save", lambda *a, **k: held.append(
+        [layer in p for p in (dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS)]) or original(*a, **k))
+    loader.save_pretrained_merged(model, str(tmp_path / "merged"))
+    assert held == [[False] * 3]
