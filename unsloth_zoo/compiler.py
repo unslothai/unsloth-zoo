@@ -8126,7 +8126,7 @@ def unsloth_compile_transformers(
 
     import transformers.trainer
 
-    # Not exec'd into this module's globals: Trainer's `logger` and `logging` would replace the ones used here.
+    # Not exec'd into this module's globals: Trainer's `logger` and `logging` would replace this module's.
     loop_globals = globals() | {
         name: value for name, value in vars(transformers.trainer).items() if not name.startswith("__")
     }

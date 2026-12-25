@@ -696,7 +696,6 @@ def test_unsloth_compile_transformers_emits_parseable_cache(
 
 
 def test_a_compile_leaves_the_names_of_the_compiler_module_alone(monkeypatch):
-    """Trainer's `logger` used to replace the zoo's, whose warnings then followed Transformers' verbosity."""
     from unsloth_zoo.log import logger
     trainer = importlib.import_module("transformers.trainer")
     before = {name: value for name, value in vars(compiler).items() if name in vars(trainer) and not name.startswith("__")}
