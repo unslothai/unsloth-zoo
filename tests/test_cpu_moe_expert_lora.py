@@ -540,3 +540,18 @@ def test_packed_expert_stacks_take_the_float_stack_rank(packed_leaves):
     assert _lora_shapes(packed) == want
     config = packed.peft_config["default"]
     assert not config.rank_pattern and not config.alpha_pattern
+
+
+@pytest.mark.parametrize("line", ["LoRA cost of these experts", None])
+def test_expert_lora_cost_line_comes_before_the_adapters(line, capsys, monkeypatch):
+    model, seen = _model("llama"), []
+
+    def note(self, config):
+        seen.append((config.r, any("lora_" in n for n, _ in self.named_parameters())))
+        return line
+
+    monkeypatch.setattr(type(model), "unsloth_expert_lora_cost_note", note, raising = False)
+    out = _peft(model)
+    assert seen == [(4, False)] and any("lora_" in n for n, _ in out.named_parameters())
+    printed = capsys.readouterr().out.splitlines()
+    assert printed.count(str(line)) == (1 if line else 0)

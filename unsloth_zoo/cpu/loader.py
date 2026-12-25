@@ -2316,7 +2316,7 @@ class FastCPUModel:
             task_type = task,
             **kwargs,
         )
-        # Before the adapters exist, as on GPU: what LoRA on this model's routed experts adds.
+        # Before the adapters exist, so it is readable above an out-of-memory error.
         cost_note = getattr(model, "unsloth_expert_lora_cost_note", None)
         note = cost_note(config) if callable(cost_note) else None
         if note:
