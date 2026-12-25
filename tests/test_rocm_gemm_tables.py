@@ -516,7 +516,7 @@ def test_vllm_starts_inside_for_children():
     source = (ROOT / "unsloth_zoo" / "vllm_utils.py").read_text(encoding = "utf-8")
     start = source.index("rocm_gemm_tables.for_children():")
     assert start < source.index("AsyncLLMEngine.from_engine_args(", start) < source.index("llm = LLM(**engine_args)", start) < start + 1500
-    assert "        if return_args:\n            rocm_gemm_tables.put_back()" in source
+    assert "        if return_args:\n            _warn_padded_vocab_for_serve(config)\n            rocm_gemm_tables.put_back()" in source
 
 
 def test_other_cards_run_nothing(install, monkeypatch):
