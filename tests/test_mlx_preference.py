@@ -5749,7 +5749,7 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     monkeypatch.setattr(vllm_utils, "load_lora", lambda model, load_tensors: events.append(("load", load_tensors)) or request)
     monkeypatch.setattr(vllm_utils, "release_lora", lambda model, used: events.append(("release", used)))
     # (finish_reason, stop_reason, token_ids), vLLM keeping the stopping token: EOS (2), the length cap, a stop
-    # string, and a custom stop token, which TRL counts as truncated since no EOS ends it.
+    # string and a custom stop token, both at the length limit, which counts them as truncated.
     finishes = [("stop", None, [1, 2]), ("length", None, [1, 1, 1]), ("stop", "\n\n", [1, 1]), ("stop", 77, [1, 77])]
 
     class Engine:

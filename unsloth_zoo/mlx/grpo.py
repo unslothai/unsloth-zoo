@@ -1681,7 +1681,7 @@ class GRPOBatchPlan:
         prompt or expands it to other tokens than the trainer scores."""
         from vllm import SamplingParams as VLLMSamplingParams
 
-        from ..score_centering import _lift_engine_max_logprobs
+        from unsloth_zoo.score_centering import _lift_engine_max_logprobs
         from .vllm_utils import load_lora, release_lora, untruncated_logprobs
 
         head = self.sampler_head if self.captures else None
