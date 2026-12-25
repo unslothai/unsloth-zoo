@@ -695,6 +695,18 @@ def test_unsloth_compile_transformers_emits_parseable_cache(
         )
 
 
+def test_a_compile_keeps_the_zoo_logger_and_the_banner(monkeypatch):
+    """The training loop imports Trainer's names into compiler.py; Trainer's logger must not replace the zoo's, whose
+    warnings would then follow Transformers' verbosity."""
+    from unsloth_zoo.log import logger
+    monkeypatch.setattr(compiler, "logger", logger)
+    _compile_and_get_cache("llama", monkeypatch)
+    assert compiler.logger is logger
+    loop = transformers.Trainer._inner_training_loop
+    assert loop.__name__ == "_fast_inner_training_loop" and "logger" not in loop.__code__.co_names
+    assert loop.__globals__["trainer_logger"] is importlib.import_module("transformers.trainer").logger
+
+
 # Headline smoke test: gemma3 end-to-end on installed transformers.
 
 

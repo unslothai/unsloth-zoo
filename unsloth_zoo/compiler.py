@@ -8129,9 +8129,11 @@ def unsloth_compile_transformers(
     items_in_trainer = dir(transformers.trainer)
     good_items = []
     for item in items_in_trainer:
-        if not item.startswith("__") and item in inner_training_loop:
+        if item != "logger" and not item.startswith("__") and item in inner_training_loop:
             good_items.append(item)
     pass
+    # Under its own name: a plain `logger` would replace this module's and drop its warnings when Transformers is set to errors only.
+    good_items.append("logger as trainer_logger")
     exec(
         "from transformers.trainer import (" + ", ".join(x for x in good_items) + ")",
         globals(),
@@ -8198,6 +8200,7 @@ def unsloth_compile_transformers(
         "is_torch_xla_available()",
         "False",
     )
+    inner_training_loop = re.sub(r"(?<![\w.])logger\b", "trainer_logger", inner_training_loop)
     exec(inner_training_loop, globals())
     # Defined by the exec(inner_training_loop, globals()) directly above.
     Trainer._inner_training_loop = _fast_inner_training_loop  # noqa: F821
