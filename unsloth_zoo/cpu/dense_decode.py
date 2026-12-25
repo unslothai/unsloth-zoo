@@ -105,21 +105,16 @@ def _fits_fp16(weight):
     return bool(((half - weight).norm(dim = 1) <= _FP16_ROW_ERROR * weight.norm(dim = 1)).all())
 
 
-def _pack_library(found, model, rows):
+def _pack_library(dtype, model, rows):
     """"onednn" (bf16 weights and maths) or "fbgemm" (fp16 weights, float32 maths) where one serves this rollout."""
     if not _kept_enabled() or not model.training or rows is None or not 1 <= rows <= 64:
         return None
     from .runtime import cpu_bf16_supported
-    bf16 = cpu_bf16_supported()
-    autocast = _autocast_dtype()
-    for module, kind in found:
-        if (module.compute_dtype if kind == "bnb" else autocast or torch.float32) != (torch.bfloat16 if bf16 else torch.float32):
-            return None
-    if bf16:
+    if cpu_bf16_supported():
         from .onednn_decode import _available
-        return "onednn" if rows >= 2 and _available(torch.bfloat16) else None
+        return "onednn" if dtype == torch.bfloat16 and rows >= 2 and _available(torch.bfloat16) else None
     from .fp16_decode import fp16_decode_available
-    return "fbgemm" if fp16_decode_available() else None
+    return "fbgemm" if dtype == torch.float32 and fp16_decode_available() else None
 
 
 def _dense_head(model):
@@ -176,26 +171,48 @@ def _build_fbgemm(missing, rows):
             finish()
 
 
-def _kept_forward(module, kind, forward, entry):
-    key, library, pack = entry
-    dtype = torch.bfloat16 if library == "onednn" else torch.float32
-    if library == "onednn":
-        from .onednn_decode import _multiply
+class _rollout_packs:
+    """The packs of one generate, looked up or built at its first call: only then is the dtype known in which the layers
+    compute (accelerate puts autocast around the model's forward)."""
 
+    def __init__(self, model, found, rows):
+        self.model, self.found, self.rows = model, found, rows
+        self.dtype, self.library, self.packs = None, None, {}
+
+    def get(self, module, dtype):
+        if self.dtype is None:
+            self.dtype = dtype
+            try:
+                self.library = _pack_library(dtype, self.model, self.rows)
+                if self.library is not None:
+                    found = self.found if self.library == "onednn" else [f for f in self.found if f[1] != "head"]
+                    self.packs = _kept_packs(found, self.library, self.rows) or {}
+            except Exception:
+                self.packs = {}
+        return self.packs.get(module) if dtype == self.dtype else None
+
+
+def _kept_forward(module, kind, own, dense, packs):
+    """Answers from the module's pack. Without one ``dense`` (its unpacked weight) does; ``own``, the layer's forward,
+    takes a prompt too long for the fp16 kernel, so that no unpacked copy stays beside the pack."""
     def wrapped(x, *args, **kwargs):
+        if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
+            return own(x, *args, **kwargs)
         autocast = _autocast_dtype()
-        if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel() \
-                or autocast not in (None, dtype) or _key(module, kind) != key \
-                or (module.compute_dtype if kind == "bnb" else autocast or x.dtype) != dtype:
-            return forward(x, *args, **kwargs)
-        rows = x.reshape(-1, x.shape[-1])
+        dtype = module.compute_dtype if kind == "bnb" else autocast or x.dtype
+        entry = packs.get(module, dtype) if autocast in (None, dtype) else None
+        rows = x.numel() // x.shape[-1]
+        if entry is None or entry[2] is None or entry[0] != _key(module, kind):
+            return dense(x)
+        if entry[1] == "fbgemm" and rows > _FBGEMM_MAX_ROWS:
+            return own(x)
+        flat = x.reshape(rows, x.shape[-1]).to(dtype).contiguous()
         bias = None if module.bias is None else module.bias.to(dtype)
-        if library == "onednn":
-            y = _multiply(rows.to(dtype).contiguous(), pack, bias)
-        elif rows.shape[0] > _FBGEMM_MAX_ROWS:
-            return forward(x)
+        if entry[1] == "onednn":
+            from .onednn_decode import _multiply
+            y = _multiply(flat, entry[2], bias)
         else:
-            y = torch.ops.quantized.linear_dynamic_fp16(rows.to(dtype).contiguous(), pack)
+            y = torch.ops.quantized.linear_dynamic_fp16(flat, entry[2])
             if bias is not None:
                 y += bias
         ENGAGED[0] += 1
@@ -266,20 +283,11 @@ class dense_decode:
             found, room = self._eligible()
         except Exception:
             found, room = [], [0]
-        packs = {}
-        if found:
-            try:
-                library = _pack_library(found, self.model, self.rows)
-                if library is not None:
-                    head = _dense_head(self.model) if library == "onednn" else []
-                    packs = _kept_packs(found + head, library, self.rows) or {}
-                    found = found + head if packs else found
-            except Exception:
-                packs = {}
-        for module, kind in found:
-            entry = packs.get(module)
-            module.forward = _dense_forward(module, kind, module.forward, room) if entry is None or entry[2] is None else \
-                _kept_forward(module, kind, module.forward, entry)
+        head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
+        packs = _rollout_packs(self.model, found + head, self.rows)
+        for module, kind in found + head:
+            dense = module.forward if kind == "head" else _dense_forward(module, kind, module.forward, room)
+            module.forward = _kept_forward(module, kind, module.forward, dense, packs)
             self._patched.append(module)
         self.active = len(self._patched)
         return self

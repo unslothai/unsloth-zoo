@@ -141,3 +141,32 @@ def test_training_forward_reads_the_4bit_weights(monkeypatch, float32_cpu):
     layer(x).sum().backward()
     assert layer.decodes == 1 and dd.ENGAGED[0] == before
     assert isinstance(layer, PackedLinear)
+
+
+def test_a_long_prompt_leaves_no_unpacked_copy(monkeypatch, float32_cpu):
+    model = _model("gguf").train()
+    layer = model.model.layers[0].self_attn.q_proj
+    _generate(model)
+    want = torch.randn(2, 200, layer.in_features)
+    with torch.no_grad(), dd.dense_decode(model, 8, 2):
+        layer.decodes, before = 0, dd.ENGAGED[0]
+        first, second = layer(want), layer(want)
+        assert layer.decodes == 2 and dd.ENGAGED[0] == before  # the layer's own forward, nothing kept
+        layer(want[:, :1])
+        assert layer.decodes == 2 and dd.ENGAGED[0] == before + 1
+    assert torch.equal(first, second)
+
+
+def test_autocast_around_the_forward_decides_the_dtype(monkeypatch):
+    """accelerate wraps the model's forward in autocast: at generate's start there is none yet."""
+    seen = []
+    monkeypatch.setattr(dd, "_pack_library", lambda dtype, model, rows: seen.append(dtype))
+    model = _model("gguf").train()
+    inner = model.model.forward
+
+    def forward(*args, **kwargs):
+        with torch.autocast("cpu", dtype = torch.bfloat16):
+            return inner(*args, **kwargs)
+    model.model.forward = forward
+    _generate(model)
+    assert seen == [torch.bfloat16]
