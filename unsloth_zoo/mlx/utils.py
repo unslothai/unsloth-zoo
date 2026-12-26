@@ -19581,6 +19581,9 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
             _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
     finally:
+        if getattr(model, "_unsloth_tables_read_to_save", ()):
+            from .batch_rows import forget_ngram_tables
+            forget_ngram_tables(model, path)
         mx.clear_cache()
 
 
@@ -19660,10 +19663,6 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         readme = path / "README.md"
         if not readme.exists():
             readme.write_text("---\nlibrary_name: mlx\ntags:\n- mlx\n- unsloth\n---\n")
-
-    if getattr(caller_model, "_unsloth_tables_read_to_save", ()) and not dequantize:
-        from .batch_rows import forget_ngram_tables
-        forget_ngram_tables(caller_model, path)
 
     print(f"Unsloth: Merged model saved to {path}")
 

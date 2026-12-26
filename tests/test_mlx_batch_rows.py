@@ -489,16 +489,24 @@ def test_a_whole_model_save_reads_an_unread_ngram_table(hashed):
                    for name, value in tree_flatten(kept.parameters()))
 
 
+@pytest.mark.parametrize("dequantize", [False, True])
 @pytest.mark.parametrize("same_folder", [False, True])
-def test_after_a_whole_model_save_the_table_is_out_of_memory_again(hashed, tmp_path, same_folder):
+def test_after_a_whole_model_save_the_table_is_out_of_memory_again(hashed, tmp_path, monkeypatch, same_folder, dequantize):
     model, kept, size = hashed
     gc.collect()
     before = mx.get_active_memory()
     with batch_rows.tables_on_disk(model, lambda *_: None) as run:
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda tokens: model.language_model.model(tokens, None), inputs = [model.state]))
-        utils.refuse_released_vision(model, "saving")
-        assert mx.get_active_memory() - before > 0.9 * size and not run.on_disk()
-        batch_rows.forget_ngram_tables(model, tmp_path if same_folder else tmp_path / "other")
+        written = []
+
+        def write(model, *_):
+            assert mx.get_active_memory() - before > 0.9 * size and not run.on_disk()
+            written.append(all(mx.array_equal(value, dict(tree_flatten(model.parameters()))[name]).item()
+                               for name, value in tree_flatten(kept.parameters())))
+
+        monkeypatch.setattr(utils, "_write_merged_model", write)
+        utils.save_merged_model(model, None, tmp_path if same_folder else tmp_path / "other", dequantize)
+        assert written == [True]
         assert bool(run.on_disk()) is bool(model._unsloth_unread_tables) is not same_folder
         assert mx.array_equal(step(TOKENS), kept.language_model.model(TOKENS, None)).item()  # the run goes on
         gc.collect()
