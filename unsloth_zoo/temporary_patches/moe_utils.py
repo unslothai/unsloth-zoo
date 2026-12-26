@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 import torch
 import torch.nn.functional as F
+from collections import OrderedDict
 import contextlib
 import inspect
 import json
@@ -1083,6 +1084,60 @@ _SIGNATURE_EXTRA = 1
 # Trailing checksum entries of a packed signature, not group boundaries.
 _SIGNATURE_WIDTH = len(_SIGNATURE_STRIDES) + _SIGNATURE_EXTRA
 
+_ROUTING_SIG_CACHE_ENABLED = os.environ.get("UNSLOTH_ROUTING_SIG_CACHE", "1") != "0"
+_ROUTING_SIG_CACHE_MAX = 32
+_ROUTING_SIG_MAX_HIDDEN = 65536
+_ROUTING_SIG_CACHE_LOCK = threading.Lock()
+_ROUTING_SIG_WEIGHTS_CACHE = OrderedDict()
+
+
+def _clear_routing_signature_cache():
+    with _ROUTING_SIG_CACHE_LOCK:
+        _ROUTING_SIG_WEIGHTS_CACHE.clear()
+
+
+def _routing_signature_weights(hidden, device, dtype):
+    hidden = int(hidden)
+    dev_index = device.index
+    if device.type == "cuda" and dev_index is None:
+        dev_index = torch.cuda.current_device()
+    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    can_read = (
+        _ROUTING_SIG_CACHE_ENABLED
+        and 0 < hidden <= _ROUTING_SIG_MAX_HIDDEN
+        and device.type != "meta"
+        and not torch.compiler.is_compiling()
+        and not dispatch_modes_active()
+    )
+    can_write = can_read and not capturing
+    key = (hidden, device.type, dev_index, dtype)
+    if can_read:
+        with _ROUTING_SIG_CACHE_LOCK:
+            cached = _ROUTING_SIG_WEIGHTS_CACHE.get(key)
+            if cached is not None:
+                if not capturing:
+                    _ROUTING_SIG_WEIGHTS_CACHE.move_to_end(key)
+                return cached
+    with torch.no_grad():
+        ramp = torch.linspace(1.0, 2.0, hidden, device = device, dtype = torch.float32)
+        if capturing:
+            # Avoid unpinned host-to-device copy during CUDA graph capture; bit-identical to broadcast multiply.
+            weights = torch.stack([torch.sin(ramp * s) for s in _SIGNATURE_STRIDES], dim = 1).to(dtype)
+        else:
+            # Irrational stride: a linear ramp alone sums the same under a reversal.
+            strides = torch.tensor(_SIGNATURE_STRIDES, device = device, dtype = torch.float32)
+            weights = torch.sin(ramp.unsqueeze(1) * strides).to(dtype)
+    if can_write and type(weights) is torch.Tensor and not is_cpp_fake_tensor(weights):
+        with _ROUTING_SIG_CACHE_LOCK:
+            existing = _ROUTING_SIG_WEIGHTS_CACHE.get(key)
+            if existing is not None:
+                _ROUTING_SIG_WEIGHTS_CACHE.move_to_end(key)
+                return existing
+            while len(_ROUTING_SIG_WEIGHTS_CACHE) >= _ROUTING_SIG_CACHE_MAX:
+                _ROUTING_SIG_WEIGHTS_CACHE.popitem(last = False)
+            _ROUTING_SIG_WEIGHTS_CACHE[key] = weights
+    return weights
+
 
 def _routing_signature(inputs, offsets):
     """Offsets plus an order-sensitive checksum: a fixed pseudo-random projection of the sorted rows (not a sum) so
@@ -1092,13 +1147,7 @@ def _routing_signature(inputs, offsets):
     hidden = inputs.shape[-1]
     # Autocast off: only one of forward/backward may see it, which would raise a spurious routing error.
     with torch.autocast(device_type = inputs.device.type, enabled = False):
-        weights = torch.linspace(
-            1.0, 2.0, hidden, device = inputs.device, dtype = torch.float32)
-        # Irrational stride: a linear ramp alone sums the same under a reversal.
-        strides = torch.tensor(
-            _SIGNATURE_STRIDES, device = inputs.device, dtype = torch.float32)
-        weights = torch.sin(
-            weights.unsqueeze(1) * strides).to(inputs.dtype)
+        weights = _routing_signature_weights(hidden, inputs.device, inputs.dtype)
         # Several projections: a single dot maps rows orthogonal to it to zero, hiding their swaps.
         rows = (inputs @ weights).float()
         # vector_norm accumulates in fp32 without an x.float() copy; dtype is promoted as it rejects narrowing.
