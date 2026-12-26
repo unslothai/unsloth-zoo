@@ -578,6 +578,12 @@ def _keeps_ungated_experts(module) -> bool:
     return runs_packed_ungated_experts(module)
 
 
+def _transformers_decodes_fp8_rows(model: nn.Module, stack: str) -> bool:
+    """unsloth's loader leaves FP8 with a scale per row to transformers, in 16 bit, where that can join the experts."""
+    joins = getattr(sys.modules.get("unsloth.models.packed_expert_loader"), "_transformers_joins_experts", None)
+    return joins is None or joins(model, stack)
+
+
 def _fused_expert_stacks(model: nn.Module) -> list:
     out = []
     for name, module in model.named_modules():
@@ -724,6 +730,8 @@ def packed_expert_stack_bytes(
         for leaf, p in (("gate_up_proj" if gated else "up_proj", gu), ("down_proj", dn)):
             share = p.numel() / total
             out[f"{name}.{leaf}" if name else leaf] = (int((codes + kept) * share), int(kept * share))
+    if formats == {"fp8_row"} and _transformers_decodes_fp8_rows(model, "gate_up_proj" if gated else "up_proj"):
+        return {}
     return out if len(formats) == 1 or formats == {"nvfp4", "fp8_row"} else {}
 
 
