@@ -17520,20 +17520,21 @@ def _mlx_stacked_expert_tensor_names(model, tensor_names):
 
 @contextlib.contextmanager
 def _mlx_module_state_restored(modules):
-    """Restores each mlx module's dict entries (parameters, children and the lists that hold them) and plain attributes
+    """Restores each mlx module's dict entries (parameters, children, the lists and dicts that hold them) and plain attributes
     on exit; state inside plain objects it merely references is not reached."""
     state = [(module, dict(module) if isinstance(module, dict) else None,
               dict(vars(module))) for module in modules]
-    pending, lists = [value for _, items, _ in state for value in (items or {}).values()], []
+    pending, held = [value for _, items, _ in state for value in (items or {}).values()], []
     while pending:
-        if isinstance(value := pending.pop(), list):
-            lists.append((value, list(value)))
-            pending += value
+        if isinstance(value := pending.pop(), list) or type(value) is dict:  # a Module is a dict too
+            held.append((value, value.copy()))
+            pending += value.values() if type(value) is dict else value
     try:
         yield
     finally:
-        for value, items in lists:
-            value[:] = items
+        for value, items in held:
+            value.clear()
+            (value.update if type(value) is dict else value.extend)(items)
         for module, items, attributes in state:
             if items is not None:
                 # Through `dict`: `Module.update` reads a nested parameter tree.
@@ -19558,7 +19559,8 @@ def _save_model_files(path, model):
                 mx.eval(batch)
                 for value in batch:
                     if value.size:
-                        stream.write(memoryview(value.reshape(-1).view(mx.uint8)))
+                        # Not flat: a dimension is an int32, and one tensor can be over 2 GB.
+                        stream.write(memoryview(mx.contiguous(mx.atleast_1d(value)).view(mx.uint8)))
                 batch, value = [], None
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))

@@ -17,6 +17,7 @@
 """Quantized-state detection for the merged_4bit save path, enumerated across every MLX quantized type and grid, not just affine 4-bit."""
 
 import importlib
+import json
 import sys
 
 import pytest
@@ -262,8 +263,6 @@ def test_merged_4bit_save_hands_the_live_model_back_unchanged(tmp_path):
 
 def test_merged_4bit_save_still_writes_a_quantized_checkpoint(tmp_path):
     """Restoring the live model must not walk back the artifact."""
-    import json
-
     from unsloth_zoo.mlx.utils import save_merged_model
 
     model = _tiny_llama(mx.float32)
@@ -316,8 +315,6 @@ def test_a_failed_merged_4bit_save_still_returns_the_model(tmp_path, monkeypatch
 
 def test_unquantized_vlm_merge_does_not_claim_to_be_quantized(tmp_path):
     """The VLM bail-out saves full precision, so it must not label it 4-bit."""
-    import json
-
     pytest.importorskip("mlx_vlm")
 
     from unsloth_zoo.mlx.utils import save_merged_model
@@ -339,8 +336,6 @@ def test_unquantized_vlm_merge_does_not_claim_to_be_quantized(tmp_path):
 
 def test_vlm_merge_strips_a_grid_that_lives_on_model_config(tmp_path):
     """_get_model_config falls back to model.config and model.args, so sanitizing only _config leaves raw mlx-vlm models writing a stale grid."""
-    import json
-
     pytest.importorskip("mlx_vlm")
 
     from unsloth_zoo.mlx.utils import save_merged_model
@@ -379,6 +374,8 @@ def test_a_merged_save_gives_a_trained_model_back(tmp_path, how):
             module.lora_b = mx.ones_like(module.lora_b) * 0.01
     held_in_a_list = nn.QuantizedLinear.from_linear(nn.Linear(64, 64), 64, 4)
     model.extra = [held_in_a_list]
+    held_in_a_dict = nn.QuantizedLinear.from_linear(nn.Linear(64, 64), 64, 4)
+    model.named = {"proj": held_in_a_dict}
     before = dict(tree_flatten(model.parameters()))
     kinds = [type(module) for _, module in model.named_modules()]
     assert any("lora" in name for name in before)
@@ -388,7 +385,7 @@ def test_a_merged_save_gives_a_trained_model_back(tmp_path, how):
         save_merged_model(model, _StubTokenizer(), tmp_path / folder, **how)
         contents.append({name: value for file in sorted((tmp_path / folder).glob("*.safetensors"))
                          for name, value in mx.load(str(file)).items()})
-    assert model.extra[0] is held_in_a_list
+    assert model.extra[0] is held_in_a_list and model.named["proj"] is held_in_a_dict
     assert [type(module) for _, module in model.named_modules()] == kinds
     after = dict(tree_flatten(model.parameters()))
     assert after.keys() == before.keys() and all(mx.array_equal(after[name], before[name]) for name in before)
@@ -437,3 +434,20 @@ def test_merged_files_are_what_mlx_writes(tmp_path):
         assert value.dtype == got[0][name].dtype and value.shape == got[0][name].shape
         assert mx.array_equal(value, got[0][name]).item(), name
     assert (tmp_path / "mlx/model.safetensors.index.json").read_text() == (tmp_path / "ours/model.safetensors.index.json").read_text()
+
+
+def test_a_merged_save_writes_a_tensor_over_2_gb(tmp_path):
+    """Its bytes do not fit the int32 of one dimension: gemma-3-27b's embedding in 16-bit is 2.8 GB."""
+    from unsloth_zoo.mlx.utils import _save_model_files
+
+    model, shape = nn.Module(), (2**15, 2**15 + 8)
+    model.weight = mx.broadcast_to(mx.array(7, mx.uint16), shape)
+    _save_model_files(tmp_path, model)
+    file = tmp_path / "model.safetensors"
+    with open(file, "rb") as stream:
+        header = int.from_bytes(stream.read(8), "little")
+        assert json.loads(stream.read(header))["weight"]["shape"] == list(shape)
+        stream.seek(-4, 2)
+        assert stream.read() == b"\7\0\7\0"
+    assert file.stat().st_size == 8 + header + 2 * shape[0] * shape[1]
+    file.unlink()
