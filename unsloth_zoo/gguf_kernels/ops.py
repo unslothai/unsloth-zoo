@@ -3,7 +3,9 @@
 
 """Public GGUF kernel entry points: Triton kernels on CUDA / ROCm, torch reference elsewhere."""
 
+import contextlib
 import os
+import threading
 from typing import List, Optional
 
 import torch
@@ -462,6 +464,11 @@ def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
 def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None):
     qk, bs = GGML_BLOCK[ggml_type]
     row_bytes = ggml_row_bytes(ggml_type, K if trans_b else N)
+    has_bias = _bias_kind(bias)
+    if grouped and has_bias == 2 and BLOCK_M > 16:
+        # Same sum, but Triton builds a different loop. Starting from the LoRA term is up to 11% faster with 32 rows per tile and more,
+        # and up to 39% slower with 16 (RTX 3090, 4060 Ti, 5060 Ti).
+        has_bias = 3
     pair_q4_k, iq_groups = _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, x2.device)
     # Tile configs from an L4 sweep; the value axis must hold whole blocks.
     if BLOCK_M <= 32:
@@ -483,7 +490,7 @@ def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, tra
         x2 if sched is None else sched, _table(x2.device),
         M, N, K, E, R, row_bytes, x2.stride(0), out.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, TRANS_B = trans_b, GROUPED = grouped,
-        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = _bias_kind(bias), HOST_SCHED = host_sched,
+        E_POW2 = 1 << max(E - 1, 0).bit_length(), HAS_BIAS = has_bias, HOST_SCHED = host_sched,
         BLOCK_M = BLOCK_M, BLOCK_N = BLOCK_N, BLOCK_K = BLOCK_K, SPLIT = ggml_type in _SPLIT_MM,
         PAIR_Q4_K = pair_q4_k, IQ_GROUPS = iq_groups,
         num_warps = warps, num_stages = stages, enable_fp_fusion = True,
@@ -788,34 +795,51 @@ def _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
     return mode in ("1", "true", "yes", "on") or _fma_dot(x.device) or _few_rows_pay_on_rocm(x.device)
 
 
-def _gemv_grouped_launch(x2, packed, ggml_type, out, counts, M, N, K, E):
+def _gemv_grouped_launch(x2, packed, ggml_type, out, counts, M, N, K, E, addend = None):
     qk, bs = GGML_BLOCK[ggml_type]
     # The one-row GEMV's tile (4 rows x 512 values per step), so each row is that kernel's product.
     BLOCK_N, NB = 4, max(1, 512 // qk)
     # Triton < 3.3 (and gfx1151 Triton 3.2) scan a replicated layout wrongly: row ends come from torch.
     sched = torch.cumsum(counts, 0).to(torch.int32) if (_OLD_TRITON or is_rocm_torch()) else None
     _tk.gemv_grouped_kernel[(M, -(-N // BLOCK_N))](
-        x2, packed, out, counts, counts if sched is None else sched, _table(x2.device),
-        M, N, K, E, ggml_row_bytes(ggml_type, K), x2.stride(0), out.stride(0),
+        x2, packed, out, counts, counts if sched is None else sched, x2 if addend is None else addend, _table(x2.device),
+        M, N, K, E, ggml_row_bytes(ggml_type, K), x2.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
         TYPE = ggml_type, QK = qk, BS = bs, E_POW2 = 1 << max(E - 1, 0).bit_length(), HOST_SCHED = sched is not None,
-        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True), num_warps = 4,
+        BLOCK_N = BLOCK_N, NB = NB, SPLIT = _gemv_split(ggml_type, one_row = True),
+        HAS_ADD = addend is not None, num_warps = 4,
         enable_fp_fusion = True,
     )
     return out
 
 
-def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
+# Products that a kernel added to a given tensor (the LoRA term) before it rounded, and those that took it afterwards.
+GROUPED_ADDEND_STATS = {"kernel": 0, "after": 0}
+
+
+def _add_after(out, addend):
+    if addend is None:
+        return out
+    GROUPED_ADDEND_STATS["after"] += 1
+    return out.add_(addend)
+
+
+def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
+    """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
     inner, outer = (K, N) if trans_b else (N, K)
     M = x.shape[0]
     out = torch.empty((M, outer), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
+    if addend is not None:
+        addend = addend.contiguous()
     if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         try:
             with torch.cuda.device(x.device):
-                return _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
-                                            M, N, K, E)
+                _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
+                                     M, N, K, E, addend)
+            GROUPED_ADDEND_STATS["kernel"] += addend is not None
+            return out
         except Exception as err:
             if not _launch_ok(err):
                 raise
@@ -833,8 +857,10 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     if fused:
         try:
             with torch.cuda.device(x.device):
-                return _mm_launch(x.contiguous(), packed, ggml_type, out, None, counts.to(torch.int32).contiguous(),
-                                  M, outer, inner, E, N, trans_b, True)
+                _mm_launch(x.contiguous(), packed, ggml_type, out, addend, counts.to(torch.int32).contiguous(),
+                           M, outer, inner, E, N, trans_b, True)
+            GROUPED_ADDEND_STATS["kernel"] += addend is not None
+            return out
         except Exception as err:
             if not _launch_ok(err):
                 raise
@@ -846,7 +872,9 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
     if not _no_host_sync(x.device) and _device_chunks_ok(x):
         try:
             with torch.cuda.device(x.device):
-                return _grouped_device_chunks(x, packed, ggml_type, (E, N, K), counts, trans_b, out, per)
+                _grouped_device_chunks(x, packed, ggml_type, (E, N, K), counts, trans_b, out, per, addend)
+            GROUPED_ADDEND_STATS["kernel"] += addend is not None
+            return out
         except Exception as err:
             if not _launch_ok(err):
                 raise
@@ -854,7 +882,7 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
             _warn_fallback("grouped GEMM over device-side chunks", err)
         # Retry outside the handler so the failed window's decode is freed; del out keeps the peak at one output.
         del out
-        return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b)
+        return _grouped_impl(x, packed_in, ggml_type, shape, counts, trans_b, addend)
     if _no_host_sync(x.device):
         # In a capture, or a decode step planned for one, the expert bounds must stay on the device.
         ends = torch.cumsum(counts.to(torch.int64), 0)
@@ -868,9 +896,10 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
                 out = torch.where(keep, x @ (we.t() if trans_b else we), out)
             # Free before the next decode allocates, else two chunks are alive at once.
             del w, we
-        return out
+        return _add_after(out, addend)
     ends = torch.cumsum(counts.to(torch.int64), 0).tolist()
     spans = [(e, ends[e - 1] if e else 0, end) for e, end in enumerate(ends) if end > (ends[e - 1] if e else 0)]
+    on_cpu = addend is not None and x.device.type == "cpu"
     for c in range(0, len(spans), per):
         chunk = spans[c:c + per]
         e0, e1 = chunk[0][0], chunk[-1][0] + 1
@@ -879,14 +908,19 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b):
         else:
             blocks = packed.index_select(0, _expert_index([e for e, _, _ in chunk], packed.device))
         w = _dequantize_impl(blocks, ggml_type, (len(chunk), N, K), x.dtype)
-        if not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
+        if on_cpu:
+            for i, (_, start, end) in enumerate(chunk):
+                we = w[i].float()
+                out[start:end] = (x[start:end].float() @ (we.t() if trans_b else we)).add_(addend[start:end])
+            del we
+        elif not _chunk_grouped_mm(x, w, chunk, trans_b, out) and not _chunk_expert_mm(x, w, chunk, trans_b, out):
             for i, (_, start, end) in enumerate(chunk):
                 we = w[i]
                 out[start:end] = x[start:end] @ (we.t() if trans_b else we)
             del we
         # Free before the next decode allocates, else two chunks are alive at once.
         del w, blocks
-    return out
+    return out if on_cpu else _add_after(out, addend)
 
 
 _GROUPED_TORCH_MM_FAILED = set()
@@ -974,7 +1008,7 @@ def _device_chunks_ok(x):
     return mg.triton_grouped_available(x.device)
 
 
-def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per):
+def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, per, addend = None):
     """Chunked fallback without host reads: each window's GEMM writes only its own experts' rows of out."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     E, N, K = shape
@@ -989,7 +1023,7 @@ def _grouped_device_chunks(x, packed, ggml_type, shape, counts, trans_b, out, pe
         w = _dequant_window(packed[e0:e1], ggml_type, (e1 - e0, N, K), x.dtype, counts, e0)
         # w[e] is (N, K): read transposed for x @ W^T, as is for x @ W.
         mg.grouped_gemm(x, w, counts, x.dtype, b_trans = trans_b, e_lo = e0, e_hi = e1, num_experts = E, out = out,
-                        config = config, backend = "triton")
+                        config = config, backend = "triton", acc_in = addend is not None, acc_src = addend)
         GROUPED_DEVICE_CHUNK_STATS["chunks"] += 1
         # Free before the next decode allocates, else two chunks are alive at once.
         del w
@@ -1107,6 +1141,28 @@ def _grouped_backward(ctx, grad):
 torch.library.register_autograd("unsloth_zoo::gguf_grouped_mm", _grouped_backward, setup_context = _grouped_setup)
 
 
+_GROUPED_ADDEND = threading.local()  # a backward runs in threads of its own
+
+
+class _Addend:
+    __slots__ = ("tensor", "used")
+
+    def __init__(self, tensor):
+        self.tensor, self.used = tensor, False
+
+
+@contextlib.contextmanager
+def grouped_addend(tensor):
+    """Inside, the next gguf_grouped_mm whose product has this shape and dtype adds the tensor before it rounds, and sets
+    .used on what this yields. For callers that reach gguf_grouped_mm through a signature without an addend."""
+    previous = getattr(_GROUPED_ADDEND, "value", None)
+    _GROUPED_ADDEND.value = box = _Addend(tensor)
+    try:
+        yield box
+    finally:
+        _GROUPED_ADDEND.value = previous
+
+
 def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, counts: torch.Tensor, transpose_b: bool = True) -> torch.Tensor:
     """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x."""
     ggml_type = ggml_type_id(ggml_type)
@@ -1118,7 +1174,15 @@ def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, cou
         raise ValueError(f"Unsloth: x of shape {tuple(x.shape)} does not match the GGUF expert stack {shape}")
     if counts.dim() != 1 or counts.shape[0] != shape[0]:
         raise ValueError(f"Unsloth: counts must be ({shape[0]},), got {tuple(counts.shape)}")
-    return _grouped_op(_autocast_input(x), packed.contiguous(), ggml_type, shape, counts, transpose_b)
+    x = _autocast_input(x)
+    # A trace never comes here with an addend: the stack's own operator runs this eagerly.
+    box = None if torch.compiler.is_compiling() else getattr(_GROUPED_ADDEND, "value", None)
+    if box is not None and not box.used and not torch.is_grad_enabled() and box.tensor.dtype == x.dtype and \
+            tuple(box.tensor.shape) == (x.shape[0], shape[1] if transpose_b else shape[2]):
+        box.used = True
+        with _autocast_off(x):
+            return _grouped_impl(x, packed.contiguous(), ggml_type, tuple(shape), counts, transpose_b, box.tensor)
+    return _grouped_op(x, packed.contiguous(), ggml_type, shape, counts, transpose_b)
 
 
 def gguf_kernels_available(device = None) -> bool:

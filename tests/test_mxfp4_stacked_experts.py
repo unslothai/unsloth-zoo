@@ -215,7 +215,8 @@ def test_indexing_an_expert_gives_its_linear():
     assert torch.equal(got, want)
 
 
-def test_stashed_lora_adds_the_dense_delta_and_trains():
+def test_stashed_lora_adds_the_dense_delta_and_trains(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before the LoRA is added
     module, _ = _experts()
     x, idx, weight = _routing()
     r = 16
@@ -327,7 +328,8 @@ def _peft_pair(rank = 4):
 
 
 @pytest.mark.parametrize("checkpoint", [False, True])
-def test_peft_expert_lora_trains_like_the_dense_reference(checkpoint):
+def test_peft_expert_lora_trains_like_the_dense_reference(checkpoint, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before the LoRA is added
     if checkpoint and DEVICE != "cuda":
         pytest.skip("Unsloth's offloaded checkpoint needs CUDA")
     packed_model, dense_model = _peft_pair()

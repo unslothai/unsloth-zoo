@@ -2337,7 +2337,19 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
     return mxfp4_grouped_mm_available(param.device)
 
 
-def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, layout):
+def _lora_joins_packed_base(inputs) -> bool:
+    """The kernels add the LoRA term to a packed product before it is rounded, so that a small LoRA is not rounded away.
+    UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product."""
+    if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return False
+    if inputs.device.type == "cuda" and is_rocm_torch(torch):
+        return False
+    utils = sys.modules.get("unsloth.kernels.utils")
+    return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))
+
+
+def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, layout, addend = None):
+    """addend: the LoRA term, added to the product before it is rounded."""
     param, transpose_b = layout
     if is_new_packed_expert_param(param):
         from unsloth_zoo.packed_experts import packed_expert_grouped_linear
@@ -2346,7 +2358,7 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
             and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
         ):
             inputs = inputs.to(torch.get_autocast_dtype("cuda"))
-        return packed_expert_grouped_linear(inputs, param, counts, transpose_b)
+        return packed_expert_grouped_linear(inputs, param, counts, transpose_b, addend)
     scales = param.mxfp4_scales
     if scales.device != param.device:
         scales = param.mxfp4_scales = scales.to(param.device)
@@ -2357,12 +2369,14 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
         inputs = inputs.to(torch.bfloat16)  # what autocast does to torch._grouped_mm's operands
     if _mxfp4_fused_enabled(param, inputs.dtype, inputs.shape[0]):
         from unsloth_zoo.mxfp4_gemm import mxfp4_expert_grouped_mm
-        return mxfp4_expert_grouped_mm(inputs, param.data, scales, counts, transpose_b = transpose_b)
+        return mxfp4_expert_grouped_mm(inputs, param.data, scales, counts, transpose_b = transpose_b, addend = addend)
     if recompute and os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM") != "0":
         weight_provider.transposed = lambda: param.dequantize(
             inputs.dtype, token_counts = counts, transpose = not transpose_b,
         )
-    return _base_grouped_mm(inputs, offsets, weight_provider, recompute)
+    # From _mxfp4_fused_max_rows rows per expert on: unpacked first, and the LoRA term is added to the rounded product.
+    out = _base_grouped_mm(inputs, offsets, weight_provider, recompute)
+    return out if addend is None else out + addend
 
 
 def _is_fp8_block_layout(layout) -> bool:
@@ -4382,6 +4396,31 @@ def _apply_lora_grouped_mm(
     lora_delta = grouped_mm_func(lora_intermediate, lora_A.contiguous(), offsets)
 
     return lora_delta * scaling
+
+
+def _separated_lora_delta(inputs, lora, offsets):
+    """((inputs @ first) @ second) * scaling for rows sorted by expert."""
+    first_weight, second_weight, scaling = lora
+    first_weight = first_weight.to(inputs.dtype).contiguous()
+    second_weight = second_weight.to(inputs.dtype).contiguous()
+    first_weight, second_weight = _pad_lora_rank_for_grouped_mm(first_weight, second_weight, inputs)
+    lora_out = _grouped_mm_with_backward_fix(inputs, first_weight, offsets).contiguous()
+    try:
+        # Pad the output dim to a multiple of 8 for grouped_mm.
+        pad = -second_weight.shape[-1] % 8
+        if pad:
+            delta = _grouped_mm_with_backward_fix(lora_out, F.pad(second_weight, (0, pad)).contiguous(), offsets)[:, :-pad]
+        else:
+            delta = _grouped_mm_with_backward_fix(lora_out, second_weight, offsets)
+    except RuntimeError:
+        # Per-expert loop when grouped_mm fails (e.g. stride alignment).
+        delta = torch.empty((lora_out.shape[0], second_weight.shape[-1]), dtype=lora_out.dtype, device=lora_out.device)
+        prev_offset = 0
+        for i, end in enumerate(offsets.cpu().tolist()):
+            if prev_offset < end:
+                delta[prev_offset:end] = torch.matmul(lora_out[prev_offset:end], second_weight[i])
+            prev_offset = end
+    return delta * scaling
 
 
 def _should_use_separated_lora() -> bool:
@@ -6645,10 +6684,15 @@ def forward_native_grouped_mm(
                 permuted_input, offsets, num_tokens_per_expert, _gate_up_layout, gate_up_lora, keep_slot, "gate_up",
             )
         elif _gate_up_layout is not None:
+            lora_delta = None
+            if gate_up_lora is not None and _lora_joins_packed_base(permuted_input):
+                lora_delta = _separated_lora_delta(permuted_input, gate_up_lora, offsets)
+                gate_up_lora = None
             mm1_out = _mxfp4_base_grouped_mm(
                 permuted_input, offsets, num_tokens_per_expert, _gate_up_provider,
-                _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype), _gate_up_layout,
+                _moe_recompute_enabled(_gate_up_src, dtype=hidden_states.dtype), _gate_up_layout, lora_delta,
             )
+            del lora_delta
         else:
             mm1_out = _nf4_fused_base_mm(permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self)
             mm1_out_fused = mm1_out is not None
@@ -6670,50 +6714,7 @@ def forward_native_grouped_mm(
 
         # Separated LoRA: + ((X @ first) @ second) * scaling.
         if gate_up_lora is not None:
-            first_weight, second_weight, scaling = gate_up_lora
-
-            first_weight = first_weight.to(permuted_input.dtype).contiguous()
-            second_weight = second_weight.to(permuted_input.dtype).contiguous()
-            first_weight, second_weight = _pad_lora_rank_for_grouped_mm(first_weight, second_weight, permuted_input)
-
-            try:
-                lora_out = _grouped_mm_with_backward_fix(permuted_input, first_weight, offsets)
-                lora_out = lora_out.contiguous()
-            except RuntimeError as e:
-                raise e
-
-            # Pad the output dim to a multiple of 8 for grouped_mm.
-            try:
-                if second_weight.shape[-1] % 8 != 0:
-                    pad_size = 8 - (second_weight.shape[-1] % 8)
-                    second_weight_padded = F.pad(
-                        second_weight, (0, pad_size)
-                    ).contiguous()
-                    lora_delta = _grouped_mm_with_backward_fix(
-                        lora_out, second_weight_padded, offsets
-                    )
-                    lora_delta = lora_delta[:, :-pad_size]
-                else:
-                    lora_delta = _grouped_mm_with_backward_fix(
-                        lora_out, second_weight, offsets
-                    )
-            except RuntimeError:
-                # Per-expert loop when grouped_mm fails (e.g. stride alignment).
-                lora_delta = torch.empty(
-                    (lora_out.shape[0], second_weight.shape[-1]),
-                    dtype=lora_out.dtype,
-                    device=lora_out.device,
-                )
-                cpu_offsets = offsets.cpu().tolist()
-                prev_offset = 0
-                for i, end in enumerate(cpu_offsets):
-                    if prev_offset < end:
-                        lora_delta[prev_offset:end] = torch.matmul(
-                            lora_out[prev_offset:end], second_weight[i]
-                        )
-                    prev_offset = end
-
-            mm1_out = mm1_out + lora_delta * scaling
+            mm1_out = mm1_out + _separated_lora_delta(permuted_input, gate_up_lora, offsets)
 
         if routed_experts is not None:
             mm1_out = _stashed_gate_up_lora.add_rows(mm1_out, permuted_input, routed_experts)
@@ -6844,10 +6845,15 @@ def forward_native_grouped_mm(
                 inter, offsets, num_tokens_per_expert, _down_layout, down_lora, keep_slot, "down",
             )
         elif _down_layout is not None:
+            lora_delta = None
+            if down_lora is not None and _lora_joins_packed_base(inter):
+                lora_delta = _separated_lora_delta(inter, down_lora, offsets)
+                down_lora = None
             mm2_out = _mxfp4_base_grouped_mm(
                 inter, offsets, num_tokens_per_expert, _down_provider,
-                _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype), _down_layout,
+                _moe_recompute_enabled(_down_src, dtype=hidden_states.dtype), _down_layout, lora_delta,
             )
+            del lora_delta
         else:
             mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self)
         if _down_layout is None and mm2_out is None:
@@ -6867,33 +6873,7 @@ def forward_native_grouped_mm(
                 )
 
         if down_lora is not None:
-            first_weight, second_weight, scaling = down_lora
-
-            first_weight = first_weight.to(inter.dtype).contiguous()
-            second_weight = second_weight.to(inter.dtype).contiguous()
-            first_weight, second_weight = _pad_lora_rank_for_grouped_mm(first_weight, second_weight, inter)
-
-            lora_out = _grouped_mm_with_backward_fix(inter, first_weight, offsets)
-            lora_out = lora_out.contiguous()
-
-            try:
-                lora_delta = _grouped_mm_with_backward_fix(lora_out, second_weight, offsets)
-            except RuntimeError:
-                lora_delta = torch.empty(
-                    (lora_out.shape[0], second_weight.shape[-1]),
-                    dtype=lora_out.dtype,
-                    device=lora_out.device,
-                )
-                cpu_offsets = offsets.cpu().tolist()
-                prev_offset = 0
-                for i, end in enumerate(cpu_offsets):
-                    if prev_offset < end:
-                        lora_delta[prev_offset:end] = torch.matmul(
-                            lora_out[prev_offset:end], second_weight[i]
-                        )
-                    prev_offset = end
-
-            mm2_out = mm2_out + lora_delta * scaling
+            mm2_out = mm2_out + _separated_lora_delta(inter, down_lora, offsets)
 
         if down_by_rows:
             routed_experts = flat_top_k[sorted_indices] if routed_experts is None else routed_experts
