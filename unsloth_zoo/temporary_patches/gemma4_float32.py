@@ -1,40 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-#
-# ============================================================================
-# Gemma-4 targeted float32 patches for fp16 (UNSLOTH_FORCE_FLOAT32) training.
-#
-# Direct analog of the Gemma3 float32 patches in gemma.py. When gemma4 is in
-# unsloth_zoo.model_lists.FORCE_FLOAT32, a fp16 request loads bf16 weights,
-# down-casts them to fp16, and relies on these per-module patches to keep the
-# residual stream in float32 while matmuls run in fp16. Without them fp16 NaNs
-# the grad_norm in backward (forward peaks ~350, far below fp16's 65504, so it
-# is a backward gradient overflow), and an fp32 RoPE upcast of q/k while v stays
-# fp16 makes SDPA raise a dtype mismatch. All three gate on
-# UNSLOTH_FORCE_FLOAT32 == "1", so bf16 / fp32 (and fp16 on other archs) are untouched.
-#
-# Only the precision-sensitive ops upcast (targeted, not a whole-model wrap):
-#   * ScaledWordEmbedding -> returns float32, keeping the residual highway fp32.
-#   * RMSNorm             -> computes in float32, returns fp16 (clamped); residual
-#     adds (fp32 + fp16) stay fp32.
-#   * TextAttention       -> q/k/v + scores all float32 (no SDPA mismatch), output
-#     down-cast to fp16 for o_proj.
-# MLP / MoE experts are already handled by gemma4.py's fp16 overflow clamp plus
-# the grouped-GEMM expert forward, so no extra MLP patch is needed here.
-# ============================================================================
+# Keeps the residual stream in float32 under UNSLOTH_FORCE_FLOAT32=1: fp16 gradients overflow in backward.
 
 import os
 import ast
@@ -64,7 +30,6 @@ from .utils import (
 )
 from .gemma import _linear_boundary_dtype, _to_boundary_dtype, _to_forced_output_dtype
 
-# Mirrors gemma.py: flex dispatch can be turned off globally.
 _UNSLOTH_FLEX_ATTENTION_DISABLED = os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0"
 
 
@@ -127,8 +92,7 @@ def _is_gemma4_ple_fixed_call(node, attr, argument):
 
 
 def _gemma4_ple_validate(model_cls, method_name, targets):
-    """Classifies a PLE method without mutating: ALREADY (marker set or all boundaries cast), PATCH (payload to
-    rewrite), DRIFT (unexpected source shape), UNAVAILABLE (cannot introspect); payload only for PATCH."""
+    """Classifies without mutating: ALREADY, PATCH (has payload), DRIFT (unexpected source) or UNAVAILABLE."""
     marker = f"_unsloth_ple_dtype_{method_name}_patched"
     if getattr(model_cls, marker, False):
         return "ALREADY", None
@@ -240,14 +204,11 @@ def patch_Gemma4PLEInputDtype():
             (("per_layer_input_gate", "hidden_states"), ("per_layer_projection", "hidden_states"))),
     )
     try:
-        # Validate every boundary before mutating any, so a drift in one method can
-        # never leave a half-patched model that still crashes at the other boundary.
+        # Validate every boundary before mutating any, so drift in one method never leaves a half-patched model.
         statuses = [
             ((cls, method), _patch_gemma4_ple_dtype_on_method(cls, method, targets, dry_run = True))
             for cls, method, targets in specs
         ]
-        # Abort all boundaries if any cannot be safely patched (DRIFT) or introspected
-        # (UNAVAILABLE), so a per-method failure can never leave a half-patched model.
         if any(status in ("DRIFT", "UNAVAILABLE") for _, status in statuses):
             for (cls, method), status in statuses:
                 if status == "DRIFT":
@@ -294,8 +255,7 @@ def _gemma4_skip_or_undo(class_suffix):
     return True
 
 
-# Per-thread projection dtype without autocast (float32 on full finetuning), set and restored around the text model and
-# each text / vision layer; the RMSNorms inside read it, norms outside (embedders, audio) keep the fp16 output.
+# Per-thread projection dtype without autocast, read by RMSNorms inside the text model and text / vision layers.
 _GEMMA4_BOUNDARY = threading.local()
 _GEMMA4_RESIDUAL_OUT = "_unsloth_gemma4_residual_out"
 _GEMMA4_RESIDUAL_NORMS = ("post_attention_layernorm", "post_feedforward_layernorm", "post_per_layer_input_norm")
@@ -328,12 +288,11 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4TextScaledWordEmbedding)
 
 
-# Clamp bound so a large residual never becomes inf on the cast back; module-level keeps torch.finfo out of the graph.
+# Clamp bound against inf on the cast back; module-level keeps torch.finfo out of the graph.
 _GEMMA4_FP16_MAX = float(torch.finfo(torch.float16).max)
 
 
-# gemma-4-E2B has 504 RMSNorms sharing one code object, so Dynamo caches the product of guard axes; a pure tensor kernel
-# drops with_scale (own kernel), width (Tensor view) and rank (2D).
+# Many RMSNorms share one code object; pure 2D tensor kernels keep Dynamo guards from exhausting its cache.
 def _gemma4_rms_norm_scaled(hidden_states_2d, weight_1d, eps):
     x_fp32 = hidden_states_2d.to(torch.float32)
     variance = x_fp32.pow(2).mean(-1, keepdim = True)
@@ -342,7 +301,7 @@ def _gemma4_rms_norm_scaled(hidden_states_2d, weight_1d, eps):
     return torch.clamp(normed_fp32, min = -_GEMMA4_FP16_MAX, max = _GEMMA4_FP16_MAX).to(torch.float16)
 pass
 
-# Not a bare decorator: under `fullgraph = True` cache exhaustion raises, and only this wrapper latches to eager instead of aborting the run.
+# Not a bare decorator: under `fullgraph = True` cache exhaustion raises; this wrapper falls back to eager.
 _gemma4_rms_norm_scaled = compile_with_eager_fallback(_gemma4_rms_norm_scaled, "Gemma4RMSNorm.forward (scaled)")
 
 
@@ -382,10 +341,8 @@ def patch_Gemma4RMSNorm():
     if _gemma4_skip_or_undo("RMSNorm"): return
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor: # fp32 (residual) or fp16 (sub-layer)
-        # Gemma4 scales by `weight` directly (no 1.0 + weight) and only when
-        # with_scale. `self` is read in eager, so it never reaches the kernel's guards.
+        # Gemma4 scales by `weight` directly (no 1.0 + weight); `self` is read in eager, outside kernel guards.
         hidden_states_2d, shape = flatten_for_elementwise_norm(hidden_states)
-        # Full finetuning keeps float32, else the final norm hands fp16 to a float32 lm_head ("Half != float").
         # Residual post-norms return float32: their output gradient is the residual gradient, which overflows fp16.
         boundary = getattr(_GEMMA4_BOUNDARY, "dtype", None)
         to_float32 = (boundary == torch.float32 or self.__dict__.get(_GEMMA4_RESIDUAL_OUT, False)) \
@@ -402,9 +359,7 @@ def patch_Gemma4RMSNorm():
             normed = kernel(hidden_states_2d, eps)
         return normed.reshape(shape)
     pass
-    # No `fullgraph`: the kernels are the compiled units; compiling this wrapper too
-    # would put `self` back into the guards. Dynamo inlines it anyway when a caller is
-    # compiled.
+    # No `fullgraph`: compiling this wrapper too would put `self` back into the guards.
     for module, prefix in _gemma4_text_variants("RMSNorm"):
         publish_to_modeling_module(
             module,
@@ -450,8 +405,7 @@ TEMPORARY_PATCHES.append(patch_Gemma4ClippableLinear)
 
 
 def _gemma4_native_bf16(device = None):
-    """bfloat16 in hardware (sm80+, ROCm) on `device` (default: current). torch.cuda.is_bf16_supported() also counts
-    T4's emulation. None when the capability query fails: unknown, so callers must not read it as "no bfloat16"."""
+    """is_bf16_supported() also counts T4's emulation. None means the query failed, not "no bfloat16"."""
     try:
         if not torch.cuda.is_available():
             return False
@@ -471,16 +425,13 @@ def _patch_gemma4_text_attention(module, prefix):
     # Eager: the mask check syncs to host.
     packed_document_sdpa = torch.compiler.disable(_packed_document_sdpa, recursive = True)
     packed_documents = os.environ.get("UNSLOTH_GEMMA4_PACKED_DOCUMENTS", "1") != "0"
-    # float16 SDPA operands (kernels accumulate in float32): T4 578 -> 744 tok/s. Off: UNSLOTH_GEMMA4_FP16_SDPA=0.
-    # Non-bf16 GPUs only: bf16 cards keep float32 to stay off cuDNN (B200 cuDNN 9.24: NaN dq at hd256 + mask).
-    # Per card, read from the operands' device at call time: a mixed host (sm80+ current card, Gemma 4 on a T4) must not
-    # take the current card's answer. Decided once here, so the forward only indexes a tuple.
+    # float16 SDPA only on non-bf16 cards: bf16 cards stay float32 to avoid cuDNN NaNs. Decided per card.
     fp16_sdpa_env = os.environ.get("UNSLOTH_GEMMA4_FP16_SDPA", "1") != "0"
     try:
         n_cards = torch.cuda.device_count() if fp16_sdpa_env and torch.cuda.is_available() else 0
     except Exception:
         n_cards = 0
-    # A card whose capability query failed keeps float32 (`is False`, not `not`): float16 on sm80+ lands on cuDNN.
+    # `is False`, not `not`: a card whose capability query failed (None) must keep float32.
     fp16_sdpa_cards = tuple(_gemma4_native_bf16(index) is False for index in range(n_cards))
     fp16_sdpa = any(fp16_sdpa_cards)
 
@@ -493,7 +444,7 @@ def _patch_gemma4_text_attention(module, prefix):
         past_key_values = None,
         **kwargs,
     ):
-        # Shared-KV carrier for 5.5.0-5.5.1 (no native shared_kv_states); a no-op for 31B / 26B-A4B where num_kv_shared_layers == 0 and no carrier is attached.
+        # Shared-KV carrier for transformers 5.5.0-5.5.1, which have no native shared_kv_states.
         carrier = getattr(self, "_unsloth_shared_kv_carrier", None)
         if carrier is not None and past_key_values is None:
             past_key_values = carrier
@@ -518,8 +469,7 @@ def _patch_gemma4_text_attention(module, prefix):
         query_states = query_states.transpose(1, 2).contiguous()
 
         if self.is_kv_shared_layer and shared_kv_states is not None:
-            # Native shared-KV (5.5.2+): dict keyed by layer_type, read even with a cache (sliding caches forget past
-            # the window); shared layers have no k/v projections, so this branch must win.
+            # Native shared-KV (5.5.2+) must win even with a cache: sliding caches forget past the window.
             key_states, value_states = shared_kv_states[self.layer_type]
             key_states = key_states.to(query_states.device, torch.float32)
             value_states = value_states.to(query_states.device, torch.float32)
@@ -529,7 +479,7 @@ def _patch_gemma4_text_attention(module, prefix):
             value_states = value_states.to(query_states.device, torch.float32)
         else:
             key_states = self.k_proj(hidden_states).view(hidden_shape)
-            # attention_k_eq_v global layers have v_proj None, so value shares the raw k_proj output, taken before k_norm and RoPE rebind key_states.
+            # attention_k_eq_v layers have v_proj None: value shares the raw k_proj output, before k_norm and RoPE.
             value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
 
             key_states = self.k_norm(key_states).to(torch.float32)
@@ -550,7 +500,7 @@ def _patch_gemma4_text_attention(module, prefix):
                     past_key_values.shared_layers = {}
                 past_key_values.shared_layers[self.layer_idx] = key_states, value_states
 
-        # Core attention in float32. Gemma4 uses scaling = 1.0 (QK-norm bakes the scale in).
+        # Gemma4 uses scaling = 1.0 (QK-norm bakes the scale in).
         attn_impl = getattr(self.config, "_attn_implementation", "sdpa") or "sdpa"
         if attn_impl == "flex_attention" and _UNSLOTH_FLEX_ATTENTION_DISABLED:
             attn_impl = "sdpa"
@@ -579,8 +529,7 @@ def _patch_gemma4_text_attention(module, prefix):
             )
             attn_output = torch.matmul(attn_weights, v_r).transpose(1, 2)
         elif attention_interface is not None:
-            # Registered backend owns mask semantics: pass the upstream mask (2-D padding for FA,
-            # BlockMask for flex); flash needs fp16 (fp32 accumulate), flex handles fp32.
+            # Registered backends own mask semantics: pass the upstream mask. Flash needs fp16, flex handles fp32.
             q, k, v = query_states, key_states, value_states
             if attn_impl != "flex_attention":
                 q, k, v = q.to(torch.float16), k.to(torch.float16), v.to(torch.float16)
@@ -643,7 +592,7 @@ def _patch_gemma4_text_attention(module, prefix):
                 )
             attn_output = attn_output.transpose(1, 2)  # (b, h, q, d) -> (b, q, h, d)
 
-        # (b, q, h, d) -> (b, q, h*d), down-cast to fp16 for o_proj.
+        # (b, q, h, d) -> (b, q, h*d)
         attn_output = attn_output.contiguous().reshape(*input_shape, -1)
         # Match o_proj's dtype (fp32 on full finetuning); 4bit / unknown weights stay fp16.
         if torch.is_autocast_enabled(attn_output.device.type):
@@ -680,8 +629,7 @@ def _gemma4_model_boundary(model):
 
 
 def patch_Gemma4TextDecoderLayerBoundary():
-    # Scoped to each forward and restored on exit, so a checkpoint recomputation picks the same norm kernel and norms
-    # outside the scopes never see a stale float32 (CheckpointError, or float32 into an fp16 projector).
+    # Restored on exit so checkpoint recomputation picks the same norm kernel and outside norms see no stale dtype.
     if other_family_load(_GEMMA4_FAMILY): return
     scopes = (
         ("TextModel", _gemma4_model_boundary),
@@ -704,8 +652,7 @@ def patch_Gemma4TextDecoderLayerBoundary():
             stock = cls.forward
             if getattr(stock, "_unsloth_gemma4_boundary", False):
                 continue
-            # Wrap the body under transformers >= 5.23's checkpoint wrapper, then wrap the class again: wrapping the
-            # wrapper turned checkpointing off (E2B LoRA kept every activation, 27 GB instead of 10 GB).
+            # Wrap the body under transformers >= 5.23's checkpoint wrapper: wrapping the wrapper disables checkpointing.
             original = checkpointed_forward_body(stock)
 
             def forward(self, *args, _unsloth_original = original, _unsloth_boundary_of = boundary_of,

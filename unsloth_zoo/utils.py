@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "Version",
@@ -73,7 +60,7 @@ def _class_lines(lines):
 
 
 def _class_source(cls):
-    """inspect.getsource(cls), parsing each module once instead of per class on Python < 3.13."""
+    """inspect.getsource(cls), but parses each module once on Python < 3.13."""
     if sys.version_info >= (3, 13) or not isinstance(cls, type) or hasattr(cls, "__wrapped__"):
         return inspect.getsource(cls)
     try:
@@ -108,14 +95,12 @@ def Version(version):
         package_name = None
 
         if isinstance(version, str):
-            # Treat as a package name (e.g. "trl") if it matches the pattern,
-            # else as a literal version string.
             if _PACKAGE_NAME_RE.match(version):
                 try:
                     raw = importlib_version(version)
                     package_name = version
                 except PackageNotFoundError:
-                    raw = version  # Fall back to treating as version string
+                    raw = version
             else:
                 raw = version
         else:
@@ -138,7 +123,6 @@ def Version(version):
             except PackageNotFoundError:
                 pass
 
-        # First try matching from the start, then search anywhere in the string.
         match = _VERSION_NUMBER_RE.match(raw)
         match_at_start = match is not None
         if match is None:
@@ -197,9 +181,7 @@ import functools
 
 
 def _config_get(config, name, default = None):
-    """getattr, but a per-layer attribute of a heterogeneous config (Gemma-4 head_dim) gives its largest layer's
-    value: transformers >= 5.15 raises on the global read, or returns one layer's value under
-    allow_global_per_layer_attribute_access."""
+    """getattr, but a per-layer attribute gives its largest layer's value: transformers >= 5.15 can raise on it."""
     try:
         value, per_layer = getattr(config, name), False
     except AttributeError:
@@ -219,7 +201,7 @@ def _config_get(config, name, default = None):
             values = [v for v in (getattr(layer, name, None) for layer in layers) if v is not None]
         except Exception:
             values = []
-    if not values and value is not None:   # the global value only when no layer gives one
+    if not values and value is not None:
         values = [value]
     try:
         return max(values) if values else default
@@ -228,8 +210,7 @@ def _config_get(config, name, default = None):
 pass
 
 
-# ROCm on Windows ships a torch.distributed stub missing these attributes
-# (https://github.com/ROCm/TheRock/issues/3284), so only the stub takes the AttributeError path.
+# ROCm on Windows stubs torch.distributed: https://github.com/ROCm/TheRock/issues/3284
 try:
     torch_distributed_is_initialized = dist.is_initialized
     torch_distributed_is_torchelastic_launched = dist.is_torchelastic_launched
@@ -253,7 +234,7 @@ def is_distributed():
 pass
 
 def current_rank():
-    """Best effort rank, for diagnostics only. RANK is unset outside a launcher."""
+    """For diagnostics only: RANK is unset outside a launcher."""
     if torch_distributed_is_initialized():
         return torch_distributed_get_rank()
     return os.environ.get("RANK", "0")
@@ -262,8 +243,7 @@ pass
 def distributed_function(n = 1, function = None, *args, **kwargs):
     assert function is not None
 
-    # Runs without an initialized process group (not distributed, or torchrun before
-    # init_process_group(), e.g. at import); see https://github.com/unslothai/unsloth/issues/3703
+    # torchrun may run this before init_process_group(): https://github.com/unslothai/unsloth/issues/3703
     if not torch_distributed_is_initialized():
         out = function(*args, **kwargs)
         return out if n == 1 else out
@@ -300,8 +280,7 @@ def distributed_function(n = 1, function = None, *args, **kwargs):
 pass
 
 def _collective_device():
-    """This rank's device: NCCL object collectives default to cuda:0 until set_device.
-    Prefer the bound device, then the caller's current device, then LOCAL_RANK."""
+    """NCCL object collectives default to cuda:0 until set_device is called."""
     try:
         device_type = dist.distributed_c10d._get_object_coll_device()
     except Exception:
@@ -329,11 +308,7 @@ def _collective_device():
 pass
 
 def distributed_any(value):
-    """True when `value` is truthy on any rank. Every rank has to call this.
-
-    distributed_function() only mirrors rank 0, which is wrong when the condition
-    is rank-local and guards a collective.
-    """
+    """Every rank has to call this."""
     if not torch_distributed_is_initialized():
         return bool(value)
 
@@ -344,16 +319,11 @@ def distributed_any(value):
 pass
 
 def _lock_path_for(target: str) -> str:
-    """ str needs to be a valid file path """
     locks_dir = pathlib.Path(target).parent / ".locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
     return str(locks_dir / f".lock.{pathlib.Path(target).name}")
 
 def get_lock(target: str, timeout: Optional[int] = None) -> FileLock:
-    """Get a FileLock for `target`.
-
-    timeout defaults to env UNSLOTH_LOCK_TIMEOUT, otherwise 10 seconds.
-    """
     lock_path = _lock_path_for(target)
     if timeout is None:
         timeout = int(os.environ.get("UNSLOTH_LOCK_TIMEOUT", "10"))
@@ -365,7 +335,6 @@ def get_quant_type(config):
     if quant_config:
         if isinstance(quant_config, dict):
             return quant_config.get('quant_method', None)
-        # Return the enum's str value, the same string config.json stores.
         quant_method = getattr(quant_config, 'quant_method', None)
         return getattr(quant_method, 'value', quant_method)
     return None
@@ -388,8 +357,7 @@ def get_quant_type(config):
 
 
 def _is_out_of_memory(error):
-    """True for a device or host out-of-memory error, also when a compile error carries it (inner_exception /
-    __cause__). An out-of-memory capability probe says nothing about the capability: record no verdict."""
+    """An out-of-memory capability probe says nothing about the capability: record no verdict."""
     oom = getattr(torch, "OutOfMemoryError", None)
     seen = set()
     while error is not None and id(error) not in seen:
@@ -403,14 +371,7 @@ def _is_out_of_memory(error):
 
 
 def is_activation_checkpointing(model, default = False):
-    """Whether activation (gradient) checkpointing is on for ``model``, read quietly.
-
-    transformers 5.23 renamed ``PreTrainedModel.is_gradient_checkpointing`` to
-    ``is_activation_checkpointing`` and left the old name as a property that emits a
-    FutureWarning on every read (removed in v6). Read the new name first and fall back
-    to the old one (transformers 4.57.6 .. 5.22, TRL wrappers that set it as a plain
-    attribute), then ``default`` when the object has neither.
-    """
+    """transformers 5.23 renamed the property; reading the old name first emits a FutureWarning."""
     for name in ("is_activation_checkpointing", "is_gradient_checkpointing"):
         try:
             return getattr(model, name)

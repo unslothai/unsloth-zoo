@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
 __all__ = [
@@ -318,8 +305,7 @@ def _layer_eligible(layer, hidden_states):
 
 def _make_layer_forward(original_forward):
     def forward(self, hidden_states, *args, **kwargs):
-        # Eager only: traced, the box / unscale hooks never rescale (grads still overflow), and the guards on the
-        # engagement count recompile per call, so a checkpoint recompute picks another graph (CheckpointError).
+        # Eager only: traced, the box / unscale hooks never rescale.
         if torch.compiler.is_compiling() or not _float16_run(hidden_states) or not _enabled() or not _layer_eligible(self, hidden_states):
             return original_forward(self, hidden_states, *args, **kwargs)
         box = _Box()

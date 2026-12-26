@@ -1,16 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
 
 __all__ = [
     "is_hip",
@@ -81,7 +70,7 @@ pass
 @functools.cache
 def _pytorch_rocm_index_exists(rocm_index):
     index_url = f"{_PYTORCH_WHL_BASE_URL}/{rocm_index}/"
-    # Some endpoints reject HEAD, so fallback to GET if needed.
+    # Some endpoints reject HEAD.
     methods = ("HEAD", "GET")
     for method in methods:
         try:
@@ -100,7 +89,6 @@ pass
 
 @functools.cache
 def _available_pytorch_rocm_indices():
-    # Parse official wheel listing so we can suggest only valid ROCm endpoints.
     known_defaults = ["rocm7.1", "rocm7.0", "rocm6.4", "rocm6.3", "rocm6.2", "rocm6.1"]
     try:
         request = urllib.request.Request(
@@ -134,7 +122,6 @@ pass
 def _detect_rocm_major_minor():
     if _IS_MLX:
         return None
-    # Preferred sources ordered from most direct to fallback.
     sources = []
     hip_version = getattr(getattr(torch, "version", None), "hip", None)
     if hip_version:
@@ -243,10 +230,7 @@ pass
 
 
 def _visible_cuda_capabilities():
-    """(major, minor) of every visible CUDA device, so a gate holds for the weakest card
-    a device_map can use, not just device 0. An unreadable card is skipped; the readable ones
-    include the current device, so a gate is never less strict than before. Matches core's
-    cuda_gate_capabilities, so both pick the same dtype."""
+    """Every visible card, as device_map may use any; keep in step with core's cuda_gate_capabilities."""
     capabilities = []
     try:
         for index in range(torch.cuda.device_count()):
@@ -261,9 +245,7 @@ pass
 
 
 def _current_hip_device_index():
-    """Current HIP device index, or None off ROCm (never touches CUDA on NVIDIA) or when
-    the runtime cannot answer, so the cached probes keep their own fallbacks. No try/except
-    while compiling: get_amd_flash_attn_func runs inside compiled forwards."""
+    """No try/except while compiling: get_amd_flash_attn_func runs inside compiled forwards."""
     if not (is_hip() and torch.cuda.is_available()):
         return None
     if torch.compiler.is_compiling():
@@ -276,10 +258,7 @@ pass
 
 
 def _per_device_cache(function, multi_device = False):
-    """functools.cache keyed by device index; the no-argument call means the current
-    device, so torch.cuda.set_device(1) no longer reuses device 0's answer. Off ROCm or
-    with one visible device the plain C-level cache is exact, so that is the default and
-    _use_per_device_caches swaps the wrapper in once DEVICE_COUNT is known."""
+    """functools.cache, keyed by device index when multi_device; no argument then means the current device."""
     cached = functools.cache(function)
     if not multi_device:
         return cached
@@ -297,8 +276,7 @@ pass
 
 
 def _visible_gfx_targets(out):
-    """gfx targets in rocminfo / hipconfig output, one per GPU agent (Studio's
-    _list_rocm_gfx_targets): split on agent headers so two same-arch cards stay two."""
+    """One gfx target per GPU agent: split on agent headers so two same-arch cards stay two."""
     sections = re.split(r"(?mi)^\s*\*+\s*$\s*agent\s+\d+\s*$|\bdevice\s*#\s*\d+\b", out)
     if len(sections) > 1:
         tokens = []
@@ -311,9 +289,7 @@ pass
 
 
 def _pick_gfx_target(out, index = None):
-    """The gfx of HIP device ``index`` (default 0) from subprocess output. rocminfo is
-    already ROCR-filtered, so only HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES remap it,
-    as in Studio's _pick_rocm_gfx_target; an unresolvable mask keeps the first GPU."""
+    """rocminfo is already ROCR-filtered, so only HIP_VISIBLE_DEVICES / CUDA_VISIBLE_DEVICES remap the index."""
     tokens = _visible_gfx_targets(out)
     if not tokens:
         return None
@@ -338,18 +314,10 @@ pass
 
 @_per_device_cache
 def _detect_gfx_arch(device = None):
-    """Return the GPU architecture string (e.g. 'gfx942') or None if undetectable.
-
-    ``device`` is a HIP device index; None means the current device (cached per index).
-    Uses the PyTorch device first so that HIP_VISIBLE_DEVICES and multi-arch
-    hosts are handled correctly. Subprocess probes (rocminfo, hipconfig) are
-    mask-mapped to the same device but may still differ on unusual setups.
-    """
     import re as _re
     if device is not None and not isinstance(device, int):
         device = torch.device(device).index
-    # PyTorch device first: right arch for the GPU torch is using, and it
-    # respects HIP_VISIBLE_DEVICES.
+    # PyTorch first: it respects HIP_VISIBLE_DEVICES and gives the arch of the GPU torch is using.
     try:
         if torch.cuda.is_available():
             dev = torch.cuda.current_device() if device is None else device
@@ -360,7 +328,6 @@ def _detect_gfx_arch(device = None):
                 return m.group(0)
     except Exception:
         pass
-    # Subprocess fallbacks for unusual builds where PyTorch cannot query the device.
     import subprocess
     for command in (["rocminfo"], ["hipconfig", "--full"]):
         try:
@@ -376,21 +343,10 @@ pass
 
 @_per_device_cache
 def get_amd_attention_implementation(device = None):
-    """
-    Return the best available attention implementation for AMD ROCm.
-
-    Priority:
-    1. "amd_aiter": AMD aiter (pip install amd-aiter, ROCm >= 7.0 required)
-    2. "sdpa": PyTorch SDPA via MIOpen (always available on ROCm)
-
-    Returns: "amd_aiter" | "sdpa"
-    """
     if not is_hip():
         return "sdpa"
 
-    # Gate on ROCm >= 7.0 (amd-aiter has hard ABI dep on libamdhip64.so.7).
-    # Prefer torch.version.hip: always present in ROCm wheels. rocm-smi
-    # reports the kernel driver version, which can differ from the runtime.
+    # amd-aiter needs libamdhip64.so.7 (ROCm >= 7.0); rocm-smi reports the driver version, which can differ.
     try:
         _hip_ver = getattr(torch.version, "hip", None)
         if _hip_ver is not None:
@@ -398,7 +354,6 @@ def get_amd_attention_implementation(device = None):
             if _hip_major < 7:
                 return "sdpa"
         else:
-            # Fallback for unusual builds without torch.version.hip
             rocm_version = _detect_rocm_major_minor()
             if rocm_version is not None:
                 if int(rocm_version.split(".")[0]) < 7:
@@ -406,8 +361,7 @@ def get_amd_attention_implementation(device = None):
     except Exception:
         return "sdpa"
 
-    # aiter's CK/ASM kernels are CDNA-only: gfx942 (MI300X/MI325X) and gfx950
-    # (MI355X). flash_attn_func imports on all archs but only runs on these two.
+    # aiter's kernels only run on gfx942 (MI300X/MI325X) and gfx950 (MI355X), though it imports on all archs.
     try:
         _gfx = _detect_gfx_arch(device)
         _AITER_SUPPORTED_ARCHS = ("gfx942", "gfx950")  # CDNA3, CDNA4
@@ -416,14 +370,11 @@ def get_amd_attention_implementation(device = None):
     except Exception:
         return "sdpa"
 
-    # Check for amd-aiter (AMD AI Tensor Engine for ROCm)
     try:
-        import importlib.util  # must import submodule explicitly (not bare importlib)
+        import importlib.util
         if importlib.util.find_spec("aiter") is not None:
             import aiter as _aiter
-            # Validate: AMD AI tensor engine exposes the functional flash_attn_func API.
-            # FlashAttnFunc (class API) requires 13+ positional args and cannot be
-            # wrapped safely; only accept the simpler flash_attn_func functional API.
+            # The FlashAttnFunc class API needs 13+ positional args and cannot be wrapped safely.
             if hasattr(_aiter, "flash_attn_func"):
                 return "amd_aiter"
     except Exception:
@@ -434,18 +385,8 @@ def get_amd_attention_implementation(device = None):
 
 @_per_device_cache
 def get_amd_flash_attn_func(device = None):
-    """
-    Return the amd-aiter flash attention function, or None if unavailable.
-
-    Only the functional API `flash_attn_func` (aiter >= 0.7) is accepted. The
-    class API `FlashAttnFunc` is deliberately not wrapped, so environments with
-    only that one get None and fall back to SDPA.
-
-    Call signature: func(q, k, v, causal=True)
-    Shapes: q/k/v = (batch, seqlen, nheads, headdim), float16 or bfloat16
-    Returns: output tensor, same shape as q
-    """
-    # Call with no argument when device is None: () and (None,) are separate cache keys, so forwarding None misses the entry the setup gates filled.
+    """aiter's func(q, k, v, causal=True) or None; q/k/v are (batch, seqlen, nheads, headdim), fp16 or bf16."""
+    # () and (None,) are separate cache keys: forwarding None misses the entry the setup gates filled.
     impl = get_amd_attention_implementation() if device is None else get_amd_attention_implementation(device)
     if impl != "amd_aiter":
         return None
@@ -453,19 +394,13 @@ def get_amd_flash_attn_func(device = None):
         import aiter as _aiter
         if hasattr(_aiter, "flash_attn_func"):
             return _aiter.flash_attn_func
-        # FlashAttnFunc.apply() needs 13+ positional args, so wrapping is unsafe without aiter's
-        # defaults; return None to fall back to SDPA; aiter >= 0.7 should expose flash_attn_func.
     except Exception:
         pass
     return None
 
 
 def _cpu_fallback():
-    """The device name for a host with no accelerator, or None.
-
-    `UNSLOTH_ALLOW_CPU=1` answers "cuda" so callers keep their CUDA branches against a
-    CPU torch. `UNSLOTH_ZOO_DISABLE_GPU_INIT=1` answers "cpu" to match `__init__.py`.
-    """
+    """Device name with no accelerator, or None; UNSLOTH_ALLOW_CPU=1 gives "cuda" to keep callers on CUDA branches."""
     if os.environ.get("UNSLOTH_ALLOW_CPU", "0") == "1":
         return "cuda"
     if os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT", "0") == "1":
@@ -485,17 +420,14 @@ def _hidden_by(*keys):
 
 
 def cpu_backend_allowed():
-    """Only reached once torch sees no accelerator at all. CPU training is the fallback unless
-    disabled, or a GPU exists that this torch build cannot drive (wrong wheel, missing ROCm torch):
-    those keep their install errors instead of silently training on CPU."""
+    """If torch sees no accelerator, allow CPU unless disabled or a GPU exists that this torch cannot drive."""
     if os.environ.get("UNSLOTH_DISABLE_CPU_FALLBACK", "0") == "1":
         return False
     # Each mask only hides the runtime that honours it (HIP also reads CUDA_VISIBLE_DEVICES).
     amd_masks = ("CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")
     if not _hidden_by(*amd_masks) and _detect_amd_rocm_runtime():
         return False
-    # Linux: the loaded kernel driver, not a stray nvidia-smi in a CPU container image.
-    # WSL2 exposes the Windows NVIDIA driver through /usr/lib/wsl/lib instead of /proc/driver/nvidia.
+    # On Linux check the loaded driver: CPU containers may ship nvidia-smi.
     if not _hidden_by("CUDA_VISIBLE_DEVICES") and (
         os.path.exists("/proc/driver/nvidia/version") or os.path.exists("/usr/lib/wsl/lib/nvidia-smi") or (
             not sys.platform.startswith("linux") and shutil.which("nvidia-smi") is not None
@@ -503,7 +435,6 @@ def cpu_backend_allowed():
     ):
         if not _windows_on_arm():
             return False
-        # No CUDA PyTorch exists for Windows on Arm: no reinstall can drive this GPU.
         warnings.warn(
             "Unsloth: found an NVIDIA GPU, but PyTorch has no CUDA build for Windows on Arm, so training runs on "
             "the CPU. Set UNSLOTH_DISABLE_CPU_FALLBACK=1 to raise instead.",
@@ -526,8 +457,7 @@ def cpu_backend_allowed():
 
 
 def _windows_on_arm():
-    """An ARM64 Python on Windows. The build tag, not platform.machine(): that names the physical CPU (WMI, Python
-    3.12+), so an emulated x64 Python, which keeps the CUDA wheels, would read ARM64."""
+    """Not platform.machine(): it can read ARM64 under an emulated x64 Python, which keeps the CUDA wheels."""
     if sys.platform != "win32":
         return False
     import sysconfig
@@ -535,7 +465,6 @@ def _windows_on_arm():
 
 
 def _intel_gpu_present():
-    """An Intel display / compute device under /sys/class/drm (Linux only)."""
     try:
         import glob
         for path in glob.glob("/sys/class/drm/card*/device/vendor"):
@@ -575,7 +504,6 @@ def get_device_type():
         return "npu"
     if hasattr(torch, "accelerator"):
         if not torch.accelerator.is_available():
-            # Test-only CPU fallback; get_device_type is @functools.cache'd.
             fallback = _cpu_fallback()
             if fallback is not None:
                 return fallback
@@ -605,7 +533,7 @@ def get_device_type():
     raise NotImplementedError("Unsloth currently only works on NVIDIA, AMD and Intel GPUs.")
 pass
 DEVICE_TYPE : str = get_device_type()
-# HIP fails for autocast and other torch functions. Use CUDA instead
+# HIP fails for autocast and other torch functions.
 DEVICE_TYPE_TORCH = DEVICE_TYPE
 if DEVICE_TYPE_TORCH == "hip": DEVICE_TYPE_TORCH = "cuda"
 elif DEVICE_TYPE_TORCH == "mlx": DEVICE_TYPE_TORCH = "mps"
@@ -613,7 +541,6 @@ elif DEVICE_TYPE_TORCH == "mlx": DEVICE_TYPE_TORCH = "mps"
 @functools.cache
 def get_device_count():
     if DEVICE_TYPE == "cpu":
-        # The getter too, not only the constant below: they were handed 1 and 0.
         return 0
     if DEVICE_TYPE in ("cuda", "hip"):
         return torch.cuda.device_count()
@@ -633,10 +560,7 @@ AMD_PER_DEVICE_CACHES = False
 
 
 def _keep_torch_from_a_missing_driver(device_type = None):
-    """On a PC without an NVIDIA driver a CUDA build of torch can end Python (0xC0000005) where it should raise: when it
-    is asked for a graph capture (transformers asks at every padding mask) and when CUDA starts (torch.compile tries it
-    for its cache key and expects a RuntimeError). Nothing is captured before CUDA starts, and CUDA starts only if torch
-    counts a GPU. With a GPU, torch's own functions stay."""
+    """Without an NVIDIA driver, a CUDA torch may crash Python on a graph capture or CUDA start, not raise."""
     if (DEVICE_TYPE if device_type is None else device_type) in ("cuda", "hip", "mlx") or not (torch.version.cuda or torch.version.hip):
         return False
     done = False
@@ -652,7 +576,7 @@ def _keep_torch_from_a_missing_driver(device_type = None):
     if start is not None and not getattr(start, "_unsloth_asks_first", False):
         def _cuda_init():
             if torch.cuda.device_count() == 0:
-                raise RuntimeError("No CUDA GPUs are available")  # torch's own words where the driver answers
+                raise RuntimeError("No CUDA GPUs are available")
             return start()
         _cuda_init._unsloth_asks_first = done = True
         torch._C._cuda_init = _cuda_init
@@ -663,8 +587,7 @@ _keep_torch_from_a_missing_driver()
 
 
 def _use_per_device_caches(device_type, device_count):
-    """Per-device AMD caches only with two or more HIP devices; reuses DEVICE_COUNT, so no
-    extra device probe (UNSLOTH_ZOO_DISABLE_GPU_INIT stays GPU-free)."""
+    """Takes DEVICE_COUNT to avoid an extra device probe."""
     if device_type != "hip" or device_count < 2:
         return False
     for name in _PER_DEVICE_CACHED:
@@ -677,7 +600,7 @@ _use_per_device_caches(DEVICE_TYPE, DEVICE_COUNT)
 # 4bit blocksize is 64 on CUDA and 128 on AMD; AMD cannot load pre-quantized models for now.
 ALLOW_PREQUANTIZED_MODELS : bool = True
 if DEVICE_TYPE == "cpu":
-    # Keep in step with DEVICE_COUNT so the two import paths do not disagree; unsloth_zoo.cpu decides bnb-4bit support itself with a real probe.
+    # unsloth_zoo.cpu decides bnb-4bit support itself with a real probe.
     ALLOW_PREQUANTIZED_MODELS = False
 # HSA_STATUS_ERROR_EXCEPTION checks - sometimes AMD fails for BnB
 ALLOW_BITSANDBYTES : bool = True
@@ -725,15 +648,13 @@ XPU_KEEPS_EXPLICIT_BF16 = True
 
 
 def _xpu_keeps_explicit_bf16():
-    """An explicit bf16 request on XPU stays bf16 (emulated if need be), unless an older unsloth
-    loading the same model downgrades it to fp16: then vLLM must too, or the shared weights split."""
+    """If an older unsloth downgrades bf16 to fp16, vLLM must too, or the shared weights split."""
     unsloth_device_type = sys.modules.get("unsloth.device_type")
     return unsloth_device_type is None or hasattr(unsloth_device_type, "xpu_keeps_explicit_bf16")
 pass
 
 def _xpu_vllm_refuses_bf16():
-    """True when the installed vLLM's own platform check refuses bf16 on this XPU (Arc A770, for a
-    known accuracy issue). Older vLLM without the hook, or any other failure, refuses nothing."""
+    """True when vLLM's own platform check refuses bf16 on this XPU (Arc A770 has a known accuracy issue)."""
     try:
         from vllm.platforms import current_platform
         check = getattr(current_platform, "check_if_supports_dtype", None)
@@ -748,10 +669,7 @@ def _xpu_vllm_refuses_bf16():
 pass
 
 def _xpu_launch_indices():
-    """Under torchrun / accelerate, the XPUs this node's ranks use (LOCAL_WORLD_SIZE of them, clipped
-    to the visible count), else None. Unsloth is imported before a rank selects its XPU, so the
-    current device then reads XPU 0 on every rank; judging the ranks' devices together keeps every
-    rank on one dtype and is never narrower than the all-visible rule."""
+    """Unsloth is imported before a rank selects its XPU, so judge all ranks' XPUs to keep them on one dtype."""
     def _env_int(name):
         try:
             return int(os.environ.get(name, ""))
@@ -772,9 +690,7 @@ def _xpu_launch_indices():
 pass
 
 def _xpu_selected_indices(device = None):
-    """XPU indices to judge: `device` (an index, "xpu:N", a torch.device or several of them), else
-    the XPUs of a distributed launch (_xpu_launch_indices), else the current device, which
-    torch.xpu.is_bf16_supported() also asks. None when unreadable."""
+    """XPUs to judge: `device`, else those of a distributed launch, else the current one. None when unreadable."""
     items = device if isinstance(device, (list, tuple, set, frozenset)) else [device]
     indices = []
     for item in items:
@@ -800,8 +716,7 @@ def _xpu_selected_indices(device = None):
 pass
 
 def _xpu_device_lacks_native_bf16(index):
-    """True only when this device is proven to emulate bf16. Its own aspects decide whether the probe
-    can be trusted: without libocloc (absent in torch-xpu wheels) every SYCL aspect reads False."""
+    """Without libocloc every SYCL aspect reads False, so trust a missing bf16 only if another aspect reads True."""
     aspects = (
         "has_bfloat16_conversions",
         "has_subgroup_matrix_multiply_accumulate",
@@ -817,9 +732,7 @@ def _xpu_device_lacks_native_bf16(index):
 pass
 
 def _xpu_bf16_supported(device = None):
-    """is_bf16_supported() counts emulation. Native bf16 on the device(s) in use: `device`, else the
-    current XPU (torch.xpu.is_bf16_supported() asks the same one). An unused sibling never narrows
-    it, and emulated bf16 still runs on any XPU a split model reaches. Unknown means True."""
+    """torch.xpu.is_bf16_supported() counts emulation; this asks for native bf16, and unknown means True."""
     # Beside an older unsloth without the native probe, keep its answer: it still says bf16 on XPU.
     unsloth_device_type = sys.modules.get("unsloth.device_type")
     if unsloth_device_type is not None and getattr(unsloth_device_type, "xpu_supports_native_bf16", None) is None:
@@ -845,7 +758,6 @@ def _apple_bf16_supported():
 pass
 
 def device_is_bf16_supported():
-    """Cross-platform torch.cuda.is_bf16_supported() (CUDA, XPU, HIP, NPU or Apple MLX)."""
     if DEVICE_TYPE in ("cuda", "hip"):
         if torch.cuda.is_available():
             return torch.cuda.is_bf16_supported()
@@ -863,14 +775,7 @@ pass
 
 
 def get_recommended_attn_implementation():
-    """
-    Return "sdpa" on AMD ROCm, None elsewhere (no override, keep your default).
-
-    Callers MUST check the resolved model class first. 43 causal LM
-    architectures on transformers 4.57 (GptOss, Mamba, Bloom, GPT-J, MPT, ...)
-    set `_supports_sdpa = False` and `from_config` raises ValueError for them:
-    `AutoModelForCausalLM._model_mapping[type(config)]._supports_sdpa`.
-    """
+    """"sdpa" on AMD ROCm, else None; callers must first check the model class sets `_supports_sdpa = True`."""
     if is_hip():
         return "sdpa"
     return None

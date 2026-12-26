@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import torch
 from .utils import Version
@@ -40,9 +27,7 @@ else:
     UNSLOTH_STUDIO_ENABLED = os.environ.get("UNSLOTH_STUDIO_DISABLED", "0") == "0"
 pass
 
-# unsloth issue 2491: triton 3.3.0 and 3.3.1 abort lowering cut_cross_entropy's _cce_lse_forward_kernel on sm_75 (T4),
-# other 3.1.0-3.8.0 releases compile; triton-lang/triton issue 6698; no version floor since torch pins triton exactly
-# (torch 2.6.0 requires triton==3.2.0).
+# triton 3.3.x aborts compiling cut_cross_entropy on sm_75 (T4): unsloth issue 2491, triton issue 6698.
 _TRITON_CCE_BROKEN_ON_SM75 = ("3.3.0", "3.4.0")
 
 
@@ -53,23 +38,13 @@ def _triton_miscompiles_cce_on_sm75(major, minor, version = triton_version):
     try:
         installed = Version(version)
     except Exception:
-        # An unparseable version is not evidence of a defect.
         return False
     return Version(low) <= installed < Version(high)
 pass
 
 
 def _triton_miscompiles_cce_on_any_visible_device():
-    """Every visible CUDA device this triton would miscompile the CCE kernel for, as
-    [(index, major, minor), ...].
-
-    Asked of all of them because `torch.cuda.get_device_capability()` with no argument
-    describes the CURRENT device, while a `device_map` can place `lm_head` anywhere. On a
-    heterogeneous host that turns the import-time reading into a guess about the wrong GPU,
-    and the consequence of guessing wrong is not a slow path: the kernel aborts the process
-    with `LLVM ERROR: Unsupported rounding mode for conversion`, which nothing can catch.
-    A host with no affected device is unchanged, since the list is then empty.
-    """
+    """Checks all visible devices: device_map may put lm_head on any, and the LLVM abort cannot be caught."""
     affected = []
     try:
         count = torch.cuda.device_count()
@@ -80,7 +55,7 @@ def _triton_miscompiles_cce_on_any_visible_device():
             device_major, device_minor = torch.cuda.get_device_capability(index)
         except Exception:
             continue
-        # triton_version is passed explicitly, since a default binds at definition time and could not be substituted by a caller or a test.
+        # Passed explicitly: the default binds at definition time, so a patched triton_version would be ignored.
         if _triton_miscompiles_cce_on_sm75(device_major, device_minor, triton_version):
             affected.append((index, device_major, device_minor))
     return affected
@@ -88,12 +63,10 @@ pass
 
 
 if DEVICE_TYPE == "cuda" and not torch.cuda.is_available():
-    # UNSLOTH_ALLOW_CPU=1 keeps DEVICE_TYPE cuda on driverless hosts, so check availability first; CCE is a Triton GPU
-    # kernel that cannot run there anyway, so False is both conservative and the only correct answer.
+    # UNSLOTH_ALLOW_CPU=1 keeps DEVICE_TYPE cuda on driverless hosts, where CCE cannot run.
     HAS_CUT_CROSS_ENTROPY = False
 elif DEVICE_TYPE == "cuda":
     major, minor = torch.cuda.get_device_capability()
-    # All visible devices: device_map may put lm_head on sm_75 while device 0 is sm_80; aborts.
     _miscompiling_devices = _triton_miscompiles_cce_on_any_visible_device()
     if (Version(torch.__version__) >= Version("2.4.0")) and \
         (not ((major <= 7) and (minor < 5))) and \
@@ -162,7 +135,6 @@ def patch_loss_functions(_fast_cross_entropy_loss, torch_compile = True):
         return None
     pass
 
-    # Generic cross entropy loss
     def unsloth_fixed_cross_entropy(source, target, num_items_in_batch: int = None, ignore_index: int = -100, **kwargs):
         if ignore_index == -100:
             loss = _fast_cross_entropy_loss(
@@ -180,7 +152,7 @@ def patch_loss_functions(_fast_cross_entropy_loss, torch_compile = True):
                 reduction    = reduction,
             )
             if reduction == "sum":
-                # just in case users pass an int for num_items_in_batch, which could be the case for custom trainer
+                # Custom trainers may pass an int.
                 if torch.is_tensor(num_items_in_batch):
                     num_items_in_batch = num_items_in_batch.to(loss.device)
                     # An all-ignored window sums to 0 over 0 items: 0, not NaN (as the -100 path guards it).
@@ -191,14 +163,13 @@ def patch_loss_functions(_fast_cross_entropy_loss, torch_compile = True):
         return loss
     pass
     
-    # Causal LM loss
     def UnslothForCausalLMLoss(
         logits, labels, vocab_size: int, num_items_in_batch: int = None, ignore_index: int = -100,
         shift_labels: Optional[torch.Tensor] = None, **kwargs
     ):
         if shift_labels is None:
             if labels is None: return None
-            # Flat (tokens, vocab) logits (Ling-2.6-flash MTP head): take the labels' rows, as stock shifts per label row.
+            # Flat (tokens, vocab) logits (Ling-2.6-flash MTP head): take the labels' rows.
             if logits.dim() == 2:
                 labels = labels.reshape(1, -1) if labels.dim() < 2 else labels.reshape(-1, labels.shape[-1])
                 logits = logits.view(*labels.shape, logits.shape[-1])
@@ -231,9 +202,7 @@ def patch_loss_functions(_fast_cross_entropy_loss, torch_compile = True):
     UnslothForCausalLMLoss._unsloth_fused_loss = UnslothForCausalLMLoss
     import transformers.modeling_utils
     LOSS_MAPPING = transformers.loss.loss_utils.LOSS_MAPPING
-    # Patch every key still aliased to stock ForCausalLMLoss, since loss_type is matched by class-name regex and
-    # Qwen3_5ForConditionalGeneration / CsmForConditionalGeneration land on those keys; without this sweep they keep the
-    # un-patched loss and OOM via logits.float() at large vocab sizes.
+    # loss_type is matched by class-name regex, so other keys also alias the stock loss, which can OOM.
     for _key, _fn in list(LOSS_MAPPING.items()):
         if getattr(_fn, "__name__", "") == "ForCausalLMLoss":
             LOSS_MAPPING[_key] = UnslothForCausalLMLoss
@@ -253,10 +222,10 @@ def post_patch_loss_function(model):
     current_model = model
     while hasattr(current_model, "model"):
         try:
-            # model.loss_function starts as a dict to a loss fx; it is invoked here once so the resolved loss is saved back on the model.
+            # loss_function is still a getter here: call it once and save the resolved loss on the model.
             current_model.loss_function = current_model.loss_function()
         except:
-            # Failed means we already invoked it, and we need args to the loss fx
+            # Already resolved: the loss itself needs arguments.
             pass
         pass
         current_model = current_model.model
@@ -326,7 +295,7 @@ NON_CAUSAL_HEADS = (
     "ForMultipleChoice",
 )
 
-# Snapshot at import: patch_loss_functions() swaps causal keys; live mapping would read False.
+# Snapshot at import: patch_loss_functions() later replaces the causal entries.
 try:
     from transformers.loss.loss_utils import LOSS_MAPPING as _LOSS_MAPPING, ForCausalLMLoss
     CAUSAL_LOSS_TYPES = frozenset(
@@ -338,15 +307,7 @@ except Exception:
 
 def _loss_shifts_labels(trainer, model, is_encoder_decoder):
     # All Unsloth Zoo code licensed under LGPLv3
-    """Does this model's loss shift labels, so labels[..., 1:] is the right count?
-
-    A positive signal, not a list of excluded suffixes: a name cannot tell
-    BertForMaskedLM (2D token aligned labels, column 0 supervised) from a causal LM.
-    5.x already computed this on the Trainer; older ones get the same answer from the
-    loss_type every PreTrainedModel derives from its class name. A hand written
-    nn.Module has neither, and stays out: without a signal we decline rather than
-    guess, which is today's behaviour for it anyway.
-    """
+    """Needs a positive signal: class names cannot tell BertForMaskedLM's unshifted labels from a causal LM's."""
     shifts = getattr(trainer, "_loss_shifts_labels", None)
     if isinstance(shifts, bool): return shifts
     return getattr(model, "loss_type", None) in CAUSAL_LOSS_TYPES \
@@ -366,10 +327,7 @@ pass
 global TRAINING_ITERATIONS
 TRAINING_ITERATIONS = 0
 
-# ParallelMode tells DataParallel (scatter/gather from one process) apart from the faster DistributedDataParallel (one process per device).
 from transformers.training_args import ParallelMode
-
-# Cannot use the torch._dynamo.eval_frame import or torch.compiler.set_stance; left commented out.
 
 mark_static  = torch._dynamo.mark_static
 mark_dynamic = torch._dynamo.mark_dynamic
@@ -378,21 +336,7 @@ maybe_mark_dynamic = torch._dynamo.maybe_mark_dynamic
 
 def _normalize_packed_seq_lengths(seq_lengths):
     # All Unsloth Zoo code licensed under LGPLv3
-    """Coerce collator supplied packed sequence lengths to a 1D int64 CPU tensor.
-
-    Returns None when the metadata is missing, unusable, describes a single
-    document (one document has no internal boundary to drop), or when the running
-    execution mode cannot evaluate the filter below. Kept on CPU:
-    these are tens of elements, it avoids MPS / XPU integer op gaps, and it keeps
-    the counting path free of a device sync.
-
-    Deliberately duplicated from unsloth/utils/packing.py rather than imported.
-    The dependency arrow runs unsloth -> unsloth_zoo and must never run back.
-
-    Anything unconvertible is treated as absent rather than raised: the caller
-    counts inside a try that re-raises as RuntimeError, so a plain list of ints
-    used to end the run outright.
-    """
+    """Duplicated from unsloth/utils/packing.py, since unsloth_zoo must never import unsloth; None if unusable."""
     if seq_lengths is None: return None
     try:
         if isinstance(seq_lengths, torch.Tensor):
@@ -401,8 +345,7 @@ def _normalize_packed_seq_lengths(seq_lengths):
             lengths = torch.as_tensor(seq_lengths, dtype = torch.long)
         if lengths.ndim != 1:
             lengths = lengths.reshape(-1)
-        # Filtering is mandatory (0 duplicates a start, negatives corrupt cumsums); keep it in this
-        # try since aten.nonzero raises under FakeTensorMode/vmap and escaping kills the run.
+        # Keep inside the try: nonzero raises under FakeTensorMode/vmap. A 0 length would duplicate a start.
         lengths = lengths[lengths > 0]
         if lengths.numel() <= 1: return None
     except Exception:
@@ -461,15 +404,11 @@ pass
 
 def _packed_boundary_targets(packed_seq_lengths, token_count):
     # All Unsloth Zoo code licensed under LGPLv3
-    """Mask over `token_count` (the shifted targets) of the slots that start a later packed document, else None.
-
-    No data-dependent shapes, so a compiled forward drops the same slots as the eager batch count.
-    """
+    """Mask of shifted targets that start a later packed document, else None; no data-dependent shapes."""
     if isinstance(packed_seq_lengths, torch.Tensor) and (
         torch.compiler.is_compiling() or packed_seq_lengths.device.type == "cuda"
     ):
-        # Clamp instead of the eager filter (nonzero cannot trace; on CUDA it costs a D2H + H2D sync); a 0 length
-        # repeats the previous start, index_fill_ is idempotent, and a start at ends[-1] is never kept.
+        # Clamp, not filter: nonzero cannot trace and syncs on CUDA; a 0 length only repeats a start.
         lengths = packed_seq_lengths.reshape(-1).long().clamp_min(0)
     else:
         lengths = _normalize_packed_seq_lengths(packed_seq_lengths)
@@ -492,11 +431,7 @@ pass
 def count_batch_items(labels, attention_mask = None, input_ids = None, packed_seq_lengths = None,
                       unshifted = False, shift_labels = None):
     # All Unsloth Zoo code licensed under LGPLv3
-    """Counted targets of one micro-batch, as `(count, short, degenerate)`, without a device sync.
-
-    Shared by the batch counter and the MoE aux weighting. A caller's `shift_labels` are the losses'
-    targets as given (stock counts them too): never re-shifted or re-masked.
-    """
+    """Returns (count, short, degenerate) without a device sync; shift_labels are never re-shifted or re-masked."""
     degenerate = input_ids is not None and labels.ndim != input_ids.ndim
     if isinstance(shift_labels, torch.Tensor):
         return (shift_labels != -100).sum(), shift_labels.shape[-1] < 1, degenerate
@@ -525,19 +460,14 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
     batch_samples = []
     num_items_in_batch = None
 
-    # Check if model allows **kwargs
     m = _unwrap_training_wrappers(self.model)
     if hasattr(m, "get_base_model"):
-        # Removes PeftModelForCausalLM and gets internal model
         m = m.get_base_model()
     model_name = m.__class__.__name__
     is_csm = model_name == "CsmForConditionalGeneration"
     csm_depth_num_items_in_batch = 0 if is_csm else None
 
-    # Read off the top level model, before the walk below reassigns m: unsloth patches
-    # LlamaModel.forward class-wide, so LlamaForSequenceClassification descends into
-    # .model, matches "_fast_forward" and never consults the head it trains. Not
-    # cached, since is_encoder_decoder belongs to the instance, not the class name.
+    # Read before the walk reassigns m: LlamaForSequenceClassification would match the patched _fast_forward.
     top_model = m
     is_encoder_decoder = bool(getattr(getattr(m, "config", None), "is_encoder_decoder", False))
     is_non_causal_head = any(head in model_name for head in NON_CAUSAL_HEADS)
@@ -557,12 +487,10 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
         has_kwargs = False
         is_vlm = False
         while True:
-            # Stop when we encounter the name as ForConditionalGeneration or ForCausalLM
             if not hasattr(m, "forward"): break
             if not hasattr(m.forward, "__qualname__"): break
             forward = m.forward
 
-            # Check double wrapped - for full finetuning
             if hasattr(forward, "__wrapped__"):
                 __wrapped__ = forward.__wrapped__
                 if hasattr(__wrapped__, "__wrapped__"):
@@ -571,8 +499,7 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
                         forward = __wrapped__
             pass
             name = forward.__qualname__
-            # Fall back to the class name: patched forwards (temporary_patches)
-            # may have qualnames lacking identifiers like "CausalLM".
+            # Patched forwards may have qualnames lacking "CausalLM", so the class name is checked too.
             class_name = type(m).__name__
             if "ForConditionalGeneration" in name or "ForConditionalGeneration" in class_name \
                 or "VisionText2Text" in name:
@@ -591,7 +518,6 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
     if convention is not None:
         has_kwargs = True
 
-    # Iterate to find all batches
     for _ in range(num_batches):
         try:
             batch_samples += [next(epoch_iterator)]
@@ -599,8 +525,7 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
             break
     pass
 
-    # A custom Trainer loss normalizes the whole accumulation window itself. Classification
-    # labels are unshifted: let Trainer count them (including its distributed reduction).
+    # Classification labels are unshifted: let Trainer count them for a custom loss.
     if is_non_causal_head and getattr(self, "compute_loss_func", None) is not None:
         counter = getattr(self, "_get_num_items_in_batch", None)
         if callable(counter):
@@ -618,20 +543,7 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
                 count = count.unsqueeze(0)
         return batch_samples, count
 
-    # Get num_items_in_batch. Two questions, as in stock transformers:
-    #   has a consumer: `model_accepts_loss_kwargs or compute_loss_func is not None`,
-    #     same on 4.57.6 and 5.17.0. has_kwargs is our first half, #1217 the second.
-    #   is countable: everything below counts SHIFTED CAUSAL targets (stock 5.17.0's
-    #     self._loss_shifts_labels). This lives on the base Trainer class, so
-    #     classification and seq2seq subclasses inherit it and their labels mean
-    #     something else: they raise here, or come back quietly short.
-    # The guards differ in width on purpose. is_non_causal_head gates both routes; the
-    # new route also demands a POSITIVE shifted-label signal, so Whisper and Florence2
-    # keep today's count rather than being rescaled here. A sample has to be a Mapping
-    # before "labels" can be read off it, and then have a .ndim before any tensor op
-    # touches it: TRL's GRPO collator is the identity, so a sample is a LIST of dicts
-    # and `.get` on it raises. Both used to kill a run stock trains through, which is
-    # why the pre-#1217 spelling asked `"labels" in batch_samples[0]`.
+    # Samples may be lists (TRL's GRPO collator), so check for a Mapping before reading labels.
     labels_are_countable = getattr(
         batch_samples[0].get("labels") if len(batch_samples) > 0
         and isinstance(batch_samples[0], Mapping) else None, "ndim", None,
@@ -645,14 +557,9 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
     if (not is_non_causal_head) and labels_are_countable and has_consumer:
         try:
             token_counts = []
-            # Shape only, so no device sync and still traceable. Acted on after the
-            # collectives below, never by breaking out: skipping accelerator.gather on
-            # one rank alone would hang the others.
+            # Act on this only after the collectives: one rank skipping gather would hang the others.
             degenerate = False
-            # One column leaves labels[..., 1:] empty. Only fatal when EVERY microbatch
-            # is short, since then the total is 0 and a sum/count loss divides by it. A
-            # short member of a mixed group just contributes 0, and voiding the group
-            # for it would lose GA invariance.
+            # Void the count only when every microbatch is short: a short one in a mixed group just adds 0.
             all_short = True
             for x in batch_samples:
                 labels = x["labels"]
@@ -671,7 +578,7 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
                     mark_static (token_type_ids, 0)
                     mark_dynamic(token_type_ids, 1)
                 if input_ids is not None and not unshifted and input_ids.ndim == 2:
-                    # One same-length tensor left static (labels, 2D or mRoPE position_ids) pins input_ids' length: Dynamo raises.
+                    # One same-length tensor left static pins input_ids' length, and Dynamo raises.
                     for value in x.values():
                         if torch.is_tensor(value) and value.shape[-2:] == input_ids.shape:
                             maybe_mark_dynamic(value, value.ndim - 1)
@@ -695,12 +602,7 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
 
             if self.args.average_tokens_across_devices:
                 if getattr(self.args, "world_size", 1) > 1:
-                    # One collective, not two: the two rank-local fallback flags ride
-                    # along with the count, so this path keeps exactly the single
-                    # gather it has always had. ANY degenerate rank means the layout
-                    # is uncountable everywhere; only an ALL-short world has a truly
-                    # zero total, since a short rank beside healthy ones has simply
-                    # contributed 0 to a total that is still its right divisor.
+                    # Flags ride in the one gather: any degenerate rank voids the count, but all_short needs every rank.
                     count = torch.as_tensor(num_items_in_batch).reshape(()).to(torch.int64)
                     # Fill kernels, not torch.tensor(..., device = cuda): that is a blocking H2D copy.
                     flags = [torch.full((), int(flag), dtype = torch.int64, device = count.device)
@@ -724,28 +626,20 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
                 if device is not None:
                     num_items_in_batch = num_items_in_batch.to(device)
                 if getattr(self.args, "n_gpu", 1) > 1 and self.args.parallel_mode == ParallelMode.NOT_DISTRIBUTED:
-                    # Uses DataParallel scatter gather
-                    # So we have to scatter num_items_in_batch to each GPU
+                    # DataParallel scatters inputs, so give each GPU its own copy of the count.
                     num_items_in_batch = num_items_in_batch.unsqueeze(0).repeat(self.args.n_gpu)
             if torch.is_tensor(csm_depth_num_items_in_batch):
                 if device is not None:
                     csm_depth_num_items_in_batch = csm_depth_num_items_in_batch.to(device)
                 if getattr(self.args, "n_gpu", 1) > 1 and self.args.parallel_mode == ParallelMode.NOT_DISTRIBUTED:
                     csm_depth_num_items_in_batch = csm_depth_num_items_in_batch.unsqueeze(0).repeat(self.args.n_gpu)
-            # Discard a count these labels could not support. Last, so every collective
-            # above ran on every rank, and reduced above so no rank drops a divisor its
-            # peers keep.
+            # Discard last, so every collective above ran on every rank.
             if degenerate or all_short: num_items_in_batch = None
         except Exception as exception:
             raise RuntimeError(exception)
     pass
 
-    # num_items_in_batch is set from the forward signature, but training_step
-    # divides by grad-accum off self.model_accepts_loss_kwargs. Counting while
-    # that flag is False normalises twice (TRL chunked_nll and our fused CE each
-    # divide by it), scaling loss and grads by 1/GA. Like stock
-    # Trainer._get_num_items_in_batch, only count when a consumer exists; these
-    # losses fall back to a mean when it is None.
+    # Without a consumer the count normalises twice: training_step also divides by grad-accum steps.
     if (num_items_in_batch is not None
             and not getattr(self, "model_accepts_loss_kwargs", True)
             and getattr(self, "compute_loss_func", None) is None):
@@ -758,7 +652,7 @@ def _unsloth_get_batch_samples(self, epoch_iterator, num_batches, device = None,
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: num_items_in_batch = {num_items_in_batch}")
     
-    # torch.compiler.set_stance(skip_guard_eval_unsafe = True) after 16 warmup steps fails (and errors under vLLM): not used.
+    # torch.compiler.set_stance(skip_guard_eval_unsafe = True) fails here after warmup, so it is not used.
     return batch_samples, num_items_in_batch
 
 # Unsloth Zoo - Utilities for Unsloth
