@@ -315,7 +315,6 @@ def _padding_layout(attention_mask, q_len, device = None):
 
 
 class PackedDocuments:
-    """The document borders of one packed row, for the flash path (cu_seqlens) and the flex path (document numbers)."""
     __slots__ = ("cu_seqlens", "max_seqlen", "document", "block_masks")
 
     def __init__(self, lengths, device):
@@ -331,8 +330,6 @@ _DOCUMENTS = [None, -1, None, None]
 
 @torch.compiler.disable
 def packed_documents(packed_seq_lengths, bsz, q_len, device):
-    """PackedDocuments of a packed row, read from its document lengths once per batch. Tokens after the last document
-    (padding up to a multiple) are a document of their own."""
     ref, version, key, result = _DOCUMENTS
     cacheable = not packed_seq_lengths.is_inference() and not torch.is_inference_mode_enabled()
     if cacheable and ref is not None and ref() is packed_seq_lengths and version == packed_seq_lengths._version \

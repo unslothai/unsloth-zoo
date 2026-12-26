@@ -268,7 +268,6 @@ def _padding_start_to_query_device(attention_mask, device):
 
 
 def _document_block_mask(documents, sliding_window, q_len, device):
-    """The block mask of a packed row, built once per batch and window and shared by all layers."""
     window = sliding_window if type(sliding_window) is int and 0 < sliding_window < documents.max_seqlen else None
     key = (window, q_len, device)
     block_mask = documents.block_masks.get(key)
