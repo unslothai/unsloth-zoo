@@ -7285,6 +7285,13 @@ def _distillation_jsd_chunk(
         student_logits = student_logits / temperature
         teacher_logits = teacher_logits / temperature
 
+    # A -inf bias masks a vocabulary column. Keep its probability zero without 0 * -inf in
+    # the entropy or gradient surrogate. Clamp after temperature scaling, which can overflow the floor.
+    if student_lm_head_bias is not None:
+        student_logits = student_logits.clamp_min(torch.finfo(student_logits.dtype).min)
+    if teacher_lm_head_bias is not None:
+        teacher_logits = teacher_logits.clamp_min(torch.finfo(teacher_logits.dtype).min)
+
     # Reduce on STUDENT head's device (grads accumulate there); accelerate may split heads.
     if teacher_logits.device != student_logits.device:
         teacher_logits = teacher_logits.to(student_logits.device)
