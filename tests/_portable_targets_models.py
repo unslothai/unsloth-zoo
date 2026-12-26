@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Toy models for test_portable_adapter_target_modules.py; imports nothing from Unsloth."""
 
 import sys
 
@@ -23,7 +8,7 @@ import torch.nn as nn
 
 
 class ClippableLinear(nn.Module):
-    """Stand-in for Gemma4ClippableLinear: an nn.Linear PEFT cannot wrap from outside."""
+    """PEFT cannot wrap this from outside."""
 
     def __init__(self, n):
         super().__init__()
@@ -56,7 +41,6 @@ class TwoTowers(nn.Module):
 
 
 def plain_peft_reload(adapter_dir, state_path, x_path):
-    """Run in a fresh interpreter: load the adapter with plain PEFT, print the output."""
     from peft import PeftModel
     base = TwoTowers()
     base.load_state_dict(torch.load(state_path))
@@ -66,4 +50,6 @@ def plain_peft_reload(adapter_dir, state_path, x_path):
 
 
 if __name__ == "__main__":
+    from _stale_torchao import HIDE_STALE_TORCHAO
+    exec(HIDE_STALE_TORCHAO)
     plain_peft_reload(*sys.argv[1:4])

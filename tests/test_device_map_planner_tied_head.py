@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A tied output head is sized once on every transformers version (meta models only)."""
 import pytest
 import torch
 
@@ -65,7 +64,6 @@ def _plan(model, budget, quantizer = None):
 
 @pytest.mark.parametrize("tied", [True, False])
 def test_block_swap_plans_meta_like_real_model(tied):
-    """The meta model must plan exactly like the loaded one, budget for budget."""
     config = _config(Qwen3Config, tied)
     true_total, real = _true_bytes(config)
     meta, quantizer, _ = planner.build_meta_model("org/unused", config = config, dtype = torch.bfloat16)
@@ -89,7 +87,6 @@ def test_head_already_tied_by_identity_is_not_dropped_twice():
 
 @pytest.mark.parametrize("tied", [True, False])
 def test_multimodal_tied_head_sized_from_text_config(tied):
-    """A VLM declares the tie on its text config; the head is still counted once."""
     from transformers import AutoModelForImageTextToText, Gemma3Config
     config = Gemma3Config(
         text_config = dict(
@@ -114,7 +111,6 @@ def test_multimodal_tied_head_sized_from_text_config(tied):
 
 
 def test_outer_config_untie_keeps_the_head_charged():
-    """Outer tie_word_embeddings = False beats a tied text config: the head stays charged."""
     from transformers import AutoModelForImageTextToText, Gemma3Config
     config = Gemma3Config(
         text_config = dict(

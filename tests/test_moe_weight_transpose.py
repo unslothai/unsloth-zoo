@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """transpose_expert_bank must equal transpose(-2, -1).contiguous() bit for bit, values, strides and gradients."""
 
@@ -159,6 +146,7 @@ def test_make_fx_records_the_torch_copy(monkeypatch):
     _reset()
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_trace_records_the_torch_copy(monkeypatch):
     calls = _spy_launch(monkeypatch)
     traced = torch.jit.trace(mwt.transpose_expert_bank, (torch.randn(2, 3, 5),), check_trace = False)

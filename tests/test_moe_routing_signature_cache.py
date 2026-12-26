@@ -86,11 +86,19 @@ def test_routing_signature_cache_meta_faketensor_and_cuda_graph_guards(monkeypat
     assert w_meta.device.type == "meta"
     assert len(mu._ROUTING_SIG_WEIGHTS_CACHE) == 0
 
-    # 2. FakeTensorMode must never store FakeTensor in global cache.
+    # 2. FakeTensorMode must never store FakeTensor in global cache or serve cached real tensors.
     with FakeTensorMode():
         w_fake = mu._routing_signature_weights(64, torch.device("cpu"), torch.float32)
         assert w_fake.shape == (64, len(mu._SIGNATURE_STRIDES))
     assert len(mu._ROUTING_SIG_WEIGHTS_CACHE) == 0
+
+    w_real = mu._routing_signature_weights(64, torch.device("cpu"), torch.float32)
+    assert len(mu._ROUTING_SIG_WEIGHTS_CACHE) == 1
+    with FakeTensorMode():
+        w_fake_warm = mu._routing_signature_weights(64, torch.device("cpu"), torch.float32)
+        assert w_fake_warm is not w_real
+        assert (torch.randn(4, 64) @ w_fake_warm).shape == (4, len(mu._SIGNATURE_STRIDES))
+    mu._clear_routing_signature_cache()
 
     # 3. Real CUDA graph capture must never populate global cache with graph-pool allocations,
     #    must match uncaptured weights bit-for-bit, and warm hits remain usable during capture.

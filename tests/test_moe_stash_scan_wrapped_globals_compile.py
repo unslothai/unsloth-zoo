@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Stash scan of a forward whose globals hold an lru_cache wrapper (as moe_utils' do) compiles without breaks."""
+"""moe_utils' globals include an lru_cache wrapper."""
 import functools
 
 import pytest

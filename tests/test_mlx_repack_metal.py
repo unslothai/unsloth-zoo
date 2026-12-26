@@ -327,8 +327,7 @@ def test_repack_record_layout_places_split_tails_after_the_codes(bits, group_siz
 
 @nax_only
 def test_inline_guard_refines_cancelling_rows_but_not_all_zero_rows(monkeypatch):
-    # A refined output reads as a marker; renaming keeps the marked kernels apart from the real ones.
-    # Only the first simdgroup's share reads nonzero, so the threadgroup's shares add to the marker exactly.
+    # Only the first simdgroup's share is nonzero, so the shares add to the marker exactly.
     kernel = mx.fast.metal_kernel
     monkeypatch.setattr(repack, "_REFINE_PART", repack._REFINE_PART.replace(
         "return float2(simd_shuffle(hi, 0), simd_shuffle(lo, 0));", "return float2(t < 32 ? 4096.0f : 0.0f, 0.0f);"))
@@ -353,9 +352,7 @@ def test_inline_guard_refines_cancelling_rows_but_not_all_zero_rows(monkeypatch)
 @pytest.mark.parametrize("route", [(4, "contiguous"), (8, "interleave")])
 @pytest.mark.parametrize("rows,columns", [(16, 32), (12, 32), (8, 16)])
 def test_inline_guard_refines_every_cancelled_output_exactly(bits, route, rows, columns):
-    # The second half repeats the weights against the negated input, except for a tiny last input group, so every
-    # output cancels to a distinct small value that reads all of that group's codes. An odd half of 65 groups keeps
-    # mirrored groups on different simdgroups, and 130 groups give every simdgroup a share of the refinement.
+    # Outputs cancel; the odd 65-group half keeps mirrored groups on different simdgroups.
     half, n = 65 * 64, 64
     w = mx.random.normal((n, half), key=mx.random.key(bits)).astype(mx.bfloat16)
     stock = tuple(mx.concatenate([a, a], 1) for a in mx.quantize(w, group_size=64, bits=bits))
@@ -678,6 +675,23 @@ def test_repack_setup_repacks_with_int8_prefill(monkeypatch, via, bits, corrupt)
                 assert repack._same_bits(head(x), expected)
 
 
+def test_repacked_int8_prefill_declines_one_token_forwards(monkeypatch):
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env=None, bits=3, k=1024)
+    monkeypatch.setattr(inference, "_NAX_INT8_QMM_VERIFIED", {})
+    x = mx.random.normal((32, 1, 1024), key=mx.random.key(3)).astype(mx.bfloat16)
+    launches, kernel = [], nax._int8_qmm
+    monkeypatch.setattr(nax, "_int8_qmm", lambda *a, **kw: launches.append(a[0].shape[0]) or kernel(*a, **kw))
+    with inference.nax_quantized_linear(model, int8_prefill=True):
+        assert inference.prefill_route(head, 32) == "int8"
+        with inference.forward_tokens(1):
+            with inference.forward_tokens(32):
+                mx.eval(head(x))
+                assert launches
+            launches.clear()
+            mx.eval(head(x))
+            assert not launches
+
+
 @pytest.mark.parametrize("enabled,env,expected,via", [
     (True, "0", True, "pin"), (None, "1", True, "pin"), (False, "1", False, "pin"), (None, "0", False, "pin"),
     (None, None, False, "pin"), (True, "0", True, "warm"), (None, "1", True, "warm"), (False, "1", False, "warm"),
@@ -931,6 +945,25 @@ def test_native_checkpoints_restore_stock_layouts(monkeypatch, tmp_path):
         assert np.array_equal(np.array(fresh_head[name].view(mx.uint8)), data)
 
 
+@pytest.mark.parametrize("bits", [3, 4])
+@pytest.mark.parametrize("change", ["save_weights", "set_dtype", "restore_model"])
+def test_restoring_a_repacked_projection_makes_an_inference_only_model_enter_afresh(monkeypatch, tmp_path, bits, change):
+    model, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0", bits=bits)
+    assert type(head) is not nn.QuantizedLinear
+    inference.serve_inference_only(model)
+    resident = vars(model)[inference._RESIDENT_SCOPES]
+    version = resident.version()
+    if change == "save_weights":
+        model.save_weights(str(tmp_path / "model.safetensors"))
+    elif change == "set_dtype":
+        model.set_dtype(mx.float16)
+    else:
+        monkeypatch.setattr(repack, "has_tiles", lambda: True)
+        repack.restore_model(model)
+    assert resident.version() != version
+    inference.release_inference_only(model)
+
+
 def test_frozen_repacked_record_input_vjp(monkeypatch):
     _, head, _ = _setup_compact_head(monkeypatch, fast_verify=True, env="0")
     assert not head.trainable_parameters()
@@ -986,6 +1019,18 @@ def _unwrap_verify():
         for n in names: setattr(mod, n, getattr(getattr(mod, n), "_unsloth_exact_route_of", getattr(mod, n)))
     repack._install_verify.cache_clear()
     return verifier, ops
+
+
+def test_the_verify_repack_accepts_the_installed_verifier_as_loads_leave_it():
+    import mlx_vlm
+    from packaging.version import Version
+    verifier = pytest.importorskip("mlx_vlm.models.quantized_verifier")
+    if Version(mlx_vlm.__version__) < Version("0.8.4"):
+        pytest.skip("older verifiers fall back")
+    if not loader._exact_verify_sums_promoted:
+        assert repack._verify_source_digest(verifier) in repack._NATIVE_DIGESTS
+    loader._ensure_exact_verify_sums_promoted()
+    assert repack._verify_source_digest(verifier) in repack._NATIVE_DIGESTS
 
 
 @nax_only

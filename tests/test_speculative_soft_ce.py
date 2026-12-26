@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import contextlib
 import importlib
@@ -285,8 +272,9 @@ def test_fusable_declines_under_modes_transforms_and_views():
     assert not soft_ce._fusable(torch._neg_view(x), t)
     assert not soft_ce._fusable(x, torch._neg_view(t))
     torch.func.vmap(lambda a: seen.append(soft_ce._fusable(x, t)) or a)(torch.zeros(2))
-    torch.jit.trace(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1, torch.zeros(2), check_trace = False)
-    assert seen == [False, False, False]
+    if hasattr(torch.jit, "trace"):  # removed in torch 2.16
+        torch.jit.trace(lambda a: seen.append(soft_ce._fusable(x, t)) or a * 1, torch.zeros(2), check_trace = False)
+    assert seen == [False] * (3 if hasattr(torch.jit, "trace") else 2)
 
 
 def _ref64(student, teacher):

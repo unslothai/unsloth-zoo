@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Decisions that alter a rank's collectives must match on every rank, since engines share one group."""
+"""Decisions that alter a rank's collectives must match on every rank; engines share one group."""
 
 import json
 import os
@@ -140,7 +127,6 @@ def test_memory_reduce_counter_absent_vllm_keeps_old_retries(monkeypatch):
 
 
 def test_load_vllm_agrees_before_any_retry_and_after_success():
-    """Source check: the failure report precedes every retry branch; success reports after the loop."""
     src = (_ROOT / "unsloth_zoo" / "vllm_utils.py").read_text(encoding = "utf-8")
     body = src[src.index("def load_vllm("):]
     body = body[: body.index("\ndef ", 10)]
@@ -162,9 +148,9 @@ def test_load_vllm_agrees_before_any_retry_and_after_success():
     (("CUDA out of memory", "CUDA out of memory"), (0, 0), [2, 2]),             # both retry, then load
 ])
 def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, errors, trials, attempts):
-    """load_vllm's real retry loop with an engine that fails once after vLLM's memory MIN."""
+    """load_vllm's real retry loop, with an engine failing once after vLLM's memory MIN."""
     r = _torchrun(tmp_path, f"""
-        import ast, contextlib, json, os, sys, time
+        import ast, contextlib, inspect, json, os, sys, time
         import torch.distributed as dist
         import unsloth_zoo.vllm_utils as vu
         rank = int(os.environ["RANK"])
@@ -174,6 +160,10 @@ def test_all_failed_attempt_takes_the_same_next_step_on_every_rank(tmp_path, err
         loop = next(n for n in ast.walk(load) if isinstance(n, ast.While)
                     and any(isinstance(k, ast.Name) and k.id == "reduces_before" for k in ast.walk(n)))
         ns = dict(vu.__dict__)
+        # load_vllm's parameters at their defaults, so a loop that starts reading one (#3595's
+        # tensor_parallel_size) keeps running here; the explicit locals below still override.
+        ns.update({{k: p.default for k, p in inspect.signature(vu.load_vllm).parameters.items()
+                   if p.default is not inspect.Parameter.empty}})
         calls = []
         def engine(**kwargs):
             calls.append(1)

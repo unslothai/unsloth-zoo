@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Rollout correction in grpo_compute_loss vs float64 oracles per TRL 1.15 (trl/trainer/grpo_trainer.py): sequence_*
-sums per row, *_truncate clamps, *_mask zeroes outside [C_min, C_max]; geometric_* is exp of the masked mean;
-rejection follows verl."""
+"""Float64 oracles follow TRL 1.15 trl/trainer/grpo_trainer.py; rejection follows verl."""
 import math
 
 import pytest
@@ -95,7 +80,7 @@ def test_is_modes_match_oracle(mode, clip_min, clip_max, seed):
 
 
 def test_geometric_engages_where_the_product_saturates():
-    # 400 tokens at mean log ratio 0.01: the product is e^4 ~ 55 (masked at 3) while the geometric mean e^0.01 stays inside [0.9, 1.1].
+    # The product e^4 exceeds the mask bound 3, but the geometric mean e^0.01 stays in [0.9, 1.1].
     old = torch.zeros(1, 400, dtype = torch.float64)
     sampling = old - 0.01
     mask = torch.ones(1, 400, dtype = torch.long)
@@ -279,8 +264,7 @@ def test_sample_weight_of_one_over_tokens_is_dapo(ga, spg):
 
 @pytest.mark.parametrize("loss_type", ["dapo", "grpo", "cispo", "dr_grpo"])
 def test_sample_weight_prompt_level_matches_scalerl_formula(loss_type):
-    # ScaleRL prompt-level weights, 3 groups of 4 with group 1 excluded for zero variance: (1/kept groups) sum_g
-    # (1/tokens in g) sum_{i in g, t} l_it, summed over micro-batches.
+    # ScaleRL: (1/kept groups) sum_g (1/tokens in g) sum l_it; zero-variance group 1 is excluded.
     new, old, _, mask, adv = _data(rows = 12, cols = 9, seed = 6)
     keep = torch.tensor([1.0] * 4 + [0.0] * 4 + [1.0] * 4, dtype = torch.float64)
     tokens = mask.sum(-1).double().view(3, 4).sum(-1).repeat_interleave(4)
@@ -320,16 +304,20 @@ class _DriverModel(torch.nn.Module):
 
 
 def _drive(monkeypatch, correction, training = True, should_evaluate = False, loss_type = "dapo", is_mode = None, args_mode = None, use_vllm = True,
-           ratio = None, sampling_shift = 0.1, state = None):
+           ratio = None, sampling_shift = 0.1, state = None, metrics_env = "1", advantages = None, ids = None, mask = None):
     import collections
     import types
 
-    mask = _DRIVER_MASK
+    ids = _DRIVER_IDS if ids is None else ids
+    mask = _DRIVER_MASK if mask is None else mask
 
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
-    monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_METRICS", "1")
+    if metrics_env is None:
+        monkeypatch.delenv("UNSLOTH_GRPO_ROLLOUT_METRICS", raising = False)
+    else:
+        monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_METRICS", metrics_env)
     if is_mode is not None:
         monkeypatch.setenv("UNSLOTH_GRPO_VLLM_IS_MODE", is_mode)
 
@@ -337,8 +325,7 @@ def _drive(monkeypatch, correction, training = True, should_evaluate = False, lo
         @staticmethod
         def apply(*args):
             zero = torch.zeros(())
-            # What the real forward returns: empty when the IS correction is off, else ratio * mask.
-            out = (mask.double() if ratio is None else ratio) if correction else torch.tensor([])
+            out = (args[6].double() if ratio is None else ratio) if correction else torch.tensor([])
             return zero, zero, zero, zero, out, zero
 
     monkeypatch.setattr(rr, "UnslothEfficientGRPO", _Loss)
@@ -372,8 +359,8 @@ def _drive(monkeypatch, correction, training = True, should_evaluate = False, lo
         state["trainer"] = trainer
     logps = torch.zeros(mask.shape, dtype = torch.float64)
     rr.grpo_accumulated_loss(
-        trainer, _DRIVER_IDS, (_DRIVER_IDS != 0).long(), 3, mask,
-        torch.zeros(_DRIVER_IDS.shape[0]), logps, None,
+        trainer, ids, (ids != 0).long(), 3, mask,
+        torch.zeros(ids.shape[0]) if advantages is None else advantages, logps, None,
         loss_type = loss_type, sampling_per_token_logps = logps - sampling_shift,
     )
     return metrics
@@ -383,6 +370,37 @@ def test_rollout_metrics_skip_when_is_correction_is_off(monkeypatch):
     metrics = _drive(monkeypatch, correction = False)
     assert not metrics["train"] and not metrics["eval"]
     metrics = _drive(monkeypatch, correction = True)
+    assert "sampling/rollout_kl_k1/mean" in metrics["train"]
+
+
+def test_rollout_metrics_default_on_with_is_correction(monkeypatch):
+    metrics = _drive(monkeypatch, correction = True, metrics_env = None)
+    assert "sampling/rollout_kl_k1/mean" in metrics["train"]
+    assert "sampling/rollout_kl_k3/mean" in metrics["train"]
+    assert "sampling/importance_sampling_ess" in metrics["train"]
+    metrics = _drive(monkeypatch, correction = True, metrics_env = "0")
+    assert not any(k.startswith("sampling/rollout_") for k in metrics["train"])
+    metrics = _drive(monkeypatch, correction = False, metrics_env = None)
+    assert not any(k.startswith("sampling/") for k in list(metrics["train"]) + list(metrics["eval"]))
+
+
+def test_rollout_metrics_default_keeps_zero_advantage_skip(monkeypatch):
+    # Another module sets UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE=0 at import: this test needs the default.
+    monkeypatch.delenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", raising = False)
+    ids = _DRIVER_IDS.repeat(3, 1)
+    mask = _DRIVER_MASK.repeat(3, 1)
+    rows = ids.shape[0]
+    advantages = torch.zeros(rows)
+    advantages[0] = 1.0
+    advantages[1] = -1.0
+    state = {}
+    metrics = _drive(monkeypatch, correction = True, metrics_env = None, advantages = advantages, state = state, ids = ids, mask = mask)
+    skipped = getattr(state["trainer"], "_unsloth_zero_advantage_rows_skipped", 0)
+    assert skipped == rows - 2, skipped
+    assert "sampling/rollout_kl_k1/mean" in metrics["train"]
+    state = {}
+    metrics = _drive(monkeypatch, correction = True, metrics_env = "1", advantages = advantages, state = state, ids = ids, mask = mask)
+    assert getattr(state["trainer"], "_unsloth_zero_advantage_rows_skipped", 0) == 0
     assert "sampling/rollout_kl_k1/mean" in metrics["train"]
 
 
@@ -414,7 +432,7 @@ def test_is_clip_env_parse_and_validation():
 @pytest.mark.parametrize("mode", ["token_truncate", "token_mask", "geometric_mask"])
 @pytest.mark.parametrize("spec", ["2.0", "0.5", " 3 "])
 def test_is_clip_without_separator_is_rejected(spec, mode):
-    # A bare number used to parse as a lower bound, flooring (truncate) or rejecting (mask) every ratio below it.
+    # A bare number must not parse as a lower bound.
     with pytest.raises(ValueError, match = "lower_upper"):
         rr.grpo_parse_is_clip(spec, mode)
 
@@ -439,7 +457,7 @@ def test_rollout_rs_rejects_non_finite_thresholds(options, thresholds):
 
 @pytest.mark.parametrize("use_vllm, correction", [(False, False), (True, False), (False, True)])
 def test_unknown_trl_is_mode_is_ignored_without_is_correction(monkeypatch, use_vllm, correction):
-    # TRL reads vllm_importance_sampling_mode only inside its vLLM IS correction block, so an unknown mode must stay a no-op when that correction is off.
+    # TRL reads the IS mode only in its vLLM IS correction, so an unknown mode is a no-op when that is off.
     _drive(monkeypatch, correction = correction, use_vllm = use_vllm, args_mode = "some_future_mode")
     with pytest.raises(ValueError, match = "importance sampling mode"):
         _drive(monkeypatch, correction = True, args_mode = "some_future_mode")
@@ -447,7 +465,7 @@ def test_unknown_trl_is_mode_is_ignored_without_is_correction(monkeypatch, use_v
 
 @pytest.mark.parametrize("spec", ["1_1", "0.5_0.5", "2_2"])
 def test_is_clip_equal_bounds_are_rejected(spec):
-    # TRL GRPOConfig: vllm_importance_sampling_clip_min must be less than clip_max.
+    # TRL GRPOConfig requires clip_min to be less than clip_max.
     with pytest.raises(ValueError, match = "UNSLOTH_GRPO_VLLM_IS_CLIP"):
         rr.grpo_parse_is_clip(spec, "token_truncate")
     assert rr.grpo_parse_is_clip("0.99_1", "token_mask") == (0.99, 1.0)
@@ -455,7 +473,7 @@ def test_is_clip_equal_bounds_are_rejected(spec):
 
 @pytest.mark.parametrize("gap", [25.0, 49.0, -30.0])
 def test_mismatch_k1_k3_are_not_clamped(gap):
-    # verl compute_offpolicy_metrics: kl = mean(rollout - old), k3_kl = mean(exp(lr) - lr - 1), no clamp.
+    # verl: k1 = mean(rollout - old), k3 = mean(exp(lr) - lr - 1), with no clamp.
     old = torch.zeros(1, 4, dtype = torch.float64)
     sampling = old - gap
     mask = torch.tensor([[1, 1, 1, 0]])
@@ -474,7 +492,6 @@ def test_mismatch_stats_stay_finite_on_infinite_logps():
 
 
 def test_mismatch_stats_stay_finite_on_many_saturated_tokens():
-    # Every token at +inf log ratio: the per token cap must leave the float64 K3 sum finite too.
     n = 20000
     old = torch.zeros(1, n, dtype = torch.float64)
     sampling = torch.full((1, n), -float("inf"), dtype = torch.float64)
@@ -483,7 +500,7 @@ def test_mismatch_stats_stay_finite_on_many_saturated_tokens():
 
 
 def test_rollout_metrics_pool_micro_batches_until_log(monkeypatch):
-    # Docstring promise: sums pooled over micro-batches before dividing, not a mean of per-micro-batch ratios.
+    # Sums are pooled over micro-batches before dividing, not averaged as per-micro-batch ratios.
     state = {}
     skewed = torch.tensor([[2.0, 0, 0], [0, 0, 0]], dtype = torch.float64)
     flat = torch.ones(2, 3, dtype = torch.float64)
@@ -494,7 +511,7 @@ def test_rollout_metrics_pool_micro_batches_until_log(monkeypatch):
     want = (2 + tokens) ** 2 / (2 * tokens * (4 + tokens))
     assert n == pytest.approx(4 / (tokens * 4), rel = 1e-12)
     assert metrics["sampling/importance_sampling_ess"] == [pytest.approx(want, rel = 1e-12)]
-    # TRL log() clears the bucket: the next window starts from the next micro-batch alone.
+    # TRL log() clears the bucket, which starts a new window.
     metrics.clear()
     metrics = _drive(monkeypatch, correction = True, ratio = flat, state = state)["train"]
     assert metrics["sampling/importance_sampling_ess"] == [pytest.approx(1.0, rel = 1e-12)]
@@ -530,12 +547,11 @@ def test_bucket_stats_match_oracle_and_split_the_mean():
     n = want[0] + want[2] + want[4]
     names = ("p_gt_0.9", "p_0.1_0.9", "p_lt_0.1")
     assert sum(metrics[f"sampling/token_frac/{b}"] for b in names) == pytest.approx(1.0)
-    # share x mean over the buckets is the overall mean |dlogp|.
     overall = sum(metrics[f"sampling/token_frac/{b}"] * metrics[f"sampling/logp_abs_diff/{b}"] for b in names)
     assert overall == pytest.approx((want[1] + want[3] + want[5]) / n)
     assert metrics["sampling/policy_nll/mean"] == pytest.approx(want[6] / n)
     assert metrics["sampling/rollout_nll/mean"] == pytest.approx(want[7] / n)
-    # Without entropies from the loss there is no entropy metric: the surprisals are not entropies.
+    # Surprisals are not entropies, so there is no entropy metric without the loss's entropies.
     assert "sampling/policy_entropy/mean" not in metrics
 
 
@@ -548,7 +564,6 @@ def test_bucket_stats_report_the_policy_entropy_the_loss_computed():
     assert stats[8:].tolist() == pytest.approx([2.0, 2.0])
     metrics = rr.grpo_rollout_bucket_metrics(stats)
     assert metrics["sampling/policy_entropy/mean"] == pytest.approx(1.0)
-    # The sampled-token surprisal is a cross-entropy under a mismatch, kept apart from the entropy.
     assert metrics["sampling/policy_nll/mean"] == pytest.approx(1.05)
 
 
@@ -572,7 +587,6 @@ def test_rollout_metrics_log_the_bucket_split_and_entropy(monkeypatch, shift, bu
     assert metrics["sampling/rollout_nll/mean"] == [pytest.approx(shift)]
     assert metrics["sampling/policy_nll/mean"] == [pytest.approx(0.0, abs = 1e-12)]
     assert "sampling/policy_entropy/mean" not in metrics
-    # The existing metrics are unchanged by the appended sums.
     assert metrics["sampling/rollout_kl_k1/mean"] == [pytest.approx(-shift)]
 
 
@@ -645,8 +659,7 @@ def test_rollout_metrics_log_the_policy_entropy_when_the_loss_has_it(monkeypatch
     assert 0.0 < entropy <= math.log(8) + 1e-6  # the driver model's vocabulary is 8
 
 
-# verl 95ede34 (Apache-2.0), verl/trainer/ppo/rollout_corr_helper.py:940-1057 compute_offpolicy_metrics and the
-# token-level branch of compute_is_metrics, with verl.utils.torch_functional's masked helpers: the parity oracle.
+# Parity oracle: verl 95ede34 (Apache-2.0) rollout_corr_helper.py:940-1057 and verl.utils.torch_functional.
 _VERL_SAFETY_BOUND = 20.0
 
 
@@ -729,7 +742,6 @@ def test_mismatch_metrics_match_verl(seed, scale):
     clip_min, clip_max = 0.5, 2.0
     _, flat = _loss(new, old, sampling, mask, adv, "token_truncate", clip_min, clip_max)
     stats = rr.grpo_rollout_mismatch_stats(old, sampling, mask, flat, clip_max = clip_max, clip_min = clip_min)
-    # Pooled over two shards first: the sums must give the whole batch's numbers.
     parts = [rr.grpo_rollout_mismatch_stats(old[s], sampling[s], mask[s], flat[s], clip_max = clip_max, clip_min = clip_min)
              for s in (slice(0, 3), slice(3, 7))]
     torch.testing.assert_close(rr.grpo_rollout_stats_reduce(torch.stack(parts)), stats, rtol = 1e-12, atol = 1e-12)
@@ -772,8 +784,7 @@ def test_large_mismatch_warns_once(monkeypatch, metrics, warns):
 
 @pytest.mark.parametrize("mode", ["sequence_mask", "sequence_truncate", "token_mask"])
 def test_is_ratio_stays_finite_when_a_row_sums_past_float32_exp(mode):
-    # A row whose log rho sums to 100 (exp overflows float32 past ~88.7): an unbounded *_mask mode kept an
-    # infinite weight, and the sequence metrics went inf / nan.
+    # A row's log rho sum of 100 overflows float32 exp (limit ~88.7).
     new, old, sampling, mask, adv = _data(rows = 3, cols = 10, seed = 5)
     mask = torch.ones_like(mask)
     new, old, sampling = new.detach().float().requires_grad_(True), old.float(), sampling.float()

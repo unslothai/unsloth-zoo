@@ -1,29 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-#
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Selective gradient checkpointing: with UNSLOTH_GC_SAVE_ATTENTION=1 (GPU) or =offload (pinned
-host), the first pass keeps each attention kernel's outputs (output, logsumexp, rng state) and the
-backward replay of the same checkpointed call reuses them instead of recomputing attention. Kernels
-the dispatcher cannot see, mismatched replays and random (dropout) calls are recomputed as before.
-
-Unset (or =auto): Unsloth's attention dispatch routes long training calls here on measured GPUs only
-(save_attention_auto_min_seq; other GPUs opt in with UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ), and each
-output is kept only while the device memory budget allows it. =0 turns everything off."""
+"""Keeps attention kernel outputs from a checkpoint's first pass so the backward replay can reuse them."""
 
 import collections
 import os
@@ -70,8 +48,7 @@ _ROCM_PROBE_DTYPE = {}
 
 
 def save_attention_requested():
-    """UNSLOTH_GC_SAVE_ATTENTION=1 / offload: configuration only, no device is touched. Whether a
-    checkpoint on a given device keeps anything is save_attention_enabled(device), asked per frame."""
+    """Configuration only, no device is touched."""
     return _save_attention_setting() in _EXPLICIT_SETTINGS
 
 
@@ -79,8 +56,7 @@ def _default_rocm_sdpa_selector(q):
     return torch._fused_sdp_choice(q, q, q, is_causal = True)
 
 
-# Unsloth registers its own selector, which applies the backend filter its training SDPA calls run under
-# (AOTriton kernels refused by rocm_sdpa_check) and declines a refused choice.
+# Unsloth registers its own selector, which applies its backend filter and declines a refused choice.
 _ROCM_SDPA_SELECT = _default_rocm_sdpa_selector
 
 
@@ -97,7 +73,7 @@ def _rocm_kept_backends():
 
 
 def _rocm_probe_dtype(device):
-    """The training dtype of the selection sample: bf16, fp16 on gfx10 (no bf16 SDPA) or without bf16."""
+    """bf16, or fp16 on gfx10 (no bf16 SDPA) and without bf16 support."""
     dtype = _ROCM_PROBE_DTYPE.get(device.index)
     if dtype is None:
         arch = str(getattr(torch.cuda.get_device_properties(device), "gcnArchName", "") or "")
@@ -110,7 +86,7 @@ def _rocm_probe_dtype(device):
 
 
 def _select_rocm_sdpa(device):
-    # No launch: rocm_sdpa_check validates kernels in isolated processes; flags read live.
+    # Launches no kernel: rocm_sdpa_check validates kernels in isolated processes.
     with torch.cuda.device(device), torch.inference_mode(False), torch.enable_grad():
         q = torch.empty((1, 2, 16, 64), device = device, dtype = _rocm_probe_dtype(device), requires_grad = True)
         choice = int(_ROCM_SDPA_SELECT(q))
@@ -118,11 +94,7 @@ def _select_rocm_sdpa(device):
 
 
 def _rocm_sdpa_is_kept(device = None):
-    """ROCm: True when a training SDPA call on ``device`` runs an attention kernel this module keeps,
-    False when it decomposes into matmul + softmax (nothing kept, only graph breaks added), None when
-    the answer is unknown (traced code, allocation failure): that frame keeps nothing, the next asks again.
-    torch 2.11 + ROCm 7.13 on gfx1151 selects _scaled_dot_product_flash_attention. CPU tensors run the
-    CPU kernel, which is kept."""
+    """False when SDPA decomposes into matmul + softmax (nothing to keep), None when the answer is unknown."""
     if torch.compiler.is_compiling():
         return None
     try:
@@ -140,7 +112,6 @@ def _rocm_sdpa_is_kept(device = None):
 
 
 def save_attention_enabled(device = None):
-    """Whether a checkpoint on ``device`` (default: the current GPU, or CPU without one) keeps attention."""
     if not save_attention_requested():
         return False
     if not is_rocm_torch(torch):
@@ -161,16 +132,14 @@ def save_attention_offload():
     return _save_attention_setting() == "offload"
 
 
-# Automatic mode: compute capability -> the shortest query length where Colab measured it faster
-# than the A/A noise (Qwen3-4B LoRA): T4, A100 and sm120 from 8K, L4 from 16K (noisy and +1.6% at 8K).
+# Compute capability -> shortest query length where keeping attention measured faster.
 _AUTO_MIN_SEQ = {(7, 5): 8192, (8, 0): 8192, (8, 9): 16384, (12, 0): 8192}
-# ROCm gcnArchName -> same; gfx1151 measured on AMD CI (-5.6% to -14.2%/step). Others off until measured.
+# ROCm gcnArchName -> shortest query length; unmeasured GPUs stay off.
 _AUTO_MIN_SEQ_ROCM = {"gfx1151": 8192}
 _AUTO_ACTIVE = [False]
 
 
 def _explicit_min_seq():
-    """UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ as a length, or None (unset or not an integer)."""
     value = os.environ.get("UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ", "").strip()
     try:
         return max(int(value), 1) if value else None
@@ -179,7 +148,6 @@ def _explicit_min_seq():
 
 
 def _auto_device_min_seq(index):
-    """Measured auto-mode query length for one GPU, else UNSLOTH_GC_SAVE_ATTENTION_MIN_SEQ, else None."""
     try:
         if is_rocm_torch(torch):
             arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
@@ -200,8 +168,7 @@ def _auto_min_seq_override(min_seq):
 
 
 def save_attention_auto_min_seq(device = None):
-    """Auto mode: query length from which attention routes through saved_attention_call, or None (off).
-    No ``device``: the shortest over visible GPUs (and marks the mode active); checkpoints apply their own."""
+    """Without device: the shortest length over visible GPUs, and marks the mode active; None means off."""
     if _save_attention_setting() != "auto":
         return None
     try:
@@ -225,22 +192,12 @@ def save_attention_auto_min_seq(device = None):
 
 
 class _Budget:
-    """Kept bytes on one device against the headroom left by the run's own peak.
-
-    The peak without kept outputs is learnt from the allocator's running peak (never reset): every
-    change of the kept bytes is preceded by a reading, so a new peak is charged with exactly the
-    bytes kept at that time. Nothing is kept for a call larger than any call already seen through a
-    whole step (its peak is not known yet).
-
-    The floor (allocated bytes at the start of a step, read with the capacity) is remembered with the
-    learnt peak: state allocated after that peak was reached (AdamW moments created by the first
-    optimizer step, gradients kept across accumulation steps) raises the floor and lifts the expected
-    peak by the same amount until a step with that state has been measured."""
+    """Kept bytes on one device against the headroom left by the run's own peak, learnt without resetting it."""
     __slots__ = ("live", "seen_peak", "base_peak", "measured", "capacity", "floor", "peak_floor", "reserve", "host_refused")
 
     def __init__(self):
         self.reserve = 0          # bytes left free for the host reload prefetched a frame ahead
-        self.host_refused = False  # the pinned cap refused a host copy: GPU only, as without the fallback
+        self.host_refused = False  # the pinned cap refused a host copy: keep on GPU only
         self.live = 0
         self.seen_peak = None
         self.base_peak = None
@@ -261,7 +218,7 @@ def _device_peak(device):
     try:
         return torch.cuda.memory_stats_as_nested_dict(device)["allocated_bytes"]["all"]["peak"]
     except Exception:
-        # No allocator stats (global CUDAPluggableAllocator): keep none, recompute as if off.
+        # No allocator stats (global CUDAPluggableAllocator): keep nothing.
         return None
 
 
@@ -296,7 +253,7 @@ def _observe(budget, device):
     if peak is None:
         return False
     if peak != budget.seen_peak:
-        # Also after a reset of the peak stats: the new peak is still charged with today's kept bytes.
+        # Also after a reset of the peak stats: the new peak is charged with the bytes kept now.
         without = peak - budget.live
         if budget.base_peak is None or without > budget.base_peak:
             budget.base_peak = without
@@ -332,7 +289,7 @@ def _auto_admit(frame, tensors):
             if budget.peak_floor is None:
                 budget.peak_floor = budget.floor  # a peak seen before any floor reading
     if query.shape[-2] < frame.min_seq.get(query.device, 0):
-        # Shorter than this device's measured length (a mixed-GPU host routes from the shortest).
+        # A mixed-GPU host routes from the shortest length, so each device checks its own.
         SAVED_ATTENTION_STATS["declined_short"] += 1
         return False
     if estimate > budget.measured:
@@ -363,10 +320,7 @@ def _auto_admit(frame, tensors):
 _HOST = "host"
 
 
-# Automatic host fallback: compute capability -> shortest query length measured faster than main by
-# more than A/A + 5% (Colab, Qwen3-8B bf16 LoRA). It only moves layers the device budget already
-# declined. sm80: A100-40GB 64K +12.5% (A/A 0.9%), A100-80GB 128K +14.4% (A/A 0.2%); 32K stays under the bar
-# (+2.3% to +5.0%). L4 (sm89) 32K +3.4%, 64K does not fit. Elsewhere: UNSLOTH_GC_SAVE_ATTENTION_AUTO_OFFLOAD=1.
+# Compute capability -> shortest query length where the host fallback measured faster than recomputing.
 _AUTO_HOST_MIN_SEQ = {(8, 0): 65536}
 
 
@@ -383,7 +337,6 @@ def _auto_host_measured(query):
 
 
 def _auto_host_allowed(query):
-    """Automatic mode: may a call the device budget declined go to pinned host memory instead."""
     setting = _auto_host_setting()
     if setting in ("0", "false", "no", "off"):
         return False
@@ -411,7 +364,6 @@ def _auto_host_allowed(query):
 
 
 def _host_refused(device):
-    """The pinned cap refused a host copy on this device: back to GPU-only keeping, no reserve."""
     budget = _BUDGETS.get(device)
     if budget is not None:
         budget.host_refused = True
@@ -444,7 +396,7 @@ def _auto_release(frame, measured):
             _observe(budget, device)
         budget.live = max(budget.live - kept, 0)
     frame.kept.clear()
-    # Per device: a replay only measures the peaks of the devices its calls ran on.
+    # A replay only measures the peaks of the devices its calls ran on.
     if measured:
         for device, estimate in frame.estimate.items():
             budget = _BUDGETS.get(device)
@@ -477,8 +429,7 @@ class SavedAttentionFrame:
 
 
 def _auto_frame_min_seq(device):
-    """Auto mode: min query length for a checkpoint on ``device``; None = no frame (unmeasured GPU, or
-    ROCm SDPA not kept). CPU / meta: 0 (no budget reading, nothing kept anyway)."""
+    """None means no frame (unmeasured GPU, or ROCm SDPA not kept); CPU / meta return 0."""
     if device.type != "cuda":
         return 0
     min_seq = save_attention_auto_min_seq(device)
@@ -499,7 +450,6 @@ def new_saved_attention_frame(tensors):
     asked = set()
     for t in tensors:
         if isinstance(t, torch.Tensor) and t.requires_grad and t.device not in asked:
-            # Eligibility of the device the checkpoint runs on (ROCm reads it per device).
             if not auto:
                 if save_attention_enabled(t.device):
                     return SavedAttentionFrame()
@@ -522,8 +472,16 @@ def saved_attention_scope(frame, replay):
             _auto_release(frame, True)
         if frame.offload:
             if replay:
-                _reload_frame(frame)
-                _prefetch_before(frame)
+                try:
+                    _reload_frame(frame)
+                except RuntimeError as exception:
+                    # Kept outputs are optional: on OOM, drop them and recompute attention.
+                    if not _is_oom(exception):
+                        raise
+                    frame.entries.clear()
+                    SAVED_ATTENTION_STATS["reload_oom"] += 1
+                else:
+                    _prefetch_before(frame)
             else:
                 _register_offloaded(frame)
     _TLS.frame = frame
@@ -542,8 +500,7 @@ def saved_attention_scope(frame, replay):
 
 
 def saved_attention_active():
-    """Runtime state. Traced code may read it only to choose between a frame and none (Dynamo guards
-    on the thread-local, one graph each); never to branch on a frame's contents."""
+    """Traced code may only test whether a frame exists, never branch on a frame's contents."""
     return getattr(_TLS, "frame", None) is not None
 
 
@@ -623,8 +580,7 @@ _OFFLOAD_MIN_BYTES = 1 << 20
 _OFFLOADED_FRAMES = []  # weakrefs, first-pass order
 _SIDE_STREAMS = {}
 
-# Host blocks per device: idle (block, event of its last copy). Blocks come from the GC's pinned
-# allocator (counted against its host RAM cap) and stay pooled across steps, like the GC's own slots.
+# Device index -> idle (block, event of its last copy), charged to the GC's pinned host RAM cap.
 _HOST_POOL = {}
 _HOST_USE = {}           # device index -> [bytes held by entries, most ever held, bytes idle in the pool]
 _HOST_REFUSED = set()    # (device index, bucket) the pinned cap refused: not asked again until a reset
@@ -640,7 +596,7 @@ def _gc():
 
 
 def _bucket_bytes(nbytes):
-    # 1/8 power-of-two steps above 4 MiB: lengths that move a little reuse a block, under 12.5% slack.
+    # 1/8 power-of-two steps above 4 MiB, so lengths that move a little reuse a block.
     if nbytes <= _EXACT_BUCKET_BYTES:
         return nbytes
     step = 1 << (nbytes.bit_length() - 4)
@@ -670,8 +626,7 @@ def _new_block(nbytes):
 
 
 def _drop_block(block):
-    """Frees a block this module will not reuse, returning its charge to the GC's pinned cap. Its pending
-    copies stay ordered: torch's host allocator keeps a pinned block until the copies recorded on it end."""
+    """Pending copies are safe: torch's host allocator keeps a pinned block until its recorded copies end."""
     gc = _gc()
     if gc is not None and _block_pinned(block) and hasattr(gc, "_release_pinned"):
         gc._release_pinned(block.numel())
@@ -697,7 +652,7 @@ def _return_locked(device_index, block, event, epoch, drops):
     free = _HOST_POOL.setdefault(device_index, [])
     limit = _POOL_SLACK * use[1]
     if use[2] + n > limit:
-        # Over the bound: free idle blocks of other sizes first (the largest first), not the one in use.
+        # Over the bound: free idle blocks of other sizes first, the largest first.
         keep = []
         for b, e in sorted(free, key = lambda x: -x[0].numel()):
             if use[2] + n > limit and b.numel() != n:
@@ -723,8 +678,7 @@ def _drain_returns_locked(drops):
 
 
 def _take_block(device_index, nbytes, require_pinned = False):
-    """(block, event to wait for before writing it, epoch), the block holding at least nbytes; block is
-    None when ``require_pinned`` and the pinned cap refused this size."""
+    """(block, event to wait for before writing it, epoch); block is None if require_pinned and the cap refused."""
     bucket = _bucket_bytes(nbytes)
     drops = []
     found = None
@@ -733,7 +687,7 @@ def _take_block(device_index, nbytes, require_pinned = False):
         epoch = _HOST_POOL_EPOCH[0]
         free = _HOST_POOL.get(device_index) or []
         best = None
-        # Smallest idle block that fits, at most twice the request (a logsumexp never takes an output's).
+        # At most twice the request, so a logsumexp never takes an output's block.
         for i, (b, _) in enumerate(free):
             n = b.numel()
             if nbytes <= n <= 2 * bucket and (best is None or n < free[best][0].numel()):
@@ -749,8 +703,7 @@ def _take_block(device_index, nbytes, require_pinned = False):
             SAVED_ATTENTION_STATS["declined_host_ram"] += 1
             found = (None, None, epoch)
         else:
-            # A miss means longer calls than the idle blocks were made for: those smaller blocks can
-            # never serve this length again before a shorter one comes back, so free them now.
+            # Smaller idle blocks cannot serve this length, so free them before pinning a new one.
             stale = [b for b, _ in free if b.numel() < nbytes]
             if stale:
                 free[:] = [(b, e) for b, e in free if b.numel() >= nbytes]
@@ -760,7 +713,7 @@ def _take_block(device_index, nbytes, require_pinned = False):
         free = b = None
     for block in drops:
         _drop_block(block)
-    # Hold no reference to dropped blocks while a replacement is pinned, or the allocator still counts them.
+    # Hold no reference to dropped blocks while pinning a replacement, or the allocator still counts them.
     drops = block = None
     if found is not None:
         return found
@@ -798,8 +751,7 @@ def _give_block(device_index, block, event, epoch):
 
 
 def release_saved_attention_host_pool():
-    """Frees every pooled host block (GC buffer reset / re-initialise / unpatch); blocks still held by a
-    pending entry are freed when that entry is, without returning to the pool."""
+    """Blocks still held by a pending entry are freed when that entry is, without returning to the pool."""
     drops = []
     with _HOST_POOL_LOCK:
         _drain_returns_locked(drops)
@@ -816,9 +768,13 @@ def release_saved_attention_host_pool():
 
 
 def host_pool_bytes():
-    """Idle bytes in the host pool."""
+    drops = []
     with _HOST_POOL_LOCK:
-        return sum(block.numel() for free in _HOST_POOL.values() for block, _ in free)
+        _drain_returns_locked(drops)
+        idle = sum(block.numel() for free in _HOST_POOL.values() for block, _ in free)
+    for block in drops:
+        _drop_block(block)
+    return idle
 
 
 class _OnHost:
@@ -838,8 +794,7 @@ class _OnHost:
             _give_block(self.device.index, block, self.event, self.epoch)
 
     def __del__(self):
-        # Never replayed (retained graph, mismatch, exception). The garbage collector can run this while
-        # the pool lock is held, so only queue the block; the next pool call takes it back.
+        # The garbage collector can run this while the pool lock is held, so only queue the block.
         block, self.block = self.block, None
         if block is not None:
             _HOST_RETURNS.append((self.device.index, block, self.event, self.epoch))
@@ -869,8 +824,7 @@ class _Reloading:
 
 
 def _charge_reload(device, nbytes):
-    """Automatic mode: a reload is charged to the device budget until the replay takes it, so the learnt
-    peak never counts it (a consumed reload stands in for the output the replay would allocate)."""
+    """Charged to the device budget until the replay takes it, so the learnt peak never counts a reload."""
     budget = _BUDGETS.get(device)
     if budget is None:
         return None
@@ -887,7 +841,7 @@ def _uncharge_reload(reloading):
 
 
 def _side_stream(device):
-    """The GC's side stream for this device (one queue for both offloads), else this module's own."""
+    """Prefers the GC's side stream, so both offloads share one queue."""
     gc = _gc()
     streams = getattr(gc, "EXTRA_STREAMS", None) if gc is not None else None
     if streams is not None and getattr(gc, "DEVICE_TYPE", None) in ("cuda", "hip"):
@@ -905,8 +859,7 @@ def _side_stream(device):
 
 
 def _dense(t):
-    """Its elements fill [storage_offset, storage_offset + numel) exactly once (any dim order), so a
-    flat block can hold it with the same strides (flash attention outputs are (B, S, H, D) memory)."""
+    """Elements fill the storage range exactly once in any dim order, so a flat block can hold the same strides."""
     expected = 1
     for stride, size in sorted((st, n) for st, n in zip(t.stride(), t.shape) if n != 1):
         if stride != expected:
@@ -923,12 +876,12 @@ _PRIVATE = object()
 
 
 def _plan_host(t, require_pinned):
-    """Where t's host copy goes: a pooled (block, ready event, epoch), _PRIVATE, or None (refused)."""
+    """A pooled (block, ready event, epoch), _PRIVATE, or None (refused)."""
     if not _dense(t):
         if require_pinned:
             SAVED_ATTENTION_STATS["declined_host_layout"] += 1
             return None
-        return _PRIVATE  # a layout the block cannot hold: a private pinned copy, as before
+        return _PRIVATE  # a layout the block cannot hold: a private pinned copy
     block, ready, epoch = _take_block(t.device.index, _bytes(t), require_pinned)
     return None if block is None else (block, ready, epoch)
 
@@ -936,18 +889,19 @@ def _plan_host(t, require_pinned):
 def _copy_to_host(t, plan):
     device = t.device
     nbytes = _bytes(t)
-    stream = _side_stream(device)
-    stream.wait_stream(torch.cuda.current_stream(device))
-    if plan is _PRIVATE:
-        host = torch.empty_like(t, device = "cpu", pin_memory = True)
-        block, epoch, pinned = None, _HOST_POOL_EPOCH[0], True
-    else:
-        block, ready, epoch = plan
-        pinned = _block_pinned(block)
-        host = block[:nbytes].view(t.dtype).as_strided(t.shape, t.stride())
-        if ready is not None:
-            stream.wait_event(ready)  # the block's last reload, if it ran on another stream
+    block, epoch = (None, _HOST_POOL_EPOCH[0]) if plan is _PRIVATE else (plan[0], plan[2])
     try:
+        stream = _side_stream(device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        if plan is _PRIVATE:
+            host = torch.empty_like(t, device = "cpu", pin_memory = True)
+            pinned = True
+        else:
+            ready = plan[1]
+            pinned = _block_pinned(block)
+            host = block[:nbytes].view(t.dtype).as_strided(t.shape, t.stride())
+            if ready is not None:
+                stream.wait_event(ready)  # the block's last reload, if on another stream
         with torch.cuda.stream(stream):
             host.copy_(t, non_blocking = pinned)
             event = torch.cuda.Event()
@@ -967,8 +921,7 @@ def _to_device(item):
     host = item.host
     stream = _side_stream(item.device)
     current = torch.cuda.current_stream(item.device)
-    # Allocated on the compute stream (no side-stream pool to grow reserved memory); the side stream
-    # waits for the compute queued so far, so the copy never writes memory still in use there.
+    # Allocated on the compute stream; the side stream waits for it, so the copy never writes memory in use.
     gpu = torch.empty_strided(host.shape, host.stride(), dtype = host.dtype, device = item.device)
     charged = _charge_reload(item.device, _bytes(gpu))
     stream.wait_stream(current)
@@ -1011,21 +964,21 @@ def _leaves(out, found):
 
 
 def _offload_entry(entry, require_pinned = False):
-    """Moves an entry's outputs to the host pool, returning the bytes moved. With ``require_pinned``
-    (automatic mode) every block is taken before any copy starts, and either every large output gets
-    a pinned block or nothing is copied and 0 is returned."""
+    """With require_pinned, every large output gets a pinned block or nothing is copied and 0 is returned."""
     tensors = []
     for _, _, out in entry:
         _leaves(out, tensors)
     plans = []
-    for t in tensors:
-        plan = _plan_host(t, require_pinned)
-        if plan is None:
-            for held, taken in zip(tensors, plans):
-                if taken is not _PRIVATE:
-                    _give_block(held.device.index, taken[0], taken[1], taken[2])
-            return 0
-        plans.append(plan)
+    try:
+        for t in tensors:
+            plan = _plan_host(t, require_pinned)
+            if plan is None:
+                _give_plans(tensors, plans)
+                return 0
+            plans.append(plan)
+    except BaseException:
+        _give_plans(tensors, plans)
+        raise
     if not plans:
         return 0
     plans = iter(plans)
@@ -1033,8 +986,20 @@ def _offload_entry(entry, require_pinned = False):
     def move(t):
         return _copy_to_host(t, next(plans)) if _offloadable(t) else t
 
-    entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
+    try:
+        entry[:] = [(func, sig, _map_outputs(move, out)) for func, sig, out in entry]
+    except BaseException:
+        # Started copies return their own blocks on failure; give back only the unstarted ones.
+        rest = list(plans)
+        _give_plans(tensors[len(tensors) - len(rest):], rest)
+        raise
     return sum(_bytes(t) for t in tensors)
+
+
+def _give_plans(tensors, plans):
+    for t, plan in zip(tensors, plans):
+        if plan is not _PRIVATE:
+            _give_block(t.device.index, plan[0], plan[1], plan[2])
 
 
 def _register_offloaded(frame):
@@ -1129,7 +1094,7 @@ class _ReplayMode(TorchDispatchMode):
 
 
 def _first_pass_leaves(tensors):
-    # Match the replay's grad branches (memory-efficient attention only returns lse when grad is needed).
+    # Match the replay's grad branches: memory-efficient attention only returns lse when grad is needed.
     leaves = []
     for t in tensors:
         if isinstance(t, torch.Tensor) and (t.is_floating_point() or t.is_complex()):
@@ -1149,7 +1114,6 @@ def _take_entry(frame):
 
 @torch.compiler.disable
 def saved_attention_call(function, *tensors):
-    """``function(*tensors)``, keeping its attention kernel outputs for the checkpoint replay."""
     frame = getattr(_TLS, "frame", None)
     if frame is None:
         return function(*tensors)
@@ -1172,7 +1136,6 @@ def saved_attention_call(function, *tensors):
             SAVED_ATTENTION_STATS["random"] += 1
         elif entry:
             if admitted is _HOST:
-                # The device budget declined it: kept in pinned host memory if the GC's host cap fits it.
                 moved = _offload_entry(entry, require_pinned = True)
                 if not moved:
                     frame.entries.append(None)
@@ -1286,8 +1249,7 @@ class _ReplayFunction(torch.autograd.Function):
 
 @torch.compiler.disable
 def saved_function_call(function, n_inputs, *args, **kwargs):
-    """Keeps the first pass's autograd graph with Q / K / V (``args[:n_inputs]``) as placeholders;
-    backward runs it on the replay's Q / K / V. For kernels the dispatcher cannot see (FlexAttention)."""
+    """For kernels the dispatcher cannot see (FlexAttention): backward runs the kept graph on the replay's Q / K / V."""
     frame = getattr(_TLS, "frame", None)
     if frame is None:
         return function(*args, **kwargs)
@@ -1308,7 +1270,7 @@ def saved_function_call(function, n_inputs, *args, **kwargs):
             for i, leaf in enumerate(leaves):
                 if _same_view_of(t, leaf):
                     return ("leaf", i, t.shape, t.stride(), t.storage_offset() - leaf.storage_offset())
-            # Rejected graphs never backprop; self-saved output would hold itself via grad_fn.
+            # Detached: a self-saved output would hold itself via grad_fn.
             t = t.detach()
             kept.append(t)
             return t
@@ -1384,13 +1346,13 @@ _PATCHED_MARK = "_unsloth_saved_attention"
 
 
 def _in_unsloth_compiled_block():
-    # Set in Unsloth's fullgraph=False compile; not in a user's compile (maybe fullgraph=True).
+    # Set in Unsloth's fullgraph=False compile, not in a user's compile.
     flag = getattr(sys.modules.get("unsloth.models._block_compile"), "_IN_COMPILED_REGION", None)
     return bool(flag) and bool(flag[0])
 
 
 def _strict_trace():
-    # At trace time: strict (fullgraph=True, error_on_graph_break)? Unknown answers yes.
+    # Read at trace time; an unknown answer counts as strict.
     try:
         from torch._dynamo.symbolic_convert import InstructionTranslator
         tx = InstructionTranslator.current_tx()
@@ -1407,7 +1369,7 @@ except Exception:
 
 
 def _strict_slot_impl(token, grad):
-    # Adds an entry in the first pass and takes one in replay; entries match by call order.
+    # Entries match by call order: the first pass adds one, the replay takes one.
     frame = getattr(_TLS, "frame", None)
     if frame is None:
         return
@@ -1429,16 +1391,13 @@ except Exception:
 
 
 def saved_attention_skip_slot():
-    """For a caller that keeps an attention call in a strict compile's graph inside a frame (no saving
-    helper): accounts for the call's entry so the other pass lines up even if it runs eagerly."""
+    """Call when attention stays in a strict compile's graph inside a frame, so both passes' entries line up."""
     if _strict_slot is not None and getattr(_TLS, "frame", None) is not None:
         _strict_slot(_SLOT_TOKEN, torch.is_grad_enabled())
 
 
 def _stay_in_caller_graph():
-    # Outside any frame stays in caller's graph (helpers are compiler-disabled); inside a frame only
-    # a compile that may not graph break stays; other compiles break; both passes must take the same
-    # route.
+    # Inside a frame, only a compile that may not graph break stays; both passes must take the same route.
     if getattr(_TLS, "frame", None) is None:
         return True
     if not torch.compiler.is_compiling() or _in_unsloth_compiled_block():

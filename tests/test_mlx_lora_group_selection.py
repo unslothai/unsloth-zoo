@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Which linears each MLX `get_peft_model` group flag adapts."""
 
 import warnings
 
@@ -25,7 +10,6 @@ pytest.importorskip("mlx.core")
 
 @pytest.fixture(autouse=True)
 def _require_real_mlx():
-    # The torch shim lacks the module types checked by selection.
     import mlx.core as _mx   # re-import: the shim may have swapped it
     if "mlx_simulation" in str(getattr(_mx, "__file__", "")):
         pytest.skip("requires the real MLX runtime; shim active")
@@ -35,7 +19,7 @@ HIDDEN, VOCAB, VISION = 64, 128, 32
 
 
 def _build(spec):
-    # Module trees as data: a dict is a module, a tuple is `Linear(in, out)`.
+    # In a spec, a dict is a module and a tuple is `Linear(in, out)`.
     import mlx.nn as nn
     if isinstance(spec, nn.Module):
         return spec
@@ -100,7 +84,7 @@ def _adapters(model, prefix=""):
                   if hasattr(module, "lora_a") and name.startswith(prefix))
 
 
-# Roles by path: the enclosing block outranks the leaf below it, a bare projection names no role, and a `gate` naming what it projects into is an MLP.
+# The enclosing block outranks the leaf; a `gate` naming what it projects into is an MLP.
 _ROLE_CASES = {
     "query_key_value": "attention", "dense": None, "mlp.gate": "gate",
     "attn_pool.mlp.fc1": "mlp", "mlp.dense_h_to_4h": "mlp", "mlp.gate_1": "gate",
@@ -131,6 +115,9 @@ _LOAN_CASES = {
         {"mlp": {"up": (HIDDEN, HIDDEN), "gate": (HIDDEN, 4),
                  "shared_expert_gate": (HIDDEN, 1)},
          "mlp_res_proj": (HIDDEN, 1)}, True, True, ["mlp.up"]),
+    "and a sparse attention indexer picks tokens, so it gets no gradient": (
+        {"self_attn": {"q_proj": (HIDDEN, HIDDEN), "indexer": {"q_proj": (HIDDEN, HIDDEN), "wk": (HIDDEN, HIDDEN)}}},
+        True, True, ["self_attn.q_proj"]),
 }
 
 
@@ -157,7 +144,7 @@ _SELECTION_CASES = {
         lambda: _text_model([_MOLMO_BLOCK, _TEXT_BLOCK]), {}, "model.layers",
         ["0.att_proj", "0.attn_out", "0.ff_out", "0.ff_proj", "1.mlp.down_proj",
          "1.mlp.gate_proj", "1.self_attn.o_proj", "1.self_attn.q_proj"]),
-    # Each call site must pass the flags on, and the decoder has two of them.
+    # The decoder has two call sites that must pass the flags on.
     "a tower with attention off": (
         lambda: _vlm(tower_attr="visual"), {"finetune_vision_layers": True,
         "finetune_attention_modules": False}, "visual.blocks.0", ["mlp.fc0", "mlp.fc1"]),
@@ -176,24 +163,22 @@ _SELECTION_CASES = {
 def test_a_group_flag_adapts_exactly_its_own_linears(build, kwargs, prefix,
                                                      expected):
     model = build()
-    with warnings.catch_warnings():   # role selection announces nothing
+    with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         _peft(model, **kwargs)
     assert _adapters(model, prefix) == expected
 
 
-# Selecting nothing must raise, naming the flag and enough of the tree to act on.
 _EMPTY_GROUP_CASES = {
     # "sam" occurs inside `itok_upsampler`, so tokens are matched whole.
     "unresolved tower": (
         lambda: _vlm(tower_attr="itok_upsampler"), {"train_vision": True},
         ["train_vision=True", "'itok_upsampler'"]),
-    # Refuses after the tower walk matched, so an adapting pass would leave those adapters behind.
+    # Refusal comes after the tower matched, so an adapting pass would leave adapters behind.
     "a connector with no linear, beside an adaptable tower": (
         lambda: _vlm(extra=("mm_projector", _build({}))),
         {"finetune_vision_layers": True, "train_projector": True},
         ["holds no linear layer to adapt"]),
-    # An explicit vocabulary is the caller's, so a tower it misses is theirs.
     "tower matches no requested target": (
         lambda: _vlm(tower=_tower(merger=_GLM_MERGER)),
         {"finetune_vision_layers": True, "train_projector": True,
@@ -217,9 +202,36 @@ def test_a_group_flag_selecting_nothing_raises_and_changes_nothing(
     assert all(word in str(excinfo.value) for word in expected)
     assert _adapters(model) == []
     assert model._unsloth_cpt_full_module_weight_keys == "untouched"
-    _peft(model)                      # the retry the message asks for
+    _peft(model)
     assert len(_adapters(model, "language_model")) == 8
     assert _adapters(model, "vision_tower") == []
+
+
+@pytest.mark.parametrize("name,value", [
+    ("layers_to_transform", [1]), ("layers_to_transform", 0), ("layers_pattern", "layers"),
+    ("exclude_modules", ["q_proj"]), ("rank_pattern", {"q_proj": 2}), ("alpha_pattern", {"q_proj": 8}),
+    ("trainable_token_indices", [1, 2]), ("lora_bias", True),
+])
+def test_a_peft_option_mlx_cannot_apply_raises_and_changes_nothing(name, value):
+    model = _text_model()
+    with pytest.raises(NotImplementedError, match=name):
+        _peft(model, **{name: value})
+    assert _adapters(model) == []
+
+
+def test_layer_selection_hint_only_for_layer_options():
+    with pytest.raises(NotImplementedError, match="finetune_last_n_layers"):
+        _peft(_text_model(), layers_to_transform=[1])
+    with pytest.raises(NotImplementedError) as err:
+        _peft(_text_model(), lora_bias=True)
+    assert "finetune_last_n_layers" not in str(err.value)
+
+
+def test_unset_peft_options_are_accepted():
+    model = _text_model()
+    _peft(model, layers_to_transform=None, layers_pattern=None, exclude_modules=None, rank_pattern={},
+          alpha_pattern={}, trainable_token_indices=None, lora_bias=False, use_qalora=False)
+    assert len(_adapters(model)) == 8
 
 
 def _text_only_vlm():
@@ -228,7 +240,7 @@ def _text_only_vlm():
     return model
 
 
-# A warning is a message, not a decision, so it precedes any modification.
+# The warning must precede any modification of the model.
 @pytest.mark.parametrize("build,prefix,adapted", [
     (_text_only_vlm, "language_model", "vision_tower"),
     (_text_model, "model", None)],
@@ -251,12 +263,11 @@ def test_a_flag_that_will_not_train_warns_before_the_model_is_touched(
     assert f"{flag}=True" in said[0]
     assert ("text_only=True" if adapted else "no vision path") in said[0]
     assert len(_adapters(model, prefix)) == 8
-    # Warning, not refusing: the tower really is wrapped, just never trained.
+    # The tower is wrapped but never trained, so warn rather than refuse.
     assert bool(_adapters(model, adapted)) if adapted else True
 
 
-# A nested connector is skipped in the tower walk so the projector pass adapts it once; without that pass, skipping
-# would drop linears the tower walk would otherwise reach.
+# The tower walk skips a nested connector only when the projector pass will adapt it.
 @pytest.mark.parametrize("train_projector,adapted_by", [
     (False, "the tower pass"), (True, "its own pass")],
     ids=["projector off", "projector on"])
@@ -266,29 +277,25 @@ def test_a_nested_connector_is_adapted_whichever_pass_owns_it(
     _peft(model, finetune_vision_layers=True, train_projector=train_projector)
     merger = _adapters(model, "vision_tower.merger")
     assert merger == ["down_proj", "gate_proj", "proj"], adapted_by
-    # Once, not twice: an adapter stacked on an adapter would show a wrapped base.
     assert not [name for name, module in model.named_modules()
                 if hasattr(module, "lora_a")
                 and hasattr(getattr(module, "linear", None), "lora_a")]
 
 
 def test_a_refusal_on_the_defaulted_path_names_no_target_modules():
-    # The canonical target list is substituted internally, so quoting it back would send the caller to change an argument they never passed.
+    # The canonical target list is substituted internally, so the error must not quote it.
     model = _vlm(tower=_build({"patch_ln1": {}, "patch_dense": (VISION, 1)}))
     with pytest.raises(ValueError) as excinfo:
         _peft(model, finetune_vision_layers=True)
-    # Suggesting one is fine; quoting back a list they never passed is not.
     assert "target_modules=" not in str(excinfo.value)
     assert "'patch_dense'" in str(excinfo.value)
-    # A vocabulary the caller did pass is still worth naming back to them.
     model = _vlm(tower=_tower(merger=_GLM_MERGER))
     with pytest.raises(ValueError) as excinfo:
         _peft(model, finetune_vision_layers=True, target_modules=["q_proj"])
     assert "target_modules=['q_proj']" in str(excinfo.value)
 
 
-# Routed experts are selectable, so the adapting pass must know the same module types as selection; a mixed tower
-# silently trained only its ordinary linears, and a tower holding nothing else refused as though it were empty.
+# The adapting pass must know the same module types as selection, including routed experts.
 @pytest.mark.parametrize("mixed", [True, False],
                          ids=["beside ordinary linears", "alone in the tower"])
 def test_a_tower_holding_routed_experts_adapts_them(mixed):
@@ -303,7 +310,7 @@ def test_a_tower_holding_routed_experts_adapts_them(mixed):
     assert ("blocks.0.attn.qkv" in adapted) is mixed
 
 
-# `feed_forward` splits into two tokens, so the joined spelling in the MLP table did not reach it and the whole block lost its role.
+# `feed_forward` splits into two tokens, missing the joined spelling.
 @pytest.mark.parametrize("block_name,role", [
     ("feed_forward", "mlp"), ("feedforward", "mlp"), ("ffn", "mlp"),
     ("mlp", "mlp"), ("self_attn", "attention")])
@@ -322,7 +329,7 @@ def test_a_block_spelled_feed_forward_is_adapted_by_the_mlp_flag():
         "self_attn.q_proj"]
 
 
-# A role is read per layer, so the same generic name can be attention beside a qkv and MLP beside an fc1; unioning the layers wrapped it in both.
+# Roles are read per layer; unioning layers would wrap a generic name in both.
 def test_a_role_read_in_one_layer_does_not_reach_another():
     model = _text_model([{"mixer": {"qkv": (HIDDEN, HIDDEN * 3),
                                     "proj": (HIDDEN, HIDDEN)}},
@@ -374,7 +381,7 @@ def test_a_linear_whose_weight_an_ancestor_reads_stays_unadapted_and_only_that_o
 def test_a_fused_expert_stack_reports_output_width_not_expert_count():
     switch_layers = pytest.importorskip("mlx_lm.models.switch_layers")
     from unsloth_zoo.mlx.loader import _semantic_dims
-    # (experts, out, in): the first axis counts experts, not outputs.
+    # SwitchLinear weights are (experts, out, in).
     assert _semantic_dims(switch_layers.SwitchLinear(HIDDEN, 7, 4)) == (7, HIDDEN)
     import mlx.nn as nn
     assert _semantic_dims(nn.Linear(HIDDEN, 7)) == (7, HIDDEN)
@@ -533,7 +540,6 @@ def test_native_string_message_format_keeps_numbered_images():
     assert output[2]["content"] == "<|image_3|>Compare with <|image_1|>."
 
 
-# An all-caps prefix runs into the next word, so a tower found only by its class name needs the acronym boundary as well as the camelCase one.
 @pytest.mark.parametrize("name,expected", [
     ("CLIPVisionModel", {"clip", "vision", "model"}),
     ("SiglipVisionTransformer", {"siglip", "vision", "transformer"}),
@@ -571,7 +577,7 @@ def test_a_text_side_projection_is_not_the_vision_connector():
 def test_a_root_module_sharing_a_layer_local_name_is_left_alone():
     import mlx.nn as nn
     model = _text_model([_MOLMO_BLOCK])
-    model.ff_proj = nn.Linear(HIDDEN, HIDDEN)   # an unrelated auxiliary head
+    model.ff_proj = nn.Linear(HIDDEN, HIDDEN)
     _peft(model)
     assert _adapters(model) == [
         "model.layers.0.att_proj", "model.layers.0.attn_out",
@@ -579,7 +585,6 @@ def test_a_root_module_sharing_a_layer_local_name_is_left_alone():
 
 
 def test_every_container_discovery_yields_can_be_written_back_into():
-    # Selection is only useful if the adapting pass can replace what it found, so discovery must not name a container the writer cannot mutate.
     import mlx.nn as nn
     from unsloth_zoo.mlx.loader import _named_child_modules, _navigate, _set_child
     holder = _build({})
@@ -590,12 +595,11 @@ def test_every_container_discovery_yields_can_be_written_back_into():
     for path in found:
         parent_path, _, leaf = path.rpartition(".")
         parent = _navigate(holder, parent_path)
-        _set_child(parent, leaf, nn.Linear(4, 4))       # must not raise
+        _set_child(parent, leaf, nn.Linear(4, 4))
         assert _navigate(holder, path) is not None
 
 
 def _recurrent_stack(pattern):
-    """A model whose `layers` lists the same physical layer at several indices."""
     import mlx.nn as nn
 
     class Block(nn.Module):
@@ -627,8 +631,7 @@ def _lora_depth(module):
 
 
 def test_a_layer_listed_twice_is_adapted_once():
-    # mlx-vlm's hrm_text lists 2 physical layers over 8 recurrent entries; adapting each entry wraps an adapter in an
-    # adapter, which _mlx_lora_from_base refuses for a LoRALinear.
+    # hrm_text lists 2 layers over 8 entries; a LoRALinear refuses to be wrapped again.
     from unsloth_zoo.mlx.loader import linear_to_lora_layers
     model, physical = _recurrent_stack("AABAB")
     attached = linear_to_lora_layers(
@@ -638,7 +641,6 @@ def test_a_layer_listed_twice_is_adapted_once():
 
 
 def test_a_layer_listed_twice_keeps_every_entry_s_targets():
-    # Deduplicating on first visit alone would drop the second entry's targets, silently leaving v_proj untrained here.
     from mlx_lm.tuner.lora import LoRALinear
     from unsloth_zoo.mlx.loader import linear_to_lora_layers
     model, physical = _recurrent_stack("AA")
@@ -655,7 +657,6 @@ _PACKED_PROJECTIONS = ["model.layers.0.mlp.down_proj", "model.layers.0.mlp.gate_
                        "model.layers.0.self_attn.o_proj", "model.layers.0.self_attn.q_proj"]
 
 
-# Ternary Bonsai 2 packs, from mlx-vlm and (0.32+) mlx-lm.
 _HADAMARD_PACKS = pytest.mark.parametrize("pack_module", [
     "mlx_vlm.models.prism_hadamard_qwen35.prism_hadamard_qwen35", "mlx_lm.models.prism_hadamard_qwen35",
 ], ids=["mlx_vlm", "mlx_lm"])
@@ -669,7 +670,6 @@ _HADAMARD_PACKS = pytest.mark.parametrize("pack_module", [
 ], ids=["default", "all-linear", "named-with-head"])
 @_HADAMARD_PACKS
 def test_hadamard_packed_projections_are_adapted_but_not_the_embedding(kwargs, expected, pack_module):
-    # Ternary Bonsai 2 packs every decoder projection, the head and the embedding.
     pack = pytest.importorskip(pack_module)
     from unsloth_zoo.mlx.utils import LoRAHadamardLinear
     packed = lambda i, o: lambda: pack.HadamardQuantizedLinear(i, o, 512)
@@ -715,3 +715,146 @@ def test_legacy_image_validation_checks_each_row(row):
     batch["input_ids"][row][1] = 5
     with pytest.raises(ValueError, match="split or removed"):
         validate_legacy_image_batch(batch)
+
+
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_kept_language_adapters_refuse_a_new_tower_request(reloaded):
+    for flag in ("train_vision", "train_projector"):
+        model = _peft(_vlm(tower=_tower(merger=_GLM_MERGER)))
+        if reloaded:
+            object.__delattr__(model, "_unsloth_mlx_peft_request")
+        with pytest.raises(TypeError, match=flag):
+            _peft(model, **{flag: True})
+    model = _peft(_vlm(), train_vision=True)
+    _peft(model, train_vision=True)
+
+
+def test_reloaded_vision_adapters_refuse_an_uncovered_tower_projection():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), target_modules=["wqkv"], **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="fc1"):
+        _peft(model, target_modules=["wqkv", "fc1"], **kwargs)
+    _peft(model, target_modules=["wqkv"], **kwargs)
+
+
+def test_reloaded_adapters_refuse_a_partly_covered_projector():
+    from mlx_lm.tuner.lora import LoRALinear
+
+    model = _peft(_vlm(tower=_tower(merger=_GLM_MERGER)), train_vision=True, train_projector=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, train_vision=True, train_projector=True)
+    merger = model.vision_tower.merger
+    merger.gate_proj = merger.gate_proj.linear
+    with pytest.raises(TypeError, match="gate_proj"):
+        _peft(model, train_vision=True, train_projector=True)
+    assert isinstance(merger.proj, LoRALinear)
+
+
+def test_reloaded_adapters_refuse_a_vision_tower_they_cannot_find():
+    model = _peft(_vlm(tower_attr="itok_upsampler"))
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="train_vision=True"):
+        _peft(model, train_vision=True)
+
+
+def test_reloaded_vision_only_adapters_refuse_a_default_language_request():
+    model = _peft(_vlm(), train_vision=True, finetune_language_layers=False)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="no adapter yet"):
+        _peft(model)
+
+
+@pytest.mark.parametrize("reloaded", [False, True])
+def test_kept_vision_target_request_is_accepted_again(reloaded):
+    model = _peft(_vlm(), target_modules=["wqkv"], train_vision=True)
+    if reloaded:
+        object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, target_modules=["wqkv"], train_vision=True)
+
+
+def test_reloaded_partial_vision_adapters_refuse_the_default_tower_request():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), target_modules=["wqkv"], **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="wo"):
+        _peft(model, **kwargs)
+    model = _peft(_vlm(), **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)
+
+
+def test_kept_vision_only_all_linear_request_is_accepted_again():
+    kwargs = {"target_modules": "all-linear", "train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(), **kwargs)
+    _peft(model, **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)
+
+
+def test_reloaded_adapters_refuse_targets_that_miss_the_vision_tower():
+    model = _peft(_vlm(), target_modules=["q_proj", "wqkv"], train_vision=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="train_vision"):
+        _peft(model, target_modules=["q_proj"], train_vision=True)
+
+
+def test_reloaded_pointwise_vision_adapters_accept_the_same_request():
+    import mlx.nn as nn
+
+    tower = _build({"project": nn.Conv2d(4, 8, 1), "spatial": nn.Conv2d(4, 8, 3)})
+    model = _peft(_vlm(tower=tower), finetune_vision_layers=True)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, finetune_vision_layers=True)
+
+
+def test_reloaded_partial_mixer_adapters_refuse_the_default_language_request():
+    block = {"mixer": {"qkv": (HIDDEN, HIDDEN * 3), "proj": (HIDDEN, HIDDEN)}}
+    assert _adapters(_peft(_vlm(decoder=[block] * 2)), "language_model") == [
+        "model.layers.0.mixer.proj", "model.layers.0.mixer.qkv",
+        "model.layers.1.mixer.proj", "model.layers.1.mixer.qkv",
+    ]
+    model = _peft(_vlm(decoder=[block] * 2), target_modules=["qkv"])
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(TypeError, match="mixer.proj"):
+        _peft(model)
+
+
+def test_kept_tower_adapters_on_a_text_only_model_still_warn():
+    model = _peft(_vlm(), train_vision=True)
+    model._unsloth_text_only_vlm = True
+    with pytest.warns(UserWarning, match="text_only=True"):
+        _peft(model, train_vision=True)
+
+
+def test_kept_single_projection_tower_accepts_the_same_default_request():
+    kwargs = {"train_vision": True, "finetune_language_layers": False}
+    model = _peft(_vlm(tower=_build((VISION, VISION))), **kwargs)
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    _peft(model, **kwargs)
+
+
+def test_reloaded_vlm_refuses_every_group_flag_off():
+    model = _peft(_vlm())
+    object.__delattr__(model, "_unsloth_mlx_peft_request")
+    with pytest.raises(ValueError, match="every layer-group flag is off"):
+        _peft(model, finetune_language_layers=False)
+
+
+def test_kept_tower_behind_a_property_is_recognised():
+    import mlx.nn as nn
+
+    class PropertyVLM(nn.Module):
+        @property
+        def vision_tower(self):
+            return self.encoder
+
+    model = _vlm()
+    wrapped = PropertyVLM()
+    wrapped.config = model.config
+    wrapped.encoder = model.vision_tower
+    wrapped.language_model = model.language_model
+    wrapped._is_vlm_model = True
+    wrapped = _peft(wrapped, train_vision=True)
+    object.__delattr__(wrapped, "_unsloth_mlx_peft_request")
+    _peft(wrapped, train_vision=True)

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Batched mask filter and labels match row by row (IterableDataset stays per row); CPU-only."""
 
 from types import SimpleNamespace
 
@@ -82,7 +67,7 @@ def test_fully_masked_rows_are_dropped_by_a_batched_filter(monkeypatch):
         tokenizer = transformers.AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
     except Exception as e:
         pytest.skip(reason = f"offline runner, tokenizer download failed: {e}")
-    # Keep the mask columns (TRL >= 1.7 would turn them into labels): this test reads assistant_masks.
+    # TRL >= 1.7 would turn the masks into labels; this test reads assistant_masks.
     monkeypatch.setattr(dataset_utils, "trl_collator_applies_masks", lambda: True)
     calls = []
     original_filter = Dataset.filter
@@ -100,7 +85,7 @@ def test_fully_masked_rows_are_dropped_by_a_batched_filter(monkeypatch):
                            assistant_only_loss = True, dataset_num_proc = 1, packing_strategy = "bfd")
     out = sft_prepare_dataset(trainer, Dataset.from_list(rows), tokenizer, args, False, None, "train")
     assert calls == [(True, ["assistant_masks"])], calls
-    # Rows whose 40-word prompt fills the 32 tokens lose every assistant token and are dropped, in order.
+    # Rows whose prompt fills max_length lose every assistant token and are dropped.
     assert len(out) == 8
     assert all(any(m) for m in out["assistant_masks"])
 
@@ -108,7 +93,6 @@ def test_fully_masked_rows_are_dropped_by_a_batched_filter(monkeypatch):
 @pytest.mark.parametrize("batched", [True, False])
 @pytest.mark.parametrize("mask_values", ["int", "bool", "nullable"])
 def test_one_and_two_mask_labels_match_all(monkeypatch, batched, mask_values):
-    # The one- and two-mask fast paths must keep all()'s truthiness for every value an Arrow mask column can hold.
     monkeypatch.setattr(dataset_utils, "trl_collator_applies_masks", lambda: False)
     monkeypatch.setattr(dataset_utils, "trl_collator_ignores_labels", lambda collator = None: False)
     convert = {"int": int, "bool": bool, "nullable": lambda x: x or None}[mask_values]

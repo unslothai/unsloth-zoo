@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Gemma3 / Gemma4 patched attention must keep GQA off the SDPA math kernel (CUDA only)."""
 
@@ -89,10 +76,9 @@ def _build(site, monkeypatch):
         )
         model_cls = modeling.Gemma4ForCausalLM
     monkeypatch.setattr(cls, "forward", cls.forward)
-    # The patch binds SDPA when it is installed, so the counter goes in first.
+    # The patch reads SDPA per call: keep the counter installed for the forward (monkeypatch restores it).
     monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", counting_sdpa)
     patch()
-    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", _ORIGINAL_SDPA)
     config._attn_implementation = "sdpa"
     dtype = torch.bfloat16 if site == "gemma3_generic" else torch.float16
     torch.manual_seed(0)

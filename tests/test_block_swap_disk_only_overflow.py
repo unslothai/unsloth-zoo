@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib.util
 import os
@@ -43,6 +30,9 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_DIR", str(spill))
     for k in ("UNSLOTH_OFFLOAD_DISK", "UNSLOTH_OFFLOAD_HOST_LIMIT", "UNSLOTH_OFFLOAD_DISK_INPLACE"):
         monkeypatch.delenv(k, raising = False)
+    # Pin a roomy host: on a small runner the host reserve leaves no free RAM and the load spills.
+    total = 64 << 30
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (total, _mod._host_reserve(total) + (32 << 30)))
     _disk._SPILL[:] = []
     yield
     _disk._SPILL[:] = []

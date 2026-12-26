@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import collections
 import random
@@ -24,7 +11,12 @@ import pytest
 
 import pickle
 
-from unsloth_zoo.rl_environments import _result_loads, _run_in_subprocess, create_locked_down_function
+from unsloth_zoo.rl_environments import (
+    _result_loads,
+    _run_in_subprocess,
+    create_locked_down_function,
+    execute_with_time_limit,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason = "fork start method")
 
@@ -59,6 +51,22 @@ def test_reduce_from_generated_code_does_not_run_in_parent():
     start = time.monotonic()
     with pytest.raises(Exception, match = "may only return plain data"):
         _run_in_subprocess(_play, 10, (strategy,), {}, start_method = "fork")
+    assert time.monotonic() - start < 2.5, "time.sleep named by the strategy ran in the parent"
+
+
+def test_reduce_from_generated_callee_does_not_run_in_parent():
+    strategy = create_locked_down_function(_REDUCE_SLEEP)
+    start = time.monotonic()
+    with pytest.raises(Exception, match = "may only return plain data"):
+        _run_in_subprocess(strategy, 10, (None,), {}, start_method = "fork")
+    assert time.monotonic() - start < 2.5, "time.sleep named by the strategy ran in the parent"
+
+
+def test_execute_with_time_limit_on_generated_strategy():
+    strategy = create_locked_down_function(_REDUCE_SLEEP)
+    start = time.monotonic()
+    with pytest.raises(Exception, match = "may only return plain data"):
+        execute_with_time_limit(10)(strategy)(None)
     assert time.monotonic() - start < 2.5, "time.sleep named by the strategy ran in the parent"
 
 

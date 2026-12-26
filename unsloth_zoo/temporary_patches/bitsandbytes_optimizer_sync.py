@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Skips bitsandbytes per-param sync when the legacy default stream orders steps; paged, non-CUDA,
-side-stream and unknown-shape cases keep it; UNSLOTH_BNB_OPTIMIZER_SYNC=1 restores it."""
+"""Skip bnb per-param sync when the default stream orders steps; UNSLOTH_BNB_OPTIMIZER_SYNC=1 restores it."""
 
 import ast
 import inspect
@@ -30,7 +16,7 @@ from .utils import logger, raise_error
 __all__ = ["patch_bitsandbytes_optimizer_step_sync"]
 
 _BNB_MIN_VERSION = "0.45.0"
-_BNB_MAX_VERSION = "0.51.0"  # exclusive; bump after checking the new step shape
+_BNB_MAX_VERSION = "0.52.0"  # exclusive; bump after checking the new step shape
 _KILL_SWITCH = "UNSLOTH_BNB_OPTIMIZER_SYNC"
 _PATCHED_FLAG = "_unsloth_no_per_param_sync"
 
@@ -66,7 +52,7 @@ def step(self, closure=None):
     return loss
 '''
 
-# bitsandbytes 0.47.0 - 0.50.x
+# bitsandbytes 0.47.0 - 0.51.x
 _STEP_SYNC_GPU = '''
 @torch.no_grad()
 def step(self, closure=None):

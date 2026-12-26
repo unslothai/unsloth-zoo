@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Re-exports and re-saves keep a restricted mode (600), not the base's; first saves use umask."""
 
@@ -33,7 +20,7 @@ def _mode(path):
 def _helpers(ns):
     try:
         from unsloth_zoo import private_staging
-        assert Path(private_staging.__file__).resolve().parent == ROOT  # this arm's own tree
+        assert Path(private_staging.__file__).resolve().parent == ROOT
         ns.update({name: getattr(private_staging, name) for name in private_staging.__all__})
     except (ImportError, AttributeError):
         pass
@@ -324,3 +311,21 @@ def test_seeded_head_keeps_restricted_mode(tmp_path, umask022):
     ns["_seed_unbacked_trained_tensors"](str(tmp_path), ["model.safetensors"], {}, "LlamaForCausalLM")
     assert seen == [0o600, 0o600], "head rewrite wrote restricted weights at the umask default"
     assert _mode(shard) == 0o600, "adding a trained head published a restricted shard at 0644"
+
+
+def test_failed_tree_reexport_keeps_restricted_folder(tmp_path, umask022):
+    from unsloth_zoo import private_staging
+    assert Path(private_staging.__file__).resolve().parent == ROOT  # this arm's own tree
+    source, out = tmp_path / "source", tmp_path / "out"
+    (source / "encoder").mkdir(parents = True)
+    (source / "encoder" / "model.safetensors").write_bytes(b"w")
+    (source / "encoder" / "unreadable.bin").write_bytes(b"x")
+    os.chmod(source / "encoder", 0o755)
+    private_staging.copytree_keep_mode(source / "encoder", out / "encoder")
+    os.chmod(out / "encoder", 0o700)
+    os.chmod(source / "encoder" / "unreadable.bin", 0)
+    if os.access(source / "encoder" / "unreadable.bin", os.R_OK):
+        pytest.skip(reason = "root reads a mode 0 file, so the copy cannot be made to fail")
+    with pytest.raises(shutil.Error):
+        private_staging.copytree_keep_mode(source / "encoder", out / "encoder")
+    assert _mode(out / "encoder") == 0o700

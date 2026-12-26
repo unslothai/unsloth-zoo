@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Generic NextN/MTP head built from the target's decoder layer class; teacher forcing follows llama.cpp's draft-mtp
-driver (chain p starts from (h[p-1], x_p)); single-head families reuse head 0, chained families run head k at step k."""
+"""Chain p starts from (h[p-1], x_p), as in llama.cpp draft-mtp."""
 
 __all__ = [
     "NextNHead",
@@ -147,8 +133,7 @@ def _cache_kwarg(layer):
 
 
 class NextNHead(nn.Module):
-    """Native MTP head(s) of a DeepSeek-V3 style family; state_dict() uses canonical names, mtp_state_dict() the
-    checkpoint's; embedding and lm_head are the target's or frozen copies."""
+    """state_dict() uses canonical names, mtp_state_dict() the checkpoint's."""
 
     def __init__(self, config, family = None):
         super().__init__()
@@ -204,8 +189,7 @@ class NextNHead(nn.Module):
             mapped = self.family.from_ckpt(name, n)
             return mapped is not None and mapped[1].split(".")[2] not in frozen
 
-        # A full-model save drops the MTP layer, so owned copies must be appended back; duplicates are not, since
-        # llama.cpp and the loader use the target's matrices.
+        # A full-model save drops the MTP layer, so owned copies must be appended back.
         prefix = getattr(self, "_ckpt_prefix", None)
         prefix = self.family.default_prefix() if prefix is None else prefix
         owned = {}
@@ -219,6 +203,7 @@ class NextNHead(nn.Module):
             "config_key": self.family.count_keys[0],
             "num_layers": len(self.heads),
             "append_extra": owned,
+            "keep_fp32_names": _keep_in_fp32_names(self.family),
         }
 
     @property
@@ -242,8 +227,7 @@ class NextNHead(nn.Module):
         return out[0] if isinstance(out, (tuple, list)) else out
 
     def attach_frozen(self, state_dict, target_embed = None, target_lm_head = None):
-        """Pop head-serialized embed/lm_head copies from state_dict: copies equal to the target's are dropped, others
-        stay as frozen buffers; exports never write either; returns {canonical name: duplicate | owned}."""
+        """Pops embed/lm_head copies from state_dict and keeps those that differ from the target's."""
         kinds = {}
         for i, head in enumerate(self.heads):
             for canon, attr, target in (
@@ -294,8 +278,7 @@ class NextNHead(nn.Module):
         )
 
     def forward_train(self, hidden_in, input_ids, embed_tokens, attention_mask = None, num_steps = 1, position_ids = None):
-        """Teacher-forced drafting, same contract as Qwen35MTPHead.forward_train; hidden_in is the target hidden the
-        family feeds (post final norm, or last layer output for h_source="last_layer")."""
+        """hidden_in is post final norm, or the last layer output for h_source="last_layer"."""
         B, S = input_ids.shape
         device = input_ids.device
         valid = torch.ones(B, S, dtype = torch.bool, device = device) if attention_mask is None \
@@ -359,8 +342,6 @@ class NextNHead(nn.Module):
 
     @torch.no_grad()
     def draft_greedy(self, hidden_in, input_ids, embed_tokens, lm_head_weight, anchor, num_steps):
-        """Greedy draft of num_steps tokens after input_ids[:, :anchor + 1]; step k uses head k if chained else head 0;
-        KV covers rows (x_j, h[j-1]) for j <= anchor; returns token ids [B, num_steps]."""
         B = input_ids.shape[0]
         device = input_ids.device
         dtype = self.heads[0].eh_proj.weight.dtype
@@ -480,37 +461,40 @@ def build_nextn_head(config, state_dict = None, dtype = None, device = None, str
                 f"Unsloth: MTP state_dict does not match the head: missing={missing}, unexpected={unexpected}"
             )
         for name, buffer in head.named_buffers():
-            # to_empty leaves persistent buffers the checkpoint lacks uninitialised, so float ones are zeroed; never the
-            # frozen embedding / lm_head copies attached above.
+            # to_empty leaves persistent buffers the checkpoint lacks uninitialised.
             if name in reference and name not in state_dict and buffer.is_floating_point():
                 buffer.zero_()
     if dtype is not None:
-        keep = {}
-        if head.rotary_emb is not None:
-            keep = {n: b.detach().clone().float() for n, b in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in n}
-        frozen = {(i, attr): getattr(h, attr) for i, h in enumerate(head.heads)
-                  for attr in ("embed_weight", "lm_head_weight") if getattr(h, attr) is not None}
-        # transformers keeps e.g. MoE routing correction biases in fp32 (_keep_in_fp32_modules*); rounding them to bf16 reorders the top-k experts.
-        fp32_names = _keep_in_fp32_names(head.family)
-        keep_fp32 = {
-            name: tensor.detach().clone().float()
-            for name, tensor in list(head.named_parameters()) + list(head.named_buffers())
-            if tensor is not None and tensor.is_floating_point() and any(k in name for k in fp32_names)
-        }
-        head = head.to(dtype)
-        for name, value in keep_fp32.items():
-            module_name, _, attr = name.rpartition(".")
-            module = head.get_submodule(module_name)
-            current = getattr(module, attr)
-            if isinstance(current, nn.Parameter):
-                current.data = value.to(current.device)
-            else:
-                setattr(module, attr, value.to(current.device))
-        for name, buffer in keep.items():
-            setattr(head.rotary_emb, name, buffer)
-        # Frozen embedding / lm_head copies keep their checkpoint dtype (they can be large).
-        for (i, attr), tensor in frozen.items():
-            setattr(head.heads[i], attr, tensor.to(device = getattr(head.heads[i], attr).device))
+        head = cast_nextn_head(head, dtype)
+    return head
+
+
+def cast_nextn_head(head, dtype):
+    keep = {}
+    if head.rotary_emb is not None:
+        keep = {n: b.detach().clone().float() for n, b in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in n}
+    frozen = {(i, attr): getattr(h, attr) for i, h in enumerate(head.heads)
+              for attr in ("embed_weight", "lm_head_weight") if getattr(h, attr) is not None}
+    # transformers keeps MoE routing correction biases in fp32 (_keep_in_fp32_modules*); bf16 rounding reorders top-k experts.
+    fp32_names = _keep_in_fp32_names(head.family)
+    keep_fp32 = {
+        name: tensor.detach().clone().float()
+        for name, tensor in list(head.named_parameters()) + list(head.named_buffers())
+        if tensor is not None and tensor.is_floating_point() and any(k in name for k in fp32_names)
+    }
+    head = head.to(dtype)
+    for name, value in keep_fp32.items():
+        module_name, _, attr = name.rpartition(".")
+        module = head.get_submodule(module_name)
+        current = getattr(module, attr)
+        if isinstance(current, nn.Parameter):
+            current.data = value.to(current.device)
+        else:
+            setattr(module, attr, value.to(current.device))
+    for name, buffer in keep.items():
+        setattr(head.rotary_emb, name, buffer)
+    for (i, attr), tensor in frozen.items():
+        setattr(head.heads[i], attr, tensor.to(device = getattr(head.heads[i], attr).device))
     return head
 
 

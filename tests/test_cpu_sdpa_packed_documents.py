@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import pytest
 import torch
 import torch._dynamo.testing
@@ -76,7 +63,6 @@ def test_segment_detection():
     assert detect(padded, 32, 32) is None
     assert detect(mask.float(), 32, 32) is None
     assert detect(mask[:, :, -1:], 1, 32) is None
-    # A stamped verdict does not outlive an explicit invalidation.
     stamped = _packed_mask([[10, 22]])
     assert detect(stamped, 32, 32) == [[10, 22]]
     stamped[0, 0, 15, 3] = True
@@ -113,7 +99,7 @@ def test_same_attention_per_document(mapping, dtype):
         o.backward(go)
         outs.append((o, q.grad, k.grad, v.grad))
     assert calls[0] == (seq, False, False)
-    # Long documents run causal at their length rounded up to 64; short runs share one masked call.
+    # Long documents run causal at length rounded up to 64; short runs share a masked call.
     assert calls[1:] == [(64, False, False), (128, True, True), (32, False, False), (128, True, True), (64, True, True)]
     assert ops.SDPA_PACKED_ENGAGED[0] == 1
     tol = 1e-5 if dtype == torch.float32 else 2e-2
@@ -232,3 +218,95 @@ def test_cpu_training_defaults_install_it(mapping, monkeypatch):
     except Exception:
         pass
     assert seen == [1]
+
+
+def _largest_op_output(fn):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    largest = [0]
+
+    class Track(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            inputs = {t.untyped_storage().data_ptr() for t in torch.utils._pytree.tree_leaves((args, kwargs))
+                      if isinstance(t, torch.Tensor)}
+            for t in torch.utils._pytree.tree_leaves(out):
+                if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:
+                    largest[0] = max(largest[0], t.untyped_storage().nbytes())
+            return out
+    with Track():
+        result = fn()
+    return result, largest[0]
+
+
+def _reference_segments(mask):
+    q_len = mask.shape[-1]
+    segments = []
+    for row in mask[:, 0]:
+        if not bool(row[0, 0]):
+            return None
+        starts = [i for i in range(q_len) if i == 0 or not bool(row[i, i - 1])]
+        lengths = [b - a for a, b in zip(starts, starts[1:] + [q_len])]
+        if not torch.equal(row, _packed_mask([lengths])[0, 0]):
+            return None
+        segments.append(lengths)
+    return segments if max(len(x) for x in segments) >= 2 else None
+
+
+def test_segment_detection_checks_in_bounded_stripes(monkeypatch):
+    from unsloth_zoo.cpu import ops
+    monkeypatch.setattr(ops, "_MASK_FULL_CHECK_ELEMENTS", 0, raising = False)  # every mask counts as large
+    monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 3 * 32, raising = False)  # 3-row stripes
+    for rows in ([[10, 22]], [[1, 31], [31, 1]], [[2, 1, 4, 25]]):
+        base = _packed_mask(rows)
+        assert ops._packed_causal_segments(base.clone(), 32, 32) == rows
+        for i in (0, 1, 2, 3, 5, 6, 10, 11, 30, 31):
+            for j in range(32):
+                flipped = base.clone()
+                flipped[-1, 0, i, j] ^= True
+                assert ops._packed_causal_segments(flipped, 32, 32) == _reference_segments(flipped), (rows, i, j)
+    seq = 512
+    mask = _packed_mask([[128, 384], [300, 212]])
+    monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 1 << 12, raising = False)
+    segments, largest = _largest_op_output(lambda: ops._packed_causal_segments(mask, seq, seq))
+    assert segments == [[128, 384], [300, 212]]
+    assert largest <= 1 << 13, largest  # index vectors and one stripe
+
+
+@pytest.mark.parametrize("rows", [[[64] * 16], [[77, 99, 117, 159] * 2 + [24]], [[40, 7, 81, 1, 31] * 6 + [64]]])
+def test_packed_spans_skip_row_sized_slice_gradients(mapping, monkeypatch, rows):
+    # One slice per document makes autograd build a whole-row Q/K/V gradient for each.
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from unsloth_zoo.cpu import ops
+    table, original = mapping
+    seq = sum(rows[0])
+    mask = _packed_mask(rows)
+    go = torch.randn(1, seq, 4, 32, generator = torch.Generator().manual_seed(1))
+    assert ops.patch_cpu_sdpa_packed_documents() is True
+
+    class Count(TorchDispatchMode):
+        slice_bytes = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            if func is torch.ops.aten.slice_backward.default:
+                Count.slice_bytes += out.nbytes
+            return out
+
+    def run():
+        Count.slice_bytes = 0
+        q, k, v = _qkv(1, seq)
+        o = table["sdpa"](_Attn(), q, k, v, mask, dropout = 0.0, scaling = None)[0]
+        with Count():
+            o.backward(go)
+        return [o.detach(), q.grad, k.grad, v.grad], Count.slice_bytes
+
+    grouped, grouped_bytes = run()
+    plain_views = lambda tensors, ranges: [tuple(x[:, :, a:b] for x in tensors) for a, b in ranges]
+    monkeypatch.setattr(ops, "_packed_qkv_views", plain_views, raising = False)
+    plain, plain_bytes = run()
+    assert ops.SDPA_PACKED_ENGAGED[0] == 2
+    for a, b in zip(grouped, plain):
+        assert torch.equal(a, b)
+    row_bytes = seq * (4 + 2 + 2) * 32 * 4
+    assert plain_bytes >= 8 * row_bytes
+    assert grouped_bytes <= 2 * row_bytes, (grouped_bytes, row_bytes)

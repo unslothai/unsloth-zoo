@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Resuming from an adapter that does not cover every LoRA module now attached."""
 
 import warnings
 
@@ -62,7 +47,7 @@ def _warn_on(model, path):
     return [str(w.message) for w in caught]
 
 
-# A wrapper holding adapters as modules stores them one level down, so the same coverage is named q_proj.lora_a.weight rather than q_proj.lora_a.
+# Module-held adapters sit at q_proj.lora_a.weight.
 @pytest.mark.parametrize("wrapped", [False, True],
                          ids=["adapters as arrays", "adapters as modules"])
 def test_a_checkpoint_covering_every_module_is_silent(tmp_path, wrapped):
@@ -81,5 +66,4 @@ def test_a_narrower_checkpoint_names_what_it_does_not_cover(tmp_path):
 
 
 def test_a_missing_checkpoint_is_not_an_error(tmp_path):
-    # Reporting must never be the thing that stops a resume.
     assert _warn_on(_model(["q_proj"]), str(tmp_path / "absent.safetensors")) == []

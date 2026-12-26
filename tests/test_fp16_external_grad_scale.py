@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""float16 loss scaled by a GradScaler the loss function was not told about (scaling = None): backward sees
-grad_output = 65536 and scale 1. The factor 65536 is past float16's 65504, so it must not be cast to float16 before
-the multiply (that gave inf / nan gradients); the gradients must equal 65536 x the unscaled ones."""
+"""Scale 65536 exceeds float16's 65504: casting it to float16 before the multiply gives inf / nan."""
 
 import pytest
 import torch
@@ -104,10 +89,7 @@ def test_scale_grad_matches_float32_multiply(shape, grad_dtype, dtype):
     for factor in (65536.0, 1.0, 1.0 / 3):
         factor = torch.tensor(factor)
         got = packed_head._scale_grad(grad, factor, dtype)
-        if torch.float16 in (grad_dtype, dtype):
-            want = (grad.float() * factor).to(dtype)
-        else:
-            want = (grad * factor.to(grad_dtype)).to(dtype)
+        want = (grad.float() * factor).to(dtype)
         assert got.dtype == dtype and got.shape == grad.shape
         assert torch.equal(got, want)
 

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MTP heads: Qwen3.5/3.6 use Qwen35MTPHead, others nextn.NextNHead; position p takes normed hidden
-of p-1 and token p, predicts p+1; recursion feeds normed output as h (llama.cpp graph_mtp)."""
+"""Position p takes the normed hidden of p-1 and token p, and predicts p+1."""
 
 __all__ = [
     "MTP_PREFIX_RE",
@@ -24,6 +10,7 @@ __all__ = [
     "load_mtp_state_dict",
     "Qwen35MTPHead",
     "build_mtp_head",
+    "cast_mtp_head",
 ]
 
 import json
@@ -118,8 +105,7 @@ def _declared_mtp_layers(source, revision = None):
 
 
 def load_mtp_state_dict(source, revision = None, config = None):
-    """Returns (state_dict, info) of MTP tensors only (transformers drops them on load) from shards
-    holding the head; Qwen3.5 names are head-relative, others full (info["prefix"] empty)."""
+    """Qwen3.5 names are head-relative; other families return full names with info["prefix"] empty."""
     from safetensors import safe_open
     from unsloth_zoo.safetensors_pread import pread_backend_kwargs
     text = _text_config(config) if config is not None else _source_text_config(source, revision)
@@ -310,8 +296,7 @@ class Qwen35MTPHead(nn.Module):
         num_steps = 1,
         position_ids = None,
     ):
-        """Teacher-forced drafting: chain p starts at (hidden_final[p-1], x_p); step k takes step
-        k-1's h, predicts x_{p+k+1}; step-0 keys <= p plus own chain; returns per-step dicts."""
+        """Chain p starts at (hidden_final[p-1], x_p); step k predicts x_{p+k+1}."""
         B, S = input_ids.shape
         device = input_ids.device
         if attention_mask is None:
@@ -368,8 +353,6 @@ class Qwen35MTPHead(nn.Module):
         return {"k": None, "v": None}
 
     def draft(self, hidden, token_ids, positions, embed_tokens, cache):
-        """Incremental MTP decode appended to cache (llama.cpp's MTP KV); hidden [B, n, H] pairs with each token (target
-        h during catch-up, own output while drafting); returns normed [B, n, H]."""
         residual = self._project_inputs(embed_tokens(token_ids).to(self.fc.weight.dtype), hidden.to(self.fc.weight.dtype))
         q, k, v, gate = self._qkv(residual, positions)
         cache["k"] = k if cache["k"] is None else torch.cat([cache["k"], k], dim = 2)
@@ -442,12 +425,19 @@ def build_mtp_head(target_model_or_config, state_dict = None, dtype = None, devi
                 f"Unsloth: MTP state_dict does not match the head: missing={missing}, unexpected={unexpected}"
             )
     if dtype is not None:
-        # Keep the rope frequencies fp32: a bf16 round trip cannot be undone by .float().
-        frequencies = {
-            name: buffer.detach().clone().float()
-            for name, buffer in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in name
-        }
-        head = head.to(dtype)
-        for name, buffer in frequencies.items():
-            setattr(head.rotary_emb, name, buffer)
+        head = cast_mtp_head(head, dtype)
+    return head
+
+
+def cast_mtp_head(head, dtype):
+    from .nextn import NextNHead, cast_nextn_head
+    if isinstance(head, NextNHead):
+        return cast_nextn_head(head, dtype)
+    frequencies = {
+        name: buffer.detach().clone().float()
+        for name, buffer in head.rotary_emb.named_buffers(recurse = False) if "inv_freq" in name
+    }
+    head = head.to(dtype)
+    for name, buffer in frequencies.items():
+        setattr(head.rotary_emb, name, buffer)
     return head

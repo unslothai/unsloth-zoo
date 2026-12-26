@@ -1,31 +1,18 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma4 projection patch tests for issue 6028: LoRA delta and grad must survive; fp64 numerics"""
 import pytest
 import torch
 
-# Needs transformers 5.x: patch no-ops on older, so skip instead of ModuleNotFoundError on HF=4.57.6
+# The patch no-ops before transformers 5.x.
 pytest.importorskip(
     "transformers.models.gemma4",
     reason = "Gemma-4 needs transformers 5.x; the patch under test no-ops without it",
 )
 
-# Module-scope import: patches mutate sys.modules, and conftest's hygiene guard blames the test.
+# Import at module scope, else conftest's hygiene guard flags sys.modules changes.
 import unsloth_zoo.temporary_patches  # noqa: F401,E402
+from unsloth_zoo.temporary_patches.common import gemma_rms_normalize  # noqa: E402
 
 
 def _configs(mm_dim=64, text_dim=32):
@@ -47,7 +34,6 @@ def _embedder(mm_dim=64, text_dim=32):
 
 
 def test_config_construction_does_not_raise():
-    """Proxy must hide num_kv_shared_layers from iteration, or validate_token_ids raises AttributeError"""
     _configs()
 
 
@@ -60,12 +46,11 @@ def test_projection_shape_and_dtype(dtype):
 
 
 def test_projection_matches_fp64_reference():
-    """Patched forward must stay close to an fp64 reference of the same math."""
     embedder = _embedder()
     x = torch.randn(2, 16, 64)
 
     norm = embedder.embedding_pre_projection_norm
-    ref = (norm._norm(x.double())) @ embedder.embedding_projection.weight.double().T
+    ref = gemma_rms_normalize(norm, x.double()) @ embedder.embedding_projection.weight.double().T
 
     out = embedder(x)
     assert torch.allclose(out.double(), ref, atol=1e-4), (
@@ -74,7 +59,6 @@ def test_projection_matches_fp64_reference():
 
 
 def test_projection_preserves_lora_delta():
-    """LoRA on embedding_projection must change output and get a gradient; .weight reads drop both"""
     peft = pytest.importorskip("peft")
 
     embedder = _embedder()
@@ -93,7 +77,7 @@ def test_projection_preserves_lora_delta():
     proj = inner.embedding_projection
     with torch.no_grad():
         proj.base_layer.weight.copy_(embedder.embedding_projection.weight)
-        # PEFT zero-inits lora_B: without this init the delta is zero, so a bypassed projection still passes
+        # PEFT zero-inits lora_B; without this a bypassed projection still passes.
         torch.nn.init.normal_(proj.lora_A["default"].weight, std=0.5)
         torch.nn.init.normal_(proj.lora_B["default"].weight, std=0.5)
 
@@ -118,7 +102,6 @@ def test_projection_preserves_lora_delta():
 
 
 def test_upstream_signatures():
-    """Pin the upstream signature the patch replaces; see tests/test_temporary_patches_exhaustive.py"""
     import inspect
 
     from transformers.models.gemma4.modeling_gemma4 import Gemma4MultimodalEmbedder
@@ -144,7 +127,7 @@ if __name__ == "__main__":
 
 
 def test_projection_stays_float32_inside_an_autocast_context():
-    """Float32 projector must stay fp32 under bf16 autocast (it casts nn.Linear by context, not by dtype)"""
+    """Autocast casts nn.Linear by context, so a float32 projector needs a guard."""
     import torch
 
     from unsloth_zoo.temporary_patches.gemma4 import (
@@ -154,7 +137,6 @@ def test_projection_stays_float32_inside_an_autocast_context():
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     class _StubRMSNorm(torch.nn.Module):
-        """Shaped like the transformers Gemma norm, which exposes `_norm`."""
 
         def __init__(self):
             super().__init__()
@@ -196,16 +178,14 @@ def test_projection_stays_float32_inside_an_autocast_context():
 
     with torch.autocast(device_type = device, dtype = torch.bfloat16):
         out = model(x)
-    assert out.dtype == torch.bfloat16      # caller-facing dtype is unchanged
+    assert out.dtype == torch.bfloat16
 
-    # Negative control: without the autocast guard the float32 projection runs in bfloat16
     emb = torch.randn(2, 16, device = device, dtype = torch.float32)
     with torch.autocast(device_type = device, dtype = torch.bfloat16):
         assert model.embedding_projection(emb).dtype == torch.bfloat16
 
 
 def test_projection_autocast_guard_covers_unsupported_backends():
-    """autocast rejects meta and unregistered custom backends, so device-type construction needs a guard"""
     import contextlib
 
     import torch
@@ -214,7 +194,7 @@ def test_projection_autocast_guard_covers_unsupported_backends():
         try:
             torch.autocast(device_type = device_type, enabled = False)
         except (RuntimeError, AssertionError):
-            with contextlib.nullcontext():        # what the patch falls back to
+            with contextlib.nullcontext():
                 pass
         else:
             continue

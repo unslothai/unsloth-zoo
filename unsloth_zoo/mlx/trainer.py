@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """
 MLXTrainer — drop-in trainer for Apple Silicon, mirroring SFTTrainer's API.
@@ -69,7 +56,7 @@ SUPPORTED_MLX_OPTIMIZERS = (
     "adafactor", "adamw", "adam", "sgd", "muon", "lion",
     # First moment only; see unsloth_zoo/mlx/optimizers_quantized.py.
     "adamw_8bit", "adam_8bit",
-    # Coupled (non-decoupled) L2 weight decay; see _build_optimizer.
+    # Coupled (non-decoupled) L2 weight decay.
     "rmsprop", "adamax", "adagrad", "adadelta",
 )
 _MLX_ADAM_FAMILY_OPTIMIZERS = ("adamw", "adam", "adamw_8bit", "adam_8bit", "adamax")
@@ -87,14 +74,12 @@ SUPPORTED_MLX_LR_SCHEDULERS = (
 
 
 def _mlx_distributed_backend_from_env():
-    """Return an explicit distributed backend implied by MLX launch env."""
     if os.environ.get("MLX_JACCL_COORDINATOR") and os.environ.get("MLX_IBV_DEVICES"):
         return "jaccl"
     return None
 
 
 def _mlx_rank0_resolve_int(comm_group, resolver, context):
-    """Resolve source metadata on rank 0 and synchronize its value or failure."""
     rank, world_size = _distributed_rank_size(comm_group)
     if world_size <= 1:
         return int(resolver())
@@ -107,7 +92,7 @@ def _mlx_rank0_resolve_int(comm_group, resolver, context):
             value = int(resolver())
             status = 1
         except BaseException as exc:
-            # Sync failures (interrupts too); peers hang in the collective if rank 0 unwinds.
+            # Sync failures, interrupts too: peers hang in the collective if rank 0 unwinds.
             owner_error = exc
             status = -1
     metadata = mx.array(
@@ -128,7 +113,6 @@ def _mlx_rank0_resolve_int(comm_group, resolver, context):
 
 
 class MLXTrainOutput(dict):
-    """Dict-compatible train() result with HF Trainer-style attributes."""
 
     @property
     def metrics(self):
@@ -145,7 +129,6 @@ class MLXTrainOutput(dict):
 
 @dataclass
 class _MLXTrainerControl:
-    """Torch-free subset of Hugging Face TrainerControl used by callbacks."""
 
     should_training_stop: bool = False
     should_epoch_stop: bool = False
@@ -156,7 +139,6 @@ class _MLXTrainerControl:
 
 @dataclass
 class _MLXTrainerState:
-    """Torch-free subset of Hugging Face TrainerState used by callbacks."""
 
     epoch: float | None = None
     global_step: int = 0
@@ -180,14 +162,11 @@ class _MLXTrainerState:
     stateful_callbacks: dict = field(default_factory=dict)
 
 
-# Probed once from the installed DefaultFlowCallback; None until first asked.
 _DEFAULT_FLOW_FINAL_STEP_EVAL = None
 
 
 def _default_flow_evaluates_final_step():
-    """Whether the installed transformers DefaultFlowCallback forces a final-step eval (5.x does, 4.x does not); probed
-    on the real callback, not pinned, so with-flow and without-flow runs always agree; no transformers or failing
-    probe keeps 4.x; the probe adds no import to the module."""
+    """transformers 5.x forces a final-step eval and 4.x does not, so probe the installed callback."""
     global _DEFAULT_FLOW_FINAL_STEP_EVAL
     if _DEFAULT_FLOW_FINAL_STEP_EVAL is None:
         _DEFAULT_FLOW_FINAL_STEP_EVAL = False
@@ -218,7 +197,7 @@ def _default_flow_evaluates_final_step():
 
 
 def _resolve_interval_steps(value, total_steps):
-    """Count, or (0, 1) ratio of total steps; int(0.1) == 0 disables it and divides by zero."""
+    """Count, or a (0, 1) ratio of total steps; int(0.1) == 0 would disable it."""
     try:
         value = float(value or 0)
     except (TypeError, ValueError):
@@ -226,17 +205,15 @@ def _resolve_interval_steps(value, total_steps):
     if value <= 0:
         return 0
     if value < 1:
-        # max(1, ...) only guards total_steps == 0; ceil is already >= 1 otherwise.
         return max(1, math.ceil(float(total_steps) * value))
     return int(value)
 
 
-# HF's bare loss-suffix rule is affordable only because HF never emits perplexity; this trainer emits perplexity for every token objective.
+# Unlike HF, this trainer also emits perplexity, which is lower-is-better.
 _LOWER_IS_BETTER_SUFFIXES = ("loss", "perplexity")
 
 
 def _resolve_greater_is_better(args):
-    """Name-based inference like HF when unset; False would keep the worst non-loss checkpoint."""
     explicit = getattr(args, "greater_is_better", None)
     if explicit is not None:
         return bool(explicit)
@@ -245,7 +222,6 @@ def _resolve_greater_is_better(args):
 
 
 class _MLXCallbackHandler:
-    """Small HF-compatible callback dispatcher that keeps MLX imports Torch-free."""
 
     def __init__(self, callbacks, model, processing_class, optimizer, lr_scheduler):
         self.callbacks = []
@@ -260,15 +236,12 @@ class _MLXCallbackHandler:
 
     @property
     def callback_list(self):
-        """Return callback class names for diagnostics."""
         return "\n".join(cb.__class__.__name__ for cb in self.callbacks)
 
     def add_callback(self, callback):
-        """Add a callback class or instance."""
         self.callbacks.append(callback() if isinstance(callback, type) else callback)
 
     def pop_callback(self, callback):
-        """Remove and return a callback class or instance."""
         if isinstance(callback, type):
             for cb in self.callbacks:
                 if isinstance(cb, callback):
@@ -282,11 +255,9 @@ class _MLXCallbackHandler:
         return None
 
     def remove_callback(self, callback):
-        """Remove a callback class or instance."""
         self.pop_callback(callback)
 
     def call_event(self, event, args, state, control, **kwargs):
-        """Dispatch one callback event and return the latest control object."""
         for callback in self.callbacks:
             method = getattr(callback, event, None)
             if method is None:
@@ -309,7 +280,6 @@ class _MLXCallbackHandler:
 
 
 class _MLXTokenizedDatasetView:
-    """Lazy public dataset view that adds input_ids for SFTTrainer parity."""
 
     def __init__(
         self,
@@ -391,6 +361,17 @@ class _MLXTokenizedDatasetView:
         item["attention_mask"] = [1] * len(encoded)
         return item
 
+    def _warn_plain_text_without_bos(self):
+        from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
+        try:
+            row = self._dataset[0]
+            if isinstance(row, dict) and "input_ids" in row: return
+            if self._formatting_func is not None: row = self._formatting_func(row)
+            texts = collect_mlx_texts(self._tokenizer, row, dataset_text_field = self._dataset_text_field)
+        except Exception:
+            return
+        _warn_plain_text_without_bos(self._tokenizer, self._tokenizer, texts[0] if texts else None, "train")
+
 
 class _PeekedBatchStream:
     """Yields pending batches first; close is forwarded since itertools.chain has no close."""
@@ -415,7 +396,7 @@ class _PeekedBatchStream:
 
 
 def _mlx_stream_declares_infinite(dataset):
-    """Recognize explicit/common infinite iterable declarations without probing."""
+    """Recognize declared infinite iterables without probing."""
     dataset = getattr(dataset, "_mlx_source_dataset", dataset)
     if bool(getattr(dataset, "_unsloth_mlx_infinite", False)):
         return True
@@ -432,7 +413,7 @@ def _mlx_stream_declares_infinite(dataset):
             and getattr(ex_iterable, "num_times", 0) is None
         ):
             return True
-        # Private datasets internals are read defensively: a rename only loses detection instead of failing eval for every matching stream.
+        # Read private datasets internals defensively: a rename must only lose detection, not fail eval.
         if kind in (
             "VerticallyConcatenatedMultiSourcesExamplesIterable",
             "HorizontallyConcatenatedMultiSourcesExamplesIterable",
@@ -473,7 +454,6 @@ def _mlx_stream_declares_infinite(dataset):
 
 
 class _MLXLazyEvalBatchView:
-    """Restartable eval batch surface that constructs one lazy pass per use."""
 
     def __init__(self, dataset, factory, max_batches=None, comm_group=None):
         self._dataset = dataset
@@ -506,14 +486,13 @@ class _MLXLazyEvalBatchView:
                 except StopIteration:
                     return
         finally:
-            # Truncation and early consumer exits must deterministically release the owned source cursors.
+            # Truncation and early consumer exits must release the source cursors.
             close = getattr(iterator, "close", None)
             if callable(close):
                 close()
 
 
 def _mlx_declared_iterable_length(dataset):
-    """Return a declared source length without probing a truly unsized source."""
     source = getattr(dataset, "_mlx_source_dataset", dataset)
     if not any("__len__" in cls.__dict__ for cls in type(source).__mro__):
         return None
@@ -530,8 +509,11 @@ def _mlx_declared_iterable_length(dataset):
     return int(length)
 
 
+from unsloth_zoo.datasets_video_reader import patch_datasets_missing_video_reader
 from .utils import (
+    live_state,
     _config_get,
+    is_mlx_norm_parameter_path,
     _validate_output_token_mask,
     _model_carries_audio_modules,
     _vlm_batch_carries_audio,
@@ -569,6 +551,7 @@ from .utils import (
     _restore_mlx_rng_key,
     _compile_state_snapshot,
     _restore_compile_state,
+    recompute_in_backward,
     iterate_vlm_training_batches,
     normalize_mlx_chat_template,
     normalize_vlm_processor_chat_template,
@@ -583,7 +566,10 @@ from .utils import (
     load_trainer_state,
     collect_mlx_lora_adapter_tensors,
     iter_mlx_lora_modules,
+    _get_transformer_layers,
     apply_gradient_checkpointing,
+    checkpointed_layers,
+    gradient_checkpointing_applied,
     remove_gradient_checkpointing,
     install_padding_free,
     padding_free_mixer_classes,
@@ -596,6 +582,7 @@ from .utils import (
     acquire_mlx_training_patches,
     pause_mlx_training_patches,
     release_mlx_training_patches,
+    _MLX_LOSS_SCALED_TRAINING,
     resume_mlx_training_patches,
     restore_mlx_norm_output_cast_state,
     set_mlx_norm_output_cast_to_input_dtype,
@@ -609,6 +596,11 @@ from .utils import (
     _distributed_global_batch_size,
     _rank_slice_distributed_batch,
 )
+from ._keep_layers import (
+    _PEAK, KeepLayers, batch_shape, computes_in_fp32, keep_layers_setting, layer_sizes, memory_budget, shared_prompt_ratio,
+    trained_bytes,
+)
+from .batch_rows import read_ngram_tables, reads_batch_rows, tables_on_disk
 from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
@@ -681,12 +673,10 @@ from .shape_guard import (
     select_text_shape_padding_budget,
 )
 
-# Finite CPU-backed batch plans sharing one protocol: visit mapping, __getitem__/materialize and __len__.
 _FINITE_BATCH_PLAN_TYPES = (
     FiniteTextBatchPlan, FiniteVLMBatchPlan, FinitePreferenceBatchPlan, GRPOBatchPlan,
 )
-# Compile-failure fallback may refetch unpadded: text rebuilds from token ids (no RNG), GRPO reuses
-# cached generation; VLM reruns processor, drawing RNG twice, so it reuses the masked batch.
+# VLM plans are excluded: a refetch reruns the processor and draws RNG twice.
 _EAGER_REFETCHABLE_PLAN_TYPES = (FiniteTextBatchPlan, FinitePreferenceBatchPlan, GRPOBatchPlan)
 
 
@@ -698,7 +688,6 @@ def _eager_refetchable(batches):
 
 
 def _is_hf_tokenizer(tokenizer):
-    """Check whether a wrapper has already resolved to an HF tokenizer."""
     try:
         from transformers import PreTrainedTokenizerBase
     except Exception:
@@ -707,7 +696,6 @@ def _is_hf_tokenizer(tokenizer):
 
 
 def _resolve_response_mask_tokenizer(tokenizer):
-    """Return a callable HF tokenizer for the CUDA response-mask helper."""
     for _ in range(3):
         if _is_hf_tokenizer(tokenizer):
             return tokenizer
@@ -749,7 +737,6 @@ def _looks_like_processor(obj):
 
 
 def _processor_ready_for_detect(obj):
-    """Processor can drive detection: renders a template and has a callable inner tokenizer."""
     if not _looks_like_processor(obj):
         return False
     inner = getattr(obj, "tokenizer", None)
@@ -767,7 +754,7 @@ def _model_type_of(trainer):
 
 
 def _clear_cached_marker_attrs(obj):
-    """Clear cached instruction/response markers so a chat_template override re-detects them."""
+    """Clear cached markers so a chat_template override re-detects them."""
     for target in (obj, getattr(obj, "tokenizer", None)):
         if target is None:
             continue
@@ -779,9 +766,7 @@ def _clear_cached_marker_attrs(obj):
 
 
 def _resolve_autodetect_template_source(trainer, source, resolved_tokenizer, return_function=False):
-    """With return_function=False the processor that renders the batches drives detection, so a tokenizer= override
-    cannot drive it; with return_function=True the explicit override is preferred; a chat_template override is
-    applied with stale markers dropped; resolved_tokenizer is the fallback."""
+    """Unless return_function is set, the processor that renders the batches must drive detection."""
     args = getattr(trainer, "args", None)
     model = getattr(trainer, "model", None)
     model_name = getattr(model, "_hf_repo", None)
@@ -814,8 +799,7 @@ def _resolve_autodetect_template_source(trainer, source, resolved_tokenizer, ret
                 return processor
         return resolved_tokenizer
 
-    # Apply the chat_template override before detecting; clear stale markers before normalize: raw
-    # Jinja supplies none (HF re-detects), an Unsloth template name or tuple sets fresh ones.
+    # Clear stale markers before normalizing: raw Jinja supplies none, so they would survive.
     if args is not None and getattr(args, "chat_template", None) is not None:
         try:
             _clear_cached_marker_attrs(resolved_tokenizer)
@@ -835,7 +819,6 @@ def _resolve_autodetect_template_source(trainer, source, resolved_tokenizer, ret
 
 
 def _text_completion_only_loss_arg(args):
-    """Resolve SFT-compatible completion-only loss defaults."""
     value = getattr(args, "completion_only_loss", None)
     if value is not None:
         return value
@@ -845,7 +828,6 @@ def _text_completion_only_loss_arg(args):
 
 
 def _text_assistant_only_loss_arg(args):
-    """Resolve SFT-compatible assistant-only loss setting."""
     return bool(getattr(args, "assistant_only_loss", False))
 
 
@@ -879,8 +861,17 @@ def _normalize_mlx_optimizer_name(name):
     return opt_name
 
 
+def _packed_like(optimizer, new, old, shape):
+    """A resumed checkpoint may hold the moment unpacked or per-row packed."""
+    if isinstance(old, mx.array):
+        return optimizer._pack(old.reshape(shape))
+    if len(old) != len(new) or any(n.shape != o.shape for n, o in zip(new, old)):
+        return optimizer._pack(optimizer._unpack(old, shape))
+    return old
+
+
 def _donate_optimizer_state(optimizer):
-    """Zero-copy reshape of each new state array splits mx.compile's multi-output update kernel, whose inputs MLX never donates, so p, m, v update in place."""
+    """The no-op reshape splits mx.compile's multi-output kernel, which never donates inputs, so state updates in place."""
     apply_single = getattr(type(optimizer), "apply_single", None)
     if apply_single is None:
         return optimizer
@@ -889,18 +880,37 @@ def _donate_optimizer_state(optimizer):
 
     def _apply_single(gradient, parameter, state):
         before = dict(state)
+        # Zero skipped grads so inf/nan never reach the optimizer math.
+        gate = getattr(owner(), "_unsloth_update_gate", None)
+        if gate is not None:
+            gradient = mx.where(gate, gradient, mx.zeros_like(gradient))
         updated = apply_single(owner(), gradient, parameter, state)
+        if gate is not None:
+            updated = mx.where(gate, updated, parameter).astype(updated.dtype)
         for key, value in state.items():
-            if isinstance(value, mx.array) and value is not before.get(key):
+            old = before.get(key)
+            if gate is not None and isinstance(value, (list, tuple)) and old is not None:
+                old = _packed_like(owner(), value, old, parameter.shape)
+                state[key] = type(value)(mx.where(gate, n, o).astype(n.dtype) for n, o in zip(value, old))
+            elif isinstance(value, mx.array) and value is not old:
+                if gate is not None and isinstance(old, mx.array):
+                    value = mx.where(gate, value, old).astype(value.dtype)
                 state[key] = value.reshape((1, *value.shape)).reshape(value.shape)
         return updated
 
+    _apply_single._unsloth_gated = True
     optimizer.apply_single = _apply_single
     return optimizer
 
 
+def _attention_heads(model):
+    config = getattr(model, "_config", None)
+    config = config if isinstance(config, dict) else {}
+    heads = (config.get("text_config") or config).get("num_attention_heads")
+    return heads if isinstance(heads, int) else None
+
+
 def _layer_path_prefix(model):
-    """Parameter-name prefix of the transformer layers, e.g. ``model.layers.``."""
     layers = _get_transformer_layers(model)
     if not layers:
         return None
@@ -911,8 +921,7 @@ def _layer_path_prefix(model):
 
 
 def _async_eval_by_layer(tree, prefix):
-    """Eval a tree layer by layer, last layer first, then non-layer leaves, each group behind the previous so each
-    layer's grad frees during backward; ascending order, leaves first, or no pacing lose that saving."""
+    """Eval last layer first, each group behind the previous, so each layer's grad frees during backward."""
     parent = prefix.rsplit(".", 2)[0] + "." if prefix.count(".") > 1 else ""
     layers, rest = {}, []
     for name, value in tree_flatten(tree):
@@ -930,7 +939,7 @@ def _async_eval_by_layer(tree, prefix):
 
 
 def _resolve_adam_epsilon(value):
-    """Reject what torch.optim.Adam rejects (``not 0.0 <= eps``, including NaN); MLX adds eps to the denominator unchecked, so bad values train silently."""
+    """Reject what torch.optim.Adam rejects, NaN included; MLX uses eps unchecked."""
     try:
         epsilon = float(value)
     except (TypeError, ValueError):
@@ -970,7 +979,7 @@ def _hf_optim_args(args, allowed, unsupported):
 
 
 class _BiasCorrectedAdamax(optim.Adamax):
-    """Adamax plus torch's ``1 - beta1**t`` first-moment correction, which mlx.optimizers.Adamax hardcodes off."""
+    """Adds torch's 1 - beta1**t correction, which mlx.optimizers.Adamax lacks."""
 
     def apply_single(self, gradient, parameter, state):
         lr = self.learning_rate.astype(gradient.dtype)
@@ -989,7 +998,6 @@ _set_norm_output_cast_to_input_dtype = set_mlx_norm_output_cast_to_input_dtype
 
 
 def _canonical_mlx_scheduler_name(name):
-    """Spelling-normalized scheduler name, before aliasing."""
     if hasattr(name, "value"):
         name = name.value
     sched_type = str(name or "linear").strip().lower()
@@ -1011,12 +1019,11 @@ def _normalize_mlx_scheduler_type(name):
 
 
 def _mlx_scheduler_kwargs(args):
-    """Return HF `lr_scheduler_kwargs` as a plain dict."""
     raw = getattr(args, "lr_scheduler_kwargs", None)
     if raw is None:
         raw = getattr(args, "scheduler_specific_kwargs", None)
     if isinstance(raw, str):
-        # Malformed JSON must raise like HF (transformers/training_args.py json.loads).
+        # Malformed JSON must raise like HF.
         if raw.strip():
             try:
                 raw = json.loads(raw)
@@ -1037,7 +1044,7 @@ def _mlx_scheduler_kwargs(args):
     return dict(raw)
 
 
-# cosine_with_min_lr = HF cosine lambda; cosine_warmup_with_min_lr is not aliased (off-by-one).
+# cosine_warmup_with_min_lr is deliberately not aliased: it is off by one from cosine.
 _MLX_LR_SCHEDULER_ALIASES = {
     "cosine_with_min_lr": "cosine",
 }
@@ -1047,7 +1054,6 @@ _MLX_SCHEDULERS_REQUIRING_MIN_LR = frozenset(
     {"cosine_with_min_lr", "cosine_warmup_with_min_lr"}
 )
 
-# HF num_cycles default: 1 for hard restarts, 0.5 for cosine and WSD.
 _HF_DEFAULT_NUM_CYCLES = {
     "cosine": 0.5,
     "cosine_with_restarts": 1.0,
@@ -1079,7 +1085,6 @@ _MLX_SCHEDULER_IGNORED_KWARGS = frozenset({"last_epoch"})
 
 
 def _validate_mlx_scheduler_kwargs(sched_type, sched_kwargs):
-    """Reject scheduler kwargs this port would otherwise silently ignore."""
     supported = _MLX_SCHEDULER_SUPPORTED_KWARGS.get(sched_type, frozenset())
     unimplemented = _MLX_SCHEDULER_UNIMPLEMENTED_KWARGS.get(sched_type, frozenset())
     for key in sorted(sched_kwargs):
@@ -1099,7 +1104,7 @@ def _validate_mlx_scheduler_kwargs(sched_type, sched_kwargs):
 
 
 def _resolve_mlx_grad_clipping(args):
-    """Exclusive knobs: value clamps elementwise; leaf norm caps per-leaf L2, no global norm."""
+    """Only one knob applies: value clamps elementwise, leaf norm caps per-leaf L2 without a global norm."""
     max_grad_norm = float(getattr(args, "max_grad_norm", 0.0) or 0.0)
     raw_value = getattr(args, "max_grad_value", None)
     raw_leaf = getattr(args, "max_grad_leaf_norm", None)
@@ -1110,7 +1115,6 @@ def _resolve_mlx_grad_clipping(args):
     max_grad_leaf_norm = float(raw_leaf or 0.0) if user_set_leaf else 0.0
 
     if max_grad_value > 0:
-        # Preserve the public meaning of max_grad_value as elementwise clamp.
         return 0.0, max_grad_value, 0.0, "value"
 
     if max_grad_leaf_norm > 0:
@@ -1123,17 +1127,111 @@ def _resolve_mlx_grad_clipping(args):
         # Explicit 0.0 disables cheap clipping.
         return 0.0, 0.0, 0.0, "none"
 
-    # MLX default: cheap proportional clipping without global norm memory cost.
+    # Default to per-leaf clipping: it avoids the global norm's memory cost.
     return 0.0, 0.0, 1.0, "leaf_norm"
 
 
+def _too_large_for_this_mac(model, needed, recommended):
+    """What a run that needs more memory than macOS recommends is told, with the part that is easiest to save."""
+    experts, names = 0, set()
+    for path, module in model.named_modules():
+        if "SwitchLinear" in type(module).__name__ and (size := trained_bytes(module)):
+            experts, names = experts + size, names | {path.rpartition(".")[2]}
+    advice = "A smaller batch or max_seq_length needs less."
+    if experts > 0.1 * needed:
+        advice = (f"{experts / 1e9:.1f} GB of it are the adapters of the mixture's experts with their gradients and optimizer "
+                  f"state: target_modules without {', '.join(sorted(names))} saves that.")
+    return (f"Unsloth: this run needs {needed / 1e9:.1f} GB, and macOS recommends at most {recommended / 1e9:.1f} GB for the GPU "
+            f"of this Mac. It can get slow or stop. {advice}")
+
+
+_CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image steps took 4% longer on an M1
+
+
+class _Float16LossScaler:
+    """Like torch.amp.GradScaler; the state is mx arrays so a compiled step carries it."""
+
+    def __init__(self, init_scale=2.0 ** 16, growth_interval=2000, min_scale=2.0 ** -24, max_scale=2.0 ** 24):
+        self.growth_interval = int(growth_interval)
+        self.min_scale, self.max_scale = float(min_scale), float(max_scale)
+        self.state = {
+            "scale": mx.array(float(init_scale), dtype=mx.float32),
+            "good_steps": mx.array(0, dtype=mx.int32),
+            "skipped": mx.array(0, dtype=mx.int32),
+        }
+
+    def state_dict(self):
+        return {"scale": float(self.state["scale"].item()), "good_steps": int(self.state["good_steps"].item()),
+                "skipped": int(self.state["skipped"].item())}
+
+    def load_state_dict(self, saved):
+        self.state["scale"] = mx.array(float(saved["scale"]), dtype=mx.float32)
+        self.state["good_steps"] = mx.array(int(saved.get("good_steps", 0)), dtype=mx.int32)
+        self.state["skipped"] = mx.array(int(saved.get("skipped", 0)), dtype=mx.int32)
+
+    @staticmethod
+    def all_finite(grad):
+        leaves = [mx.isfinite(mx.sum(g.astype(mx.float32))) for _, g in tree_flatten(grad)]
+        return mx.all(mx.stack(leaves)) if leaves else mx.array(True)
+
+    def advance(self, finite):
+        s = self.state
+        good = s["good_steps"] + 1
+        grow = good >= self.growth_interval
+        scale = mx.where(finite, mx.where(grow, s["scale"] * 2.0, s["scale"]), s["scale"] * 0.5)
+        s["scale"] = mx.clip(scale, self.min_scale, self.max_scale)
+        s["good_steps"] = mx.where(finite, mx.where(grow, 0, good), 0).astype(mx.int32)
+        s["skipped"] = s["skipped"] + mx.where(finite, 0, 1).astype(mx.int32)
+
+
+def _model_computes_in_float16(model):
+    # A float32 embedding master of a float16 model still feeds the decoder float16 via its output cast.
+    for _, m in model.named_modules():
+        d = getattr(m, "_unsloth_full_module_dtype", None)
+        if d is not None and d == mx.float16 and getattr(type(m).__call__, "_unsloth_output_cast", False):
+            return True
+    # Exclude norms: training casts them to fp32, which would outvote MXFP4/MXFP8 models' fp16 weights.
+    trainable = {name for name, _ in tree_flatten(model.trainable_parameters())}
+    leaves = [(name, v) for name, v in tree_flatten(model.parameters())
+              if isinstance(v, mx.array) and mx.issubdtype(v.dtype, mx.floating)
+              and not is_mlx_norm_parameter_path(name)]
+    frozen = [v for name, v in leaves if name not in trainable] or [v for _, v in leaves]
+    counts = collections.Counter()
+    for v in frozen:
+        counts[v.dtype] += math.prod(v.shape)
+    return bool(counts) and counts.most_common(1)[0][0] == mx.float16
+
+
+def _shallow_tree_copy(tree):
+    if isinstance(tree, dict):
+        return {k: _shallow_tree_copy(v) for k, v in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return [_shallow_tree_copy(v) for v in tree]
+    return tree
+
+
+def _select_tree_inplace(keep_new, current, old, optimizer=None):
+    """Write into current's own containers, because compile captures them."""
+    items = current.items() if isinstance(current, dict) else enumerate(current)
+    for k, v in list(items):
+        if isinstance(old, dict) and k not in old:
+            continue
+        o = old[k]
+        if (isinstance(v, (list, tuple)) and hasattr(optimizer, "_pack") and isinstance(current, dict)
+                and isinstance(current.get("v"), mx.array)):
+            o = _packed_like(optimizer, v, o, current["v"].shape)
+            current[k] = type(v)(mx.where(keep_new, n, p).astype(n.dtype) for n, p in zip(v, o))
+        elif isinstance(v, (dict, list)):
+            _select_tree_inplace(keep_new, v, o, optimizer)
+        elif isinstance(v, mx.array) and isinstance(o, mx.array):
+            current[k] = mx.where(keep_new, v, o).astype(v.dtype)
+
+
 def _clip_grad_by_value(grad, max_grad_value):
-    """Elementwise clamp; preserves the historical max_grad_value contract."""
     return tree_map(lambda g: mx.clip(g, -max_grad_value, max_grad_value), grad)
 
 
 def _clip_grad_by_leaf_norm(grad, max_grad_leaf_norm):
-    """Scale each gradient leaf to a max L2 norm, preserving leaf direction."""
     def _clip_leaf_norm(g):
         g_f = g.astype(mx.float32)
         norm = mx.sqrt(mx.sum(g_f * g_f))
@@ -1145,7 +1243,6 @@ def _clip_grad_by_leaf_norm(grad, max_grad_leaf_norm):
 
 
 def _build_generation_defaults(args):
-    """Build SamplingParams at config time, uncoerced, so bad values fail as config errors."""
     from .generate import GenerationDefaults, SamplingParams
 
     try:
@@ -1164,7 +1261,7 @@ def _build_generation_defaults(args):
 
 
 def _escape_terminal_controls(text):
-    """Escape untrusted Cc/Cf (ESC, BEL, joiners); split() keeps ESC/BEL; CJK/backslashes stay."""
+    """Escape untrusted Cc/Cf characters; split() keeps ESC and BEL."""
     return "".join(
         (
             character
@@ -1185,7 +1282,6 @@ def _one_line(text, width):
 
 
 def _global_grad_norm_fp32(grad):
-    """Fp32 L2 norm of a gradient tree (one cross-tree reduction)."""
     norm_squared = tree_reduce(
         lambda acc, g: acc + mx.sum(mx.square(g.astype(mx.float32))),
         grad,
@@ -1195,7 +1291,7 @@ def _global_grad_norm_fp32(grad):
 
 
 def _clip_grad_norm_fp32(grad, max_norm):
-    """Norm in fp32, not mlx's storage dtype, so bf16/fp16 scales match HF; leaves keep dtype."""
+    """Compute the norm in fp32, not the storage dtype, so bf16/fp16 scales match HF."""
     total_norm = _global_grad_norm_fp32(grad)
     scale = mx.minimum(
         mx.array(max_norm, dtype=mx.float32) / (
@@ -1207,7 +1303,6 @@ def _clip_grad_norm_fp32(grad, max_norm):
 
 
 def _validate_label_smoothing(value, is_vlm):
-    """Shared normalizer: domain (config errors raise, model-derived fall back); adds VLM rule."""
     eps = _normalize_label_smoothing(value)
     if is_vlm and eps > 0.0:
         raise ValueError(
@@ -1233,8 +1328,7 @@ def _resolve_sft_loss_type(args, *, fused):
 
 
 def _require_complete_resume_checkpoint(resume_from):
-    """Reject an incomplete resume dir (a saved adapter dir has only adapters.safetensors), naming
-    the warm-start route; the streaming prefetch read raises this, not FileNotFoundError."""
+    """Reject an incomplete resume dir, such as a saved adapter dir, which has only adapters.safetensors."""
     if not resume_from:
         return
     _missing_resume = [
@@ -1255,7 +1349,7 @@ def _require_complete_resume_checkpoint(resume_from):
 
 
 def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
-    """Keep newest save_total_limit dirs, never pruning keep_step; -1, 0 or None: no limit."""
+    """Keep the newest save_total_limit dirs, never pruning keep_step."""
     if not save_total_limit or save_total_limit < 1:
         return
     import shutil
@@ -1263,7 +1357,7 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
 
     checkpoints = []
     for child in Path(output_dir).glob("checkpoint-*"):
-        # Only prune real step-checkpoint dirs the trainer created; never follow symlinks or touch user paths that merely share the checkpoint- prefix.
+        # Never follow symlinks or touch user paths that merely share the checkpoint- prefix.
         if child.is_symlink() or not child.is_dir():
             continue
         try:
@@ -1274,10 +1368,10 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
     if len(checkpoints) <= save_total_limit:
         return
     checkpoints.sort()
-    # Protected entry goes last before slicing (as HF); else save_total_limit + 1 dirs survive.
+    # The protected entry goes last before slicing, or save_total_limit + 1 dirs survive.
     protected = None if keep_step is None else int(keep_step)
     limit = save_total_limit
-    if limit == 1 and protected is not None:
+    if limit == 1 and protected is not None and protected != checkpoints[-1][0]:
         # HF raises the limit to 2 here so the best and the latest both survive.
         limit = 2
     ordered = [child for step, child in checkpoints if step != protected]
@@ -1293,9 +1387,7 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
 
 
 def _mlx_batch_input_token_count(batch_data, mode="all", pad_token_id=None):
-    """HF num_input_tokens_seen positions in a microbatch: mode 'all' counts every forwarded position; 'non_padding'
-    uses the mask or pad_token_id ladder (same in transformers 4.57.x and 5.x); tuple batches lack attention_mask, so
-    the lengths column 1 sum stands in; 0 without input ids."""
+    """Matches HF num_input_tokens_seen; tuple batches lack attention_mask, so lengths column 1 stands in."""
     import math
     attention_mask = None
     lengths = None
@@ -1309,7 +1401,7 @@ def _mlx_batch_input_token_count(batch_data, mode="all", pad_token_id=None):
             lengths = None
         if isinstance(arr, dict):
             arr = arr.get("input_ids")
-            # A vision preference dict may hold only some rows (vision KTO's KL rows come as a dict of their own).
+            # A vision preference dict may hold only some of the rows.
             if lengths is not None and mode != "non_padding" and hasattr(arr, "shape"):
                 return int(lengths.shape[0] * arr.shape[-1])
     else:
@@ -1324,7 +1416,6 @@ def _mlx_batch_input_token_count(batch_data, mode="all", pad_token_id=None):
         return int(lengths[:, 1].sum().item())
     if pad_token_id is not None:
         return int((arr != pad_token_id).sum().item())
-    # HF's last rung: no mask and no pad id, so every position is counted.
     return int(math.prod(arr.shape))
 
 
@@ -1345,7 +1436,7 @@ def _reject_group_by_length(order, context):
             "streaming."
         )
     if context == "preference":
-        # CUDA fails too: TRL's LengthGroupedSampler cannot infer lengths without input_ids.
+        # CUDA fails too: TRL's LengthGroupedSampler needs input_ids.
         raise ValueError(
             "Unsloth MLX preference: group_by_length=True is not supported for "
             "preference or RL training. Leave it unset."
@@ -1376,13 +1467,12 @@ def _resolve_text_dataset_order(args, *, for_training=True):
     return "sequential" if preserve else dataset_order
 
 
-# DPO variants that sort scores across the micro-batch, so moving a row between micro-batches changes its loss.
+# DPO variants that sort scores across the micro-batch, so a row's loss depends on which micro-batch holds it.
 _MICROBATCH_DEPENDENT_DPO_LOSSES = frozenset({"aot", "aot_pair"})
 
 
 def _should_length_sort_windows(args, *, world_size=1, preference_kind=None):
-    """Length re-cut is exact only where the step gradient is a token- or window-weighted row sum;
-    KTO, GRPO, microbatch-dependent DPO, sequential, streaming and DDP keep their cut."""
+    """Re-cutting is exact only where the step gradient is a token- or window-weighted row sum."""
     if not getattr(args, "length_sorted_microbatches", True):
         return False
     if int(args.gradient_accumulation_steps) <= 1 or world_size > 1:
@@ -1422,6 +1512,7 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
     "length_sorted_microbatches",
     "loss_type",
     "padding_free",
+    "fp16_loss_scaling",
 )
 
 
@@ -1432,23 +1523,21 @@ class MLXTrainingConfig:
     per_device_train_batch_size: int = 2
     gradient_accumulation_steps: int = 4
     max_steps: int = 60
-    num_train_epochs: int = -1  # -1 means use max_steps instead
+    num_train_epochs: int = -1  # -1 means use max_steps
     warmup_steps: int = 5
     warmup_ratio: float = 0.0
     learning_rate: float = 2e-4
-    lr_scheduler_type: str = "linear"  # see SUPPORTED_MLX_LR_SCHEDULERS
+    lr_scheduler_type: str = "linear"
 
-    optim: str = "adamw"  # see SUPPORTED_MLX_OPTIMIZERS
+    optim: str = "adamw"
     weight_decay: float = 0.001
     adam_beta1: float | None = None
     adam_beta2: float | None = None
-    # Global L2 clip (CUDA max_grad_norm), off by default on MLX for cross-tree memory; set for
-    # CUDA-exact clipping; per-leaf differs only if a spike binds (can't see cross-tensor norms).
+    # Global L2 clip, off by default for its cross-tree memory; set it to match CUDA clipping.
     max_grad_norm: float = 0.0
-    # Elementwise clip to [-v, +v]; None means not requested; positive values override other clipping modes to preserve API meaning.
+    # Elementwise clip to [-v, +v]; a positive value overrides other clipping modes.
     max_grad_value: float | None = None
-    # Per-leaf L2 norm cap (None uses the MLX default 1.0 unless another clip knob is set); keeps each tensor's
-    # direction and avoids max_grad_norm's cross-tree memory cost, but is not a drop-in for global max_grad_norm.
+    # Per-leaf L2 norm cap; None means 1.0 unless another clip knob is set.
     max_grad_leaf_norm: float | None = None
     seed: int = 3407
     lora_plus_ratio: float = 0.0  # 0 = disabled, 16.0 = recommended
@@ -1467,7 +1556,6 @@ class MLXTrainingConfig:
     early_stopping_patience: int = 0  # 0 = disabled
     neftune_noise_alpha: float = 0.0  # 0 = disabled
 
-    # SFT-specific (from SFTConfig, for API compat)
     dataset_text_field: str = "text"
     max_seq_length: int = 2048
     packing: bool = False
@@ -1480,75 +1568,72 @@ class MLXTrainingConfig:
     compile_max_variants: int | None = None
     compile_arch_overrides: dict[str, str] | None = None
     compile_backend_overrides: dict[str, str] | None = None
-    patch_mode: str = "patched"  # "patched" runs the MLX compile monkey patches, "unpatched" forces eager baseline mode.
+    patch_mode: str = "patched"  # "patched" applies the MLX compile patches, "unpatched" forces eager mode
     compile_auto_tune: bool = True
     compile_trace: bool = True
     gradient_checkpointing: bool = True
-    streaming: bool = False  # Lazily consume unsized text/VLM sources
+    streaming: bool = False
     dataset_order: str = "default"  # "default", "sequential", or "torch_randperm"
     preserve_dataset_order: bool = False  # Match Unsloth CUDA SequentialSampler order
     memory_limit_gb: float | None = None  # None = auto Metal guard (~85% of recommended working set); <= 0 disables
-    cache_limit_gb: float | None = None  # Optional MLX Metal cache cap in GB; <= 0 disables override
+    cache_limit_gb: float | None = None  # Freed Metal buffers to keep; None = what a step needs, at least 20% of RAM; <= 0 = MLX's own
     wired_limit_gb: float | None = None  # None = min(recommended working set, memory limit); <= 0 disables
     disable_memory_limits: bool = False
     cast_norm_output_to_input_dtype: bool = True  # fp32 norm storage/math, bf16/fp16 downstream activations
     append_eos: bool = True  # True = mlx-lm parity; Unsloth sets False (template owns EOS)
 
-    train_on_completions: bool = False  # Mask prompt tokens in loss
+    train_on_completions: bool = False
     completion_only_loss: bool | None = None  # None = SFT/VLM default; False trains on prompt+completion
-    assistant_only_loss: bool = False  # Mask non-assistant tokens with chat-template assistant masks
+    assistant_only_loss: bool = False
     assistant_token_id: int = 0  # Token ID marking start of assistant response
-    vlm_chat_template: object = None  # Unsloth template name/tuple or raw Jinja string
+    vlm_chat_template: object = None
     per_device_eval_batch_size: int | None = None
-    image_size: object = None  # VLM image resize override from UnslothVisionDataCollator(resize=...)
-    # Appended after image_size, before the streaming fields, so a positional copy from a main config still maps correctly.
-    label_smoothing_factor: float = 0.0  # HF LabelSmoother epsilon (text models only)
+    image_size: object = None  # VLM resize override from UnslothVisionDataCollator(resize=...)
+    # Keep this position so a positional copy from a main config still maps.
+    label_smoothing_factor: float = 0.0
 
-    # Opt-in global grad_norm (appended for positional binding); no-op under global-norm clipping; off: grad_norm
-    # absent, no reduction in graph; on: one cross-tree fp32 reduction per update; reports the pre-clip fp32 norm of the
-    # token-normalized grad after accumulation and DDP; numerics unchanged.
+    # Opt-in; reports the pre-clip norm of the token-normalized grad after accumulation and DDP.
     report_grad_norm: bool = False
 
-    # Lazy-streaming fields, appended after all pre-existing fields so positional copies from older configs map; listed in _MLX_CONFIG_OPTIONAL_COPY_FIELDS.
+    # Fields from here on are appended for positional copies; list them in _MLX_CONFIG_OPTIONAL_COPY_FIELDS.
     max_eval_batches: int | None = None  # Bound an explicitly infinite lazy text eval stream
-    # Lazy default-order text streams pool this many global micro-batches, length-sort and emit seeded-permuted batches;
-    # 1 keeps exact source order; memory scales with world size, and the DDP owner keeps one extra padding batch.
+    # Micro-batches pooled to length-sort default-order text streams; 1 keeps order; memory grows with world size.
     streaming_text_length_window_batches: int = 8
-    # Lazy text streams prefetch this many batches on a producer thread (0 = synchronous; single-process, host-valued
-    # rows only); queued batches add to the window bound.
+    # Batches lazy text streams prefetch on a thread; 0 is synchronous; single-process, host-valued rows only.
     streaming_prefetch_batches: int = 0
 
     # Declared last (positional binding); exact suffix of _MLX_CONFIG_OPTIONAL_COPY_FIELDS.
     logging_dir: str | None = None
     run_name: str | None = None
 
-    # None keeps MLX's default 1e-8 (same as HF); Adam family only, since MLX Adafactor's eps is a 2-tuple.
+    # None keeps MLX's default 1e-8; Adam family only, since MLX Adafactor's eps is a 2-tuple.
     adam_epsilon: float | None = None
-    # Must stay last (positional binding); HF k=v,... string, read for rmsprop/adagrad only, as in transformers' _get_rmsprop/_get_adagrad.
+    # HF k=v,... string, read for rmsprop/adagrad only, as in transformers.
     optim_args: str | None = None
 
-    # Declared LAST (positional binding); None = HF's per-scheduler default.
+    # None uses HF's per-scheduler default.
     lr_scheduler_min_lr_rate: float | None = None
     lr_scheduler_num_cycles: float | None = None
     lr_scheduler_power: float | None = None
-    # HF's TrainingArguments.lr_scheduler_kwargs (dict or JSON string); wins over the three above.
+    # Dict or JSON string; wins over the three fields above.
     lr_scheduler_kwargs: dict | str | None = None
 
-    # GKD fields, inert while teacher_model_name_or_path is None; last for positional binding.
+    # GKD fields, inert while teacher_model_name_or_path is None.
     teacher_model_name_or_path: str | None = None
     gkd_beta: float = 0.5
     gkd_temperature: float = 1.0
     gkd_lmbda: float = 0.0
     gkd_chunk_size: int = 128
     gkd_skip_memory_preflight: bool = False
-    # HF TrainingArguments.group_by_length; appended LAST (positional binding).
     group_by_length: bool = False
     # Longest-first within each accumulation window; unlike group_by_length, steps keep rows.
     length_sorted_microbatches: bool = True
-    # loss_type nll or dft (fused CCE path only); subclasses keep this positional slot.
+    # nll or dft (fused CCE path only); subclasses keep this positional slot.
     loss_type: str = "nll"
-    # TRL SFTConfig.padding_free: SFT runs per-token modules on the real tokens only; appended LAST.
-    padding_free: bool = False
+    # None: on for text models it fits, where it saves enough, unless UNSLOTH_MLX_PADDING_FREE=0.
+    padding_free: bool | None = None
+    # Appended LAST (positional binding).
+    fp16_loss_scaling: bool | None = None
 
     def __init__(self, *args, **kwargs):
         config_fields = [field for field in fields(type(self)) if field.init]
@@ -1587,8 +1672,7 @@ class MLXTrainingConfig:
 
         warmup_steps_default = type(self).warmup_steps
         warmup_ratio_default = type(self).warmup_ratio
-        # Older copied configs may omit later fields; treat them as a wholesale warmup copy, or a
-        # copied default warmup_steps overrides non-default warmup_ratio; tolerate later fields.
+        # Older copied configs may omit later fields; a copied default warmup_steps must not override warmup_ratio.
         _appended_fields = set(_MLX_CONFIG_OPTIONAL_COPY_FIELDS) | {
             "compile_max_variants",
             "label_smoothing_factor",
@@ -1668,7 +1752,6 @@ class MLXTrainingConfig:
             resolve_compile_max_variants(self.compile_max_variants)
 
     def to_dict(self):
-        """Return a TrainingArguments-style dict for integration callbacks."""
         output = {}
         for key, value in vars(self).items():
             if is_dataclass(value):
@@ -1679,19 +1762,16 @@ class MLXTrainingConfig:
         return output
 
     def to_json_string(self):
-        """Serialize this config like TrainingArguments.to_json_string()."""
         return json.dumps(self.to_dict(), indent=2, default=str)
 
     def to_sanitized_dict(self):
-        """HF's NeptuneCallback calls this unguarded (omitting it aborts on_train_begin); mirrors
-        resolved batch sizes; stringifies untrackable values; Torch-free, so no torch.Tensor."""
+        """HF's NeptuneCallback calls this unguarded; omitting it aborts on_train_begin."""
         output = self.to_dict()
         output["train_batch_size"] = self.per_device_train_batch_size
         output["eval_batch_size"] = (
             getattr(self, "per_device_eval_batch_size", None)
             or self.per_device_train_batch_size
         )
-        # HF compares the exact type, so bool stays bool instead of widening.
         valid_types = (bool, int, float, str)
         return {
             key: value if type(value) in valid_types else str(value)
@@ -1701,8 +1781,7 @@ class MLXTrainingConfig:
 
 @dataclass(init=False)
 class MLXORPOConfig(MLXTrainingConfig):
-    """max_completion_length is inert (encoder-decoder only); a prompt+answer overrun of max_length
-    cuts the answer to max_length minus max_prompt_length, trimming its tail if negative."""
+    """max_completion_length is inert (encoder-decoder only); max_length overruns cut the answer."""
 
     beta: float = field(default=0.1, kw_only=True)
     disable_dropout: bool = field(default=True, kw_only=True)
@@ -1710,20 +1789,18 @@ class MLXORPOConfig(MLXTrainingConfig):
     max_prompt_length: int | None = field(default=512, kw_only=True)
     max_completion_length: int | None = field(default=None, kw_only=True)
     truncation_mode: str = field(default="keep_end", kw_only=True)
-    # Batched decoding is not batch-invariant, so a prompt can decode differently depending on what shares its batch.
+    # Batched decoding is not batch-invariant: a prompt can decode differently depending on its batch.
     generate_during_eval: bool = field(default=False, kw_only=True)
     num_generation_prompts: int = field(default=8, kw_only=True)
     generation_max_tokens: int = field(default=128, kw_only=True)
     generation_temperature: float = field(default=0.0, kw_only=True)
-    # Run each pair's shared prompt once for both rows (llama/qwen2/qwen3 text, Qwen3.5/Gemma 4 vision models, CCE head),
-    # in the batches where that cuts the padded tokens by at least shared_prompt_min_token_ratio.
+    # On supported models with a CCE head, runs each pair's shared prompt once where the ratio below is reached.
     shared_prompt_forward: bool = field(default=False, kw_only=True)
     shared_prompt_min_token_ratio: float = field(default=1.3, kw_only=True)
 
 
 @dataclass(init=False)
 class MLXDPOConfig(MLXTrainingConfig):
-    """Configuration owned by MLXDPOTrainer."""
 
     beta: float = field(default=0.1, kw_only=True)
     reference_free: bool = field(default=False, kw_only=True)
@@ -1746,7 +1823,7 @@ class MLXDPOConfig(MLXTrainingConfig):
     max_prompt_length: int | None = field(default=512, kw_only=True)
     max_completion_length: int | None = field(default=None, kw_only=True)
     truncation_mode: str = field(default="keep_end", kw_only=True)
-    # As MLXORPOConfig; a referenced run also samples the frozen base policy.
+    # A referenced run also samples the frozen base policy.
     generate_during_eval: bool = field(default=False, kw_only=True)
     num_generation_prompts: int = field(default=8, kw_only=True)
     generation_max_tokens: int = field(default=128, kw_only=True)
@@ -1757,7 +1834,7 @@ class MLXDPOConfig(MLXTrainingConfig):
 
 @dataclass(init=False)
 class MLXKTOConfig(MLXTrainingConfig):
-    """Keep dataset order (KL pairs use neighbors); torch_randperm reorders whole batches."""
+    """Keep dataset order: KL pairs use neighbors; torch_randperm reorders whole batches."""
 
     beta: float = field(default=0.1, kw_only=True)
     loss_type: str = "kto"
@@ -1778,8 +1855,7 @@ class MLXKTOConfig(MLXTrainingConfig):
 
 @dataclass(init=False)
 class MLXGRPOConfig(MLXTrainingConfig):
-    """TRL 0.24 GRPOConfig fields with CUDA Unsloth defaults; top_k/min_p None disable filters;
-    max_prompt_length only warns; UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1 enables old-logps."""
+    """TRL 0.24 GRPOConfig fields with CUDA Unsloth defaults; max_prompt_length only warns."""
 
     num_generations: int = field(default=8, kw_only=True)
     max_prompt_length: int | None = field(default=None, kw_only=True)
@@ -1814,10 +1890,10 @@ class MLXGRPOConfig(MLXTrainingConfig):
     # vllm.SamplingParams overriding rollout sampling, as on CUDA Unsloth.
     vllm_sampling_params: object = field(default=None, kw_only=True)
     use_liger_loss: bool = field(default=False, kw_only=True)
-    # ScaleRL options; None reads CUDA Unsloth's UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE / UNSLOTH_GRPO_LOSS_AGGREGATION.
+    # None reads UNSLOTH_GRPO_ZERO_VARIANCE_EXCLUDE / UNSLOTH_GRPO_LOSS_AGGREGATION.
     zero_variance_exclude: bool | None = field(default=None, kw_only=True)
     loss_aggregation: str | None = field(default=None, kw_only=True)
-    # Shared-prompt training forward (CUDA Unsloth's PrefixGrouper); None reads UNSLOTH_GRPO_PREFIX_GROUPER, off if unset.
+    # None reads UNSLOTH_GRPO_PREFIX_GROUPER; when that is unset, on for the text models it fits.
     prefix_grouper: bool | None = field(default=None, kw_only=True)
     rollout_logprobs_as_old: bool | None = field(default=None, kw_only=True)
 
@@ -1828,8 +1904,7 @@ class MLXGRPOConfig(MLXTrainingConfig):
 
 @dataclass(init=False)
 class MLXCPOConfig(MLXTrainingConfig):
-    """CPO config: as in TRL's CPOConfig, loss_type="alphapo" is shorthand for loss_type="simpo" with cpo_alpha=0.0;
-    max_prompt_length must stay below max_length; max_completion_length is inert, as for MLXORPOConfig."""
+    """max_prompt_length must stay below max_length; max_completion_length is inert."""
 
     beta: float = field(default=0.1, kw_only=True)
     label_smoothing: float = field(default=0.0, kw_only=True)
@@ -1842,7 +1917,6 @@ class MLXCPOConfig(MLXTrainingConfig):
     max_prompt_length: int | None = field(default=512, kw_only=True)
     max_completion_length: int | None = field(default=None, kw_only=True)
     truncation_mode: str = field(default="keep_end", kw_only=True)
-    # As MLXORPOConfig.
     generate_during_eval: bool = field(default=False, kw_only=True)
     num_generation_prompts: int = field(default=8, kw_only=True)
     generation_max_tokens: int = field(default=128, kw_only=True)
@@ -1883,9 +1957,7 @@ def _shape_guard_report(
 
 
 def _mlx_epoch_microbatches(args, batches, *, includes_epochs=False):
-    """None for streaming, no declared epoch count, or max_steps runs with no exact one-pass length (flat accumulation);
-    mirrors MLXTrainer._callback_batches_per_epoch; num_train_epochs is a float: truncating 0 < n < 1 sent it to the
-    flat path; only the prebuilt-epochs split needs a whole number."""
+    """None means flat accumulation; must mirror MLXTrainer._callback_batches_per_epoch."""
     if batches is None:
         return None
     total = len(batches)
@@ -1895,15 +1967,13 @@ def _mlx_epoch_microbatches(args, batches, *, includes_epochs=False):
     plan_cycle = getattr(batches, "cycle_length", None)
     plan_cycle = max(1, int(plan_cycle)) if plan_cycle else None
     if int(getattr(args, "max_steps", 0) or 0) > 0:
-        # HF's forced epoch-final update ignores max_steps (do_sync_step reads len(dataloader));
-        # returning None left the tail pending across on_epoch_end, folding into the next epoch.
+        # HF forces the epoch-final update under max_steps too; None would fold the tail into the next epoch.
         return plan_cycle
     epochs = float(getattr(args, "num_train_epochs", 0) or 0)
     if epochs <= 0:
         return None
     if plan_cycle is not None:
-        # Prebuilt fractional epochs break int(epochs) division: 1.5 epochs of 5 is 8 batches, and
-        # reading it as one epoch drops the micro-batch-5 boundary (4 updates; HF takes 5).
+        # Prebuilt fractional epochs break int(epochs) division and would drop an epoch boundary.
         return plan_cycle
     whole_epochs = int(epochs)
     if includes_epochs and whole_epochs > 0 and total % whole_epochs == 0:
@@ -1912,16 +1982,13 @@ def _mlx_epoch_microbatches(args, batches, *, includes_epochs=False):
 
 
 def _mlx_steps_per_epoch(epoch_microbatches, grad_accum):
-    """Optimizer steps one epoch costs when its last micro-batch forces a step."""
     return max(1, math.ceil(
         int(epoch_microbatches) / max(1, int(grad_accum))
     ))
 
 
 def _mlx_microstep_for_step(global_step, epoch_microbatches, grad_accum):
-    """Micro-batches consumed once global_step optimizer steps have run; epochs close on a forced step, so the mapping
-    is per-epoch, not flat (HF: epochs_trained * steps_in_epoch + global_step % updates_per_epoch * grad_accum);
-    equals global_step * grad_accum for a divisible epoch."""
+    """Epochs close on a forced step, so the mapping is per-epoch, not flat, as in HF."""
     epoch_microbatches = int(epoch_microbatches)
     grad_accum = max(1, int(grad_accum))
     per_epoch = _mlx_steps_per_epoch(epoch_microbatches, grad_accum)
@@ -1932,7 +1999,6 @@ def _mlx_microstep_for_step(global_step, epoch_microbatches, grad_accum):
 
 
 def _mlx_resume_microstep(global_step, epoch_microbatches, grad_accum):
-    """The first micro-batch a run resumed at ``global_step`` fetches."""
     if epoch_microbatches:
         return _mlx_microstep_for_step(global_step, epoch_microbatches, grad_accum)
     return global_step * grad_accum
@@ -1941,7 +2007,7 @@ def _mlx_resume_microstep(global_step, epoch_microbatches, grad_accum):
 def _mlx_microstep_phase(
     compile_scope, grad_accum, index, epoch_microbatches=None,
 ):
-    """Compiled-argument phase; epoch's last micro-batch forces update once epoch size known."""
+    """The epoch's last micro-batch forces an update once the epoch size is known."""
     if not epoch_microbatches:
         return phase_for_microstep(compile_scope, grad_accum, index)
     epoch_microbatches = int(epoch_microbatches)
@@ -1952,26 +2018,23 @@ def _mlx_microstep_phase(
         or position != epoch_microbatches - 1
     ):
         return phase
-    # The epoch-final micro-batch traces the updating signature even when it is not the accumulation window's last position.
     if phase == "none_no_update":
         return "single"
     if phase == "tree_no_update":
         return "tree_update"
     return phase
 class _VLMCompileDecisionError(RuntimeError):
-    """Abort, never masked by best_effort; per-architecture strict overrides set should_raise."""
+    """Abort that best_effort must never mask."""
 
 
 def _effective_compile_mode(compile_policy, compile_decision):
-    """Compile mode in force after arch/backend overrides; strictness checks must use it, since resolve_training_compile
-    can resolve strict under a best_effort policy; decisions predating policy_mode fall back to the policy mode."""
+    """Strictness checks must use this: a best_effort policy can resolve to strict per arch or backend."""
     mode = getattr(compile_decision, "policy_mode", None)
     return mode if mode else compile_policy.mode
 
 
 class _StreamWidthPolicy:
-    """Returns None while disarmed or holding; created disarmed and armed in place later so a running prefetch thread
-    sees it; prefetch finalizers test the policy's presence, not armed, since they run before arming."""
+    """Armed in place after creation, so a running prefetch thread sees it; returns None while disarmed or holding."""
 
     __slots__ = ("grid", "armed", "exact_ceiling", "observed", "gate_released")
 
@@ -1991,7 +2054,6 @@ class _StreamWidthPolicy:
 
     @property
     def holding(self):
-        """True while the exact allowance still applies."""
         return (
             self.armed
             and self.exact_ceiling is not None
@@ -2007,7 +2069,6 @@ class _StreamWidthPolicy:
 
 
 def _stream_execution_key():
-    """Default device/stream pair the next compiled call keys on."""
     try:
         device = mx.default_device()
         return (str(device), str(mx.default_stream(device)))
@@ -2035,7 +2096,6 @@ def _stream_batch_signature(batch_data, phase, execution_key):
 
 
 class _StreamSignatureRegistry:
-    """Compiled signatures one streaming run has paid for; the cap binds on these."""
 
     __slots__ = (
         "cap", "observed", "tripped", "trip_reason", "uncertified",
@@ -2062,10 +2122,8 @@ class _StreamSignatureRegistry:
 
 
 def _stream_guard_report(policy, registry, compile_scope):
-    """Final streaming-guard telemetry, built once the counts are settled."""
     grid = policy.grid
     return StreamShapeGuardReport(
-        # Keyed on the policy's release, not per-batch widths.
         action="stream_grid" if policy.gate_released else "stream_exact",
         reason="streaming",
         cap=registry.cap,
@@ -2094,9 +2152,7 @@ def _plan_single_process_vlm_shapes(
     install_plan=True,
     carries_audio=None,
 ):
-    """Runs after compile qualification, as the survey materializes each batch once; padable batches use the rounded
-    width policy capped at the surveyed max final width (post-expansion widths exceed max_seq_length); declined
-    batches keep exact raw widths; unplannable families force eager fallback."""
+    """Run after compile qualification; width caps use surveyed widths, as expansion can exceed max_seq_length."""
     configured_cap = getattr(args, "compile_max_variants", None)
     automatic = configured_cap is None
     cap = resolve_compile_max_variants(configured_cap)
@@ -2104,7 +2160,7 @@ def _plan_single_process_vlm_shapes(
     if compile_decision is not None and getattr(
         compile_decision, "should_raise", False,
     ):
-        # Checked before every applicability class (including streaming) so the mandated abort surfaces inside the coordinated block, not rank-locally.
+        # Checked before every other case so the abort surfaces inside the coordinated block, not rank-locally.
         raise _VLMCompileDecisionError(
             "Unsloth: strict mx.compile requested for VLM arch "
             f"'{getattr(compile_decision, 'arch', 'unknown')}', but compile "
@@ -2141,7 +2197,7 @@ def _plan_single_process_vlm_shapes(
             "not_applicable", "vlm_compile_unqualified", cap,
             lazy_batches=lazy,
         ), True, None
-    # Strictness follows the resolved mode: an arch or backend override can select strict under a best_effort base policy, and that run must abort, not degrade.
+    # An arch or backend override can select strict under best_effort, and that run must abort, not degrade.
     effective_mode = _effective_compile_mode(compile_policy, compile_decision)
     compile_scope = (
         DDP_LOCAL_GRAD_SCOPE
@@ -2160,10 +2216,8 @@ def _plan_single_process_vlm_shapes(
         return None, report, False, None
 
     batches.ensure_descriptors()
-    # Admit only batches the loop visits, so a dropped accumulation tail cannot force eager or abort
-    # strict; survey stays whole-schedule since planned_event_widths needs every batch
+    # Admit only batches the loop visits, so a dropped accumulation tail cannot force eager or abort strict.
     grad_accum = args.gradient_accumulation_steps
-    # Epoch-aware mapping as in runtime loop; flat-phase catalog left ragged tails unadmitted.
     epoch_microbatches = _mlx_epoch_microbatches(args, batches)
     total_microsteps = (
         _mlx_microstep_for_step(total_steps, epoch_microbatches, grad_accum)
@@ -2173,7 +2227,7 @@ def _plan_single_process_vlm_shapes(
         batches.batch_index_for_visit(microstep)
         for microstep in range(total_microsteps)
     })
-    # Scoped to `executed`: audio in a dropped tail must not route eager or abort strict.
+    # Audio in a dropped tail must not route eager or abort strict.
     if batches.carries_audio_in(executed):
         if effective_mode == "strict":
             raise RuntimeError(
@@ -2258,8 +2312,7 @@ def _plan_single_process_vlm_shapes(
                 f"({shape_plan.report.reason})."
             )
         return shape_plan, shape_plan.report, False, frontier
-    # Only widening writes the tokenizer pad id into a tail, so the built plan (not the processor)
-    # needs one; unwidened tails, built unpadded, must not demand it
+    # Only widening writes the pad id into a tail, so unwidened batches must not demand one.
     if batches.pad_token_id is None and any(
         shape_plan.endpoint_for(
             batches.batch_family(index), planned_widths[index],
@@ -2282,8 +2335,7 @@ def _plan_single_process_vlm_shapes(
 
 
 def _plan_single_process_text_shapes(batches, batch_iter, *, install_plan=True, **kwargs):
-    """Plan finite text shapes before optimizer or compiled-callable setup; a plan offering length-sorted windows keeps
-    them only when they plan no more compiled signatures than its original cut."""
+    """Length-sorted windows are kept only if they plan no more compiled signatures than the original cut."""
     if not getattr(batches, "has_window_sort_choice", False):
         return _plan_text_shapes_for_cut(
             batches, batch_iter, install_plan=install_plan, **kwargs,
@@ -2293,7 +2345,7 @@ def _plan_single_process_text_shapes(batches, batch_iter, *, install_plan=True, 
             batches, batch_iter, install_plan=False, **kwargs,
         )
     except RuntimeError:
-        # Strict compile refused the sorted cut; the original decides, as without sorting.
+        # Strict compile refused the sorted cut; the original decides.
         chosen = None
     batches.use_length_sorted_windows(False)
     original = _plan_text_shapes_for_cut(
@@ -2337,7 +2389,6 @@ def _plan_text_shapes_for_cut(
     vision_grpo = is_vlm and isinstance(batches, GRPOBatchPlan)
     strict = compile_policy.mode == "strict"
     if vision_preference:
-        # The vision SFT planner's gates; the trainer reports an unqualified arch.
         if compile_policy.mode == "eager":
             return None, _shape_guard_report(
                 "not_applicable", "compile_disabled", cap,
@@ -2350,8 +2401,7 @@ def _plan_text_shapes_for_cut(
             compile_policy, vlm_compile_decision,
         ) == "strict"
     elif vision_grpo:
-        # A qualified arch on one process, its micro-steps' vision families surveyed ahead of the rollouts; a family that
-        # drifts at runtime falls back to eager rather than aborting, so strict never raises here.
+        # A vision family that drifts at runtime falls back to eager, so strict never raises here.
         if not (
             compile_policy.mode != "eager"
             and getattr(vlm_compile_decision, "enabled", False)
@@ -2402,9 +2452,7 @@ def _plan_text_shapes_for_cut(
         args, batches, includes_epochs=includes_epochs,
     )
     if epoch_microbatches:
-        # Epoch-count runs force an update at each epoch's last micro-batch, so the stream is shorter than total_steps *
-        # accum; a fractional num_train_epochs stops part-way through the last epoch, whose micro-batches are fetched
-        # and counted via the runtime mapping; whole counts are unchanged.
+        # Each epoch's last micro-batch forces an update, so the stream is shorter than total_steps * accum.
         total_microsteps = _mlx_microstep_for_step(
             total_steps, epoch_microbatches, grad_accum,
         )
@@ -2432,7 +2480,7 @@ def _plan_text_shapes_for_cut(
             ), False, None
     event_counts = {}
     for microstep in range(total_microsteps):
-        # Same visit mapping as the runtime fetch, so the enumerated catalog equals the visited (family, width, phase) sequence even for epoch-permuted plans.
+        # Must match the runtime fetch's visit mapping, even for epoch-permuted plans.
         batch_index = batches.batch_index_for_visit(microstep)
         family = batches.batch_family(batch_index)
         phase = _mlx_microstep_phase(
@@ -2442,7 +2490,7 @@ def _plan_text_shapes_for_cut(
             epoch_microbatches,
         )
         if isinstance(batches, GRPOBatchPlan):
-            # A rollout's width is known only once sampled, so the visit is counted at every width its generation can reach.
+            # A rollout's width is known only once sampled, so count every width it can reach.
             widths, rows = batches.width_rungs(batch_index), batches.batch_size
         else:
             widths = (batches.batch_width(batch_index),)
@@ -2504,14 +2552,12 @@ def _resolve_training_steps(args, batches, batch_iter, *, includes_epochs=False)
             args, batches, includes_epochs=includes_epochs,
         )
         if epoch_microbatches:
-            # Epochs cost ceil, not floor, since each last micro-batch forces an update;
-            # num_train_epochs rounds up like set_initial_training_values, not truncated.
+            # Epochs cost ceil, not floor, since each last micro-batch forces an update.
             steps_per_epoch = _mlx_steps_per_epoch(
                 epoch_microbatches, grad_accum,
             )
             if includes_epochs:
-                # A partial last epoch costs its own windows, not a pro-rata share, so n_batches /
-                # epoch_microbatches over-counts (1.5 epochs of 3 at accum 2 is 3 updates, not 4).
+                # A partial last epoch costs its own windows; a pro-rata share would over-count.
                 whole, tail = divmod(n_batches, epoch_microbatches)
                 total_steps = whole * steps_per_epoch + math.ceil(
                     tail / grad_accum
@@ -2532,7 +2578,7 @@ def _resolve_training_steps(args, batches, batch_iter, *, includes_epochs=False)
 
 
 def _preference_metric_values(names, denominators, summed):
-    """``summed`` is every numerator then every denominator; the mean is exact."""
+    """summed is every numerator, then every denominator."""
     values = {}
     for index, name in enumerate(names):
         divisor = summed[denominators[index]]
@@ -2541,7 +2587,6 @@ def _preference_metric_values(names, denominators, summed):
 
 
 def _preference_report(loss_fn, summed):
-    """A loss function's own report of its summed stats, else one mean per metric."""
     report = getattr(loss_fn, "_unsloth_preference_report", None)
     if report is not None:
         return report(summed)
@@ -2562,8 +2607,7 @@ def _training_patches_paused():
 
 
 def _warn_resume_adapter_mismatch(model, adapter_file):
-    """Warn when the checkpoint misses LoRA modules now wrapped: resume loads with strict=False, leaving them at init
-    while the restored optimizer state describes the smaller parameter tree."""
+    """Resume loads with strict=False, so LoRA modules missing from the checkpoint silently stay at init."""
     import warnings
     if not os.path.exists(adapter_file):
         return
@@ -2573,7 +2617,7 @@ def _warn_resume_adapter_mismatch(model, adapter_file):
     except Exception:
         return                              # never block a resume to report on it
 
-    # Module-held adapters nest one level down; name.leaf and name.leaf.weight are equivalent.
+    # Module-held adapters nest one level down, as name.leaf.weight.
     def covered(name, leaf):
         return (f"{name}.{leaf}" in saved
                 or f"{name}.{leaf}.weight" in saved)
@@ -2610,8 +2654,7 @@ _PADDING_FREE_HINT_SAMPLE = 64
 
 
 def _padding_free_sample_packs(batches):
-    """Whether padding-free would pack a strided sample of at most _PADDING_FREE_HINT_SAMPLE scheduled batches; an
-    unsurveyed VLM plan answers no, so the hint never builds batches."""
+    """An unsurveyed VLM plan answers no, so the hint never builds batches."""
     if isinstance(batches, FiniteVLMBatchPlan) and batches._descriptors is None:
         return False
     total = len(batches._schedule)
@@ -2624,6 +2667,8 @@ def _padding_free_sample_packs(batches):
 
 class MLXTrainer:
     """MLX-native trainer for Apple Silicon, mirroring SFTTrainer's constructor API."""
+
+    _default_memory_limit = None  # (default limit, what macOS recommends, whether the user was told), in bytes
 
     config_class = MLXTrainingConfig
     preference_kind = None
@@ -2668,9 +2713,7 @@ class MLXTrainer:
         )
 
     def _shared_prompt_ratio(self, args):
-        """A pair plan's shared_prompt_ratio: None unless shared_prompt_forward is on and every forward that scores the
-        pairs can run their prompts once exactly. Once per trainer it warns why not when the option is on, or prints
-        that it would apply when off; with the option off, a model the gate cannot inspect gets no hint, no error."""
+        """None unless shared_prompt_forward is on and every forward scoring the pairs can run their prompts once exactly"""
         notices, on = self._shared_prompt_notices, getattr(args, "shared_prompt_forward", False)
         try:
             if not args.use_cce:
@@ -2693,7 +2736,7 @@ class MLXTrainer:
         if on:
             if problem is None:
                 return float(args.shared_prompt_min_token_ratio)
-            # Every rank warns, so an "error" filter raises on all of them; noted once delivered; the hint is keyed None.
+            # Every rank warns, so an "error" filter raises on all of them; the hint is keyed None.
             if problem not in notices:
                 kind = self.preference_kind.upper()
                 _warn_shared_prompt(f"Unsloth MLX {kind}: shared_prompt_forward is off, since {problem}.")
@@ -2708,7 +2751,6 @@ class MLXTrainer:
         return None
 
     def _preference_vision_options(self):
-        """What a preference plan needs to encode rows for a vision-language model."""
         if not self._is_vlm:
             return {}
         return dict(
@@ -2753,6 +2795,7 @@ class MLXTrainer:
     ):
         # A caller-built model skips from_pretrained, which installs zoo's gelu_approx; training traces it first.
         apply_gelu_approx_finite_grad()
+        patch_datasets_missing_video_reader()
         self.model = model
         self.tokenizer = tokenizer
         self.processor = processor
@@ -2765,10 +2808,7 @@ class MLXTrainer:
             raise TypeError(
                 f"{type(self).__name__} requires {self.config_class.__name__}."
             )
-        # EarlyStoppingCallback and friends read args.greater_is_better straight
-        # off the arguments, so it has to be a real boolean before any callback
-        # runs. Copy first, for every objective: this is a write, and `args` is
-        # the object the caller still holds.
+        # Callbacks need a real boolean greater_is_better; copy first, since the caller still holds args.
         if args is not None:
             self.args = copy.copy(self.args)
         self.args.greater_is_better = _resolve_greater_is_better(self.args)
@@ -2792,8 +2832,8 @@ class MLXTrainer:
                 "Falling back to packing=False (standard padding)."
             )
             self.args.packing = False
-        # TRL configs may carry None for "unset".
-        self.args.padding_free = bool(getattr(self.args, "padding_free", False))
+        padding_free = getattr(self.args, "padding_free", None)
+        self.args.padding_free = None if padding_free is None else bool(padding_free)
 
         if (
             not self._is_vlm
@@ -2845,31 +2885,22 @@ class MLXTrainer:
                 model_type=model_type,
                 append_eos=bool(getattr(self.args, "append_eos", True)),
             )
+            self.train_dataset._warn_plain_text_without_bos()
 
-        # Freeze non-LoRA params when LoRA is detected. Otherwise LayerNorm
-        # weights stay trainable and adaptive optimizers NaN on step 1 (their
-        # 1D second-moment init is numerically unstable).
+        # Trainable LayerNorm weights beside LoRA make adaptive optimizers NaN on step 1.
         if not self.preference_kind:
             self._ensure_lora_frozen(model)
 
-        # Training state. Per-run tracking lives in _reset_run_state (re-run at
-        # each train() so a reused trainer starts clean); callbacks and
-        # pre-created batches persist across runs and stay here.
-        # stop_requested is cleared at train() entry, not in _reset_run_state, so
-        # a cancel raised during THIS run's setup survives; set here so a trainer
-        # inspected before train() has the attribute. _run_generation stamps each
-        # request, so that clear only drops an EARLIER run's stop.
+        # stop_requested is cleared at train() entry, not in _reset_run_state, so a cancel during setup survives.
         self._run_generation = 0
         self.stop_requested = False
         self._reset_run_state()
         self._shared_prompt_notices = set()
-        self._batches = None  # Pre-created batches (skips internal batch creation)
-        self._step_callbacks = []  # Callbacks called after each logged step
-        self._eval_callbacks = []  # Callbacks called after each eval
+        self._batches = None
+        self._step_callbacks = []
+        self._eval_callbacks = []
 
-        # Hugging Face TrainerCallback support. The handler and TrainerState/
-        # TrainerControl persist across train() runs (callbacks are not reset
-        # in _reset_run_state); _init_callback_state re-seeds state at each run.
+        # The handler, state and control persist across train() runs; _init_callback_state re-seeds the state.
         self._ensure_callback_args_compat()
         self.callback_handler = _MLXCallbackHandler(
             callbacks or [],
@@ -2878,23 +2909,14 @@ class MLXTrainer:
             optimizer=None,
             lr_scheduler=None,
         )
-        # Seed the real per-rank process-zero flags BEFORE on_init_end, as HF does.
-        # Every rank constructs the trainer, so a callback gating file I/O on
-        # is_world_process_zero would otherwise run once per rank: the defaults are
-        # True everywhere and were corrected only later in _init_callback_state.
-        # Each rank sets its own flag, so there is no lockstep concern.
+        # Set per-rank flags before on_init_end, or callbacks gating file I/O on them run once per rank.
         _is_main = bool(self.is_main_process)
         self.state = _MLXTrainerState(
             is_local_process_zero=_is_main,
             is_world_process_zero=_is_main,
         )
         self.control = _MLXTrainerControl()
-        # Dispatch on_init_end under the same DDP failure consensus as _fire: now
-        # that the flags are rank-specific, a callback raising on rank 0 only would
-        # unwind that rank's __init__ while its peers proceed into train() and hang
-        # at the next collective. OR-reduce so every rank aborts with the original
-        # exception. on_init_end runs on all ranks, as in HF; single-process
-        # re-raises unchanged.
+        # A callback raising on one rank only would hang its peers at the next collective, so all ranks abort.
         _init_error = None
         try:
             self.control = self.callback_handler.call_event(
@@ -2912,36 +2934,23 @@ class MLXTrainer:
 
     @property
     def stop_requested(self):
-        """True while an early stop is pending; externally owned, so a controller such as the Studio cancel button may set it at any time, even before train()."""
+        """Externally owned: a controller may set it at any time, even before train()."""
         return self._stop_requested
 
     @stop_requested.setter
     def stop_requested(self, value):
         self._stop_requested = value
-        # Stamp the stop request with its run generation, bumped when a run finishes: a stop latched by run N stamps N,
-        # a later cancel stamps N+1; train() clears only the former, so a pre-train() cancel survives.
+        # train() clears only stops stamped by an earlier run, so a cancel made before train() survives.
         self._stop_requested_generation = getattr(self, "_run_generation", 0)
 
     def _stop_request_generation(self):
-        """Generation the pending stop request was made in (0 when unset)."""
         return getattr(self, "_stop_requested_generation", 0)
 
     def _reset_run_state(self):
-        """Per-run training/metric state. Reset from __init__ and inside
-        _train_inner (after setup) so reusing a trainer for a second run starts
-        clean; _early_stopped cleared so a run-1 early stop doesn't block run 2.
-        stop_requested is deliberately NOT reset here: train() clears it once at
-        entry (before any data prep / optimizer build), so an external cancel
-        raised DURING this run's setup survives to the loop's top-of-loop
-        _distributed_should_stop() check instead of being clobbered by this
-        post-setup reset. Callbacks and pre-created batches persist across runs
-        and aren't reset."""
+        """stop_requested is deliberately not reset here, so a cancel raised during this run's setup survives."""
         self._global_step = 0
         self._train_loss_history = []
-        # Running token-weighted totals behind the returned train_loss.
-        # _train_loss_history holds per-window means over unequal token counts, so
-        # averaging those unweighted makes the result depend on the log cadence,
-        # which any callback setting control.should_log can move.
+        # Window means cover unequal token counts, so averaging them would depend on the log cadence.
         self._train_loss_token_sum = 0.0
         self._train_loss_token_total = 0
         self._train_loss_weighting_ok = True
@@ -2951,30 +2960,18 @@ class MLXTrainer:
         self._step_times = []
         self._local_token_count_history = []
         self._global_token_count_history = []
-        # Per-run eval metrics: cleared so a reused trainer that runs without
-        # eval (eval_steps=0 or no eval dataset) does not report a prior run's
-        # eval_loss/perplexity in its result. Repopulated by _evaluate.
+        # Cleared so a reused trainer running without eval does not report a prior run's metrics.
         self._last_eval_metrics = {}
         self.last_generation_samples = []
         self._early_stopped = False
         self._best_metric = None
         self._best_step = None
         self._es_patience_counter = 0
-        # Restored from a checkpoint's saved num_input_tokens_seen by the resume
-        # block; 0 on a fresh run so a reused trainer starts the counter clean.
+        # The _resume_* fields are restored from a checkpoint by the resume block; a fresh run keeps these defaults.
         self._resume_num_input_tokens_seen = 0
-        # Same contract for the checkpoint's callback-visible epoch: None on a
-        # fresh run, so a reused trainer opens at HF's unstarted-epoch value.
         self._resume_epoch = None
-        # Same contract for the checkpoint's ExportableState callback states, so a
-        # reused trainer does not re-expose run-1's bookkeeping. HF rebuilds these
-        # from the LIVE callbacks each run, reading trainer_state.json only on resume.
         self._resume_stateful_callbacks = {}
-        # Same for the callback-visible log history: restored by the resume
-        # block, empty on a fresh run so a reused trainer carries nothing over.
         self._resume_log_history = []
-        # Same for TrainerState.best_metric: restored by the resume block, None
-        # on a fresh run so a reused trainer drops run-1's watermark.
         self._resume_callback_best_metric = None
         self._resume_callback_best_step = None
         self._distributed_world = None
@@ -2984,12 +2981,10 @@ class MLXTrainer:
         self._distributed_is_main_process = True
 
     def _resolved_best_metric_name(self):
-        """None metric_for_best_model falls back to eval_loss; bare names get an eval_ prefix."""
         name = getattr(self.args, "metric_for_best_model", None) or "eval_loss"
         return name if name.startswith("eval_") else f"eval_{name}"
 
     def _train_dataset_for_batches(self):
-        """Return the internal dataset used for MLX batch construction."""
         return getattr(self, "_mlx_train_dataset_for_batches", self.train_dataset)
 
     def _ensure_distributed(self):
@@ -3021,29 +3016,24 @@ class MLXTrainer:
 
     @property
     def distributed_world(self):
-        """Return the cached MLX distributed group, initializing it if needed."""
         return self._ensure_distributed()
 
     @property
     def distributed_rank(self):
-        """Return this process rank in the MLX distributed group."""
         self._ensure_distributed()
         return self._distributed_rank
 
     @property
     def distributed_world_size(self):
-        """Return the number of processes in the MLX distributed group."""
         self._ensure_distributed()
         return self._distributed_world_size
 
     @property
     def is_main_process(self):
-        """Return whether this process should own user-visible side effects."""
         self._ensure_distributed()
         return self._distributed_is_main_process
 
     def _distributed_result_fields(self):
-        """Fields included in training results for DDP inspection."""
         self._ensure_distributed()
         return {
             "distributed_world_size": self._distributed_world_size,
@@ -3052,7 +3042,6 @@ class MLXTrainer:
         }
 
     def _distributed_rank_vector(self, value, *, as_int=False):
-        """Collect one scalar per rank into a rank-indexed list."""
         world = self._ensure_distributed()
         if as_int:
             local_value = int(value)
@@ -3073,7 +3062,6 @@ class MLXTrainer:
         return [float(item) for item in gathered.tolist()]
 
     def _distributed_rank_history(self, values, *, as_int=False):
-        """Collect a scalar history from every rank without string/object gather."""
         world = self._ensure_distributed()
         values = list(values or [])
         lengths = self._distributed_rank_vector(len(values), as_int=True)
@@ -3121,7 +3109,7 @@ class MLXTrainer:
         compile_scope,
         compile_fallback_reason,
     ):
-        """Return DDP diagnostics after training while all ranks are still live."""
+        """Collective: every rank must call it while all ranks are still live."""
         self._ensure_distributed()
         hostname = socket.gethostname()
         host_digest = int.from_bytes(
@@ -3194,21 +3182,18 @@ class MLXTrainer:
         }
 
     def _distributed_all_sum(self, value, stream=None):
-        """All-sum a scalar/array on the trainer's distributed group."""
         world = self._ensure_distributed()
         if world is None or self._distributed_world_size <= 1:
             return value
         return mx.distributed.all_sum(value, group=world, stream=stream)
 
     def _distributed_all_max(self, value, stream=None):
-        """All-max a scalar/array on the trainer's distributed group."""
         world = self._ensure_distributed()
         if world is None or self._distributed_world_size <= 1:
             return value
         return mx.distributed.all_max(value, group=world, stream=stream)
 
     def _distributed_any_flag(self, flag):
-        """Return whether any rank reported ``flag``."""
         return self._distributed_status_mask(int(bool(flag))) > 0
 
     def _coordinate_text_shape_guard(
@@ -3224,9 +3209,7 @@ class MLXTrainer:
         keep_exact_local=False,
         compile_mode=None,
     ):
-        """compile_mode is the resolved mode, so override-selected strict runs abort rather than degrade to eager;
-        keep_exact_local keeps an exact automatic plan out of the shared-cap re-materialization, which would force
-        compressed peers to decompress; those ranks still run every collective in order."""
+        """keep_exact_local skips shared-cap re-materialization; that rank still runs every collective in order."""
         strict_mode = (compile_mode or compile_policy.mode) == "strict"
         if self.distributed_world_size <= 1:
             if local_error is not None:
@@ -3322,21 +3305,18 @@ class MLXTrainer:
         ), False
 
     def _distributed_status_mask(self, mask):
-        """All-sum a small integer status code across ranks."""
         local = mx.array(int(mask), dtype=mx.int32)
         total = self._distributed_all_sum(local, stream=mx.cpu)
         mx.eval(total)
         return int(total.item())
 
     def _distributed_max_int(self, value):
-        """All-max a bounded integer preflight value across ranks."""
         local = mx.array(int(value), dtype=mx.int32)
         maximum = self._distributed_all_max(local, stream=mx.cpu)
         mx.eval(maximum)
         return int(maximum.item())
 
     def _raise_distributed_failure_from_any(self, failed_any, context, exc=None):
-        """Abort this rank after a rank-wide failure consensus."""
         if not failed_any:
             return
         if exc is not None and not isinstance(exc, Exception):
@@ -3354,7 +3334,6 @@ class MLXTrainer:
         )
 
     def _raise_distributed_failure(self, failed, context, exc=None):
-        """Abort all ranks if any rank failed before the next collective section."""
         self._raise_distributed_failure_from_any(
             self._distributed_any_flag(failed),
             context,
@@ -3363,9 +3342,7 @@ class MLXTrainer:
 
     def _admit_stream_batch(self, registry, batch_data, compile_scope,
                             grad_accum, microstep, world_size):
-        """Returns True to go eager for the run, or "eager_batch" for this batch only; one all-max per fetch (2 failed >
-        1 trip > 0), even for batch_data=None, keeps ranks switching together, since a lone eager rank cannot replay
-        the step's RNG."""
+        """Returns True to go eager for the run, "eager_batch" for this batch; every rank must call it per fetch."""
         key = None
         uncertifiable = False
         error = None
@@ -3416,7 +3393,6 @@ class MLXTrainer:
         )
 
     def _distributed_should_stop(self):
-        """Synchronize stop requests so all ranks leave loops together."""
         should_stop = self._distributed_any_flag(self.stop_requested)
         if should_stop:
             self.stop_requested = True
@@ -3439,7 +3415,6 @@ class MLXTrainer:
         self.control.should_save = ((total // (base * base)) % base) > 0
 
     def _distributed_eval_status(self, failed=False):
-        """Synchronize eval stop/failure state with one rank-wide collective."""
         status_base = self.distributed_world_size + 1
         status = self._distributed_status_mask(
             int(bool(self.stop_requested)) + status_base * int(bool(failed))
@@ -3451,7 +3426,6 @@ class MLXTrainer:
         return should_stop, failed_any
 
     def _validate_distributed_resume_checkpoint(self, resume_path):
-        """Ensure DDP ranks agree on a complete resume checkpoint."""
         world = self._ensure_distributed()
         if world is None or self._distributed_world_size <= 1:
             return resume_path
@@ -3503,50 +3477,42 @@ class MLXTrainer:
         return str(path)
 
     def add_step_callback(self, fn):
-        """Callback fn(step, total_steps, loss, lr, tokens_sec, peak_gb, elapsed, num_tokens, grad_norm=None) runs after
-        each logged step; grad_norm is fp32 pre-clip, a float when global-norm clipping is active or
-        report_grad_norm=True, else None."""
+        """fn(step, total_steps, loss, lr, tokens_sec, peak_gb, elapsed, num_tokens, grad_norm=None) per logged step"""
         self._step_callbacks.append(fn)
 
     def add_eval_callback(self, fn):
-        """Callback fn(step, eval_loss, perplexity) runs after each evaluation; perplexity is None for a preference
-        objective, which reports no token-level likelihood to exponentiate."""
+        """Calls fn(step, eval_loss, perplexity) after each evaluation; perplexity is None for preference objectives."""
         self._eval_callbacks.append(fn)
 
     def add_callback(self, callback):
-        """Add a Hugging Face TrainerCallback class or instance."""
         self.callback_handler.add_callback(callback)
         self._ensure_callback_args_compat()
 
     def remove_callback(self, callback):
-        """Remove a Hugging Face TrainerCallback class or instance."""
         self.callback_handler.remove_callback(callback)
 
     def pop_callback(self, callback):
-        """Remove and return a Hugging Face TrainerCallback class or instance."""
         return self.callback_handler.pop_callback(callback)
 
     def _suppress_torch_only_final_artifacts(self):
-        """Wandb and DVCLive on_train_end build a Torch Trainer that raises AttributeError here (full_determinism on
-        5.x, batch_eval_metrics on 4.57.x), skipping DVCLive's live.end(); adapters are already saved and
-        per-checkpoint artifacts are untouched; returns (callback, previous_mode) pairs."""
+        """Wandb and DVCLive on_train_end build a Torch Trainer, which raises AttributeError here."""
         suppressed = []
         for callback in getattr(self.callback_handler, "callbacks", ()):
-            # Match the MRO, not just the concrete class: subclassing an integration callback to customise logging still inherits the same on_train_end.
+            # Match the MRO: subclasses of an integration callback inherit its on_train_end.
             names = {base.__name__ for base in type(callback).__mro__}
             mode = getattr(callback, "_log_model", None)
             if "WandbCallback" in names:
                 if mode is None or not getattr(mode, "is_enabled", False):
                     continue
                 try:
-                    # WandbLogModel is a str Enum, so the false member is reachable from the instance without importing transformers.
+                    # WandbLogModel is a str Enum, so its false member is reachable without importing transformers.
                     disabled = type(mode)("false")
                 except Exception:
                     continue
                 if getattr(disabled, "is_enabled", True):
                     continue
             elif "DVCLiveCallback" in names:
-                # Mirror upstream's identity test, so the 'all' value keeps logging its per-checkpoint artifact (on_save, no Trainer) untouched.
+                # Identity test as upstream: 'all' must keep logging per-checkpoint artifacts.
                 if mode is not True:
                     continue
                 disabled = False
@@ -3557,13 +3523,11 @@ class MLXTrainer:
         return suppressed
 
     def _restore_final_artifact_modes(self, suppressed):
-        """Undo _suppress_torch_only_final_artifacts on the user's callbacks."""
         for callback, mode in suppressed:
             callback._log_model = mode
 
     def _suppress_torch_only_wandb_watch(self):
-        """WANDB_WATCH gradients/parameters/all makes wandb.watch raise TypeError on mlx Modules;
-        env var avoids a monkeypatch; returns prior value for _restore_wandb_watch or None."""
+        """Sets WANDB_WATCH=false, as wandb.watch raises TypeError on mlx Modules; returns the old value to restore."""
         previous = os.environ.get("WANDB_WATCH", "false")
         if previous not in ("all", "parameters", "gradients"):
             return None
@@ -3576,12 +3540,10 @@ class MLXTrainer:
         return previous
 
     def _restore_wandb_watch(self, previous):
-        """Undo _suppress_torch_only_wandb_watch."""
         if previous is not None:
             os.environ["WANDB_WATCH"] = previous
 
     def _ensure_callback_args_compat(self):
-        """Populate TrainingArguments-style fields read by common callbacks."""
         args = self.args
         self._sync_synthesized_arg(
             "logging_strategy",
@@ -3615,8 +3577,7 @@ class MLXTrainer:
             args.run_name = args.output_dir
 
     def _sync_synthesized_arg(self, name, value):
-        """Refresh a synthesized callback-compat arg each run: a stale eval_strategy="no" makes HF's
-        EarlyStoppingCallback assert in on_train_begin; real fields and user overrides are never clobbered."""
+        """A stale eval_strategy="no" makes HF's EarlyStoppingCallback assert in on_train_begin."""
         args = self.args
         synthesized = getattr(self, "_synthesized_callback_args", None)
         if synthesized is None:
@@ -3633,7 +3594,6 @@ class MLXTrainer:
         synthesized[name] = value
 
     def _default_callback_eval_strategy(self):
-        """Return the MLX-derived eval strategy for callback compatibility."""
         return (
             "steps"
             if self.eval_dataset is not None and getattr(self.args, "eval_steps", 0)
@@ -3641,8 +3601,7 @@ class MLXTrainer:
         )
 
     def _static_cadence_enabled(self, name):
-        """Mirrors HF's DefaultFlowCallback, which raises a step action only under STEPS: "no" and "epoch" must not add
-        one; str-Enum values normalize; a missing field keeps the legacy interval-only cadence."""
+        """Mirrors HF's DefaultFlowCallback; a missing field keeps the legacy interval-only cadence."""
         strategy = getattr(self.args, name, None)
         if strategy is None:
             return True
@@ -3650,20 +3609,16 @@ class MLXTrainer:
         return str(strategy).lower() == "steps"
 
     def _static_eval_cadence_enabled(self):
-        """Whether the loop's own eval_steps cadence applies."""
         return self._static_cadence_enabled("eval_strategy")
 
     def _static_log_cadence_enabled(self):
-        """Whether the loop's own logging_steps cadence applies."""
         return self._static_cadence_enabled("logging_strategy")
 
     def _static_save_cadence_enabled(self):
-        """Whether the loop's own save_steps cadence applies."""
         return self._static_cadence_enabled("save_strategy")
 
     def _best_save_strategy_enabled(self):
-        """SaveStrategy.BEST (transformers >= 4.47) is never raised by DefaultFlowCallback; HF's Trainer core decides it
-        right after the evaluation that produced the metric; a missing field is not best."""
+        """DefaultFlowCallback never raises SaveStrategy.BEST; HF's Trainer core decides it after evaluation."""
         strategy = getattr(self.args, "save_strategy", None)
         if strategy is None:
             return False
@@ -3671,9 +3626,7 @@ class MLXTrainer:
         return str(strategy).lower() == "best"
 
     def _epoch_cadence_enabled(self, name):
-        """Mirror of _static_cadence_enabled for DefaultFlowCallback.on_epoch_end, which raises under
-        IntervalStrategy/SaveStrategy.EPOCH; a missing field gains no epoch action and keeps the legacy interval
-        cadence."""
+        """Mirrors DefaultFlowCallback.on_epoch_end; a missing field adds no epoch action."""
         strategy = getattr(self.args, name, None)
         if strategy is None:
             return False
@@ -3681,9 +3634,7 @@ class MLXTrainer:
         return str(strategy).lower() == "epoch"
 
     def _request_epoch_cadence_actions(self):
-        """Raises the flags DefaultFlowCallback.on_epoch_end sets, just before it fires; deduped against an installed
-        flow (one on_save and one eval_loss per boundary); repeats per on_epoch_end when an epoch is shorter than one
-        accumulation window; DDP-safe as flags are OR-synced after."""
+        """Raises the flags DefaultFlowCallback.on_epoch_end sets; must run just before it fires."""
         if self._epoch_cadence_enabled("logging_strategy"):
             self.control.should_log = True
         if self._epoch_cadence_enabled("eval_strategy"):
@@ -3695,24 +3646,22 @@ class MLXTrainer:
             self.control.should_save = True
 
     def _request_step_cadence_actions(self):
-        """Raises DefaultFlowCallback.on_step_end's non-interval flags before it fires; save/eval
-        forced at state.max_steps, not the live budget; deduped vs an installed flow."""
+        """Raises DefaultFlowCallback.on_step_end's non-interval flags; must run before it fires."""
         args = self.args
         current_step = int(getattr(self.state, "global_step", 0) or 0)
-        # Deliberately not gated on logging_strategy: HF raises the first-step log before testing the strategy, so 'no' and 'epoch' log step 1 too.
+        # Not gated on logging_strategy: HF logs the first step under 'no' and 'epoch' too.
         if current_step == 1 and getattr(args, "logging_first_step", False):
             self.control.should_log = True
         max_steps = int(getattr(self.state, "max_steps", 0) or 0)
         if max_steps <= 0 or current_step < max_steps:
             return
-        # HF forces the final save from the strategy alone with no save_steps guard, so an interval that does not divide the budget still saves at the end.
+        # HF forces the final save from the strategy alone, even when save_steps does not divide the budget.
         if self._static_save_cadence_enabled():
             self.control.should_save = True
         eval_steps = int(getattr(self.state, "eval_steps", 0) or 0)
         if (
             _default_flow_evaluates_final_step()
-            # HF skips the forced eval when the interval already evaluated here; its modulo has no zero guard, so a 0
-            # interval keeps meaning never rather than raising.
+            # HF skips the forced eval when the interval already evaluated here; interval 0 means never.
             and eval_steps > 0
             and current_step % eval_steps != 0
             and self._static_eval_cadence_enabled()
@@ -3721,14 +3670,7 @@ class MLXTrainer:
             self.control.should_evaluate = True
 
     def _eval_delay_satisfied(self, current_step):
-        """Whether HF's eval_delay allows the step cadence to evaluate yet.
-
-        DefaultFlowCallback gates its step-strategy evaluation on
-        `args.eval_delay <= state.global_step`, so the static cadence honors
-        the same bound. _ensure_callback_args_compat defaults the field to 0,
-        and an unparseable value falls back to "no delay" so a bad override
-        cannot disable evaluation outright.
-        """
+        """An unparseable eval_delay means no delay, so a bad override cannot disable evaluation."""
         try:
             delay = float(getattr(self.args, "eval_delay", 0) or 0)
         except (TypeError, ValueError):
@@ -3736,25 +3678,11 @@ class MLXTrainer:
         return delay <= float(current_step)
 
     def _callback_num_train_epochs(self, total_steps, batches):
-        """Return the epoch total HF's TrainerState reports for this run.
-
-        Epoch-count runs use num_train_epochs directly. A max_steps run
-        derives the total from the dataloader length as HF does: reporting 0
-        while the loop dispatches epoch events contradicts state.epoch and
-        divides by zero downstream.
-
-        The count is CEILED, like HF's `num_train_epochs =
-        math.ceil(args.num_train_epochs)` (transformers
-        set_initial_training_values) and like the step budget, which already
-        ceils. Truncating it reported 1 for num_train_epochs=1.5 while
-        state.epoch still climbed to 1.5, so a callback normalizing progress by
-        this total read 150 percent.
-        """
+        """Ceiled like HF's num_train_epochs; truncating would let state.epoch exceed the total."""
         epochs = max(0, math.ceil(float(
             getattr(self.args, "num_train_epochs", 0) or 0
         )))
-        # HF derives the total from max_steps whenever it is set, ignoring
-        # num_train_epochs, which a real TrainingArguments leaves positive.
+        # HF derives the total from max_steps whenever it is set, ignoring num_train_epochs.
         if epochs > 0 and int(getattr(self.args, "max_steps", 0) or 0) <= 0:
             return epochs
         total_steps = int(total_steps or 0)
@@ -3769,9 +3697,8 @@ class MLXTrainer:
         return max(1, math.ceil(total_steps / updates_per_epoch))
 
     def _init_callback_state(self, total_steps, resume_step, batches=None):
-        """Initialize TrainerState for HF callback lifecycle events."""
         args = self.args
-        # Expand HF's fractional (ratio-of-total-steps) intervals to absolute counts before storing, as TrainerState.compute_steps does.
+        # Expand fractional (ratio-of-total-steps) intervals to absolute counts, as TrainerState.compute_steps does.
         eval_steps = _resolve_interval_steps(
             getattr(args, "eval_steps", 0), total_steps,
         )
@@ -3779,7 +3706,7 @@ class MLXTrainer:
         is_main_process = self.is_main_process
         self.state = _MLXTrainerState(
             global_step=int(resume_step),
-            # Epoch as in trainer_state.json; 0.0 on fresh runs (None breaks int(state.epoch)).
+            # None breaks int(state.epoch), so fresh runs use 0.0.
             epoch=getattr(self, "_resume_epoch", None) or 0.0,
             max_steps=int(total_steps),
             logging_steps=_resolve_interval_steps(
@@ -3794,13 +3721,11 @@ class MLXTrainer:
             num_input_tokens_seen=int(
                 getattr(self, "_resume_num_input_tokens_seen", 0) or 0
             ),
-            # Continue the checkpoint's log history on resume (HF restores the whole TrainerState from trainer_state.json); empty on a fresh run.
             log_history=list(getattr(self, "_resume_log_history", None) or []),
             is_local_process_zero=is_main_process,
             is_world_process_zero=is_main_process,
         )
-        # Seed callback best_metric from its restored value, else from the native best, or
-        # EarlyStoppingCallback sees a new best.
+        # Without the restored or native best, EarlyStoppingCallback would see a new best on resume.
         _cb_best_metric = getattr(self, "_resume_callback_best_metric", None)
         _cb_best_step = getattr(self, "_resume_callback_best_step", None)
         self.state.best_metric = (
@@ -3814,12 +3739,10 @@ class MLXTrainer:
         self.control = _MLXTrainerControl()
 
     def _sync_callback_stop(self):
-        """Mirror TrainerControl stop requests into MLXTrainer's loop flag."""
         if getattr(self.control, "should_training_stop", False):
             self.stop_requested = True
 
     def _call_callback_log(self, logs):
-        """Record and dispatch a Hugging Face on_log callback event."""
         if self.state.epoch is not None:
             logs["epoch"] = self.state.epoch
         output = dict(logs)
@@ -3832,7 +3755,6 @@ class MLXTrainer:
         )
 
     def _call_callback_evaluate(self, metrics):
-        """Dispatch a Hugging Face on_evaluate callback event."""
         self._call_callback_log(dict(metrics))
         self.control.should_evaluate = False
         self.control = self.callback_handler.call_event(
@@ -3841,7 +3763,6 @@ class MLXTrainer:
         )
 
     def _call_callback_save(self):
-        """Dispatch a Hugging Face on_save callback event."""
         self.control.should_save = False
         self.control = self.callback_handler.call_event(
             "on_save",
@@ -3849,13 +3770,11 @@ class MLXTrainer:
         )
 
     def _callback_batches_per_epoch(self, batches):
-        """Return the finite micro-batch count for one callback epoch."""
         if batches is None:
             return None
         total = len(batches)
         if total <= 0:
             return None
-        # Epoch-count runs share this length with the step budget and the forced epoch-final update, so both read it from one place.
         epoch_microbatches = _mlx_epoch_microbatches(
             self.args,
             batches,
@@ -3874,7 +3793,7 @@ class MLXTrainer:
         # approximate the per-epoch count from dataset size and global batch (as HF len(dataloader)); callback-visible
         # only; floored at 1, not clamped above.
         if int(getattr(self.args, "max_steps", 0) or 0) > 0:
-            # Use plan's one-pass count; dataset estimate misses rows batching drops/expands.
+            # The dataset size estimate misses rows that batching drops or expands.
             plan_cycle = getattr(batches, "cycle_length", None)
             if plan_cycle:
                 return max(1, int(plan_cycle))
@@ -3893,7 +3812,6 @@ class MLXTrainer:
         return total
 
     def _metric_for_best_model_name(self, metrics=None, require=False):
-        """Return the HF-normalized metric_for_best_model key."""
         metric_name = getattr(self.args, "metric_for_best_model", None)
         if not metric_name:
             return None
@@ -3910,8 +3828,7 @@ class MLXTrainer:
         return metric_name
 
     def _export_callback_states(self):
-        """Fills state.stateful_callbacks from callbacks with a working state() method, as HF does;
-        TrainerControl is skipped, since a restored should_training_stop would end a resume"""
+        """TrainerControl is skipped, since a restored should_training_stop would end a resumed run."""
         exported = {}
         for cb in self.callback_handler.callbacks:
             state_fn = getattr(cb, "state", None)
@@ -3925,7 +3842,7 @@ class MLXTrainer:
                 continue
             name = type(cb).__name__
             if name in exported:
-                # HF stores duplicate callbacks of one class as a list, positionally matched back to the callbacks on restore.
+                # HF stores duplicate callbacks of one class as a list, matched back by position on restore.
                 if not isinstance(exported[name], list):
                     exported[name] = [exported[name]]
                 exported[name].append(cb_state)
@@ -3940,8 +3857,7 @@ class MLXTrainer:
             self.state.stateful_callbacks = dict(stateful_callbacks)
 
     def _update_callback_best_metric(self, metrics):
-        """Updates TrainerState.best_metric after eval callbacks inspect the prior state; returns whether this eval is a
-        new best, as in HF _determine_best_metric; no metric or NaN means not a new best."""
+        """Returns whether this eval is a new best; call after eval callbacks have inspected the prior state."""
         metric_name = self._metric_for_best_model_name(metrics, require=False)
         if metric_name is None:
             return False
@@ -3960,7 +3876,6 @@ class MLXTrainer:
 
     @staticmethod
     def _apply_compile_recommendations(args, decision):
-        """Apply safe compile setting recommendations to the active args object."""
 
         applied = []
         if decision is None:
@@ -3980,7 +3895,7 @@ class MLXTrainer:
         try:
             first = next(batch_iter)
         except StopIteration:
-            # Exhausted, but still the run's to close: the source may hold a file or worker open past its last batch.
+            # The run must still close an exhausted source, which may hold a file or worker open.
             return False, _PeekedBatchStream(batch_iter)
         payload = first[0] if isinstance(first, tuple) else first
         return (
@@ -3998,17 +3913,16 @@ class MLXTrainer:
 
     @staticmethod
     def _ensure_lora_frozen(model):
-        """Freeze stray trainable norm params under LoRA: adaptive optimizers NaN on 1D norm weights at init (second
-        moment starts at 0); only norms are frozen, other non-LoRA params are left alone."""
+        """Adaptive optimizers can NaN on 1D norm weights at init, so stray trainable norms are frozen under LoRA."""
         trainable = dict(tree_flatten(model.trainable_parameters()))
         if not trainable:
-            return  # nothing trainable; stub models may lack model.parameters().
+            return  # Stub models may lack model.parameters().
         adapter_tensors = collect_mlx_lora_adapter_tensors(model)
         has_lora = any(name in trainable for name in adapter_tensors)
         if not has_lora:
-            return  # Not a LoRA model — don't touch
+            return
 
-        # Only freeze accidentally-unfrozen norms; leave components the user explicitly unfroze (train_projector, train_vision) alone.
+        # Components the user explicitly unfroze (train_projector, train_vision) must stay trainable.
         _NORM_FRAGMENTS = (".norm.", "norm.weight", "norm.bias",
                            ".ln_", "ln_f.weight", "ln_f.bias")
         _INTENTIONAL_COMPONENTS = (
@@ -4016,14 +3930,18 @@ class MLXTrainer:
             "vision_tower", "vision_model", "vision_encoder",
         )
         adapter_keys = set(adapter_tensors)
+        # A reloaded PEFT adapter's modules_to_save norms are trainable on purpose.
+        full_state = getattr(model, "_unsloth_full_state_modules", None) or {}
+        saved = tuple(f"{path}." for path, origin in full_state.items() if origin == "modules_to_save")
         suspect = [
             k for k in trainable
             if k not in adapter_keys
+            and not k.startswith(saved)
             and any(frag in k for frag in _NORM_FRAGMENTS)
             and not any(comp in k for comp in _INTENTIONAL_COMPONENTS)
         ]
         if not suspect:
-            return  # No accidental norms — nothing to fix
+            return
 
         for key in suspect:
             parts = key.split(".")
@@ -4074,7 +3992,6 @@ class MLXTrainer:
         return min(max(0, int(total_steps)), max(0, resolved))
 
     def _build_schedule(self, total_steps):
-        """Build LR schedule from config. Returns a callable or float."""
         lr = self.args.learning_rate
         warmup = self._resolve_warmup_steps(total_steps)
         requested_type = self.args.lr_scheduler_type
@@ -4085,7 +4002,7 @@ class MLXTrainer:
         _validate_mlx_scheduler_kwargs(sched_type, sched_kwargs)
 
         def knob(hf_name, attr_name, default):
-            """`lr_scheduler_kwargs` wins, then the MLX attribute, then HF's default."""
+            """lr_scheduler_kwargs wins, then the MLX attribute, then HF's default."""
             value = sched_kwargs.get(hf_name)
             if value is None and attr_name is not None:
                 value = getattr(self.args, attr_name, None)
@@ -4143,7 +4060,7 @@ class MLXTrainer:
                 else min_lr_rate_kwarg
             )
 
-        # WSD in HF's step space (get_wsd_schedule): never clamp the windows to max_steps.
+        # As in HF get_wsd_schedule, never clamp the windows to max_steps.
         wsd_stable_steps = wsd_decay_steps = 0.0
         if sched_type == "warmup_stable_decay":
             num_decay_steps = sched_kwargs.get("num_decay_steps")
@@ -4257,7 +4174,7 @@ class MLXTrainer:
                 )
                 opt_name = "adamw"
 
-        # Taken after the Adafactor->AdamW fallback so it carries betas/eps; non-Adam optimizers ignore them like HF, except Lion (trainer_optimizer.py).
+        # Must follow the Adafactor to AdamW fallback so that AdamW gets betas/eps.
         adam_kwargs = {}
         adam_beta1 = getattr(self.args, "adam_beta1", None)
         adam_beta2 = getattr(self.args, "adam_beta2", None)
@@ -4280,7 +4197,7 @@ class MLXTrainer:
                 weight_decay=0.0,
             )
         elif opt_name == "adamw":
-            # Match HF/PyTorch AdamW semantics; MLX defaults bias_correction to False, which makes early warmup updates much larger.
+            # MLX defaults bias_correction to False, which makes early warmup updates much larger than HF's.
             self._manual_weight_decay = float(wd or 0.0)
             optimizer = optim.AdamW(
                 learning_rate=initial_lr,
@@ -4297,7 +4214,6 @@ class MLXTrainer:
                 **adam_kwargs,
             )
         elif opt_name in ("adamw_8bit", "adam_8bit"):
-            # Announce once per process, main process only: _build_optimizer runs per run and per rank, and this is the default optim in every example.
             from .optimizers_quantized import (
                 QuantizedMomentAdam,
                 QuantizedMomentAdamW,
@@ -4353,7 +4269,7 @@ class MLXTrainer:
         elif opt_name == "adagrad":
             extra = _hf_optim_args(self.args, ("eps",), {"lr_decay": 0.0})
             self._coupled_weight_decay = float(wd or 0.0)
-            # HF Trainer passes no eps, so torch's 1e-10 (not MLX's 1e-8); step stays <= lr.
+            # HF Trainer passes no eps, so use torch's 1e-10, not MLX's 1e-8.
             optimizer = optim.Adagrad(
                 learning_rate=initial_lr, eps=extra.get("eps", 1e-10)
             )
@@ -4365,7 +4281,6 @@ class MLXTrainer:
 
     @staticmethod
     def _should_apply_weight_decay(name, parameter=None):
-        """HF-style AdamW decay filter: decay weights, skip bias and norms."""
         parts = [part.lower() for part in str(name).split(".") if part]
         leaf = parts[-1] if parts else str(name).lower()
         if leaf == "bias":
@@ -4392,8 +4307,7 @@ class MLXTrainer:
         )
 
     def _apply_manual_weight_decay(self, model, optimizer, grad):
-        """Decoupled decay on trainable non-bias/non-norm leaves; AdamW, Adafactor, Muon and Lion are built with
-        weight_decay=0.0 so this owns the decay, as HF's param_groups do; SGD and Adam use coupled decay."""
+        """Decoupled decay as in HF's param_groups; the optimizers using it are built with weight_decay=0.0."""
         wd = float(getattr(self, "_manual_weight_decay", 0.0) or 0.0)
         if wd <= 0:
             return
@@ -4413,6 +4327,9 @@ class MLXTrainer:
             else:
                 lr = mx.array(lr_value, dtype=mx.float32)
             scale = mx.array(1.0, dtype=mx.float32) - lr * mx.array(wd, dtype=mx.float32)
+            gate = getattr(optimizer, "_unsloth_update_gate", None)
+            if gate is not None:
+                scale = mx.where(gate, scale, mx.array(1.0, dtype=mx.float32))
             decayed.append((name, (parameter.astype(mx.float32) * scale).astype(parameter.dtype)))
         if decayed:
             model.update(tree_unflatten(decayed))
@@ -4445,8 +4362,7 @@ class MLXTrainer:
 
     @staticmethod
     def _adafactor_unsupported_parameters(model):
-        """Trainable params MLX Adafactor cannot update safely: it treats ndim >= 2 as factored, correct only for 2-D,
-        so rank-3/4 tensors (patch embeddings, convs, some projectors) fail or broadcast wrong."""
+        """MLX Adafactor treats ndim >= 2 as factored, which is correct only for 2-D."""
         unsupported = []
         try:
             trainable = tree_flatten(model.trainable_parameters())
@@ -4460,8 +4376,7 @@ class MLXTrainer:
         return unsupported
 
     def _fire_prediction_step(self):
-        """Fires HF on_prediction_step per eval batch for ProgressCallback; no-op without a handler
-        or for __len__-less views, so evaluation never depends on the callback bridge."""
+        """No-op without a callback handler, so evaluation never depends on the callback bridge."""
         handler = getattr(self, "callback_handler", None)
         if handler is None:
             return
@@ -4487,21 +4402,16 @@ class MLXTrainer:
             try:
                 callback.prediction_bar = None
             except AttributeError:
-                pass  # read-only attribute; the close above already ended it
+                pass
 
     def _evaluate_batch_totals(self, eval_batches, loss_fn, is_vlm=False):
-        """Accumulate weighted loss totals for one flat eval batch stream.
-
-        Returns ``(all_losses, ntokens, stats)``; ``stats`` is None unless the
-        loss function also reports per-batch metric sums.
-        """
+        """Returns (all_losses, ntokens, stats); stats is None unless the loss reports per-batch metric sums."""
         compaction = getattr(loss_fn, "_unsloth_cce_compaction", False)
         compact_batches = (
             compaction and not is_vlm
             and isinstance(eval_batches, _FINITE_BATCH_PLAN_TYPES)
         )
-        # Evaluation runs eager, so compacted VLM shapes cost no compiled
-        # variants and the eager batch lists qualify as well as plans.
+        # Evaluation runs eager, so compacted VLM shapes cost no compiled variants.
         compact_vlm = compaction and is_vlm
         small_capacity_limit = getattr(loss_fn, "_unsloth_cce_small_capacity_limit", 0)
         if compact_batches:
@@ -4523,10 +4433,7 @@ class MLXTrainer:
             stats = mx.zeros((1,))
         else:
             stats = None
-        # A stop requested before evaluation must abort before the first pull:
-        # an unsized source's next row can block, so cancellation could
-        # otherwise never take effect. Rank-synchronized so peers return
-        # together instead of diverging at the in-loop status collective.
+        # A stop must abort before the first pull: an unsized source's next row can block.
         should_stop, _ = self._distributed_eval_status()
         if should_stop:
             return all_losses, ntokens, stats
@@ -4541,8 +4448,7 @@ class MLXTrainer:
             except StopIteration:
                 break
             except BaseException as exc:
-                # Interrupts included: every rank must reach the eval status
-                # collective below or the survivors hang in it.
+                # Interrupts included: every rank must reach the eval status collective below or the survivors hang.
                 failed = True
                 error = exc
 
@@ -4559,9 +4465,7 @@ class MLXTrainer:
                     else:
                         scored = loss_fn(self.model, *batch_data, **score_kwargs)
                     loss, ntoks = scored[0], scored[1]
-                    # Zero-token eval batches (distributed_pad_mode="empty" padding
-                    # rows) make loss NaN; mask them so NaN * 0 does not poison the
-                    # distributed all-sum. mx.where never selects the NaN branch.
+                    # Zero-token eval batches make loss NaN; mask them so they do not poison the distributed all-sum.
                     all_losses += mx.where(ntoks > 0, loss * ntoks, 0.0)
                     ntokens += ntoks
                     if stats is None:
@@ -4569,12 +4473,7 @@ class MLXTrainer:
                     else:
                         stats = stats + scored[2]
                         mx.eval(all_losses, ntokens, stats)
-                    # HF dispatches on_prediction_step after each evaluation
-                    # batch is folded into the running totals. Raised inside
-                    # this try on purpose: a callback that fails on one rank
-                    # then joins the same _distributed_eval_status consensus as
-                    # a failed batch, so the peers abort together instead of
-                    # hanging at the next collective.
+                    # Inside this try so a callback failing on one rank aborts all ranks through the status collective.
                     self._fire_prediction_step()
                 except BaseException as exc:
                     failed = True
@@ -4600,7 +4499,6 @@ class MLXTrainer:
         completion_only_loss,
         assistant_only_loss,
     ):
-        """Build eager or one-pass lazy text evaluation batches."""
         args = self.args
         config = getattr(self.model, "_config", {})
         model_type = config.get("model_type") if isinstance(config, dict) else None
@@ -4664,17 +4562,14 @@ class MLXTrainer:
         )
 
     def _evaluate(self, eval_batches, loss_fn, is_vlm=False):
-        """Returns (avg_loss, perplexity), perplexity None for a preference objective; each batch is weighted by the
-        second value its loss_fn returns (supervised tokens, or scored pairs for preference)."""
+        """Returns (avg_loss, perplexity); perplexity is None for a preference objective."""
         self.model.eval()
         # Restored on every path: a raise here would leave the model in eval mode for the rest of training, silently disabling dropout and NEFTune noise.
         try:
             metrics = {}
-            # Set by the preference scorer, which has no perplexity to report.
             metric_names = getattr(loss_fn, "_unsloth_preference_metrics", None)
 
             def _record(prefix, losses, weights, stats, batches=None):
-                """Write one scope's metrics and return its mean loss."""
                 pop_metrics = getattr(batches, "pop_metrics", None)
                 if pop_metrics is not None:
                     metrics.update(
@@ -4756,22 +4651,14 @@ class MLXTrainer:
 
     @staticmethod
     def _bytes_to_gb(value):
-        """Convert a byte count to decimal GB for user-facing memory logs."""
         try:
             return float(value) / 1e9
         except Exception:
             return None
 
     def _configure_memory_limits(self):
-        """Apply conservative Metal memory caps so failed runs exit cleanly.
-
-        Defaults to ~85% of Apple's recommended working-set size to avoid
-        paging/kernel-panic on large multimodal runs. Disable shortcuts:
-          - args.disable_memory_limits=True  ─► skip every cap (memory, cache, wired)
-          - args.memory_limit_gb <= 0        ─► skip memory_limit AND wired_limit
-          - args.wired_limit_gb  <= 0        ─► skip wired_limit only
-          - args.cache_limit_gb  <= 0        ─► skip cache_limit only
-        """
+        """A limit <= 0 in args skips that cap; memory_limit_gb <= 0 also skips the wired limit."""
+        self._cache_floor = self._default_memory_limit = None
         if not mx.metal.is_available():
             return {}
 
@@ -4790,12 +4677,12 @@ class MLXTrainer:
         # Prior values are restored after training; the cap is process-global.
         self._prior_metal_limits = {}
 
-        # memory_limit_gb: None → 85% of recommended; <= 0 → disable BOTH this
-        # and the wired cap (wired default is min(recommended, memory_limit)).
+        # memory_limit_gb <= 0 disables the wired cap too, whose default is min(recommended, memory_limit).
         memory_limit_gb = getattr(args, "memory_limit_gb", None)
         memory_disabled = memory_limit_gb is not None and memory_limit_gb <= 0
         if memory_limit_gb is None:
             memory_limit_gb = recommended_gb * 0.85
+            self._default_memory_limit = 1e9 * memory_limit_gb, 1e9 * recommended_gb, False
         elif memory_disabled:
             memory_limit_gb = None
         if memory_limit_gb is not None:
@@ -4808,11 +4695,11 @@ class MLXTrainer:
             prev = mx.set_cache_limit(int(cache_limit_gb * 1e9))
             self._prior_metal_limits["cache"] = prev
             configured["cache_limit_gb"] = float(cache_limit_gb)
+        elif cache_limit_gb is None:
+            self._cache_floor = int(_CACHE_SHARE * (info.get("memory_size") or 0))
 
         wired_limit_gb = getattr(args, "wired_limit_gb", None)
         if wired_limit_gb is None:
-            # Inherit "disabled" from memory_limit so memory_limit_gb=-1
-            # disables wired too.
             if memory_disabled:
                 wired_limit_gb = None
             else:
@@ -4830,6 +4717,37 @@ class MLXTrainer:
         configured["recommended_working_set_gb"] = float(recommended_gb)
         return configured
 
+    def _lift_memory_limit(self, needed, report=None):
+        """Over its memory limit MLX waits for the GPU after every operation and keeps no freed buffer."""
+        if self._default_memory_limit is None:
+            return
+        limit, recommended, told = self._default_memory_limit
+        if limit and needed > limit:
+            mx.set_memory_limit(int(max(limit, self._prior_metal_limits["memory"])))
+            limit = 0
+        if needed > recommended and not told and report is not None:
+            told = True
+            report(_too_large_for_this_mac(self.model, needed, recommended))
+        self._default_memory_limit = limit, recommended, told
+
+    def _tables_on_disk(self, report):
+        if self.distributed_world_size > 1:
+            read_ngram_tables(self.model)
+            return contextlib.nullcontext()
+        return tables_on_disk(self.model, report, generates=self.preference_kind == "grpo")
+
+    def _limit_buffer_cache(self):
+        """Keep no more freed buffers than one step uses; MLX would otherwise keep them up to its memory limit."""
+        if not getattr(self, "_cache_floor", None):
+            return
+        limit = max(self._cache_floor, mx.get_peak_memory() - mx.get_active_memory())
+        if limit > self._cache_limit:
+            before = mx.set_cache_limit(limit)
+            prior = self._prior_metal_limits.setdefault("cache", before)
+            if prior < limit:  # a lower limit someone set stays
+                mx.set_cache_limit(prior)
+            self._cache_limit = limit
+
     def _restore_memory_limits(self):
         prior = getattr(self, "_prior_metal_limits", None)
         if not prior or not mx.metal.is_available():
@@ -4846,13 +4764,12 @@ class MLXTrainer:
         self._prior_metal_limits = {}
 
     def _setup_report_to_callbacks(self):
-        """Auto-register W&B / TensorBoard callbacks from report_to, using the same log keys as Unsloth worker.py so notebook and Unsloth runs chart identically."""
+        """Register W&B / TensorBoard callbacks from report_to; log keys must match Unsloth worker.py."""
         raw = getattr(self.args, "report_to", "none")
         if not raw or raw == "none":
             return
         targets = raw if isinstance(raw, (list, tuple)) else [raw]
         targets = {str(t).lower() for t in targets}
-        # "all" mirrors HF: enable every backend we support on MLX.
         if "all" in targets:
             targets |= {"wandb", "tensorboard"}
         unsupported = targets - {"wandb", "tensorboard", "all", "none"}
@@ -4864,8 +4781,13 @@ class MLXTrainer:
         if "wandb" in targets:
             try:
                 import wandb
+                # run_name defaults to output_dir; leave wandb to name the run then.
+                run_name = getattr(self.args, "run_name", None)
+                if run_name == getattr(self.args, "output_dir", None):
+                    run_name = None
                 wandb_run = wandb.init(
                     project=os.environ.get("WANDB_PROJECT", "unsloth-mlx"),
+                    name=run_name,
                     config={k: v for k, v in vars(self.args).items()
                             if not k.startswith("_")},
                 )
@@ -4885,7 +4807,8 @@ class MLXTrainer:
             if SummaryWriter is not None:
                 try:
                     tb_writer = SummaryWriter(
-                        log_dir=os.path.join(self.args.output_dir, "runs"))
+                        log_dir=getattr(self.args, "logging_dir", None)
+                        or os.path.join(self.args.output_dir, "runs"))
                 except Exception as e:
                     print(f"Unsloth: tensorboard init failed: {e}")
                     tb_writer = None
@@ -4919,7 +4842,6 @@ class MLXTrainer:
                     pass
 
         def _on_eval(step, eval_loss, perplexity):
-            # Report every eval_* metric as eval/*, not only the two this callback receives.
             reported = {
                 f"eval/{name[len('eval_'):]}": value
                 for name, value in (self._last_eval_metrics or {}).items()
@@ -4948,10 +4870,9 @@ class MLXTrainer:
         self._report_to_callbacks = (_on_step, _on_eval)
 
     def _install_neftune(self):
-        """NEFTune noise on input embeddings, no-op in eval; VLM wrappers found by text-only embed;
-        __class__ reassignment keeps .weight for tied heads; __call__ resolves on subtype."""
+        """NEFTune noise on input embeddings; __class__ reassignment keeps .weight for tied heads."""
         alpha = float(getattr(self.args, "neftune_noise_alpha", 0.0) or 0.0)
-        # Reject non-finite alpha: nan slips past `alpha <= 0` and would poison every embedding with nan/inf noise from step 0.
+        # NaN slips past `alpha <= 0` and would poison every embedding.
         if not math.isfinite(alpha) or alpha <= 0:
             return
         if self._is_vlm:
@@ -4979,7 +4900,7 @@ class MLXTrainer:
 
         _Base = type(emb)
         _alpha = alpha
-        # Divides noise by the embed scale to match transformers; unreadable config skips it.
+        # Dividing noise by the embedding scale matches transformers.
         try:
             _embed_scale = _neftune_embed_scale(self.model) or 1.0
         except Exception as e:
@@ -5005,15 +4926,13 @@ class MLXTrainer:
                     return out + noise
                 return out
 
-        # Base class __name__ so is_mlx_dora_module sees through; a bare _NEFTuneEmbed name silently
-        # demotes embed_tokens DoRA to LoRA on save; quantization scan keys on isinstance.
+        # Keep the base class name: is_mlx_dora_module needs it, or embed_tokens DoRA is saved as LoRA.
         _NEFTuneEmbed.__name__ = _Base.__name__
         _NEFTuneEmbed.__qualname__ = getattr(_Base, "__qualname__", _Base.__name__)
 
         self._neftune_emb = emb
         self._neftune_base_cls = _Base
         emb.__class__ = _NEFTuneEmbed
-        # Divides noise by the post-embedding scale; on gemma3/gemma3n/gemma4 the same alpha perturbs sqrt(hidden_size) times less than before this correction.
         if _embed_scale != 1.0:
             print(f"Unsloth: NEFTune enabled (noise_alpha={alpha}, noise divided by "
                   f"the post-embedding scale {_embed_scale:.4f} to match transformers).")
@@ -5032,7 +4951,6 @@ class MLXTrainer:
         self._neftune_base_cls = None
 
     def _close_active_batch_iterator(self):
-        """Best-effort release of an iterator owned by the training run."""
         batch_iter = getattr(self, "_active_batch_iter", None)
         self._active_batch_iter = None
         # Every exit path closes the producer and persists a live orphan so the next run's gate sees it.
@@ -5044,7 +4962,7 @@ class MLXTrainer:
                 try:
                     close()
                 except Exception:
-                    # Cleanup errors must not mask an in-flight training error or diverge ranks after a final collective; a propagating signal is still honored.
+                    # Cleanup errors must not mask an in-flight training error or diverge ranks.
                     pass
             if prefetcher is not None:
                 try:
@@ -5061,8 +4979,7 @@ class MLXTrainer:
 
 
     def _quiesce_prefetcher_for_save(self, terminal=False):
-        """Serializes shared preprocessing objects; terminal=True closes the producer for good, else
-        an active one pauses to resume after save; live persisted orphans always refuse."""
+        """Stop the producer sharing the tokenizer before a save; unless terminal, the caller must resume it."""
         orphan = getattr(self, "_mlx_prefetch_orphan", None)
         if orphan is not None:
             if orphan.orphan_alive():
@@ -5072,7 +4989,7 @@ class MLXTrainer:
                     "to serialize concurrently. Wait for the thread to "
                     "terminate, then call save_model() again."
                 )
-            # A terminated orphan's close() drains its queued device tensors before this save, rather than waiting on the reference drop.
+            # close() drains the terminated orphan's queued device tensors before this save.
             orphan.close()
             self._mlx_prefetch_orphan = None
         control = getattr(self, "_mlx_prefetch_control", None)
@@ -5082,7 +4999,7 @@ class MLXTrainer:
         if not terminal:
             prefetcher.quiesce()
             return prefetcher
-        # Gate on close()'s return, not a fresh orphan_alive() read: close() drains the queue iff clean, so no save proceeds with staged device tensors queued.
+        # Gate on close()'s return, not orphan_alive(): close() drains the queue only when clean.
         if not prefetcher.close():
             self._mlx_prefetch_orphan = prefetcher
             control["prefetcher"] = None
@@ -5092,26 +5009,17 @@ class MLXTrainer:
                 "serialize concurrently. Wait for the thread to terminate, "
                 "then call save_model() again."
             )
-        # Terminal close succeeded: drop the control reference so the save_model() wrapper gate becomes a no-op.
         control["prefetcher"] = None
         return None
 
     def train(self, resume_from_checkpoint: str | None = None):
-        """Run MLX-native training loop following mlx-lm's compiled-step pattern
-        with gradient accumulation. Returns a dict of training metrics."""
-        # Clear a PRIOR run's stale stop at the EARLIEST point, before any setup,
-        # so a reused trainer starts un-stopped. Only a stop stamped by an EARLIER
-        # generation is cleared, so a cancel raised DURING this run's setup (a
-        # Studio cancel while _prepare_data materializes) survives to the loop's
-        # _distributed_should_stop(). Local assignment only, no DDP collective.
+        """Run the MLX training loop and return a dict of training metrics."""
+        # Clear only an earlier run's stop, before any setup, so a cancel during this run's setup survives.
         if self._stop_request_generation() < getattr(self, "_run_generation", 0):
             self.stop_requested = False
-        # Then release the previous run's iterator/prefetch producer. Ordered
-        # after the stop clear because that clear is a local assignment that
-        # cannot fail, while this can block or propagate an interrupt; running it
-        # first would leave a stale stop latched for the next train() call.
+        self._cache_limit = 0
+        # Runs after the stop clear: this can block or raise, and running it first could leave a stale stop latched.
         self._close_active_batch_iterator()
-        # Stash for _train_inner. None = fresh start, a path = resume.
         self._resume_from_checkpoint = resume_from_checkpoint
         self._ensure_distributed()
         args = self.args
@@ -5217,9 +5125,9 @@ class MLXTrainer:
             iter_mlx_norm_output_cast_classes(model)
         )
         _training_patches_held = False
+        self._loss_scaled_token = None
         _unfused_projection_modules = []
         _unfused_mrope_modules = []
-        # Save Qwen3-VL vision-block flag so finally restores it (not just False).
         _prev_qwen3_vision_cast = True
         try:
             from . import compile as _mlx_compile
@@ -5270,14 +5178,7 @@ class MLXTrainer:
                             f"({reason})"
                         )
 
-            # Coordinated VLM shape-guard preflight. Runs AFTER compile
-            # qualification (the survey materializes every batch) and after
-            # auto-tuning (planning reads the tuned args), and BEFORE optimizer
-            # or compiled-callable setup, so every rank agrees on failure, mode
-            # and the shared cap while the run is still trivial to abort. The
-            # setup in between is rank-deterministic and needs no collectives.
-            # A strict abort here unwinds through train()'s finally, and the
-            # state that persists is idempotent if train() is called again.
+            # Runs after compile qualification and auto-tuning, before optimizer setup, so all ranks agree on the plan.
             if (
                 self._is_vlm and not self.preference_kind
                 and hasattr(self, "_batches")
@@ -5290,9 +5191,7 @@ class MLXTrainer:
                 try:
                     if self._batches is None:
                         self._prepared_batches_include_epochs = False
-                    # Deferred checker: preparation stays collective-free, so the
-                    # status reduction below is the FIRST collective on every rank
-                    # and the checker's all-reduce runs strictly after it.
+                    # Preparation stays collective-free so the status reduction below is the first collective on every rank.
                     batches, batch_iter = self._prepare_data(
                         True, defer_vlm_checker=True,
                     )
@@ -5305,9 +5204,7 @@ class MLXTrainer:
                         ),
                     )
                 except BaseException as exc:
-                    # why: an interrupt on one rank must join the consensus
-                    # below, or its peers block in a collective it never
-                    # reaches.
+                    # An interrupt on one rank must join the consensus below, or its peers block in a collective.
                     preflight_error = exc
                 if self.distributed_world_size > 1:
                     self._raise_distributed_failure(
@@ -5322,14 +5219,7 @@ class MLXTrainer:
                 if deferred_check is not None:
                     # Global counts, so an all-masked dataset raises symmetrically.
                     deferred_check()
-                # Strict asks for a guarantee an unsurveyable source cannot
-                # give, so refuse before anything is applied: the per-batch
-                # check in the loop only degrades best-effort runs to eager,
-                # and by the time audio appears the run is partly done.
-                # `batch_iter is not None` is the planner's own test for
-                # unsurveyable, matched so the two cannot drift. Every operand
-                # is rank-invariant, so ranks refuse together with no
-                # collective -- not keyed on the peek, which is per-rank.
+                # Strict cannot be guaranteed for an unsurveyable source; every operand is rank-invariant, so ranks agree.
                 if (
                     batch_iter is not None
                     and _effective_compile_mode(
@@ -5383,13 +5273,7 @@ class MLXTrainer:
                         cap_selection="not_applicable",
                     )
                     compile_allowed = False
-                # Synchronize the planning MODE before coordination: mixed
-                # planning and benign non-planning ranks would run mismatched
-                # collectives and diverge on compile eligibility later. Three
-                # fixed reductions run on every rank; a genuinely MIXED state
-                # discards plans and disables compile everywhere so downstream
-                # participation stays symmetric. Uniform benign states are
-                # args-derived, hence rank-identical, and keep legacy behavior.
+                # Mixed planning and non-planning ranks would run mismatched collectives, so sync the mode first.
                 benign_not_planning = (
                     local_plan_error is None
                     and compile_allowed
@@ -5406,10 +5290,6 @@ class MLXTrainer:
                 )
                 if self.distributed_world_size > 1:
                     # Three fixed reductions on every rank, always in this order.
-                    # Eligibility divergence can hide inside ANY uniform
-                    # applicability class, so it is synchronized directly: a mixed
-                    # group disables compile everywhere and keeps later
-                    # compiled-setup collectives symmetric.
                     any_ineligible = self._distributed_any_flag(
                         not decision_eligible,
                     )
@@ -5453,10 +5333,7 @@ class MLXTrainer:
                         compile_policy, self._compile_decision,
                     ),
                 )
-                # A should_raise decision must abort EVERY rank, not just the one
-                # holding the error, or a lone exit strands peers at the next
-                # training collective. One fixed reduction after coordination
-                # keeps the schedule pairable in all states.
+                # A should_raise decision must abort every rank, or a lone exit strands peers at the next collective.
                 decision_abort = isinstance(
                     local_plan_error, _VLMCompileDecisionError,
                 )
@@ -5508,12 +5385,10 @@ class MLXTrainer:
                 apply_gradient_checkpointing(model)
                 _main_print("Unsloth: Using gradient checkpointing to reduce memory.")
 
-            # Keeps routers, gather-sort and sparse block selection differentiable,
-            # and marks the process as inside a training run.
+            # Keeps routers, gather-sort and sparse block selection differentiable; also marks the process as training.
             acquire_mlx_training_patches()
             _training_patches_held = True
-            # Routed by module tree, not model_type: qwen4_exp reuses the Qwen3.5
-            # classes under its own name.
+            # Routed by module tree, not model_type: qwen4_exp reuses the Qwen3.5 classes under its own name.
             config = getattr(model, "_config", {})
             model_type = config.get("model_type", "") if isinstance(config, dict) else ""
             if model_has_gated_delta_layers(model):
@@ -5538,21 +5413,20 @@ class MLXTrainer:
                 _unfused_projection_modules += _disable_fused_input_projections(
                     _reference_model,
                 )
-            # Qwen2/2.5/3-VL language towers share the fused MRoPE kernel with
-            # no VJP; flip it off so training takes the differentiable fallback.
+            # Qwen2/2.5/3-VL language towers share the fused MRoPE kernel, which has no VJP.
             if any(t in model_type for t in ("qwen3_vl", "qwen2_vl", "qwen2_5_vl")):
                 from .loader import _disable_fused_mrope
                 _unfused_mrope_modules += _disable_fused_mrope(model)
 
-            # Register W&B/TensorBoard reporters after arg auto-tuning so the
-            # W&B config snapshot reflects the settings actually used (e.g. VLM
-            # compile auto-tune can flip gradient_checkpointing before training).
-            # Only rank 0 opens W&B / TensorBoard so DDP runs don't double-log.
+            # Report after arg auto-tuning, so the W&B config snapshot has the settings actually used.
             if self.is_main_process:
                 self._setup_report_to_callbacks()
-            return self._train_inner()
+            with self._tables_on_disk(_main_print) as self._batch_rows:
+                if self._default_memory_limit is not None:
+                    _PEAK.mark()
+                    self._lift_memory_limit(mx.get_active_memory())
+                return self._train_inner()
         finally:
-            # The correction belongs to this run only.
             if getattr(self, "_audio_merge_patched", False):
                 remove_audio_merge_patch(self.model)
                 self._audio_merge_patched = False
@@ -5586,18 +5460,19 @@ class MLXTrainer:
                 self._restore_memory_limits()
             except Exception:
                 pass
-            # Restore the pre-run process-global norm patch state, even if setup failed mid-patch.
             try:
                 restore_mlx_norm_output_cast_state(_prev_norm_output_cast_state)
             except Exception:
                 pass
-            # Each guarded like its neighbours above: a failure restoring an
-            # optional fast path must not replace the exception that ended the run.
+            # A failed restore must not replace the exception that ended the run.
             try:
                 if _training_patches_held:
                     release_mlx_training_patches()
             except Exception:
                 pass
+            if getattr(self, "_loss_scaled_token", None) is not None:
+                _MLX_LOSS_SCALED_TRAINING.reset(self._loss_scaled_token)
+                self._loss_scaled_token = None
             remove_padding_free(getattr(self, "_padding_free_classes", ()))
             self._padding_free_classes = ()
             for _module in _unfused_projection_modules:
@@ -5618,13 +5493,10 @@ class MLXTrainer:
             except Exception:
                 pass
             self._text_shape_guard_preflight = None
-            # Close this run's generation: a stop still latched from it is now
-            # stale, while any later request belongs to the next run.
+            # A stop request still latched from this run is stale; later requests belong to the next run.
             self._run_generation = getattr(self, "_run_generation", 0) + 1
 
     def _configure_padding_free(self, args, model, batches, loss_fn, is_vlm, world_size, main_print):
-        """Padding-free loss setting for this run is decided only here; a refusal warns on every
-        rank, notes print on main once per trainer and kind, counted only once delivered."""
         refusal = padding_free_mixer_classes(model)[1] or _padding_free_path_refusal(
             args, batches, loss_fn, is_vlm, world_size, self.preference_kind)
         said = getattr(self, "_padding_free_said", None)
@@ -5633,12 +5505,16 @@ class MLXTrainer:
         # A reused plan may still hold an earlier run's packing.
         if callable(getattr(batches, "configure_padding_free", None)):
             batches.configure_padding_free(False)
-        enabled = bool(getattr(args, "padding_free", False))
+        asked = getattr(args, "padding_free", None)
+        if asked is False:
+            return loss_fn
+        # NEFTune scales noise by row length, which the flat stream changes, so padding-free is not on by default with it.
+        enabled = asked or (not is_vlm and refusal is None and os.environ.get("UNSLOTH_MLX_PADDING_FREE", "1") != "0"
+                            and not float(getattr(args, "neftune_noise_alpha", 0.0) or 0.0))
         key = message = None
         if enabled and refusal is not None:
             if refusal not in said:
-                # Every rank warns, so an error filter raises on all of them rather than leaving the others to hang
-                # in a collective; a fresh registry leaves `said`, not Python's per-line filter, to dedup.
+                # Every rank warns, so an error filter raises on all ranks and none hangs in a collective.
                 caller = inspect.currentframe().f_back
                 warnings.warn_explicit(
                     f"Unsloth: padding_free=True has no effect: {refusal}. Training runs padded.", UserWarning,
@@ -5646,7 +5522,9 @@ class MLXTrainer:
                 said.add(refusal)
         elif enabled:
             flat_shapes, all_shapes = batches.configure_padding_free()
-            if not flat_shapes:
+            if not flat_shapes and not asked:
+                pass
+            elif not flat_shapes:
                 key, message = "no_pack", ("Unsloth: padding_free=True is supported here, but no batch shape would "
                                            "save an eighth of its tokens, so every batch stays padded.")
             else:
@@ -5654,20 +5532,22 @@ class MLXTrainer:
                 loss_fn = make_padding_free_loss_fn(loss_fn)
                 main_print(f"Unsloth: padding-free SFT runs {flat_shapes} of {all_shapes} batch shapes on real "
                            "tokens only; the rest stay padded.")
-        elif refusal is None and "hint" not in said and _padding_free_sample_packs(batches):
+        elif refusal is None and is_vlm and "hint" not in said and _padding_free_sample_packs(batches):
             key, message = "hint", (
                 "Unsloth: padding_free=True would pack some batches of this SFT run (judged from a sample of the "
-                "schedule). On ragged text SFT with Gemma 3 1B and Qwen3 1.7B at batch sizes 2-8 it gave "
-                "1.14-1.54x tokens/s; the gain depends on how much padding the batches carry.")
+                "schedule). On image SFT with Qwen3.5 2B at batch size 8 it gave 1.18x tokens/s; the gain depends on "
+                "how much padding the batches carry.")
         if key is not None and key not in said:
             main_print(message)
             said.add(key)
         return loss_fn
 
     def _train_inner(self):
-        """Inner training loop, separated for GC cleanup in finally block."""
         args = self.args
         model = self.model
+        if getattr(model, "_unsloth_unread_modules", ()):
+            from .loader import read_trained_weights
+            read_trained_weights(model)
         is_vlm = self._is_vlm
         distributed_world_size = self.distributed_world_size
         is_main_process = self.is_main_process
@@ -5676,9 +5556,7 @@ class MLXTrainer:
             if is_main_process:
                 print(*print_args, **print_kwargs)
 
-        # Pick loss function (returns (loss, ntoks)). Validate configuration
-        # before any model-derived loss selection (config errors raise; model
-        # properties fall back).
+        # Config errors must raise before any model-derived loss selection, which falls back.
         use_cce = args.use_cce
         preference_kind = self.preference_kind
         if preference_kind:
@@ -5792,8 +5670,7 @@ class MLXTrainer:
                     )
                 elif cce_backend == "baseline-fallback":
                     use_cce = False
-                    # The factory already printed the specific reason (topology,
-                    # head eligibility, or logit transform); keep this generic.
+                    # The factory already printed the specific reason.
                     _main_print(
                         "Unsloth: fused CCE is unavailable for this model; "
                         "using standard cross-entropy loss.")
@@ -5806,9 +5683,6 @@ class MLXTrainer:
                 loss_fn = make_baseline_loss_fn(label_smoothing=label_smoothing)
                 _main_print("Unsloth: Using standard cross-entropy loss.")
 
-        # Prepare data and total_steps first. Keep any prebuilt flag from
-        # train_on_responses_only: _prepare_data returns self._batches early
-        # and never re-derives it for the completion-only text path.
         previous_orphan = getattr(self, "_mlx_prefetch_orphan", None)
         if previous_orphan is not None:
             if previous_orphan.orphan_alive():
@@ -5818,8 +5692,7 @@ class MLXTrainer:
                     "preprocessing objects. Wait for that thread to terminate "
                     "before training with this trainer again."
                 )
-            # Terminated orphan: close() drains its queued batches before the
-            # reference is dropped.
+            # close() drains the queued batches of the terminated orphan.
             previous_orphan.close()
             self._mlx_prefetch_orphan = None
         self._mlx_resume_step_for_prefetch = 0
@@ -5832,16 +5705,12 @@ class MLXTrainer:
             and getattr(self.args, "streaming", False)
         )
         if _wants_prefetch and getattr(self, "_resume_from_checkpoint", None):
-            # Single authority: this validated load feeds the producer skip now
-            # and the scalar restoration later. World size is 1 here, so no
-            # duplicated collectives. Failures stay hard.
+            # This validated load also serves the scalar restoration later.
             _early_resume = self._validate_distributed_resume_checkpoint(
                 self._resume_from_checkpoint
             )
             if _early_resume:
-                # Same completeness gate as the main resume block below, which
-                # this early read would otherwise pre-empt with a raw
-                # FileNotFoundError for trainer_state.json.
+                # Check completeness first, or a missing trainer_state.json raises a raw FileNotFoundError in this early read.
                 _require_complete_resume_checkpoint(_early_resume)
                 _early_state = load_trainer_state(_early_resume)
                 self._mlx_resume_state_cache = (_early_resume, _early_state)
@@ -5859,7 +5728,7 @@ class MLXTrainer:
                 _shape_guard_compile_allowed,
             ) = preflight
         else:
-            # Keep prebuilt completion/assistant batches and epoch metadata.
+            # Prebuilt batches keep their epoch metadata.
             if self._batches is None:
                 self._prepared_batches_include_epochs = False
             batches, batch_iter = self._prepare_data(is_vlm)
@@ -5870,9 +5739,7 @@ class MLXTrainer:
                 and args.max_steps <= 0
                 and args.num_train_epochs > 0
             ):
-                # Declared-length streaming epochs: total micro-batches come
-                # from the per-pass trainable-row count. The finite-plan
-                # resolver rejects streaming, so resolve it here.
+                # _resolve_training_steps rejects streaming, so declared-length streams are resolved here.
                 total_steps = max(1, (
                     _stream_epochs * args.num_train_epochs
                 ) // args.gradient_accumulation_steps)
@@ -5919,22 +5786,19 @@ class MLXTrainer:
             )
             if compaction_report is not None:
                 _compile_shape_guard_report = compaction_report
-        # Shared by the preflight and prepared paths: batch_iter is the
-        # streaming producer when active, None otherwise.
+            if len(batches) and getattr(model, "_unsloth_unread_modules", ()):
+                from .loader import read_trained_weights
+                with _preserved_preprocessing_rng():
+                    first = batches._build_batch(0)  # not cached: its random draws belong to the first step
+                read_trained_weights(model, first)
+                del first
         _prefetch_active = bool(
             getattr(self, "_mlx_prefetch_control", None)
             and self._mlx_prefetch_control.get("eligible")
         )
         self._active_batch_iter = batch_iter
         grad_accum = args.gradient_accumulation_steps
-        # Conceptual total micro-batches for an epoch-count run, used to shrink
-        # the step budget when should_epoch_stop skips an epoch's tail. None for
-        # max_steps and single-pass runs. The default path holds ONE pass revisited
-        # num_train_epochs times; the torch_randperm path already holds every
-        # epoch. Ceiled, matching HF's range(ceil(num_train_epochs)): truncating
-        # made 1.5 epochs stopped in epoch 1 see a one-pass horizon and drop its
-        # budget to zero. The tail stays bounded by the clamp in
-        # _honor_epoch_stop_skip, and whole counts are unchanged.
+        # Micro-batch horizon for epoch-stop skips; ceiled like HF, since truncating can drop the budget to zero.
         _epoch_stop_total_microbatches = None
         if args.max_steps <= 0 and batches is not None:
             _n_batches = len(batches)
@@ -5949,12 +5813,7 @@ class MLXTrainer:
             and batch_iter is not None
             and args.num_train_epochs > 0
         ):
-            # Declared-length streaming epochs: _prepare_data resolved the source
-            # length into _streaming_epoch_batch_count, so the horizon is that
-            # per-pass count times the ceiled epoch count, as on the materialized
-            # path. Without it a skipped epoch tail kept the full budget and the run
-            # made it up out of the next pass, overtraining past num_train_epochs.
-            # An unsized stream leaves the count 0 and stays None.
+            # Without this horizon a skipped epoch tail is made up from the next pass; unsized streams stay None.
             _stream_epoch_batches = int(
                 getattr(self, "_streaming_epoch_batch_count", 0) or 0
             )
@@ -5963,11 +5822,7 @@ class MLXTrainer:
                     _stream_epoch_batches
                     * math.ceil(float(args.num_train_epochs))
                 )
-        # Micro-batches in one epoch, where the epoch's last micro-batch forces an
-        # optimizer step (HF's do_sync_step). Set for epoch-count runs and for
-        # max_steps runs whose plan reports an exact one-pass length; None for
-        # streaming and for max_steps runs left on the dataset-size
-        # approximation, which keep the flat model.
+        # The epoch's last micro-batch forces an optimizer step, as in HF; None when the epoch length is not exact.
         _epoch_flush_microbatches = _mlx_epoch_microbatches(
             args,
             batches,
@@ -5980,8 +5835,7 @@ class MLXTrainer:
         if preference_kind:
             self._ensure_lora_frozen(model)
 
-        # Whole run, not just when audio is spotted up front: audio-free
-        # batches pass straight through, and audio may start in a later row.
+        # Patched for the whole run: audio may first appear in a later row.
         config = getattr(self.model, "config", None)
         if self._is_vlm and audio_merge_patch_needed(config):
             token_id = _config_get(config, "audio_token_id")
@@ -6003,16 +5857,11 @@ class MLXTrainer:
 
         optimizer = self._build_optimizer(total_steps)
 
-        # Resume: adapters were already loaded into the model before train(), so
-        # only optimizer and trainer state (step counter + loss history) are handled
-        # here. The step offset is applied at loop start so the LR scheduler and the
-        # dataloader fast-forward together.
-        # Reset per-run state so reusing a trainer for a second train() without
-        # resume starts clean (else run-1's early-stop flag breaks the loop at
-        # step 0). The resume block below re-seeds the persisted fields.
+        # Reset before resume: a stale early-stop flag would end a second train() at step 0.
         self._reset_run_state()
 
         _resume_step = 0
+        _resume_loss_scale = None
         _reference = None
         _sync_reference = self._syncs_reference(args)
         _sync_every = int(args.ref_model_sync_steps) if _sync_reference else 0
@@ -6021,8 +5870,7 @@ class MLXTrainer:
         _resume_from = getattr(self, "_resume_from_checkpoint", None)
         _resume_from = self._validate_distributed_resume_checkpoint(_resume_from)
         if _resume_from:
-            # Up front: a missing file otherwise surfaces as a generic mx.load
-            # RuntimeError that the handler below does not catch.
+            # A missing file otherwise surfaces as an mx.load RuntimeError that the handler below does not catch.
             _require_complete_resume_checkpoint(_resume_from)
             try:
                 _cached = getattr(self, "_mlx_resume_state_cache", None)
@@ -6073,33 +5921,22 @@ class MLXTrainer:
                         model, resume_provenance=resume_provenance,
                     )
 
-                # 1. Load trained adapter weights into the model. The model
-                #    already has LoRA wrappers applied (Unsloth pipeline does
-                #    get_peft_model before training); strict=False ensures
-                #    only the LoRA params match and base weights are untouched.
+                # strict=False: the file holds only adapter weights, so base weights stay untouched.
                 _warn_resume_adapter_mismatch(
                     model, f"{_resume_from}/adapters.safetensors",
                 )
                 model.load_weights(
                     f"{_resume_from}/adapters.safetensors", strict=False,
                 )
-                # 2. Restore optimizer state (Adam moments m,v, step counter).
                 load_optimizer_state(optimizer, _resume_from)
                 if _sync_reference:
                     _reference[0].load(_resume_from)
-                # 3. Restore trainer scalars (step counter, loss history, and
-                #    best-model / early-stopping tracking). .get defaults keep
-                #    pre-fix SFT checkpoints resumable.
                 _resume_step = int(ts.get("global_step", 0))
-                # Seed the live step counter from the checkpoint so a no-op
-                # resume (checkpoint already at max_steps, loop body never runs)
-                # still reports the reached step instead of the initial 0. The
-                # loop overwrites this on every optimizer step of a real resume.
+                _resume_loss_scale = ts.get("loss_scale")
+                # A no-op resume never runs the loop body, so seed the reached step here.
                 self._global_step = _resume_step
                 self._train_loss_history = list(ts.get("train_loss_history", []))
-                # Restore the totals so a resumed run still spans both halves.
-                # Older checkpoints carry the history but no weights: fall back to
-                # the legacy mean rather than report only post-resume windows.
+                # Older checkpoints have the loss history but no token weights, so they use the legacy mean.
                 if "train_loss_token_total" in ts:
                     self._train_loss_token_sum = float(
                         ts.get("train_loss_token_sum", 0.0) or 0.0
@@ -6112,37 +5949,21 @@ class MLXTrainer:
                 self._best_metric = ts.get("best_metric", None)
                 self._best_step = ts.get("best_step", None)
                 self._es_patience_counter = int(ts.get("es_patience_counter", 0) or 0)
-                # Restore the callback-visible input-token counter so a
-                # token-budget stopping callback resumes from the accumulated
-                # count rather than 0. .get default keeps pre-fix checkpoints
-                # (no num_input_tokens_seen key) resumable.
+                # Token-budget stopping callbacks must resume from the accumulated count.
                 self._resume_num_input_tokens_seen = int(
                     ts.get("num_input_tokens_seen", 0) or 0
                 )
-                # Restore the callback-visible epoch so on_train_begin reports the
-                # checkpoint's progress instead of None. Without it a no-op resume
-                # (checkpoint already at max_steps, loop body never runs) leaves it
-                # None through on_train_end, where HF's NotebookProgressCallback
-                # does int(state.epoch). .get keeps pre-fix checkpoints resumable.
+                # HF's NotebookProgressCallback calls int(state.epoch), which fails on None after a no-op resume.
                 _ckpt_epoch = ts.get("epoch", None)
                 self._resume_epoch = (
                     None if _ckpt_epoch is None else float(_ckpt_epoch)
                 )
-                # Stash the checkpoint's ExportableState callback state; it is
-                # applied after _init_callback_state, which rebuilds self.state.
-                # The .get default keeps pre-fix checkpoints resumable.
+                # Applied after _init_callback_state, which rebuilds self.state.
                 self._resume_stateful_callbacks = ts.get(
                     "stateful_callbacks", None
                 ) or {}
-                # Same for the callback-visible log history, which seeds
-                # state.log_history. .get keeps pre-fix checkpoints resumable.
                 self._resume_log_history = list(ts.get("log_history", None) or [])
-                # best/ lives in output_dir, not in the checkpoint dir, so a
-                # checkpoint resumed elsewhere (copied dir, new output_dir) can
-                # carry best-model state whose weights aren't present. Keep the
-                # state only when they are: an unloadable "best" would suppress
-                # best-saves and early-stop against a model that
-                # load_best_model_at_end can't restore.
+                # best/ lives in output_dir, not the checkpoint; without its weights the best state is unusable.
                 _best_path = f"{args.output_dir}/best/adapters.safetensors"
                 _best_weights_missing = (
                     self._best_step is not None and not os.path.exists(_best_path)
@@ -6156,12 +5977,7 @@ class MLXTrainer:
                     self._best_metric = None
                     self._best_step = None
                     self._es_patience_counter = 0
-                # TrainerState.best_metric can be live while "best_metric" above
-                # is null, so restore it from its own key, else
-                # EarlyStoppingCallback calls the first post-resume eval a new
-                # best. The restart above clears it too: HF keeps ONE watermark
-                # for callbacks and best selection. Read after that branch so
-                # pre-fix checkpoints keep the native fallback.
+                # TrainerState.best_metric can be set while the trainer's own is null; restore it after the reset above.
                 self._resume_callback_best_metric = None if _best_weights_missing else ts.get(
                     "callback_best_metric", self._best_metric,
                 )
@@ -6297,14 +6113,26 @@ class MLXTrainer:
             [] if _sampling_reference is None or preference_kind == "grpo"
             else [_sampling_reference.state]
         )
+        _computes_fp16 = _model_computes_in_float16(model)
+        _fp16_loss_scaling = getattr(args, "fp16_loss_scaling", None)
+        if _fp16_loss_scaling is None:
+            _fp16_loss_scaling = _computes_fp16
+        _loss_scaler = None
+        if _fp16_loss_scaling:
+            _loss_scaler = _Float16LossScaler()
+            if _resume_loss_scale:
+                _loss_scaler.load_state_dict(_resume_loss_scale)
+        self._fp16_loss_scaler = _loss_scaler
+        if _loss_scaler is not None and _computes_fp16:
+            self._loss_scaled_token = _MLX_LOSS_SCALED_TRAINING.set(True)
+        _extra_compile_state = [*_reference_compile_state, *([_loss_scaler.state] if _loss_scaler else [])]
 
         self.callback_handler.optimizer = optimizer
         self.callback_handler.lr_scheduler = getattr(self, "_lr_schedule", None)
         self.callback_handler.processing_class = self.processor or self.tokenizer
         self._ensure_callback_args_compat()
         self._init_callback_state(total_steps, _resume_step, batches)
-        # _init_callback_state rebuilds self.state, so seed the callback-visible
-        # stateful_callbacks after it.
+        # _init_callback_state rebuilds self.state, so callback states must be restored after it.
         self._restore_callback_states(
             getattr(self, "_resume_stateful_callbacks", None) or {}
         )
@@ -6338,19 +6166,12 @@ class MLXTrainer:
 
         _scoped_lr_requested = use_lora_plus or use_embedding_lr
 
-        # Per-group LR via post-update STEP rescale, not gradient scaling:
-        # update-normalizing optimizers (AdamW/Lion/Adafactor, Muon rank>=2) are
-        # invariant to a constant gradient scale. Rescaling the realized delta
-        # (``param = pre + ratio*(post - pre)``) gives effective LR
-        # ``ratio*base_lr`` for ANY optimizer, scales the decoupled decay with
-        # the step, and adds no optimizer state. Scoped keys: LoRA+ -> lora_b;
-        # embedding LR -> the CPT full-module keys, else a literal fallback.
+        # Rescale the update, not the gradient: AdamW, Lion and Adafactor are invariant to gradient scale.
         _cpt_full_keys = getattr(
             model, "_unsloth_cpt_full_module_weight_keys", None) or set()
 
         def _scoped_step_ratio(name):
-            # mlx-lm may wrap the LoRA halves in nn.Linear children, flattening
-            # lora_b to `...lora_b.weight`.
+            # mlx-lm may wrap the LoRA halves in nn.Linear children, giving `lora_b.weight`.
             if use_lora_plus and (
                 name == "lora_b" or name.endswith(".lora_b")
                 or name == "lora_b.weight" or name.endswith(".lora_b.weight")
@@ -6365,20 +6186,17 @@ class MLXTrainer:
                     return embedding_lr_ratio
             return None
 
-        # The trainable set is fixed after get_peft_model, so classify once.
         _scoped_ratios = {}
         if _scoped_lr_requested:
             for name, _value in tree_flatten(model.trainable_parameters()):
                 r = _scoped_step_ratio(name)
-                # ratio == 1.0 is a no-op; skip it so nothing large is snapshotted.
+                # A ratio of 1.0 is a no-op; skipping it avoids large snapshots.
                 if r is not None and r != 1.0:
                     _scoped_ratios[name] = r
-        # A no-op ratio then neither snapshots anything nor disables the fast path.
         _needs_step_rescale = bool(_scoped_ratios)
 
         def _snapshot_scoped_params():
-            """Pre-update values + ratio per scoped leaf, captured before
-            decoupled decay so the rescale scales the decay too."""
+            """Capture before decoupled decay, so the rescale scales the decay too."""
             if not _scoped_ratios:
                 return {}
             snap = {}
@@ -6427,26 +6245,22 @@ class MLXTrainer:
             )
         _clip_grad_value = max_grad_value > 0
         _clip_grad_leaf_norm = max_grad_leaf_norm > 0
-        # Construction-time Python constant: selects one of two step-graph
-        # shapes for the whole run. Never a runtime or mx.array condition —
-        # that would add a report/no-report compile trace signature.
+        # Must stay a Python constant: a runtime condition would add a compile trace signature.
         _report_grad_norm = bool(getattr(args, "report_grad_norm", False))
         _compute_report_norm = _report_grad_norm and max_grad_norm <= 0
         state = [
-            model.state, optimizer.state, mx.random.state,
-            *_reference_compile_state,
+            live_state(model), optimizer.state, mx.random.state,
+            *_extra_compile_state,
         ]
         _layer_prefix = _layer_path_prefix(model)
-        # State created lazily inside the first compiled step raises that step's peak;
-        # init keeps resumed entries. On failure keep today's lazy init.
+        # State created lazily inside the first compiled step raises its peak memory; init keeps resumed entries.
         try:
             optimizer.init(model.trainable_parameters())
             mx.eval(optimizer.state)
         except Exception:
             pass
         state[1] = optimizer.state
-        # grad_accum==1 fast path: only for unclipped updates, since
-        # clip_grad_norm can spike peak memory on bf16 VLM runs.
+        # Unclipped updates only: clip_grad_norm can spike peak memory on bf16 VLM runs.
         _direct_single_step_update = (
             grad_accum == 1 and
             distributed_world_size <= 1 and
@@ -6469,7 +6283,7 @@ class MLXTrainer:
         )
 
         def _trainable_storage_dtypes():
-            # Per update, not once: a forward may widen a leaf (Gemma 3n AltUp coefs -> fp32); narrowing it drops updates.
+            # Read per update: a forward may widen a leaf (Gemma 3n AltUp), and narrowing it drops updates.
             if not _restorable_storage_names:
                 return None
             return {
@@ -6494,27 +6308,49 @@ class MLXTrainer:
                 model.update(tree_unflatten(recast))
 
         def _grad_leaf_scale(name, safe_toks_f, clip_scale=None, dtype=None):
-            """Return the scalar applied to one grad leaf before update.
-
-            Pass ``dtype`` (the leaf grad's dtype) so an fp32 scale doesn't
-            promote a bf16/fp16 grad tree to fp32 (which would force
-            optimizer.update to promote params/m/v too).
-            """
+            """Pass the leaf grad's dtype: an fp32 scale would promote bf16/fp16 grads, and then params and moments."""
             scale = mx.array(1.0, dtype=mx.float32) / safe_toks_f
-            # Scoped ratios are NOT applied here: gradient scaling is a near
-            # no-op under update-normalizing optimizers (see the step rescale).
+            # Scoped ratios are not applied here: update-normalizing optimizers nearly cancel gradient scaling.
             if clip_scale is not None:
                 scale = scale * clip_scale
             if dtype is not None and scale.dtype != dtype:
                 scale = scale.astype(dtype)
             return scale
 
+        # Gate inside the donated update; snapshot if a scoped rescale follows or the optimizer is unwrapped.
+        _ls_fused_gate = (
+            _loss_scaler is not None
+            and getattr(getattr(optimizer, "apply_single", None), "_unsloth_gated", False)
+            and not _needs_step_rescale
+        )
+
+        def _loss_scale_finite(grad):
+            """Check the raw grads before any clipping: value clipping would turn inf into a finite value."""
+            return None if _loss_scaler is None else _Float16LossScaler.all_finite(grad)
+
+        def _loss_scale_begin(finite):
+            if finite is None:
+                return None
+            if _ls_fused_gate:
+                optimizer._unsloth_update_gate = finite
+                return finite, None, optimizer.state["step"]
+            return finite, (_shallow_tree_copy(model.trainable_parameters()), _shallow_tree_copy(optimizer.state)), None
+
+        def _loss_scale_commit(snap):
+            if snap is None:
+                return
+            finite, before, step_before = snap
+            if before is None:
+                optimizer._unsloth_update_gate = None
+                optimizer.state["step"] = mx.where(finite, optimizer.state["step"], step_before)
+            else:
+                params_before, opt_before = before
+                model.update(tree_map(lambda n, o: mx.where(finite, n, o).astype(n.dtype),
+                                      model.trainable_parameters(), params_before))
+                _select_tree_inplace(finite, optimizer.state, opt_before, optimizer)
+            _loss_scaler.advance(finite)
+
         def _apply_update(grad, toks_f):
-            """Scale accumulated grads by supervised-token count, apply the
-            selected clipping mode, and update. Global-norm clipping reports
-            its pre-clip norm; other modes report the same norm only when
-            ``report_grad_norm`` opts in (default: no reporting reduction).
-            """
             if distributed_world_size > 1:
                 grad = self._distributed_sum_gradient_tree(grad)
                 toks_f = self._distributed_all_sum(toks_f)
@@ -6532,6 +6368,7 @@ class MLXTrainer:
                 )
                 final_items.append((name, scaled))
             final_grad = tree_unflatten(final_items)
+            _ls_finite = _loss_scale_finite(final_grad)
             if max_grad_norm > 0:
                 final_grad, grad_norm = _clip_grad_norm_fp32(
                     final_grad, max_norm=max_grad_norm
@@ -6545,38 +6382,30 @@ class MLXTrainer:
             # Snapshot BEFORE decay so the rescale covers decay + optimizer step.
             _scoped_snap = _snapshot_scoped_params() if _needs_step_rescale else None
             _storage_dtypes = _trainable_storage_dtypes()
-            # Coupled (SGD) decay folds into the post-clip grad so it feeds
-            # momentum; decoupled (AdamW-family) decay shrinks params directly.
+            _ls_snap = _loss_scale_begin(_ls_finite)
+            # Coupled (SGD) decay joins the post-clip grad to feed momentum; decoupled decay shrinks params directly.
             final_grad = self._apply_coupled_weight_decay(model, final_grad)
             self._apply_manual_weight_decay(model, optimizer, final_grad)
             optimizer.update(model, final_grad)
             if _scoped_snap:
                 _rescale_scoped_params(_scoped_snap)
+            _loss_scale_commit(_ls_snap)
             _restore_trainable_storage_dtypes(_storage_dtypes)
             return grad_norm
 
         def _apply_update_direct(grad, toks_f):
-            """Fast exact path for ``grad_accum == 1`` with no per-leaf scaling.
-
-            The raw grads already are the per-token average, so skip the
-            ``*ntoks`` then ``/ntoks`` round-trip (which only promotes the tree
-            to float32 and spikes peak memory) and clip/update directly.
-            """
+            """With grad_accum == 1 raw grads are already the per-token average; a token round-trip only spikes memory."""
             grad_norm = None
+            _ls_finite = _loss_scale_finite(grad)
             if max_grad_norm > 0:
                 grad, grad_norm = _clip_grad_norm_fp32(grad, max_norm=max_grad_norm)
             elif _compute_report_norm:
-                # Report the exact value the accumulated path computes by
-                # emulating its token multiply/divide round-trip on a copy
-                # used only for the norm; the fast-path update itself stays on
-                # the raw gradients (reporting must not change numerics).
+                # Emulate the accumulated path's token round-trip for the norm only; reporting must not change the update.
                 safe_toks_f = mx.maximum(toks_f, mx.array(1.0, dtype=mx.float32))
                 inv_toks = mx.array(1.0, dtype=mx.float32) / safe_toks_f
                 def _rounded_for_norm(g):
                     if g.dtype == mx.float16:
-                        # fp16 cannot represent token counts >= 65520 (the
-                        # cast turns inf, zero grads nan): weight fp16 leaves
-                        # in fp32 — exact norm rather than a rounding match.
+                        # fp16 cannot represent token counts >= 65520, so weight fp16 leaves in fp32.
                         return g.astype(mx.float32) * toks_f * inv_toks
                     return (g * toks_f.astype(g.dtype)) * inv_toks.astype(g.dtype)
 
@@ -6587,9 +6416,11 @@ class MLXTrainer:
             if _clip_grad_leaf_norm:
                 grad = _clip_grad_by_leaf_norm(grad, max_grad_leaf_norm)
             _storage_dtypes = _trainable_storage_dtypes()
+            _ls_snap = _loss_scale_begin(_ls_finite)
             grad = self._apply_coupled_weight_decay(model, grad)
             self._apply_manual_weight_decay(model, optimizer, grad)
             optimizer.update(model, grad)
+            _loss_scale_commit(_ls_snap)
             _restore_trainable_storage_dtypes(_storage_dtypes)
             return grad_norm
 
@@ -6600,18 +6431,24 @@ class MLXTrainer:
                 else loss_fn
             )
             batch = (batch_data,) if isinstance(batch_data, dict) else batch_data
-            # Only trainable parameters are traced: any array argument, the model's frozen weights or the batch, would
-            # make mx.compile helpers in a frozen vision tower (Gemma 4's attention) skip their cached graphs, unlike
-            # GRPO's old log-probs.
-            return nn.value_and_grad(model, lambda: compute(model, *batch))()
+            # Trace only trainable parameters: a traced array argument makes frozen vision towers skip mx.compile caches.
+            if _loss_scaler is None:
+                return nn.value_and_grad(model, lambda: compute(model, *batch))()
+            scale = _loss_scaler.state["scale"]
+
+            def _scaled():
+                out = compute(model, *batch)
+                return (out[0] * scale.astype(out[0].dtype),) + tuple(out[1:])
+
+            out, grad = nn.value_and_grad(model, _scaled)()
+            inv = 1.0 / scale
+            grad = tree_map(lambda g: (g.astype(mx.float32) * inv).astype(g.dtype), grad)
+            return (out[0] / scale.astype(out[0].dtype),) + tuple(out[1:]), grad
 
         def _accumulate_weighted_grad(grad, toks_f, prev_state):
-            """Accumulate token-weighted grads without distributed collectives."""
             if prev_state is not None:
                 prev_grad, prev_toks = prev_state
-                # stop_gradient: accumulated grads are state, not something to
-                # differentiate through; keeps CCE-style VJPs from corrupting
-                # the carried bf16 accumulation graph.
+                # Accumulated grads are state: stop_gradient keeps CCE-style VJPs from corrupting the bf16 accumulation graph.
                 prev_grad = tree_map(mx.stop_gradient, prev_grad)
                 prev_toks = mx.stop_gradient(prev_toks)
                 grad = tree_map(
@@ -6627,7 +6464,6 @@ class MLXTrainer:
             return grad, toks_f
 
         def _scored(batch_data):
-            """``stats`` is None for every SFT and VLM loss, which report none."""
             scored, grad = _loss_and_grad(batch_data)
             stats = scored[2] if len(scored) > 2 else None
             return scored[0], scored[1], stats, grad
@@ -6637,15 +6473,29 @@ class MLXTrainer:
             lvalue, toks, stats, grad = _scored(batch_data)
             toks_f = toks.astype(mx.float32)
             grad, toks_f = _accumulate_weighted_grad(grad, toks_f, prev_state)
-            # Carried as state across loop iterations, or reduced eagerly
-            # outside mx.compile under DDP.
             grad = tree_map(mx.stop_gradient, grad)
             toks_f = mx.stop_gradient(toks_f)
             return lvalue, toks, stats, (grad, toks_f)
 
-        # Unified step for VLM (dict batch) and text (tuple batch) training.
-        def step_fn(batch_data, prev_state, do_update):
-            lvalue, toks, stats, grad = _scored(batch_data)
+        _layers = _get_transformer_layers(model) or ()
+        _num_layers = len(_layers)
+        _keep_layers = None
+        if _num_layers and distributed_world_size <= 1 and gradient_checkpointing_applied(model):
+            _limit_gb = getattr(self, "_memory_limits_applied", {}).get("memory_limit_gb", 0.0)
+            # Full logits, fp32 layers and compiled losses are measured, not estimated.
+            _estimable = use_cce and _compiled_loss_fn is None and not computes_in_fp32(_layers[0])
+            _keep_layers = KeepLayers(
+                _num_layers, keep_layers_setting(), memory_budget(1e9 * _limit_gb), _attention_heads(model),
+                layer_sizes(getattr(model, "_config", None)) if _estimable else None, trained_bytes(model),
+            )
+            if _keep_layers.fixed == 0:
+                _keep_layers = None
+        self._keep_layers = _keep_layers
+
+        # `kept` is a constant of the compiled step, so each count compiles its own.
+        def step_fn(batch_data, prev_state, do_update, kept=0):
+            with checkpointed_layers(_num_layers - kept):
+                lvalue, toks, stats, grad = _scored(batch_data)
 
             if _direct_single_step_update:
                 grad_norm = _apply_update_direct(grad, toks.astype(mx.float32))
@@ -6740,8 +6590,7 @@ class MLXTrainer:
             and _use_compile
             and not _ddp_compile_local_grad
         ):
-            # Lazy optimizer state would give one signature two cache entries;
-            # init now (keeps resumed state) and refresh the captured, maybe replaced, entry.
+            # Lazy optimizer state would give one signature two cache entries; init keeps resumed state.
             try:
                 optimizer.init(model.trainable_parameters())
                 state[1] = optimizer.state
@@ -6802,11 +6651,20 @@ class MLXTrainer:
             )
             return lvalue, toks, stats, local_state, None
 
+        # ml-explore/mlx#4991; only the env variable opts out: an in-process 0 cannot be told from unset.
+        _compile_recompute = (
+            tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33)
+            and "MLX_COMPILE_RECOMPUTE" not in os.environ
+            and not gradient_checkpointing_applied(model)
+        )
+
+        _recomputing = recompute_in_backward if _compile_recompute else (lambda fn, captured: fn)
+
         if _use_compile:
             _uncompiled_step_fn = step_fn
             if _ddp_compile_local_grad:
                 _compile_state = [
-                    model.state, mx.random.state, *_reference_compile_state,
+                    live_state(model), mx.random.state, *_extra_compile_state,
                 ]
                 _main_print(
                     "Unsloth: mx.compile enabled for MLX DDP local "
@@ -6817,15 +6675,13 @@ class MLXTrainer:
                 _compile_setup_error = None
                 _compile_setup_abort = None
                 try:
-                    _compiled_local_grad_step = mx.compile(
+                    _compiled_local_grad_step = reads_batch_rows(model, _recomputing(mx.compile(
                         _local_grad_step,
                         inputs=_compile_state,
                         outputs=_compile_state,
-                    )
+                    ), _compile_state))
                 except BaseException as e:
-                    # Ordinary failures fall back to eager, but an interrupt
-                    # must abort through the consensus instead of silently
-                    # downgrading the run.
+                    # An interrupt must abort through the consensus, not silently downgrade the run to eager.
                     if isinstance(e, Exception):
                         _compile_setup_error = e
                     else:
@@ -6881,7 +6737,7 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = mx.compile(step_fn, inputs=state, outputs=state)
+                    step_fn = reads_batch_rows(model, _recomputing(mx.compile(step_fn, inputs=state, outputs=state), state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)
@@ -6900,31 +6756,19 @@ class MLXTrainer:
             step_fn = _ddp_eager_local_step_fn
 
         eval_batches = None
-        # (split_name, prompt_text, prompt_token_ids), filled by the plan
-        # builder's own pass so the eval dataset is never read twice.
+        # (split_name, prompt_text, prompt_token_ids), filled by the plan builder's own pass over the eval dataset.
         _generation_source = []
 
         _samples_prompts = bool(getattr(args, "generate_during_eval", False))
         _generation_budget = {}
 
         def _format_preference_split(split_name, split):
-            """Format a preference split's rows here, so the plan is told not to.
-
-            One call per row, whatever else reads the split: a formatting_func
-            that varies between calls, or consumes what it is given, would
-            otherwise have one example sampled and a different one scored. Only
-            the preference plan hands its formatting over; every other eval path
-            formats inside its own builder, so this wraps nothing they see --
-            it would format their rows a second time and hide a sized dataset
-            behind a generator.
-            """
+            """Call formatting_func once per row: it may vary between calls or consume its input."""
             if _samples_prompts:
                 _generation_budget[split_name] = [
                     0, int(args.num_generation_prompts),
                 ]
-            # The plan builder iterates to exhaustion, so hold the split to the
-            # length it declares: a longer one scores unvalidated rows, an
-            # endless one hangs.
+            # The plan builder iterates to exhaustion, so hold the split to its declared length.
             try:
                 expected = len(split)
             except (TypeError, AttributeError):
@@ -6948,15 +6792,7 @@ class MLXTrainer:
                 )
 
         def _capture_generation_prompt(split_name, prompt_text):
-            """Keep a sampler prompt from the rendering the scorer already did.
-
-            Rendering is not required to be a pure function of the row -- a chat
-            template may carry state -- so the prompt that is sampled is the one
-            the scorer rendered, not a second rendering of the same row. Keeping
-            text and token ids rather than the row is what makes that safe: an
-            iterable is free to yield one row object it rewrites every time, and
-            sampling reads these only once the pass has finished.
-            """
+            """Keep the scorer's rendered prompt, not the row: templates may carry state and iterables may reuse rows."""
             budget = _generation_budget.get(split_name)
             if budget is None or budget[0] >= budget[1]:
                 return
@@ -7002,13 +6838,7 @@ class MLXTrainer:
                 _sampling_reference.release()
 
         def _prepare_eval_batches():
-            """Materialize eval batches the first time evaluation is requested.
-
-            Deferred so a callback can request evaluation even when the static
-            eval cadence is off. Every rank enters this together (the eval
-            control flag is rank-synced), so the collective create_batches call
-            stays in lockstep.
-            """
+            """Every rank must enter this together: batch creation is collective."""
             nonlocal eval_batches
             if eval_batches is not None or self.eval_dataset is None:
                 return eval_batches
@@ -7021,7 +6851,6 @@ class MLXTrainer:
                 eval_batches = _labeled_eval
             else:
                 def _create_eval_batches(eval_dataset, _split_name=None):
-                    """Build evaluation batches for one dataset split."""
                     if self.preference_kind == "grpo":
                         plan = create_grpo_eval_plan(
                             eval_dataset, self.tokenizer,
@@ -7064,9 +6893,7 @@ class MLXTrainer:
                             **self._preference_vision_options(),
                         )
                     if self.preference_kind:
-                        # Sequential, so every evaluation scores the same
-                        # batches in the declared order. grad_accum=1 leaves each
-                        # batch's normalizers describing only itself.
+                        # grad_accum=1 leaves each batch's normalizers describing only itself.
                         return create_preference_batch_plan(
                             _format_preference_split(_split_name, eval_dataset),
                             self.tokenizer,
@@ -7117,7 +6944,6 @@ class MLXTrainer:
                     )
 
                 def _create_every_eval_split():
-                    """Build every eval split, in the order the user declared."""
                     if isinstance(self.eval_dataset, dict):
                         return {
                             key: _create_eval_batches(self.eval_dataset[key], key)
@@ -7151,7 +6977,6 @@ class MLXTrainer:
                     )
                 )
                 if lazy_eval:
-                    # A lazy view has no length to report.
                     _main_print(
                         f"Unsloth: Eval enabled every {_eval_steps} steps "
                         "(lazy text batches)."
@@ -7182,37 +7007,7 @@ class MLXTrainer:
             )
 
         def _fire(event, **kwargs):
-            """Dispatch an HF callback event on every rank, like HF Trainer.
-
-            HF invokes callbacks per process and expects host I/O to self-gate
-            on state.is_world_process_zero (seeded per rank in
-            _init_callback_state, same as on_init_end). Dispatching on rank 0
-            alone leaves the peers' process-local training state un-mutated: an
-            on_pre_optimizer_step callback overriding optimizer.learning_rate
-            would update rank 0 only, so the peers apply the same all-reduced
-            gradient with a different LR and the replicas silently diverge.
-            Control-flag divergence is reconciled by the caller (_sync_stop for
-            the stop flag, _distributed_sync_control_actions for log/eval/save).
-
-            A callback that raises on one rank must not unwind that rank alone:
-            the peers would return here and hang at the next collective. Route
-            the failure through the distributed consensus path (all ranks call
-            _fire in lockstep) so every rank aborts with the original error
-            surfaced. Single-process keeps re-raising the original exception
-            unchanged.
-
-            Interrupts (KeyboardInterrupt/SystemExit and any other
-            BaseException) are captured for the same reason the evaluation,
-            batch-fetch and checkpoint paths capture them: a rank-local Ctrl-C
-            delivered while a rank is inside a callback -- ordinary with a
-            stock host-I/O callback that self-gates on is_world_process_zero,
-            so only one rank spends time in it -- would otherwise skip the
-            consensus below and strand the peers inside it with no timeout and
-            no way to signal them out. _raise_distributed_failure_from_any
-            re-raises a non-Exception unwrapped and without mutating trainer
-            state, so the interrupted rank still exits with the original
-            interrupt.
-            """
+            """Dispatch on every rank, as HF does; any failure or interrupt goes through consensus so peers do not hang."""
             call_error = None
             try:
                 self.control = self.callback_handler.call_event(
@@ -7230,20 +7025,11 @@ class MLXTrainer:
                 raise call_error
 
         def _sync_stop():
-            """Propagate a callback stop request to every rank in lockstep.
-
-            _sync_callback_stop copies control.should_training_stop into
-            stop_requested on rank 0; _distributed_should_stop all-reduces the
-            OR of stop_requested so no rank is left spinning while rank 0 exits.
-            """
             self._sync_callback_stop()
             return self._distributed_should_stop()
 
         def _sync_epoch_stop():
-            """OR-reduce control.should_epoch_stop across ranks (the epoch-scoped
-            analogue of _sync_stop). Every rank sees the same result, so when the
-            honoring below skips the rest of the epoch each rank skips the same
-            micro-batches and DDP stays in lockstep."""
+            """OR-reduce should_epoch_stop so every rank skips the same micro-batches."""
             return self._distributed_any_flag(self.control.should_epoch_stop)
 
         self.callback_handler.train_dataloader = batches if batches is not None else batch_iter
@@ -7273,6 +7059,8 @@ class MLXTrainer:
                 if _compile_scope == "full_step"
                 else f"compile={_compile_scope}"
             )
+            if _compile_recompute:
+                features.append("recompute")
         elif _compile_decision is not None:
             features.append(f"compile={_compile_decision.support_state}")
         if use_lora_plus:
@@ -7299,29 +7087,14 @@ class MLXTrainer:
                 )
 
         model.train()
-        # HF's include_num_input_tokens_seen gate: "no"/False (its default, and the
-        # one _ensure_callback_args_compat applies) skips input-token counting
-        # entirely. The remaining values select the counting MODE ("non_padding"
-        # vs "all"/True). Read once so the branch is identical on every rank.
         input_token_mode = getattr(args, "include_num_input_tokens_seen", False)
         # GRPO counts its prompt and completion tokens as it generates, as TRL does.
         track_input_tokens = input_token_mode not in ("no", False) and preference_kind != "grpo"
-        # HF reads the pad id off self.processing_class for the "non_padding"
-        # fallback; this trainer's processing class is processor-or-tokenizer.
         input_token_pad_id = getattr(
             self.processor or self.tokenizer, "pad_token_id", None,
         ) if track_input_tokens else None
         start_time = time.perf_counter()
-        # Metric accumulators are split into a "committed" window (loss/tokens
-        # from optimizer steps that have already been APPLIED to the model but not
-        # yet logged) and a "pending" window (the micro-batches of the current
-        # accumulation window, which have NOT yet updated the model). HF only ever
-        # folds a completed optimizer step's loss into the logged tr_loss and never
-        # logs a not-yet-applied partial window (_maybe_log_save_evaluate logs only
-        # when state.global_step > _globalstep_last_logged, and its last epoch batch
-        # is force-applied as an optimizer step). Mirroring that split keeps a forced
-        # log (epoch-end / callback) and the post-loop flush emitting only committed
-        # metrics, while an abandoned partial window drops only its pending part.
+        # Pending counters hold micro-batches not yet applied to the model; as in HF, logs exclude them.
         losses = 0
         n_tokens = 0
         steps = 0
@@ -7335,55 +7108,33 @@ class MLXTrainer:
         pending_stats = None
         trained_tokens = 0
         train_time = 0
-        # Wall clock for the PENDING window, split like the loss/token counters
-        # above: charging a forced log the pending micro-batches' time would
-        # understate its tokens/s and hide that time from the window that owns it.
+        # Wall clock of the pending window; charging it to a forced log would understate tokens/s.
         pending_time = 0
         grad_accum_state = None
         accum_progress = 0
         batches_per_epoch = self._callback_batches_per_epoch(batches)
-        # A streaming source materializes no `batches`, but a supported streaming
-        # num_train_epochs run still has a known epoch length: _prepare_data
-        # resolved it into _streaming_epoch_batch_count and rejected any source
-        # whose per-pass micro-batches are not divisible by grad_accum, so every
-        # boundary lands on an optimizer step. HF drives the epoch lifecycle off
-        # exactly this quantity whenever the dataloader reports a length, which an
-        # IterableDataset with __len__ does. Without it the epoch events never
-        # fired and state.epoch stayed None for the whole run.
+        # Streaming epoch runs have a known length; without it epoch events never fire and state.epoch stays None.
         if batches is None and batch_iter is not None and not batches_per_epoch:
             batches_per_epoch = int(
                 getattr(self, "_streaming_epoch_batch_count", 0) or 0
             ) or None
-        # A length-less stream has no dataset boundaries, but HF still runs ONE
-        # conceptual epoch over a synthetic horizon of max_steps * grad_accum, since
-        # num_train_epochs = sys.maxsize only means "re-iterate as needed" and its
-        # loop body runs once (measured identical on 4.x and 5.x). state.epoch needs
-        # the same quantity anyway: WandbCallback.on_save does round(state.epoch, 2)
-        # and raises TypeError on None.
+        # HF runs a length-less stream as one epoch of max_steps * grad_accum; WandbCallback.on_save needs state.epoch.
         stream_epoch_microbatches = None
         if not batches_per_epoch and batch_iter is not None:
             _stream_max_steps = int(getattr(args, "max_steps", 0) or 0)
             if _stream_max_steps > 0:
                 stream_epoch_microbatches = _stream_max_steps * grad_accum
-        # Epoch length the CALLBACK lifecycle uses: the real dataset pass when there
-        # is one, HF's synthetic horizon otherwise. Deliberately a separate name from
-        # batches_per_epoch, because honoring should_epoch_stop skips to the next
-        # boundary and for a length-less stream that would drain a producer that
-        # cannot replay (HF restarts its iterator instead), so _honor_epoch_stop_skip
-        # stays on batches_per_epoch. Equal to it whenever it is set.
+        # Separate from batches_per_epoch: an epoch stop on a length-less stream would drain an unreplayable producer.
         epoch_event_microbatches = batches_per_epoch or stream_epoch_microbatches
 
         def _run_callback_epoch_begin(epoch_value):
-            """Dispatch one epoch-begin event at a dataset boundary (rank 0)."""
             self.state.epoch = epoch_value
-            # HF resets should_epoch_stop at on_epoch_begin so a per-epoch stop
-            # from a prior epoch does not leak into this one.
+            # HF resets should_epoch_stop here so a stop from a prior epoch does not leak into this one.
             self.control.should_epoch_stop = False
             _fire("on_epoch_begin")
             _sync_stop()
 
         def _maybe_callback_epoch_begin(microstep):
-            """Dispatch epoch-begin at finite dataset boundaries."""
             if (not epoch_event_microbatches
                     or (microstep - 1) % epoch_event_microbatches != 0):
                 return False
@@ -7393,38 +7144,24 @@ class MLXTrainer:
             return True
 
         def _maybe_callback_epoch_end(microstep, current_step, grad_norm):
-            """Dispatch epoch-end after an optimizer step at a dataset boundary."""
             if (not epoch_event_microbatches
                     or microstep % epoch_event_microbatches != 0):
                 return
             self.state.epoch = microstep / epoch_event_microbatches
-            # The loop's own "epoch" strategy cadence, raised where HF's flow
-            # raises it and folded into the same control flags, so it is a no-op
-            # when a DefaultFlowCallback is installed to raise it too.
+            # The "epoch" strategy cadence sets the same flags as HF's flow, so it is a no-op alongside DefaultFlowCallback.
             self._request_epoch_cadence_actions()
             _fire("on_epoch_end")
-            # A rank-dependent on_epoch_end callback can request log/eval/save on
-            # a subset; sync before the collective actions so peers stay in lockstep.
+            # Callbacks may request actions on a subset of ranks; sync before the collective actions.
             self._distributed_sync_control_actions()
             if self.control.should_log or self.control.should_evaluate or self.control.should_save:
                 _run_callback_control_actions(current_step, grad_norm)
             _sync_stop()
 
         def _run_training_log(current_step, grad_norm):
-            """Emit one MLX/HF training log from accumulated loss counters.
-
-            The loss/token totals are all-reduced so every rank logs the same
-            global figures. Printing and the native step callbacks run on rank 0;
-            on_log fires on every rank and self-gates on is_world_process_zero.
-            """
+            """All-reduces the totals: call it on every rank."""
             nonlocal losses, n_tokens, supervised_tokens, steps, train_time, trained_tokens
             nonlocal metric_stats
-            # Nothing accumulated since the last log: a callback can force
-            # should_log again on a step that already logged, and the accumulators
-            # are plain-int 0 after a reset, so .item() below would raise and a real
-            # log would divide by zero. Skip like HF, which guards on
-            # global_step > _globalstep_last_logged. steps advances identically on
-            # every rank, so no rank reaches the all-sum without the others.
+            # A callback can force a log with nothing accumulated: .item() on the plain int counters would then raise.
             if steps == 0:
                 self.control.should_log = False
                 return
@@ -7447,8 +7184,7 @@ class MLXTrainer:
             peak_mem = mx.get_peak_memory() / 1e9
 
             self._train_loss_history.append(train_loss)
-            # metric_losses is already sum(loss * tokens) over the window, so these
-            # totals give the exact global mean whatever the boundaries were.
+            # metric_losses is sum(loss * tokens), so these totals give the exact global mean.
             self._train_loss_token_sum += float(metric_losses.item())
             self._train_loss_token_total += optimization_count
             grad_norm_val = (
@@ -7473,10 +7209,17 @@ class MLXTrainer:
                 f"Grad: {grad_norm_val:.4f} | "
                 if grad_norm_val is not None else ""
             )
+            scale_text = ""
+            if _loss_scaler is not None:
+                _ls_now = _loss_scaler.state_dict()
+                scale_text = f"Scale: {_ls_now['scale']:g} | " + (
+                    f"Skipped: {_ls_now['skipped']} | " if _ls_now["skipped"] else ""
+                )
             _main_print(
                 f"  Step {current_step}/{total_steps} | "
                 f"Loss: {train_loss:.4f} | "
                 f"{grad_text}"
+                f"{scale_text}"
                 f"LR: {lr_val:.2e} | "
                 f"Tok/s: {tokens_sec:.0f} | "
                 f"Peak: {peak_mem:.2f} GB"
@@ -7514,23 +7257,16 @@ class MLXTrainer:
                     _main_print(format_completions(
                         batches.completions, current_step, args.num_completions_to_print,
                     ))
-            # HF's Trainer.log stamps the epoch onto every payload, so a persisted
-            # log_history entry keeps it after state.epoch has moved on.
+            # HF's Trainer.log stamps the epoch onto every payload.
             if self.state.epoch is not None:
                 logs["epoch"] = self.state.epoch
             self.control.should_log = False
-            # Every rank appends, like HF Trainer.log: on_log now fires on all
-            # ranks, so a peer callback must see the entry it is notified about.
+            # Every rank appends: on_log fires on all ranks and callbacks must see the entry.
             record = dict(logs)
             record["step"] = self.state.global_step
             self.state.log_history.append(record)
             _fire("on_log", logs=logs)
-            # on_log may itself request an eval or save (HF checks
-            # should_evaluate/should_save after logging in the same step). Sync now:
-            # the caller's should_eval / should_save branches run collective eval +
-            # rank-0-guarded saves, so a request raised on a subset of ranks would
-            # make those ranks enter _run_eval/_run_checkpoint while the rest skip
-            # them and hang at the collective. No-op at world 1.
+            # on_log may request an eval or save on some ranks only, which would hang the collectives.
             self._distributed_sync_control_actions()
 
             losses = 0
@@ -7564,12 +7300,7 @@ class MLXTrainer:
                 defaults = self._generation_defaults
                 started = time.perf_counter()
                 def _decode(label, decode_model):
-                    """Decode on every rank, or on none of them.
-
-                    A rank that unwinds never reaches the
-                    _distributed_should_stop() collective below and strands its
-                    peers, so join a consensus first and skip together.
-                    """
+                    """Decode on every rank or on none: a rank that unwinds alone strands its peers at the next collective."""
                     result = None
                     local_error = None
                     try:
@@ -7610,8 +7341,7 @@ class MLXTrainer:
                     with _sampling_reference.activate(model) as reference_model:
                         reference = _decode("reference", reference_model)
                     if reference is None:
-                        # The policy half alone is indistinguishable from what an
-                        # unreferenced objective publishes, hiding the failure.
+                        # Publishing the policy half alone would hide the reference failure.
                         self.last_generation_samples = []
                         return
             elapsed = time.perf_counter() - started
@@ -7648,13 +7378,11 @@ class MLXTrainer:
                     )
 
         def _run_eval(current_step):
-            """Run eval and dispatch MLX/HF eval callbacks in DDP lockstep."""
             current_eval_batches = _prepare_eval_batches()
             if not current_eval_batches:
                 self.control.should_evaluate = False
                 return False
-            # Pause the training prefetch producer for the eval: it shares the
-            # tokenizer/processor this eval pass re-enters.
+            # The prefetch producer shares the tokenizer/processor this eval pass re-enters.
             _pf = (
                 self._mlx_prefetch_control.get("prefetcher")
                 if getattr(self, "_mlx_prefetch_control", None) else None
@@ -7674,15 +7402,7 @@ class MLXTrainer:
                 if _pf is not None:
                     _pf.resume()
             model.train()
-            # An external cancel makes _evaluate_batch_totals skip every remaining
-            # batch, so eval_loss is 0.0 from an evaluation that never ran.
-            # Dispatching it resets EarlyStoppingCallback's patience and latches a
-            # best watermark no real evaluation can beat, both persisted by
-            # _run_checkpoint. Drop it and restore the last real metrics. A
-            # CALLBACK stop cannot reach here: it stays in should_training_stop
-            # until after this step's actions, so it still gets its evaluation.
-            # OR-reduced so a cancel landing on one rank cannot strand its peers
-            # in _fire.
+            # An external cancel makes _evaluate_batch_totals skip batches, so eval_loss is bogus; hide it from callbacks.
             if self._distributed_should_stop():
                 self._last_eval_metrics = _metrics_before_eval
                 self.control.should_evaluate = False
@@ -7714,7 +7434,6 @@ class MLXTrainer:
                                 args.num_completions_to_print,
                             ))
             elif ppl is None:
-                # No per-token likelihood to exponentiate.
                 _scores = self._last_eval_metrics or {}
                 _margin = _scores.get("eval_rewards/margins", float("nan"))
                 # KTO rows are unpaired, so there is no accuracy; TRL logs its KL.
@@ -7742,8 +7461,7 @@ class MLXTrainer:
                 try:
                     _sample_generations(current_step)
                 except Exception as e:
-                    # A diagnostic must not take the run down, nor discard the
-                    # evaluation that succeeded but is logged only below.
+                    # A diagnostic must not take the run down or discard the evaluation logged below.
                     _main_print(f"Unsloth: generate_during_eval failed: {e}")
                 finally:
                     self.model.train()
@@ -7755,51 +7473,27 @@ class MLXTrainer:
                         _main_print(f"Unsloth: eval callback error: {e}")
 
             metrics = self._last_eval_metrics or {}
-            # Same epoch stamp. Rebound rather than mutated so the checkpoint's
-            # eval_metrics payload stays exactly as evaluated.
+            # Rebound rather than mutated so the checkpoint's eval_metrics payload stays as evaluated.
             if self.state.epoch is not None:
                 metrics = {**metrics, "epoch": self.state.epoch}
             record = dict(metrics)
             record["step"] = self.state.global_step
             self.state.log_history.append(record)
             _fire("on_log", logs=dict(metrics))
-            # Clear AFTER the eval on_log and just before on_evaluate, where HF
-            # clears it. Clearing earlier lets an on_log callback's fresh
-            # should_evaluate=True survive, so a boundary step evaluates twice.
+            # Clear after on_log, like HF: an on_log callback re-requesting eval would otherwise evaluate twice.
             self.control.should_evaluate = False
             _fire("on_evaluate", metrics=metrics)
-            # on_log/on_evaluate may each request a log/eval/save, and HF checks
-            # should_save after on_evaluate in the same step. Sync the flags first:
-            # both branches run collective code, so a request raised on a subset of
-            # ranks would strand the rest. Mirrors the on_log sync in
-            # _run_training_log.
+            # Callbacks may request actions on some ranks only, which would strand the rest in collectives.
             self._distributed_sync_control_actions()
             improved = self._update_callback_best_metric(metrics)
-            # save_strategy="best": DefaultFlowCallback never raises this one, so
-            # HF's Trainer core decides it right after the evaluation and ASSIGNS
-            # rather than ORs (_maybe_log_save_evaluate, 4.x and 5.x alike). The
-            # assignment matters: an evaluation that did not improve also clears a
-            # save another source requested for this step, which is how "best"
-            # writes only improving checkpoints. Rank-consistent without a
-            # collective: metrics are all-reduced and best_metric advances
-            # identically everywhere.
+            # HF assigns rather than ORs for "best": a non-improving eval also clears a save requested elsewhere.
             if self._best_save_strategy_enabled():
                 self.control.should_save = improved
-            # An external cancel is OR-reduced here so every rank agrees on
-            # stop_requested before the divergent best-model / early-stopping
-            # branch in _run_best_tracking, whose rank-0-guarded save would
-            # otherwise hang peers. A callback stop from on_step_end / on_evaluate
-            # is deliberately NOT latched yet: HF runs _determine_best_metric and
-            # writes this step's checkpoint BEFORE honoring should_training_stop,
-            # so latching here would make _run_best_tracking (gated on not
-            # stop_requested) skip a valid, improving eval and leave
-            # load_best_model_at_end restoring a stale model. The caller's tail
-            # _sync_stop() applies it after best tracking and the same-step save.
+            # Syncs external cancels only; latching a callback stop here would skip best tracking for this eval.
             self._distributed_should_stop()
             return True
 
         def _run_best_tracking(current_step):
-            """Update native best-model + early-stopping state in DDP lockstep."""
             _track = not self.stop_requested and (
                 getattr(args, "load_best_model_at_end", False)
                 or int(getattr(args, "early_stopping_patience", 0) or 0) > 0
@@ -7829,10 +7523,7 @@ class MLXTrainer:
                 self.state.best_global_step = current_step
                 self.state.best_model_checkpoint = f"{args.output_dir}/best"
                 self._es_patience_counter = 0
-                # Bookkeeping runs on every rank to keep early-stopping in
-                # lockstep; only rank 0 writes output_dir/best. Sync save
-                # failures so a rank-0 error does not hang peers at the next
-                # collective.
+                # Bookkeeping runs on every rank to keep early stopping in lockstep; only rank 0 writes.
                 best_save_error = None
                 if is_main_process:
                     try:
@@ -7857,14 +7548,7 @@ class MLXTrainer:
                     self._early_stopped = True
 
         def _run_checkpoint(current_step):
-            """Save a step checkpoint (rank 0) and dispatch HF on_save."""
-            # Fold the committed-but-unlogged window into the totals WRITTEN to the
-            # checkpoint, or a save cadence out of phase with the log cadence
-            # persists totals covering fewer steps than its own global_step. Only
-            # the payload is adjusted, so _run_training_log does not double count.
-            # The all-sum runs on every rank before the rank-0 write guard, and is
-            # skipped at steps == 0 where the accumulators are plain ints. The
-            # pending window is excluded.
+            # Fold the unlogged window into the written totals only, so _run_training_log does not double count.
             ckpt_loss_sum = float(self._train_loss_token_sum)
             ckpt_loss_total = int(self._train_loss_token_total)
             ckpt_committed_steps = steps
@@ -7876,8 +7560,7 @@ class MLXTrainer:
                 ckpt_loss_total += int(_ckpt_tokens.item())
             checkpoint_error = None
             checkpoint_written = False
-            # Declared here too: the on_save guard below reads it on every rank,
-            # and only rank 0 enters the write block that assigns it.
+            # The on_save guard below reads this on every rank, but only rank 0 assigns it.
             checkpoint_complete = False
             if is_main_process:
                 ckpt_dir = f"{args.output_dir}/checkpoint-{current_step}"
@@ -7888,11 +7571,7 @@ class MLXTrainer:
                         _main_print(f"  Unsloth: skipped checkpoint ({e})")
                     else:
                         checkpoint_written = True
-                        # Also write optimizer + trainer state so
-                        # resume_from_checkpoint restores Adam moments, step
-                        # counter, loss history, and best-model / early-stopping
-                        # tracking. Best-effort: the adapter save already
-                        # succeeded, so log failures but keep it.
+                        # Best-effort: the adapter save already succeeded, so a resume-state failure is only logged.
                         try:
                             save_optimizer_state(optimizer, ckpt_dir)
                             if _sync_reference:
@@ -7900,10 +7579,6 @@ class MLXTrainer:
                             save_trainer_state(
                                 {
                                     "global_step": current_step,
-                                    # HF checkpoints TrainerState wholesale, so
-                                    # epoch travels with global_step and a resumed
-                                    # run reports progress from on_train_begin.
-                                    # Same key name as trainer_state.json.
                                     "epoch": self.state.epoch,
                                     "train_loss_history": list(
                                         self._train_loss_history
@@ -7913,17 +7588,15 @@ class MLXTrainer:
                                     "best_metric": self._best_metric,
                                     "best_step": self._best_step,
                                     "es_patience_counter": self._es_patience_counter,
-                                    # Persist the callback-visible input-token
-                                    # counter so a token-budget stopping callback
-                                    # does not restart at 0 on resume (HF saves
-                                    # num_input_tokens_seen in trainer_state.json).
+                                    **(
+                                        {"loss_scale": _loss_scaler.state_dict()}
+                                        if _loss_scaler is not None else {}
+                                    ),
+                                    # Keeps a token-budget stopping callback from restarting at 0 on resume.
                                     "num_input_tokens_seen": int(
                                         self.state.num_input_tokens_seen
                                     ),
-                                    # HF's TrainerState watermark, persisted
-                                    # wholesale by _save_checkpoint. It advances
-                                    # on every eval, so it is non-null even when
-                                    # "best_metric"/"best_step" above are null.
+                                    # HF's TrainerState watermark: it can be set even when best_metric/best_step above are null.
                                     "callback_best_metric": (
                                         None if self.state.best_metric is None
                                         else float(self.state.best_metric)
@@ -7932,14 +7605,8 @@ class MLXTrainer:
                                         None if self.state.best_global_step is None
                                         else int(self.state.best_global_step)
                                     ),
-                                    # HF writes this into every checkpoint;
-                                    # without it the field stays permanently
-                                    # empty and no later release can recover it.
                                     "stateful_callbacks":
                                         self._export_callback_states(),
-                                    # HF's trainer_state.json carries the full
-                                    # log_history; without it a resumed run
-                                    # loses every pre-resume entry.
                                     "log_history": list(self.state.log_history),
                                     "preference_reference": getattr(
                                         self, "_preference_reference_provenance", None,
@@ -7968,23 +7635,13 @@ class MLXTrainer:
                 checkpoint_error,
             )
             self.control.should_save = False
-            # HF fires on_save only after _save_checkpoint writes to disk. A fully
-            # frozen model raises ValueError and skips the write, and a failed
-            # optimizer/trainer-state write leaves a directory that cannot be
-            # resumed from, so neither should be advertised to hub uploaders or
-            # checkpoint trackers. The write is rank 0 only, so broadcast the
-            # outcome and fire on_save on every rank together, or the rank that
-            # skips it strands its peers at the _fire consensus collective.
+            # Only a complete checkpoint is advertised; broadcast the outcome so all ranks enter _fire together.
             checkpoint_written_any = self._distributed_status_mask(
                 1 if (is_main_process and checkpoint_written and checkpoint_complete)
                 else 0
             ) > 0
             if checkpoint_written_any:
-                # HF's _save_checkpoint records the best checkpoint's path on
-                # every save, so on_save and on_train_end callbacks can find it.
-                # Without this the field stayed None for the whole run whenever
-                # best tracking is callback-side rather than native, and no
-                # integration could locate a checkpoint that was on disk.
+                # HF records the best checkpoint's path on every save, so on_save and on_train_end callbacks can find it.
                 _best_step = self.state.best_global_step
                 if _best_step:
                     _best_dir = f"{args.output_dir}/checkpoint-{int(_best_step)}"
@@ -7994,11 +7651,7 @@ class MLXTrainer:
                 _fire("on_save")
 
         def _run_callback_control_actions(current_step, grad_norm):
-            """Run log/eval/save actions requested by callback control flags.
-
-            Callers sync the control action flags across ranks before invoking
-            this so the collective log/eval/save paths run in lockstep.
-            """
+            """Callers must sync the control flags across ranks first: these paths run collectives."""
             if self.control.should_log:
                 _run_training_log(current_step, grad_norm)
             if self.control.should_evaluate:
@@ -8007,22 +7660,13 @@ class MLXTrainer:
             if self.control.should_save:
                 _run_checkpoint(current_step)
 
-        # When resuming, start batch_idx at the resume position so the visit
-        # mapping (plan-provided for finite plans, modulo for eager lists)
-        # lands on the same batch the original run would have seen next. Once an
-        # epoch's tail forces a step, global_step no longer maps flatly onto
-        # micro-batches, so rebuild the cursor per epoch like HF does; otherwise
-        # the resume skips the next epoch's opening micro-batch and cycles into
-        # a pass num_train_epochs never authorised.
+        # Once an epoch's tail forces a step, global_step no longer maps flatly onto micro-batches.
         _resume_microstep = _mlx_resume_microstep(
             _resume_step, _epoch_flush_microbatches, grad_accum,
         )
         batch_idx = _resume_microstep
 
-        # Streaming mode: fast-forward the iterator to the resume position.
-        # The seed is the same and create_batches/iterate_*_batches is
-        # deterministic, so consuming N batches gives us the same data
-        # ordering the killed run would have produced.
+        # The stream is deterministic for a seed, so consuming the skipped batches restores the data order.
         if _resume_step > 0 and batch_iter is not None and not _prefetch_active:
             for _ in range(_resume_microstep):
                 fast_forward_error = None
@@ -8045,21 +7689,13 @@ class MLXTrainer:
                 elif fast_forward_error is not None:
                     raise fast_forward_error
 
-        # Finite VLM plans: replay the skipped micro-batches' preprocessing.
-        # The eager builder produced every scheduled batch up front, so the
-        # killed run had already run the processor over the skipped region and
-        # a stochastic preprocessing pipeline was past it. Rebuilding (and
-        # discarding) them here keeps the resumed run on the same augmentation
-        # stream an uninterrupted run used, exactly as the streaming branch
-        # above fast-forwards its iterator.
+        # Replay skipped preprocessing so stochastic augmentation matches an uninterrupted run.
         if _resume_step > 0 and batch_iter is None and isinstance(
             batches, FiniteVLMBatchPlan,
         ):
             fast_forward_error = None
             try:
-                # The same cursor the fetch and the streaming fast-forward use:
-                # the flat product over-advances the augmentation stream once an
-                # epoch's tail has forced a step.
+                # A flat step * grad_accum product would over-advance once an epoch's tail has forced a step.
                 batches.advance_preprocessing(_resume_microstep)
             except BaseException as e:
                 fast_forward_error = e
@@ -8137,8 +7773,8 @@ class MLXTrainer:
                 if _eager_refetchable(batches):
                     batch_data = batches[scheduled_index]
                 state = [
-                    model.state, optimizer.state, mx.random.state,
-                    *_reference_compile_state,
+                    live_state(model), optimizer.state, mx.random.state,
+                    *_extra_compile_state,
                 ]
                 local_error = None
                 try:
@@ -8155,32 +7791,11 @@ class MLXTrainer:
             return result
 
         def _honor_epoch_stop_skip(it_val, current_step, grad_norm):
-            """End the current epoch early for a should_epoch_stop callback.
-
-            Fires the truncated epoch's on_epoch_end plus any synced log/eval/save,
-            fast-forwards the batch cursor to the next epoch boundary, and shrinks
-            the optimizer-step budget so the loop does not cycle
-            batches[batch_idx % len(batches)] into extra data passes. Caller has
-            confirmed _sync_epoch_stop() and a mid-epoch position
-            (it_val % batches_per_epoch != 0). Returns the new `it` at the boundary.
-            All arithmetic is rank-consistent (it_val, batches_per_epoch, batch_idx
-            and _epoch_stop_total_microbatches are identical on every rank) and the
-            on_epoch_end path reuses the lockstep collectives, so DDP stays in step.
-            """
+            """Caller must have confirmed _sync_epoch_stop() and a mid-epoch it_val; returns the next epoch boundary."""
             nonlocal batch_idx, total_steps
-            # Keep the callback-visible epoch FRACTIONAL for this truncated epoch's
-            # on_epoch_end, mirroring HF: state.epoch = epoch + (step+1)/steps_in_epoch
-            # is set at the last optimizer step and stays fractional when a callback
-            # breaks the epoch mid-way (transformers _inner_training_loop fires
-            # on_epoch_end without snapping state.epoch to the next integer). Snapping
-            # to ceil(it_val / batches_per_epoch) here would report a full epoch (e.g.
-            # 1.0) for a truncated one, making epoch-based integrations treat a
-            # partial epoch as completed. it_val / batches_per_epoch is the same
-            # fractional value the per-microstep update already set.
+            # Stays fractional like HF, so callbacks do not treat a truncated epoch as completed.
             self.state.epoch = it_val / batches_per_epoch
-            # HF fires on_epoch_end for a should_epoch_stop-truncated epoch too,
-            # so its flow raises the epoch action here; raise ours on the same
-            # terms rather than skipping the boundary the callback just closed.
+            # HF raises the epoch-cadence actions for a truncated epoch too.
             self._request_epoch_cadence_actions()
             _fire("on_epoch_end")
             self._distributed_sync_control_actions()
@@ -8193,15 +7808,7 @@ class MLXTrainer:
             if batch_iter is None:
                 batch_idx += next_boundary - it_val
             else:
-                # A streaming producer has no index to fast-forward, so discard
-                # the epoch's remaining micro-batches instead. The producer replays
-                # passes back to back, so this lands on the next pass's first batch,
-                # where HF lands too: it rebuilds the iterator every epoch and a
-                # should_epoch_stop break abandons the rest of the current one. Only
-                # declared-length streams reach here, so the count is finite, and it
-                # is rank-consistent, so DDP stays in lockstep; a producer failure
-                # takes the same consensus path as the loop's own fetch. batch_idx
-                # is unused when streaming, so park the cursor on it.
+                # A stream has no index to skip, so drain the epoch; only declared-length streams reach here.
                 _drain_error = None
                 try:
                     for _ in range(next_boundary - it_val):
@@ -8230,10 +7837,7 @@ class MLXTrainer:
             if _epoch_stop_total_microbatches is not None:
                 _remaining = _epoch_stop_total_microbatches - batch_idx
                 if _epoch_flush_microbatches:
-                    # batch_idx now sits on an epoch boundary, so what remains is
-                    # a whole number of epochs and each costs a ceil'd step
-                    # count; flooring the micro-batches shortens the epochs that
-                    # were never truncated.
+                    # Each remaining epoch costs a ceil'd step count; flooring micro-batches would shorten full epochs.
                     _shrunk = self._global_step + (
                         (_remaining // _epoch_flush_microbatches)
                         * _mlx_steps_per_epoch(
@@ -8242,25 +7846,14 @@ class MLXTrainer:
                     )
                 else:
                     _shrunk = self._global_step + _remaining // grad_accum
-                # Never grow the budget. The horizon counts every epoch HF would
-                # enter, but a fractional run's final epoch is cut short by the step
-                # budget itself, as HF stops such a run mid-epoch on
-                # should_training_stop. Whole counts never reach the clamp: each
-                # skipped epoch costs at most steps_per_epoch.
+                # Never grow the budget: a fractional run's final epoch is cut short by the step budget itself.
                 total_steps = min(total_steps, _shrunk)
             return next_boundary
 
-        # DDP-lockstep microstep loop. global_step advances only on optimizer
-        # updates; _distributed_should_stop() OR-reduces stop_requested at the
-        # top so an early stop (external cancel or an HF stop callback that ran
-        # on a subset of ranks) drains every rank together before the next collective.
+        # global_step advances only on optimizer updates; a stop drains all ranks together before the next collective.
         microstep = _resume_microstep
         self._global_step = _resume_step
-        # Resuming mid-epoch re-enters an epoch whose boundary already passed, so
-        # the loop's predicate never fires its begin and a fresh callback sees an
-        # unpaired on_epoch_end. HF dispatches on_epoch_begin for the resumed
-        # partial epoch too, before skipping its trained batches. A stop set here
-        # is drained by the loop's first _distributed_should_stop().
+        # HF also fires on_epoch_begin for a resumed partial epoch, which the loop's predicate would miss.
         if epoch_event_microbatches and microstep % epoch_event_microbatches:
             _run_callback_epoch_begin(
                 float(microstep // epoch_event_microbatches)
@@ -8320,9 +7913,7 @@ class MLXTrainer:
                 if batch_iter is not None:
                     batch_data = next(batch_iter)
                 else:
-                    # Resolve the absolute visit exactly once; compiled
-                    # materialization, eager access, and both compile-failure
-                    # retries all reuse this resolved stored index.
+                    # Compile-failure retries must reuse this resolved stored index.
                     scheduled_index = (
                         batches.batch_index_for_visit(batch_idx)
                         if isinstance(batches, _FINITE_BATCH_PLAN_TYPES)
@@ -8333,8 +7924,6 @@ class MLXTrainer:
                         and _compile_scope in (
                             FULL_STEP_SCOPE, DDP_LOCAL_GRAD_SCOPE,
                         )
-                        # Phase-aware admission through the shared finite-plan
-                        # protocol; a plan with no shape plan materializes unpadded.
                         and isinstance(batches, _FINITE_BATCH_PLAN_TYPES)
                     ):
                         batch_data = batches.materialize(
@@ -8368,7 +7957,7 @@ class MLXTrainer:
                 raise batch_error
             _drift = batches.pop_family_drift() if isinstance(batches, GRPOBatchPlan) else None
             if _drift is not None and _use_compile:
-                # Single process only (the planner admits no other); the batch in hand is already at its planned width.
+                # Single process only; the batch in hand is already at its planned width.
                 _main_print(
                     f"Unsloth: a GRPO vision batch left its surveyed compile family ({_drift}); "
                     "training continues eagerly."
@@ -8378,20 +7967,11 @@ class MLXTrainer:
                 _compile_scope = "fallback_eager"
                 _compile_fallback_reason = "grpo_vision_family_drift"
                 state = [
-                    model.state, optimizer.state, mx.random.state,
-                    *_reference_compile_state,
+                    live_state(model), optimizer.state, mx.random.state,
+                    *_extra_compile_state,
                 ]
 
-            # A stream is surveyed only by the one batch the peek looked at, so
-            # audio appearing later must be caught here rather than at the
-            # compiled call, which may or may not raise. Under DDP each rank
-            # shards its own stream, so the verdict is agreed before anyone acts
-            # on it: one rank's audio takes every rank off the compiled path.
-            #
-            # Every operand below must stay rank-invariant, or one rank enters
-            # the collective alone and hangs its peers. It holds today: every
-            # `_use_compile = False` a DDP run reaches is itself driven by a
-            # collective. Do not add a rank-local term here.
+            # Every operand must stay rank-invariant, or one rank enters the collective alone and hangs its peers.
             if _use_compile and self._is_vlm and not isinstance(
                 batches, FiniteVLMBatchPlan,
             ):
@@ -8404,8 +7984,7 @@ class MLXTrainer:
                 _late_audio = False
             if _late_audio:
                 if not _compile_fallback_allowed():
-                    # Every rank reached the same verdict above, so this raises
-                    # on all of them together rather than stranding peers.
+                    # Every rank reached this verdict, so all raise together.
                     raise RuntimeError(
                         "Unsloth: strict mx.compile cannot plan audio training: "
                         "audio feature shapes follow clip duration, so every "
@@ -8420,8 +7999,7 @@ class MLXTrainer:
                     "cannot be compiled into fixed signatures."
                 )
                 if _ddp_compile_local_grad:
-                    # The DDP local-grad path has its own eager step_fn with a
-                    # different signature; mirror its runtime fallback exactly.
+                    # The DDP local-grad path has its own eager step_fn with a different signature.
                     step_fn = _ddp_eager_local_step_fn
                     _ddp_compile_local_grad = False
                 else:
@@ -8487,8 +8065,8 @@ class MLXTrainer:
                     _compile_fallback_reason = "stream_signature_cap"
                     _stream_policy.armed = False
                     state = [
-                        model.state, optimizer.state, mx.random.state,
-                        *_reference_compile_state,
+                        live_state(model), optimizer.state, mx.random.state,
+                        *_extra_compile_state,
                     ]
 
             _step_fn_for_batch = step_fn
@@ -8499,29 +8077,19 @@ class MLXTrainer:
                 )
 
             do_update = (accum_progress + 1 >= grad_accum)
-            # HF forces a sync step on an epoch's last micro-batch, so the epoch is
-            # fully applied before on_epoch_end and its tail never mixes into the
-            # next window. It does this under max_steps too, but only an exact
-            # one-pass length qualifies; the dataset-size approximation leaves
-            # _epoch_flush_microbatches None and must not move steps. The run's last
-            # authorized micro-batch closes a possibly-partial final epoch, so it
-            # forces the update too: without it a ragged tail waits for a window
-            # that never fills and pulls a row num_train_epochs never authorized.
+            # HF forces an update on an epoch's last micro-batch, so its tail never mixes into the next window.
             if _epoch_flush_microbatches and (
                 it % _epoch_flush_microbatches == 0
                 or it == _epoch_stop_total_microbatches
             ):
                 do_update = True
             if do_update:
-                # Keep callable scheduler evaluation outside mx.compile. The
-                # compiled step reads the scalar LR already in optimizer state.
-                self._set_optimizer_lr_for_step(optimizer, self._global_step)
-                # HF fires this between clipping and optimizer.step(). MLX fuses
-                # both into step_fn, so here is the last point with the update
-                # un-applied. Nothing observable is lost: MLX parameters have no
-                # .grad and the gradient pytree is local to the compiled function,
-                # so HF's "monitor gradients" use is unreachable, while an LR
-                # override still lands. As below, do NOT latch a callback stop here.
+                # Overflow-skipped updates hold the LR schedule, as HF Trainer does under GradScaler.
+                _lr_step = self._global_step - (
+                    int(_loss_scaler.state["skipped"].item()) if _loss_scaler is not None else 0
+                )
+                self._set_optimizer_lr_for_step(optimizer, _lr_step)
+                # Last point with the update un-applied, since step_fn fuses clipping and step; do not latch a callback stop.
                 _fire("on_pre_optimizer_step")
                 self._distributed_should_stop()
 
@@ -8538,16 +8106,24 @@ class MLXTrainer:
                     grad_norm = _apply_update(grad, toks_f)
                     grad_accum_state = None
             else:
-                # The compiled step threads mx.random.state through its
-                # outputs, so an eager retry must resume from the pre-call key.
+                # The compiled step threads mx.random.state, so an eager retry must resume from the pre-call key.
                 rng_state_before = None
                 compile_state_before = ()
                 if _use_compile and not _ddp_compile_local_grad:
                     rng_state_before = _mlx_rng_key()
                     compile_state_before = _compile_state_snapshot(state)
+                _kept = ()
+                if _keep_layers is not None:
+                    _keep_shape = batch_shape(batch_data)
+                    _kept = (_keep_layers.choose(_keep_shape, total_steps * grad_accum - it),)
+                    if _kept[0] and not _keep_layers.announced:
+                        _keep_layers.announced = True
+                        _main_print(f"Unsloth: gradient checkpointing keeps {_kept[0]} of {_num_layers} layers' "
+                                    "activations in free memory, for faster steps; other batch sizes keep their own "
+                                    "number. UNSLOTH_GC_KEEP_LAYERS=0 always recomputes them.")
                 try:
                     lvalue, toks, stats, grad_accum_state, grad_norm = _step_fn_for_batch(
-                        batch_data, grad_accum_state, do_update,
+                        batch_data, grad_accum_state, do_update, *_kept,
                     )
                 except (ValueError, RuntimeError, TypeError) as e:
                     _is_compile_failure = (
@@ -8575,27 +8151,22 @@ class MLXTrainer:
                         _restore_mlx_rng_key(rng_state_before)
                         _restore_compile_state(compile_state_before)
                         state = [
-                            model.state, optimizer.state, mx.random.state,
-                            *_reference_compile_state,
+                            live_state(model), optimizer.state, mx.random.state,
+                            *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
-                            batch_data, grad_accum_state, do_update,
+                            batch_data, grad_accum_state, do_update, *_kept,
                         )
                     else:
                         raise
-                # Held past the step it guards, it would keep the pre-update state alive through eval and saves.
+                # Holding this past the step would keep the pre-update state alive through eval and saves.
                 compile_state_before = ()
 
             _step_logps = None
-            if _returns_step_logps and _grpo_skip is None:  # the step's own log-probs, which a first pass keeps as old
+            if _returns_step_logps and _grpo_skip is None:
                 stats, _step_logps = stats
 
-            # Accumulate into the PENDING window (this accumulation window's
-            # micro-batches). Fold into the COMMITTED window only once the
-            # optimizer step for the window has been applied (do_update), so a
-            # forced log or the post-loop flush never reports a not-yet-applied
-            # partial window, matching HF (a partial window is never logged and its
-            # loss is folded into tr_loss only after the optimizer step).
+            # Pending folds into committed only on an applied update, so logs never report a partial window.
             supervised_toks = (
                 loss_fn._unsloth_supervised_tokens(batch_data)
                 if hasattr(loss_fn, "_unsloth_supervised_tokens") else toks
@@ -8609,9 +8180,6 @@ class MLXTrainer:
                     stats if pending_stats is None else pending_stats + stats
                 )
             if do_update:
-                # Window applied: fold pending into committed and reset pending.
-                # Evaluating the committed accumulators here materializes the folded
-                # pending contribution, so pending (now 0) needs no separate eval.
                 if preference_kind:
                     losses += pending_losses / mx.maximum(
                         pending_n_tokens, mx.array(1),
@@ -8635,17 +8203,12 @@ class MLXTrainer:
                     pending_stats = None
                     _metric_eval = (*_metric_eval, metric_stats)
             else:
-                # Substep: only the pending window changed; committed is unchanged
-                # (already materialized at its last fold). Both are always arrays at
-                # this point, so mx.eval never sees a plain-int accumulator.
                 _metric_eval = (
                     pending_losses, pending_n_tokens, pending_supervised_tokens,
                 )
                 if pending_stats is not None:
                     _metric_eval = (*_metric_eval, pending_stats)
-            # One evaluation boundary: the reported norm (when present) is
-            # evaluated together with model/optimizer state and metric
-            # accumulators, never as a separate earlier graph execution.
+            # Evaluate everything at one boundary, never the norm as a separate earlier graph execution.
             eval_targets = [state, *_metric_eval]
             if grad_accum_state is not None:
                 eval_targets.append(grad_accum_state[0])
@@ -8661,6 +8224,16 @@ class MLXTrainer:
                     _layer_prefix,
                 )
             mx.eval(*eval_targets)
+            if _keep_layers is not None and _grpo_skip is None:
+                _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
+            _needed, _tables = _PEAK.since_mark() if self._default_memory_limit is not None else 0, self._batch_rows
+            _tables_moved = _tables is not None and len(_tables.moved)
+            if _tables is not None:
+                _tables.after_step()
+            # The next step needs less when the tables went to the disk just now.
+            _tables_moved = _tables is not None and len(_tables.moved) != _tables_moved
+            self._lift_memory_limit(_needed, print if self.is_main_process and not _tables_moved else None)
+            self._limit_buffer_cache()
             if _step_logps is not None:
                 batches.keep_old_logps(scheduled_index, _step_logps)
             global_toks = self._distributed_all_sum(supervised_toks, stream=mx.cpu)
@@ -8671,14 +8244,7 @@ class MLXTrainer:
                     "tokens after masking/truncation. Increase max_seq_length, "
                     "reduce image size, or check the chat template / labels."
                 )
-            # Global INPUT-token count for HF's num_input_tokens_seen, only when the
-            # run opted in (track_input_tokens). global_toks above is the loss mask's
-            # supervised-token count (used for the zero-token guard), not the
-            # input-token count HF's field reports, so counting it would undercount
-            # prompts and masked tokens. Sum the batch input positions the selected
-            # mode counts and all-reduce that (same global gather semantics as HF
-            # and as global_toks). The gate and the mode are rank-uniform config,
-            # so every rank skips or runs it together.
+            # global_toks counts supervised tokens, but HF's num_input_tokens_seen needs input tokens.
             if track_input_tokens:
                 global_input_toks = self._distributed_all_sum(
                     mx.array(
@@ -8691,26 +8257,12 @@ class MLXTrainer:
                     stream=mx.cpu,
                 )
                 mx.eval(global_input_toks)
-                # HF's num_input_tokens_seen is an all-rank count of INPUT tokens,
-                # read directly by token-budget callbacks. Use the all-reduced input
-                # count, not global_toks (label tokens) and not the rank-local value
-                # (undercounts by ~world_size). Incremented BEFORE on_optimizer_step,
-                # as HF advances it right after the forward, so a token-budget
-                # callback sees this microbatch at the step it fires on.
+                # Incremented before on_optimizer_step so token-budget callbacks see this microbatch.
                 self.state.num_input_tokens_seen += int(global_input_toks.item())
             if do_update:
                 _fire("on_optimizer_step")
-                # Do NOT latch a callback should_training_stop here. HF runs
-                # on_optimizer_step -> on_step_end -> _maybe_log_save_evaluate for
-                # this step and only breaks after that block, so latching now would
-                # make this step's _evaluate_batch_totals skip every eval batch and
-                # report 0.0, corrupting best-model / early-stopping state.
-                # OR-reduce only an external cancel; the tail _sync_stop() applies
-                # the callback stop after the same-step actions.
+                # Do not latch a callback stop yet: this step's eval would skip every batch and report 0.0.
                 self._distributed_should_stop()
-            # Charge this micro-batch to the PENDING window; it folds into
-            # COMMITTED on an applied update, so train_time covers exactly the
-            # micro-batches whose tokens are in n_tokens.
             pending_time += time.perf_counter() - tic
             if do_update:
                 train_time += pending_time
@@ -8719,68 +8271,27 @@ class MLXTrainer:
             if not do_update:
                 accum_progress += 1
                 _fire("on_substep_end")
-                # Do NOT latch a callback should_training_stop yet. If this
-                # non-update microstep is also an epoch boundary, on_epoch_end below
-                # may run an eval, and latching now would make it skip every batch
-                # and report 0.0, corrupting best-model / early-stopping state.
-                # OR-reduce only an external cancel; the tail _sync_stop() applies
-                # the callback stop after the epoch-end actions, as in the update
-                # branch.
+                # Do not latch a callback stop yet: an epoch-end eval below would skip every batch and report 0.0.
                 self._distributed_should_stop()
-                # An epoch boundary can fall on a non-update microstep when
-                # batches-per-epoch is not a multiple of grad_accum (for example
-                # 3 micro-batches with grad_accum=2). HF always fires on_epoch_end
-                # once per epoch (its final batch forces an optimizer step), so
-                # fire it here too; otherwise on_epoch_end and any log/eval/save/
-                # stop it requests are dropped for that epoch. _maybe_callback_
-                # epoch_end is a no-op away from a boundary and runs the same
-                # collectives on every rank (it/batches_per_epoch are rank-
-                # consistent), so DDP stays in lockstep.
+                # An epoch can end on a non-update microstep; HF still fires on_epoch_end once per epoch.
                 _maybe_callback_epoch_end(it, self._global_step, grad_norm)
-                # Honor should_epoch_stop from on_substep_end. HF breaks right
-                # after on_substep_end, before any deferred optimizer step, so the
-                # partial window is abandoned rather than applied with the ended
-                # epoch's tail (and, when batches_per_epoch is not a multiple of
-                # grad_accum, wrapped next-epoch batches). Needs a known epoch
-                # length; a length-less stream leaves batches_per_epoch None.
-                # Gated on the all-reduced flag so every rank skips the same
-                # micro-batches. A natural boundary already fired on_epoch_end
-                # above, so only the mid-epoch skip fires it.
+                # On should_epoch_stop, HF breaks right after on_substep_end, dropping the partial window; all ranks agree.
                 if batches_per_epoch and _sync_epoch_stop():
                     if it % batches_per_epoch != 0:
-                        # Mid-epoch: abandon the partial accumulation window like
-                        # HF's mid-window break, then skip the epoch's remaining
-                        # micro-batches. Only here -- at a boundary substep
-                        # (it % batches_per_epoch == 0) there is no tail to skip and
-                        # the normal loop carries this micro-batch's gradient into
-                        # the next accumulation window, so discarding it would drop
-                        # the epoch's final batch from the optimizer update while
-                        # its loss/tokens were already counted.
-                        grad_accum_state = None      # abandon the partial window
+                        # Mid-epoch only: at a boundary the gradient carries into the next window and must not be dropped.
+                        grad_accum_state = None
                         accum_progress = 0
-                        # The abandoned micro-batches never updated the model, so
-                        # drop ONLY the PENDING window, mirroring the discarded
-                        # gradient; reporting un-applied data would misstate the
-                        # logged loss and throughput. The COMMITTED window survives
-                        # so a truncated epoch-end log still reports the completed
-                        # update, as HF does.
+                        # Drop only the pending window: its micro-batches never updated the model, while committed ones did.
                         pending_losses = 0
                         pending_n_tokens = 0
                         pending_supervised_tokens = 0
                         pending_stats = None
                         pending_steps = 0
-                        # Drop the abandoned window's time with its tokens, else
-                        # the next window's tokens/s is deflated by it.
                         pending_time = 0
                         it = _honor_epoch_stop_skip(
                             it, self._global_step, grad_norm)
                     self.control.should_epoch_stop = False
-                # Apply any deferred callback stop (from on_substep_end or the
-                # epoch-end callbacks) now that the epoch-end eval has run. This
-                # tail _sync_stop() runs on every rank in the same order as the
-                # update branch's tail, so DDP stays in lockstep; the continue then
-                # routes to the top-of-loop _distributed_should_stop(), which drains
-                # the stop on every rank before the next collective.
+                # Apply deferred callback stops only after the epoch-end eval has run.
                 _sync_stop()
                 microstep = it
                 continue
@@ -8791,49 +8302,21 @@ class MLXTrainer:
             accum_progress = 0
             if _sync_reference and current_step % _sync_every == 0:
                 _sampling_reference.sync(model, _sync_alpha)
-            # Advance the callback epoch only on an optimizer step, beside the
-            # global_step it belongs to and just before on_step_end -- HF's
-            # `state.global_step += 1; state.epoch = epoch + (step+1)/
-            # steps_in_epoch; on_step_end` (transformers _inner_training_loop).
-            # Updating it on every micro-batch instead left on_substep_end
-            # reporting an epoch a micro-batch ahead of the last completed step.
-            # Epoch boundaries are unaffected: _maybe_callback_epoch_end and the
-            # truncated-epoch closes set the epoch themselves before firing.
+            # Advance the epoch only on an optimizer step, as HF does, so on_substep_end does not report it early.
             if epoch_event_microbatches:
                 self.state.epoch = it / epoch_event_microbatches
-            # The loop's own step cadence for the two requests the static
-            # interval below cannot express -- logging_first_step and the
-            # final-step force -- raised where HF's flow raises them and folded
-            # into the same control flags, so an installed flow coalesces.
+            # Covers logging_first_step and the final-step force, which the static interval below cannot express.
             self._request_step_cadence_actions()
             _fire("on_step_end")
-            # on_step_end may request log/eval/save or a stop, and a rank-dependent
-            # callback can do so on a subset. Sync those decisions before the
-            # collective log/eval/save paths so every rank makes the same choice.
+            # Callbacks may be rank-dependent: sync their requests before the collective log/eval/save paths.
             self._distributed_sync_control_actions()
-            # Do NOT copy a callback should_training_stop into stop_requested yet.
-            # HF runs this step's log/evaluate/save before the loop breaks, so a
-            # stop requested on on_step_end must not pre-empt a same-step eval:
-            # _evaluate_batch_totals skips every eval batch while stop_requested
-            # is set, which would report 0.0 loss and corrupt best-model /
-            # early-stopping state. Only OR-reduce any external cancel here (a
-            # rank-consistent hard stop); the callback stop is applied after the
-            # same-step actions by the tail _sync_stop() below.
+            # Do not latch a callback stop yet: a same-step eval would skip every batch and report 0.0.
             self._distributed_should_stop()
 
-            # Logging. Cadences come from self.state as HF-resolved absolute
-            # counts, each guarded against 0; the synced control flag can also
-            # force a log. _run_training_log all-reduces the totals.
             logging_steps = int(getattr(self.state, "logging_steps", 0) or 0)
             eval_steps = int(getattr(self.state, "eval_steps", 0) or 0)
             save_steps = int(getattr(self.state, "save_steps", 0) or 0)
-            # The static interval mirrors DefaultFlowCallback's step-strategy
-            # rule (strategy is STEPS, on a multiple of logging_steps); a
-            # caller-supplied "no" must not log and "epoch" must leave the
-            # cadence to on_epoch_end rather than logging on both. An explicit
-            # callback request stays independent of the strategy, as does the
-            # final-step flush that folds the run's last window into the
-            # returned train_loss.
+            # Callback requests and the final-step flush log regardless of the logging strategy.
             should_log = (
                 (
                     logging_steps > 0
@@ -8846,11 +8329,7 @@ class MLXTrainer:
             if should_log:
                 _run_training_log(current_step, grad_norm)
 
-            # The static cadence mirrors DefaultFlowCallback's step-strategy
-            # rule (strategy is STEPS, on a multiple of eval_steps, past
-            # eval_delay); an explicit callback request stays independent of
-            # the strategy, exactly as HF honors control.should_evaluate
-            # whoever raised it.
+            # As in HF, an explicit callback request evaluates regardless of the eval strategy.
             should_eval = (
                 self.eval_dataset is not None
                 and (
@@ -8867,13 +8346,7 @@ class MLXTrainer:
                 if _run_eval(current_step):
                     _run_best_tracking(current_step)
 
-            # Checkpointing (cadence or a synced callback request). _run_checkpoint
-            # writes on rank 0 and syncs failures. The static cadence mirrors
-            # DefaultFlowCallback's step-strategy rule: "no" must write no step
-            # checkpoints even though save_steps keeps its default 500, and "epoch"
-            # must leave the cadence to on_epoch_end rather than write checkpoint-N
-            # twice per boundary. A callback request stays independent of the
-            # strategy, which is also how the final-step checkpoint arrives.
+            # save_steps defaults to 500 even for "no" and "epoch", so the static cadence must check the strategy.
             should_save = (
                 (
                     save_steps > 0
@@ -8886,56 +8359,27 @@ class MLXTrainer:
                 _run_checkpoint(current_step)
 
             _maybe_callback_epoch_end(it, current_step, grad_norm)
-            # Honor control.should_epoch_stop, mirroring HF's `if should_epoch_stop:
-            # break`: end this epoch and skip its remaining micro-batches so the
-            # next iteration starts fresh. Applied at a clean optimizer-step
-            # boundary, so no partial accumulation is abandoned. Needs a known epoch
-            # length; a length-less stream fires no epoch events at all. The skip is
-            # rank-consistent arithmetic gated on _sync_epoch_stop. A natural
-            # boundary already fired on_epoch_end, so only skip when mid-epoch.
+            # A natural boundary already fired on_epoch_end, so skip only when mid-epoch.
             if batches_per_epoch and _sync_epoch_stop():
                 if it % batches_per_epoch != 0:
                     it = _honor_epoch_stop_skip(it, current_step, grad_norm)
                 self.control.should_epoch_stop = False
-            # Advance the completed-micro-batch counter before the stop check so a
-            # callback-stop break still leaves `microstep` pointing at the step
-            # just finished; the post-loop truncated-epoch on_epoch_end reads it to
-            # decide whether the final epoch was left open.
+            # Advance before the stop check: the post-loop on_epoch_end reads microstep to detect an open epoch.
             microstep = it
-            # Propagate any stop set by the tail callbacks (on_step_end / on_log /
-            # on_evaluate / on_save / on_epoch_end) to every rank before breaking,
-            # so no rank is left waiting at the next collective.
+            # Propagate callback stops to every rank before breaking, so none waits at the next collective.
             if _sync_stop():
                 break
 
-        # Close a truncated final epoch. Leaving off mid-epoch (max_steps off a
-        # dataset boundary, or a should_training_stop break) means the natural
-        # boundary never fired on_epoch_end, and HF fires it after its inner loop
-        # breaks, so mirror that before the final flush and on_train_end. The guard
-        # prevents a double fire, since a natural boundary and the should_epoch_stop
-        # skip both leave microstep on a boundary. Both quantities are
-        # rank-consistent, so the event and its synced actions stay in lockstep.
-        # Streaming runs close their final epoch here on the same terms.
+        # HF fires on_epoch_end for a truncated final epoch too; the guard prevents a double fire.
         if (epoch_event_microbatches
                 and microstep % epoch_event_microbatches != 0):
             self.state.epoch = microstep / epoch_event_microbatches
-            # Same for the truncated final epoch: HF's on_epoch_end after the
-            # inner loop breaks feeds _maybe_log_save_evaluate, so an "epoch"
-            # strategy still gets this boundary's action.
             self._request_epoch_cadence_actions()
             _fire("on_epoch_end")
             self._distributed_sync_control_actions()
             if (self.control.should_log or self.control.should_evaluate
                     or self.control.should_save):
-                # A mid-epoch callback stop has already latched stop_requested, so
-                # an epoch-end eval would hit _evaluate_batch_totals' gate, skip
-                # every batch and dispatch a phantom 0.0 eval that corrupts
-                # best-model / early-stopping state. HF runs a real epoch-end eval
-                # for a callback stop, so lift it around these actions and restore
-                # it after. A hard external cancel keeps its suppression and skips
-                # the actions entirely. OR-reduced because should_training_stop is
-                # rank-dependent; the synced flags above already put every rank
-                # here, so the collective stays in lockstep.
+                # Lift a callback stop around these actions, or the eval skips every batch and reports 0.0.
                 _callback_stop = self._distributed_any_flag(
                     getattr(self.control, "should_training_stop", False))
                 if not self.stop_requested or _callback_stop:
@@ -8946,19 +8390,11 @@ class MLXTrainer:
                     finally:
                         self.stop_requested = _restore_stop
 
-        # Flush a completed-but-unlogged window so the returned train_loss covers
-        # steps that stopping between log points would otherwise drop, as HF folds
-        # trailing tr_loss into _total_loss_scalar. Gated on the COMMITTED window:
-        # a pending partial window never reached an optimizer update and lives in
-        # pending_*, so only applied steps are reported. steps advances identically
-        # on every rank, and anything that already logged reset it to 0, so this is
-        # rank-consistent and never double-counts.
+        # Log the leftover window so train_loss also covers the steps applied since the last log.
         if steps > 0:
             _run_training_log(self._global_step, None)
 
-        # Token-weighted, so the returned loss is cadence-free like HF's
-        # (_total_loss_scalar / effective_global_step). Falls back to the plain
-        # window mean when the weights are unavailable (legacy resume, 0 tokens).
+        # Token-weighted like HF; the plain window mean is the fallback when the weights are unavailable.
         if self._train_loss_weighting_ok and self._train_loss_token_total > 0:
             avg_loss = self._train_loss_token_sum / self._train_loss_token_total
         else:
@@ -8968,8 +8404,6 @@ class MLXTrainer:
             )
         total_time = time.perf_counter() - start_time
 
-        # Report the step actually reached, which is < total_steps after an
-        # early stop (self._global_step == total_steps on a full run).
         completed_steps = self._global_step
 
         _main_print(
@@ -8980,7 +8414,6 @@ class MLXTrainer:
             f"Tokens: {trained_tokens}"
         )
 
-        # load_best_model_at_end: restore best adapters before the final save.
         restore_abort = None
         if getattr(args, "load_best_model_at_end", False) and self._best_step is not None:
             _best_path = f"{args.output_dir}/best/adapters.safetensors"
@@ -8994,9 +8427,7 @@ class MLXTrainer:
                 except Exception as e:
                     _main_print(f"Unsloth: failed to restore best model ({e}).")
                 except BaseException as e:
-                    # Ordinary restore failures log and continue, but an
-                    # interrupt must reach the consensus below before the
-                    # diagnostics collective or peers hang in it.
+                    # An interrupt must reach the consensus below before the diagnostics collective, or peers hang in it.
                     restore_abort = e
         self._raise_distributed_failure(
             restore_abort is not None,
@@ -9011,7 +8442,7 @@ class MLXTrainer:
             compile_fallback_reason=_compile_fallback_reason,
         )
 
-        # Honor the documented save_steps=0 contract: save at end of training.
+        # save_steps=0 still saves at the end of training.
         final_save_error = None
         if is_main_process:
             try:
@@ -9034,20 +8465,13 @@ class MLXTrainer:
         except Exception:
             _rows_per_pass = 0
         _train_samples = _rows_per_pass * float(self.state.epoch or 0)
-        # The run's aggregate metrics, dispatched below and returned unchanged so
-        # a caller reading MLXTrainOutput and a callback reading on_log agree.
         final_metrics = {
             "train_loss": avg_loss,
             "train_runtime": total_time,
             "train_steps": completed_steps,
             "total_train_steps": total_steps,
             "trained_tokens": trained_tokens,
-            # Two rates, not one. This payload now reaches HF integrations, and
-            # train_samples_per_second is their standard sample-throughput key, so
-            # publishing the token rate under it recorded a length-dependent number
-            # as samples/s. Samples follow HF's own approximation in speed_metrics
-            # (rows in one pass times the epochs run); the token rate keeps its own
-            # key, as HF does when num_tokens is available.
+            # HF integrations read train_samples_per_second as samples, so the token rate has its own key.
             "train_samples_per_second": (
                 _train_samples / total_time if total_time > 0 else 0
             ),
@@ -9055,14 +8479,7 @@ class MLXTrainer:
                 trained_tokens / total_time if total_time > 0 else 0
             ),
         }
-        # HF logs these through Trainer.log immediately before on_train_end
-        # (trainer.py _finalize_training on 5.x, the tail of
-        # _inner_training_loop on 4.x), so they land in state.log_history and
-        # reach on_log: that is how WandbCallback promotes train_loss /
-        # train_runtime into the run summary and how a resumed run's history
-        # keeps the previous run's totals. Unconditional there and here -- it is
-        # not a DefaultFlowCallback cadence, so logging_strategy="no" still gets
-        # this one payload. Every rank appends and fires, like _run_training_log.
+        # HF also logs this right before on_train_end, even with logging_strategy="no".
         _final_log = dict(final_metrics)
         if self.state.epoch is not None:
             _final_log["epoch"] = self.state.epoch
@@ -9071,11 +8488,7 @@ class MLXTrainer:
         self.state.log_history.append(_final_record)
         _fire("on_log", logs=_final_log)
 
-        # HF's WandbCallback and DVCLiveCallback log their final-model artifact by
-        # constructing a Torch Trainer around this (MLX) model, which raises
-        # AttributeError and would throw away the finished run's result. Skip just
-        # that artifact, keep the rest of on_train_end (DVCLive's live.end() trails
-        # it), restore the user's callbacks afterwards.
+        # HF's WandbCallback and DVCLiveCallback build a Torch Trainer around the MLX model here, which raises.
         _final_artifact_modes = self._suppress_torch_only_final_artifacts()
         if _final_artifact_modes:
             _suppressed_names = sorted(
@@ -9135,7 +8548,6 @@ class MLXTrainer:
         })
 
     def _resolve_vlm_processor(self):
-        """Resolve the processor used for VLM collation without mutating model."""
         args = self.args
         config = getattr(self.model, "_config", {})
         model_type = config.get("model_type") if isinstance(config, dict) else None
@@ -9180,7 +8592,6 @@ class MLXTrainer:
         return processor
 
     def _prepare_data(self, is_vlm, defer_vlm_checker=False):
-        """Prepare training data. Returns (batches, batch_iter)."""
         args = self.args
         self._streaming_epoch_batch_count = None
         train_dataset = self._train_dataset_for_batches()
@@ -9220,9 +8631,8 @@ class MLXTrainer:
                     "Unsloth MLX preference: streaming datasets are not supported."
                 )
             _reject_group_by_length(_resolve_text_dataset_order(args), "preference")
-            # A cadence is optional (a callback can raise should_evaluate), but selecting a best model needs a metric only an evaluation produces.
             _sampling_eval = bool(getattr(args, "generate_during_eval", False))
-            # Match the loop trigger: eval_steps > 0 under eval_strategy 'no' never evaluates, and epoch is a cadence without eval_steps.
+            # eval_steps > 0 under eval_strategy 'no' never evaluates, and epoch is a cadence without eval_steps.
             _eval_cadence = (
                 (
                     _resolve_interval_steps(args.eval_steps, 1) > 0
@@ -9243,14 +8653,13 @@ class MLXTrainer:
                 if isinstance(self.eval_dataset, dict)
                 else [] if self.eval_dataset is None else [self.eval_dataset]
             )
-            # Scoring nothing still reports eval_loss 0.0: a best watermark no real evaluation can beat, and a reset of early stopping's patience.
+            # Scoring nothing reports eval_loss 0.0, a best watermark no real evaluation can beat.
             if self.eval_dataset is not None and not _splits:
                 raise ValueError(
                     "Unsloth MLX preference: evaluation requires at least one "
                     "eval split to score."
                 )
-            # Eval splits are read once, never indexed; len() stands in for proof the pass ends,
-            # which arbitrary iterables lack, so bare generators are refused (endless ones hang).
+            # len() stands in for proof that the pass ends; endless generators would hang.
             for _split in _splits:
                 try:
                     _size = len(_split)
@@ -9303,7 +8712,7 @@ class MLXTrainer:
                         "cadence is set; sampling runs only when a callback "
                         "requests an evaluation."
                     )
-            # Without a cadence _best_step stays None and the restore is silently skipped; a callback may own the cadence, so only notice.
+            # A callback may own the cadence, so this only prints a notice.
             if (
                 self.eval_dataset is not None
                 and not _eval_cadence
@@ -9767,7 +9176,7 @@ class MLXTrainer:
         try:
             return self._save_model_impl(output_dir)
         finally:
-            # A mid-training save pauses the producer for exclusivity and resumes it; only end-of-training closes it terminally.
+            # Only the end of training closes the prefetcher terminally; a mid-training save resumes it.
             if paused_prefetcher is not None:
                 paused_prefetcher.resume()
 
@@ -9780,7 +9189,7 @@ class MLXTrainer:
         )
         output_dir = output_dir or self.args.output_dir
 
-        # Detect LoRA from module structure so reloaded or frozen adapters still take the adapter-save path.
+        # Detected from module structure so reloaded or frozen adapters still take the adapter-save path.
         adapter_tensors = collect_mlx_lora_adapter_tensors(self.model)
         has_lora = bool(adapter_tensors)
 
@@ -9795,14 +9204,14 @@ class MLXTrainer:
                 if inferred_rank is None:
                     continue
                 _lora_rank = inferred_rank
-                # _coerce_mlx_lora_scale handles LoRASwitchLinear's per-expert mx.array, where raw float() or .item() raise.
+                # LoRASwitchLinear's scale is a per-expert mx.array, where raw float() or .item() raise.
                 _lora_scale = _coerce_mlx_lora_scale(getattr(m, "scale", 1.0))
                 _lora_dropout = _read_mlx_lora_dropout(m)
                 break
 
             from .utils import _get_transformer_layers
             layers = _get_transformer_layers(self.model)
-            # mlx-lm.load_adapters() attr-accesses config.num_layers, so the key MUST be present; -1 is the legacy all-layers sentinel.
+            # mlx-lm load_adapters() reads config.num_layers, so the key must exist; -1 means all layers.
             try:
                 _num_layers = len(layers) if layers is not None else -1
             except TypeError:
@@ -9840,9 +9249,7 @@ class MLXTrainer:
                 adapter_config["scale"] = _lora_scale
                 adapter_config["dropout"] = _lora_dropout
 
-            # Keep intentionally trained non-LoRA tensors outside any LoRA module but drop wrapped base weights inside
-            # one, else q_proj.weight under a LoRA-wrapped q_proj re-leaks the Unsloth reload bug; uses the shared
-            # filter to match save_trainable_adapters / _merged.
+            # Same filter as save_trainable_adapters: base weights inside a LoRA module must not count as trainable.
             trainable = dict(tree_flatten(self.model.trainable_parameters()))
             adapter_keys = set(adapter_tensors)
             lora_module_prefixes = tuple(
@@ -9898,14 +9305,12 @@ class MLXTrainer:
 
 
 class MLXORPOTrainer(MLXTrainer):
-    """MLX trainer for Odds Ratio Preference Optimization."""
 
     config_class = MLXORPOConfig
     preference_kind = "orpo"
 
 
 class MLXDPOTrainer(MLXTrainer):
-    """MLX trainer for Direct Preference Optimization."""
 
     config_class = MLXDPOConfig
     preference_kind = "dpo"
@@ -9916,7 +9321,7 @@ class MLXDPOTrainer(MLXTrainer):
 
 
 class MLXKTOTrainer(MLXTrainer):
-    """MLX KTO trainer for unpaired labeled completions; reference chosen as in MLXDPOTrainer."""
+    """MLX KTO trainer for unpaired labeled completions."""
 
     config_class = MLXKTOConfig
     preference_kind = "kto"
@@ -9940,9 +9345,7 @@ class MLXKTOTrainer(MLXTrainer):
 
 
 class MLXGRPOTrainer(MLXTrainer):
-    """MLX GRPO trainer matching TRL's GRPOTrainer; reward_funcs get prompts, completions, completion_ids, dataset
-    columns and trainer_state, return one reward or None each; seq-cls model entries use reward_processing_classes;
-    beta != 0 reference: adapters-disabled model or starting weights."""
+    """GRPO trainer; reward_funcs get prompts, completions and dataset columns, and return one reward or None each"""
 
     config_class = MLXGRPOConfig
     preference_kind = "grpo"
@@ -9963,7 +9366,7 @@ class MLXGRPOTrainer(MLXTrainer):
                 f"Unsloth MLX GRPO: {len(args.reward_weights)} reward_weights for "
                 f"{len(self.reward_funcs)} reward functions."
             )
-        # As on CUDA, a vLLM engine samples rollouts; only for plain LoRA on an engine sharing the trained base.
+        # The vLLM engine samples rollouts only for plain LoRA on an engine sharing the trained base.
         from . import vllm_utils
 
         engine = getattr(self.model, "vllm_engine", None)
@@ -10006,7 +9409,6 @@ class MLXGRPOTrainer(MLXTrainer):
         return float(args.beta) != 0.0
 
     def _grpo_vllm_params(self, plan):
-        """Rollout SamplingParams kwargs when this GRPO run samples through the model's vLLM engine, else None."""
         if not getattr(self, "_grpo_vllm", False):
             return None
         return vllm_rollout_params(grpo_sampling(self.args), plan.eos_id, self.args.vllm_sampling_params)
@@ -10068,7 +9470,6 @@ class MLXGRPOTrainer(MLXTrainer):
 
 
 class MLXCPOTrainer(MLXTrainer):
-    """MLX trainer for Contrastive Preference Optimization."""
 
     config_class = MLXCPOConfig
     preference_kind = "cpo"
@@ -10085,8 +9486,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             comm_group=None, distributed_pad_mode="cycle",
                             return_plan=False, grad_accum=None,
                             length_sorted_windows=False):
-    """Tokenized, length-sorted, right-padded mx.arrays; batch and labels are (BS, padded_len)
-    padded with pad_token_id and -100; lengths are (BS, 2) [1, actual_len], half-open."""
+    """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len]."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -10117,7 +9517,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             if text:
                 all_texts.append(text)
 
-    # 2. Tokenize + mask in parallel (HF fast tokenizers are thread-safe).
+    # HF fast tokenizers are thread-safe.
     def _process_text(text):
         encoded = encode_mlx_text(tokenizer, text)
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
@@ -10133,9 +9533,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             labels = labels.tolist()
         return (encoded, labels[0])
 
-    # Drop all -100 rows: truncation can cut response_part; mean cross_entropy is NaN on 0/0.
+    # Truncation can leave a row all -100, and mean cross_entropy is NaN on 0/0.
     def _has_valid_labels(labels):
-        """Return whether a response-masked row still has trainable labels."""
         # Loss supervises labels[1:] (causal shift), so the first label never trains.
         return any(label != -100 for label in labels[1:])
 
@@ -10166,7 +9565,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             "Check your dataset and formatting_func."
         )
 
-    # Sample order must agree with unlabeled create_ordered_batches (utils.py:2845-2849) so train_on_responses_only sees the same stream.
+    # Order must match create_ordered_batches so train_on_responses_only sees the same stream.
     global_batch_size = _distributed_global_batch_size(batch_size, comm_group)
     _order_requested = preserve_dataset_order or (
         dataset_order not in (None, "default")
@@ -10185,7 +9584,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             return list(range(len(all_items)))
         if dataset_order == "torch_randperm":
             from .utils import _torch_randperm_order, _normalize_seed
-            # Reseed per epoch (matches create_ordered_batches); normalize a None seed first so seed=None does not raise on the int add.
+            # Reseeded per epoch as in create_ordered_batches; a None seed must be normalized before the add.
             order = _torch_randperm_order(
                 len(all_items), _normalize_seed(seed) + epoch_idx
             )
@@ -10199,7 +9598,6 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                 _length_grouped_window(batch_size, comm_group, grad_accum),
                 _normalize_seed(seed) + epoch_idx,
             )
-        # legacy default: length-sort once
         return sorted(range(len(all_items)), key=lambda i: len(all_items[i][0]))
 
     # 3. Build ceil(num_epochs) blocks so `batches[i % len]` cycle reseeds correctly.
@@ -10216,8 +9614,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         and not preserve_dataset_order
         and dataset_order in ("torch_randperm", "length_grouped")
     )
-    # Seed None is canonicalized so it is deterministic rather than entropy-derived; explicit seeds are unchanged, and
-    # visits stay identity since epoch blocks are materialized.
+    # A None seed is normalized so that it stays deterministic.
     rng = random.Random(_normalize_seed(seed))
 
     def _padded_len(batch_indices):
@@ -10252,13 +9649,12 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                 continue
             epoch_schedule.append((tuple(batch_indices), _padded_len(batch_indices)))
 
-        # 4. Legacy length-sort: shuffle batches so adjacent steps differ.
         if not _order_requested:
             rng.shuffle(epoch_schedule)
         for batch_indices, padded_len in epoch_schedule:
             schedule.append(batch_indices)
             widths.append(padded_len)
-        # One dataset pass == this epoch's micro-batch count (pre-truncation).
+        # One dataset pass, before truncation to num_batches.
         if cycle_length is None and len(epoch_schedule) > 0:
             cycle_length = len(epoch_schedule)
 
@@ -10310,7 +9706,6 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
 
 
 def _create_response_masked_dataset(items):
-    """Build a Dataset-like public view from tokenized response-masked rows."""
     rows = [
         {"input_ids": list(input_ids), "labels": list(labels)}
         for input_ids, labels in items
@@ -10323,7 +9718,6 @@ def _create_response_masked_dataset(items):
 
 
 def _check_all_masked(batches, max_check=100, comm_group=None, world_size=1):
-    """Raise if first N batches are all -100; DDP counts summed first so no rank raises alone."""
     seen_bad = 0
     seen_good = 0
     checked = 0
@@ -10358,7 +9752,7 @@ def _check_all_masked(batches, max_check=100, comm_group=None, world_size=1):
         if checked >= max_check:
             break
 
-    # Reduce across ranks before deciding so every rank raises or warns together; all ranks reach this collective, so the early return is post-reduce.
+    # Summed before deciding, so every rank reaches this collective and all raise together.
     if comm_group is not None and world_size > 1:
         counts = mx.distributed.all_sum(
             mx.array([seen_bad, seen_good], dtype=mx.int32),
@@ -10389,11 +9783,10 @@ def _check_all_masked(batches, max_check=100, comm_group=None, world_size=1):
 
 
 def _check_vlm_all_masked(batches, max_check=100, comm_group=None, world_size=1):
-    """Text-path check on construction-time counts; DDP sums first so no rank raises alone."""
     # Plan metadata only; processor work or materialization first can strand peers on failure.
     seen_bad, seen_good = batches.supervision_counts(max_check)
 
-    # Reduce across ranks before deciding so every rank raises or warns together; all ranks reach this collective, so the early return is post-reduce.
+    # All ranks must reach this collective, so the early return comes after it.
     if comm_group is not None and world_size > 1:
         counts = mx.distributed.all_sum(
             mx.array([seen_bad, seen_good], dtype=mx.int32),
@@ -10405,7 +9798,6 @@ def _check_vlm_all_masked(batches, max_check=100, comm_group=None, world_size=1)
     if seen_bad == 0 and seen_good == 0:
         return
     ratio = seen_bad / (seen_bad + seen_good)
-    # ZeroDivisionError matches fix_zero_training_loss in the HF/CUDA path
     if ratio == 1.0:
         raise ZeroDivisionError(
             "Unsloth: All VLM labels in your dataset are -100. Training losses will be all 0.\n"
@@ -10430,7 +9822,6 @@ def _prepare_response_labeled_eval_batches(
     *,
     sized_only=False,
 ):
-    """Prepare response-masked text eval batches, optionally only when sized."""
     if trainer.eval_dataset is None:
         return False
     eval_datasets = (
@@ -10510,10 +9901,7 @@ def train_on_responses_only(
     last_response_only=False,
     mask_out_tokens=None,
 ):
-    """Mask instruction tokens from loss; call after MLXTrainer(...) and before trainer.train();
-    trainer may be None with return_function=True and tokenizer; num_proc is ignored (HF compat);
-    last_response_only=True unmasks only the final response; returns trainer, or closure when
-    return_function=True."""
+    """Masks non-response tokens; call after MLXTrainer(...), before trainer.train(); num_proc is ignored."""
     from unsloth_zoo.dataset_utils import (
         train_on_responses_only as _hf_train_on_responses_only,
     )
@@ -10560,7 +9948,6 @@ def train_on_responses_only(
             strict=False,
         )
 
-    # Omitted markers -> auto-detect from the right chat template (see helper).
     if instruction_part is None and response_part is None:
         _detect_source = _resolve_autodetect_template_source(
             trainer, _source, _tokenizer, return_function=return_function,
@@ -10671,7 +10058,7 @@ def train_on_responses_only(
         trainer.train_dataset = response_masked_dataset
         trainer._mlx_train_dataset_for_batches = response_masked_dataset
 
-        # Detect all-masked labels early; under DDP the batches are this rank's shard, so pass the group to reduce counts before deciding.
+        # Under DDP the batches are this rank's shard, so counts are reduced across the group.
         _check_all_masked(
             batches,
             comm_group=comm_group,
@@ -10699,7 +10086,7 @@ HEAD_LEARNING_RATE = 1e-4
 
 
 def _length_grouped_batches(lengths, batch_size, rng):
-    # Similar-length micro-batches, shuffled so a step mixes lengths; the longest first so an out-of-memory shows early.
+    # Shuffled so a step mixes lengths; the longest batch goes first so an out-of-memory shows early.
     order = list(range(len(lengths)))
     rng.shuffle(order)
     mega = batch_size * max(1, min(len(order) // (batch_size * 4), 50))
@@ -10727,7 +10114,7 @@ def _no_decay_names(model):
 
 
 def _optimizer_states(optimizers):
-    # Each of `MLXDecisionTrainer._optimizers` under the name its state has in a checkpoint.
+    # These names prefix the optimizer state keys in a checkpoint.
     return [(f"{'encoder' if encoder else 'head'}_{'decay' if decay else 'plain'}", optimizer) for (encoder, decay), (_, optimizer) in optimizers.items()]
 
 
@@ -10736,7 +10123,7 @@ _PredictionOutput = collections.namedtuple("PredictionOutput", ["predictions", "
 
 
 def _stack_ragged(arrays):
-    # Batches differ in their widest decision; transformers pads what it gathers across batches with -100.
+    # transformers pads what it gathers across batches with -100.
     if arrays[0].ndim < 2:
         return np.concatenate(arrays)
     width, rest = max(array.shape[1] for array in arrays), [(0, 0)] * (arrays[0].ndim - 2)
@@ -10744,19 +10131,7 @@ def _stack_ragged(arrays):
 
 
 class MLXDecisionTrainer:
-    """Trains a decision model on soft cross-entropy over each decision's option logits.
-
-    `args` is an `MLXTrainingConfig`. Parameters under `encoder.` train at `args.learning_rate` and the rest
-    at `head_learning_rate`, both under `args.lr_scheduler_type`. `callbacks` are transformers `TrainerCallback`s.
-    `label_smoothing` smooths each decision's target toward uniform over its own options, `brier_weight` adds a Brier
-    term, and `ordinal_weight` adds a Clef score question's expected distance from its gold level. `kl_weight` penalizes
-    a LoRA Clef's divergence from the model it started as (adapters off, the head as it is now). `permute_fields` trains
-    a Clef on each record's questions in a new order every epoch; evaluation keeps the dataset's.
-
-    Evaluation follows `transformers.Trainer`: `args.eval_strategy`, `eval_steps` and `eval_delay` schedule it, each
-    batch's loss is its mean over decisions and batches weigh by their rows, and `compute_metrics` receives the option
-    logits and the soft targets, one row per decision (`preprocess_logits_for_metrics` first, when given).
-    """
+    """Trains a decision model on soft cross-entropy over each decision's option logits."""
 
     def __init__(
         self,
@@ -10776,6 +10151,7 @@ class MLXDecisionTrainer:
         compute_metrics = None,
         preprocess_logits_for_metrics = None,
     ):
+        patch_datasets_missing_video_reader()
         self.compute_metrics, self.preprocess_logits_for_metrics = compute_metrics, preprocess_logits_for_metrics
         self.model = model
         self._reference = None
@@ -10786,7 +10162,7 @@ class MLXDecisionTrainer:
         self._permute = getattr(model, "permuted_item", None) if permute_fields else None
         objective = tuple(float(value or 0.0) for value in (label_smoothing, brier_weight, ordinal_weight))
         self.objective = objective if any(objective) else None
-        # A copy, as in MLXTrainer: callbacks read the metric's direction off the arguments as a real boolean.
+        # A copy: callbacks read greater_is_better off the arguments as a real boolean.
         self.args = copy.copy(args) if args is not None else MLXTrainingConfig()
         self.args.greater_is_better = _resolve_greater_is_better(self.args)
         self.train_dataset = train_dataset
@@ -10801,7 +10177,6 @@ class MLXDecisionTrainer:
     def _resolve_warmup_steps(self, total_steps):
         return MLXTrainer._resolve_warmup_steps(self, total_steps)
 
-    # What transformers callbacks read from the arguments and the state, as MLXTrainer provides it.
     _ensure_callback_args_compat = MLXTrainer._ensure_callback_args_compat
     _sync_synthesized_arg = MLXTrainer._sync_synthesized_arg
     _metric_for_best_model_name = MLXTrainer._metric_for_best_model_name
@@ -10815,7 +10190,7 @@ class MLXDecisionTrainer:
         return str(getattr(value, "value", value) or default).lower()
 
     def _schedule_multiplier(self, total_steps):
-        # As torch schedulers do, one multiplier scales every group's learning rate, so an absolute floor follows the encoder's.
+        # One multiplier scales every group, so an absolute floor follows the encoder's learning rate.
         base = self.args.learning_rate or self.head_learning_rate
         if not base:
             return lambda step: 0.0
@@ -10882,7 +10257,6 @@ class MLXDecisionTrainer:
         return batches
 
     def _evaluation(self, items, prefix, keep = False):
-        """Metrics of `items` in their own order, with the padded logits and targets when something reads them."""
         model, args, step = self.model, self.args, self._step()
         keep = keep or self.compute_metrics is not None
         size = args.per_device_eval_batch_size or args.per_device_train_batch_size
@@ -10892,7 +10266,7 @@ class MLXDecisionTrainer:
         try:
             for batch in self._batches(list(range(len(items))), size):
                 loss, count, *arrays = step.losses(step.collate([items[i] for i in batch]), keep)
-                # As transformers' evaluation loop: a batch's loss is its mean, and batches weigh by their rows.
+                # As in transformers, a batch's loss is its mean, and batches weigh by their rows.
                 total, rows = total + loss.item() / count * len(batch), rows + len(batch)
                 if keep:
                     logits, targets = (np.array(value.astype(mx.float32)) for value in arrays)
@@ -10907,18 +10281,17 @@ class MLXDecisionTrainer:
         if self.compute_metrics is not None:
             for name, value in self.compute_metrics(_EvalPrediction(predictions, labels)).items():
                 metrics[name if name.startswith(f"{prefix}_") else f"{prefix}_{name}"] = value
-        # After the metrics, as transformers does: they cannot replace the loss, and their time counts.
+        # Set after the metrics, as transformers does, so compute_metrics cannot replace the loss.
         runtime = time.time() - started
         metrics.update({f"{prefix}_loss": total / rows, f"{prefix}_runtime": runtime, f"{prefix}_samples_per_second": len(items) / runtime if runtime else 0.0})
         return metrics, predictions, labels
 
     def evaluate(self, eval_dataset = None, metric_key_prefix = "eval"):
-        """Evaluate `eval_dataset`, by default the trainer's own, and log the metrics under `metric_key_prefix`."""
         items = self.eval_dataset if eval_dataset is None else eval_dataset
         metrics = {**self._evaluation(items, metric_key_prefix)[0], "epoch": self.state.epoch}
         self._log(metrics)
         self._event("on_evaluate", metrics = metrics)
-        # After the callbacks, as transformers' Trainer does: early stopping compares with the best before this one.
+        # Runs after the callbacks: early stopping compares with the best before this evaluation.
         self._update_callback_best_metric(metrics)
         return metrics
 
@@ -10939,7 +10312,7 @@ class MLXDecisionTrainer:
         if folder.exists() and not (folder / "trainer_state.json").is_file():
             raise ValueError(f"Unsloth: {folder} exists and is not a training checkpoint, so it is not replaced; train into another output_dir.")
         folder.parent.mkdir(parents = True, exist_ok = True)
-        # Written beside under a name of its own and renamed, so that an interrupted save leaves nothing that looks like a checkpoint.
+        # Staged and renamed so an interrupted save leaves nothing that looks like a checkpoint.
         staging = Path(tempfile.mkdtemp(dir = folder.parent, prefix = f".{folder.name}-"))
         try:
             getattr(self.model, "save_checkpoint", lambda folder: save_trainable(self.model, folder))(staging)
@@ -10948,7 +10321,7 @@ class MLXDecisionTrainer:
             if state.best_global_step == state.global_step:
                 state.best_model_checkpoint = str(folder)
             (staging / "trainer_state.json").write_text(json.dumps(asdict(state), indent = 2, default = float), encoding = "utf-8")
-            # This step's checkpoint from the run that was resumed, if it got this far.
+            # The run that was resumed may have left a checkpoint for this step.
             shutil.rmtree(folder, ignore_errors = True)
             os.replace(staging, folder)
         finally:
@@ -10963,7 +10336,7 @@ class MLXDecisionTrainer:
         getattr(self.model, "load_checkpoint", lambda folder: load_trainable(self.model, folder))(folder)
 
     def _resume(self, folder, optimizers):
-        """Put the model, the optimizers and the progress of the checkpoint in `folder` back; `True` means the newest in `output_dir`."""
+        """`folder=True` resumes from the newest checkpoint in `output_dir`."""
         if folder is True:
             found = [item for item in Path(self.args.output_dir).glob("checkpoint-*") if (item / "trainer_state.json").is_file()]
             folder = max(found, key = lambda item: int(item.name.rpartition("-")[2]), default = None)
@@ -10981,14 +10354,11 @@ class MLXDecisionTrainer:
         mx.random.seed(self.args.seed + self.state.global_step)
 
     def train(self, resume_from_checkpoint = None):
-        # MLX caches freed buffers by size, so every distinct batch shape leaves its working set in the cache: tens of
-        # gigabytes over a run. With args.cache_limit_gb unset the cache may hold what a step has needed so far,
-        # which is all the next step can reuse; a value <= 0 or args.disable_memory_limits leaves the limit alone.
+        # MLX caches freed buffers by size, so without a cap every distinct batch shape grows the cache.
         args = self.args
         # The memory, wired and explicit cache caps are MLXTrainer's, under the same switches.
-        limits = types.SimpleNamespace(args = args, _bytes_to_gb = MLXTrainer._bytes_to_gb)
+        self._limits = limits = types.SimpleNamespace(args = args, _bytes_to_gb = MLXTrainer._bytes_to_gb, model = self.model)
         self._cache_follows_peak = getattr(args, "cache_limit_gb", None) is None and not getattr(args, "disable_memory_limits", False)
-        # args.report_to opens MLXTrainer's W&B and TensorBoard reporters, which this trainer's logs feed.
         reporters = types.SimpleNamespace(
             args = args, _last_eval_metrics = None, _report_to_handles = (None, None), _report_to_callbacks = (None, None),
             add_step_callback = id, add_eval_callback = id,
@@ -10997,6 +10367,7 @@ class MLXDecisionTrainer:
         self._ensure_callback_args_compat()
         try:
             self._memory_limits_applied = MLXTrainer._configure_memory_limits(limits)
+            _PEAK.mark()
             if self._cache_follows_peak:
                 prior = mx.set_cache_limit(mx.get_peak_memory())
             MLXTrainer._setup_report_to_callbacks(reporters)
@@ -11031,7 +10402,6 @@ class MLXDecisionTrainer:
         multiplier = self._schedule_multiplier(max_steps)
         optimizers = self._optimizers()
         logging_steps, eval_steps = (_resolve_interval_steps(value, max_steps) for value in (args.logging_steps, args.eval_steps))
-        # Without an eval_strategy, a positive eval_steps evaluates on steps, otherwise once per epoch.
         eval_strategy = "no" if not self.eval_dataset else self._strategy("eval_strategy", "steps" if eval_steps else "epoch")
         eval_steps, eval_delay = eval_steps or logging_steps, getattr(args, "eval_delay", 0) or 0
         logging_strategy = self._strategy("logging_strategy", "steps")
@@ -11048,7 +10418,7 @@ class MLXDecisionTrainer:
         step = self._step(compiled)
         max_grad_norm, max_grad_value, max_grad_leaf_norm, _ = _resolve_mlx_grad_clipping(args)
 
-        # As transformers does, each run counts from zero, so a trainer can train again.
+        # Each run counts from zero, so a trainer can train again.
         state, self.control = _MLXTrainerState(), _MLXTrainerControl()
         self.state = state
         state.max_steps, state.logging_steps, state.train_batch_size = max_steps, logging_steps, batch_size
@@ -11069,7 +10439,7 @@ class MLXDecisionTrainer:
 
         final_evaluation = _default_flow_evaluates_final_step()
         epoch = skipped = saved_step = 0
-        # As transformers seeds torch: dropout draws follow the seed, not what the process drew before.
+        # Seeded so dropout draws do not depend on what the process drew before.
         mx.random.seed(args.seed)
         if resume:
             self._resume(resume, optimizers)
@@ -11086,12 +10456,13 @@ class MLXDecisionTrainer:
                     continue
                 rows = [items[i] for i in batch]
                 if self._permute:
-                    # Drawn from the seed, the epoch and the record, so a resumed run encodes a record as this one does.
+                    # Seeded by epoch and record so a resumed run permutes each record identically.
                     rows = [self._permute(row, random.Random(f"{args.seed}-{epoch}-{i}")) for row, i in zip(rows, batch)]
                 loss, grads = step(step.collate(rows))
                 if accumulated is not None:
                     grads = tree_map(mx.add, accumulated, grads)
                 mx.eval(loss, grads)
+                MLXTrainer._lift_memory_limit(self._limits, _PEAK.since_mark(), print)
                 if self._cache_follows_peak:
                     mx.set_cache_limit(mx.get_peak_memory())
                 accumulated = grads
@@ -11103,7 +10474,6 @@ class MLXDecisionTrainer:
                 step_loss, window = sum(losses) / len(losses), len(losses)
                 grads = tree_map(lambda g: g / window, accumulated)
                 grad_norm = None
-                # The clipping MLXTrainer applies: max_grad_value, else max_grad_leaf_norm (1.0 when nothing is set), else max_grad_norm.
                 if max_grad_value > 0:
                     grads = _clip_grad_by_value(grads, max_grad_value)
                 elif max_grad_leaf_norm > 0:
@@ -11124,7 +10494,6 @@ class MLXDecisionTrainer:
                 logged_loss, logged_steps, total_loss = logged_loss + step_loss, logged_steps + 1, total_loss + step_loss
                 self._event("on_step_end")
                 first = getattr(args, "logging_first_step", False) and state.global_step == 1
-                # A callback's should_log / should_evaluate / should_save also count, as in transformers.
                 if first or logging_strategy == "steps" and logging_steps and state.global_step % logging_steps == 0 or self.control.should_log:
                     log()
                 # transformers 5 also evaluates the last step when the interval does not land on it.

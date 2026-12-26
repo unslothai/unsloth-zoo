@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests unsloth_zoo.block_swap with fake blocks on a CPU-only runner (one real Params4bit case skips without a GPU);
-loaded from file since import unsloth_zoo needs unsloth, and conftest stubs torch.cuda."""
 
 import importlib.util
 import os
@@ -37,7 +21,6 @@ auto_swap_indices, estimate_training_reserve_bytes = _mod.auto_swap_indices, _mo
 
 
 class _FakeBlock:
-    """Just enough of _Block for the scheduler: residency, a slot, a signature."""
 
     def __init__(self, sig = "a"):
         self.sig = sig
@@ -67,7 +50,6 @@ class _FakeBlock:
 
 
 def _scheduler(n, depth = 2, sigs = None, start = 0):
-    """A BlockSwap with fake blocks and pools, no CUDA touched."""
     sw = BlockSwap.__new__(BlockSwap)
     sw.depth = depth
     sw.handles = []
@@ -119,20 +101,18 @@ def test_prefetch_direction_flips_with_grad_mode():
     sw = _scheduler(8, depth = 2)
     for b in sw.blocks:
         sw._release(b)
-    # grad off: entering block 3 looks ahead to 5.
     with torch.no_grad():
         sw._pre(3)(None, (), {})
     assert sw.blocks[3].resident and sw.blocks[5].resident and not sw.blocks[1].resident
     for b in sw.blocks:
         sw._release(b)
-    # grad on: the recompute sweep runs in reverse, so entering 3 looks back to 1.
     with torch.enable_grad():
         sw._pre(3)(None, (), {})
     assert sw.blocks[3].resident and sw.blocks[1].resident and not sw.blocks[5].resident
 
 
 def test_post_hook_evicts_only_under_no_grad():
-    # Not one of the first `depth` blocks: their backward hook keeps them for the next forward.
+    # Block 4 is not among the first `depth`, which their backward keeps for the next forward.
     sw = _scheduler(6, depth = 3)
     for b in sw.blocks:
         sw._release(b)
@@ -151,7 +131,6 @@ def test_post_hook_evicts_only_under_no_grad():
     assert sw.blocks[4].resident, "with grad on, eviction waits for the backward hook"
     sw._bwd(4)(None)
     assert not sw.blocks[4].resident
-    # One of the first `depth` blocks: its backward keeps it on the card for the next forward.
     with torch.enable_grad():
         x = torch.ones(1, requires_grad = True)
         sw._pre(1)(None, (x,), {})
@@ -205,7 +184,6 @@ def test_enter_leave_walks_a_decode_step():
                 assert sw.blocks[idx - 4].resident
             assert _live(sw) <= sw.depth + 1
             sw.leave(idx)
-    # Leaving the last swapped layer arms the next step's leading fetches.
     assert [b.resident for b in sw.blocks] == [True, True] + [False] * 4
 
 
@@ -223,7 +201,6 @@ def test_interrupted_step_never_evicts_the_block_about_to_run():
         with torch.no_grad():
             sw._pre(i)(None, (), {})
             sw._post(i)(None, None, None)
-    # Recompute of the top blocks starts, then backward dies: their slots stay held.
     with torch.enable_grad():
         sw._pre(7)(None, (), {})
         sw._pre(6)(None, (), {})
@@ -237,7 +214,6 @@ def test_interrupted_step_never_evicts_the_block_about_to_run():
 
 
 def test_grad_on_forward_order_never_reuses_a_slot_backward_still_reads():
-    # Plain forward (or several layers in one reentrant checkpoint): every block keeps its weights for backward.
     sw = _scheduler(8, depth = 2)
     slots = []
     with torch.enable_grad():
@@ -521,7 +497,7 @@ def test_partial_pinning_is_announced(capsys):
         print("[SKIP] CUDA not available")
         return
     budget, swaps = _mod._pin_budget, _mod._host_swaps
-    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: True)
+    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: True)
     try:
         sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
@@ -531,8 +507,9 @@ def test_partial_pinning_is_announced(capsys):
     sw.remove()
 
 
-def test_resident_arena_is_pinned_without_swap(capsys):
-    # No swap: the packed arena is already counted as used, so a host with no spare RAM still pins every block.
+@pytest.mark.parametrize("swap", [False, True])
+def test_resident_arena_is_pinned(swap, capsys):
+    # The packed arena already counts as used, so a host with no spare RAM still pins every block.
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
         return
@@ -540,7 +517,7 @@ def test_resident_arena_is_pinned_without_swap(capsys):
         print("[SKIP] pinned memory disabled")
         return
     budget, swaps = _mod._pin_budget, _mod._host_swaps
-    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: False)
+    _mod._pin_budget, _mod._host_swaps = (lambda: 0), (lambda: swap)
     try:
         sw = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
@@ -548,7 +525,7 @@ def test_resident_arena_is_pinned_without_swap(capsys):
     assert sw.pinned_bytes == sw.host_bytes() > 0
     assert all(b.host[0].is_pinned() for b in sw.blocks)
     assert "offload_layers pinned" not in capsys.readouterr().out
-    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: False)
+    _mod._pin_budget, _mod._host_swaps = (lambda: -(1 << 40)), (lambda: swap)
     try:
         sw2 = BlockSwap(_linear_tail(), 3, prefetch_depth = 1)
     finally:
@@ -569,6 +546,10 @@ def test_chunked_fallback_when_registration_is_unavailable():
     finally:
         BlockSwap._pack_registered = orig
     need = sw.host_bytes()
+    if not _mod._PINNED_MEMORY_AVAILABLE or os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") == "1":
+        assert [c.numel() for c in sw._chunks] == [b.nbytes() for b in sw.blocks] and sum(c.numel() for c in sw._chunks) == need
+        sw.remove()
+        return
     assert len(sw._chunks) == 1 and sw._chunks[0].numel() < 2 * need
     lo = sw._chunks[0].data_ptr()
     hi = lo + sw._chunks[0].numel()
@@ -620,7 +601,6 @@ def test_find_decoder_layers_without_a_layers_attribute():
 
 
 class _XBlock(nn.Module):
-    """Self + cross term: `enc` reaches every block, like cross-attention states."""
 
     def __init__(self, d):
         super().__init__()
@@ -665,12 +645,11 @@ def test_cross_fed_tensor_grads_are_bitwise_with_swap():
         for idx in (None, [1, 3, 5, 7], [0, 2, 4, 6]):
             got, live = _xrun(blocks, mode, True, idx)
             assert all(torch.equal(a, b) for a, b in zip(ref, got)), (mode, idx)
-            # Released after backward except the next step's first blocks.
             assert live == 1, (mode, idx, live)
 
 
 class _IdsBranchBlock(nn.Module):
-    """No-grad-input branch: backward reaches lora_k through the frozen norm weight, not the block input."""
+    """Backward reaches lora_k through the frozen norm weight, not the block input."""
 
     def __init__(self, d):
         super().__init__()
@@ -686,7 +665,7 @@ class _IdsBranchBlock(nn.Module):
 
 
 def test_reentrant_recompute_keeps_weights_until_the_whole_block_backward_ran():
-    # Releasing at the input's grad left the ids-only branch reading an evicted `n` (illegal memory access).
+    # Releasing at the input's grad left the ids-only branch reading an evicted `n`.
     if not torch.cuda.is_available():
         __import__("pytest").skip("needs CUDA")
     import torch.utils.checkpoint as cp
@@ -754,7 +733,6 @@ def test_shared_parameter_stays_on_the_card():
 
 def test_layer_accelerate_left_on_meta_is_refused_before_anything_is_hooked():
     import pytest
-    # A model that did not fit at load: accelerate keeps the last layers' weights on meta behind its hooks.
     layers = nn.ModuleList([nn.Linear(8, 8) for _ in range(2)] + [nn.Linear(8, 8, device = "meta") for _ in range(2)])
     layers.requires_grad_(False)
     with pytest.raises(ValueError, match = "offload_layers to from_pretrained"):
@@ -797,7 +775,7 @@ def test_reserve_estimate_scales_with_tokens():
     one = est(cfg, 2048, safety_bytes = 0, fragmentation = 0)
     four = est(cfg, 2048, batch_size = 4, safety_bytes = 0, fragmentation = 0)
     eight = est(cfg, 2048, batch_size = 8, safety_bytes = 0, fragmentation = 0)
-    # Logits (capped at 2048 rows) and activations never peak together; past the logits activations scale with tokens.
+    # Logits (capped at 2048 rows) and activations never peak together.
     assert one == 2048 * 128256 * 4
     assert four == 4 * 2048 * 4096 * 48
     assert eight - four == 4 * 2048 * 4096 * 48
@@ -812,7 +790,6 @@ def test_pool_bytes_shares_one_pool_across_layouts_unless_disabled(monkeypatch):
     assert sigs[0] != sigs[1]
     assert _mod._pool_bytes([10] * 4, 2, sigs) == 3 * 10
     assert _mod._pool_bytes([10] * 4, 2, [sigs[0]] * 4) == 3 * 10
-    # A lone large layer keeps its own pool: sharing would size every slab for it.
     assert _mod._pool_bytes([100, 10, 10, 10], 2, [sigs[1], sigs[0], sigs[0], sigs[0]]) == 100 + 3 * 10
     monkeypatch.setenv("UNSLOTH_OFFLOAD_SHARED_SLOTS", "0")
     assert _mod._pool_bytes([10] * 4, 2, sigs) == 4 * 10
@@ -850,7 +827,7 @@ def test_auto_swap_indices_counts_no_savings_for_shared_weights():
     layers = nn.ModuleList([_SharedBlock(shared) for _ in range(12)]).cuda().requires_grad_(False)
     own = 256 * 256 * 4
     dev = layers[0].own.weight.device
-    # Two own-layers short: five go (three stay as the pool); the shared table frees nothing.
+    # Five go because three stay as the pool; the shared table frees nothing.
     idx, left = auto_swap_indices(layers, 10 * own, 2, free_bytes = {dev: 8 * own})
     assert len(idx) == 5 and left == 0
 
@@ -877,14 +854,12 @@ def test_one_card_swap_keeps_fast_decode():
     blocks = nn.ModuleList([_XBlock(64) for _ in range(4)]).cuda().requires_grad_(False)
     sw = BlockSwap(blocks, [1, 3], prefetch_depth = 1)
     assert not sw.spans_devices
-    # An embedding on another card shows up as hidden states off this device.
     assert sw.layer_device == blocks[0].w.weight.device
     sw.remove()
     assert not BlockSwap(blocks, [], prefetch_depth = 1).spans_devices
 
 
 def test_hooks_are_opaque_to_torch_compile():
-    # Stream copies and `.data` swaps cannot be traced: a compiled caller must break around them.
     layers = nn.ModuleList([nn.Linear(4, 4) for _ in range(3)])
     sw = _scheduler(3)
     for hook in (sw._pre(0), sw._post(0), sw._bwd(0), BlockSwap.enter, BlockSwap.leave):
@@ -944,8 +919,7 @@ def test_host_load_moves_a_layer_only_once_all_its_weights_landed():
 
 
 def _core_model_loading_or_none():
-    # Same lookup load_layers_to_host uses, not find_spec: on transformers 4 unsloth registers a stand-in
-    # transformers.core_model_loading with __spec__ None, and find_spec raises ValueError on it.
+    # Not find_spec: unsloth's stand-in module on transformers 4 has __spec__ None, so it raises ValueError.
     try:
         return importlib.import_module("transformers.core_model_loading")
     except ImportError:
@@ -989,7 +963,6 @@ def test_load_layers_to_host_matches_a_normal_load(tmp_path):
 
 
 def test_gpt_oss_fast_decode_checks_where_hidden_states_arrive():
-    # The fast loop skips the pre-hook: an embedding on another card must send decode down the hooked path.
     src = open(os.path.join(_HERE, "unsloth_zoo", "temporary_patches", "gpt_oss.py"), encoding = "utf-8").read()
     gate = src[src.index('block_swap = getattr(self.layers, "_unsloth_block_swap", None)'):]
     gate = gate[:gate.index("torch.compiler.cudagraph_mark_step_begin()")]
@@ -1008,7 +981,7 @@ class _PerLayerTableModel(nn.Module):
 
 
 def test_transformers_4_load_streams_tables_shard_by_shard(monkeypatch):
-    # No core_model_loading: the per-shard path runs, and the plan counted the tables off the card already.
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 32 * _GiB))
     import sys
     monkeypatch.setitem(sys.modules, "transformers.core_model_loading", None)
     monkeypatch.setattr(_mod, "EXTRA_EMBEDDING_MIN_BYTES", 64 * 16 * 4)
@@ -1020,10 +993,82 @@ def test_transformers_4_load_streams_tables_shard_by_shard(monkeypatch):
         assert state.embeddings == [model.per_layer]
 
 
+def _tiny_e_model(path):
+    from transformers import Gemma3nForCausalLM, Gemma3nTextConfig
+    torch.manual_seed(0)
+    cfg = Gemma3nTextConfig(
+        hidden_size = 32, intermediate_size = 64, num_hidden_layers = 4, num_attention_heads = 2, num_key_value_heads = 1,
+        head_dim = 16, vocab_size = 128, vocab_size_per_layer_input = 4096, hidden_size_per_layer_input = 64,
+        laurel_rank = 4, num_kv_shared_layers = 0, activation_sparsity_pattern = [0.0] * 4,
+        layer_types = ["full_attention"] * 4, max_position_embeddings = 64)
+    model = Gemma3nForCausalLM(cfg)
+    model.save_pretrained(path)
+    return model
+
+
+def _transformers_5_loader():
+    core = _core_model_loading_or_none()
+    if not hasattr(core, "get_device"):
+        __import__("pytest").skip("transformers 4 moves a table after its shard has loaded")
+    return core
+
+
+def test_transformers_5_reads_a_token_table_in_host_ram(tmp_path, monkeypatch):
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 32 * _GiB))
+    core = _transformers_5_loader()
+    want = _tiny_e_model(tmp_path).state_dict()
+    name = next(k for k in want if "per_layer" in k and "embed" in k)
+    monkeypatch.setattr(_mod, "EXTRA_EMBEDDING_MIN_BYTES", want[name].nbytes)
+    from transformers import Gemma3nForCausalLM
+    seen, original = {}, core.spawn_materialize
+
+    def spawn_materialize(pool, tensor, device = None, *args, **kwargs):
+        seen.setdefault(str(device), []).append(tuple(tensor.get_shape() if hasattr(tensor, "get_shape") else tensor.shape))
+        return original(pool, tensor, "cpu", *args, **kwargs)
+
+    monkeypatch.setattr(core, "spawn_materialize", spawn_materialize)
+    # "cpu:0" stands in for the card: the same memory, another name.
+    with _mod.load_layers_to_host(0, embeddings = True) as state:
+        model = Gemma3nForCausalLM.from_pretrained(tmp_path, device_map = {"": "cpu:0"})
+    assert seen["cpu"] == [tuple(want[name].shape)]
+    assert len(seen["cpu:0"]) > 4
+    assert [m.weight.shape for m in state.embeddings] == [want[name].shape]
+    got = model.state_dict()
+    assert all(torch.equal(got[k], v) for k, v in want.items())
+
+
+def test_reading_tables_on_host_restores_the_loader():
+    core = _transformers_5_loader()
+    mu = importlib.import_module("transformers.modeling_utils")
+    before = core.get_device, mu.convert_and_load_state_dict_in_model
+    with _mod.load_layers_to_host(0, embeddings = True):
+        assert core.get_device is not before[0]
+    assert (core.get_device, mu.convert_and_load_state_dict_in_model) == before
+    with _mod.load_layers_to_host(1):
+        assert core.get_device is before[0]
+
+
+def test_a_token_table_never_touches_the_card(tmp_path, monkeypatch):
+    if not torch.cuda.is_available():
+        __import__("pytest").skip("needs CUDA")
+    _transformers_5_loader()
+    from transformers import Gemma3nForCausalLM
+    want = _tiny_e_model(tmp_path).state_dict()
+    table = max(v.nbytes for v in want.values())
+    monkeypatch.setattr(_mod, "EXTRA_EMBEDDING_MIN_BYTES", table)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    start = torch.cuda.memory_allocated()
+    with _mod.load_layers_to_host(0, embeddings = True) as state:
+        Gemma3nForCausalLM.from_pretrained(tmp_path, device_map = {"": 0})
+    assert [m.weight.device.type for m in state.embeddings] == ["cpu"]
+    assert torch.cuda.max_memory_allocated() - start < table
+
+
 def test_reserve_reads_the_decoder_width_when_the_text_config_is_the_outer_one():
     import types
     decoder = types.SimpleNamespace(hidden_size = 64, vocab_size = 100)
-    # T5Gemma on transformers 4.56: get_text_config() hands back the outer config, which has no width.
+    # T5Gemma on transformers 4.56: get_text_config() returns the outer config, which has no width.
     outer = types.SimpleNamespace(decoder = decoder, vocab_size = 100)
     outer.get_text_config = lambda: outer
     got = estimate_training_reserve_bytes(outer, 128, safety_bytes = 0, fragmentation = 0)
@@ -1039,7 +1084,6 @@ def test_lora_count_includes_gpt2_conv1d_projections():
 
 
 def test_host_arena_is_registered_portable(monkeypatch):
-    # Blocks may fetch onto several cards: the arena must count as pinned in every device's context.
     import types
     calls = []
     fake = types.SimpleNamespace(cudaHostRegister = lambda ptr, n, flags: calls.append(flags) or 0,
@@ -1052,7 +1096,6 @@ def test_host_arena_is_registered_portable(monkeypatch):
 
 def test_harvest_copy_keeps_samples_still_in_flight():
     import types
-    # CPU: fake events. A refetch queued before the last copy finished must not lose either sample.
     class Ev:
         def __init__(self, done, ms = 0.0):
             self.done, self.ms = done, ms
@@ -1091,11 +1134,9 @@ def test_stats_reports_placement_and_timings_after_a_step():
     s = sw.stats()
     assert s["total_layers"] == 8 and s["swapped"] == [1, 3, 5, 7]
     assert set(s["state"]) == {1, 3, 5, 7} and set(s["state"].values()) <= {"gpu", "host", "copying", "held"}
-    # After backward only the next step's first block is armed.
     assert list(s["state"].values()).count("host") == 3
     assert s["copies"] > 0 and s["copy_ms"] > 0 and s["compute_ms"] > 0 and s["layers"] > 0
     assert s["copy_bytes"] == s["copies"] * sw.blocks[0].nbytes()
-    # The window resets: nothing ran since.
     assert sw.stats()["copies"] == 0
     sw.remove()
 
@@ -1121,7 +1162,6 @@ def test_pre_keeps_an_in_flight_timing_sample_for_harvest():
     b = sw.blocks[0]
     marks = [Ev(), Ev(), Ev()]
     b.marks, b.mark_open = marks, 2
-    # The backward recompute reaches the block before its forward sample finished on the card.
     sw._pre(0)(blocks[1], (), {})
     assert b.mark_open == 2 and b.marks is marks and all(m.recorded == 0 for m in marks)
     marks[2].done = True
@@ -1176,13 +1216,12 @@ def test_auto_depth_tries_one_slot_on_a_slow_bus_and_gives_it_back():
     sw._shrink_pool = lambda: shrunk.append(sw.depth)
     _step(sw, 20, 9, 11)
     _step(sw, 20, 9, 11)
-    # No depth hides a copy longer than a layer's compute, so the stall stays and the slot goes back.
     assert sw.depth == 1 and sw._settled and shrunk == [2]
 
 
 def test_auto_depth_judges_each_depth_over_several_steps():
     sw = _auto(sample = 2)
-    _step(sw, 5, 9, 11)  # one step alone decides nothing
+    _step(sw, 5, 9, 11)
     assert sw.depth == 1 and not sw._settled
     _step(sw, 1, 9, 0.5)
     assert sw.depth == 2 and not sw._settled
@@ -1231,14 +1270,12 @@ def test_grow_pool_ignores_the_load_time_peak(monkeypatch):
     resets = []
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda dv = None: resets.append(dv))
     sw = BlockSwap(blocks, 6, prefetch_depth = "auto", device = "cuda")
-    # Install opened a fresh peak window: the allocator's peak now starts at what is allocated.
     assert resets and sw._hwm_fresh
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a, **k: torch.cuda.memory_allocated())
     monkeypatch.setattr(_mod, "_free_device_bytes", lambda dv: 1 << 30)
     assert sw._grow_pool()
     sw._last_peak = {torch.device("cuda").index or 0: now + (2 << 30)}
     assert not sw._grow_pool()
-    # A temporary inside a layer that no hook saw still shows in the fresh window's peak.
     sw._last_peak = {}
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a, **k: torch.cuda.memory_allocated() + (2 << 30))
     assert not sw._grow_pool()
@@ -1250,7 +1287,7 @@ _GiB = 1 << 30
 
 @__import__("pytest").fixture(autouse = True)
 def _no_cgroup_cap(monkeypatch):
-    # The host-fit tests fake psutil; keep memory_budget from capping that by this machine's real cgroup.
+    # Stops memory_budget capping the faked psutil by this machine's real cgroup.
     monkeypatch.setenv("UNSLOTH_HOST_BUDGET_CGROUP", "0")
 
 
@@ -1262,7 +1299,7 @@ def _fake_psutil(available, total = 32 * _GiB):
 
 def test_host_fit_passes_when_the_layers_fit(monkeypatch):
     import sys
-    # 32 GiB box: reserve is max(4 GiB, 15%) = 4.8 GiB, so 20 GiB free leaves ~15.2 GiB for layers.
+    # Reserve is max(4 GiB, 15%) = 4.8 GiB, leaving ~15.2 GiB for layers.
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(20 * _GiB))
     _mod._check_host_fit([_GiB // 2] * 30)
 
@@ -1279,7 +1316,6 @@ def test_host_fit_refuses_with_the_counts_when_the_layers_do_not_fit(monkeypatch
 
 def test_host_fit_counts_weights_already_in_host_ram_as_available(monkeypatch):
     import sys
-    # The host-load guard's running total: layers it already moved are not copied again.
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(6 * _GiB))
     _mod._check_host_fit([_GiB // 2] * 20, on_host = 10 * _GiB)
 
@@ -1288,14 +1324,14 @@ def test_block_swap_refuses_host_loaded_layers_without_room_to_pack(monkeypatch)
     import sys, pytest
     if not torch.cuda.is_available():
         __import__("pytest").skip("needs CUDA")
-    # The chunked fallback copies host-loaded layers before their originals go: both are resident at once.
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
     blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
     blocks[:2].cuda(); blocks[2:].cpu()
     need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
-    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
-    # The disk tier would take the overflow instead (tests/test_block_swap_disk.py).
+    # Pageable packing needs about two layers of headroom, so half of one cannot fit.
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 12))
+    # The disk tier would otherwise take the overflow.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     with pytest.raises(ValueError, match = "offload_layers asked for 6 layers"):
         BlockSwap(blocks, 6, device = "cuda")
@@ -1305,7 +1341,6 @@ def test_block_swap_credits_host_loaded_layers_when_the_arena_registers_in_place
     import sys, os
     if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
         __import__("pytest").skip("needs CUDA")
-    # Registered in place, block by block: only about two blocks are ever held twice.
     blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
     blocks[:2].cuda(); blocks[2:].cpu()
     need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
@@ -1314,9 +1349,87 @@ def test_block_swap_credits_host_loaded_layers_when_the_arena_registers_in_place
     BlockSwap(blocks, 6, device = "cuda").remove()
 
 
+def _pretend_windows(monkeypatch):
+    import os, types
+    fake_os = types.ModuleType("os")
+    fake_os.__dict__.update(os.__dict__)
+    fake_os.name = "nt"
+    monkeypatch.setattr(_mod, "os", fake_os)
+    monkeypatch.setattr(_mod, "_arena_commits_up_front", lambda: True, raising = False)
+
+
+def test_block_swap_packs_host_loaded_layers_per_block_when_the_arena_commits_up_front(monkeypatch):
+    import sys, os, copy
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    torch.manual_seed(0)
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    ref = copy.deepcopy(blocks).cuda()
+    blocks[:2].cuda(); blocks[2:].cpu()
+    need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(need // 2))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    x = torch.randn(4, 256, device = "cuda")
+    enc = torch.randn(4, 256, device = "cuda")
+    with torch.no_grad():
+        want = x
+        for b in ref:
+            want = b(want, enc)
+    owner = nn.Module()
+    owner.layers = blocks
+    sw = BlockSwap(blocks, 6, prefetch_depth = 1, device = "cuda", model = owner)
+    try:
+        assert sw._per_block_pack
+        assert owner._unsloth_block_swap_per_block is True
+        with torch.no_grad():
+            got = x
+            for b in blocks:
+                got = b(got, enc)
+        torch.cuda.synchronize()
+        assert torch.equal(got, want)
+    finally:
+        sw.remove()
+    assert "_unsloth_block_swap_per_block" not in owner.__dict__
+
+
+def test_block_swap_keeps_one_arena_when_it_fits_even_if_it_commits_up_front(monkeypatch):
+    import sys, os
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    blocks[:2].cuda(); blocks[2:].cpu()
+    need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(4 * need))
+    owner = nn.Module()
+    owner.layers = blocks
+    sw = BlockSwap(blocks, 6, device = "cuda", model = owner)
+    assert not getattr(sw, "_per_block_pack", False)
+    assert "_unsloth_block_swap_per_block" not in owner.__dict__
+    sw.remove()
+
+
+def test_block_swap_still_refuses_when_even_per_block_packing_does_not_fit(monkeypatch):
+    import sys, os, pytest
+    if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
+        __import__("pytest").skip("needs CUDA")
+    blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
+    blocks[:2].cuda(); blocks[2:].cpu()
+    one = sum(p.numel() * p.element_size() for p in blocks[2].parameters())
+    _pretend_windows(monkeypatch)
+    monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
+    monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(one // 4))
+    monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
+    with pytest.raises(ValueError, match = "offload_layers asked for 6 layers"):
+        BlockSwap(blocks, 6, device = "cuda")
+
+
 def test_host_fit_splits_free_ram_between_local_ranks(monkeypatch):
     import sys, pytest
-    # 20 GiB free less a 4.8 GiB reserve is 15.2 GiB: 10 GiB fits one rank, not each of two.
+    # 20 GiB less a 4.8 GiB reserve: 10 GiB fits one rank, not each of two.
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(20 * _GiB))
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
     _mod._check_host_fit([_GiB // 2] * 20)
@@ -1327,8 +1440,6 @@ def test_host_fit_splits_free_ram_between_local_ranks(monkeypatch):
 
 def test_host_fit_does_not_hold_back_ram_for_a_rank_that_already_loaded(monkeypatch, tmp_path):
     import sys, pytest
-    # Two local ranks need 8 GiB each. Before either allocates, 16 GiB spare holds both; once rank 1 has loaded,
-    # available RAM already shows its 8 GiB and rank 0 may take the remaining 8 GiB in full.
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setattr(_mod.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
@@ -1345,18 +1456,16 @@ def test_host_fit_does_not_hold_back_ram_for_a_rank_that_already_loaded(monkeypa
     assert ledger is not None and ledger[1:] == (0, 2)
     (tmp_path / os.path.basename(ledger[0]) / "1").write_text(f"{_mod._HOST_SESSION} 0")
     _mod._check_host_fit([_GiB] * 8)
-    # Rank 1 still has 4 GiB to go: that much stays held back.
     (tmp_path / os.path.basename(ledger[0]) / "1").write_text(f"{_mod._HOST_SESSION} {4 * _GiB}")
     with pytest.raises(ValueError):
         _mod._check_host_fit([_GiB] * 8)
     _mod._check_host_fit([_GiB] * 4)
-    # A rank still on the previous load is assumed to need this rank's bytes, whatever it published then.
+    # A rank still on the previous load is assumed to need this rank's bytes.
     (tmp_path / os.path.basename(ledger[0]) / "1").write_text(f"{_mod._HOST_SESSION - 1} 0")
     monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 12 * _GiB))
     with pytest.raises(ValueError):
         _mod._check_host_fit([_GiB] * 8)
     _mod._check_host_fit([_GiB] * 6)
-    # This rank published what it still needs, and 0 once the session ends.
     mine = tmp_path / os.path.basename(ledger[0]) / "0"
     assert mine.read_text().split() == [str(_mod._HOST_SESSION), str(6 * _GiB)]
     _mod._end_host_session()
@@ -1364,7 +1473,7 @@ def test_host_fit_does_not_hold_back_ram_for_a_rank_that_already_loaded(monkeypa
 
 
 def test_auto_depth_deepens_when_every_block_already_has_a_slot():
-    # Signatures A/B/A/B at depth 1: both pools already hold both of their blocks, so depth 2 needs no new slot.
+    # Both pools already hold both their blocks at depth 1, so depth 2 needs no new slot.
     blocks = [types.SimpleNamespace(sig = s) for s in "ABAB"]
     fake = types.SimpleNamespace(blocks = blocks, free = {"A": [object()], "B": [object()]}, depth = 1)
     assert _mod.BlockSwap._grow_pool(fake) is True
@@ -1394,14 +1503,13 @@ def test_host_fit_counts_the_most_layers_that_fit(monkeypatch):
 
 def test_host_fit_uses_the_cgroup_capped_host_memory(monkeypatch):
     import pytest
-    # memory_budget.host_memory_bytes caps psutil by an enforcing cgroup: a container on a big host reports its
-    # own 16 GiB limit and 8 GiB headroom. Reserve max(4 GiB, 15% of 16 GiB) = 4 GiB leaves 4 GiB for layers.
+    # Reserve is 4 GiB plus 2.5 GiB headroom for hosts under 24 GiB, leaving 1.5 GiB.
     monkeypatch.setattr(_mod, "_host_memory", lambda: (16 * _GiB, 8 * _GiB))
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
-    with pytest.raises(ValueError, match = "At most 8 layers"):
+    with pytest.raises(ValueError, match = "At most 3 layers"):
         _mod._check_host_fit([_GiB // 2] * 20)
-    assert _mod._pin_budget() == 4 * _GiB
-    _mod._check_host_fit([_GiB // 2] * 8)
+    assert _mod._pin_budget() == 3 * _GiB // 2
+    _mod._check_host_fit([_GiB // 2] * 3)
 
 
 def test_host_fit_is_skipped_without_psutil(monkeypatch):
@@ -1411,7 +1519,7 @@ def test_host_fit_is_skipped_without_psutil(monkeypatch):
 
 
 def _host_load(n_layers, n, width = 64, meta = False):
-    # meta = True: layers still to stream are on meta, as during a load; _land(layer) materializes one on CPU.
+    # meta = True leaves unstreamed layers on meta, as during a load.
     layers = nn.ModuleList([nn.Linear(width, width, bias = False, device = "meta" if meta else None)
                             for _ in range(n_layers)])
     state = _mod._HostLoad(n, "tail")
@@ -1424,11 +1532,11 @@ def _land(layer):
 
 
 def test_host_load_refuses_before_moving_any_layer(monkeypatch):
-    # The refusal itself (the disk tier, on by default, would take the overflow instead).
+    # The disk tier, on by default, would otherwise take the overflow.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     import sys
     import pytest
-    # Each 64x64 fp32 layer is 16 KiB and the CPU-built one counts as already on host: room for 2 of 3.
+    # Each layer is 16 KiB and the CPU-built one counts as on host: room for 2 of 3.
     total = 64 * _GiB
     reserve = int(total * _mod._PIN_RESERVE_FRACTION)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(reserve + 64 * 64 * 4 + 100, total))
@@ -1452,7 +1560,7 @@ def test_host_load_moves_layers_that_fit(monkeypatch):
 
 
 def test_host_load_counts_layers_already_moved_as_used(monkeypatch):
-    # The refusal itself (the disk tier, on by default, would take the overflow instead).
+    # The disk tier, on by default, would otherwise take the overflow.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     import sys
     import pytest
@@ -1463,7 +1571,6 @@ def test_host_load_counts_layers_already_moved_as_used(monkeypatch):
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(20 * _GiB, total))
     _land(layers[1])
     state.evict(1)
-    # RAM dropped after the first layer landed: the next two no longer fit, and the error counts all three.
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(reserve + 100, total))
     _land(layers[2])
     with pytest.raises(ValueError, match = "3 layers"):
@@ -1472,11 +1579,10 @@ def test_host_load_counts_layers_already_moved_as_used(monkeypatch):
 
 
 def test_host_load_counts_streamed_embeddings_still_to_come(monkeypatch):
-    # The refusal itself (the disk tier, on by default, would take the overflow instead).
+    # The disk tier, on by default, would otherwise take the overflow.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     import sys
     import pytest
-    # Three 16 KiB layers fit, but a 64 MiB streamed table still on meta does not: refuse before any layer moves.
     total = 64 * _GiB
     reserve = int(total * _mod._PIN_RESERVE_FRACTION)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(reserve + 10 * 64 * 64 * 4, total))
@@ -1496,7 +1602,7 @@ def test_host_load_refuses_an_embedding_that_does_not_fit(monkeypatch):
     reserve = int(total * _mod._PIN_RESERVE_FRACTION)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(reserve + (1 << 20), total))
     state, layers = _host_load(4, 0)
-    emb = nn.Embedding(1 << 16, 64, device = "cuda")  # 16 MiB
+    emb = nn.Embedding(1 << 16, 64, device = "cuda")
     state.embedding_prefixes = {"emb.": emb}
     with pytest.raises(ValueError, match = "At most"):
         state.evict_embedding(emb)
@@ -1543,7 +1649,6 @@ def test_pin_budget_is_split_across_the_ranks_on_this_host(monkeypatch):
 
 
 def test_chunked_fallback_size_matches_what_pack_allocates(monkeypatch):
-    # The host-fit check charges the chunked fallback's rounding: it must be the bytes _pack really takes.
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
     monkeypatch.setattr(torch.cuda, "Event", lambda *a, **k: object())
     monkeypatch.setattr(_mod, "_CHUNK_BYTES", 1 << 16)
@@ -1554,12 +1659,19 @@ def test_chunked_fallback_size_matches_what_pack_allocates(monkeypatch):
     sw.free, sw._chunks, sw.pinned_bytes = {}, [], 0
     expected = _mod._chunked_bytes([b.sizes for b in sw.blocks])
     sw._pack()
-    assert sum(c.numel() for c in sw._chunks) == expected > sum(b.nbytes() for b in sw.blocks)
+    assert sum(c.numel() for c in sw._chunks) == expected == sum(b.nbytes() for b in sw.blocks)
+    assert sw.pinned_bytes == 0
+    monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY")
+    assert _mod._chunked_bytes([b.sizes for b in sw.blocks]) > expected
+    monkeypatch.setattr(_mod, "_PINNED_MEMORY_AVAILABLE", False)
+    assert _mod._chunked_bytes([b.sizes for b in sw.blocks]) == expected
 
 
 def test_host_fit_charges_the_chunked_fallback_rounding(monkeypatch):
     import sys, pytest
-    # One 17 GiB layer packs into a 32 GiB chunk when it cannot be registered in place.
+    # One 17 GiB layer packs into a 32 GiB pinned chunk when it cannot be registered in place.
+    monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)
+    monkeypatch.setattr(_mod, "_PINNED_MEMORY_AVAILABLE", True)
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(21 * _GiB))
     size = 17 * _GiB
@@ -1580,8 +1692,6 @@ def test_auto_depth_without_timing_is_the_fixed_default(monkeypatch):
 
 
 class _HeadModel(nn.Module):
-    """Swapped layers, then a large head and the loss inside forward, as HF models do: the step's peak comes
-    after the last layer ran, and the logits' grad is gone before any layer's backward."""
 
     def __init__(self, d, n, vocab):
         super().__init__()
@@ -1602,7 +1712,7 @@ def test_auto_depth_peak_includes_the_model_output():
         __import__("pytest").skip("needs CUDA")
     torch.manual_seed(0)
     model = _HeadModel(256, 8, 1 << 15).cuda()
-    # Swapped layers end early (explicit indices), so no swapped layer's hook runs while the head output is alive.
+    # Swapped layers end early, so no swapped layer's hook runs while the head output is alive.
     sw = BlockSwap(find_decoder_layers(model), [0, 1], prefetch_depth = "auto", device = "cuda")
     x = torch.randn(1024, 256, device = "cuda", requires_grad = True)
     torch.cuda.synchronize()
@@ -1610,14 +1720,12 @@ def test_auto_depth_peak_includes_the_model_output():
     model(x).loss.backward()
     true_peak = torch.cuda.max_memory_allocated()
     k = torch.device("cuda").index or 0
-    # One step done: its peak is the headroom _grow_pool keeps. Without the output hook it stops at the last
-    # swapped layer, a fifth of the true peak here; hooks see op boundaries, not the loss op's own temporaries.
+    # 0.75: hooks see op boundaries, not the loss op's own temporaries.
     assert sw._steps == 1 and sw._last_peak.get(k, 0) >= 0.75 * true_peak, (sw._last_peak, true_peak)
     sw.remove()
 
 
 class _OwnedLayers(nn.Module):
-    # A model owning `layers`, so BlockSwap(model = ...) hooks its output like a real one.
     def __init__(self, layers):
         super().__init__()
         self.layers = layers
@@ -1634,7 +1742,7 @@ def test_auto_depth_peak_includes_unswapped_layers_backward():
         __import__("pytest").skip("needs CUDA")
 
     class Head(nn.Module):
-        # Trainable and unswapped: its 256 MiB weight grad lands after the first swapped layer's backward hook.
+        # The unswapped head's 256 MiB grad lands after the first swapped layer's backward hook.
         def __init__(self):
             super().__init__()
             self.big = nn.Parameter(torch.zeros(1 << 26))
@@ -1654,7 +1762,6 @@ def test_auto_depth_peak_includes_unswapped_layers_backward():
     model(x).sum().backward()
     true_peak = torch.cuda.max_memory_allocated()
     k = torch.device("cuda").index or 0
-    # Judged after the whole backward: the head's grad is in the step's peak, not left for the next step.
     assert sw._steps == 1 and sw._last_peak.get(k, 0) >= 0.9 * true_peak, (sw._last_peak, true_peak)
     sw.remove()
 
@@ -1663,7 +1770,6 @@ def test_auto_depth_counts_steps_when_the_first_swapped_block_gets_no_grad():
     if not torch.cuda.is_available():
         __import__("pytest").skip("needs CUDA")
     torch.manual_seed(0)
-    # Frozen prefix: layers 0 and 1 see no grad-requiring input, only layer 2 onward trains (its bias).
     layers = nn.ModuleList([nn.Linear(256, 256) for _ in range(4)]).cuda()
     for li, layer in enumerate(layers):
         layer.weight.requires_grad_(False)
@@ -1672,7 +1778,6 @@ def test_auto_depth_counts_steps_when_the_first_swapped_block_gets_no_grad():
     sw = BlockSwap(layers, [1, 2, 3], prefetch_depth = "auto", device = "cuda", model = model)
     for _ in range(3):
         model(torch.randn(64, 256, device = "cuda")).sum().backward()
-    # Each backward counts until auto settles; before the fix not one did (the frozen first block never hooks).
     assert sw._steps >= 2 and (sw._settled or sw._steps == 3), (sw._steps, sw._settled)
     sw.remove()
 
@@ -1712,8 +1817,7 @@ def test_auto_depth_ends_the_step_from_the_loss_when_the_logits_are_a_side_branc
     torch.manual_seed(0)
 
     class ReturnLogits(nn.Module):
-        # Fused cross entropy with UNSLOTH_RETURN_LOGITS=1: the logits carry a grad_fn but are not the loss's
-        # ancestors, so backward from the loss never reaches their node.
+        # With UNSLOTH_RETURN_LOGITS=1, backward from the loss never reaches the logits' grad_fn.
         def __init__(self, layers):
             super().__init__()
             self.layers, self.head = layers, nn.Linear(256, 512).cuda()
@@ -1740,7 +1844,6 @@ def test_auto_depth_counts_one_step_per_backward_under_reentrant_checkpointing()
     if not torch.cuda.is_available():
         __import__("pytest").skip("needs CUDA")
     torch.manual_seed(0)
-    # Unsloth checkpoints with use_reentrant = True: each layer's backward is its own inner graph.
     layers = nn.ModuleList([nn.Linear(256, 256) for _ in range(4)]).cuda()
     for layer in layers:
         layer.weight.requires_grad_(False)
@@ -1773,7 +1876,6 @@ def test_find_decoder_layers_remembers_the_model_without_holding_it():
 
 def test_host_load_sizes_each_layer_still_to_come(monkeypatch):
     import sys
-    # A 256 KiB layer then two 16 KiB ones: 288 KiB in all, not three times the first.
     total = 64 * _GiB
     reserve = int(total * _mod._PIN_RESERVE_FRACTION)
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(reserve + 300 * 1024, total))
@@ -1781,7 +1883,7 @@ def test_host_load_sizes_each_layer_still_to_come(monkeypatch):
     model.layers = nn.ModuleList([nn.Linear(w, w, bias = False).to("meta") for w in (64, 256, 64, 64)])
     state = _mod._HostLoad(3, "tail")
     state.bind(model)
-    # Loaded, as each would be when its first weight lands (CUDA, so none counts as already on host).
+    # CUDA, so no layer counts as already on host.
     for i in (1, 2, 3):
         model.layers[i].to_empty(device = "cuda" if torch.cuda.is_available() else "cpu")
     for i in (1, 2, 3):
@@ -1790,7 +1892,7 @@ def test_host_load_sizes_each_layer_still_to_come(monkeypatch):
 
 
 def test_host_load_reads_layer_sizes_before_the_first_weight_lands(monkeypatch):
-    # transformers 5: set_param_for_module materializes the weight; bind() must have read the meta sizes first.
+    # transformers 5 materializes in set_param_for_module; bind() must read meta sizes first.
     import sys, types
     seen = {}
 
@@ -1812,13 +1914,15 @@ def test_auto_depth_peak_with_a_layer_list_passed_directly():
     if not torch.cuda.is_available():
         __import__("pytest").skip("needs CUDA")
     model = _HeadModel(256, 4, 1 << 12).cuda()
-    layers = nn.ModuleList(list(model.model.layers))  # not from find_decoder_layers
+    layers = nn.ModuleList(list(model.model.layers))
     without = BlockSwap(layers, [0], prefetch_depth = "auto", device = "cuda")
-    assert len(without.handles) == 3
+    assert not model._forward_hooks
+    n = len(without.handles)
     without.remove()
     sw = BlockSwap(layers, [0], prefetch_depth = "auto", device = "cuda", model = model)
-    assert len(sw.handles) == 4
+    assert len(model._forward_hooks) == 1 and len(sw.handles) == n + 1
     sw.remove()
+    assert not model._forward_hooks
 
 
 def test_host_load_embedding_check_counts_the_other_tables_to_come(monkeypatch):
@@ -1827,7 +1931,6 @@ def test_host_load_embedding_check_counts_the_other_tables_to_come(monkeypatch):
         __import__("pytest").skip("needs CUDA")
     total = 64 * _GiB
     reserve = int(total * _mod._PIN_RESERVE_FRACTION)
-    # Room for one 1 MiB table, not two: refuse at the first, before anything moved.
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(reserve + 1536 * 1024, total))
     state = _mod._HostLoad(0, "tail", embeddings = True)
     a, b = nn.Embedding(1024, 256).cuda(), nn.Embedding(1024, 256).to("meta")
@@ -1904,14 +2007,12 @@ def test_auto_swap_indices_does_not_count_a_host_kept_table():
     layers = find_decoder_layers(model)
     dev = layers[0].mlp.weight.device
     layer = 64 * 64 * 4
-    # Same signature as its neighbours, so it shares their pool.
     idx, left = auto_swap_indices(layers, 2 * layer, 1, free_bytes = {dev: 0})
     assert idx == [1, 3, 5, 7] and left == 0
 
 
 class _FrozenInputHead(nn.Module):
-    """First swapped layer gets an input that needs no grad (no checkpointing): its release is deferred to the
-    end of backward, after the output hook already queued the step end."""
+    """The frozen-input block's release is deferred to the end of backward, after the step end is queued."""
 
     def __init__(self, d, n):
         super().__init__()
@@ -1933,7 +2034,7 @@ def test_auto_depth_ends_each_step_once_with_a_deferred_first_release():
     model = _FrozenInputHead(64, 4).cuda()
     sw = BlockSwap(find_decoder_layers(model), [0, 1], prefetch_depth = "auto", device = "cuda")
     for step in range(3):
-        x = torch.randn(8, 64, device = "cuda")   # requires_grad = False
+        x = torch.randn(8, 64, device = "cuda")
         model(x).loss.backward()
         assert sw._steps == step + 1, (step, sw._steps)
     sw.remove()
@@ -1945,7 +2046,7 @@ def test_auto_depth_skips_peaks_for_a_block_without_swappable_weights():
         pytest.skip("BlockSwap needs a CUDA device")
     torch.manual_seed(0)
     model = _FrozenInputHead(64, 4).cuda()
-    model.model.layers[1].requires_grad_(True)   # entirely trainable: nothing to swap, no home card
+    model.model.layers[1].requires_grad_(True)
     sw = BlockSwap(find_decoder_layers(model), [0, 1], prefetch_depth = "auto", device = "cuda")
     assert sw.blocks[1].home is None
     x = torch.randn(8, 64, device = "cuda", requires_grad = True)
@@ -1958,8 +2059,6 @@ def test_chunked_pack_credits_host_loaded_originals(monkeypatch):
     import sys, pytest
     if not torch.cuda.is_available():
         pytest.skip("BlockSwap needs a CUDA device")
-    # The chunked fallback releases each original right after packing its block: on top of the host-loaded
-    # originals it holds one chunk and one block, not a second copy of everything.
     monkeypatch.setenv("UNSLOTH_DISABLE_PINNED_MEMORY", "1")
     monkeypatch.setattr(_mod, "_can_register", lambda: False)
     blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
@@ -1968,7 +2067,6 @@ def test_chunked_pack_credits_host_loaded_originals(monkeypatch):
     need = block * 6
     monkeypatch.setattr(_mod, "_CHUNK_BYTES", block)
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
-    # Room for the chunk + one block + allocator rounding, far less than a second copy of all six.
     monkeypatch.setitem(sys.modules, "psutil", _fake_psutil(4 * block))
     BlockSwap(blocks, 6, device = "cuda").remove()
 
@@ -2024,7 +2122,7 @@ def test_pool_bytes_accepts_auto_like_the_constructor(monkeypatch):
 def test_host_reserve_is_at_most_a_quarter_of_a_small_host():
     assert _mod._host_reserve(2 * _GiB) == _GiB // 2
     assert _mod._host_reserve(32 * _GiB) == int(32 * _GiB * 0.15)
-    assert _mod._host_reserve(16 * _GiB) == 4 * _GiB
+    assert _mod._host_reserve(16 * _GiB) == 4 * _GiB + 5 * _GiB // 2
 
 
 def test_host_load_skips_host_kept_tables_and_tables_inside_selected_layers():
@@ -2049,7 +2147,6 @@ def test_host_load_skips_host_kept_tables_and_tables_inside_selected_layers():
         m = Model()
     state = _mod._HostLoad([0, 1], "tail", embeddings = True)
     state.bind(m)
-    # The tables live in selected layers (charged with them, not again as streamed tables) and are host-kept.
     assert state.embedding_prefixes == {}
     assert state.shape_bytes == {0: 8 * 8 * 4, 1: 8 * 8 * 4}
 
@@ -2071,7 +2168,7 @@ def test_pool_growth_keeps_the_optimizer_reserve():
     blocks = nn.ModuleList([_XBlock(256) for _ in range(8)]).cuda()
     sw = BlockSwap(blocks, 6, prefetch_depth = "auto", device = "cuda")
     k = torch.cuda.current_device()
-    # Each block's trainable lora (256 x 256 fp32) is reserved for AdamW: 12 bytes per param, all 8 blocks.
+    # AdamW reserve: 12 bytes per trainable lora param, across all 8 blocks.
     assert sw._optimizer_reserve.get(k) == 8 * 256 * 256 * 12
     free = _mod._free_device_bytes(torch.device("cuda", k))
     sw._optimizer_reserve = {k: free}
@@ -2118,7 +2215,6 @@ def test_pool_growth_counts_the_allocator_high_water_mark(monkeypatch):
     k = torch.cuda.current_device()
     sw._last_peak, sw._optimizer_reserve = {}, {}
     total = torch.cuda.get_device_properties(k).total_memory
-    # A temporary inside a layer pushed the high-water mark to the whole card: no room left to grow.
     sw._hwm_base = {k: 0}
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda dv = None: total)
     assert sw._grow_pool() is False
@@ -2149,7 +2245,6 @@ def test_layers_to_come_uses_real_bytes_and_the_smallest_ratio():
     state.layers = nn.ModuleList([Layer("cpu"), Layer("meta"), Layer("meta"), Layer("cpu")])
     state.indices = [0, 1, 2, 3]
     state.shape_bytes = {i: meta for i in range(4)}
-    # Layer 0 moved at full size (a skip module kept it 16-bit); the layer being loaded now is 4-bit (1/4).
     state.done, state.ratios = {0}, {0: 1.0}
     out = state._layers_to_come(meta // 4, 1)
     # Layer 1 and 2 (meta) take the smallest ratio seen, layer 3 is materialized: its own bytes.
@@ -2164,7 +2259,6 @@ def test_layers_to_come_counts_a_shared_materialized_weight_once():
     state.shape_bytes = {i: 2 * 64 * 64 * 4 for i in range(4)}
     one = 64 * 64 * 4
     assert state._layers_to_come(2 * one, 0) == [2 * one, one, one, one]
-    # Already moved with an earlier layer: not counted again.
     state.moved_storages = {shared.weight.untyped_storage().data_ptr()}
     assert state._layers_to_come(2 * one, 0) == [one] * 4
 
@@ -2182,7 +2276,7 @@ def test_build_host_layers_publishes_what_is_left_after_each_layer(monkeypatch):
 
 def test_pool_growth_reads_the_optimizer_reserve_of_adapters_added_after_install():
     fake = types.SimpleNamespace(_reserve_owner = None, _reserve_layers = nn.ModuleList([nn.Linear(4, 4)]))
-    assert _mod.BlockSwap._optimizer_bytes(fake) == {}   # nothing trainable on a card yet
+    assert _mod.BlockSwap._optimizer_bytes(fake) == {}
     if torch.cuda.is_available():
         fake._reserve_layers.append(nn.Linear(8, 8, bias = False).cuda())
         assert _mod.BlockSwap._optimizer_bytes(fake) == {torch.cuda.current_device(): 64 * 12}
@@ -2190,7 +2284,6 @@ def test_pool_growth_reads_the_optimizer_reserve_of_adapters_added_after_install
 
 def test_layers_already_on_cpu_are_credited_by_the_streaming_guard(monkeypatch):
     import sys
-    # Four 1 GiB-ish layers the device map already put on CPU; little spare RAM: evicting them copies nothing.
     layers = nn.ModuleList([nn.Linear(256, 256, bias = False) for _ in range(4)])
     one = 256 * 256 * 4
     state = _mod._HostLoad([0, 1, 2, 3], "tail")
@@ -2215,7 +2308,6 @@ def test_streaming_guard_updates_the_rank_ledger_after_each_eviction(monkeypatch
     for i in state.indices:
         _land(layers[i])
         state.evict(i)
-    # Layers that landed on CPU copy nothing; what each check published is the rest still to allocate.
     assert published and all(n >= 0 for n in published) and published[-1] == 0
 
 
@@ -2224,7 +2316,7 @@ def test_embedding_table_already_on_cpu_is_credited(monkeypatch):
     one = 64 * 64 * 4
     state, layers = _host_load(4, 3, meta = True)
     state.shape_bytes = {i: one for i in state.indices}
-    state.embedding_prefixes = {"emb.": nn.Embedding(1 << 16, 64)}   # 16 MiB, already on CPU
+    state.embedding_prefixes = {"emb.": nn.Embedding(1 << 16, 64)}
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 4 * one))
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
@@ -2245,12 +2337,13 @@ def test_layers_to_come_counts_a_partly_loaded_layer_by_what_landed():
     state = _mod._HostLoad([0, 1], "tail")
     state.layers, state.indices = layers, [0, 1]
     state.shape_bytes, state.owned_names = {0: 2 * one, 1: 2 * one}, {0: {"a.weight", "b.weight"}, 1: {"a.weight", "b.weight"}}
-    layers[1].a.to_empty(device = "cpu")   # half of layer 1 landed on CPU
+    layers[1].a.to_empty(device = "cpu")
     out = state._layers_to_come(2 * one, 0)
-    assert out[1] == 2 * one and state.cpu_to_come == one   # not charged twice, the landed half is on host
+    assert out[1] == 2 * one and state.cpu_to_come == one
 
 
-def test_storage_ratio_ignores_a_shared_weight_the_layer_loaded_first():
+def test_storage_ratio_ignores_a_shared_weight_the_layer_loaded_first(monkeypatch):
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (64 * _GiB, 32 * _GiB))
     shared = nn.Linear(256, 256, bias = False, device = "meta")
     layers = nn.ModuleList([nn.Sequential(shared, nn.Linear(16, 16, bias = False, device = "meta")) for _ in range(2)])
     state = _mod._HostLoad([0, 1], "tail")
@@ -2260,7 +2353,7 @@ def test_storage_ratio_ignores_a_shared_weight_the_layer_loaded_first():
         own = [(n, p) for n, p in _mod._counted_named(layers[i]) if id(p) not in seen]
         seen.update(id(p) for _, p in own)
         state.shape_bytes[i], state.owned_names[i] = sum(p.nbytes for _, p in own), {n for n, _ in own}
-    layers[1].to_empty(device = "cpu")    # layer 1 (which does not own the shared weight) finishes first
+    layers[1].to_empty(device = "cpu")
     import sys
     sys.modules.setdefault("psutil", __import__("psutil"))
     state.evict(1)
@@ -2268,35 +2361,29 @@ def test_storage_ratio_ignores_a_shared_weight_the_layer_loaded_first():
 
 
 def test_install_packing_lowers_the_published_reservation_as_it_goes():
-    # Eight 1 GiB GPU blocks, nothing to release: the reservation falls by what each packed block committed.
     walk = _mod._HostWalk([(k + 1) * _GiB for k in range(8)], [0] * 8, _GiB)
     assert walk.pending(-1) == 8 * _GiB
     assert [walk.pending(k) for k in (0, 3, 7)] == [7 * _GiB, 4 * _GiB, 0]
 
 
 def test_packing_the_cpu_prefix_first_keeps_the_gpu_blocks_reserved():
-    # Ten 1 GiB blocks, the first five already on the CPU. Once the CPU five are packed (and their originals
-    # released), the five GPU blocks still need 5 GiB, not a prorated share of the first estimate.
     walk = _mod._HostWalk([(k + 1) * _GiB for k in range(10)], [_GiB] * 5 + [0] * 5, _GiB)
     pend = [walk.pending(k) for k in range(-1, 10)]
-    assert pend[5] == 5 * _GiB + _GiB and pend[-1] == 0     # the five GPU blocks plus one block of margin
+    assert pend[5] == 5 * _GiB + _GiB and pend[-1] == 0     # five GPU blocks plus one block of margin
     assert all(a >= b for a, b in zip(pend, pend[1:]))
-    # GPU blocks first: five committed, then each CPU block's copy is held next to its original only until it is
-    # released, so the walk peaks at six blocks (plus the margin).
+    # A CPU block's copy is held beside its original until release, so the peak is six blocks plus margin.
     walk = _mod._HostWalk([(k + 1) * _GiB for k in range(10)], [0] * 5 + [_GiB] * 5, _GiB)
     assert walk.pending(-1) == 7 * _GiB and walk.pending(4) == 2 * _GiB and walk.pending(9) == 0
 
 
 def test_a_large_storage_released_last_is_not_credited_up_front():
-    # Ten 1 GiB GPU blocks then a 1 GiB CPU view of a 10 GiB storage: packing commits 11 GiB before that storage
-    # goes, so the guard must plan for 11 GiB, not 11 - 10 + headroom.
+    # Packing commits 11 GiB before the 10 GiB storage is released, so no early credit.
     walk = _mod._HostWalk([(k + 1) * _GiB for k in range(11)], [0] * 10 + [10 * _GiB], _GiB)
     assert walk.pending(-1) == 11 * _GiB
 
 
 def test_an_oversized_release_raises_the_published_reservation():
-    # A 1 GiB CPU view of a 10 GiB storage packed first, then ten 1 GiB GPU blocks: install plans a 2 GiB peak,
-    # but once that storage is gone free RAM is 9 GiB higher and all ten GPU blocks are still to commit.
+    # Releasing the 10 GiB storage frees 9 GiB, with all ten GPU blocks still to commit.
     walk = _mod._HostWalk([(k + 1) * _GiB for k in range(11)], [10 * _GiB] + [0] * 10, _GiB)
     assert walk.pending(-1) == 2 * _GiB
     assert walk.pending(0) == 11 * _GiB
@@ -2312,8 +2399,10 @@ def test_an_oversized_release_raises_the_published_reservation():
     assert published == [11 * _GiB]
 
 
-def test_committed_chunk_padding_is_not_reserved_again():
+def test_committed_chunk_padding_is_not_reserved_again(monkeypatch):
     # Committed chunks include padding, so the pending bytes are 64 GiB, not 128 - 48 GiB.
+    monkeypatch.delenv("UNSLOTH_DISABLE_PINNED_MEMORY", raising = False)
+    monkeypatch.setattr(_mod, "_PINNED_MEMORY_AVAILABLE", True)
     commits = _mod._chunked_commits([{"cuda": 3 * _GiB}] * 32)
     assert commits[-1] == 128 * _GiB and commits[15] == 64 * _GiB
     walk = _mod._HostWalk(commits, [0] * 32, 3 * _GiB)
@@ -2321,7 +2410,6 @@ def test_committed_chunk_padding_is_not_reserved_again():
 
 
 def test_host_fit_waits_for_a_peer_that_is_mid_copy(monkeypatch, tmp_path):
-    # Rank 1 has copied 4 of its 8 GiB (free RAM already shows it) but has not lowered its reservation yet.
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
     monkeypatch.setattr(_mod.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
@@ -2338,7 +2426,7 @@ def test_host_fit_waits_for_a_peer_that_is_mid_copy(monkeypatch, tmp_path):
 
     def progress(_):
         sleeps.append(1)
-        peer.write_text(f"{_mod._HOST_SESSION} {4 * _GiB}")   # the peer publishes its progress
+        peer.write_text(f"{_mod._HOST_SESSION} {4 * _GiB}")
     monkeypatch.setattr(_mod.time, "sleep", progress)
     _mod._check_host_fit([_GiB] * 8)
     assert sleeps
@@ -2374,13 +2462,13 @@ def test_registered_arena_is_not_prefilled_under_deterministic_algorithms(monkey
 
 
 def test_shared_cpu_storage_is_credited_once():
-    shared = nn.Linear(64, 64, bias = False)            # already on CPU, shared by layers 0 and 1
+    shared = nn.Linear(64, 64, bias = False)
     layers = nn.ModuleList([nn.Sequential(shared, nn.Linear(8, 8, bias = False)) for _ in range(2)])
     state = _mod._HostLoad([0, 1], "tail")
     state.layers, state.indices = layers, [0, 1]
     state.shape_bytes = {0: 64 * 64 * 4 + 256, 1: 256}
     state.owned_names = {0: {"0.weight", "1.weight"}, 1: {"1.weight"}}
-    state._layers_to_come(256, 1)                      # layer 1 finished loading first
+    state._layers_to_come(256, 1)
     assert state.cpu_to_come == 256                    # layer 0's own weight only: the shared one is layer 1's credit
 
 
@@ -2395,19 +2483,19 @@ def test_an_in_flight_wait_only_sample_is_kept():
     fake._harvest_copy = lambda b: None
     fake._harvest_marks = lambda b: _mod.BlockSwap._harvest_marks(fake, b)
     _mod.BlockSwap._harvest(fake)
-    assert block.mark_open == 3 and fake._tot["stall_ms"] == 0.0   # not dropped while in flight
+    assert block.mark_open == 3 and fake._tot["stall_ms"] == 0.0
     block.marks[1].done = True
     _mod.BlockSwap._harvest(fake)
     assert block.mark_open == 0 and fake._tot["stall_ms"] == 2.0
 
 
 def test_block_swap_gives_no_credit_for_a_storage_several_layers_view(monkeypatch):
-    # The refusal itself (the disk tier, on by default, would take the overflow instead).
+    # The disk tier, on by default, would take the overflow instead of refusing.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     import sys, os, pytest
     if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
         pytest.skip("needs CUDA")
-    # Six host layers whose weights are views into one storage: it stays resident until the last is packed.
+    # A storage that several layers view stays resident until the last one is packed.
     blocks = nn.ModuleList([_XBlock(256) for _ in range(8)])
     blocks[:2].cuda()
     big = torch.zeros(6 * 2 * 256 * 256)
@@ -2448,14 +2536,14 @@ def test_a_peer_still_loading_keeps_its_published_reservation(monkeypatch, tmp_p
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setattr(_mod, "_HOST_SESSION", 2)
     ledger = _mod._rank_ledger()
-    (tmp_path / os.path.basename(ledger[0]) / "1").write_text(f"1 {12 * _GiB}")   # peer: still loading, 12 GiB to go
+    (tmp_path / os.path.basename(ledger[0]) / "1").write_text(f"1 {12 * _GiB}")
     assert _mod._others_host_pending(4 * _GiB) == 12 * _GiB
-    (tmp_path / os.path.basename(ledger[0]) / "1").write_text("1 0")              # peer done with that session
+    (tmp_path / os.path.basename(ledger[0]) / "1").write_text("1 0")
     assert _mod._others_host_pending(4 * _GiB) == 4 * _GiB
 
 
 def test_block_swap_gives_no_credit_for_a_storage_a_buffer_still_views(monkeypatch):
-    # The refusal itself (the disk tier, on by default, would take the overflow instead).
+    # The disk tier, on by default, would take the overflow instead of refusing.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
     import sys, os, pytest
     if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
@@ -2464,7 +2552,7 @@ def test_block_swap_gives_no_credit_for_a_storage_a_buffer_still_views(monkeypat
     blocks[:2].cuda()
     for b in blocks[2:]:
         b.lora.data = b.lora.data.cpu()
-        b.register_buffer("alias", b.w.weight.data.view(-1), persistent = False)   # keeps w's storage alive
+        b.register_buffer("alias", b.w.weight.data.view(-1), persistent = False)
         b.register_buffer("alias_c", b.c.weight.data.view(-1), persistent = False)
     need = sum(p.numel() * p.element_size() for b in blocks[2:] for p in b.parameters())
     monkeypatch.setattr(_mod, "_host_reserve", lambda total: 0)
@@ -2474,10 +2562,9 @@ def test_block_swap_gives_no_credit_for_a_storage_a_buffer_still_views(monkeypat
 
 
 def test_block_swap_gives_no_credit_for_a_storage_the_inferred_owner_still_views(monkeypatch):
-    # The refusal itself (the disk tier, on by default, would take the overflow instead).
+    # The disk tier, on by default, would take the overflow instead of refusing.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK", "0")
-    # The usual call, BlockSwap(find_decoder_layers(model), ...): an alias held by the model outside the decoder
-    # list keeps the storage alive, so it must be found through the remembered owner, not only the layers.
+    # An alias outside the decoder list must be found through the remembered owner.
     import sys, os, weakref, pytest
     if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
         pytest.skip("needs CUDA")
@@ -2498,14 +2585,14 @@ def test_block_swap_gives_no_credit_for_a_storage_the_inferred_owner_still_views
 
 
 def test_install_holds_no_reference_to_a_credited_storage_while_packing(monkeypatch):
-    # The credit assumes a CPU original's storage is freed as its block is packed: install must not keep it alive.
+    # The credit assumes install keeps no CPU original alive after its block is packed.
     import os, weakref, numpy as np, pytest
     if not torch.cuda.is_available() or os.name == "nt" or not _mod._can_register():
         pytest.skip("needs CUDA")
     blocks = nn.ModuleList([_XBlock(256) for _ in range(4)]).cuda()
-    big = np.zeros(8 * 256 * 256, dtype = np.float32)       # a larger storage the last block's weight views
+    big = np.zeros(8 * 256 * 256, dtype = np.float32)
     gone = weakref.ref(big)
-    # Both frozen weights view it, so it is the last storage the credit scan looks at.
+    # Both frozen weights view it, so the credit scan looks at this storage last.
     blocks[3].w.weight.data = torch.from_numpy(big)[:256 * 256].view(256, 256)
     blocks[3].c.weight.data = torch.from_numpy(big)[256 * 256:2 * 256 * 256].view(256, 256)
     blocks[3].lora.data = blocks[3].lora.data.cpu()
@@ -2526,8 +2613,7 @@ def test_install_holds_no_reference_to_a_credited_storage_while_packing(monkeypa
 
 
 def test_host_load_projects_quantized_layers_at_their_own_ratio(monkeypatch):
-    # A first selected layer left unquantized (a skip module) loads at full size; the seven 4-bit layers after it
-    # must not be charged at that ratio. 128 KiB + 7 x 32 KiB = 352 KiB really, 1 MiB at one shared ratio.
+    # A skipped, unquantized first layer's load ratio must not be charged to the 4-bit layers.
     import sys
 
     class Linear4bit(nn.Module):
@@ -2544,7 +2630,7 @@ def test_host_load_projects_quantized_layers_at_their_own_ratio(monkeypatch):
     state = _mod._HostLoad(list(range(8)), "tail")
     state.bind(model)
     model.layers[0].to_empty(device = "cpu")
-    state.evict(0)                      # refused before: 8 x 128 KiB projected against 420 KiB
+    state.evict(0)
     for i in range(1, 8):
         model.layers[i].weight = nn.Parameter(torch.empty(256 * 256 // 2, 1, dtype = torch.uint8), requires_grad = False)
         state.evict(i)
@@ -2586,7 +2672,7 @@ def test_block_swap_gives_no_credit_for_cached_pinned_weights(monkeypatch):
 
 
 def test_heap_sized_storages_are_credited_only_where_the_heap_can_be_trimmed(monkeypatch):
-    # Below glibc's mmap threshold a freed storage stays resident until malloc_trim: without it, no credit.
+    # Below glibc's mmap threshold a freed storage stays resident until malloc_trim.
     layers = nn.ModuleList([nn.Linear(64, 64, bias = False).requires_grad_(False) for _ in range(2)])
     monkeypatch.setattr(_mod, "_MALLOC_TRIM", [None])
     storages, _ = _mod._creditable_host_storages(list(layers), layers, None)
@@ -2615,7 +2701,7 @@ def test_packing_trims_the_heap_after_each_credited_block(monkeypatch):
         b.w.weight.data = b.w.weight.data.cpu()
     sw = BlockSwap(blocks, [0, 1, 2, 3], device = "cuda")
     assert sw._host_credit[2] > 0 and sw._host_credit[0] == 0
-    assert len(calls) == 2, calls                 # blocks 2 and 3 released credited storages; 0 and 1 none
+    assert len(calls) == 2, calls
     sw.remove()
 
 
@@ -2627,7 +2713,6 @@ def test_remove_drops_the_reserve_references():
 
 
 class _CkptInForwardLayer(nn.Module):
-    """transformers >= 5.23 GradientCheckpointingLayer: checkpoints inside `forward`, so module hooks run outside."""
 
     def __init__(self):
         super().__init__()
@@ -2668,7 +2753,6 @@ def _ckpt_in_forward_model(n, reentrant):
 
 
 def test_checkpoint_inside_forward_swaps_inside_the_checkpoint():
-    # Regression: with checkpointing inside `forward`, every block stayed pending until backward.
     for reentrant in (False, True):
         layers, sw = _ckpt_in_forward_model(6, reentrant)
         x = torch.ones(2, 4, requires_grad = True)
@@ -2680,7 +2764,7 @@ def test_checkpoint_inside_forward_swaps_inside_the_checkpoint():
         assert [b.resident for b in sw.blocks[:4]] == [False] * 4, reentrant
         h.sum().backward()
         assert sw._grew is False, reentrant
-        assert all(l.calls == 2 for l in layers), reentrant   # forward + recompute
+        assert all(l.calls == 2 for l in layers), reentrant
         assert not any(b.pending for b in sw.blocks), reentrant
         ref = [l.lin.weight.grad.clone() for l in layers]
         sw.remove()
@@ -2713,7 +2797,7 @@ class _HF524Layer(_CkptInForwardLayer):
 
 
 def test_train_mode_no_grad_forward_fetches_every_block():
-    # Regression: no_grad train-mode forwards skip the checkpoint on 5.24+; a deferred swap ran on evicted weights.
+    # no_grad train-mode forwards skip the checkpoint on 5.24+, so blocks must still be fetched.
     variants = [("hf523", None, True), ("hf524", _HF524Layer, False),
                 ("unsloth_needs_grad", True, False), ("unsloth_523_contract", False, True)]
     for name, kind, checkpoints in variants:
@@ -2760,13 +2844,12 @@ def test_checkpoint_wrap_is_restored_on_remove_and_redone_after_reassignment():
     orig = layers[0]._gradient_checkpointing_func
     layers[0](torch.ones(2, 4, requires_grad = True))
     assert layers[0]._gradient_checkpointing_func is not orig
-    # gradient_checkpointing_enable after install reassigns the function: the next call wraps it again.
+    # gradient_checkpointing_enable after install reassigns the function.
     layers[0]._gradient_checkpointing_func = orig
     layers[0](torch.ones(2, 4, requires_grad = True))
     assert getattr(layers[0]._gradient_checkpointing_func, "_unsloth_block_swap", None) is sw
     sw.remove()
     assert layers[0]._gradient_checkpointing_func is orig
-    # Eval (no checkpoint): the outer hooks swap as before.
     layers2, sw2 = _ckpt_in_forward_model(3, False)
     layers2.eval()
     with torch.no_grad():
@@ -2777,7 +2860,7 @@ def test_checkpoint_wrap_is_restored_on_remove_and_redone_after_reassignment():
 
 
 def test_checkpoint_wrap_does_not_stack_under_routing_replay():
-    # Routing replay rewraps _gradient_checkpointing_func on every forward; each wrapper must be applied once.
+    # Routing replay rewraps _gradient_checkpointing_func on every forward.
     from unsloth_zoo.routing_replay import _wrap_checkpoint_funcs
     layers, sw = _ckpt_in_forward_model(3, False)
     for order in range(2):
@@ -2798,7 +2881,6 @@ def test_checkpoint_wrap_does_not_stack_under_routing_replay():
 
 
 def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
-    # remove() must detach the swap wrapper even when routing replay wrapped it, keeping replay's wrapper.
     from unsloth_zoo.routing_replay import _wrap_checkpoint_funcs
     layers, sw = _ckpt_in_forward_model(3, False)
     orig = layers[0]._gradient_checkpointing_func
@@ -2808,7 +2890,7 @@ def test_remove_unwraps_a_swap_wrapper_under_routing_replay():
     assert type(outer).__name__ == "_RecordingCheckpoint"
     sw.remove()
     assert layers[0]._gradient_checkpointing_func is outer and outer._unsloth_replay_checkpoint is orig
-    layers[0](torch.ones(2, 4, requires_grad = True)).sum().backward()   # no stale swap controller runs
+    layers[0](torch.ones(2, 4, requires_grad = True)).sum().backward()
 
 
 def test_post_hook_skips_the_swap_under_a_routing_replay_wrapper():
@@ -2847,7 +2929,7 @@ def test_post_hook_skips_the_swap_under_a_routing_replay_wrapper():
 
 
 def test_shared_pool_never_grows_one_card_of_a_split_layer():
-    # depth 2: sharing would grow GPU 0 from 106 to 300 bytes, so no sharing.
+    # At depth 2, sharing would grow GPU 0 from 106 to 300 bytes.
     class _B:
         def __init__(self, sig, sizes):
             self.sig, self.sizes = sig, sizes
@@ -2908,11 +2990,10 @@ def test_place_buffers_moves_a_swapped_layers_host_buffers_to_its_card():
         return
     _mod._place_buffers(layer, torch.device("cuda", torch.cuda.current_device()))
     assert layer[0].input_permutation.device.type == "cuda"
-    assert layer[1].input_permutation.device.type == "cpu"  # host-kept modules stay where they are
+    assert layer[1].input_permutation.device.type == "cpu"
 
 
 class _PermutedLinear(nn.Module):
-    """A GGUF-style linear: index_select on an input permutation buffer loaded on the host."""
 
     def __init__(self, n, device):
         super().__init__()
@@ -2924,7 +3005,6 @@ class _PermutedLinear(nn.Module):
 
 
 def _permuted_swap_forward(swap_device, weight_device):
-    """Swap layer 1, whose weight sits on `weight_device`; its buffer must land on the card its inputs go to."""
     torch.manual_seed(0)
     home = torch.device(swap_device if weight_device == "cpu" else weight_device)
     layers = nn.ModuleList([_PermutedLinear(64, swap_device), _PermutedLinear(64, weight_device)])
@@ -2954,9 +3034,7 @@ def test_swapped_layer_on_another_card_gets_its_buffers_there():
     _permuted_swap_forward("cuda:0", "cuda:1")
 
 
-# Qwen3-8B 4-bit, LoRA r16 (43,646,976 fp32 params under adamw_8bit: grad 4 + moments 2 bytes), 2048-token rows,
-# Unsloth checkpointing. Measured step peak (reserved, above the loaded model, third step) and the free memory the
-# trainer saw after the load. T4 = sm75 (no flash attention), L4 = sm89.
+# Qwen3-8B 4-bit, LoRA r16, 2048 tokens: measured reserved step peak and free memory, GiB.
 _QWEN3_8B = dict(hidden_size = 4096, vocab_size = 151936, num_attention_heads = 32, head_dim = 128)
 _LORA_EXTRA = 43_646_976 * (4 + 2)
 
@@ -2968,28 +3046,25 @@ def _qwen3_reserve_gib(batch, flash):
 
 
 @pytest.mark.parametrize("batch, flash, measured_gib, usable_gib", [
-    (8, False, 3.33, 7.315),    # T4, offload off
-    (16, False, 6.36, 7.315),   # T4, offload off fits at 92.6% of the card: "auto" must swap nothing
-    (16, True, 8.30, 14.686),   # L4, offload off
-    (24, True, 12.77, 14.686),  # L4, offload off fits at 90%
+    (8, False, 3.33, 7.315),
+    (16, False, 6.36, 7.315),
+    (16, True, 8.30, 14.686),
+    (24, True, 12.77, 14.686),
 ])
 def test_reserve_covers_measured_steps_and_fitting_runs_swap_nothing(batch, flash, measured_gib, usable_gib):
     reserve = _qwen3_reserve_gib(batch, flash)
     assert measured_gib <= reserve <= measured_gib * 1.25
-    # usable >= reserve is what makes offload_layers = "auto" keep every layer on the card.
     assert reserve <= usable_gib
 
 
 def test_reserve_flags_l4_batch_32_that_does_not_fit():
-    # L4 batch 32: offload off ran out of memory; with 13 layers + the embedding swapped the third step still peaked
-    # past the card. The old estimate (14.92 GiB) sat under the 14.69 GiB free, so too little was swapped.
+    # L4 batch 32 ran out of memory with offload off, so the reserve must exceed the free memory.
     reserve = _qwen3_reserve_gib(32, True)
     assert reserve > 14.686 + 2.0
 
 
 def test_reserve_reads_a_per_layer_head_dim():
-    # transformers >= 5.15 raises on a Gemma-4 text config's global head_dim (sliding 256, full 512); older ones
-    # return the sliding 256. Either way the flash workspace term must use the full-attention 512.
+    # transformers >= 5.15 raises on Gemma-4's global head_dim; older versions return the sliding 256.
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "Gemma4TextConfig"):
         pytest.skip("this transformers has no Gemma4TextConfig")
@@ -3001,3 +3076,25 @@ def test_reserve_reads_a_per_layer_head_dim():
     no_flash = estimate_training_reserve_bytes(text, 128, flash_attention = False, **kwargs)
     assert flash - no_flash == 128 * 8 * 512 * _mod._FLASH_BACKWARD_BYTES_PER_QUERY_CHANNEL
 
+
+
+def test_host_reserve_keeps_training_headroom_only_on_small_hosts():
+    GiB = 1 << 30
+    old = lambda total: max(min(4 * GiB, total // 4), int(total * 0.15))
+    colab = int(12.67 * GiB)
+    assert _mod._host_reserve(colab) == old(colab) + int(2.5 * GiB)
+    assert _mod._host_reserve(16 * GiB) == old(16 * GiB) + int(2.5 * GiB)
+    for total in (2 * GiB, 4 * GiB, 7 * GiB, 24 * GiB, int(31.4 * GiB), 51 * GiB, 83 * GiB, 167 * GiB):
+        assert _mod._host_reserve(total) == old(total), total
+
+
+def test_host_fit_refusal_on_a_small_host_names_the_training_headroom_and_auto(monkeypatch):
+    import pytest
+    # 4 GiB reserve plus 2.5 GiB training headroom leave 1.5 GiB of the 8 available.
+    monkeypatch.setattr(_mod, "_host_memory", lambda: (16 * _GiB, 8 * _GiB))
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    with pytest.raises(ValueError) as e:
+        _mod._check_host_fit([_GiB // 2] * 20)
+    text = str(e.value)
+    assert "At most 3 layers" in text and "for what training adds after the load" in text
+    assert 'offload_layers = "auto"' in text

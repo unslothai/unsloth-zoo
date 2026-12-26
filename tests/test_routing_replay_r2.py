@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Old-policy routing replay (R2, UNSLOTH_GRPO_ROUTING_REPLAY_R2): after a rollout, the first forward
-of a row (pi_old's) records its experts and later forwards (num_iterations > 1) replay them. CPU only."""
 
 from types import SimpleNamespace
 
@@ -71,7 +55,6 @@ class _Routes:
             )
             for i, layer in enumerate(model.model.layers)
         ]
-        # Hooks registered before install run before the replay hook: re-register them last.
         self.model = model
 
     def ids(self):
@@ -88,13 +71,12 @@ def _install(model):
 
 
 def _rollout(model):
-    # HF generation: the decoder gets a KV cache, which starts a new rollout for R2.
+    # A KV cache in the decoder starts a new rollout for R2.
     with torch.no_grad():
         model.generate(input_ids = torch.tensor([[3, 4]]), max_new_tokens = 2, do_sample = False, pad_token_id = PAD)
 
 
 def _policy_update(model, seed = 3):
-    # Stands in for an optimizer step between iterations: enough to move the natural routing.
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for layer in model.model.layers:
@@ -102,7 +84,6 @@ def _policy_update(model, seed = 3):
 
 
 def _batch():
-    # Left padded GRPO style batch with an attention mask.
     input_ids = torch.tensor([[PAD, PAD, 5, 6, 7, 30, 31, 32], [8, 9, 10, 11, 40, 41, 42, 43]])
     return input_ids, (input_ids != PAD).long()
 
@@ -133,7 +114,6 @@ def test_second_pass_replays_the_old_forward_experts(r2, old_mode):
 
 
 def test_pi_old_taken_from_the_first_policy_forward_is_replayed(r2):
-    # pi_old from the first forward with grad (no separate no-grad forward): iteration 2 replays it.
     model = _model()
     model.train()
     routes = _install(model)
@@ -149,7 +129,7 @@ def test_pi_old_taken_from_the_first_policy_forward_is_replayed(r2):
 
 
 def test_no_rollout_seen_keeps_natural_routing(r2):
-    # Without a rollout boundary R2 cannot tell pi_old's forward apart: it records nothing.
+    # Without a rollout boundary R2 records nothing.
     model = _model()
     routes = _install(model)
     input_ids, mask = _batch()
@@ -172,7 +152,6 @@ def test_vllm_generate_starts_a_rollout(r2):
 
 
 def test_without_r2_the_second_pass_routes_differently(monkeypatch):
-    # Base arm: the policy update really moves routes, so 100% agreement above is R2's doing.
     monkeypatch.delenv("UNSLOTH_GRPO_ROUTING_REPLAY_R2", raising = False)
     model = _model()
     routes = _Routes(model)
@@ -194,7 +173,6 @@ def test_reordered_and_repadded_minibatch_finds_its_old_routes(r2):
         model(input_ids = input_ids, attention_mask = mask)
     old = routes.ids().reshape(2, 8, NUM_LAYERS, TOP_K)
     _policy_update(model)
-    # Second row alone, then the first one right padded.
     out_ids = torch.tensor([[5, 6, 7, 30, 31, 32, PAD, PAD]])
     model(input_ids = input_ids[1:], attention_mask = mask[1:])
     assert torch.equal(routes.ids().reshape(1, 8, NUM_LAYERS, TOP_K)[0], old[1])
@@ -203,8 +181,7 @@ def test_reordered_and_repadded_minibatch_finds_its_old_routes(r2):
 
 
 def test_the_next_rollout_refreshes_the_old_routes(r2):
-    # The next rollout's pi_old forward scores the updated policy: it must not replay stale routes,
-    # even for a row identical to one of the previous rollout.
+    # Even an identical row must not replay the previous rollout's routes.
     model = _model()
     routes = _install(model)
     _rollout(model)
@@ -285,8 +262,7 @@ def test_no_pad_id_and_no_mask_still_replays(r2):
 
 @pytest.mark.parametrize("env", ["UNSLOTH_GRPO_ROUTING_REPLAY", "UNSLOTH_GRPO_ROUTING_REPLAY_R2"])
 def test_looped_model_refuses_rollout_routing_replay(monkeypatch, env):
-    # Inkling-2 style loop: vLLM's capture keeps one row per layer, so the passes' rollout routes collide. R2
-    # records every pass on its own (test_routing_replay_looped.py).
+    # vLLM keeps one row per layer, so a loop's rollout routes collide; R2 records each pass.
     monkeypatch.delenv("UNSLOTH_GRPO_ROUTING_REPLAY", raising = False)
     monkeypatch.delenv("UNSLOTH_GRPO_ROUTING_REPLAY_R2", raising = False)
     monkeypatch.setenv(env, "1")
@@ -312,8 +288,7 @@ def test_looped_model_refuses_rollout_routing_replay(monkeypatch, env):
 
 @pytest.mark.parametrize("primed", [False, True])
 def test_pi_old_forward_and_its_replay_share_one_checkpointed_backward(r2, primed):
-    # pi_old from the first grad forward (natural, records R2), then the same rows replayed before a single
-    # non-reentrant backward: both recomputes must save what their forwards saved, grads as without GC.
+    # Both recomputes must save what their forwards saved before the single backward.
     input_ids, mask = _batch()
 
     def run(checkpointing):
@@ -340,7 +315,7 @@ def test_pi_old_forward_and_its_replay_share_one_checkpointed_backward(r2, prime
 
 @pytest.mark.parametrize("masked", [True, False])
 def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
-    # pad == eos: [7, EOS, 9] attends its eos, so [7, 9] is another sequence and keeps natural routing.
+    # pad == eos: [7, EOS, 9] attends its eos, so [7, 9] is another sequence.
     model = _model()
     _install(model)
     _rollout(model)
@@ -351,6 +326,43 @@ def test_attended_eos_row_is_not_replayed_to_the_row_without_it(r2, masked):
     without = torch.tensor([[7, 9]])
     model(input_ids = without, attention_mask = torch.ones_like(without) if masked else None)
     assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == 0
-    # The recorded row itself still replays.
     model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
     assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == with_eos.numel()
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_row_with_attended_eos_is_not_replayed_from_the_row_without_it(r2, masked):
+    model = _model()
+    _install(model)
+    _rollout(model)
+    without = torch.tensor([[7, 9]])
+    with torch.no_grad():
+        model(input_ids = without, attention_mask = torch.ones_like(without) if masked else None)
+    assert rr.routing_replay_stats()["r2_recorded"] == 1
+    with_eos = torch.tensor([[7, PAD, 9]])
+    model(input_ids = with_eos, attention_mask = torch.ones_like(with_eos) if masked else None)
+    assert rr.routing_replay_stats().get("r2_replayed_tokens", 0) == 0
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_r2_unpadded_rows_share_the_exact_rows(r2, inference):
+    import numpy as np
+
+    model = _model()
+    _install(model)
+    _rollout(model)
+    # Row 1 ends on an attended pad id (pad == eos), so its stripped key drops it.
+    ids = torch.tensor([[0, 3, 4, 5, 6], [7, 8, 9, 0, 0]])
+    mask = torch.tensor([[0, 1, 1, 1, 1], [1, 1, 1, 1, 0]])
+    ctx = torch.inference_mode() if inference else torch.no_grad()
+    with ctx:
+        model(input_ids = ids, attention_mask = mask)
+    exact, unpadded = rr._STATE.r2_exact, rr._STATE.r2_unpadded
+    assert list(exact) == [(3, 4, 5, 6), (7, 8, 9, 0)]
+    assert list(unpadded) == [(3, 4, 5, 6), (7, 8, 9)]
+    assert np.shares_memory(exact[(3, 4, 5, 6)], unpadded[(3, 4, 5, 6)])
+    assert np.shares_memory(exact[(7, 8, 9, 0)], unpadded[(7, 8, 9)])
+    assert np.array_equal(unpadded[(7, 8, 9)], exact[(7, 8, 9, 0)][:3])
+    # Each stored history owns its rows: no row keeps another one alive.
+    assert not np.shares_memory(exact[(3, 4, 5, 6)], exact[(7, 8, 9, 0)])
+    assert (rr._r2_lookup((7, 8, 9), exact = False).long() + 1).shape == (3, NUM_LAYERS, TOP_K)

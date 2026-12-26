@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Routed NF4 decode epochs: within one epoch (one-token steps on one cache) a layer's tables are fully checked
-# once and then only sentinel-checked; a new cache, a registered module / parameter, a move or a check without
-# an epoch starts over, so swaps, merges and moves between generations still rebuild the tables.
 import gc
 import os
 
@@ -27,7 +11,7 @@ os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 import unsloth_zoo.temporary_patches.gpt_oss_routed as GR  # noqa: E402
 
 
-class _Cache:  # stand-in for a transformers cache object: only its identity matters
+class _Cache:
     pass
 
 
@@ -35,10 +19,10 @@ def test_epoch_follows_the_cache_object(monkeypatch):
     monkeypatch.setattr(GR, "_EPOCH_ENABLED", True)
     a, b = _Cache(), _Cache()
     ea = GR.routed_decode_epoch(a)
-    assert GR.routed_decode_epoch(a) == ea  # next one-token step on the same cache
+    assert GR.routed_decode_epoch(a) == ea
     eb = GR.routed_decode_epoch(b)
     assert eb != ea
-    assert GR.routed_decode_epoch(a) not in (ea, eb)  # back to a: a new epoch
+    assert GR.routed_decode_epoch(a) not in (ea, eb)
     assert GR.routed_decode_epoch(None) is None
     ec = GR.routed_decode_epoch(a)
     GR._bump_epoch()  # what a module / parameter registration does
@@ -71,18 +55,16 @@ def test_one_full_check_per_epoch():
     cache = _Cache()
     with torch.no_grad():
         epoch = GR.routed_decode_epoch(cache)
-        state = GR.prepare_routed_experts(ex, epoch)  # built (and stamped) now
+        state = GR.prepare_routed_experts(ex, epoch)
         assert isinstance(state, dict)
         for _ in range(5):
             got, full, sentinel = _full_checks(lambda: GR.prepare_routed_experts(ex, GR.routed_decode_epoch(cache)))
             assert got is state and full == 0 and sentinel == 1
-        # A new cache (the next generate()): one full check, then sentinel checks again.
         cache2 = _Cache()
         got, full, _ = _full_checks(lambda: GR.prepare_routed_experts(ex, GR.routed_decode_epoch(cache2)))
         assert got is state and full == 1
         got, full, sentinel = _full_checks(lambda: GR.prepare_routed_experts(ex, GR.routed_decode_epoch(cache2)))
         assert full == 0 and sentinel == 1
-        # A check without an epoch (the experts' eval forward, as in prefill) clears the stamp.
         GR.prepare_routed_experts(ex)
         _, full, _ = _full_checks(lambda: GR.prepare_routed_experts(ex, GR.routed_decode_epoch(cache2)))
         assert full == 1
@@ -121,7 +103,6 @@ def _routed_matches_reference(ex, mid, epoch):
 @pytest.mark.parametrize("proj", ["gate_up_projs", "down_projs"])
 @pytest.mark.parametrize("what", ["module", "weight", "requantize", "offset"])
 def test_swap_between_generations_rebuilds(proj, what):
-    # The next generate() brings a new cache, so a replaced middle expert is caught by the full check.
     ex = _Experts(True).eval()
     mid = E // 2
     cache = _Cache()
@@ -132,7 +113,7 @@ def test_swap_between_generations_rebuilds(proj, what):
     new = _swap(ex, proj, what, mid)
     del new
     torch.cuda.empty_cache()
-    junk = torch.full((1 << 22,), float("nan"), device = "cuda")  # reuse freed blocks
+    junk = torch.full((1 << 22,), float("nan"), device = "cuda")
     assert _routed_matches_reference(ex, mid, GR.routed_decode_epoch(_Cache()))
     del junk
 
@@ -141,7 +122,6 @@ def test_swap_between_generations_rebuilds(proj, what):
 @pytest.mark.parametrize("proj", ["gate_up_projs", "down_projs"])
 @pytest.mark.parametrize("what", ["module", "weight"])
 def test_registered_replacement_inside_an_epoch_rebuilds(proj, what):
-    # Setattr of a Module or Parameter (PEFT merge/unload) starts a new epoch, even mid-cache.
     ex = _Experts(True).eval()
     mid = E // 2
     cache = _Cache()
@@ -185,7 +165,7 @@ def test_kill_switch_checks_every_call(monkeypatch):
 
 
 def test_generate_and_cache_reset_start_a_new_epoch(monkeypatch):
-    # A static cache is reset and reused by the next generate(): its identity is no generation boundary.
+    # A reset static cache is reused by the next generate(), so identity is no generation boundary.
     monkeypatch.setattr(GR, "_EPOCH_ENABLED", True)
     cache_utils = pytest.importorskip("transformers.cache_utils")
     from transformers.generation.utils import GenerationMixin
@@ -196,7 +176,7 @@ def test_generate_and_cache_reset_start_a_new_epoch(monkeypatch):
     e2 = GR.routed_decode_epoch(cache)
     assert e2 != e
     with pytest.raises(Exception):
-        GenerationMixin.generate(object())  # the wrapper starts the epoch before generate runs
+        GenerationMixin.generate(object())
     assert GR.routed_decode_epoch(cache) != e2
 
 
@@ -204,7 +184,6 @@ def test_generate_and_cache_reset_start_a_new_epoch(monkeypatch):
 @pytest.mark.parametrize("proj", ["gate_up_projs", "down_projs"])
 @pytest.mark.parametrize("what", ["module", "weight"])
 def test_registration_after_the_steps_epoch_capture_rebuilds(proj, what):
-    # Epoch is captured per token before layers; a replacement registered later must rebuild.
     ex = _Experts(True).eval()
     mid = E // 2
     cache = _Cache()
@@ -239,7 +218,7 @@ def test_in_place_change_before_a_cache_reset_rebuilds(proj):
 @needs_cuda
 @pytest.mark.parametrize("proj", ["gate_up_projs", "down_projs"])
 def test_moved_middle_expert_inside_an_epoch_rebuilds(proj):
-    # Module.cpu() / .cuda() frees and reallocates storage without registering anything.
+    # Module.cpu() / .cuda() reallocates storage without registering anything.
     ex = _Experts(True).eval()
     mid = E // 2
     cache = _Cache()

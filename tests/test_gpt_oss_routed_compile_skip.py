@@ -1,28 +1,12 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# prepare_routed_experts is eager only: a compiled frame Inductor skips (SkipFrame, e.g. bfloat16 on a T4) runs
-# eagerly, and its eager branch must not be traced as a nested frame. CPU only.
 import os
 
 import torch
 
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 def test_table_check_runs_eagerly_when_the_compiled_frame_is_skipped():
-    # Inductor SkipFrame runs the table check eagerly; under Dynamo it fails, so it stays out.
     import torch._dynamo
     from torch._dynamo.exc import SkipFrame
     from unsloth_zoo.temporary_patches import gpt_oss_routed as routed
@@ -43,7 +27,7 @@ def test_table_check_runs_eagerly_when_the_compiled_frame_is_skipped():
     graphs = []
 
     def skip_first_backend(gm, example_inputs):
-        # The outer frame's graph is declined, as Inductor declines a bfloat16 graph on a T4; nested ones compile.
+        # Declines only the outer graph, like Inductor with bf16 on a T4.
         graphs.append(gm)
         if len(graphs) == 1:
             raise SkipFrame("graph not compilable here")
@@ -63,13 +47,12 @@ def test_table_check_runs_eagerly_when_the_compiled_frame_is_skipped():
     finally:
         torch._dynamo.reset()
     assert torch.equal(out, torch.full((2,), 2.0))
-    assert len(graphs) >= 2  # the nested frame was compiled after the outer one was skipped
+    assert len(graphs) >= 2
 
 
 
 def test_routed_forwards_run_their_eager_branch_without_dynamo():
-    # The routed forwards trace their compiled branch inline, but when Inductor skips that graph the frame runs
-    # eagerly and its eager branch (pointer tables, direct Triton launches) must not be converted frame by frame.
+    # A skipped frame's eager branch must not be converted by Dynamo frame by frame.
     import sys
     import torch._dynamo
     from torch._dynamo.exc import SkipFrame
@@ -81,14 +64,13 @@ def test_routed_forwards_run_their_eager_branch_without_dynamo():
 
     def forward(x):
         if torch.compiler.is_compiling():
-            return x + 1  # the traceable (custom op) branch
+            return x + 1
         return eager_launch(x)
 
     def double(x):
         return x * 2
 
     def skip_add_backend(gm, example_inputs):
-        # Declines every graph holding the forward's add, as Inductor declines a bfloat16 graph on a T4.
         if any(n.target is torch.ops.aten.add.Tensor or getattr(n.target, "__name__", "") == "add"
                for n in gm.graph.nodes):
             raise SkipFrame("graph not compilable here")
@@ -107,11 +89,10 @@ def test_routed_forwards_run_their_eager_branch_without_dynamo():
         finally:
             torch._dynamo.reset()
     for fn in (routed.routed_experts_forward, routed.routed_bf16_forward, routed.routed_mlp_forward):
-        assert fn.__wrapped__ is not None  # wrapped with _eager_out_of_dynamo
+        assert fn.__wrapped__ is not None
 
 
-# Forwards' eager branch hits an untraceable call in a skipped frame (all but tail; bf16 below
-# sm80); protected forward runs it with Dynamo off, else Dynamo converts the nested frame.
+# Skipped frames hit untraceable eager calls, so Dynamo must be off there.
 def _skip_all_but_tail():
     from torch._dynamo.exc import SkipFrame
 
@@ -129,7 +110,7 @@ def _tail(y):
 def _untraceable(t):
     import sys
 
-    sys._getframe()  # Dynamo cannot trace this: reached only on an eager branch
+    sys._getframe()
     return t + 1
 
 
@@ -145,7 +126,6 @@ def _run_skipped(step, *args):
 
 
 class _EagerProbe:
-    """Read first: tensor op traced (non-empty graph, frame skipped), untraceable when eager."""
 
     def __init__(self, value):
         self.t, self.value, self.eager_reads = torch.zeros(1), value, 0
@@ -180,7 +160,7 @@ def test_experts_forward_eager_branch_survives_a_skipped_frame():
         return _tail(h) if out is None else out
 
     out = _run_skipped(step, torch.ones(2, 4))
-    assert probe.eager_reads == 1  # CPU inputs: the eager branch returns None after reading experts.training
+    assert probe.eager_reads == 1
     assert torch.equal(out, torch.full((2, 4), 3.25))
 
 
@@ -215,7 +195,7 @@ def test_mlp_forward_eager_branch_survives_a_skipped_frame():
     probe = _EagerProbe(False)
 
     class Hidden:
-        # Stands in for hidden_states: is_cuda is the first attribute the eager branch reads.
+        # is_cuda is the first attribute the eager branch reads.
         @property
         def is_cuda(self):
             return probe.read()

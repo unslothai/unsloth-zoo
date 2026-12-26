@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Grouped GGUF GEMM rows-per-expert cutoff: above the per-device cap a grouped call leaves the fused tile kernel for
-the chunked dequantize + 16-bit GEMMs (one grouped GEMM per chunk on HBM parts and sm90+), except under CUDA graph capture."""
 
 import pytest
 import torch
@@ -46,7 +30,7 @@ def test_default_caps_by_device_and_format(cap, kind, fresh_caps, monkeypatch):
     assert gguf_ops._default_grouped_row_cap(0, T.Q5_1) == small
     assert gguf_ops._default_grouped_row_cap(0, T.Q8_0) == small
     assert gguf_ops._native_grouped_gemm(0) == (kind == "hbm" or cap[0] >= 9)
-    # A100 sweep: Q4_K at 128 rows per expert was 1.44x faster fused, so it must stay below the cap.
+    # On A100, Q4_K at 128 rows per expert is faster fused, so it must stay below the cap.
     if kind == "hbm":
         assert k_quant >= 128
 
@@ -81,6 +65,8 @@ def test_routing_above_and_below_the_cap(ggml_type, transpose_b, fresh_caps, mon
     if gguf_ops._fma_dot(torch.device("cuda")) or not gguf_ops._fused_ok(torch.empty(1, device = "cuda", dtype = torch.bfloat16), ggml_type):
         pytest.skip(reason = "below sm80 grouped calls take the fused kernel only under graph capture, so no cutoff to route")
     monkeypatch.setattr(gguf_ops, "_GROUPED_MAX_ROWS_ENV", "4")
+    # sm120 would take the device-window chunks; this test counts host-counts chunks.
+    monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_DEVICE", "0")
     launches, chunks = [], []
     real_mm, real_chunk = gguf_ops._mm_launch, gguf_ops._chunk_grouped_mm
     monkeypatch.setattr(gguf_ops, "_mm_launch", lambda *a, **k: launches.append(a[12]) or real_mm(*a, **k))
@@ -96,7 +82,7 @@ def test_routing_above_and_below_the_cap(ggml_type, transpose_b, fresh_caps, mon
         x = (torch.randn(sum(counts_l), K if transpose_b else N, device = "cuda") * 0.1).bfloat16()
         y = gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts, transpose_b = transpose_b)
         ref = _oracle(x, w, counts, transpose_b)
-        # Stock = bf16 weights in fp32, rounded to the bf16 output like y (an unrounded stock flaked 1 in 15 on L4).
+        # Stock is rounded to bf16 like y; an unrounded stock is flaky.
         stock = _oracle(x.float(), w.bfloat16().float(), counts, transpose_b).to(x.dtype)
         assert (y.double() - ref).abs().mean() <= 1.5 * (stock - ref).abs().mean() + 1e-3
         if fused:
@@ -104,7 +90,6 @@ def test_routing_above_and_below_the_cap(ggml_type, transpose_b, fresh_caps, mon
         else:
             assert not launches
             assert chunks and all(c == gguf_ops._native_grouped_gemm(0) for c in chunks)
-    # Under CUDA graph capture (no host counts) the fused kernel stays, whatever the rows per expert.
     launches.clear()
     monkeypatch.setattr(gguf_ops, "_no_host_sync", lambda device: True)
     gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts, transpose_b = transpose_b)

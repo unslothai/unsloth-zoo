@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Compiler-swapped class that calls the input embedding (AST's ASTEmbeddings): the requires_grad_ hook must sit on its output, outside torch.compile, not inside it."""
+"""The requires_grad_ hook must sit on the embedding output, outside torch.compile."""
 
 import pytest
 import torch
@@ -43,7 +30,7 @@ class _Embeddings(nn.Module):
         return self.patch_embeddings(x) + self.position
 
 
-_Embeddings.__module__ = "unsloth_compiled_module_fake"  # what the compiler's swapped classes look like
+_Embeddings.__module__ = "unsloth_compiled_module_fake"  # Mimics compiler-swapped classes
 _Embeddings._compiled_forward = torch.compile(_Embeddings.forward, backend = "aot_eager", fullgraph = True)
 _Embeddings.forward = lambda self, x: _Embeddings._compiled_forward(self, x)
 

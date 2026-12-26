@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+
+import pytest
+import torch
+
+ops = pytest.importorskip("unsloth_zoo.gguf_kernels.ops")
+if ops._tk is None:
+    pytest.skip("the GGUF Triton kernels and the cached launcher need Triton installed", allow_module_level = True)
+from unsloth_zoo.gguf_kernels.formats import GGMLType as T, ggml_packed_bytes  # noqa: E402
+
+
+def _capture(monkeypatch, fast):
+    calls = []
+    monkeypatch.setattr(ops, "_GGUF_FAST_LAUNCH", fast)
+    monkeypatch.setattr(ops, "_fast_launch", lambda *a, **k: calls.append(("fast", a, k)))
+
+    class _Kernel:
+        def __getitem__(self, grid):
+            return lambda *a, **k: calls.append(("full", (grid,) + a, k))
+
+    monkeypatch.setattr(ops._tk, "dequantize_kernel", _Kernel())
+    monkeypatch.setattr(ops, "_table", lambda device: torch.zeros(4, dtype = torch.int8))
+    monkeypatch.setattr(torch.cuda, "device", lambda d: __import__("contextlib").nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    return calls
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_decode_launch_route(monkeypatch, fast):
+    calls = _capture(monkeypatch, fast)
+    packed = torch.zeros(ggml_packed_bytes(T.Q4_K, (8, 256)), dtype = torch.uint8)
+    out = ops._dequant_triton(packed, int(T.Q4_K), (8, 256), torch.float16)
+    assert out.shape == (8, 256) and len(calls) == 1
+    kind, args, kwargs = calls[0]
+    assert kind == ("fast" if fast else "full")
+    if fast:
+        kernel, grid, rt, constexprs, device, outs = args
+        assert rt[0] is packed and rt[1] is out and outs == (out,)
+        assert kwargs == dict(num_warps = 4, enable_fp_fusion = False)
+        assert list(constexprs) == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT"]
+
+
+def test_constexprs_follow_the_runtime_arguments():
+    # The cached launch needs constexprs as the signature's tail, in order, or it silently falls back to the slow launch.
+    import inspect
+    kernel = ops._tk.dequantize_kernel
+    names = list(inspect.signature(getattr(kernel, "fn", kernel)).parameters)   # without Triton it is the plain function
+    assert names[6:] == ["TYPE", "QK", "BS", "BLOCK_R", "NB", "SPLIT"]

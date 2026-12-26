@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import copy
 from types import SimpleNamespace
@@ -95,7 +82,7 @@ def _rollout(params_list = False, forward_between = False):
 @pytest.mark.parametrize("params_list", [False, True])
 def test_later_turns_skip_the_recorded_prefix_with_identical_routes(replay, monkeypatch, params_list):
     llm, rows = _rollout(params_list)
-    # Turn 1 never forwarded its last sampled token (position 5): turn 2 skips 5 rows, turn 3 skips 9.
+    # vLLM never forwarded turn 1's last sampled token, so turn 2 skips only 5 rows.
     assert llm.starts == [0, 5, 9]
     assert rr.routing_replay_stats()["prompt_start_rows"] == 14
     rr.reset_routing_replay()
@@ -108,6 +95,30 @@ def test_later_turns_skip_the_recorded_prefix_with_identical_routes(replay, monk
     monkeypatch.delenv(START_ENV)
     default_llm, _ = _rollout(params_list)
     assert default_llm.starts == [0, 0, 0]
+
+
+def test_dense_layers_do_not_hide_the_recorded_prefix(replay, monkeypatch):
+    # vLLM zero-fills a column per decoder layer; dense layers' columns are never written.
+    moe_routes = _routes
+
+    def routes(n, value, dense = (0,)):
+        full = moe_routes(n, value)
+        full[:, list(dense)] = 0
+        return full
+
+    monkeypatch.setitem(globals(), "_routes", routes)
+    llm, rows = _rollout()
+    assert llm.starts == [0, 5, 9]
+    assert (rows[:, 0] < 0).all() and (rows[:-1, 1] >= 0).all()
+    rr.reset_routing_replay()
+    monkeypatch.setenv(START_ENV, "0")
+    _, full_rows = _rollout()
+    assert torch.equal(rows, full_rows)
+    rr.reset_routing_replay()
+    monkeypatch.setenv(START_ENV, "1")
+    monkeypatch.setitem(globals(), "_routes", lambda n, value: routes(n, value, dense = range(LAYERS)))
+    llm, _ = _rollout()
+    assert llm.starts == [0, 0, 0]
 
 
 def test_no_start_after_a_training_forward(replay):

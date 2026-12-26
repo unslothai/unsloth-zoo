@@ -1,5 +1,4 @@
-"""Edge cases for MLX save and GGUF export beyond the regression suite: tensor-match ranks, sanitizer replay, shard
-rewrite, sidecars, concurrent exports; runs on the tests/mlx_simulation shim."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -13,8 +12,7 @@ import types
 import warnings
 from pathlib import Path, PureWindowsPath
 
-# os.geteuid is POSIX-only and these decorators run at collection, so a bare call takes the whole module out on Windows;
-# IS_POSIX is the guard, as in tests/test_llama_cpp_prebuilt.py.
+# os.geteuid is POSIX-only and decorators run at collection, so guard with IS_POSIX.
 IS_POSIX = os.name == "posix"
 
 
@@ -883,15 +881,13 @@ def _install_fake_lm_save(monkeypatch):
         calls["dequantize"] += 1
         return model
 
-    def fake_save_model(path, model, donate_model=False):
-        Path(path).mkdir(parents=True, exist_ok=True)
-
     def fake_save_config(config, path):
         calls["saved_config"] = config
         Path(path).write_text(json.dumps(config), encoding="utf-8")
 
     fake_mlx_lm_utils.dequantize_model = fake_dequantize_model
-    fake_mlx_lm_utils.save_model = fake_save_model
+    import unsloth_zoo.mlx.utils as mutils
+    monkeypatch.setattr(mutils, "_save_model_files", lambda path, model, blocks: None)
     fake_mlx_lm_utils.save_config = fake_save_config
     fake_mlx_lm_utils.create_model_card = lambda path, hf_repo: None
     monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake_mlx_lm_utils)
@@ -905,6 +901,36 @@ def _install_fake_lm_save(monkeypatch):
 class _Tokenizer:
     def save_pretrained(self, path):
         Path(path).mkdir(parents=True, exist_ok=True)
+
+
+@pytest.mark.parametrize("processor", [False, True])
+def test_merged_sentencepiece_keeps_live_tokens_for_gguf(monkeypatch, tmp_path, processor):
+    import unsloth_zoo.mlx.utils as mutils
+    from tokenizers import AddedToken
+
+    _install_fake_lm_save(monkeypatch)
+    src, out = tmp_path / "src", tmp_path / "merged"
+    src.mkdir()
+    (src / "tokenizer.model").write_bytes(b"sentencepiece")
+    (src / "tokenizer_config.json").write_text('{"chat_template":"old","added_tokens_decoder":{}}')
+    model = types.SimpleNamespace(_src_path=src, _is_vlm_model=processor, eval=lambda: None,
+                                  named_modules=lambda: [], _config={"model_type": "gemma3"})
+    if processor:
+        _capture_save_config(monkeypatch, "mlx_vlm.utils")
+
+    def save(path):
+        (Path(path) / "tokenizer_config.json").write_text('{"chat_template":"edited"}')
+
+    tokens = {105: AddedToken("<start_of_turn>", special=True), 106: AddedToken("<end_of_turn>", special=True),
+              111: AddedToken("new", single_word=True, lstrip=True)}
+    tokenizer = types.SimpleNamespace(save_pretrained=save, added_tokens_decoder=tokens)
+    target = types.SimpleNamespace(tokenizer=tokenizer, save_pretrained=save) if processor else tokenizer
+    mutils.save_merged_model(model, target, out, dequantize=True)
+
+    assert (out / "tokenizer.model").read_bytes() == b"sentencepiece"
+    config = json.loads((out / "tokenizer_config.json").read_text())
+    assert config["chat_template"] == "edited"
+    assert config["added_tokens_decoder"] == {str(i): t.__getstate__() for i, t in tokens.items()}
 
 
 def test_merged_save_tied_embeddings_dequantizes_and_strips(monkeypatch, tmp_path):
@@ -998,8 +1024,6 @@ def test_merged_save_keeps_quantization_when_not_dequantizing(
 def _gguf_export_scaffold(
     monkeypatch, tmp_path, shards=1, mmproj=False, mmproj_shards=1
 ):
-    """Fakes the GGUF toolchain around real save_pretrained_gguf; shards > 1 makes the converter write llama.cpp shard
-    names instead of --outfile (past --split-max-size); mmproj_shards does the same."""
     import unsloth_zoo.llama_cpp as llama_cpp
     import unsloth_zoo.mlx.utils as mutils
 
@@ -1025,8 +1049,7 @@ def _gguf_export_scaffold(
     def fake_convert_to_gguf(**kwargs):
         calls["convert_kwargs"] = kwargs
         calls["convert_count"] = calls.get("convert_count", 0) + 1
-        # Mirror convert_to_gguf naming: a model_name already ending in .gguf is the --outfile verbatim, and the
-        # projector hangs off the name with that suffix stripped.
+        # Mirrors convert_to_gguf naming, including a model_name already ending in .gguf.
         name = kwargs["model_name"]
         if name.endswith(".gguf"):
             stem = name[: -len(".gguf")]

@@ -161,6 +161,8 @@ def chunk_gated_delta_rule_bwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
     )
+    # u is only read by fwd_h; free it so it is not live through the rest of the backward.
+    del u
     dv = chunk_bwd_dv_local(
         q=q,
         k=k,
@@ -218,6 +220,8 @@ def chunk_gated_delta_rule_bwd(
         chunk_indices=chunk_indices,
         state_v_first=state_v_first,
     )
+    # prepare_wy_repr_bwd reads none of these: free them before it allocates its outputs.
+    del w, h, dh, v_new
     dk2, dv, db, dg2 = prepare_wy_repr_bwd(
         k=k,
         v=v,

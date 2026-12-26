@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""vLLM <= 0.33: sleep(offload_tags); >= 0.34: sleep(offload_tags, discardable), also sync is_asleep."""
 
 import dataclasses
 import sys
@@ -27,7 +12,7 @@ import pytest
 def vllm_utils():
     try:
         import unsloth_zoo.vllm_utils as m
-    except Exception as e:  # no accelerator on this host
+    except Exception as e:
         pytest.skip(f"unsloth_zoo.vllm_utils unavailable: {e}")
     return m
 
@@ -47,7 +32,7 @@ class _NewAllocationData:  # vLLM >= 0.34
     is_asleep: bool = False
 
 
-def _install_fake_cumem(vllm_utils, monkeypatch, data_cls):
+def _install_fake_cumem(vllm_utils, monkeypatch, data_cls, vllm_035 = False):
     calls = []
     for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
         monkeypatch.delenv(key, raising = False)
@@ -64,8 +49,12 @@ def _install_fake_cumem(vllm_utils, monkeypatch, data_cls):
     cumem = types.ModuleType("vllm.device_allocator.cumem")
     cumem.CuMemAllocator = type("CuMemAllocator", (), {"default_tag": "default"})
     cumem.AllocationData = data_cls
-    cumem.unmap_and_release = lambda h: calls.append(("unmap", h[2]))
-    cumem.create_and_map = lambda h: calls.append(("map", h[2]))
+    if vllm_035:
+        cumem.CuMemAllocator._unmap_and_release = staticmethod(lambda h: calls.append(("unmap", h[2])))
+        cumem.CuMemAllocator._create_and_map = staticmethod(lambda h: calls.append(("map", h[2])))
+    else:
+        cumem.unmap_and_release = lambda h: calls.append(("unmap", h[2]))
+        cumem.create_and_map = lambda h: calls.append(("map", h[2]))
     cumem.libcudart = types.SimpleNamespace(
         cudaMemcpy = lambda dst, src, n: calls.append(("cudaMemcpy", n)),
     )
@@ -89,7 +78,7 @@ def _install_fake_cumem(vllm_utils, monkeypatch, data_cls):
 
 
 def _expected_sleep_calls():
-    # weights untouched; runtime + cudagraph backed up then released; kv_cache released without a copy.
+    # weights untouched; runtime and cudagraph are backed up; kv_cache is released without a copy.
     return [("unmap", 200), ("cudaMemcpy", 16), ("unmap", 300), ("cudaMemcpy", 8), ("unmap", 400)]
 
 
@@ -133,3 +122,24 @@ def test_is_asleep_tracked_and_no_double_release(vllm_utils, monkeypatch):
     del calls[:]
     alloc.wake_up()
     assert calls == []
+
+
+def test_staged_tagged_wake_maps_runtime_and_cudagraph(vllm_utils, monkeypatch):
+    calls, alloc = _install_fake_cumem(vllm_utils, monkeypatch, _NewAllocationData)
+    alloc.sleep(("weights", "runtime", "cudagraph"), set())
+    del calls[:]
+    alloc.wake_up(tags = ["weights"])
+    assert calls == [("map", 300), ("cudaMemcpy", 16), ("map", 400), ("cudaMemcpy", 8)]
+    alloc.wake_up(tags = ["kv_cache"])
+    assert calls[4:] == [("map", 200)]
+    assert [d.is_asleep for d in alloc.pointer_to_data.values()] == [False] * 4
+
+
+@pytest.mark.parametrize("data_cls", [_OldAllocationData, _NewAllocationData])
+def test_vllm_035_allocator_static_methods(vllm_utils, monkeypatch, data_cls):
+    calls, alloc = _install_fake_cumem(vllm_utils, monkeypatch, data_cls, vllm_035 = True)
+    alloc.sleep(("weights", "runtime", "cudagraph"), set())
+    assert calls == _expected_sleep_calls()
+    del calls[:]
+    alloc.wake_up()
+    assert calls == [("map", 200), ("map", 300), ("cudaMemcpy", 16), ("map", 400), ("cudaMemcpy", 8)]

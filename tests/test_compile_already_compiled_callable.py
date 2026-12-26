@@ -1,20 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""GPT-OSS load dies on torch 2.11: bare torch_compile of a functools.wraps copy of a compiled fn
-hits the get_compiler_config assert (torch 2.10 unwrapped it); patch_function unwraps
-__wrapped__, bare decorators never did"""
 
 import functools
 import os
@@ -32,7 +17,7 @@ TORCH_VERSION = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")
 
 
 def _run_with_compile_enabled(body):
-    """Runs body in a fresh interpreter with UNSLOTH_COMPILE_DISABLE cleared, since torch_compile is bound to noop at import and CI pins the variable to 1."""
+    """A fresh interpreter, as torch_compile binds at import and CI disables compile."""
     env = dict(os.environ)
     env.pop("UNSLOTH_COMPILE_DISABLE", None)
     done = subprocess.run(
@@ -43,8 +28,6 @@ def _run_with_compile_enabled(body):
     assert done.returncode == 0, done.stdout + done.stderr
     return done.stdout
 
-
-# ---- the unwrap itself ----
 
 def test_unwrap_already_compiled_returns_the_eager_original():
     from unsloth_zoo.temporary_patches.common import unwrap_already_compiled
@@ -65,14 +48,12 @@ def test_unwrap_already_compiled_returns_the_eager_original():
 
 
 def test_unwrap_already_compiled_survives_a_carrier_with_no_wrapped():
-    """A carrier without __wrapped__ (an OptimizedModule, say) must bail out, not raise AttributeError; patch_function's hand-rolled unwrap is unguarded."""
     from unsloth_zoo.temporary_patches.common import unwrap_already_compiled
 
     def opaque(x): return x
     opaque.get_compiler_config = lambda: {}
     assert unwrap_already_compiled(opaque) is opaque
 
-    # And a `__wrapped__` cycle terminates instead of spinning.
     def a(x): return x
     def b(x): return x
     a.get_compiler_config = lambda: {}
@@ -83,7 +64,7 @@ def test_unwrap_already_compiled_survives_a_carrier_with_no_wrapped():
 
 
 def test_unwrap_already_compiled_keeps_a_bound_method_bound():
-    """__wrapped__ on a bound method is the unbound original, so unwrapping would make self a user argument; stop there as torch's innermost_fn does."""
+    """__wrapped__ on a bound method is unbound, so unwrapping makes self a user argument."""
     from unsloth_zoo.temporary_patches.common import unwrap_already_compiled
 
     class Model:
@@ -100,10 +81,7 @@ def test_unwrap_already_compiled_keeps_a_bound_method_bound():
     assert unwrap_already_compiled(bound) is bound
 
 
-# ---- the funnel ----
-
 def test_torch_compile_hands_torch_the_eager_function():
-    """Checks which callable reaches torch.compile: pre-fix the wrapper was passed (refused by torch 2.11, silently unwrapped by 2.10), so it fails on every torch."""
     _run_with_compile_enabled("""
         import functools
         import torch
@@ -146,7 +124,6 @@ def test_torch_compile_hands_torch_the_eager_function():
              "assert this reproduces is unreachable",
 )
 def test_the_gpt_oss_load_sequence_does_not_assert():
-    """The GPT-OSS load sequence (fullgraph fallback decorator, then bare torch_compile on its result) raised an empty AssertionError on torch 2.11 before the fix."""
     _run_with_compile_enabled("""
         import torch
         from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback
@@ -170,7 +147,6 @@ def test_the_gpt_oss_load_sequence_does_not_assert():
 
 
 def test_a_refused_decoration_falls_back_to_eager_without_fullgraph():
-    """A refused torch.compile falls back to eager with a warning instead of failing the load."""
     out = _run_with_compile_enabled("""
         import logging
         import torch
@@ -203,7 +179,7 @@ def test_a_refused_decoration_falls_back_to_eager_without_fullgraph():
 
 
 def test_the_model_keyword_spelling_compiles_the_function():
-    """torch.compile(model = fn) is the same as (fn); left in kwargs the funnel returned an undecorated decorate that compiled its first argument."""
+    """model=fn left in kwargs would make decorate compile its first argument."""
     _run_with_compile_enabled("""
         import torch
         from unsloth_zoo.temporary_patches import common as C
@@ -224,7 +200,7 @@ def test_the_model_keyword_spelling_compiles_the_function():
 
 
 def test_the_explicit_model_none_decorator_factory_still_compiles():
-    """The model = None factory spelling must not stay in kwargs: it collides with the positional function, and the eager guard then disables compile for good."""
+    """model=None left in kwargs collides with the positional fn and disables compile for good."""
     _run_with_compile_enabled("""
         import torch
         from unsloth_zoo.temporary_patches import common as C
@@ -241,7 +217,6 @@ def test_the_explicit_model_none_decorator_factory_still_compiles():
 
 
 def test_a_working_compile_is_still_compiled():
-    """The eager fallback must engage only on failure; running eager where compile succeeds is a performance regression, not a fix."""
     _run_with_compile_enabled("""
         import torch
         from unsloth_zoo.temporary_patches import common as C

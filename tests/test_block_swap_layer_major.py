@@ -1,23 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Layer-major gradient accumulation (block_swap_layer_major): losses and LoRA / embedding / head gradients equal to
-standard accumulation bitwise on a tiny Llama with LoRA (CPU), layer calls / recomputes counted, every protocol break
-aborts before a decoder-layer gradient exists and puts the other gradients back. GPU tests run a real BlockSwap
-(RAM and disk tiers): bitwise against standard accumulation and copies / reads per step divided by the micro-batch count."""
 
 import contextlib
 import functools
@@ -45,13 +27,12 @@ _cuda = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platform.sta
 TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 
-# Standard dense decoders: (config class, model class, extra config) by family, as transformers names them.
 FAMILIES = {
     "llama": ("LlamaConfig", "LlamaForCausalLM", {"tie_word_embeddings": False}),
     "qwen2": ("Qwen2Config", "Qwen2ForCausalLM", {"tie_word_embeddings": False}),
     "qwen3": ("Qwen3Config", "Qwen3ForCausalLM", {"head_dim": 16, "tie_word_embeddings": False}),
     "mistral": ("MistralConfig", "MistralForCausalLM", {"tie_word_embeddings": False}),
-    # Gemma: tied embedding / head (frozen under LoRA), soft-capping, sliding-window layers shorter than the batches.
+    # Gemma: tied embedding / head, soft-capping, sliding windows shorter than the batches.
     "gemma2": ("Gemma2Config", "Gemma2ForCausalLM", {"head_dim": 16, "sliding_window": 8}),
     "gemma3": ("Gemma3TextConfig", "Gemma3ForCausalLM", {"head_dim": 16, "sliding_window": 8}),
 }
@@ -83,7 +64,6 @@ def _model(reentrant = True, layers = 4, dtype = torch.float32, device = "cpu", 
 
 
 def _batches(n = 3, device = "cpu", seed = 1):
-    """Micro-batches of different lengths, right padded, with masked labels (as a padding collator makes)."""
     g = torch.Generator().manual_seed(seed)
     out = []
     for m in range(n):
@@ -128,8 +108,7 @@ def _layer_major(model, batches, items, swapper = None):
     fns = [lambda b = b: _step(model, b, items) for b in batches]
     losses, why = lm.run_layer_major(_layers(model), fns, swapper = swapper, model = model)
     if why is not None and why.startswith(lm.COMPILED_IN_WINDOW):
-        # A compiled helper inside the layers built its no-grad variant in the window (non-reentrant standard
-        # accumulation never runs it without gradients): rolled back; the next window finds it built.
+        # A compiled helper built in the window rolls it back; the next window finds it built.
         assert all(p.grad is None for p in model.parameters())
         losses, why = lm.run_layer_major(_layers(model), fns, swapper = swapper, model = model)
     assert why is None, why
@@ -137,7 +116,6 @@ def _layer_major(model, batches, items, swapper = None):
 
 
 class _Holds:
-    """A stand-in swapper recording hold / unhold, as BlockSwap exposes them."""
     def __init__(self):
         self.log = []
 
@@ -168,7 +146,6 @@ def test_bitwise_equal_to_standard_accumulation(reentrant, extra):
 
 
 def test_mean_loss_without_num_items_and_two_steps():
-    """Per micro-batch mean loss / GA (no num_items_in_batch), and a second window on the same model."""
     model = _model()
     batches, _ = _batches(4, seed = 3)
 
@@ -222,8 +199,7 @@ def _abort_case(model, batches, items, fns = None):
     fns = fns or [lambda b = b: _step(model, b, items) for b in batches]
     losses, why = lm.run_layer_major(_layers(model), fns, model = model)
     if why is not None and why.startswith(lm.COMPILED_IN_WINDOW):
-        # The process's first window built a compiled helper (Unsloth's causal mask builder): rolled back, as a
-        # trainer's first window after an uncompiled standard step would. The next window shows the abort under test.
+        # The process's first window may build a compiled helper and roll back; the next shows the tested abort.
         assert all(p.grad is None for p in model.parameters())
         lm.layer_major_stats(reset = True)
         losses, why = lm.run_layer_major(_layers(model), fns, model = model)
@@ -233,7 +209,7 @@ def _abort_case(model, batches, items, fns = None):
 
 
 def _manual_forward(model, b, between = None):
-    """The decoder loop by hand, so a test can change the hidden states between two layers."""
+    """By hand, so a test can change hidden states between two layers."""
     decoder = model.get_base_model().model
     x = decoder.embed_tokens(b["input_ids"])
     pe = decoder.rotary_emb(x, torch.arange(x.shape[1])[None])
@@ -257,12 +233,10 @@ def test_abort_when_hidden_states_change_between_layers():
     why = _abort_case(model, batches, items, [lambda b = b: fn(b) for b in batches])
     assert "changed between" in why
     assert _grads(model) == {}
-    # The same micro-batches then run the standard way.
     _standard(model, batches, items)
 
 
 def test_manual_loop_matches_standard():
-    """A hand-written decoder loop (no transformers model forward) through the window, against running it plainly."""
     model = _model()
     batches, _ = _batches(3)
 
@@ -282,8 +256,6 @@ def test_manual_loop_matches_standard():
 
 
 def test_abort_in_the_loss_part_restores_outside_gradients():
-    """A second forward after the last layer (two model calls per micro-batch) aborts in the loss part: the head's
-    gradient written by the first micro-batch is put back, no decoder-layer gradient exists."""
     model = _model(train_head = True)
     batches, items = _batches(2)
 
@@ -298,7 +270,6 @@ def test_abort_in_the_loss_part_restores_outside_gradients():
 
 
 def test_abort_on_an_input_that_needs_grad_besides_hidden_states():
-    """A layer input with a graph of its own (position embeddings that need gradients) would lose it."""
     model = _model()
     batches, items = _batches(2)
     decoder = model.get_base_model().model
@@ -316,7 +287,6 @@ def test_abort_on_an_input_that_needs_grad_besides_hidden_states():
 
 
 def test_abort_on_a_checkpoint_around_the_layer_call():
-    """A reentrant checkpoint the model applies around the layer call runs it with gradients off."""
     from torch.utils.checkpoint import checkpoint
     model = _model()
     batches, items = _batches(2)
@@ -349,8 +319,7 @@ def test_real_errors_are_raised_and_classes_restored():
 
 
 def test_dropout_masks_replayed_in_the_recompute():
-    """With one micro-batch the window draws dropout masks in the standard order, and the recompute replays them:
-    bitwise equal to standard checkpointed training with lora_dropout."""
+    """One micro-batch keeps the standard dropout mask order, so the replayed result is bitwise equal."""
     for reentrant in (True, False):
         model = _model(reentrant)
         for mod in model.modules():
@@ -367,7 +336,7 @@ def test_dropout_masks_replayed_in_the_recompute():
 
 @_cuda
 def test_gpu_dropout_replayed_on_the_layers_device():
-    """A model on a CUDA device other than the current one: the recompute replays that device's generator."""
+    """Uses a non-current CUDA device: the recompute must replay that device's generator."""
     n_dev = torch.cuda.device_count()
     dev = torch.device("cuda", n_dev - 1)
     model = _model(device = dev)
@@ -385,8 +354,7 @@ def test_gpu_dropout_replayed_on_the_layers_device():
 
 
 def test_loss_on_intermediate_hidden_states_is_refused():
-    """A loss term on an intermediate layer's output: autograd interleaves its contribution with the decoder's, the
-    window would add it first (cancelling terms change the result), so it is refused."""
+    """Autograd interleaves an intermediate loss's gradient; the window would add it first, so it is refused."""
     model = _model()
     batches, _ = _batches(3)
 
@@ -410,9 +378,7 @@ def test_loss_on_intermediate_hidden_states_is_refused():
 
 
 def test_output_recorder_hooks_abort_or_match():
-    """transformers' output_hidden_states records layer outputs (4.x by swapping module forwards per call, kept per
-    thread inside a window; 5.x with forward hooks into the calling thread's collector). A loss on an intermediate
-    hidden state is refused, and no capture wrapper outlives the window."""
+    """transformers 4.x records outputs by swapping module forwards per call; 5.x uses forward hooks."""
     model = _model()
     batches, items = _batches(2)
 
@@ -429,7 +395,7 @@ def test_output_recorder_hooks_abort_or_match():
     losses, why = lm.run_layer_major(_layers(model), [lambda b = b: step(b) for b in batches], model = model)
     assert all(getattr(m.__dict__["forward"], "__self__", None) is m for m in model.modules() if "forward" in m.__dict__)
     if losses is None:
-        # 4.x with output_hidden_states asked per call (no per-thread forwards for it): the swapped forward aborts.
+        # 4.x with per-call output_hidden_states has no per-thread forwards: the swapped forward aborts.
         assert "intermediate decoder output" in why or "output recorders" in why, why
         assert _grads(model) == {}
     else:
@@ -438,8 +404,7 @@ def test_output_recorder_hooks_abort_or_match():
 
 
 def test_abort_on_a_loss_on_the_first_layer_input():
-    """A trainable embedding whose output also feeds a loss term: the loss part consumes the input-side graph
-    before the window's backward, so the window aborts and puts the embedding gradient back."""
+    """The loss part consumes the embedding's graph before the window's backward, so it aborts."""
     model = _model(train_embed = True)
     batches, items = _batches(2)
     decoder = model.get_base_model().model
@@ -461,7 +426,6 @@ def test_abort_on_a_loss_on_the_first_layer_input():
 
 
 def test_abort_restores_decoder_gradients_written_by_the_loss_part():
-    """A regulariser on a decoder weight writes its gradient in the loss part; a later abort puts it back too."""
     model = _model()
     batches, items = _batches(2)
     weight = next(p for n, p in _layers(model)[1].named_parameters() if p.requires_grad)
@@ -478,7 +442,7 @@ def test_abort_restores_decoder_gradients_written_by_the_loss_part():
 
 
 def test_abort_on_a_live_kv_cache():
-    """use_cache without checkpointing hands the layers a cache the recompute would update twice."""
+    """use_cache without checkpointing hands layers a cache the recompute would update twice."""
     model = _model()
     model.get_base_model().gradient_checkpointing_disable()
     model.config.use_cache = True
@@ -495,7 +459,6 @@ def test_abort_on_a_live_kv_cache():
 
 
 def test_out_of_memory_in_the_decoder_backward_is_an_abort():
-    """The recompute runs out of memory after the loss parts wrote the head gradient: every gradient put back."""
     model = _model(train_head = True)
     batches, items = _batches(2)
     mlp = _layers(model)[1].mlp
@@ -516,8 +479,7 @@ def test_out_of_memory_in_the_decoder_backward_is_an_abort():
 
 
 def test_out_of_memory_in_the_forward_frees_its_tensors():
-    """An out-of-memory error in a worker's forward is an abort, and the tensors its frames held are freed when
-    the call returns (no reference cycle through the stored traceback)."""
+    """No reference cycle through the stored traceback may keep the frames' tensors alive."""
     import weakref
     model = _model()
     batches, items = _batches(2)
@@ -526,7 +488,7 @@ def test_out_of_memory_in_the_forward_frees_its_tensors():
     mlp = _layers(model)[2].mlp
     real = mlp.forward
 
-    def oom(*args, **kwargs):   # inside the layer body (forward hooks are refused up front)
+    def oom(*args, **kwargs):
         if not torch.is_grad_enabled():
             big = torch.empty(1 << 16)
             refs.append(weakref.ref(big))
@@ -555,7 +517,6 @@ def test_distributed_is_refused(monkeypatch):
 
 
 class _Votes:
-    """Fake MIN all-reduce: records votes; other ranks vote True unless `others` overrides a stage."""
     def __init__(self, events = None, **others):
         self.calls, self.others = [], others
         self.events = events if events is not None else []
@@ -578,7 +539,6 @@ def _voting_fns(model, batches, items, events, fail = None):
 
 
 def test_ranks_vote_before_the_loss_parts_and_after_the_backward():
-    """Forward vote before any loss part, commit vote after the decoder backward; gradients bitwise as standard."""
     model = _model()
     batches, items = _batches(3)
     _, base = _standard(model, batches, items)
@@ -609,7 +569,7 @@ def test_distributed_runs_with_a_rank_vote(monkeypatch):
 
 
 def test_another_rank_voting_no_before_the_loss_parts_rolls_back():
-    """No loss part runs on this rank (its collectives would wait for a rank that is already rolling back)."""
+    """A loss part's collectives would wait for a rank that is already rolling back."""
     model = _model(train_head = True)
     batches, items = _batches(2)
     events = []
@@ -638,7 +598,7 @@ def test_another_rank_voting_no_at_commit_restores_gradients_and_rng():
     def draw(m):
         torch.rand(1)
 
-    # Each micro-batch draws one number: the plan says so, so the window reaches the commit vote.
+    # The rng_plan declares each micro-batch's one draw, so the window reaches the commit vote.
     a = lm.rng_snapshot()
     torch.rand(1)
     plan = [lm.rng_consumption(a, lm.rng_snapshot())]
@@ -670,7 +630,7 @@ def test_a_local_abort_votes_no_once():
 
 @pytest.mark.parametrize("why", ["no model", "concurrent", "tied"])
 def test_a_refused_window_still_votes(why, monkeypatch):
-    """Every rank votes, also one that refuses before its window starts: the others must not wait for it."""
+    """A rank refusing before its window starts must still vote, or the others wait for it."""
     model = _model()
     batches, items = _batches(2)
     votes = _Votes()
@@ -715,7 +675,7 @@ def test_a_backward_abort_votes_no_at_commit():
 
 
 def test_an_out_of_memory_error_in_a_loss_part_after_the_vote_is_raised():
-    """An error after the forward vote propagates (a rollback could pair with another rank's collective)."""
+    """After the forward vote, errors propagate: a rollback could pair with another rank's collective."""
     model = _model(train_head = True)
     batches, items = _batches(2)
 
@@ -736,8 +696,7 @@ def test_an_out_of_memory_error_in_a_loss_part_after_the_vote_is_raised():
 
 
 def test_caller_autocast_reaches_the_micro_batches():
-    # Non-reentrant: older torch's reentrant checkpoint under CPU autocast leaves the LoRA weights without
-    # gradients even in standard accumulation.
+    # Non-reentrant: older torch's reentrant checkpoint under CPU autocast gives LoRA weights no grads.
     model = _model(reentrant = False)
     batches, items = _batches(2)
     with torch.autocast("cpu", dtype = torch.bfloat16):
@@ -776,7 +735,6 @@ def test_saved_tensor_hooks_are_refused():
     assert _grads(model) == {}
 
 
-# ---------------------------------------------------------------- review fixes (each fails without its fix)
 class _Toy(torch.nn.Module):
     def __init__(self, w = 16):
         super().__init__()
@@ -824,8 +782,7 @@ def test_nested_auxiliary_layer_outputs_abort():
 
 
 def test_attention_recorder_aborts_or_matches():
-    """transformers' output_attentions capture inside the decoder (no-grad there): abort, never a silent drop.
-    Non-reentrant checkpointing: there standard accumulation differentiates the attentions."""
+    """Non-reentrant: there standard accumulation differentiates the attentions."""
     model = _model(reentrant = False)
     batches, items = _batches(2)
 
@@ -923,8 +880,7 @@ def test_out_of_memory_saving_existing_gradients_is_a_refusal(monkeypatch):
 
 
 class _Calls(_Toy):
-    """Computes something else in the window's recompute (the calling thread's backward) than in its forward
-    (the micro-batch workers)."""
+    """The recompute runs on the main thread and forwards on workers, so their outputs can differ."""
     def forward(self, x, **kwargs):
         return self.out(torch.tanh(self.lin(x)), threading.current_thread() is threading.main_thread())
 
@@ -975,7 +931,7 @@ def test_recompile_limit_in_the_backward_rolls_back():
 
 
 def test_abort_restores_the_rng_state():
-    """Draws made in an abandoned window (NEFTune noise) are not consumed: the retry draws the same numbers."""
+    """Draws in an abandoned window (NEFTune noise) must not be consumed."""
     layers = _toy_stack()
 
     def fn(m):
@@ -1022,7 +978,7 @@ def test_input_hooks_do_not_outlive_the_window():
 
 
 def test_forward_input_keeps_requires_grad():
-    """A reentrant checkpoint hands its no-grad forward an input that requires grad; compiled guards see the same."""
+    """A reentrant checkpoint's no-grad forward gets an input requiring grad; compiled guards see that."""
     seen = []
 
     class Seen(_CkptToy):
@@ -1043,10 +999,8 @@ def test_forward_input_keeps_requires_grad():
     assert (False, True) in seen
 
 
-# ---------------------------------------------------------------- round 2 review fixes
 @pytest.mark.parametrize("arch", sorted(FAMILIES))
 def test_dense_families_bitwise(arch):
-    """Every standard dense decoder family the trainer engages automatically: losses and LoRA gradients bitwise."""
     model = _model(False, arch = arch)
     batches, items = _batches()
     base_losses, base_grads = _standard(model, batches, items)
@@ -1056,8 +1010,7 @@ def test_dense_families_bitwise(arch):
 
 
 def _skip_aware_flag(cls, monkeypatch):
-    """Unsloth's gradient_checkpointing class property (every-N-layer checkpointing): a getter / setter pair with no
-    deleter, the value kept under another instance key, a marked layer reads False."""
+    """Mimics Unsloth's gradient_checkpointing class property: no deleter, a marked layer reads False."""
     def _get(self):
         if self.__dict__.get("_unsloth_every_n_skip", False):
             return False
@@ -1071,7 +1024,7 @@ def _skip_aware_flag(cls, monkeypatch):
 
 @pytest.mark.parametrize("installed", ["before_model", "after_model", "every_2_layers"])
 def test_gradient_checkpointing_class_property(monkeypatch, installed):
-    """Unsloth installs the flag as a class property; the window turns it off and back on without deleting it."""
+    """The window must toggle Unsloth's class property without deleting it."""
     if installed == "before_model":
         from transformers.models.llama.modeling_llama import LlamaDecoderLayer
         _skip_aware_flag(LlamaDecoderLayer, monkeypatch)
@@ -1101,8 +1054,7 @@ def test_gradient_checkpointing_class_property(monkeypatch, installed):
 
 
 def _smart_gradient_checkpointing(monkeypatch):
-    """Unsloth's smart gradient checkpointing (what use_gradient_checkpointing = "unsloth" patches in at
-    max_seq_length >= 512; its device buffers are CUDA ones), undone after the test."""
+    """Unsloth patches this in at max_seq_length >= 512; its device buffers are CUDA ones."""
     gc = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
     import transformers.modeling_utils as mu
     for owner, name in ((torch.utils.checkpoint, "CheckpointFunction"), (torch.utils.checkpoint, "checkpoint"),
@@ -1121,7 +1073,7 @@ def _unsloth_ckpt_case(model, gc, ckpt):
         for layer in layers:
             layer._gradient_checkpointing_func = gc.unsloth_gradient_checkpoint
     elif ckpt == "torch":
-        # torch's own reentrant checkpoint, which runs UnslothCheckpointFunction once it is patched in.
+        # torch's reentrant checkpoint runs UnslothCheckpointFunction once it is patched in.
         for layer in layers:
             layer._gradient_checkpointing_func = functools.partial(torch.utils.checkpoint._old_checkpoint,
                                                                    use_reentrant = True)
@@ -1140,8 +1092,7 @@ def _unsloth_ckpt_case(model, gc, ckpt):
 
 
 def test_moe_routing_under_unsloth_checkpoint_is_replayed():
-    """Unsloth's checkpoint replays the forward's MoE routing in its recompute; the window keeps a routing frame per
-    layer and micro-batch and replays it the same way: bitwise to standard, every frame reused."""
+    """The window must keep and replay a MoE routing frame per layer and micro-batch."""
     gc = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
 
     class Routed(_CkptToy):
@@ -1166,8 +1117,7 @@ def test_moe_routing_under_unsloth_checkpoint_is_replayed():
 
 
 def test_float32_inputs_stored_in_bfloat16_are_refused(monkeypatch):
-    """UnslothCheckpointFunction may keep a float32 layer input in bfloat16 for its recompute (autocast); the window
-    keeps it exact, which would not be standard accumulation."""
+    """A bfloat16 copy of a float32 input would not match standard accumulation."""
     gc = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
 
     class UnslothCheckpointFunction(torch.autograd.Function):
@@ -1181,8 +1131,7 @@ def test_float32_inputs_stored_in_bfloat16_are_refused(monkeypatch):
     monkeypatch.setattr(gc, "_offload_store_dtype", lambda t: t.dtype)
     with lm._unsloth_frames(layer, x) as frames:
         assert frames[0] is None
-    # Unpatched: unsloth_offloaded_gradient_checkpoint still runs UnslothCheckpointFunction,
-    # unsloth_gradient_checkpoint keeps its input as is.
+    # Unpatched, the offloaded variant still runs UnslothCheckpointFunction.
     monkeypatch.undo()
     monkeypatch.setattr(gc, "_offload_store_dtype", lambda t: torch.bfloat16)
     for name, refused in (("unsloth_offloaded_gradient_checkpoint", True), ("unsloth_gradient_checkpoint", False)):
@@ -1192,8 +1141,7 @@ def test_float32_inputs_stored_in_bfloat16_are_refused(monkeypatch):
 
 
 def test_block_swap_wrapped_unsloth_checkpoint_gets_a_routing_frame():
-    """Block swap's residency wrapper around Unsloth's checkpoint (as BlockSwap._wrap_checkpoint installs it) is
-    resolved to the shim, so the window forward still runs in a routing frame."""
+    """Mimics the residency wrapper BlockSwap._wrap_checkpoint installs."""
     gc = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
     swapper = object()
     inner = gc.unsloth_gradient_checkpoint
@@ -1212,7 +1160,6 @@ def test_block_swap_wrapped_unsloth_checkpoint_gets_a_routing_frame():
 
 
 def test_unsloth_gradient_checkpoint_engages_bitwise():
-    """A decoder layer checkpointed by Unsloth's unsloth_gradient_checkpoint: windows run, bitwise to standard."""
     gc = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
     _unsloth_ckpt_case(_model(True), gc, "unsloth_gradient_checkpoint")
 
@@ -1220,8 +1167,6 @@ def test_unsloth_gradient_checkpoint_engages_bitwise():
 @_cuda
 @pytest.mark.parametrize("ckpt", ["unsloth_checkpoint", "unsloth_gradient_checkpoint", "torch"])
 def test_gpu_unsloth_smart_gradient_checkpointing_engages_bitwise(monkeypatch, ckpt):
-    """use_gradient_checkpointing = "unsloth" at max_seq_length >= 512 patches in unsloth_checkpoint and
-    UnslothCheckpointFunction: every window runs (no abort, 3 x layers recomputes), bitwise equal to standard."""
     gc = _smart_gradient_checkpointing(monkeypatch)
     model = _model(True, dtype = torch.bfloat16, device = "cuda")
     for p in model.parameters():
@@ -1230,11 +1175,23 @@ def test_gpu_unsloth_smart_gradient_checkpointing_engages_bitwise(monkeypatch, c
     _unsloth_ckpt_case(model, gc, ckpt)
 
 
+def _sdpa_runs_a_kernel(sa, dtype):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    seen = []
+
+    class Spy(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            seen.append(sa._is_attention_forward(func))
+            return func(*args, **(kwargs or {}))
+    q = torch.randn(1, 2, 8, 64, device = "cuda", dtype = dtype, requires_grad = True)
+    with torch.enable_grad(), Spy():
+        torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal = True)
+    return any(seen)
+
+
 @_cuda
 @pytest.mark.parametrize("ckpt", ["unsloth_checkpoint", "torch"])
 def test_gpu_saved_attention_frames_are_replayed(monkeypatch, ckpt):
-    """UNSLOTH_GC_SAVE_ATTENTION: UnslothCheckpointFunction keeps each forward's attention outputs for its recompute;
-    the window keeps and replays them the same way (every recompute reuses them), bitwise equal to standard."""
     monkeypatch.setenv("UNSLOTH_GC_SAVE_ATTENTION", "1")
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     for name in ("sdpa", "flash_attention_2", "flash_attention_3"):
@@ -1242,6 +1199,8 @@ def test_gpu_saved_attention_frames_are_replayed(monkeypatch, ckpt):
             monkeypatch.setitem(ALL_ATTENTION_FUNCTIONS, name, ALL_ATTENTION_FUNCTIONS[name])
     gc = _smart_gradient_checkpointing(monkeypatch)
     sa = sys.modules["unsloth_zoo.saved_attention"]
+    if not _sdpa_runs_a_kernel(sa, torch.bfloat16):
+        pytest.skip("bf16 SDPA runs the math fallback here (no fused kernel to keep), e.g. a pre-Ampere GPU")
     model = _model(True, dtype = torch.bfloat16, device = "cuda", attn = "sdpa")
     for p in model.parameters():
         if p.requires_grad:
@@ -1249,13 +1208,13 @@ def test_gpu_saved_attention_frames_are_replayed(monkeypatch, ckpt):
     layers = len(_layers(model))
     sa.SAVED_ATTENTION_STATS.clear()
     _unsloth_ckpt_case(model, gc, ckpt)
-    # Standard accumulation (3 micro-batches) and both windows: every recompute reused its forward's attention.
+    # 3 micro-batches x (standard accumulation + both windows) x layers.
     assert sa.SAVED_ATTENTION_STATS["reused"] == 3 * 3 * layers, dict(sa.SAVED_ATTENTION_STATS)
     assert sa.SAVED_ATTENTION_STATS["unmatched"] == 0, dict(sa.SAVED_ATTENTION_STATS)
 
 
 def test_kv_shared_layers_are_refused():
-    """Gemma 4 style: a consumer layer reads the key / value states a producer wrote (no-grad in the window)."""
+    """Gemma 4 style: a consumer layer reads KV states a producer wrote."""
     layers = _toy_stack()
     layers[2].attn = torch.nn.Module()
     layers[2].attn.is_kv_shared_layer = True
@@ -1272,8 +1231,6 @@ def test_kv_shared_layers_are_refused():
 
 
 def test_gemma4_kv_sharing_is_refused(monkeypatch):
-    """The real case: Gemma 4's KV-sharing layers (transformers 5.x). Refused up front, and the runtime mapping
-    check catches it without the up-front check too."""
     if not hasattr(transformers, "Gemma4ForCausalLM"):
         pytest.skip(f"transformers {transformers.__version__} has no Gemma 4")
     torch.manual_seed(0)
@@ -1299,19 +1256,16 @@ def test_gemma4_kv_sharing_is_refused(monkeypatch):
     losses, why = lm.run_layer_major(layers, fns, model = model)
     assert losses is None and "share key / value states" in why
     monkeypatch.setattr(lm, "_kv_shared_layers", lambda layers: False)
-    for fn in fns:   # standard steps first: a window does not compile (Unsloth's compiled Gemma 4 MLP)
+    for fn in fns:   # Standard steps first: a window does not compile Unsloth's Gemma 4 MLP.
         fn()
     model.zero_grad(set_to_none = True)
     losses, why = lm.run_layer_major(layers, fns, model = model)
-    # Whichever the window meets first: the shared KV mapping read, a per-layer input feeding a trained weight, or
-    # the hidden states sliced before the first KV-sharing layer.
+    # Accept whichever refusal the window meets first.
     assert losses is None and ("mapping" in why or "needs gradients" in why or "hidden states changed" in why), why
     assert _grads(model) == {}
 
 
 def test_state_shared_through_a_mapping_aborts():
-    """A mapping passed to every layer (shared KV states without the flag): a producer's tensors would reach a
-    later layer detached, dropping that path's gradient."""
     class Shared(_Toy):
         def forward(self, x, shared = None, **kwargs):
             if "kv" in shared:
@@ -1329,14 +1283,11 @@ def test_state_shared_through_a_mapping_aborts():
         x.sum().backward()
 
     losses, why = _toy_run(layers, [functools.partial(fn, m) for m in range(2)])
-    # The window runs a grad-mode layer's forward under grad mode, so the shared tensor can also be refused as a
-    # second input that needs gradients.
     assert losses is None and ("mapping" in why or "needs gradients" in why), why
     assert all(p.grad is None for p in layers.parameters())
 
 
 def test_loss_part_writing_a_decoder_weight_gradient_aborts():
-    """A regulariser on a decoder weight: its gradients would all land before any recompute contribution."""
     layers = _toy_stack()
     weight = layers[1].lin.weight
 
@@ -1352,8 +1303,6 @@ def test_loss_part_writing_a_decoder_weight_gradient_aborts():
 
 
 def test_recompute_with_other_values_rolls_back():
-    """A layer whose recompute computes other values than its forward (same structure): the gradient would be of
-    another function."""
     class Flips(_Calls):
         def out(self, h, recompute):
             return -h if recompute else h
@@ -1373,9 +1322,7 @@ def test_recompute_with_other_values_rolls_back():
 
 @pytest.mark.parametrize("reentrant", [True, None, False])
 def test_grad_mode_dependent_layers_under_a_checkpoint(reentrant):
-    """A reentrant checkpoint runs standard training's forward without gradients: so does the window (no value
-    check). Non-reentrant runs it under grad mode: the window runs the same call through the layer's checkpoint, so
-    a layer whose math depends on grad mode is still bitwise."""
+    """Reentrant runs the forward without gradients; non-reentrant runs it under grad mode, through its checkpoint."""
     class Ckpt(_Toy):
         def __init__(self):
             super().__init__()
@@ -1447,7 +1394,6 @@ def test_a_raising_window_restores_gradients_rng_and_swapper():
 
 
 def test_out_of_memory_ending_the_step_keeps_the_window():
-    """The step's end (next step's prefetch, pool growth) running out of memory: the gradients are complete."""
     layers = _toy_stack()
 
     class Swap(_Holds):
@@ -1479,9 +1425,7 @@ def test_out_of_memory_ending_the_step_keeps_the_window():
     assert all(p.grad is not None for p in layers.parameters())
 
 
-# ---------------------------------------------------------------- round 3 review fixes
 class _CkptToy(_Toy):
-    """A decoder layer with its own checkpoint wrapper, as transformers' GradientCheckpointingLayer."""
     def __init__(self, func = None):
         super().__init__()
         self.gradient_checkpointing = True
@@ -1510,8 +1454,6 @@ def _ckpt_fns(layers, n = 2, **call):
 
 @pytest.mark.parametrize("how", ["context_fn", "unrecognised"])
 def test_checkpoint_wrappers_the_window_cannot_reproduce_are_refused(how):
-    """A checkpoint context_fn (autocast in the checkpointed region) or a wrapper the window does not know: the
-    window bypasses the wrapper, so it would train without what the wrapper does."""
     if how == "context_fn":
         def ctx():
             return contextlib.nullcontext(), torch.autocast("cpu", dtype = torch.bfloat16)
@@ -1530,8 +1472,7 @@ def test_checkpoint_wrappers_the_window_cannot_reproduce_are_refused(how):
 
 
 def test_unsloth_checkpoint_shims(monkeypatch):
-    """Unsloth's shims are reentrant whatever use_reentrant says, saved-attention frames armed or not (the window
-    keeps and replays those frames itself)."""
+    """Unsloth's shims are reentrant whatever use_reentrant says."""
     import types
 
     def unsloth_gradient_checkpoint(function, *args, use_reentrant = None, **kwargs):
@@ -1554,8 +1495,7 @@ def test_unsloth_checkpoint_shims(monkeypatch):
 
 
 def test_live_cache_under_a_cleared_keyword_aborts():
-    """A cache under a keyword the checkpoint wrapper clears (the deprecated past_key_value alias, which the decoder
-    still reads): checked on the call as made, before clearing."""
+    """past_key_value is a deprecated alias the wrapper clears but the decoder still reads."""
     class DynamicCache:
         n = 0
 
@@ -1637,7 +1577,7 @@ def test_an_interrupted_submission_leaves_no_worker_waiting():
         return m
 
     fns = [functools.partial(fn, m) for m in range(2)]
-    assert _toy_run(layers, fns)[1] is None   # two workers exist
+    assert _toy_run(layers, fns)[1] is None
 
     class Interrupting:
         def __init__(self, real):
@@ -1664,7 +1604,6 @@ def test_an_interrupted_submission_leaves_no_worker_waiting():
     assert out and out[0][1] is None and out[0][0] == [0, 1]
 
 
-# ---------------------------------------------------------------- round 4 review fixes
 def test_wrapped_checkpoint_functions_are_refused():
     """functools.wraps copies torch's checkpoint name, module and __wrapped__: identity decides."""
     @functools.wraps(torch.utils.checkpoint.checkpoint)
@@ -1681,7 +1620,6 @@ def test_wrapped_checkpoint_functions_are_refused():
 
 
 def test_reentrant_checkpoint_without_a_grad_input_is_refused():
-    """A reentrant checkpoint gives the layers no gradient when no positional input needs one; the window would."""
     torch.manual_seed(0)
     layers = torch.nn.ModuleList([_CkptToy() for _ in range(3)])
     head = torch.nn.Parameter(torch.ones(16))
@@ -1744,7 +1682,6 @@ def test_a_micro_batch_raising_layer_major_abort_rolls_back():
 
 
 def test_failed_interceptor_setup_restores_every_class():
-    """An interrupt while patching the second decoder class: the first one's __call__ is put back too."""
     class Meta(type(_Toy)):
         calls = 0
 
@@ -1765,7 +1702,6 @@ def test_failed_interceptor_setup_restores_every_class():
     assert "__call__" not in A.__dict__ and "__call__" not in B.__dict__
 
 
-# ---------------------------------------------------------------- round 5 review fixes
 def _toy_fns(layers, n = 2, loss = None, call = None):
     def fn(m):
         x = _toy_x(m)
@@ -1793,8 +1729,7 @@ def test_cancelling_intermediate_losses_are_refused():
 
 
 def test_a_rebound_torch_checkpoint_is_refused(monkeypatch):
-    """An integration rebinding torch.utils.checkpoint.checkpoint to its own (functools.wraps) wrapper before the
-    layers bind it: provenance, not the live name, decides."""
+    """The rebind must happen before the layers bind it: provenance, not the live name, decides."""
     stock = torch.utils.checkpoint.checkpoint
 
     @functools.wraps(stock)
@@ -1840,7 +1775,7 @@ def test_a_window_needs_the_model():
 def test_a_targeted_backward_that_skips_the_last_output_is_refused():
     layers = _toy_stack()
     weight = layers[0].lin.weight
-    losses, why = _toy_run(layers, _toy_fns(layers, loss = lambda x: x.sum()))   # sanity: plain backward runs
+    losses, why = _toy_run(layers, _toy_fns(layers, loss = lambda x: x.sum()))
     assert why is None
 
     def fn(m):
@@ -1942,7 +1877,6 @@ def test_mode_switch(monkeypatch):
         assert lm.layer_major_mode() == want
 
 
-# ---------------------------------------------------------------- GPU: a real BlockSwap
 def _block_swap():
     spec = importlib.util.find_spec("unsloth_zoo.block_swap")
     if spec is None or not spec.origin.startswith(os.path.join(_HERE, "unsloth_zoo")):
@@ -1980,7 +1914,7 @@ def _gpu_run(layer_major, depth, disk, steps = 2, n = 3, reentrant = True, arch 
         d = bs._disk()
         d._SPILL[:] = []
         per = bs._Block(layers[1], {}, torch.device("cuda", torch.cuda.current_device())).nbytes()
-        # The staging ring, a block of release lag and one layer in RAM: the other four go to disk.
+        # Host limit: staging ring, a block of release lag and one layer in RAM; four go to disk.
         os.environ["UNSLOTH_OFFLOAD_HOST_LIMIT"] = str(2 * d.staging_slot_bytes(per) + per + per + 1024)
     try:
         sw = bs.BlockSwap(layers, 5, prefetch_depth = depth, placement = "spread", model = model)
@@ -2017,8 +1951,7 @@ def test_gpu_block_swap_bitwise_and_fewer_fetches(_spill_dir, depth, disk):
     for (bl, bg, bc, br, _), (hl, hg, hc, hr, _) in zip(base, head):
         assert all(torch.equal(a, b) for a, b in zip(bl, hl))
         _assert_same(bg, hg)
-    # Steady step: 2 x 5 - 2 x depth fetches per micro-batch (the first and last depth blocks stay on the card
-    # across the turnarounds) standard, the same per step layer-major: 3 micro-batches, 3x fewer.
+    # Fetches per micro-batch are 2*5 - 2*depth standard, and the same per step layer-major.
     (_, _, bc, br, _), (_, _, hc, hr, _) = base[-1], head[-1]
     assert bc == 3 * (2 * 5 - 2 * depth) and hc == 2 * 5 - 2 * depth, (bc, hc)
     if disk:
@@ -2027,8 +1960,7 @@ def test_gpu_block_swap_bitwise_and_fewer_fetches(_spill_dir, depth, disk):
 
 @_cuda
 def test_gpu_worker_uses_the_callers_stream_on_the_model_device():
-    """Model and inputs on card 1 produced on a side stream while card 0 is current: the workers run on that
-    stream, so they read the inputs after they are written (a race on card 1's default stream otherwise)."""
+    """Card 0 is current: workers must use the side stream or race the inputs written on card 1."""
     if torch.cuda.device_count() < 2:
         pytest.skip("needs two GPUs")
     dev = torch.device("cuda", 1)
@@ -2141,7 +2073,6 @@ def test_gpu_pool_growth_out_of_memory_keeps_the_pool(monkeypatch):
         sw.remove()
 
 
-# ---------------------------------------------------------------- random draws in standard order
 def _set_dropout(model, p):
     for mod in model.modules():
         if isinstance(mod, torch.nn.Dropout):
@@ -2153,12 +2084,10 @@ def _set_dropout(model, p):
 
 
 def _noise_hook(module, args, out):
-    # NEFTune-like: noise on the embedding output, drawn before micro-batch's first layer.
     return out + torch.zeros_like(out).uniform_(-0.1, 0.1) if module.training else out
 
 
 def _random_step(model, batch, items, head_dropout = 0.0):
-    """A training step whose loss part draws too (dropout on the logits) when head_dropout > 0."""
     out = model(**{k: v for k, v in batch.items() if k != "labels"})
     logits = torch.nn.functional.dropout(out.logits, head_dropout, True) if head_dropout else out.logits
     loss = torch.nn.functional.cross_entropy(logits[:, :-1].flatten(0, 1).float(), batch["labels"][:, 1:].flatten(),
@@ -2168,7 +2097,6 @@ def _random_step(model, batch, items, head_dropout = 0.0):
 
 
 def _standard_with_plan(model, batches, items, seed, **kw):
-    """Standard accumulation from `seed`, recording what each micro-batch's step drew: (losses, grads, plan, end)."""
     model.zero_grad(set_to_none = True)
     torch.manual_seed(seed)
     losses, plan = [], []
@@ -2182,9 +2110,6 @@ def _standard_with_plan(model, batches, items, seed, **kw):
 @pytest.mark.parametrize("reentrant", [True, False])
 @pytest.mark.parametrize("where", ["lora_and_attention", "embedding_noise", "loss_part", "all"])
 def test_random_draws_follow_standard_order_with_a_plan(reentrant, where):
-    """Dropout in the layers (LoRA and attention), noise before the first layer and dropout in the loss part, with
-    micro-batches of different lengths: with the plan learned from a standard step the window gives the standard
-    losses, gradients and final generator state bitwise."""
     model = _model(reentrant)
     head = 0.0
     if where in ("lora_and_attention", "all"):
@@ -2196,7 +2121,7 @@ def test_random_draws_follow_standard_order_with_a_plan(reentrant, where):
     batches, items = _batches()
     base_losses, base_grads, plan, base_end = _standard_with_plan(model, batches, items, 11, head_dropout = head)
     assert all(c is not None and c != lm.ZERO_CONSUMPTION for c in plan)
-    # Unequal shapes usually draw different amounts (torch < 2.7's MKL CPU bernoulli draws one seed per call).
+    # Unequal shapes usually draw differently; torch < 2.7's MKL CPU bernoulli draws one seed per call.
     model.zero_grad(set_to_none = True)
     torch.manual_seed(11)
     before = dict(lm.layer_major_stats())
@@ -2210,8 +2135,6 @@ def test_random_draws_follow_standard_order_with_a_plan(reentrant, where):
 
 
 def test_draws_without_a_plan_roll_back_and_report_what_they_drew():
-    """No plan (none expected) but the layers draw: the window rolls back (gradients and generators as before), the
-    trace gives each micro-batch's real consumption, and that as the plan makes the retry exact."""
     model = _model()
     _set_dropout(model, 0.3)
     batches, items = _batches()
@@ -2227,7 +2150,7 @@ def test_draws_without_a_plan_roll_back_and_report_what_they_drew():
     assert lm.layer_major_stats()["rng_mismatches"] == mism + 1
     assert not _grads(model)
     assert torch.equal(torch.get_rng_state(), start)
-    # Micro-batch 0 started from the real state, so its consumption is exact: the plan's first entry.
+    # Micro-batch 0 started from the real state, so its consumption is exact.
     learned = lm.rng_consumption(*trace[0])
     assert learned == plan[0]
     losses, why = lm.run_layer_major(_layers(model), fns, model = model, rng_plan = plan[:-1])
@@ -2252,7 +2175,6 @@ def test_a_wrong_plan_rolls_back():
 
 
 def test_no_draws_need_no_plan():
-    """Without random draws the default (no plan) is exact, and the generators end where they started."""
     model = _model()
     batches, items = _batches()
     torch.manual_seed(2)
@@ -2294,7 +2216,6 @@ def test_cpu_normal_cache_is_uncountable():
 
 @_cuda
 def test_gpu_draws_follow_standard_order_with_a_plan():
-    """CUDA Philox offsets: dropout on the GPU with micro-batches of different lengths, bitwise with the plan."""
     dev = torch.device("cuda", 0)
     model = _model(device = dev)
     _set_dropout(model, 0.3)
@@ -2312,11 +2233,7 @@ def test_gpu_draws_follow_standard_order_with_a_plan():
     assert torch.equal(torch.cuda.get_rng_state(dev), base_cuda)
 
 
-# ---------------------------------------------------------------- torch.compile inside the layers
 def test_a_window_that_compiles_rolls_back_and_the_next_one_runs():
-    """Dynamo picks a graph from the first shapes / grad mode it sees, so the window's call order (every micro-batch's
-    no-grad forward before any recompute) can compile other graphs than standard accumulation: a window that compiles
-    rolls back with gradients and RNG put back; once the graphs exist the next window runs, bitwise."""
     torch._dynamo.reset()
     compiled = torch.compile(lambda x: torch.tanh(x) * 2, backend = "eager", dynamic = False)
 
@@ -2341,7 +2258,7 @@ def test_a_window_that_compiles_rolls_back_and_the_next_one_runs():
         losses = [fn(m) for m in range(3)]
         return losses, [p.grad.clone() for p in layers.parameters()]
 
-    # First calls inside a window: its forwards compile the graphs, so it rolls back.
+    # First calls inside a window compile the graphs, so it rolls back.
     rng = torch.get_rng_state()
     losses, why = _toy_run(layers, [functools.partial(fn, m) for m in range(3)])
     assert losses is None and why.startswith(lm.COMPILED_IN_WINDOW), why
@@ -2358,7 +2275,6 @@ def test_a_window_that_compiles_rolls_back_and_the_next_one_runs():
 
 
 class _Mixer(torch.nn.Module):
-    """A sequence mixer reading a per-call cache a model call sets on it (Unsloth's packed `_unsloth_varlen`)."""
     def __init__(self, w = 16):
         super().__init__()
         self.lin = torch.nn.Linear(w, w)
@@ -2394,7 +2310,7 @@ def _cached_stack(reentrant):
 
 
 def _cached_fn(layers, m, weight = None):
-    # The model call's prologue: every mixer gets this micro-batch's cache, left set for the recompute.
+    # As a model call does: each mixer's cache is set here and left set for the recompute.
     cache = (torch.full((1,), 1.0 + 0.5 * m), torch.full((16,), 0.1 * m))
     for layer in layers:
         layer.mix._cache = cache
@@ -2403,15 +2319,13 @@ def _cached_fn(layers, m, weight = None):
         x = layer(x)
     loss = x.square().sum()
     if weight is not None:
-        loss = loss + 1e-3 * weight.square().sum()   # a loss part writing a decoder weight gradient: abort
+        loss = loss + 1e-3 * weight.square().sum()
     loss.backward()
     return loss.detach()
 
 
 @pytest.mark.parametrize("reentrant", [True, False, "none"])
 def test_per_call_caches_on_layer_modules_bitwise(reentrant):
-    """Each micro-batch's layers and recompute read its own per-call cache; the window ends with the last
-    micro-batch's, as standard accumulation does."""
     layers = _cached_stack(reentrant)
     fns = [functools.partial(_cached_fn, layers, m) for m in range(3)]
     for p in layers.parameters():
@@ -2430,14 +2344,12 @@ def test_per_call_caches_on_layer_modules_bitwise(reentrant):
     assert all(torch.equal(a, p.grad) for a, p in zip(base_grads, layers.parameters()))
     for layer, cache in zip(layers, base_cache):
         assert all(torch.equal(a, b) for a, b in zip(layer.mix._cache, cache))
-    # The counter is shared (counts every micro-batch's calls), not swapped per micro-batch.
+    # The counter is shared, not swapped per micro-batch.
     assert all(layer.mix.hits >= hits for layer, hits in zip(layers, base_hits))
 
 
 @pytest.mark.parametrize("fail", ["abort", "error"])
 def test_a_rolled_back_window_puts_the_per_call_caches_back(fail):
-    """An aborted or raising window leaves each mixer's cache as the window found it: a stale micro-batch cache
-    would reach the standard retry (or the next call that reads it before setting it)."""
     layers = _cached_stack(False)
     start = (torch.ones(1), torch.zeros(16))
     for layer in layers:
@@ -2463,16 +2375,12 @@ def test_a_rolled_back_window_puts_the_per_call_caches_back(fail):
 
 
 class _VarlenMixer(_Mixer):
-    """Reads a per-position cache sized to its micro-batch (packed boundaries): another micro-batch's is the wrong
-    length."""
     def forward(self, x):
         return self.lin(x) + self._cache[:, :, None]
 
 
 @pytest.mark.parametrize("reentrant", [True, False, "none"])
 def test_per_call_caches_of_different_lengths_bitwise(reentrant):
-    """Two micro-batches of different lengths each read their own length-sized cache in the layer call and in its
-    recompute."""
     layers = _cached_stack(reentrant)
     for layer in layers:
         mix = _VarlenMixer()
@@ -2505,3 +2413,29 @@ def test_per_call_caches_of_different_lengths_bitwise(reentrant):
     assert all(torch.equal(a, b) for a, b in zip(base, losses))
     assert all(torch.equal(a, p.grad) for a, p in zip(base_grads, layers.parameters()))
     assert all(layer.mix._cache.shape[-1] == 8 for layer in layers)
+
+
+def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatch):
+    import types
+    seen = []
+
+    @contextlib.contextmanager
+    def marker(function = None):
+        seen.append(torch.is_grad_enabled())
+        yield
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.gradient_checkpointing",
+                        types.SimpleNamespace(_gradient_checkpoint_recompute_marker = marker))
+    model = _model(reentrant = False)
+    for layer in _layers(model):
+        layer.gradient_checkpointing = False
+    batches, items = _batches(3)
+    base_losses, base_grads = _standard(model, batches, items)
+    assert seen == []
+    lm.layer_major_stats(reset = True)
+    losses, grads = _layer_major(model, batches, items)
+    for a, b in zip(base_losses, losses):
+        assert torch.equal(a, b)
+    _assert_same(base_grads, grads)
+    assert seen == [True] * 12, seen
+    assert lm.layer_major_stats()["recomputes"] == 12
