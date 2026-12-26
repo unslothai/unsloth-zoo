@@ -93,7 +93,7 @@ from unsloth_zoo.temporary_patches.common import (
     UNSLOTH_ENABLE_LOGGING,
 )
 from .log import logger
-from .vllm_lora_add import add_by_chance
+from unsloth_zoo_downloads import vllm_lora_add
 from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
 global LORA_REQUEST_ID
@@ -2710,7 +2710,7 @@ _DENSE_LORA_EXPAND_ARGS = (
     "num_tokens_per_lora", "lora_token_start_loc", "lora_ids", "no_lora_flag_cpu", "num_active_loras",
     "offset_start", "add_inputs",
 )
-_DENSE_LORA_STATS = {"dense": 0, "triton": 0, "by_chance": 0}
+_DENSE_LORA_STATS = {"dense": 0, "triton": 0}
 _DENSE_LORA_CAPABILITY = {}
 
 
@@ -2783,14 +2783,6 @@ def _dense_lora_expand(inputs, lora_b_weights, output_tensor, token_lora_mapping
             out.copy_(torch.where(mask, torch.mm(x, weight.t()), out))
         offset += size
     pass
-pass
-
-
-def _vllm_lora_add_by_chance():
-    """vLLM's own LoRA (4-bit, FP8, AMD, WSL, no merged rollouts) keeps updates below half a step of a layer's output.
-    UNSLOTH_MERGE_ROUNDING=nearest, the switch of the merged rollouts and exports, gives vLLM's order back."""
-    from .saving_utils import _merge_rounding_mode
-    return _merge_rounding_mode() != "nearest"
 pass
 
 
@@ -2891,27 +2883,17 @@ def patch_vllm_dense_single_lora():
         offset_start: int = 0,
         add_inputs: bool = False,
     ) -> None:
-        def expand(output, offset, add):
-            if not batch_invariant and _dense_lora_enabled(inputs, lora_b_weights):
-                _DENSE_LORA_STATS["dense"] += 1
-                return _dense_lora_expand(
-                    inputs, lora_b_weights, output, token_lora_mapping, no_lora_flag_cpu, offset, add,
-                )
-            _DENSE_LORA_STATS["triton"] += 1
-            return original_expand(
-                inputs, lora_b_weights, output, token_lora_mapping, token_indices_sorted_by_lora_ids,
-                num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
-                offset_start = offset, add_inputs = add,
+        if not batch_invariant and _dense_lora_enabled(inputs, lora_b_weights):
+            _DENSE_LORA_STATS["dense"] += 1
+            return _dense_lora_expand(
+                inputs, lora_b_weights, output_tensor, token_lora_mapping, no_lora_flag_cpu, offset_start, add_inputs,
             )
-        if add_inputs and _vllm_lora_add_by_chance():
-            if no_lora_flag_cpu.item(): return
-            size = sum(w.shape[-2] for w in lora_b_weights)
-            if add_by_chance(
-                output_tensor[:, offset_start:offset_start + size], lambda term: expand(term, 0, False), token_lora_mapping,
-            ):
-                _DENSE_LORA_STATS["by_chance"] += 1
-                return
-        return expand(output_tensor, offset_start, add_inputs)
+        _DENSE_LORA_STATS["triton"] += 1
+        return original_expand(
+            inputs, lora_b_weights, output_tensor, token_lora_mapping, token_indices_sorted_by_lora_ids,
+            num_tokens_per_lora, lora_token_start_loc, lora_ids, no_lora_flag_cpu, num_active_loras,
+            offset_start = offset_start, add_inputs = add_inputs,
+        )
     pass
 
     def fake_shrink(*args, **kwargs): return None
@@ -3176,6 +3158,7 @@ def patch_vllm(debug = True):
         patch_vllm_reset_caches_on_sleep()
         patch_vllm_standby_keep_awake()
     patch_vllm_graph_capture()
+    vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
     global LORA_REQUEST_ID
@@ -10334,13 +10317,18 @@ pass
 
 
 def _vllm_lora_keeps_updates(model):
-    """The same for the layers that vLLM serves with its own LoRA: every one of them has to end in add_by_chance."""
+    """The same where vLLM adds the LoRA itself (4-bit, FP8, AMD, WSL): every layer has to end in the kernel of
+    vllm_lora_add."""
+    if not vllm_lora_add.wanted(): return False
+    if not vllm_lora_add.installed():
+        vllm_lora_add.say_not_installed()
+        return False
     try:
-        import vllm.lora.punica_wrapper.punica_gpu as punica_gpu
-        if not getattr(punica_gpu, "_unsloth_dense_lora", False): return False
         from vllm import envs
         # Two streams: vLLM adds the finished LoRA term itself, in 16 bit.
         if bool(getattr(envs, "VLLM_LORA_ENABLE_DUAL_STREAM", False)): return False
+        # torch's matmul in place of the kernel.
+        if os.environ.get("UNSLOTH_VLLM_DENSE_LORA", "auto").strip().lower() in ("1", "true", "on", "yes"): return False
         manager = _get_vllm_lora_manager(model)
         runner = _get_vllm_model_runner(model)
         if manager is None or runner.model_config.dtype is not torch.bfloat16: return False

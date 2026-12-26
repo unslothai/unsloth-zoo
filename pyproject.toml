@@ -65,6 +65,7 @@ dependencies = [
 
 [project.entry-points."vllm.general_plugins"]
 unsloth_biased_linear = "unsloth_zoo_downloads.biased_linear:register"
+unsloth_lora_add = "unsloth_zoo_downloads.vllm_lora_add:register"
 
 [tool.setuptools.dynamic]
 version = {attr = "unsloth_zoo.__init__.__version__"}

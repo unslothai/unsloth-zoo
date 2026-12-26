@@ -3,106 +3,169 @@
 
 """vLLM's own LoRA: an update under half a step of a layer's output still reaches it on average."""
 
+import importlib
+import importlib.util
+import inspect
 import os
+import sys
 import types
+from pathlib import Path
 
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 
 import pytest
 import torch
 
-from unsloth_zoo import vllm_lora_add as A
-
-VU = pytest.importorskip("unsloth_zoo.vllm_utils")
+ROOT = Path(__file__).resolve().parents[1]
 BF16 = torch.bfloat16
+OLD_ADD = "        tiled_out = tl.load(c_ptr, mask=c_mask)\n        tiled_c += tiled_out\n"
+KERNELS = """
+import triton_of_test as triton
+tl = None
+
+@triton.jit
+def do_expand_kernel(c_ptr, c_mask, ADD_INPUTS):
+    if ADD_INPUTS:
+{add}
+    tl.store(c_ptr, tiled_c, mask=c_mask)
+
+@triton.jit
+def _lora_expand_kernel(*args):
+    do_expand_kernel(*args)
+
+def _lora_expand(*args):
+    return _lora_expand_kernel["grid"](*args)
+"""
 
 
-def _case(M = 512, N = 384, size = 2e-3, device = "cpu"):
-    g = torch.Generator().manual_seed(0)
-    out = torch.randn(M, N, generator = g).to(BF16)
-    term = (torch.randn(M, N, generator = g) * size).to(BF16)
-    mapping = torch.zeros(M, dtype = torch.int64)
-    mapping[::7] = -1
-    return out.to(device), term.to(device), mapping.to(device)
-
-
-def _fill(term):
-    return lambda t: t.copy_(term)
-
-
-@pytest.mark.parametrize("size", [1e-4, 2e-3, 3e-1])
-def test_a_small_update_arrives_on_average(size):
-    out, term, mapping = _case(size = size)
-    new = out.clone()
-    assert A.add_by_chance(new, _fill(term), mapping)
-    served = mapping >= 0
-    assert torch.equal(new[~served], out[~served])
-    moved, want = (new.float() - out.float())[served].double(), term.float()[served].double()
-    # The noise of one rounding step per value, averaged over all of them.
-    noise = ((new.float() - out.float() - term.float())[served].double() * want).square().sum().sqrt()
-    assert ((moved * want).sum() - want.square().sum()).abs() < 5 * noise
-    exact = out.float() + term.float()
-    step = torch.maximum(out.float().abs(), exact.abs()) * 2.0 ** -7
-    assert ((new.float() - exact).abs()[served] <= step[served]).all()
-    plain = ((out + term).float() - out.float())[served].double()
-    if size == 1e-4: assert (plain * want).sum() < 0.1 * want.square().sum()  # vLLM's own order
-
-
-def test_values_that_need_no_rounding_stay():
-    out = torch.tensor([[1.0, -2.0, 0.0, float("inf")]], dtype = BF16)
-    term = torch.tensor([[0.0, 1.0, 0.5, 1.0]], dtype = BF16)
-    assert A.add_by_chance(out, _fill(term), torch.zeros(1, dtype = torch.int64))
-    assert out.tolist() == [[1.0, -1.0, 0.5, float("inf")]]
-
-
-def test_the_draw_does_not_depend_on_the_batch():
-    out, term, mapping = _case()
-    mapping[:] = 0
-    whole, part = out.clone(), out[100:110].clone()
-    A.add_by_chance(whole, _fill(term), mapping)
-    A.add_by_chance(part, _fill(term[100:110]), mapping[100:110])
-    assert torch.equal(whole[100:110], part)
-
-
-def test_other_dtypes_are_left_to_vllm():
-    out = torch.zeros(2, 4)
-    assert not A.add_by_chance(out, None, torch.zeros(2, dtype = torch.int64))
-    assert not A.add_by_chance(out.half(), None, torch.zeros(2, dtype = torch.int64))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available() or A.triton is None, reason = "needs a GPU")
-@pytest.mark.parametrize("M, N", [(1, 256), (5, 1000), (64, 4096), (2048, 2560)])
-def test_the_kernel_equals_the_reference(M, N):
-    out, term, mapping = _case(M, N, device = "cuda")
-    # A slice of a wider output, as the fused query, key and value layer has.
-    wide = torch.zeros(M, N + 24, dtype = BF16, device = "cuda")
-    wide[:, 8:8 + N] = out
-    assert A.add_by_chance(wide[:, 8:8 + N], _fill(term), mapping)
-    assert not A._FAILED
-    assert torch.equal(wide[:, 8:8 + N], A._add_reference(out, term, mapping >= 0))
-    assert not wide[:, :8].any() and not wide[:, 8 + N:].any()
-
-
-def test_switch(monkeypatch):
+@pytest.fixture
+def add(monkeypatch):
+    """The module, as vLLM's worker processes load it, with nothing installed."""
+    path = ROOT / "unsloth_zoo_downloads" / "vllm_lora_add.py"
+    spec = importlib.util.spec_from_file_location("_vllm_lora_add_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising = False)
-    assert VU._vllm_lora_add_by_chance()
+    monkeypatch.delenv(module._INHERITED, raising = False)
+    return module
+
+
+@pytest.fixture
+def op(tmp_path, monkeypatch, add):
+    """A module with vLLM's structure, kernels that only say who ran, and the text `with_text` for the addition."""
+    calls = []
+
+    class Jit:
+        def __init__(self, fn):
+            self.fn, self.source, self.fails = fn, inspect.getsource(fn), False
+
+        def __getitem__(self, grid):
+            def launch(*args):
+                if self.fails:
+                    raise RuntimeError("no kernel for this card")
+                inner = self.fn.__globals__["do_expand_kernel"].source
+                calls.append("by chance" if "0xFFFF0000" in inner else "vLLM")
+            return launch
+
+    monkeypatch.setitem(sys.modules, "triton_of_test", types.SimpleNamespace(jit = Jit))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(add, "_OP", "vllm_kernels_of_test")
+
+    def with_text(text = OLD_ADD):
+        (tmp_path / "vllm_kernels_of_test.py").write_text(KERNELS.format(add = text), encoding = "utf-8")
+        sys.modules.pop("vllm_kernels_of_test", None)
+        importlib.invalidate_caches()
+        return calls
+
+    yield with_text
+    sys.modules.pop("vllm_kernels_of_test", None)
+    sys.meta_path[:] = [f for f in sys.meta_path if type(f).__name__ != "_AfterImport"]
+
+
+def test_the_kernel_replaces_vllms_and_the_switch_gives_it_back(add, op, monkeypatch, capsys):
+    calls = op()
+    assert add.install() and add.installed() and add.install()
+    module = sys.modules["vllm_kernels_of_test"]
+    module._lora_expand()
     monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
-    assert not VU._vllm_lora_add_by_chance()
+    module._lora_expand()
+    assert calls == ["by chance", "vLLM"]
+    add.say_not_installed()
+    assert capsys.readouterr().out == ""
 
 
-@pytest.mark.parametrize("dtype, experts, fused, dual, keeps", [
-    (BF16, False, True, False, True),
-    (BF16, True, True, False, False),   # fused experts have a LoRA kernel of their own
-    (BF16, True, False, False, True),
-    (torch.float16, False, False, False, False),
-    (BF16, False, False, True, False),  # two streams: vLLM adds the finished term itself
+def test_an_unknown_vllm_runs_as_before_and_says_so_once(add, op, capsys):
+    calls = op("        tiled_c = tiled_c + tl.load(c_ptr, mask=c_mask)")
+    assert not add.install() and not add.installed()
+    sys.modules["vllm_kernels_of_test"]._lora_expand()
+    assert calls == ["vLLM"]
+    for _ in range(3): add.say_not_installed()
+    assert capsys.readouterr().out.count("Unsloth: vLLM adds the LoRA in 16 bit") == 1
+
+
+def test_a_failed_launch_goes_to_vllms_kernel(add, op, capsys):
+    calls = op()
+    add.install()
+    module = sys.modules["vllm_kernels_of_test"]
+    module._lora_expand_kernel.by_chance.fails = True
+    module._lora_expand()
+    module._lora_expand()
+    assert calls == ["vLLM"] * 2 and not add.installed()
+    assert capsys.readouterr().out.count("no kernel for this card") == 1
+
+
+@pytest.mark.parametrize("value, installs", [(None, False), ("0", False), ("1", True)])
+@pytest.mark.parametrize("imported", [False, True])
+def test_a_process_that_vllm_starts(add, op, monkeypatch, value, installs, imported):
+    calls = op()
+    if value is not None: monkeypatch.setenv(add._INHERITED, value)
+    if imported: importlib.import_module("vllm_kernels_of_test")
+    add.register()
+    importlib.import_module("vllm_kernels_of_test")._lora_expand()
+    assert calls == ["by chance" if installs else "vLLM"]
+
+
+def test_vllm_finds_the_plugin_and_children_inherit_it(add, op, monkeypatch):
+    text = (ROOT / "pyproject.toml").read_text(encoding = "utf-8")
+    group = text.partition('[project.entry-points."vllm.general_plugins"]')[2].partition("\n[")[0]
+    assert '"unsloth_zoo_downloads.vllm_lora_add:register"' in group
+    op()
+    monkeypatch.setenv(add._INHERITED, "0")
+    add.install()
+    assert os.environ[add._INHERITED] == "0"  # a user's choice stays
+    monkeypatch.delenv(add._INHERITED)
+    add.install()
+    assert os.environ[add._INHERITED] == "1"
+
+
+@pytest.mark.parametrize("mode", [None, "auto", "Nearest", "stochastic", "sr", "rtn", "round_to_nearest", "", "what"])
+def test_the_switch_is_the_one_of_the_merges(add, monkeypatch, mode):
+    SU = pytest.importorskip("unsloth_zoo.saving_utils")
+    if mode is not None: monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", mode)
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert add.wanted() is (SU._merge_rounding_mode() != "nearest")
+
+
+@pytest.mark.parametrize("dtype, experts, fused, dual, dense, installed, keeps", [
+    (BF16, False, True, False, None, True, True),
+    (BF16, True, True, False, None, True, False),   # fused experts have a LoRA kernel of their own
+    (BF16, True, False, False, None, True, True),
+    (torch.float16, False, False, False, None, True, False),
+    (BF16, False, False, True, None, True, False),  # two streams: vLLM adds the finished term itself
+    (BF16, False, False, False, "1", True, False),  # torch's matmul in place of the kernel
+    (BF16, False, False, False, None, False, False),
 ])
-def test_when_the_trainer_may_keep_the_whole_lora(monkeypatch, dtype, experts, fused, dual, keeps):
-    pytest.importorskip("vllm")
-    punica_gpu = pytest.importorskip("vllm.lora.punica_wrapper.punica_gpu")
-    from vllm import envs
-    monkeypatch.setattr(punica_gpu, "_unsloth_dense_lora", True, raising = False)
-    monkeypatch.setattr(envs, "VLLM_LORA_ENABLE_DUAL_STREAM", dual, raising = False)
+def test_when_the_trainer_may_keep_the_whole_lora(monkeypatch, dtype, experts, fused, dual, dense, installed, keeps):
+    VU = pytest.importorskip("unsloth_zoo.vllm_utils")
+    fake = types.ModuleType("vllm")
+    fake.envs = types.SimpleNamespace(VLLM_LORA_ENABLE_DUAL_STREAM = dual)
+    monkeypatch.setitem(sys.modules, "vllm", fake)
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising = False)
+    monkeypatch.delenv("UNSLOTH_VLLM_DENSE_LORA", raising = False)
+    if dense: monkeypatch.setenv("UNSLOTH_VLLM_DENSE_LORA", dense)
+    monkeypatch.setattr(VU.vllm_lora_add, "installed", lambda: installed)
     layer = type("FusedMoEWithLoRA" if fused else "RowParallelLinearWithLoRA", (), {})()
     monkeypatch.setattr(VU, "_get_vllm_lora_manager", lambda model: types.SimpleNamespace(modules = {"a": layer}))
     runner = types.SimpleNamespace(model_config = types.SimpleNamespace(dtype = dtype))
@@ -111,3 +174,90 @@ def test_when_the_trainer_may_keep_the_whole_lora(monkeypatch, dtype, experts, f
     name = "layers.0.mlp.experts.0.up_proj" if experts else "layers.0.self_attn.q_proj"
     model = types.SimpleNamespace(named_modules = lambda: [(name, lora)])
     assert VU._vllm_lora_keeps_updates(model) is keeps
+
+
+def test_the_installed_vllm_has_the_text_that_is_replaced(add):
+    pytest.importorskip("vllm.lora.ops.triton_ops.lora_expand_op")
+    assert add.install(), add._state["problem"]
+
+
+def _reference(out, term):
+    """The kernel's addition in torch."""
+    word = 0xFFFFFFFF
+    bits = lambda t: t.float().view(torch.int32).to(torch.int64) & word
+    columns = torch.arange(1, out.shape[1] + 1, device = out.device)[None]
+    x = bits(out) | (bits(term) >> 16)
+    x = ((x ^ (x >> 16)) * 2246822507 + columns * 2654435769) & word
+    x = ((x ^ (x >> 13)) * 3266489909) & word
+    x = x ^ (x >> 16)
+    total = ((bits(out.float() + term.float()) + (x & 0xFFFF)) & word) & 0xFFFF0000
+    total = torch.where(total >= 1 << 31, total - (1 << 32), total)
+    return total.to(torch.int32).view(torch.float32).to(out.dtype)
+
+
+@pytest.mark.parametrize("size", [1e-4, 2e-3, 3e-1])
+def test_a_small_update_arrives_on_average(size):
+    g = torch.Generator().manual_seed(0)
+    out = torch.randn(512, 384, generator = g).to(BF16)
+    term = (torch.randn(512, 384, generator = g) * size).to(BF16)
+    new = _reference(out, term)
+    moved, want = (new.float() - out.float()).double(), term.double()
+    # The noise of one rounding step per value, averaged over all of them.
+    noise = ((new.float() - out.float() - term.float()).double() * want).square().sum().sqrt()
+    assert ((moved * want).sum() - want.square().sum()).abs() < 5 * noise
+    exact = out.float() + term.float()
+    assert ((new.float() - exact).abs() <= torch.maximum(out.float().abs(), exact.abs()) * 2.0 ** -7).all()
+    if size == 1e-4:  # vLLM's own order
+        assert (((out + term).float() - out.float()).double() * want).sum() < 0.1 * want.square().sum()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+@pytest.mark.parametrize("widths", [[2560], [1024, 256, 256], [1000, 1000, 1000]])
+@pytest.mark.parametrize("rows", [1, 5, 64, 700, 4096])
+@pytest.mark.parametrize("adapters", [1, 3])
+def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapters):
+    op = pytest.importorskip("vllm.lora.ops.triton_ops.lora_expand_op")
+    original = op._lora_expand_kernel
+    monkeypatch.setattr(op, "_lora_expand_kernel", getattr(original, "original", original))
+    assert add.install(), add._state["problem"]
+    g = torch.Generator("cuda").manual_seed(rows)
+    rand = lambda *shape: torch.randn(*shape, device = "cuda", generator = g)
+    slots, rank, total = 4, 16, sum(widths)
+    B = [(rand(slots, n, rank) * 1e-3).to(BF16) for n in widths]
+    x = rand(len(widths), rows, rank) * 0.1
+    # One row in seven has no LoRA; the others are dealt to the adapters.
+    mapping = torch.arange(rows, device = "cuda") % adapters
+    mapping[3::7] = -1
+    ids = torch.unique(mapping)
+    pad = lambda t, fill: torch.cat([t, t.new_full((slots + 1 - len(t),), fill)])
+    counts = torch.stack([(mapping == i).sum() for i in ids])
+    meta = dict(
+        token_lora_mapping = mapping,
+        token_indices_sorted_by_lora_ids = torch.sort(mapping, stable = True).indices,
+        num_tokens_per_lora = pad(counts, 0),
+        lora_token_start_loc = torch.cat([counts.new_zeros(1), torch.cumsum(pad(counts, 0), 0)]),
+        lora_ids = pad(ids, -1),
+        no_lora_flag_cpu = torch.tensor([False]),
+    )
+    parameter = inspect.signature(op._lora_expand).parameters.get("num_active_loras")
+    if parameter is not None:
+        meta["num_active_loras"] = slots + 1 if parameter.annotation is int else torch.tensor([len(ids)])
+    out = rand(rows, total + 24).to(BF16)
+
+    def run(target, mode, add_inputs = True):
+        monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", mode)
+        op._lora_expand(x, B, target, offset_start = 8, add_inputs = add_inputs, **meta)
+        return target
+
+    term = run(torch.zeros_like(out), "nearest", add_inputs = False)
+    got, plain, want = run(out.clone(), "auto"), run(out.clone(), "nearest"), out.clone()
+    assert add._state["launches"] == 1 and add.installed()
+    served, start = mapping >= 0, 8
+    for n in widths:
+        part = slice(start, start + n)
+        want[:, part] = torch.where(served[:, None], _reference(out[:, part], term[:, part]), out[:, part])
+        start += n
+    assert torch.equal(got, want)
+    plain_want = out.clone()
+    plain_want[served] += term[served]
+    assert torch.equal(plain, plain_want)
