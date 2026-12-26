@@ -151,9 +151,13 @@ def _decode(
         if PAIR_Q4_K:
             # Four groups of 32 bytes, each with low nibbles before high ones.
             off = tl.arange(0, 4)[:, None] * 32 + tl.arange(0, 32)[None, :]
-            packed = _u8(b + 16 + off[None, None, :, :], m)
+            packed = _u8(b + (48 if TYPE == _Q5_K else 16) + off[None, None, :, :], m)
             both = tl.permute(tl.join(packed & 15, packed >> 4), (0, 1, 2, 4, 3))
             q = tl.reshape(both, (b.shape[0], b.shape[1], 8, 32))
+            if TYPE == _Q5_K:
+                # Bit s of these 32 bytes is the high bit of group s.
+                high = _u8(b + 16 + tl.arange(0, 32)[None, None, None, :], m)
+                q = q | (((high >> s) & 1) << 4)
         elif TYPE == _Q4_K:
             q = (_u8(b + 16 + (jh // 64) * 32 + j % 32, m) >> (4 * ((jh % 64) // 32))) & 0xF
         else:

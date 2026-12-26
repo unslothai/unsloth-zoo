@@ -17,6 +17,8 @@ FORWARD, BACKWARD = True, False
     ((8, 6), T.Q4_K, BACKWARD, 32, (True, 0)),
     ((8, 6), T.Q4_K, FORWARD, 64, (False, 0)),
     ((7, 5), T.Q4_K, FORWARD, 16, (False, 0)),
+    ((8, 9), T.Q5_K, FORWARD, 32, (True, 0)),
+    ((12, 0), T.Q5_K, BACKWARD, 64, (False, 0)),
     ((8, 6), T.IQ2_XXS, FORWARD, 32, (False, 1)),
     ((8, 0), T.IQ2_XXS, BACKWARD, 32, (False, 0)),
     ((8, 6), T.IQ3_XXS, FORWARD, 16, (False, 1)),
@@ -41,11 +43,13 @@ FORWARD, BACKWARD = True, False
 def test_only_where_it_measured_faster(monkeypatch, arch, ggml_type, trans_b, tile, want):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: arch)
     monkeypatch.setattr(ops, "_PAIR_Q4_K", True)
+    monkeypatch.setattr(ops, "_PAIR_Q5_K", True)
     monkeypatch.setattr(ops, "_IQ_GROUPS", True)
     device = torch.device("cuda", 0)
     assert ops._unpack_variant(ggml_type, True, trans_b, tile, device) == want
     assert ops._unpack_variant(ggml_type, False, trans_b, tile, device) == (False, 0)
     monkeypatch.setattr(ops, "_PAIR_Q4_K", False)
+    monkeypatch.setattr(ops, "_PAIR_Q5_K", False)
     monkeypatch.setattr(ops, "_IQ_GROUPS", False)
     assert ops._unpack_variant(ggml_type, True, trans_b, tile, device) == (False, 0)
 
@@ -55,9 +59,9 @@ def test_only_where_it_measured_faster(monkeypatch, arch, ggml_type, trans_b, ti
 @pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD], ids = ["fwd", "dx"])
 @pytest.mark.parametrize("per_expert", [3, 16, 32, 100])
 @pytest.mark.parametrize("ggml_type,pair,groups", [
-    (T.Q4_K, True, 0), (T.IQ1_S, False, 1), (T.IQ1_M, False, 1), (T.IQ2_XXS, False, 1), (T.IQ2_XS, False, 1), (T.IQ2_S, False, 1),
+    (T.Q4_K, True, 0), (T.Q5_K, True, 0), (T.IQ1_S, False, 1), (T.IQ1_M, False, 1), (T.IQ2_XXS, False, 1), (T.IQ2_XS, False, 1), (T.IQ2_S, False, 1),
     (T.IQ3_XXS, False, 1), (T.IQ3_XXS, False, 2), (T.IQ3_S, False, 1),
-], ids = ["q4_k", "iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_xxs_words", "iq3_s"])
+], ids = ["q4_k", "q5_k", "iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_xxs_words", "iq3_s"])
 def test_same_bits_as_the_general_decoder(monkeypatch, ggml_type, pair, groups, per_expert, trans_b, dtype):
     if not (ops._PAIR_Q4_K and ops._IQ_GROUPS and ops._tensor_core_dot(0)):
         pytest.skip(reason = "needs Triton 3.8 and tensor cores")
