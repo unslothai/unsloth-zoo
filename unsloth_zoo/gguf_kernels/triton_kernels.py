@@ -449,7 +449,7 @@ def gemv_kernel(
 
 @triton.jit(do_not_specialize = ["M"])
 def gemv_grouped_kernel(
-    X, P, OUT, COUNTS, SCHED, tab, M, N, K, E, row_bytes, stride_xm, stride_om,
+    X, P, OUT, COUNTS, SCHED, ADD, tab, M, N, K, E, row_bytes, stride_xm, stride_om, stride_am,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
     QK: tl.constexpr,  # values per ggml block
     BS: tl.constexpr,  # bytes per ggml block
@@ -458,6 +458,7 @@ def gemv_grouped_kernel(
     BLOCK_N: tl.constexpr,  # output columns per program
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+    HAS_ADD: tl.constexpr,  # ADD (OUT's shape) joins the product before it is rounded
 ):
     """out[m, n] = sum_k x[m, k] * W[e(m)][n, k]; rows of x sorted by expert, COUNTS[e] rows each."""
     m = tl.program_id(0)
@@ -483,6 +484,8 @@ def gemv_grouped_kernel(
         acc += w * x
     # 2-D view: see gemv_kernel
     out = tl.sum(tl.reshape(acc, (BLOCK_N, NB * QK)), axis = 1)
+    if HAS_ADD:
+        out += tl.load(ADD + m.to(tl.int64) * stride_am + rows, mask = rmask, other = 0.0).to(tl.float32)
     tl.store(OUT + m.to(tl.int64) * stride_om + rows, out.to(OUT.dtype.element_ty), mask = rmask)
 
 
@@ -532,7 +535,7 @@ def mm_kernel(
     TRANS_B: tl.constexpr,  # out = x @ W[e]^T (forward) instead of x @ W[e] (backward)
     GROUPED: tl.constexpr,  # rows of x sorted by expert, COUNTS[e] rows each
     E_POW2: tl.constexpr,  # E rounded up to a power of two, for the per-expert aranges
-    HAS_BIAS: tl.constexpr,  # add BIAS to the output: 1 per column (N,), 2 per value (M, N), contiguous
+    HAS_BIAS: tl.constexpr,  # add BIAS to the output: 1 per column (N,), 2 per value (M, N), contiguous, 3 as 2 but the sum starts from it
     HOST_SCHED: tl.constexpr,  # tile / row prefix sums come precomputed in SCHED (Triton < 3.3)
     BLOCK_M: tl.constexpr,  # rows of x per program
     BLOCK_N: tl.constexpr,  # output columns per program
@@ -573,6 +576,8 @@ def mm_kernel(
     x_rows = X + offs_m.to(tl.int64)[:, None] * stride_xm
     Pe = P + row0 * row_bytes
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype = tl.float32)
+    if HAS_BIAS == 3:
+        acc = tl.load(BIAS + offs_m.to(tl.int64)[:, None] * N + offs_n[None, :], mask = mask_m[:, None] & mask_n[None, :], other = 0.0).to(tl.float32)
     if TRANS_B:
         NBK: tl.constexpr = BLOCK_K // QK
         nblk = K // QK

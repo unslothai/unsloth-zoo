@@ -131,6 +131,7 @@ def _base(model):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_packed_lora_step_bitwise_vs_dense(monkeypatch, grouped_mm_device, fmt):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before the LoRA is added
     packed_model, dense_model = _pair(fmt, grouped_mm_device)
     lora_p = {n: p.shape for n, p in packed_model.named_parameters() if "lora_" in n}
     lora_d = {n: p.shape for n, p in dense_model.named_parameters() if "lora_" in n}
