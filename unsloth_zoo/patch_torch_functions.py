@@ -1,19 +1,6 @@
 
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "patch_torch_functions",
@@ -49,10 +36,6 @@ def _layer_norm_eager(
     bias: Optional[Tensor] = None,
     eps: float = 1e-5,
 ) -> Tensor:
-    r"""Apply Layer Normalization for last certain number of dimensions.
-
-    See :class:`~torch.nn.LayerNorm` for details.
-    """
     if has_torch_function_variadic(input, weight, bias):
         return handle_torch_function(
             layer_norm,
@@ -134,10 +117,6 @@ def cross_entropy(
     reduction: str = "mean",
     label_smoothing: float = 0.0,
 ) -> Tensor:
-    r"""Compute the cross entropy loss between input logits and target.
-
-    See :class:`~torch.nn.CrossEntropyLoss` for details.
-    """
     if has_torch_function_variadic(input, target, weight):
         return handle_torch_function(
             cross_entropy,

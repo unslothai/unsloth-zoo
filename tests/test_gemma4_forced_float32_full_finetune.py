@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Norms: projection dtype w/o autocast (hard fp16 cast broke lm_head); UNSLOTH_FORCE_FLOAT32."""
+"""Norms use the projection dtype without autocast, since a hard fp16 cast broke lm_head."""
 
 import json
 import os
@@ -150,7 +137,7 @@ def test_decoder_boundary_patch_is_undone_by_a_flag_off_load(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MODEL_NAME", raising = False)
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
     p.patch_Gemma4TextDecoderLayerBoundary()
-    p.patch_Gemma4TextDecoderLayerBoundary()  # idempotent: one wrapper
+    p.patch_Gemma4TextDecoderLayerBoundary()
     forward = g.Gemma4TextDecoderLayer.forward
     assert forward._unsloth_gemma4_stock is original
     # transformers >= 5.23 keeps its checkpoint wrapper outermost, around the one scope.
@@ -196,7 +183,7 @@ print(json.dumps({"ok": True}))
 
 
 def test_gemma4_vision_layers_recompute_with_the_same_norm_kernel(tmp_path):
-    # Guards the scoped design: without a vision scope, norms run fp16 then float32 on recomputation (CheckpointError).
+    # Without a vision scope, norms run fp16 then float32 on recomputation (CheckpointError).
     import pytest
 
     try:
@@ -233,7 +220,7 @@ print(json.dumps({"after": str(getattr(p._GEMMA4_BOUNDARY, "dtype", None))}))
 
 
 def test_gemma4_boundary_does_not_leak_past_its_scope(tmp_path):
-    # Failing before: a stale float32 boundary fed float32 to fp16 projector (dtype mismatch).
+    # A stale float32 boundary must not feed float32 to the fp16 projector.
     import pytest
 
     try:

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Name a half-installed torchvision (io/__init__.py still imports io/video.py, gone after a partial
-overwrite; 0.25 ships it, 0.26 removed it) instead of re-raising; not a version boundary."""
 from __future__ import annotations
 
 import importlib
@@ -26,7 +24,7 @@ CASES = [
     ("pillow",        "ImportError",  "cannot import name '_Ink' from 'PIL'"),
     ("numpy_uv",      "ImportError",  "cannot import name '_center' from 'numpy._core.umath'"),
     ("numpy_stale",   "RuntimeError", "numpy.core._multiarray_umath failed to import"),
-    # Same substring, module present: a missing SYMBOL, which reinstalling does not fix.
+    # A missing SYMBOL, which reinstalling does not fix.
     ("video_symbol",  "ImportError",
      "cannot import name 'read_video' from 'torchvision.io.video'"),
 ]
@@ -72,10 +70,8 @@ PIP = "pip install --upgrade --force-reinstall --no-cache-dir torchvision"
 
 @pytest.fixture(scope = "module")
 def raised():
-    """What each planted failure actually produces, from one warm subprocess."""
     pytest.importorskip("transformers")
-    # Not importorskip on the module under test: it would also skip on ImportErrors raised during init, hiding real
-    # regressions; skip only on the two absent-prerequisite guards in unsloth_zoo/__init__.py, re-raise the rest.
+    # Not importorskip: it would also skip real ImportErrors raised during init.
     try:
         importlib.import_module("unsloth_zoo.temporary_patches.utils")
     except BaseException as exc:
@@ -84,7 +80,6 @@ def raised():
             pytest.skip("prerequisite absent here -- " + text)
         raise
     root = Path(__file__).resolve().parents[1]
-    # The child inherits the parent's environment so it imports under the same accelerator settings; only this checkout's path is added to PYTHONPATH.
     env = dict(os.environ)
     env.setdefault("UNSLOTH_ALLOW_CPU", "1")
     env["PYTHONPATH"] = os.pathsep.join(
@@ -94,7 +89,7 @@ def raised():
         capture_output = True, text = True, timeout = 900, cwd = str(root), env = env,
     )
     if "<<<WARMFAIL>>>" in proc.stdout:
-        # Fail, not skip: a skip would read as green CI and leave both handlers unexercised.
+        # Fail, not skip: a skip would read as green CI with both handlers unexercised.
         pytest.fail("the child could not import what this process already did: "
                     + proc.stdout.split("<<<WARMFAIL>>>", 1)[1][:400])
     if "<<<RESULTS>>>" not in proc.stdout:
@@ -114,12 +109,10 @@ def test_a_missing_io_video_is_named_as_an_incomplete_install(raised, case, miss
     assert got["type"] == "RuntimeError", got
     assert "install is incomplete" in got["message"]
     assert PIP in got["message"]
-    # The original text is kept, so the report still shows what was missing.
     assert missing in got["message"]
 
 
 def test_a_mismatched_torchvision_is_caught_on_the_runtimeerror_arm(raised):
-    """torchvision::nms via register_fake raises RuntimeError, not ImportError, so the ImportError arm could never fire for it."""
     got = raised["nms_runtime"]
     assert got["type"] == "RuntimeError", got
     assert "reinstall torchvision" in got["message"]
@@ -144,7 +137,6 @@ def test_an_unrelated_import_error_still_falls_through(raised):
 
 
 def test_a_missing_symbol_is_not_called_an_incomplete_install(raised):
-    """A missing symbol (module present) shares the substring; reinstalling would not fix it."""
     got = raised["video_symbol"]
     assert "install is incomplete" not in (got["message"] or "")
     assert got["type"] == "Exception", got
@@ -152,7 +144,6 @@ def test_a_missing_symbol_is_not_called_an_incomplete_install(raised):
 
 
 def test_the_untouched_arms_still_answer(raised):
-    """The diagnoses that were already here must be unchanged."""
     assert "Unpack has been moved" in raised["unpack_moved"]["message"]
     assert "Pillow (PIL) version is incompatible" in raised["pillow"]["message"]
     assert "they broke numpy" in raised["numpy_uv"]["message"]

@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import sys
 import types
@@ -57,12 +44,56 @@ def test_rtx_4090_routes_by_name(monkeypatch):
         assert _route_on(monkeypatch, (8, 9), name = other) is None, other
 
 
+@pytest.mark.parametrize("name,capability", [("Tesla T4", (7, 5)), ("NVIDIA GeForce RTX 5060 Ti", (12, 0))])
+def test_t4_and_rtx_50_take_the_base_in_one_launch(monkeypatch, name, capability):
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    route = _route_on(monkeypatch, capability, name = name)
+    assert [route(3072, 3072, m) for m in (1, 2, 32, 33)] == [vllm_nf4._ONE_LAUNCH] * 3 + [None]
+    assert _route_on(monkeypatch, capability, name = name, env = "0") is None
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)  # an older unsloth beside this zoo
+    assert route(3072, 3072, 1) is None
+
+
+def test_other_cards_of_these_chips_keep_the_package(monkeypatch):
+    for name in ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA L4", "NVIDIA GeForce RTX 3090"):
+        assert _route_on(monkeypatch, (12, 0), name = name) is None, name
+
+
+@pytest.mark.parametrize("answer", ["written", "refused", "error"])
+def test_one_launch_or_the_package(monkeypatch, answer):
+    states = {0: types.SimpleNamespace(shape = (4, 64)), 1: types.SimpleNamespace(shape = (2, 64))}
+
+    def ours(x, W, qs, out):
+        if answer == "error":
+            raise RuntimeError("no launch")
+        return None if answer == "refused" else out.fill_(7)
+
+    package = types.SimpleNamespace(matmul_4bit = lambda x, w, state: torch.full((x.shape[0], state.shape[0]), 5, dtype = x.dtype))
+    monkeypatch.setitem(sys.modules, "bitsandbytes", package)
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", ours)
+    monkeypatch.setattr(vllm_nf4, "_KERNELS", (None, None, None, None))
+    monkeypatch.setattr(vllm_nf4, "_route", lambda device: vllm_nf4._one_launch_route)
+    monkeypatch.setattr(vllm_nf4, "_shard_ok", lambda *a: True)
+    weight = torch.zeros(192, 1, dtype = torch.uint8)
+    weight.bnb_quant_state = states
+
+    class Card(torch.Tensor):
+        is_cuda = True
+
+    x, out = torch.randn(3, 64, dtype = torch.float16).as_subclass(Card), torch.empty(3, 6, dtype = torch.float16)
+    monkeypatch.setattr(vllm_nf4, "_DEVICE_ROUTES", {})
+    vllm_nf4._apply_nf4(x, weight, torch.tensor([0, 128, 192]), out)
+    assert torch.equal(out, torch.full_like(out, 7 if answer == "written" else 5))
+
+
 def test_rtx_4090_routes_measured_shapes_only():
     r = vllm_nf4._rtx_4090_route
     G, W, D = vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT
     assert [r(4096, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, D]
     assert [r(1024, 4096, m) for m in (1, 2, 4, 8, 16)] == [G, G, G, G, D]
     assert [r(14336, 4096, m) for m in (1, 2, 4, 8, 16)] == [None, G, G, W, None]
+    narrow = [(2048, 2048), (256, 2048), (512, 3584), (2304, 2304), (1024, 2304), (1536, 1536), (256, 1536)]
+    assert [r(*shape, 16) for shape in narrow] == [W] * 7
     assert r(3072, 8192, 2) is None and r(6144, 16384, 2) is None
     assert r(3072, 3072, 2) is None and r(3072, 3072, 4) is None
     assert [r(4096, 4096, m) for m in (3, 5, 6, 7, 9, 32, 64)] == [None] * 7
@@ -75,7 +106,7 @@ def test_rtx_4090_kernels_fit_their_row_counts():
         for rows, kind in zip(vllm_nf4._ROWS, kernels):
             allowed = {vllm_nf4._GEMV} if rows <= 4 else {vllm_nf4._GEMV, vllm_nf4._GEMV_WIDE, vllm_nf4._DEQUANT}
             assert kind == 0 or kind in allowed, (shape, rows)
-            assert not (rows == 16 and kind != 0 and kind != vllm_nf4._DEQUANT), shape
+            assert not (rows == 16 and kind == vllm_nf4._GEMV), shape
 
 
 def test_kill_switch_and_force(monkeypatch):

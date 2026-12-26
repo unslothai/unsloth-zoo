@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Capability decisions follow the operand's GPU on mixed hosts (CPU only, devices mocked): the Triton MoE caller passes
-the operands' device to the config picker, and SDPA mem-efficient eligibility is checked on the query's card."""
-
 import contextlib
 import sys
 import types
@@ -122,7 +119,7 @@ def test_efficient_check_on_the_current_card_does_not_switch(two_cards):
 
 
 def test_rejected_repeated_kv_is_freed_before_the_fallback(monkeypatch):
-    # The repeat is rejected too (fp32 on ROCm CK): its k/v copies must not stay alive during the fallback call.
+    # The rejected repeat's k/v copies must not stay alive during the fallback call.
     import weakref
     repeated = []
 

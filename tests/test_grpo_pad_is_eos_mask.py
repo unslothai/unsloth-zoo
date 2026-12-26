@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO text path with pad == eos: the loss mask keeps the first EOS of each completion, as TRL's completion_mask does."""
 import inspect
 import types
 
@@ -66,7 +52,6 @@ def _trl_completion_mask(completion_ids, eos):
 
 
 def _batch(pad):
-    """Left-padded prompts, right-padded completions of mixed lengths; row 2 is truncated (no EOS)."""
     P = pad
     prompts = [[P, 1, 2], [3, 4, 5], [P, P, 6], [7, 1, 2]]
     completions = [[3, 4, EOS, P, P], [5, EOS, P, P, P], [1, 2, 3, 4, 5], [EOS, P, P, P, P]]
@@ -114,7 +99,7 @@ def _per_row_kept(mask):
 
 
 def _frozen_id_rule(input_ids, keep, pad):
-    """The mask before this change: shift past the left pad, then drop every pad id."""
+    """Frozen reference mask: shift past the left pad, then drop every pad id."""
     left_pad = (input_ids[:, :-keep] == pad).sum(dim = 1)
     max_left_pad = int(left_pad.max())
     packed = _rl.left_pack_padding(input_ids, pad)[:, -(keep + max_left_pad):]
@@ -125,7 +110,6 @@ def _frozen_id_rule(input_ids, keep, pad):
 def test_pad_is_eos_keeps_the_first_eos_of_each_completion(monkeypatch):
     ids = _batch(EOS)
     mask, trl = _loss_mask(monkeypatch, ids, EOS)
-    # Kept tokens per row equal TRL's (EOS included); the truncated row gains nothing.
     assert _per_row_kept(mask) == _per_row_kept(trl) == [3, 2, 5, 1]
 
 
@@ -174,7 +158,7 @@ def test_trl_eos_token_ids_count_as_eos(monkeypatch):
 
 
 def test_other_eos_terminator_with_pad_id_padding_gets_no_extra_slot(monkeypatch):
-    # Pad 9 is in eos_token_ids [8, 9]; only rows whose first EOS is the pad id need a slot.
+    # Only rows whose first EOS is the pad id need a slot.
     trainer = types.SimpleNamespace(
         processing_class = types.SimpleNamespace(pad_token_id = EOS, eos_token_id = EOS), eos_token_ids = [8, EOS],
     )
@@ -184,13 +168,11 @@ def test_other_eos_terminator_with_pad_id_padding_gets_no_extra_slot(monkeypatch
     prompts = torch.tensor([[EOS, 1, 2], [3, 4, 5], [EOS, EOS, 6], [7, 1, 2]])
     input_ids = torch.cat([prompts, completions], dim = 1)
     mask, completion_mask = _loss_mask(monkeypatch, input_ids, EOS, eos_ids = [8, EOS], eos_token_ids = [8, EOS])
-    # [1, 8, 9, 9] -> [1, 1, 0, 0], as TRL's completion_mask; [1, 9, 9, 9] keeps its EOS.
     assert completion_mask.int().tolist()[0] == [1, 1, 0, 0]
     assert _per_row_kept(mask) == completion_mask.sum(dim = 1).tolist() == [2, 2, 1, 4]
 
 
 def test_right_padding_after_a_completion_without_eos_stays_out(monkeypatch):
-    # Stop-string rows are right padded with the pad id; the loss excludes it like TRL's mask.
     ids = _batch(EOS)
     ids[1, PROMPT_LEN:] = torch.tensor([5, 6, EOS, EOS, EOS])
     completion_mask = _trl_completion_mask(ids[:, PROMPT_LEN:], EOS)
@@ -205,7 +187,7 @@ def test_right_padding_after_a_completion_without_eos_stays_out(monkeypatch):
 
 
 def test_ref_logps_without_eos_coverage_keep_the_old_mask(monkeypatch):
-    # Unsloth's packed old / ref path skips pad-id tokens, so without its promise the EOS slot stays out.
+    # Unsloth's packed old / ref path skips pad ids, so without its promise the EOS slot stays out.
     ids = _batch(EOS)
     keep = ids.shape[1] - PROMPT_LEN
     width = keep + int(_rl.calculate_pad_tokens_in_prompt(ids, keep, EOS).max())
@@ -217,7 +199,7 @@ def test_ref_logps_without_eos_coverage_keep_the_old_mask(monkeypatch):
 
 
 class _PositionLocal(torch.nn.Module):
-    """Position-local logits, so the packed forward and the per-row forward agree exactly."""
+    """Position-local logits make the packed and per-row forwards agree exactly."""
     def __init__(self):
         super().__init__()
         torch.manual_seed(0)
@@ -229,7 +211,6 @@ class _PositionLocal(torch.nn.Module):
 
 
 def test_packed_forward_scores_the_kept_eos(monkeypatch):
-    """The sequence-packing block (default on) must pack and score the EOS that shares the pad id."""
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "1")
     import contextlib
     import textwrap
@@ -254,7 +235,7 @@ def test_packed_forward_scores_the_kept_eos(monkeypatch):
         "chunked_hidden_states_selective_log_softmax": _rl.chunked_hidden_states_selective_log_softmax,
         "chunked_selective_log_softmax": _rl.chunked_selective_log_softmax,
         "_refresh_lm_head": lambda: None, "_fp32_bind": lambda entropy = False: None, "lm_head_bias": None,
-        "_fused_route": False, "_fused_pack": None, "_pg_layout": None, "_sc_ids": None,
+        "_fused_route": False, "_fused_pack": None, "_pg_layout": None, "_sc_ids": None, "_sampling_support": None,
         "create_completion_attention_mask": _rl.create_completion_attention_mask,
         "device_synchronize": lambda *a, **k: None, "UNSLOTH_ENABLE_LOGGING": False,
         "trainer": trainer, "unwrapped_model": model, "lm_head": lm_head,
@@ -272,7 +253,6 @@ def test_packed_forward_scores_the_kept_eos(monkeypatch):
     got = ns["_pack_result"][:, -width:]
     with torch.no_grad():
         logps = torch.log_softmax(model(input_ids = packed).logits.float(), dim = -1)
-    # The kept EOS column holds the EOS log-prob given the row's real tokens.
     for row in range(ids.shape[0]):
         cols = completion_mask[row].nonzero().squeeze(1)
         if not bool(eos_rows[row]):
@@ -293,6 +273,5 @@ def test_stored_old_logps_keep_the_eos_on_later_iterations(monkeypatch):
     second, _ = _loss_mask(monkeypatch, input_ids, EOS, old_logps = stored)
     assert torch.equal(second, first)
     assert _per_row_kept(second) == _per_row_kept(completion_mask)
-    # External or unmarked old logps keep the previous mask.
     unmarked, _ = _loss_mask(monkeypatch, input_ids, EOS, old_logps = stored.clone())
     assert torch.equal(unmarked, _frozen_id_rule(input_ids, input_ids.shape[1] - PROMPT_LEN, EOS))

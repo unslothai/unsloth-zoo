@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""B12: the hf_xet 429 log scan reuses its answer for unchanged files and rescans changed / new ones.
-Function loaded by AST from unsloth_zoo/__init__.py ; CPU only."""
 import __future__, ast, builtins, os, pathlib, time
 import pytest
 
@@ -14,7 +12,7 @@ def _fn():
     tree = ast.parse(_INIT.read_text(encoding = "utf-8"))
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "has_429_exact_full_read")
     ns = {"Path": pathlib.Path, "os": os}
-    # __init__.py has `from __future__ import annotations`; keep it so `str | Path` works on Python 3.9.
+    # Matches __init__.py's future annotations, so `str | Path` works on Python 3.9.
     code = compile(ast.Module(body = [node], type_ignores = []), str(_INIT), "exec", flags = __future__.annotations.compiler_flag)
     exec(code, ns)
     return ns["has_429_exact_full_read"]
@@ -22,7 +20,6 @@ def _fn():
 
 @pytest.fixture
 def opened(monkeypatch):
-    """Counts opens of *.log files (the expensive read)."""
     count = {"n": 0}
     real = builtins.open
 

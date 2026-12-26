@@ -1,31 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The stash probe of an outer expert ParamWrapper must measure the experts forward, not a decode route.
-
-gpt-oss with LoRA on gate_up_proj and down_proj nests two ParamWrappers. The outer one's first training call
-measures whether the experts forward reads its stash with a no_grad call of the inner wrapper. On sm80+ CUDA in
-bf16 the inner wrapper took the routed decode kernel there (it only skips routing once marked inner, which
-happened only when the outer routed first), so the experts forward never ran, the verdict said "stash unread",
-and the outer adapter went to PEFT's parametrization. Its first-step grads were then None: the inner wrapper's
-probe ran inside PEFT's parametrize.cached() and cached the folded weight without autograd history.
-
-The routed kernel is CUDA / Triton only, so it is replaced by a stand-in with the same contract (no stash reads,
-every adapter of the chain applied) and the eligibility check answers as on an L4.
-"""
+"""Probing the outer gpt-oss ParamWrapper must run the experts forward, not a decode route."""
 
 from __future__ import annotations
 
@@ -98,12 +74,11 @@ def routed_like_l4(monkeypatch):
 
     if not G._is_transformers_v5():
         pytest.skip("the split-LoRA gpt-oss experts forward is transformers 5.x only")
-    # patch_gpt_oss_moe_for_lora (the stash-reading experts forward) installs only for a 16-bit gpt-oss load.
+    # The stash-reading gpt-oss experts forward installs only for a 16-bit gpt-oss load.
     monkeypatch.setenv("UNSLOTH_MODEL_NAME", "gpt_oss")
     calls = []
 
     def fake_routed(wrapper, x, router_indices, routing_weights):
-        # The Triton kernel reads the adapters off the wrapper chain and never runs the experts forward.
         calls.append(wrapper)
         original = next(m._original_param_wrapper_forward for m in _copies()
                         if getattr(m, "_original_param_wrapper_forward", None) is not None)
@@ -131,7 +106,6 @@ def test_outer_expert_adapter_gets_grads_when_the_inner_wrapper_could_route(rout
     ids = torch.randint(0, 128, (2, 12), generator = torch.Generator().manual_seed(0))
 
     reference = _lora(_tiny_gpt_oss())
-    # Reference: the same adapters with routing off (what T4 / CPU run).
     gr = sys.modules["unsloth_zoo.temporary_patches.gpt_oss_routed"]
     eligible = gr.routed_bf16_eligible
     gr.routed_bf16_eligible = lambda experts, x: False
@@ -153,7 +127,6 @@ def test_outer_expert_adapter_gets_grads_when_the_inner_wrapper_could_route(rout
         torch.testing.assert_close(got[name], want[name], rtol = 1e-4, atol = 1e-6)
     experts = model.base_model.model.model.layers[0].mlp.experts.get_base_layer()
     assert MU.moe_lora_forward_applies_stash(experts, "down_proj") is True
-    # Eval decode still routes at the outermost wrapper only.
     routed_like_l4.clear()
     with torch.no_grad():
         model(input_ids = ids[:, :1])
@@ -161,7 +134,6 @@ def test_outer_expert_adapter_gets_grads_when_the_inner_wrapper_could_route(rout
 
 
 def test_probe_inside_parametrize_cache_leaves_no_detached_entry():
-    """A no_grad probe inside PEFT's parametrize.cached() must not leave its no-history weight in the cache."""
     import torch.nn.utils.parametrize as P
 
     class Experts(torch.nn.Module):

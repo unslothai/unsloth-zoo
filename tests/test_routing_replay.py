@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MoE routing replay (UNSLOTH_GRPO_ROUTING_REPLAY): forcing the rollout's expert ids. CPU only."""
 
 import inspect
 from types import SimpleNamespace
@@ -57,7 +42,6 @@ def _model(seed = 0):
         pad_token_id = PAD,
     )
     model = Qwen3MoeForCausalLM(config).float().eval()
-    # Spread the router logits so forcing other experts visibly changes the output.
     for layer in model.model.layers:
         layer.mlp.gate.weight.data.normal_(0, 0.5)
     return model
@@ -139,7 +123,6 @@ def test_qwen35_wrapper_replays_captured_routes(replay, monkeypatch):
     assert stats["router_calls_natural"] == 0
     assert stats["forwards"] == 1
     torch.testing.assert_close(actual, expected, rtol = 1e-5, atol = 1e-6)
-    # A later embedding-only call must not inherit the previous parent's token IDs.
     with torch.no_grad():
         decoder(inputs_embeds = decoder.embed_tokens(ids))
     assert rr.routing_replay_stats()["router_calls_replayed"] == 4
@@ -208,7 +191,7 @@ def test_engine_args_pin_a_capturing_moe_backend(replay, monkeypatch):
 def test_repeated_expert_ids_are_not_replayed(replay):
     rr._STATE.pad_token_id = PAD
     routed = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS
-    routed[1] = 0  # an all-zero capture for one token
+    routed[1] = 0
     rr.record_routed_experts([_request([3, 4], [5, 6, 7], routed)])
     rows = rr._lookup((3, 4, 5, 6, 7)).long()
     assert torch.equal(rows[0], torch.as_tensor(routed[0]).long())
@@ -242,7 +225,6 @@ def test_matching_ids_reproduce_natural_forward_and_grad(replay):
 
 
 def _reference_forced_forward(model, ids, forced):
-    """Independent reference: each router takes `forced` ids and softmax-renorm weights over them."""
     originals = []
     for li, layer in enumerate(model.model.layers):
         gate = layer.mlp.gate
@@ -306,7 +288,7 @@ def test_different_ids_change_output_only_through_ids(replay):
     ids = prompt + completion
     natural = _natural_ids(model, ids)
     forced = natural.clone()
-    forced[2:5] = (forced[2:5] + 3) % NUM_EXPERTS  # new expert sets on three tokens, all layers
+    forced[2:5] = (forced[2:5] + 3) % NUM_EXPERTS
     forced[-1] = natural[-1]  # vLLM has no routing for the last token, so it stays natural
 
     with torch.no_grad():
@@ -320,7 +302,6 @@ def test_different_ids_change_output_only_through_ids(replay):
 
     torch.testing.assert_close(out, expected, rtol = 1e-5, atol = 1e-6)
     assert not torch.allclose(out, natural_logits, atol = 1e-4)
-    # Causal: tokens before the first forced change are untouched.
     torch.testing.assert_close(out[:, :2], natural_logits[:, :2], rtol = 1e-5, atol = 1e-6)
     assert rr.routing_replay_stats()["changed_selections"] == 3 * NUM_LAYERS
 
@@ -346,7 +327,6 @@ def test_padded_packed_and_reordered_layouts_find_their_rollout(replay):
     _install(model)
     rr.record_routed_experts([_request(p, c, f.numpy()) for (p, c), f in zip(sequences, forced)])
 
-    # Padded, reversed order: left pad on the prompt, right pad after the completion.
     a = sequences[0][0] + sequences[0][1]
     b = sequences[1][0] + sequences[1][1]
     padded = torch.tensor([[PAD] + b + [PAD], a])
@@ -357,7 +337,6 @@ def test_padded_packed_and_reordered_layouts_find_their_rollout(replay):
     torch.testing.assert_close(out[0, 1:1 + len(b)], singles[1][0], rtol = 1e-4, atol = 1e-5)
     torch.testing.assert_close(out[1], singles[0][0], rtol = 1e-4, atol = 1e-5)
 
-    # Packed [1, sum L] with per-segment positions, as the GRPO sequence packing path feeds it.
     packed = torch.tensor([a + b])
     position_ids = torch.tensor([list(range(len(a))) + list(range(len(b)))])
     replayed = rr._build_replay(packed, position_ids)
@@ -406,8 +385,6 @@ def test_gradient_checkpointing_recompute_uses_replay(replay):
 
 
 def test_recompute_replays_each_forward_of_a_chunked_loss(replay):
-    # Two equal-shape forwards before one backward, as the padded GRPO chunk loop does: each checkpoint recompute
-    # replays its own forward's routes, not the last one.
     sequences = [([5, 6, 7], [30, 31, 32, 33]), ([8, 9, 10], [40, 41, 42, 43])]
     model = _model()
     forced = _forced_rows(model, sequences, shift = 2)
@@ -434,14 +411,12 @@ def test_recompute_replays_each_forward_of_a_chunked_loss(replay):
 
 
 def _old_weighted_sum_hash(ids):
-    # The position-weighted int64 sum the recompute used to match forwards by.
     ids = ids.long().sort(-1).values
     weights = torch.arange(1, ids.numel() + 1, dtype = torch.long).view(ids.shape)
     return int(((ids + 1) * (weights * 2654435761)).sum())
 
 
 def test_recompute_tells_apart_forwards_whose_routes_hash_alike(replay):
-    # Two sequences whose first-layer natural routes collide under a weighted sum hash: each checkpoint recompute must still replay its own forward's routes.
     model = _model()
     batch = torch.randint(1, 64, (256, 7), generator = torch.Generator().manual_seed(749))
     captured = {}
@@ -484,7 +459,6 @@ def test_recompute_tells_apart_forwards_whose_routes_hash_alike(replay):
 
 
 def test_recompute_keeps_natural_routing_when_forwards_are_ambiguous(replay):
-    # Same natural routing, different replays: no way to tell which forward a recompute is.
     ids2 = torch.tensor([[1, 0], [3, 2]])
     fp = rr._fingerprint(ids2)
     valid = torch.ones((2, 1), dtype = torch.bool)
@@ -503,8 +477,6 @@ def test_recompute_keeps_natural_routing_when_forwards_are_ambiguous(replay):
 
 
 def test_recompute_accepts_the_same_expert_set_in_another_order(replay):
-    # Two forwards with identical natural routing whose replays hold the same experts in another order: recompute must
-    # replay them, not fall back to natural routing.
     model = _model()
     batch = torch.randint(1, 64, (1024, 2), generator = torch.Generator().manual_seed(749))
     captured = {}
@@ -551,8 +523,7 @@ def test_recompute_accepts_the_same_expert_set_in_another_order(replay):
 
 @pytest.mark.parametrize("version, expected", [("0.18.0", False), ("0.20.2", False), ("0.21.0", True), ("0.22.0", True), ("0.31.0", True)])
 def test_engine_args_need_vllm_021_for_hybrid_attention(replay, monkeypatch, version, expected):
-    # vLLM 0.14 to 0.20 index the shared routed experts buffer by slot in a buffer sized for one KV cache group, so
-    # hybrid attention crashes in generate; 0.21 indexes per request.
+    # vLLM 0.14 to 0.20 crash in generate with routed experts on hybrid attention.
     import importlib.metadata
     monkeypatch.setattr(rr, "_engine_arg_names", lambda: {"enable_return_routed_experts"})
     monkeypatch.setattr(importlib.metadata, "version", lambda name: version)
@@ -651,7 +622,6 @@ def test_prompt_start_accepts_any_sampling_params_sequence(replay):
 
 @pytest.mark.parametrize("start", [5, 6])
 def test_prompt_start_reuses_routes_of_an_earlier_turn(replay, start):
-    # Multi-turn: turn 2 skips the rows turn 1 already returned (5 rows of its 6 tokens, or all 6).
     turn1 = (np.arange(6 * NUM_LAYERS * TOP_K).reshape(6, NUM_LAYERS, TOP_K) % NUM_EXPERTS)[:-1]
     prompt2 = [3, 4, 5, 6, 7, 8, 9, 10]
     turn2 = (np.arange((10 - 1 - start) * NUM_LAYERS * TOP_K).reshape(-1, NUM_LAYERS, TOP_K) + 3) % NUM_EXPERTS
@@ -664,7 +634,6 @@ def test_prompt_start_reuses_routes_of_an_earlier_turn(replay, start):
     rows = rr._lookup(tuple(prompt2 + [11, 12]))
     assert torch.equal(rows[:5].long(), torch.as_tensor(turn1).long())
     if start == 6:
-        # Turn 1 never forwarded its last sampled token and turn 2 skipped it: natural routing.
         assert torch.equal(rows[5].long(), torch.full((NUM_LAYERS, TOP_K), -1))
     assert torch.equal(rows[start:9].long(), torch.as_tensor(turn2).long())
     assert torch.equal(rows[9].long(), torch.full((NUM_LAYERS, TOP_K), -1))
@@ -682,7 +651,6 @@ def test_prompt_start_prefix_keeps_conflicts_natural_and_ignores_older_rollouts(
         return np.stack([np.stack([np.arange(TOP_K) + value] * NUM_LAYERS)] * n) % NUM_EXPERTS
 
     tail = rows_of(5, 2)
-    # Captures disagreeing on token 1 leave it natural, like _lookup.
     rr.record_routed_experts([capture([1, 2], [3, 4], np.concatenate([rows_of(0, 1), rows_of(1, 1), rows_of(2, 1)]))])
     rr.record_routed_experts([capture([1, 2], [3, 4], np.concatenate([rows_of(0, 1), rows_of(3, 1), rows_of(2, 1)]))])
     rr.record_routed_experts([capture([1, 2, 3, 4, 9], [10], tail)], prompt_starts = [3])
@@ -690,7 +658,6 @@ def test_prompt_start_prefix_keeps_conflicts_natural_and_ignores_older_rollouts(
     assert torch.equal(rows[0].long(), torch.as_tensor(rows_of(0, 1)[0]).long())
     assert torch.equal(rows[1].long(), torch.full((NUM_LAYERS, TOP_K), -1))
     assert torch.equal(rows[2].long(), torch.as_tensor(rows_of(2, 1)[0]).long())
-    # After a training forward the policy changed: an older rollout's routes are not reused.
     rr._STATE.forwarded_since_record = True
     rr.record_routed_experts([capture([1, 2, 3, 4, 9], [11], tail)], prompt_starts = [3])
     rows = rr._lookup((1, 2, 3, 4, 9, 11))
@@ -699,7 +666,6 @@ def test_prompt_start_prefix_keeps_conflicts_natural_and_ignores_older_rollouts(
 
 
 def test_rollout_split_into_many_generate_calls_is_kept_whole(replay):
-    # generate_batches splits one rollout into several llm.generate calls before any training forward.
     model = _model()
     sequences = [([5, 6, 7], [30, 31, 32]), ([8, 9], [40, 41, 42]), ([10, 11], [50, 51]), ([12], [60, 61, 62])]
     forced = _forced_rows(model, sequences, shift = 1)
@@ -716,7 +682,6 @@ def test_rollout_split_into_many_generate_calls_is_kept_whole(replay):
         torch.testing.assert_close(out, expected, rtol = 1e-5, atol = 1e-6)
     assert rr.routing_replay_stats()["unmatched_tokens"] == 0
 
-    # The next rollout opens after the training forwards; the one before it is still kept.
     rr.record_routed_experts([_request([13], [14, 15], np.zeros((3, NUM_LAYERS, TOP_K)))])
     rr.record_routed_experts([_request([16], [17, 18], np.zeros((3, NUM_LAYERS, TOP_K)))])
     assert len(rr._STATE.generations) == 2
@@ -738,7 +703,6 @@ def test_real_pad_id_token_keeps_replay_under_attention_mask(replay):
 
     _install(model)
     rr.record_routed_experts([_request(prompt, completion, forced.numpy())])
-    # Left padded, the trailing eos attended, as the GRPO completion mask keeps it.
     padded = torch.tensor([[PAD, PAD] + ids])
     mask = torch.tensor([[0, 0] + [1] * len(ids)])
     position_ids = (mask.cumsum(-1) - 1).clamp(min = 0)
@@ -773,7 +737,7 @@ def test_generate_without_training_keeps_bounded_routes(replay, monkeypatch):
 
 
 def test_recompute_with_several_same_shape_forwards_keeps_candidate_shapes():
-    # Three forwards of one shape, each routing 5 tokens to 2 experts: per-candidate agreement must reduce to one flag before the per-candidate match.
+    # Per-candidate agreement must reduce to one flag before the per-candidate match.
     ids2 = torch.randint(0, 8, (5, 2))
     fp = rr._fingerprint(ids2)
     replay = torch.randint(0, 8, (5, 2))
@@ -790,8 +754,7 @@ def test_recompute_with_several_same_shape_forwards_keeps_candidate_shapes():
 
 
 def test_prefix_reuse_keeps_a_route_duplicate_captures_disputed():
-    # Two same-call captures of the same tokens disagree on a row: an older capture that agreed with
-    # one of them must not supply that row to a later prompt that reuses the prefix.
+    # A row disputed by same-call captures must not be supplied by an older capture.
     from types import SimpleNamespace as NS
     import unsloth_zoo.routing_replay as rr
 
@@ -813,7 +776,6 @@ def test_prefix_reuse_keeps_a_route_duplicate_captures_disputed():
         rr.record_routed_experts([request([1, 2, 3, 4, 5], [6], routes(2, (4, 5)))], prompt_starts = [3])
         after = rr._lookup((1, 2, 3, 4, 5, 6))
         assert after[1].tolist() == [[-1, -1]]
-        # Undisputed prefix rows are still reused, and nothing internal leaks out of a lookup.
         assert after[0].tolist() == [[0, 1]] and after[2].tolist() == [[0, 1]]
         assert int(after.min()) >= -1
     finally:
@@ -821,8 +783,7 @@ def test_prefix_reuse_keeps_a_route_duplicate_captures_disputed():
 
 
 def test_attended_pad_id_history_miss_keeps_natural_routing(replay):
-    # pad == eos: the rollout had an EOS between 6 and 7; the trainer row attends a different
-    # history with the same tokens once pad ids are dropped. Its routes must not be borrowed.
+    # A different attended history with the same non-pad tokens must not borrow these routes.
     rr._STATE.pad_token_id = PAD
     routed = np.arange(6 * NUM_LAYERS * TOP_K).reshape(6, NUM_LAYERS, TOP_K) % NUM_EXPERTS
     rr.record_routed_experts([_request([3, 4], [5, 6, PAD, 7], routed)])
@@ -830,7 +791,6 @@ def test_attended_pad_id_history_miss_keeps_natural_routing(replay):
     assert rr._build_replay(other, None, torch.ones_like(other)) is None
     stats = rr.routing_replay_stats()
     assert stats["replayed_tokens"] == 0 and stats["unmatched_tokens"] == 6
-    # The rollout's own history, attended, still replays every token.
     own = torch.tensor([[PAD, 3, 4, 5, 6, PAD, 7]])
     mask = torch.tensor([[0, 1, 1, 1, 1, 1, 1]])
     out = rr._build_replay(own, None, mask)
@@ -876,7 +836,6 @@ def test_a_missing_padded_capture_blocks_an_older_rollout_of_the_trimmed_row(rep
     rr._STATE.forwarded_since_record = True
     missing = SimpleNamespace(prompt_token_ids = [3, PAD], outputs = [SimpleNamespace(token_ids = [4, PAD], routed_experts = None)])
     rr.record_routed_experts([missing])
-    # The current policy's [3, EOS, 4, EOS] is unavailable: the older [3, EOS, 4] must not stand in for it.
     assert rr._build_replay(torch.tensor([[3, PAD, 4, PAD]]), None) is None
 
 
@@ -922,7 +881,6 @@ def test_edge_trimmed_lookup_never_replays_a_capture_with_a_leading_eos(replay):
     rr._STATE.pad_token_id = PAD
     routed = np.arange(4 * NUM_LAYERS * TOP_K).reshape(4, NUM_LAYERS, TOP_K) % NUM_EXPERTS
     rr.record_routed_experts([_request([PAD, 3], [PAD, 4], routed)])
-    # [EOS, 3, EOS, 4] has another causal prefix than the row's [3, EOS, 4].
     assert rr._build_replay(torch.tensor([[3, PAD, 4, PAD]]), None) is None
 
 

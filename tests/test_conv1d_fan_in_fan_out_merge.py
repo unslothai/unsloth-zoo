@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Conv1D (GPT-2) stores weights (in, out), so fan_in_fan_out LoRA deltas must be merged transposed."""
+"""Conv1D stores weights (in, out), so fan_in_fan_out LoRA deltas merge transposed."""
 import copy
 
 import pytest
@@ -29,7 +16,7 @@ class _Tiny(nn.Module):
     def __init__(self, d=16, d_ff=24):
         super().__init__()
         self.c_attn = Conv1D(3 * d, d)   # weight (d, 3d)
-        self.c_proj = Conv1D(d, d)       # square, the case that used to merge silently wrong
+        self.c_proj = Conv1D(d, d)       # square, so a missed transpose is silent
         self.c_fc = Conv1D(d_ff, d)      # weight (d, d_ff)
 
     def forward(self, x):
@@ -73,7 +60,6 @@ def test_conv1d_merge_matches_peft(use_dora, targets):
 
 
 def test_conv1d_merge_end_to_end(tmp_path):
-    """The public export path on a real GPT-2 matches PEFT's merge_and_unload."""
     import _merge_e2e_helpers as H
     from peft import LoraConfig, get_peft_model
     from transformers import GPT2Config, GPT2LMHeadModel
@@ -107,7 +93,7 @@ def test_conv1d_merge_end_to_end(tmp_path):
 
 
 def test_conv1d_bnb_4bit_merge_end_to_end(tmp_path):
-    """bnb loads Conv1D as an (out, in) Linear4bit and PEFT drops fan_in_fan_out, but the checkpoint stays (in, out)."""
+    """bnb loads Conv1D as (out, in) and PEFT drops fan_in_fan_out; the checkpoint stays (in, out)."""
     import _merge_e2e_helpers as H
     from peft import LoraConfig, get_peft_model
     from transformers import BitsAndBytesConfig, GPT2Config, GPT2LMHeadModel
