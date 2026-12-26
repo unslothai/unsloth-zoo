@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Answers of a packed GGUF / 4-bit model on a CPU: the first one is computed as before. In bf16 its unpacked weights stay for
-the next ones; in float32 a part of them is packed for the fp16 kernel, which adds up in float32, after each answer from the
-third one on. If asked for, all are packed in the pause after an answer."""
+"""Answers of a packed GGUF / 4-bit model on CPU: bf16 keeps unpacked weights for later answers; float32 packs some from the third answer on."""
 
 import gc
 import os
@@ -28,11 +26,11 @@ def _env(monkeypatch):
     for name in ("UNSLOTH_CPU_DENSE_DECODE", "UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
-    monkeypatch.setattr(dd, "_PACKING_SHARE", 1e9)  # all layers after the third answer
-    monkeypatch.setattr(dd, "_PAUSE_S", 1e5)  # no pause is that long
+    monkeypatch.setattr(dd, "_PACKING_SHARE", 1e9)
+    monkeypatch.setattr(dd, "_PAUSE_S", 1e5)
     monkeypatch.setattr(dd, "_BACKGROUND", [None, None])
     monkeypatch.setattr(dd, "_ANSWERING", [0])
-    monkeypatch.setenv("UNSLOTH_CPU_PACK_IN_PAUSES", "1")  # off by default
+    monkeypatch.setenv("UNSLOTH_CPU_PACK_IN_PAUSES", "1")
     for name in ("_KEPT", "_ANSWERS"):
         monkeypatch.setattr(dd, name, weakref.WeakKeyDictionary())
     monkeypatch.setattr(dd, "_ANSWERED", weakref.WeakKeyDictionary())
@@ -99,20 +97,19 @@ def test_float32_first_answer_exact_then_packs(monkeypatch, float32_cpu, kind):
 
 
 def test_a_few_layers_are_packed_after_each_answer(monkeypatch, float32_cpu):
-    """Packing takes a share of the time of the answer, so that no answer is much slower than the one before."""
     now, packs, fits = [0.0], [], dd._fits_fp16
 
     class Clock:
         perf_counter = staticmethod(lambda: now[0])
     monkeypatch.setattr(dd, "time", Clock)
     monkeypatch.setattr(dd, "_PACKING_SHARE", 0.1)
-    monkeypatch.setattr(dd, "_fits_fp16", lambda weight: now.__setitem__(0, now[0] + 1) or fits(weight))  # 1 s per layer
+    monkeypatch.setattr(dd, "_fits_fp16", lambda weight: now.__setitem__(0, now[0] + 1) or fits(weight))
     model = _model("gguf").eval()
     want, layers = _exact(model, monkeypatch), _layers(model)
     head = type(model.model).forward
 
     def forward(self, *args, **kwargs):
-        now[0] += 45 / 8  # 8 tokens
+        now[0] += 45 / 8
         return head(self, *args, **kwargs)
     monkeypatch.setattr(type(model.model), "forward", forward)
     _reset(model)
@@ -121,12 +118,12 @@ def test_a_few_layers_are_packed_after_each_answer(monkeypatch, float32_cpu):
         packs.append(len(dd._KEPT))
         assert torch.equal(got[0], want[0]) and torch.allclose(got[1], want[1], atol = 2e-3)
     assert packs == [0, 0, 5, 10, 14, 14]
-    assert sum(m.decodes for m in layers) == 14 + 14 + 14 + 9 + 4  # packed from the weights that the answer unpacked
+    assert sum(m.decodes for m in layers) == 14 + 14 + 14 + 9 + 4  # packing reuses the weights an answer unpacked
 
 
 @pytest.mark.parametrize("missing, packed", [(0.0, False), (0.2, False), (0.3, True), (1.0, True)])
 def test_the_first_answer_packs_when_its_weights_do_not_fit(monkeypatch, float32_cpu, missing, packed):
-    """8 tokens: packing pays when at least a quarter of the weights would be unpacked for each of them."""
+    """8 tokens: packing pays when more than a quarter of the weights would be unpacked for each of them."""
     model = _model("gguf").eval()
     size = 4 * sum(m.in_features * m.out_features for m in _layers(model))
     original = dd.dense_decode._eligible
@@ -158,7 +155,7 @@ def test_what_does_not_fit_goes_after_the_answer(monkeypatch, stay):
     monkeypatch.setattr(dd, "_kept_room", lambda temporary = False: stay * size)
     with torch.autocast("cpu", torch.bfloat16):
         got = _generate(model)
-    assert {m.decodes for m in layers} == {1}  # still once per answer
+    assert {m.decodes for m in layers} == {1}
     held = sum(2 * m.in_features * m.out_features for m in layers if m in dd._ANSWERS)
     assert held <= stay * size and (held > 0) == (stay > 0)
     assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
@@ -193,7 +190,7 @@ def test_when_the_ram_is_given_back(monkeypatch, float32_cpu, why, bf16):
     elif why == "train":
         with kept_weights.kept_training_weights(None):
             assert not kept
-            answers()  # in a callback of the trainer
+            answers()
             assert not kept
         answers()
         assert len(kept) == 14
@@ -224,7 +221,7 @@ def test_a_changed_weight_is_unpacked_again(monkeypatch, float32_cpu, bf16):
     kept = runtime.kept_beside_steps
     monkeypatch.setattr(kept, "low", 1 << 30)
     got = answer()
-    if not bf16:  # the old pack gave its room back, and the layer is packed again after this answer
+    if not bf16:  # the old pack gave its room back; this answer packs the layer again
         assert kept.low == (1 << 30) + runtime._local_world_size() * 2 * layer.in_features * layer.out_features
         assert dd._is_current(dd._KEPT[layer], layer, "gguf") and dd._KEPT[layer][2] is not None
     dd.release_kept_packs(model)
@@ -263,7 +260,6 @@ def test_the_pause_after_an_answer_packs_all_layers(monkeypatch, float32_cpu):
 
 @pytest.mark.parametrize("why", ["next answer", "train", "for_training", "another model", "fork", "no room"])
 def test_packing_in_the_pause_ends_when_something_else_starts(monkeypatch, float32_cpu, why):
-    """It has packed one group of layers and waits in the second one."""
     reached, build, model = threading.Event(), dd._build_fbgemm, _model("gguf").eval()
 
     def slow(found, rows, *args, **kwargs):
@@ -277,7 +273,7 @@ def test_packing_in_the_pause_ends_when_something_else_starts(monkeypatch, float
     else:
         monkeypatch.setattr(dd, "_build_fbgemm", slow)
     monkeypatch.setattr(dd, "_PAUSE_S", 0)
-    monkeypatch.setattr(torch, "get_num_threads", lambda: 2)  # two layers at a time
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 2)
     _generate(model)
     thread = dd._BACKGROUND[0]
     if why == "no room":
@@ -308,7 +304,7 @@ def test_packing_in_the_pause_ends_when_something_else_starts(monkeypatch, float
 
 
 class _Paused:
-    """Packing in the pause, held inside of the layer ``at``: after it was unpacked, before its pack is kept."""
+    """Packing in the pause, held inside layer ``at``: after it is unpacked, before its pack is kept."""
 
     def __init__(self, monkeypatch, at = 3):
         self.reached, self.go_on, fits, count = threading.Event(), threading.Event(), dd._fits_fp16, [0]
@@ -340,7 +336,7 @@ def test_a_weight_that_changes_while_it_is_packed(monkeypatch, float32_cpu, how)
     layers = _layers(model)
     _generate(model)
     with paused:
-        for layer in layers[:4]:  # packed, being packed and not packed yet
+        for layer in layers[:4]:
             if how == "in place":
                 with torch.no_grad():
                     layer.weight_packed.copy_(255 - layer.weight_packed)
@@ -361,10 +357,10 @@ def test_peft_changes_while_the_layers_are_packed(monkeypatch, float32_cpu, tmp_
     base = _model("bnb").eval()
     for module in base.modules():
         if isinstance(module, bnb.nn.Linear4bit):
-            module.support_avx512bf16_for_cpu = False  # else bitsandbytes packs the weight for its own kernel
+            module.support_avx512bf16_for_cpu = False  # else bitsandbytes packs it for its own kernel
     if not _layers(base):
         pytest.skip(reason = "bitsandbytes answers with its own CPU kernel here")
-    base.is_loaded_in_4bit = True  # as from_pretrained marks it: PEFT merges into nf4
+    base.is_loaded_in_4bit = True  # as from_pretrained sets it: PEFT merges into nf4
     config = lambda: peft.LoraConfig(r = 4, target_modules = ["q_proj", "v_proj", "up_proj"], init_lora_weights = False)
     torch.manual_seed(0)
     model = peft.get_peft_model(base, config(), adapter_name = "one")
@@ -400,7 +396,7 @@ def test_a_deleted_model_is_gone_while_its_layers_are_packed(monkeypatch, float3
     with paused:
         del model
         gc.collect()
-        assert sum(ref() is not None for ref in refs) <= 3  # the ones that it unpacks at this moment
+        assert sum(ref() is not None for ref in refs) <= 3  # the ones the pause holds right now
     gc.collect()
     assert not any(ref() is not None for ref in refs) and not dd._KEPT
 
@@ -422,9 +418,8 @@ def test_an_error_while_packing_stays_silent(monkeypatch, float32_cpu, capfd):
 
 
 def test_two_threads_ask_at_once(monkeypatch, float32_cpu):
-    """Two models, and both threads the first one: the same answers, and never more than one packing thread."""
     monkeypatch.setattr(dd, "_PAUSE_S", 0)
-    monkeypatch.setattr(torch, "get_num_threads", lambda: 2)  # two layers at a time
+    monkeypatch.setattr(torch, "get_num_threads", lambda: 2)
     models = [_model("gguf").eval(), _model("gguf").eval()]
     want, failed, most = _exact(models[0], monkeypatch), [], [0]
 
@@ -477,7 +472,7 @@ def test_no_packing_thread(monkeypatch, float32_cpu, why):
         _generate(model)
     else:
         with dd.dense_decode(model.to("meta"), 8, 2) as decode:
-            assert decode.active == 0  # no layer on another device is touched
+            assert decode.active == 0
     assert dd._BACKGROUND == [None, None] and not dd._KEPT
 
 

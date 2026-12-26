@@ -131,7 +131,7 @@ def test_changed_weights_are_packed_again_and_the_packs_serve_answers(monkeypatc
         m.decodes = 0
     FastCPUModel.for_inference(model)
     answer = _tokens(model, True, monkeypatch)
-    assert {m.decodes for m in layers} == {0} and not dd._ANSWERS  # the packs serve answers too
+    assert {m.decodes for m in layers} == {0} and not dd._ANSWERS
     assert torch.equal(answer[0], want[0]) and torch.allclose(answer[1], want[1], atol = 2e-3)
     dd.release_kept_packs(model)
     assert not any(m in dd._KEPT for m in layers)

@@ -95,7 +95,7 @@ _FBGEMM_MAX_ROWS = 256
 _FP16_ROW_ERROR = 2 ** -10  # fp16 rounds within 2^-11 relative; more row error means values underflow
 
 
-_TRAINING = [0]  # trainers whose train() runs
+_TRAINING = [0]
 _TRAINING_BYTES = [0]  # held by kept_weights.py while a model trains: both share _KEPT_RAM_SHARE
 
 
@@ -144,18 +144,18 @@ def release_kept_packs(model):
     return freed
 
 
-# layer -> (key, dtype, weight, ref to the packed weight): the unpacked bf16 weights of the last answer in eval mode.
+# layer -> (key, dtype, weight, packed ref): the last answer's unpacked bf16 weights, in eval mode.
 _ANSWERS = weakref.WeakKeyDictionary()
-_ANSWERED = weakref.WeakKeyDictionary()  # model -> its answers in float32 so far
+_ANSWERED = weakref.WeakKeyDictionary()  # model -> its float32 answers so far
 _PACKING_SHARE = 0.1  # of the time of an answer: packing all layers takes about as long as a short answer
-_PAUSE_S = 0.3  # without a next answer for this long, the layers are packed in the background
-_BACKGROUND = [None, None]  # thread, its stop event
+_PAUSE_S = 0.3
+_BACKGROUND = [None, None]
 _BACKGROUND_LOCK = threading.Lock()
-_ANSWERING = [0]  # answers and rollouts that run now
+_ANSWERING = [0]
 
 
 def stop_packing():
-    """Before anything that needs the CPU, the RAM or the weights: it ends after the layers it is at."""
+    """Stops background packing; it ends after its current layers."""
     with _BACKGROUND_LOCK:
         thread, stop = _BACKGROUND
         if thread is not None:
@@ -189,7 +189,7 @@ def _lowest_priority():
 
 
 def _pack_in_the_pause(found, rows):
-    """Holds the layers only weakly: a deleted model is gone at once. A weight that changes meanwhile has another key."""
+    """Holds the layers weakly: a deleted model is gone at once; a changed weight has another key."""
     stop, group = threading.Event(), max(1, torch.get_num_threads())
     layers = [(weakref.ref(module), kind) for module, kind in found]
 
@@ -214,7 +214,6 @@ def _pack_in_the_pause(found, rows):
 
 
 def release_answer_weights(model = None):
-    """Of ``model``, or of every model: training and loading need the RAM for something else."""
     stop_packing()
     if model is None:
         _ANSWERS.clear()
@@ -226,7 +225,7 @@ def release_answer_weights(model = None):
 
 
 def _fits_fp16(weight):
-    for rows in weight.split(64):  # in the cache: over ten times faster than the whole weight at once
+    for rows in weight.split(64):  # in cache: ten times faster than the whole weight at once
         error = rows.half().float().sub_(rows)
         if not bool((error.norm(dim = 1) <= _FP16_ROW_ERROR * rows.norm(dim = 1)).all()):  # an infinity gives NaN
             return False
@@ -284,7 +283,6 @@ def _build_onednn(missing, rows):
 
 
 def _build_fbgemm(missing, rows, unpacked = {}, until = float("inf"), prepare = None):
-    """``unpacked``: float32 weights that are there already; it stops at the time ``until``."""
     from collections import deque
     from concurrent.futures import ThreadPoolExecutor
     from .fp16_decode import _fbgemm_engine, _quantized_engine
@@ -311,7 +309,7 @@ def _build_fbgemm(missing, rows, unpacked = {}, until = float("inf"), prepare = 
 
 
 class _packs_in_use:
-    """Looks up or builds the packs at the first call: only then is the autocast dtype known."""
+    """Builds the packs at the first call: only then is the autocast dtype known."""
 
     def __init__(self, model, found, rows, new_tokens, room):
         self.model, self.found, self.rows, self.new_tokens, self.room = model, found, rows, new_tokens, room
@@ -329,7 +327,7 @@ class _packs_in_use:
                     if self.model.training or self._worth_packing(found):
                         self.packs = _kept_packs(found, self.library, self.rows)
                     else:
-                        from .runtime import kept_beside_steps  # packs of changed weights go: these layers are packed again later
+                        from .runtime import kept_beside_steps  # packs of changed weights go; they are packed again later
                         kept_beside_steps.changed(-sum(_drop(module) for module, _ in _without_pack(found, self.library)))
                         self.packs = {module: _KEPT[module] for module, _ in found if module in _KEPT}
                     self.room[0] = min(self.room[0], _temporary_room(self.found))
@@ -338,16 +336,14 @@ class _packs_in_use:
         return self.packs.get(module) if dtype == self.dtype else None
 
     def _worth_packing(self, found):
-        """All layers before the answer: only if their unpacked weights do not fit, as unpacking the rest for each token
-        takes longer than packing."""
+        """Packs all layers before the answer only if their unpacked weights do not fit: unpacking them for each token costs more."""
         if self.library != "fbgemm" or _TRAINING[0]:
             return False
         size = 4 * _numel(_without_pack(found, self.library))
         return (size - self.room[0]) * (self.new_tokens or 32) > 2 * size
 
     def keep_for_the_next_answer(self, dense):
-        """The answer is over: its unpacked bf16 weights stay, as far as they fit. In float32
-        some layers are packed after each answer from the third one on, and if asked for, all in the pause after an answer."""
+        """Keeps the answer's unpacked bf16 weights as far as they fit; float32 packs some layers from the third answer on."""
         until = time.perf_counter() + _PACKING_SHARE * (time.perf_counter() - self.start)
         pack = self.library == "fbgemm" and _ANSWERED.get(self.model, 0) > 1
         if self.library == "fbgemm":
