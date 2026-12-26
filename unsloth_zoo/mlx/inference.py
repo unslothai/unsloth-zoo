@@ -101,6 +101,12 @@ def _loaded_module(name):
     return attr if isinstance(attr, ModuleType) else None
 
 
+def _sparse_attention_native(target):
+    # functools.wraps copies the marker, but __wrapped__ identifies the immediate original.
+    marked = getattr(target, "_unsloth_sparse_attention_original", None)
+    return marked if marked is not None and getattr(target, "__wrapped__", None) is marked else target
+
+
 def _resolved_bindings(contract, *, report=True):
     """Resolve `{module: {dotted name: fingerprint(s)}}` to its bindings, or None; None pins only the name."""
     holds, found = True, {}
@@ -114,9 +120,7 @@ def _resolved_bindings(contract, *, report=True):
             target = getattr(holder, name, None)
             namespace = _class_namespace(holder) if isinstance(holder, type) else getattr(holder, "__dict__", None)
             target = _binding_target(namespace, name, target)
-            # A wrapper around the marked one inherits the marker via functools.wraps, so compare `__wrapped__` too.
-            marked = getattr(target, "_unsloth_sparse_attention_original", None)
-            source = marked if marked is not None and getattr(target, "__wrapped__", None) is marked else target
+            source = _sparse_attention_native(target)
             try:
                 # inspect follows __wrapped__ to the original source, so a wrapped target is refused.
                 accepted = (expected,) if isinstance(expected, str) else expected
@@ -28586,7 +28590,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
 
 def _banded_attention_route(cls, language, producer):
     original = vars(cls).get("_attention")
-    builder = getattr(language, "banded_additive_mask", None)
+    builder = _sparse_attention_native(getattr(language, "banded_additive_mask", None))
     kernel = producer._mask_v2_kernel
     roundup = producer._rup
     bindings = ((original, language, "1630b3e2354406bc"), (builder, producer, "f7d2dee70ee79de8"),
@@ -28612,7 +28616,8 @@ def _banded_attention_route(cls, language, producer):
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
     def _mask_pins_ok(native):
-        return (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
+        return (_sparse_attention_native(native) is builder and language.mx is producer.mx is mx
+                and producer._mask_v2_kernel is kernel
                 and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
                 and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS)
 
