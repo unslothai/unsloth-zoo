@@ -387,3 +387,24 @@ def test_rtx50_groups_row_tiles_of_large_stacks_only(monkeypatch):
         assert config[:3] == ((32, 128, 128) if rows <= 32 * E else (64, 128, 64)), config
     monkeypatch.setattr(F, "_capability", lambda device: (9, 0))
     assert F._config(1024, *large, 128, None)[5] == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks = needs_fused)])
+@pytest.mark.parametrize("transpose_b", [True, False])
+def test_lora_fold_is_one_op_in_a_compiled_graph(device, transpose_b):
+    from torch._dynamo.utils import counters
+    q, s = _quantize(8, 256, 384, device = device)
+    counts = torch.tensor([5, 0, 19, 1, 0, 0, 40, 7], dtype = torch.int32, device = device)
+    K, N = (384, 256) if transpose_b else (256, 384)
+    g = torch.Generator(device = device).manual_seed(3)
+    rand = lambda *shape: torch.randn(*shape, device = device, generator = g).to(torch.bfloat16)
+    x, lora_in, lora_w = rand(72, K), rand(72, 16), rand(8, 16, N)
+
+    def fn(t):
+        return F._fold(t, q, s, counts, transpose_b, (128, 128), lora_in, lora_w, 0.5) * 2.0
+
+    want = fn(x)
+    torch._dynamo.reset()
+    counters.clear()
+    assert torch.equal(torch.compile(fn, fullgraph = True, backend = "aot_eager")(x), want)
+    assert sum(counters["graph_break"].values()) == 0

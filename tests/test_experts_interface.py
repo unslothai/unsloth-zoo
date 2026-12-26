@@ -606,3 +606,47 @@ def test_backend_warmup_only_for_experts_interface_classes(monkeypatch):
     assert calls == []
     mei._warm_moe_backend(Moe())
     assert calls == ["grouped_mm", "view"]
+
+
+def test_fused_fp8_experts_are_traced_and_others_are_not(monkeypatch):
+    from unsloth_zoo.packed_experts import Fp8BlockExpertParam
+    from unsloth_zoo.temporary_patches import moe_fp8_grouped as fp8
+
+    mei, m = _interface_experts("unsloth")
+    fp8_stack = lambda *shape: Fp8BlockExpertParam(
+        torch.zeros(shape, dtype = torch.uint8), packed_scales = torch.ones(shape[0], 1, 1), packed_block = (128, 128))
+    m.gate_up_proj, m.down_proj = fp8_stack(2, 8, 4), fp8_stack(2, 4, 4)
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE", raising = False)
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: True)
+    assert mei.interface_route_reads_stash(m) is False  # on the CPU the stacks are dequantized
+    monkeypatch.setattr(mei, "_holds_fp8_block_stacks", lambda module: True)
+    assert mei.interface_route_reads_stash(m) is True
+
+    routes = []
+    monkeypatch.setattr(mei, "_forward_dense_with_expert_lora", lambda *a: routes.append("traced"))
+    monkeypatch.setattr(mei, "_unsloth_experts_dispatch", lambda *a: routes.append("eager"))
+    call = lambda: mei.unsloth_experts_forward(m, torch.zeros(1, 4), torch.zeros(1, 1, dtype = torch.long), torch.ones(1, 1))
+    call()
+    monkeypatch.setenv("UNSLOTH_MOE_FP8_COMPILE", "0")
+    assert mei.interface_route_reads_stash(m) is False
+    call()
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE")
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: False)  # no kernel: every call would dequantize
+    assert mei.interface_route_reads_stash(m) is False
+    call()
+    assert routes == ["traced", "eager", "eager"]
+
+
+def test_fp8_stacks_get_bf16_activations_under_autocast(monkeypatch):
+    mei, m = _interface_experts("unsloth")
+    m.gate_up_proj = nn.Parameter(torch.zeros(2, 8, 4, dtype = torch.uint8), requires_grad = False)
+    seen = {}
+
+    def backend(self, h, i, w):
+        seen["dtype"] = h.dtype
+        return h
+
+    monkeypatch.setattr(mei, "_moe_utils_module", lambda: types.SimpleNamespace(get_forward_moe_backend = lambda: backend))
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        out = mei._forward_dense_with_expert_lora(m, torch.randn(3, 4), None, None)
+    assert seen["dtype"] == torch.bfloat16 and out.dtype == torch.float32
