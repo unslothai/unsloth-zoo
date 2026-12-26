@@ -880,6 +880,14 @@ def _pip_install_command(pip, packages):
 pass
 
 
+def _without_torch_matmul_tables(environ):
+    try:
+        from .rocm_gemm_tables import without_our_tables
+    except ImportError:  # loaded by file path (tests)
+        return dict(environ)
+    return without_our_tables(environ)
+
+
 def _utf8_child_env():
     # Python children write piped stdio in the ANSI code page on Windows; make them emit the UTF-8 we decode.
     return {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -7722,15 +7730,17 @@ def quantize_gguf(
             )
 
     newer_quantizer = None
+    # llama-quantize may bring its own ROCm: the matmul tables made for torch's version are not for it.
+    child_env = _without_torch_matmul_tables(os.environ)
     while True:
         try:
             if print_output:
-                result = subprocess.run(command, shell=True, check=True,
+                result = subprocess.run(command, shell=True, check=True, env=child_env,
                                       encoding="utf-8", errors="replace",
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 print(result.stdout)
             else:
-                subprocess.run(command, shell=True, check=True,
+                subprocess.run(command, shell=True, check=True, env=child_env,
                                encoding="utf-8", errors="replace",
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             break
