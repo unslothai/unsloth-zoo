@@ -221,8 +221,7 @@ def weighted_rewards(rewards_per_func, reward_weights):
 
 
 def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
-    """Advantages and the reward statistics TRL logs for one generation batch. As in TRL 1.6 and later, an unscored
-    completion stays out of its group's mean and std and gets no advantage."""
+    """Advantages and TRL's reward statistics. As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
     rewards = weighted_rewards(rewards_per_func, reward_weights)
     groups = rewards.reshape(-1, num_generations)
     with warnings.catch_warnings():
