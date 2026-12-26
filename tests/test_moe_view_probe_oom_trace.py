@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import types
 
@@ -270,8 +257,8 @@ def test_deferred_support_check_is_traceable(flaky, monkeypatch, fullgraph):
 
 
 def test_strict_export_never_runs_the_view_probe(flaky, monkeypatch):
-    if not isinstance(getattr(torch.compiler, "_is_exporting_flag", None), bool):
-        pytest.skip(reason = "torch < 2.12 has no _is_exporting_flag, so the export guard is a no-op here")
+    if not hasattr(torch.compiler, "is_exporting"):
+        pytest.skip(reason = "torch has no is_exporting, so the export guard is a no-op here")
     monkeypatch.setattr(M, "_GROUPED_MM_HOMOGENEOUS", True)
     flaky["arm"](1)
     assert M._probe_torch_grouped_mm_supported() is True and M._TRANSPOSED_VIEW_GROUPED_MM_SAFE is None

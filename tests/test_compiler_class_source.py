@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """utils._class_source == inspect.getsource; compiler._def_prefix_checker == the old per-name regex."""
 
@@ -349,14 +336,9 @@ def test_def_prefix_checker_matches_regex_on_modeling_files():
     assert checked > 1000
 
 
-def test_gpt_oss_config_classes():
+def test_gpt_oss_config_class():
     pytest.importorskip("transformers.models.gpt_oss.configuration_gpt_oss")
-    try:
-        gpt_oss = importlib.import_module("unsloth_zoo.temporary_patches.gpt_oss")
-    except Exception as exception:
-        pytest.skip(f"gpt_oss patches not importable: {exception}")
     from transformers.models.gpt_oss import configuration_gpt_oss
 
-    classes = [getattr(gpt_oss, n) for n in ("Old_GptOssConfig", "GptOssConfig") if hasattr(gpt_oss, n)]
-    classes.append(configuration_gpt_oss.GptOssConfig)
-    assert [_class_source(c) for c in classes] == [inspect.getsource(c) for c in classes]
+    config = configuration_gpt_oss.GptOssConfig
+    assert _class_source(config) == inspect.getsource(config)

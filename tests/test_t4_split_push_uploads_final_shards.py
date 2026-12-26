@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A T4 merged_16bit push that re-splits shards must upload the split shards, not the removed originals,
-and renumbering shards must never overwrite a shard that is still waiting for its own rename."""
 
 import json
 import os
@@ -70,7 +54,7 @@ def hub_events(monkeypatch, tmp_path):
             for f in files:
                 rel = os.path.relpath(os.path.join(root, f), folder_path)
                 if not rel.startswith(".cache"): names.add(rel)
-        # A finished push removes the local folder, so keep what it held when it was uploaded.
+        # A finished push removes the local folder, so snapshot it at upload.
         snapshot = {}
         for name in names:
             path = os.path.join(folder_path, name)
@@ -81,7 +65,6 @@ def hub_events(monkeypatch, tmp_path):
         snapshots.append(snapshot)
 
     def upload_file(self, *args, path_or_fileobj = None, path_in_repo = None, **kwargs):
-        # The real HfApi.upload_file refuses a path that is not a file.
         if not os.path.isfile(path_or_fileobj):
             raise ValueError(f"Provided path: '{path_or_fileobj}' is not a file on the local file system")
         events.append(("file", path_in_repo))
@@ -93,7 +76,6 @@ def hub_events(monkeypatch, tmp_path):
     monkeypatch.setattr(HfApi, "upload_file", upload_file)
     monkeypatch.setattr(HfApi, "create_repo", lambda self, *a, **k: f"https://huggingface.co/{TARGET}")
     monkeypatch.setattr(HfApi, "repo_info", lambda self, *a, **k: _Info())
-    # An empty remote: the stale-weight cleanup lists the repo and has nothing to delete.
     monkeypatch.setattr(HfApi, "list_repo_files", lambda self, *a, **k: [])
     monkeypatch.setattr(HfApi, "create_commit", lambda self, *a, **k: pytest.fail("nothing to delete"))
     monkeypatch.setattr(ModelCard, "push_to_hub", lambda self, *a, **k: None)
@@ -102,7 +84,7 @@ def hub_events(monkeypatch, tmp_path):
 
 
 def _as_t4_with_large_single_shard(monkeypatch):
-    # A Tesla T4 with a single shard over 5 GB: the real should_split_shards decides, fed a 6 GB size.
+    # Only the 6 GB size is faked; the real should_split_shards decides.
     monkeypatch.setattr(saving_utils, "DEVICE_TYPE", "cuda")
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a, **k: "Tesla T4")
     real_should_split = saving_utils.should_split_shards

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Granite Speech chat templates drop an audio part (or print the content list); the audio token must go in the text."""
+"""Granite Speech templates drop audio parts, so the audio token must go in the text."""
 
 import pytest
 
@@ -58,7 +45,7 @@ def test_template_dropping_audio_gets_the_token_in_text(as_repr):
         [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Transcribe."}]}]
     )
     assert rendered == "<user><|audio|>\nTranscribe.</user>"
-    assert not _patch_string_content_chat_template(processor)  # idempotent
+    assert not _patch_string_content_chat_template(processor)
 
 
 def test_template_rendering_audio_is_untouched():
@@ -76,3 +63,21 @@ def test_processor_without_audio_is_untouched():
     processor = _Processor()
     processor.feature_extractor = None
     assert not _template_drops_audio(processor)
+
+
+def test_template_that_skips_lists_gets_the_token_in_text():
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.vision_utils import _patch_string_content_chat_template
+
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = Tokenizer(models.WordLevel({"x": 0})))
+    tokenizer.chat_template = (
+        "{% for m in messages %}<{{ m['role'] }}>{% if m['content'] is string %}{{ m['content'] }}{% endif %}{% endfor %}"
+    )
+    processor = _Processor()
+    processor.apply_chat_template = tokenizer.apply_chat_template
+    assert _patch_string_content_chat_template(processor)
+    rendered = processor.apply_chat_template(
+        [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "Transcribe."}]}], tokenize = False
+    )
+    assert rendered == "<user><|audio|>\nTranscribe."

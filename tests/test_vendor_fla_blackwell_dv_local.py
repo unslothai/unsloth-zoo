@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Blackwell + Triton < 3.8: chunk_bwd_kernel_dv_local races at 8 warps (fla issue #1327, triton #10590)."""
+"""Blackwell + Triton < 3.8: chunk_bwd_kernel_dv_local races at 8 warps (fla #1327, triton #10590)."""
 
 import os
 
@@ -61,7 +61,6 @@ def test_dv_local_warps_follow_the_race_guard():
 @pytest.mark.skipif(not _cuda_available(), reason = "needs CUDA")
 @pytest.mark.parametrize("varlen", [False, True], ids = ["dense", "varlen"])
 def test_every_dv_local_config_is_deterministic(varlen):
-    # fla issue #1327 repro: B200 + Triton 3.7.1 gives 2 of 19 differing calls at 8 warps, dense.
     import torch
     import triton
 
@@ -94,8 +93,6 @@ def test_every_dv_local_config_is_deterministic(varlen):
 
 
 def _guard_warps(capabilities, import_index, triton_above_3_8_0 = False):
-    # Run chunk_o.py's own module-level guard with a fake torch whose devices have ``capabilities``
-    # and whose import-time current device is ``import_index``: no CUDA or fla import needed.
     import ast
     import pathlib
     import types
@@ -133,8 +130,7 @@ def _guard_warps(capabilities, import_index, triton_above_3_8_0 = False):
 
 @pytest.mark.parametrize("import_index", [0, 1], ids = ["imported_on_ampere", "imported_on_blackwell"])
 def test_dv_local_guard_covers_a_blackwell_card_that_was_not_current_at_import(import_index):
-    # The autotune configs (and the autotune cache) are shared by every device in the process, so a
-    # Blackwell card anywhere in it must keep 8 warps out, whichever card was current at import.
+    # Autotune configs and cache are process-wide, so any Blackwell card must keep 8 warps out.
     assert 8 not in _guard_warps([(8, 0), (10, 0)], import_index)
     assert 8 in _guard_warps([(8, 0), (10, 0)], import_index, triton_above_3_8_0 = True)
     assert 8 in _guard_warps([(8, 0), (8, 9)], import_index)

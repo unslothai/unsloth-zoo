@@ -250,14 +250,6 @@
       "reason": "`model_location` is built from `model_type`, re-validated against [a-z0-9_]+ at the top of this function (see PR #1083); `module` / `check` / `key` come from dir() of the imported modeling file or from class and dict regexes over its inspect.getsource. Nothing here is read from a downloaded config or checkpoint."
     },
     {
-      "path": "unsloth_zoo/compiler.py",
-      "qualname": "unsloth_compile_transformers",
-      "sink": "exec",
-      "kind": "string concatenation",
-      "hash": "ffa18102ffbe15dd",
-      "reason": "`model_location` is built from `model_type`, re-validated against [a-z0-9_]+ at the top of this function (see PR #1083); `module` / `check` / `key` come from dir() of the imported modeling file or from class and dict regexes over its inspect.getsource. Nothing here is read from a downloaded config or checkpoint."
-    },
-    {
       "path": "unsloth_zoo/mlx/inference.py",
       "qualname": "_banded_source_matches",
       "sink": "compile",

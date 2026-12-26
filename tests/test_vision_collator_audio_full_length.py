@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Audio Flamingo 3 / Music Flamingo features keep their 30 s length; their encoders take a fixed 1500 positions, so the
-padding=True that ProcessorMixin passes made every training step raise."""
+"""AF3 / Music Flamingo encoders take a fixed 30 s input; padding=True broke that."""
 
 from types import SimpleNamespace
 
@@ -34,7 +20,7 @@ def _processor():
         pytest.skip("transformers has no Audio Flamingo 3")
     try:
         return transformers.AutoProcessor.from_pretrained(REPO)
-    except Exception as error:  # offline / proxy / DNS failures raise OSError, httpx or hub errors
+    except Exception as error:
         pytest.skip(f"{REPO} processor not reachable: {error}")
 
 

@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A cold select_moe_backend() inside torch.compile must not recompile its caller on the next call."""
 import pytest
 import torch
 
@@ -29,7 +28,6 @@ def test_cold_backend_selection_compiles_once(monkeypatch, mode):
         for _ in range(3):
             assert compiled(torch.ones(4)).tolist() == [2.0] * 4
         assert len(graphs) == 1
-        # Eager calls still cache the choice.
         assert M.select_moe_backend() == "native_torch" and M._SELECTED_MOE_BACKEND == "native_torch"
     finally:
         M.select_moe_backend.cache_clear()

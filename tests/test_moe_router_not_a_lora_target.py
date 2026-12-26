@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MoE router must not be an automatic LoRA target: nn.Linear routers were picked up, Llama 4 and PhiMoE routers return
-tuples PEFT cannot adapt, and a trained Qwen3-MoE mlp.gate overflowed into a merge failure (unsloth issue 3690)."""
+"""MoE routers are not automatic LoRA targets: tuple returns and merge overflow (unsloth issue 3690)."""
 
 from __future__ import annotations
 
@@ -94,7 +80,7 @@ def test_an_explicit_target_modules_list_is_left_alone():
 
 
 def test_router_leaf_is_the_only_name_skipped():
-    """Pinned so that widening the set is a decision rather than a drift."""
+    """Pinned so widening the skipped set is a deliberate decision."""
     from unsloth_zoo.peft_utils import MOE_ROUTER_MODULES
 
     assert MOE_ROUTER_MODULES == frozenset(("router",))
@@ -109,7 +95,7 @@ def test_skip_does_not_depend_on_the_model_family(model_type):
 
 
 def _router_class(family):
-    """Router class is matched by shape, not name: it has been both Llama4Router and Llama4TextRouter, so getattr on one turns a rename into a silent skip."""
+    """Match the router class by shape: its name has changed, and getattr would silently skip."""
     modeling = pytest.importorskip(f"transformers.models.{family}.modeling_{family}")
     found = sorted(
         (name, obj) for name, obj in vars(modeling).items()
@@ -126,7 +112,6 @@ def _router_class(family):
     ("phimoe", "PhimoeConfig"),
 ])
 def test_the_router_returns_a_tuple_so_peft_cannot_adapt_it(family, config_cls_name):
-    """PEFT's lora.Linear.forward reads result.dtype from the base layer's return, so a tuple router cannot be adapted; asserted on the value, not the source text."""
     import torch
 
     transformers = pytest.importorskip("transformers")
@@ -154,7 +139,7 @@ def test_the_router_returns_a_tuple_so_peft_cannot_adapt_it(family, config_cls_n
 
 
 def _build_moe(gate_parent="block", experts=True):
-    """Qwen3-MoE 4.57 layout (`mlp.gate` beside `mlp.experts`); gate_parent="router" is AfMoE's."""
+    """Qwen3-MoE 4.57 layout; gate_parent="router" is AfMoE's."""
     model = _build(router_leaf=None, model_type="qwen3_moe")
     for block in model.model.layers:
         mlp = block.mlp

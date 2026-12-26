@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""check_pip() must install into the running interpreter: a uv venv has no pip, and the `pip` on PATH is then the system one."""
+"""A uv venv has no pip, and the `pip` on PATH is then the system one."""
 
 from __future__ import annotations
 
@@ -39,7 +26,6 @@ def _version_line(site_packages):
 
 
 class _FakeShell:
-    """Answers check_pip's probes; anything not listed is "command not found"."""
 
     def __init__(self, answers, ensurepip_ok = False):
         self.answers = dict(answers)
@@ -53,7 +39,6 @@ class _FakeShell:
                 if self.ensurepip_ok:
                     self.answers[f"{llama_cpp._RUNNING_PIP} --version"] = (0, _version_line(_HERE))
                 return subprocess.CompletedProcess(command, 0 if self.ensurepip_ok else 1, stdout = "")
-            # The pip probe after ensurepip: the same interpreter as _RUNNING_PIP.
             command = f"{llama_cpp._RUNNING_PIP} {' '.join(command[3:])}"
         code, out = self.answers.get(command, (127, f"sh: 1: {command.split()[0]}: not found\n"))
         return subprocess.CompletedProcess(command, code, stdout = out)
@@ -61,7 +46,6 @@ class _FakeShell:
 
 @pytest.fixture
 def uv_venv_without_uv(monkeypatch):
-    # The running interpreter has no pip and uv is not on PATH; the system pip is.
     shell = _FakeShell({
         f"{llama_cpp._RUNNING_PIP} --version": (1, f"{sys.executable}: {_NOT_FOUND}\n"),
         "pip --version": (0, _version_line(_FOREIGN)),
@@ -75,7 +59,6 @@ def uv_venv_without_uv(monkeypatch):
 def test_pip_location_is_matched_against_this_interpreter():
     assert llama_cpp._pip_is_for_running_python(_version_line(_HERE))
     assert not llama_cpp._pip_is_for_running_python(_version_line(_FOREIGN))
-    # Output check_pip cannot parse keeps the old behaviour.
     assert llama_cpp._pip_is_for_running_python("pip 24.0\n")
 
 

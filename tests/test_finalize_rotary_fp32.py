@@ -1,26 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""finalize_huggingface_model must leave every rotary inv_freq in exact fp32.
-
-transformers 5.20 dropped the device argument from the rotary classes. The reinit
-used to pass device= unconditionally, so it raised, was skipped, and inv_freq was
-rounded to the bf16 model dtype before the final fp32 upcast (2.6e-3 relative
-error, about 2.6 rad of RoPE angle at position 1000).
-"""
+"""transformers 5.20 rotary classes take no device; inv_freq must stay exact fp32."""
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -66,7 +47,6 @@ def test_finalize_keeps_llama_inv_freq_fp32():
 
 
 class _ConfigOnlyRotary(torch.nn.Module):
-    """Rotary with the transformers >= 5.20 signature: config only, no device."""
 
     def __init__(self, config):
         super().__init__()
@@ -77,8 +57,6 @@ class _ConfigOnlyRotary(torch.nn.Module):
 
 
 def test_finalize_rebuilds_config_only_rotary_emb_local():
-    # Gemma 3 style local rotary. Pre-fix: device= raised outside any try and
-    # finalize_huggingface_model crashed.
     config = types.SimpleNamespace(
         model_type = "gemma3_text", head_dim = 32,
         rope_theta = 1000000.0, rope_local_base_freq = 10000.0,
@@ -107,9 +85,7 @@ def test_finalize_rebuilds_config_only_rotary_emb_local():
 
 
 def test_finalize_keeps_qwen2_5_vl_inv_freq_fp32():
-    # Covers the vision rotary under both names: rotary_pos_emb before
-    # transformers 5.26 and rotary_emb from 5.26 on. A vision rotary rebuilt
-    # from the text config would change shape or values here.
+    # The vision rotary is rotary_pos_emb before transformers 5.26, rotary_emb from 5.26.
     transformers = pytest.importorskip("transformers")
     try:
         from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
@@ -136,7 +112,6 @@ def test_finalize_keeps_qwen2_5_vl_inv_freq_fp32():
 
 
 class _DimFirstRotary(torch.nn.Module):
-    """Unsloth's own LlamaRotaryEmbedding signature: dim first, config as a keyword."""
 
     def __init__(self, dim = None, max_position_embeddings = 2048, base = 10000, device = None, config = None):
         super().__init__()
@@ -173,8 +148,7 @@ class _VisionConfig:
 
 
 def test_finalize_keeps_text_rotary_with_vision_in_class_name():
-    # Granite 4 Vision names its text rotary Granite4VisionTextRotaryEmbedding: it
-    # must be rebuilt from the text config, not the vision config.
+    # Granite4VisionTextRotaryEmbedding is a text rotary despite "Vision" in its name.
     text_config = types.SimpleNamespace(model_type = "granite", head_dim = 16, rope_theta = 10000.0)
     config = types.SimpleNamespace(text_config = text_config, vision_config = _VisionConfig())
 

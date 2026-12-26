@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# gpt-oss decode: static_cache_update replays transformers' one-token StaticLayer / StaticSlidingWindowLayer
-# update with fewer ops. Same cache contents, returned tensors and counters as Cache.update, step by step.
 from __future__ import annotations
 
 import json
@@ -57,7 +42,7 @@ def test_decode_updates_match_transformers(device, dtype):
         for cache in (ref, fast):
             for i in range(2):
                 cache.update(k, v, i, {"cache_position": torch.arange(3, device = device)})
-        for step in range(8):  # the 4-slot window fills on the first step, then wraps twice
+        for step in range(8):
             k, v = _kv(g, 1, device, dtype)
             position = torch.tensor([3 + step], device = device)
             for i in range(2):
@@ -77,7 +62,7 @@ def test_decode_updates_match_transformers(device, dtype):
                 (a_length, a_offset), (b_length, b_offset) = a.get_mask_sizes(1), b.get_mask_sizes(1)
                 assert a_length == b_length and torch.equal(torch.as_tensor(a_offset), torch.as_tensor(b_offset))
                 assert getattr(a, "is_empty", None) == getattr(b, "is_empty", None)
-    # The full layer every step; the sliding one once full (3 prefilled of 4 slots: from the second step).
+    # The sliding layer takes the fast path once full; without a ring, from the second step.
     assert hits == 8 + (8 if RING else 7)
 
 
@@ -90,12 +75,12 @@ def test_uncovered_calls_return_none(monkeypatch):
         for i in range(2):
             cache.update(k, v, i, {"cache_position": torch.arange(3)})
         k1, v1 = _kv(g, 1, "cpu", torch.float32)
-        assert F.static_cache_update(cache, k, v, 0) is None  # more than one token
+        assert F.static_cache_update(cache, k, v, 0) is None
         if not RING:
             assert F.static_cache_update(cache, k1, v1, 1) is None
-        assert F.static_cache_update(cache, k1, v1, 2) is None  # no such layer
-        assert F.static_cache_update(cache, k1.double(), v1.double(), 0) is None  # dtype differs from the cache
-        assert F.static_cache_update(cache, k1[:1], v1[:1], 0) is None  # batch differs
+        assert F.static_cache_update(cache, k1, v1, 2) is None
+        assert F.static_cache_update(cache, k1.double(), v1.double(), 0) is None
+        assert F.static_cache_update(cache, k1[:1], v1[:1], 0) is None
         cache.offloading = True
         assert F.static_cache_update(cache, k1, v1, 0) is None
         cache.offloading = False
@@ -105,7 +90,6 @@ def test_uncovered_calls_return_none(monkeypatch):
                 return super().update(*args, **kwargs)
         custom = Custom(layers = cache.layers)
         assert F.static_cache_update(custom, k1, v1, 0) is None
-        # An update overridden on the instance (cache or layer) is the caller's own code: left to it.
         cache.update = lambda *args, **kwargs: None
         assert F.static_cache_update(cache, k1, v1, 0) is None
         del cache.update
@@ -115,13 +99,13 @@ def test_uncovered_calls_return_none(monkeypatch):
         monkeypatch.setattr(F, "_CACHE_ENABLED", False)
         assert F.static_cache_update(cache, k1, v1, 0) is None
         monkeypatch.setattr(F, "_CACHE_ENABLED", True)
-        monkeypatch.setattr(F, "_STATIC_CLASSES", ())  # a transformers whose update code is not the verified one
+        monkeypatch.setattr(F, "_STATIC_CLASSES", ())
         assert F.static_cache_update(cache, k1, v1, 0) is None
-    assert F.static_cache_update(cache, k1, v1, 0) is None  # autograd on
+    assert F.static_cache_update(cache, k1, v1, 0) is None
 
 
 def test_cache_update_digests_cover_5_20_and_5_21():
-    # transformers 5.20 / 5.21 change Cache.update only inside its offloading branch, which the fast path declines.
+    # transformers 5.20 / 5.21 change Cache.update only in its offloading branch, which fast path declines.
     assert "f5c3ba02bbf4c5f4" in F._VERIFIED_UPDATE["Cache"]
 
 
@@ -137,7 +121,6 @@ def test_unverified_source_is_rejected(monkeypatch):
     monkeypatch.setattr(F, "_STATIC_CLASSES", None)
 
 
-# Static-cache generation: fast update on and off give the same tokens and bit-identical logits.
 _GEN = textwrap.dedent('''
     import json, os, sys
     os.environ.setdefault("UNSLOTH_MODEL_NAME", "unsloth/gpt-oss-test")
@@ -195,7 +178,6 @@ def _gen(tmp_path, flag):
 def test_static_cache_generation_is_bit_identical(tmp_path):
     on, off = _gen(tmp_path, "1"), _gen(tmp_path, "0")
     assert off["calls"] == 0
-    # 19 decode steps x 2 full layers, plus the sliding layers once their 6-slot window is full (9-token prompt).
     assert on["calls"] >= 19 * 2 + 18 * 2, on["calls"]
     assert on["tokens"] == off["tokens"]
     assert on["scores"] == off["scores"]
