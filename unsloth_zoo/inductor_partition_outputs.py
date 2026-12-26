@@ -14,11 +14,10 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Inductor cuts a graph into pieces around ops that must stay outside a CUDA graph (Tag.cudagraph_unsafe). With
-memory_planning (patch_torch_compile turns it on) MemoryPlanner gives a piece's results no lifetime past their last use inside that
-piece, so results handed to the next piece shared one address and overwrote each other: 4-bit DoRA with block CUDA graphs
-trained with a NaN loss. Only forward passes without gradients are planned, such as the first pass of a checkpointed block.
-Here a piece's results count as outputs, as the whole graph's do. Graphs of one piece compile to the same code."""
+"""Inductor cuts a graph into pieces around ops that must stay outside a CUDA graph. In a pass without gradients
+memory_planning (patch_torch_compile turns it on) ends the lifetime of a piece's results at their last use inside that piece,
+so results handed to the next piece shared one address: 4-bit DoRA with block CUDA graphs trained with a NaN loss.
+Here they count as outputs, as the whole graph's results do. Graphs of one piece compile to the same code."""
 
 import functools
 import os
@@ -41,7 +40,7 @@ def _output_names(signature):
 
 
 def _tag_inductor_cache():
-    # The FX graph cache key does not see this patch: a warm cache would keep serving the wrong code.
+    # The FX graph cache key does not see this patch.
     try:
         import torch.compiler.config as config
     except Exception:
