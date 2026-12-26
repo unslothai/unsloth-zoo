@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""AMD aiter Flash Attention as a transformers attention backend (transformers 4.50+; compiler.py rewrites miss modern
-models); takes (B, H, S, D) and returns (B, S, H, D); unsafe cases fall back to SDPA, so never a behaviour change."""
 
 import os
 
@@ -27,12 +12,11 @@ __all__ = ["patch_amd_aiter_attention", "aiter_attention_forward"]
 
 _DISABLE_ENV = "UNSLOTH_DISABLE_AITER"
 
-# Reported once per failure kind: a silent SDPA fallback was 20% slower (#18924).
 _REPORTED = set()
 
 
 def _report_fallback(kind, detail = None):
-    # Eager only: a compiler-disabled reporter would raise under fullgraph = True instead of falling back.
+    # Eager only: a compiler-disabled reporter would raise under fullgraph = True.
     if torch.compiler.is_compiling():
         return
     if kind == "raised":
@@ -49,17 +33,17 @@ def _report_fallback(kind, detail = None):
         f"Set {_DISABLE_ENV}=1 to skip aiter."
     )
 
-# flash_attn_func applies 1/sqrt(head_dim) itself and takes no softmax_scale, so a model with a different scale must not take this path.
+# flash_attn_func applies 1/sqrt(head_dim) itself and takes no softmax_scale.
 _SCALE_RTOL = 1e-6
 
-# Ignored kwargs: RoPE pre-applied to q/k, cache outside (transformers 4.57.6, 5.0.0, 5.14.1).
+# RoPE is already applied to q/k and the cache is handled outside.
 _BENIGN_KWARGS = frozenset((
     "position_ids", "use_cache", "cache_position", "past_key_value",
     "past_key_values", "layer_idx", "layer_head_mask", "output_attentions",
     "head_mask", "sliding_window", "position_bias",
 ))
 
-# Result-changing: flash_attn_func lacks windowing, position_bias (>=5.14), softcap, s_aux.
+# flash_attn_func does not support these, and they change the result.
 _SEMANTIC_KWARGS = (
     "sliding_window", "position_bias", "softcap", "logit_softcapping",
     "s_aux", "attention_chunk_size", "head_mask",
@@ -77,7 +61,6 @@ def aiter_attention_forward(
     is_causal = None,
     **kwargs,
 ):
-    """Use aiter when provably safe, else stock SDPA; signature matches transformers sdpa_attention_forward on 4.51 through 5.x."""
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
     def _fallback():
@@ -89,12 +72,11 @@ def aiter_attention_forward(
     if os.environ.get(_DISABLE_ENV, "0") == "1":
         return _fallback()
 
-    # Gate cached at import, so recheck: is_hip is uncached; ROCm reports device.type cuda.
+    # The backend gate is cached at import, so recheck; ROCm reports device.type cuda.
     from unsloth_zoo.device_type import is_hip
     if not is_hip() or not query.is_cuda:
         return _fallback()
 
-    # Needs the probability matrix, which a fused kernel never materialises.
     if kwargs.get("output_attentions", False) or kwargs.get("head_mask") is not None:
         return _fallback()
 
@@ -119,7 +101,7 @@ def aiter_attention_forward(
         _report_fallback("unavailable", query.device)
         return _fallback()
 
-    # aiter aligns causal masks bottom-right while SDPA aligns top-left, so they agree only with no explicit mask and equal q/k lengths.
+    # aiter aligns causal masks bottom-right, SDPA top-left: they agree only for equal q/k lengths.
     if attention_mask is not None or query.shape[-2] != key.shape[-2]:
         return _fallback()
     if dropout:
@@ -129,7 +111,7 @@ def aiter_attention_forward(
     if query.dtype not in (torch.float16, torch.bfloat16):
         return _fallback()
 
-    # aiter asserts return_lse when any input requires grad and it is omitted here, so the fast path is inference only.
+    # aiter asserts return_lse when any input requires grad, so this path is inference only.
     if query.requires_grad or key.requires_grad or value.requires_grad:
         return _fallback()
 
@@ -152,7 +134,6 @@ def aiter_attention_forward(
             causal = True,
         )
     except Exception as e:
-        # Unsupported head dim, arch mismatch or a JIT build failure degrades to SDPA instead of killing the forward pass.
         _report_fallback("raised", e)
         return _fallback()
     if attn_output is None:
@@ -162,11 +143,10 @@ def aiter_attention_forward(
 
 
 def patch_amd_aiter_attention():
-    """Register `aiter` as an attention backend when the hardware supports it."""
     try:
         from unsloth_zoo.device_type import get_amd_attention_implementation
         if get_amd_attention_implementation() != "amd_aiter":
-            return  # NVIDIA, Intel, CPU, MLX, ROCm < 7, or an unsupported arch
+            return
         from transformers.modeling_utils import AttentionInterface
     except Exception as e:
         return raise_error("amd_aiter_attention", e)

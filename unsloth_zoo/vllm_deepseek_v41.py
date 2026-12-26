@@ -1,27 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fast_inference for DeepSeek-V4.1 (model_type deepseek_v41).
-
-vLLM's DeepseekV41ForCausalLM keeps the text model at language_model.model with the release's layer names
-(attn.fused_wqa_wkv, attn.wo_a, ffn.experts.routed_experts.w13_weight, hc_attn_fn, engram.embed_tokens, ...).
-Unsloth trains the native text model (unsloth.models.deepseek_v41). Every training tensor is handed out here as
-a view of vLLM's storage under the native name, and the native model is rebuilt around those views, so one copy
-of the weights serves both rollouts and training. Anything that cannot be a view is refused, never copied.
-"""
+"""Training tensors are views of vLLM's storage under native names; what cannot be a view is refused."""
 
 __all__ = [
     "is_deepseek_v41_config",
@@ -64,8 +44,7 @@ pass
 
 
 def deepseek_v41_fast_inference_refusal(config, load_in_4bit = False, load_in_8bit = False):
-    """Why fast_inference cannot share this DeepSeek-V4.1 checkpoint with training, else None. Config only, so it
-    runs before vLLM allocates anything."""
+    """Reason fast_inference can't share this checkpoint, else None; reads only config, before vLLM allocates."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not is_deepseek_v41_config(config): return None
     if load_in_4bit or load_in_8bit:
@@ -88,8 +67,7 @@ pass
 
 
 def deepseek_v41_engine_args(config, is_vision_model = False):
-    """vLLM engine arguments for a DeepSeek-V4.1 text load: Unsloth's native port is a text model, so the vision
-    tower is not built (vLLM stubs it when the image limit is 0)."""
+    """Unsloth's native port is text only; vLLM stubs the vision tower when the image limit is 0."""
     # All Unsloth Zoo code licensed under LGPLv3
     if is_vision_model:
         raise NotImplementedError(
@@ -105,10 +83,7 @@ pass
 
 
 def deepseek_v41_attention_backend(capability = None):
-    """vLLM attention backend for rollouts that should match training. vLLM's default DeepSeek-V4.1 backends
-    (FlashMLA, mega attention) keep the KV cache in fp8 (fp8_ds_mla), which the 16-bit training model does not
-    see; on SM10x FlashInfer's sparse MLA keeps it in bfloat16. UNSLOTH_DSV41_VLLM_ATTENTION_BACKEND picks one
-    ("vllm" keeps vLLM's choice)."""
+    """vLLM's default backends keep the KV cache in fp8, unlike training; on SM10x FlashInfer uses bfloat16."""
     # All Unsloth Zoo code licensed under LGPLv3
     chosen = os.environ.get("UNSLOTH_DSV41_VLLM_ATTENTION_BACKEND", "").strip()
     if chosen.lower() in ("vllm", "default"): return None
@@ -180,9 +155,7 @@ pass
 
 
 def get_deepseek_v41_vllm_state_dict(vllm_internals, config):
-    """Native-name views of every tensor in vLLM's DeepSeek-V4.1 text model. Refuses quantized or repacked
-    weights, and any vLLM language-model tensor this mapping does not cover (an unshared tensor would silently
-    diverge between rollouts and training)."""
+    """Refuses uncovered tensors: an unshared tensor would silently diverge between rollouts and training."""
     # All Unsloth Zoo code licensed under LGPLv3
     from unsloth_zoo.empty_model import vllm_moe_expert_descriptor
 
@@ -319,8 +292,7 @@ pass
 
 
 def _native_model_class_and_config(config):
-    """Unsloth's native DeepSeek-V4.1 CausalLM (or transformers' own, when it ships one) and the config in its
-    class: vLLM registers its own DeepseekV41Config with AutoConfig, which the native model does not accept."""
+    """vLLM registers its own DeepseekV41Config with AutoConfig, which the native model does not accept."""
     from unsloth_zoo.temporary_patches.deepseek_v41 import _modeling
     modeling = _modeling()
     model_class = getattr(modeling, "DeepseekV41ForCausalLM", None) if modeling is not None else None
