@@ -1,4 +1,4 @@
-"""The compressed int / MXFP4 export planners open each shard once for its cross-shard companions."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import gc
 import os
@@ -38,7 +38,7 @@ def _counting_safe_open(monkeypatch):
 
 
 def _write_int_shards(root, shards = 4):
-    """Every module's packed weight in shard 0; its scale and shape spread round robin over the others."""
+    """Packed weights sit in shard 0; scales and shapes are round robin over the other shards."""
     gen = torch.Generator().manual_seed(0)
     files = {f"s{i}.safetensors": {} for i in range(shards)}
     for m in range(N):
@@ -97,7 +97,7 @@ def test_int_planner_opens_each_shard_once_for_companions(tmp_path, monkeypatch)
     want = _plan_compressed_int_rewrite(root, filenames, INT_SCHEMES)
     calls, live = _counting_safe_open(monkeypatch)
     plan = _plan_compressed_int_rewrite(root, filenames, INT_SCHEMES)
-    # One inventory pass plus one companion pass per shard holding companions (s1..s3), not one per companion.
+    # One inventory pass plus one companion pass per shard holding companions (s1..s3).
     assert len(calls) == len(filenames) + 3, calls
     assert live == [0, 1]
     assert len(plan["elsewhere"]) == 2 * N
@@ -106,7 +106,7 @@ def test_int_planner_opens_each_shard_once_for_companions(tmp_path, monkeypatch)
     names = set(want["elsewhere"])
     direct = _direct(root, filenames, names)
     _assert_same(plan["elsewhere"], {k: direct[k] for k in want["elsewhere"]})
-    # No reader outlives planning: once the tensors go, nothing maps a shard, so every one can be replaced.
+    # No shard may stay mapped after planning, so every one can be replaced.
     del plan, want, direct
     gc.collect()
     assert _mapped(root) == []

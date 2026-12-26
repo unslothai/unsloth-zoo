@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""The row-major NVFP4 expert decode (flat kernel) is bitwise equal to the 2-D tile kernel and the torch reference."""
 import pytest
 import torch
 
@@ -15,7 +14,7 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available() or not pe._HAS_TRITON, r
 def _stack(E, N, K, parts, multiply, seed = 0):
     g = torch.Generator(device = "cuda").manual_seed(seed)
     codes = torch.randint(0, 256, (E, N, K // 2), device = "cuda", dtype = torch.uint8, generator = g)
-    # every finite e4m3 byte (subnormals and negative scales included); 0x7F / 0xFF are NaN
+    # all finite e4m3 bytes; 0x7F / 0xFF are NaN
     scales = torch.randint(0, 256, (E, N, K // 16), device = "cuda", dtype = torch.uint8, generator = g)
     scales = torch.where((scales & 127) == 127, scales - 1, scales)
     glob = torch.rand((E, parts), device = "cuda", generator = g) * 3 + 0.25
@@ -23,7 +22,7 @@ def _stack(E, N, K, parts, multiply, seed = 0):
 
 
 def _same(out, want):
-    """Bitwise, except fp16 zeros on gfx1151 (ROCm), whose fused kernels store -0.0 as +0.0."""
+    """fp16 zero signs are ignored: gfx1151 (ROCm) fused kernels store -0.0 as +0.0."""
     if out.dtype == torch.float16:
         nz = want != 0
         return torch.equal(out == 0, ~nz) and torch.equal(out[nz].view(torch.int16), want[nz].view(torch.int16))
@@ -85,7 +84,7 @@ def test_flat_token_counts_and_slices(monkeypatch, flat, shape):
     assert torch.equal(got.view(torch.int16), tile.view(torch.int16))
     for e in (1, 3, 4):
         assert torch.equal(got[e], out[e])
-    # expert slices (what dequantize_experts passes) start at 8-byte aligned offsets
+    # expert slices (as dequantize_experts passes) start at 8-byte aligned offsets
     for a, b in [(1, 4), (5, 6)]:
         s = pe.nvfp4_experts_dequantize(codes[a:b], scales[a:b], glob[a:b], torch.bfloat16)
         assert pe._flat_decode_ok(codes[a:b])
@@ -120,7 +119,6 @@ def test_flat_decode_traces_without_graph_break(monkeypatch):
 
 
 class _Codes:
-    """Packed codes on a CUDA device, for the gate alone (no GPU needed)."""
     device, shape = torch.device("cuda", 0), (2, 4, 8)
 
     def is_contiguous(self):
@@ -132,7 +130,7 @@ class _Codes:
 
 @pytest.mark.parametrize("hip,version,cap,env,want", [
     (None, None, (12, 0), "", True),
-    (None, None, (10, 0), "", False),  # B200: the tile kernel is faster
+    (None, None, (10, 0), "", False),
     (None, None, (9, 0), "", False),
     ("7.0", None, (12, 0), "", False),
     (None, "2.11.0+rocm7.14.0", (12, 0), "", False),  # ROCm SDK wheel without torch.version.hip (gfx1200 is 12.0)

@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""transformers >= 5.23 Mxfp4GptOssMLP.forward calls experts.forward_routed; Unsloth's experts must answer it."""
 import contextlib
 import importlib.util
 import os
@@ -70,7 +69,7 @@ def test_upstream_mlp_calls_only_what_the_experts_define(experts_cls):
 
 @pytest.mark.parametrize("unsloth_experts", [True, False])
 def test_upstream_mlp_routes_unsloth_experts_itself(experts_cls, monkeypatch, unsloth_experts):
-    # Hub routing objects can come from another triton_kernels API generation than Unsloth's experts run on.
+    # Hub routing objects can come from another triton_kernels API generation than Unsloth's experts.
     mlp_cls = getattr(M, "Mxfp4GptOssMLP", None)
     if mlp_cls is None or hasattr(M, "mlp_forward"):
         pytest.skip(reason = "transformers < 5.22 routes through the module level mlp_forward, patched separately")

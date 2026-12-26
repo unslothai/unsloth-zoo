@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""Buffer teardown must run gc.collect() before empty_cache(): a cycle-only tensor is still allocated then, so its block stays cached until the next empty_cache()."""
-
 from __future__ import annotations
 
 import ast
@@ -40,5 +38,5 @@ def test_gc_collect_runs_before_empty_cache(function_name):
     collects = [line for line, name in calls if name == "collect"]
     empties = [line for line, name in calls if name == "empty_cache"]
     assert collects and empties, f"{function_name} no longer frees caches"
-    # The last teardown pair: the collect must come first.
+    # The collect must precede the last empty_cache.
     assert max(collects) < max(empties), calls

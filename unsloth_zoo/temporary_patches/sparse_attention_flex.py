@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Flex sparse attention above the indexer budget; needs CUDA sm80+/ROCm with Triton, bf16/fp16, q_len >= 16, no dropout
-or output_attentions, outside torch.compile; failures latch to dense; UNSLOTH_SPARSE_ATTN_FLEX=0 and
-UNSLOTH_SPARSE_INDEXER_CHUNKED=0 disable; transformers >= 5.17."""
+"""Flex sparse attention above the indexer budget; failures latch to dense."""
 
 __all__ = [
     "patch_minimax_m3_sparse_flex",
@@ -49,9 +34,7 @@ def _modeling(name):
 
 
 def _indexer_base(cls, model_type, skip_forward, skip_installer):
-    """Returns (upstream forward, forward to delegate within-budget calls to), or None; the exact skip installs first so
-    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over.
-    `skip_forward` may be a tuple (DSA: the pre-5.26 and the 5.26+ compressed skip forwards)."""
+    """The exact skip installs first, so its bitwise-identical path runs whichever patch loads first."""
     skip_installer()
     current = cls.forward
     if current in (skip_forward if isinstance(skip_forward, tuple) else (skip_forward,)):
@@ -78,9 +61,6 @@ def _dsa_min_keys():
     return None
 
 
-# --------------------------------------------------------------------------------------
-# MiniMax M3
-# --------------------------------------------------------------------------------------
 _MINIMAX_ATTN_NEEDLES = (
     "block_indices = self.indexer(hidden_states, position_embeddings, past_key_values, position_ids)",
     "attention_mask = self.indexer.build_block_mask(",
@@ -122,8 +102,7 @@ def _release_failure(error):
     gc.collect()
 
 
-# Inside Unsloth's decoder-layer compile, the mask build and flex call run outside the graph (one break per layer, like
-# its flex split mode), since inside a larger graph they miscompiled; within the budget nothing leaves.
+# Inside a larger compiled graph the mask build and flex call miscompiled, so they run outside it.
 _flex_or_none_outside = torch.compiler.disable(_flex_or_none)
 _minimax_select_outside = torch.compiler.disable(_sb.minimax_m3_select_blocks)
 _minimax_select_compressed_outside = torch.compiler.disable(_sb.minimax_m3_select_blocks_compressed)
@@ -153,8 +132,7 @@ def unsloth_minimax_m3_indexer_forward(self, hidden_states, position_embeddings,
 
 
 def unsloth_minimax_m3_compressed_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache = None, **kwargs):
-    """transformers 5.26+ indexer (count mask, keys through update_compressed_states): query-chunked scoring when the
-    keys span more blocks than index_topk_blocks; otherwise the exact skip (or upstream when the skip is off)."""
+    """transformers 5.26+ indexer: chunked scoring when the keys span more than index_topk_blocks blocks."""
     if sparse_indexer_chunked_enabled() and attention_mask is not None and attention_mask.ndim == 2:
         # The count mask has one entry per key slot plus one; without a cache the keys are this call's tokens.
         k_len = hidden_states.shape[1] if cache is None else attention_mask.shape[-1] - 1
@@ -279,9 +257,7 @@ def patch_minimax_m3_sparse_flex():
         logger.info("Unsloth: MiniMax M3 sparse attention runs on flex attention above the selection budget.")
 
 
-# transformers 5.26+: the indexer takes the cumulative-count mask, stores its keys through update_compressed_states and
-# returns (block ids, token ids); the attention builds its mask from the token ids (build_attention_mask_from_topk), so
-# only the indexer is patched there (query-chunked scoring above the budget) and the attention stays upstream (no flex).
+# transformers 5.26+ attention builds its mask from token ids, so only the indexer is patched there.
 _MINIMAX_COMPRESSED_NEEDLES = (
     "idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)",
     "scores = torch.matmul(idx_q.float(), idx_k.float().transpose(-1, -2))",
@@ -329,9 +305,6 @@ def _install_minimax_compressed_indexer(m, indexer, base):
 TEMPORARY_PATCHES.append(patch_minimax_m3_sparse_flex)
 
 
-# --------------------------------------------------------------------------------------
-# DSA: DeepSeek V3.2 and GLM-MoE-DSA
-# --------------------------------------------------------------------------------------
 _DSA_ATTN_NEEDLES = (
     "key_states, value_states = self.expand_kv(k_pass, k_rot)",
     "attention_mask[:, 0, :, :],",

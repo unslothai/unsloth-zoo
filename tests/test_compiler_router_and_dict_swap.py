@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Routers stay compiled; dict swaps are exact-class only (substring broke Jamba's attention)."""
+"""Dict swaps are exact-class only: substring matching broke Jamba's attention."""
 
 import json
 import os
@@ -56,7 +43,7 @@ print("RESULT " + json.dumps(out))
 '''
 
 
-# Routers use their own compile mode, not the caller's; UNSLOTH_COMPILE_DISABLE=1 skips them.
+# Routers ignore the caller's compile mode; UNSLOTH_COMPILE_DISABLE=1 skips them.
 @pytest.mark.parametrize(
     "compile_disable, expected_prefix",
     [(None, "torch_compile_with_fallback("), ("1", "torch_compiler_disable_unless_decode")],

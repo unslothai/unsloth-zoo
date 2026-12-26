@@ -1,12 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""Regression pins for past zoo bugs: each test catches its bug class re-appearing on main (not the fix path) and cites the introducing commit or PR."""
 
 from __future__ import annotations
 
@@ -15,11 +8,8 @@ import importlib
 import pytest
 
 
-# A missing comma in __all__ concatenates literals silently, breaking `import *` (issue 617).
-
 
 def test_temporary_patches_utils_all_entries_are_valid_attributes():
-    """Every name in `__all__` must be a real attribute on the module."""
     from unsloth_zoo.temporary_patches import utils
 
     missing = [
@@ -36,7 +26,6 @@ def test_temporary_patches_utils_all_entries_are_valid_attributes():
 
 
 def test_temporary_patches_utils_no_concatenated_all_entries():
-    """Flags jammed names (`raise_errorUnpack`), not pure ALL_CAPS (`KWARGS_TYPE`)."""
     from unsloth_zoo.temporary_patches import utils
     import re
 
@@ -46,7 +35,7 @@ def test_temporary_patches_utils_no_concatenated_all_entries():
         if name.startswith("_"):
             continue
         if "_" not in name:
-            continue  # pure CamelCase or lowercase -- not the bug class.
+            continue
         if camel_boundary.search(name):
             suspicious.append(name)
     assert not suspicious, (
@@ -57,7 +46,6 @@ def test_temporary_patches_utils_no_concatenated_all_entries():
 
 
 def test_temporary_patches_utils_known_public_names_present():
-    """Pin specific public names that downstream patches import."""
     from unsloth_zoo.temporary_patches import utils
 
     expected = ["raise_error", "Unpack", "patch_function"]
@@ -70,13 +58,10 @@ def test_temporary_patches_utils_known_public_names_present():
         )
 
 
-# higher_precision_softmax re-runs must not append a duplicate .to(x.dtype) cast (PR 631).
-
 
 def test_higher_precision_softmax_idempotent():
     from unsloth_zoo.compiler import higher_precision_softmax
 
-    # Sample source pulled from the docstring of the function itself.
     src = (
         "attn_weights = nn.functional.softmax(attn_weights, dim=-1)\n"
         "probs = F.softmax(combined_logits, dim=-1)\n"
@@ -94,7 +79,6 @@ def test_higher_precision_softmax_idempotent():
 
 
 def test_higher_precision_softmax_does_not_double_cast():
-    """An already-rewritten call must not gain a second `.to(x.dtype)`."""
     from unsloth_zoo.compiler import higher_precision_softmax
 
     already_rewritten = (
@@ -114,15 +98,12 @@ def test_higher_precision_softmax_does_not_double_cast():
 
 
 def test_device_synchronize_tolerates_partial_backend():
-    """`device_synchronize()` must not raise on a minimal stub backend."""
     from unsloth_zoo.device_type import device_synchronize
 
-    # On the GPU-free harness this resolves to a stub; the partial-backend guards live inside the implementation.
     device_synchronize()
 
 
 def test_device_type_module_has_expected_helpers():
-    """Pins the public API that downstream zoo, unsloth and Unsloth code calls; a rename or removal breaks consumers silently with AttributeError at train time."""
     import unsloth_zoo.device_type as dt
 
     expected = [
@@ -134,8 +115,6 @@ def test_device_type_module_has_expected_helpers():
         f"unsloth_zoo.device_type missing expected helpers: {missing}"
     )
 
-
-# Missing `RL_REPLACEMENTS[name] = fn` after the GRPO refactor fails silently; pins API keys.
 
 
 def test_rl_replacements_registration_survived_grpo_refactor():
@@ -155,7 +134,7 @@ def test_rl_replacements_registration_survived_grpo_refactor():
     )
 
 
-# BlockMask from flex_attention reaches eager attention, crashing with TypeError on +=; PR 690.
+# PR 690: BlockMask from flex_attention reaching eager attention raises TypeError on +=.
 
 
 def test_gpt_oss_wrap_has_flex_attention_inference_guard():
@@ -194,7 +173,7 @@ def test_gpt_oss_wrap_has_flex_attention_inference_guard():
 
 
 def test_gpt_oss_patched_model_forward_has_flex_attention_guard():
-    """Patched forward needs its own _attn_implementation == 'flex_attention' guard, not wrap's"""
+    """The patched forward needs its own flex_attention guard, separate from wrap's."""
     import ast
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss as _M
@@ -223,7 +202,7 @@ def test_gpt_oss_patched_model_forward_has_flex_attention_guard():
 
 
 def test_gpt_oss_eager_attention_aligns_kv_to_mask():
-    """Check each forward separately, not by global callsite count, so a shared closure still passes."""
+    """Each forward is checked separately so that a shared closure still passes."""
     import ast
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss as _M
@@ -295,7 +274,7 @@ def _install_fake_bnb_and_peft(monkeypatch, bnb_version, with_peft_leaf=True):
     import sys
     import types
 
-    # The function under test sets UNSLOTH_PATCHED=1; monkeypatch.setenv registers the key so the pre-test state, even absence, is restored.
+    # monkeypatch.setenv makes teardown restore UNSLOTH_PATCHED, which the function under test sets.
     import os
     monkeypatch.setenv("UNSLOTH_PATCHED", os.environ.get("UNSLOTH_PATCHED", "0"))
 
@@ -344,7 +323,6 @@ def _install_fake_bnb_and_peft(monkeypatch, bnb_version, with_peft_leaf=True):
 
 
 def test_patch_compiling_bitsandbytes_old_bnb_wraps_without_nameerror(monkeypatch):
-    """Issue 311: no NameError on Python 3.13+ with bnb < 0.46.0; forwards dynamo-disabled."""
     from unsloth_zoo.patching_utils import patch_compiling_bitsandbytes
 
     bnb_modules, peft_leaf = _install_fake_bnb_and_peft(monkeypatch, "0.45.5")
@@ -362,7 +340,6 @@ def test_patch_compiling_bitsandbytes_old_bnb_wraps_without_nameerror(monkeypatc
 
 
 def test_patch_compiling_bitsandbytes_idempotent(monkeypatch):
-    """A second call must not re-wrap already wrapped forwards."""
     from unsloth_zoo.patching_utils import patch_compiling_bitsandbytes
 
     bnb_modules, _ = _install_fake_bnb_and_peft(monkeypatch, "0.45.5")
@@ -376,7 +353,6 @@ def test_patch_compiling_bitsandbytes_idempotent(monkeypatch):
 
 
 def test_patch_compiling_bitsandbytes_new_bnb_is_noop(monkeypatch):
-    """bitsandbytes >= 0.46.0 supports torch.compile, so nothing gets wrapped; checked at the exact 0.46.0 boundary."""
     from unsloth_zoo.patching_utils import patch_compiling_bitsandbytes
 
     bnb_modules, peft_leaf = _install_fake_bnb_and_peft(monkeypatch, "0.46.0")
@@ -387,7 +363,6 @@ def test_patch_compiling_bitsandbytes_new_bnb_is_noop(monkeypatch):
 
 
 def test_patch_compiling_bitsandbytes_missing_peft_helpful_error(monkeypatch):
-    """A missing peft leaf must raise the actionable install message with the original ImportError chained, not a bare NameError or ImportError."""
     import pytest
     from unsloth_zoo.patching_utils import patch_compiling_bitsandbytes
 
@@ -402,7 +377,6 @@ def test_patch_compiling_bitsandbytes_missing_peft_helpful_error(monkeypatch):
 
 # Gemma-4 E-series KV sharing: use_cache=False plus checkpointing (transformers issue 45242).
 def test_gemma4_kv_shared_patches_registered():
-    """Both patch functions stay registered AND wire the carrier (not bare return stubs)."""
     import inspect
     from unsloth_zoo.temporary_patches import gemma4 as _M
     from unsloth_zoo.temporary_patches.common import TEMPORARY_PATCHES
@@ -420,7 +394,6 @@ def test_gemma4_kv_shared_patches_registered():
 
 
 def test_gemma4_shared_kv_carrier_semantics():
-    """Carrier exposes only shared_layers + a no-op update, so non-shared layers stay cache-free."""
     from unsloth_zoo.temporary_patches.gemma4 import _Gemma4SharedKVCarrier
     c = _Gemma4SharedKVCarrier()
     assert c.shared_layers == {}
@@ -432,7 +405,6 @@ def test_gemma4_shared_kv_carrier_semantics():
 
 
 def test_gemma4_capability_gate(monkeypatch):
-    """needs_cache() is True while the attention forward lacks shared_kv_states and False once it has it; uses a synthetic module, not the installed transformers."""
     import sys, types, inspect
     from unsloth_zoo.temporary_patches import gemma4 as _M
 
@@ -460,7 +432,6 @@ def test_gemma4_capability_gate(monkeypatch):
 
 
 def test_gemma4_attention_carrier_substitution():
-    """The wrapper supplies the carrier only when past_key_values is None; a real cache and the no-carrier case pass through unchanged."""
     from unsloth_zoo.temporary_patches.gemma4 import (
         _make_gemma4_attention_carrier_forward, _Gemma4SharedKVCarrier,
     )
@@ -484,7 +455,6 @@ def test_gemma4_attention_carrier_substitution():
 
 
 def test_gemma4_clear_shared_kv_carrier_releases_kv():
-    """clear drops the pinned K/V and removes the module attr so no_grad/eval forwards do not keep the carrier alive; no-op without a carrier."""
     from unsloth_zoo.temporary_patches.gemma4 import (
         _Gemma4SharedKVCarrier, _gemma4_clear_shared_kv_carrier,
     )
@@ -510,13 +480,12 @@ def test_gemma4_clear_shared_kv_carrier_releases_kv():
     assert not hasattr(a1, "_unsloth_shared_kv_carrier")
 
     model2 = _Model()
-    _gemma4_clear_shared_kv_carrier(model2)  # no _unsloth_gemma4_attns -> no error
+    _gemma4_clear_shared_kv_carrier(model2)
     model3 = _Model(); model3._unsloth_gemma4_attns = []
-    _gemma4_clear_shared_kv_carrier(model3)  # empty list -> no error
+    _gemma4_clear_shared_kv_carrier(model3)
 
 
 def test_gemma4_force_nonreentrant_checkpointing(monkeypatch):
-    """Overrides _gradient_checkpointing_func on checkpointed gemma-4 layers with a NON-reentrant pristine checkpoint past Unsloth's smart-GC shim; others untouched."""
     import functools
     import torch.utils.checkpoint as _ckpt
     from unsloth_zoo.temporary_patches import gemma4 as g4
@@ -526,15 +495,15 @@ def test_gemma4_force_nonreentrant_checkpointing(monkeypatch):
         return ("pristine", use_reentrant)
     def unsloth_checkpoint(function, *args, **kw):
         return "shim"
-    unsloth_checkpoint.__name__ = "unsloth_checkpoint"  # reentrant-forcing shim
+    unsloth_checkpoint.__name__ = "unsloth_checkpoint"
     def unsloth_offloaded_gradient_checkpoint(function, *args, **kw):
         return "shim2"
     unsloth_offloaded_gradient_checkpoint.__name__ = "unsloth_offloaded_gradient_checkpoint"
-    # Simulates stacked Unsloth shims where checkpoint and _old_checkpoint are both shims, so the import-captured pristine checkpoint must be used.
+    # With both checkpoint and _old_checkpoint shimmed, the import-captured pristine must be used.
     monkeypatch.setattr(_ckpt, "checkpoint", unsloth_checkpoint, raising=False)
     monkeypatch.setattr(_ckpt, "_old_checkpoint", unsloth_offloaded_gradient_checkpoint, raising=False)
     monkeypatch.setattr(g4, "_PRISTINE_TORCH_CHECKPOINT", _pristine, raising=False)
-    # Real GC patching may stash a set-once pristine on the live module; clear it so the import-captured and _old_checkpoint-unwrap paths are exercised.
+    # Clear any stashed pristine so the import-captured and _old_checkpoint paths are exercised.
     monkeypatch.delattr(_ckpt, "_unsloth_pristine_checkpoint", raising=False)
 
     Gemma4TextAttention = type("Gemma4TextAttention", (), {})
@@ -547,21 +516,20 @@ def test_gemma4_force_nonreentrant_checkpointing(monkeypatch):
             self.gradient_checkpointing = gc
             self._gradient_checkpointing_func = existing
 
-    # `on` carries a user checkpoint kwarg (preserve_rng_state=False) that must survive.
+    # This user checkpoint kwarg must survive the override.
     on = _Layer(Gemma4TextAttention, True, is_shared=True,
                 existing=functools.partial(unsloth_checkpoint, use_reentrant=True, preserve_rng_state=False))
-    off = _Layer(Gemma4TextAttention, False)  # not checkpointed -> untouched
-    other = _Layer(OtherAttention, True)      # non-gemma-4 -> untouched
+    off = _Layer(Gemma4TextAttention, False)
+    other = _Layer(OtherAttention, True)
 
     class _Model:
-        # modules() must expose the attentions so the fix can detect KV sharing.
+        # modules() must expose the attentions so KV sharing can be detected.
         def modules(self):
             return [self, on, on.self_attn, off, off.self_attn, other, other.self_attn]
     m = _Model()
 
     _gemma4_force_nonreentrant_checkpointing(m)
 
-    # Non-E-series gemma-4 (no shared layer) must be a strict no-op.
     plain = _Layer(Gemma4TextAttention, True)
     class _ModelNoShare:
         def modules(self):
@@ -578,7 +546,6 @@ def test_gemma4_force_nonreentrant_checkpointing(monkeypatch):
     assert off._gradient_checkpointing_func == "ORIG", "non-checkpointed layer left alone"
     assert other._gradient_checkpointing_func == "ORIG", "non-gemma-4 layer left alone"
 
-    # Fallback: when no import-captured pristine, unwrap _old_checkpoint past the shim.
     monkeypatch.setattr(g4, "_PRISTINE_TORCH_CHECKPOINT", None, raising=False)
     monkeypatch.setattr(_ckpt, "_old_checkpoint", _pristine, raising=False)
     on2 = _Layer(Gemma4TextAttention, True, is_shared=True)
@@ -590,22 +557,19 @@ def test_gemma4_force_nonreentrant_checkpointing(monkeypatch):
 
 
 def test_gemma4_pristine_checkpoint_recovered_via_set_once_capture(monkeypatch):
-    """Smart GC stacked on an offloaded shim leaves _old_checkpoint pointing at the first shim, so the set-once capture
-    taken before any shim must supply the pristine fn."""
     import torch.utils.checkpoint as _ckpt
     from unsloth_zoo import gradient_checkpointing as gc
     from unsloth_zoo.temporary_patches import gemma4 as g4
 
-    real = _ckpt.checkpoint  # genuine torch fn in the test process (no shim installed)
+    real = _ckpt.checkpoint
 
     monkeypatch.setattr(g4, "_PRISTINE_TORCH_CHECKPOINT", None, raising=False)
     monkeypatch.delattr(_ckpt, "_unsloth_pristine_checkpoint", raising=False)
 
-    # First GC patch captures the pristine before any shim stacks.
     gc._capture_pristine_checkpoint_once()
     assert getattr(_ckpt, "_unsloth_pristine_checkpoint", None) is real
 
-    # Stacks two shims: the module-level _old_checkpoint ends at the first shim, so unwrapping it alone would only ever reach a shim.
+    # With two stacked shims, unwrapping _old_checkpoint alone would only reach a shim.
     def unsloth_offloaded_gradient_checkpoint(*a, **k):
         raise AssertionError("a shim must never be returned as the pristine checkpoint")
     unsloth_offloaded_gradient_checkpoint.__name__ = "unsloth_offloaded_gradient_checkpoint"
@@ -624,7 +588,6 @@ def test_gemma4_pristine_checkpoint_recovered_via_set_once_capture(monkeypatch):
 
 
 def _make_gemma4_fake_model(torch, *, kv_shared, checkpointed):
-    """Stand-in Gemma-4 model with one decoder layer whose self_attn class is named Gemma4TextAttention; KV sharing and checkpointing are configurable."""
     Gemma4TextAttention = type("Gemma4TextAttention", (), {})
 
     class _Layer:
@@ -643,9 +606,6 @@ def _make_gemma4_fake_model(torch, *, kv_shared, checkpointed):
 
 
 def test_gemma4_carrier_rejects_two_forwards_only_when_unsafe():
-    """Module-scoped 5.5.0/5.5.1 carrier cannot serve two live checkpointed graphs: a second grad-enabled forward before
-    the first backward must raise, only with KV sharing and checkpointing both on; models without sharing
-    (31B/26B-A4B) or with checkpointing off must work with DPO/contrastive."""
     import torch
     import pytest
     from unsloth_zoo.temporary_patches.gemma4 import _make_kv_shared_use_cache_false_safe_forward
@@ -653,7 +613,7 @@ def test_gemma4_carrier_rejects_two_forwards_only_when_unsafe():
     w = torch.nn.Parameter(torch.randn(4, 4))
 
     def _orig(self, x):
-        return x @ w  # stands in for last_hidden_state; requires grad
+        return x @ w
 
     wrapped = _make_kv_shared_use_cache_false_safe_forward(_orig, attach_carrier=True)
     x = torch.randn(2, 4, requires_grad=True)
@@ -668,31 +628,27 @@ def test_gemma4_carrier_rejects_two_forwards_only_when_unsafe():
     wrapped(m, x)
     assert getattr(m, "_unsloth_gemma4_carrier_outstanding", False) is True
 
-    # Safe (no KV sharing, e.g. 31B/26B-A4B): two forwards before one backward must NOT raise.
     m_noshare = _make_gemma4_fake_model(torch, kv_shared=False, checkpointed=True)
     wrapped(m_noshare, x)
-    wrapped(m_noshare, x)  # would raise if the marker were armed
+    wrapped(m_noshare, x)
     assert getattr(m_noshare, "_unsloth_gemma4_carrier_outstanding", False) is False
 
-    # Safe with KV sharing but checkpointing off: backward uses saved activations and never re-reads the carrier, so overlapping forwards must not raise.
+    # With checkpointing off, backward never re-reads the carrier, so overlapping forwards are safe.
     m_nockpt = _make_gemma4_fake_model(torch, kv_shared=True, checkpointed=False)
     wrapped(m_nockpt, x)
     wrapped(m_nockpt, x)
     assert getattr(m_nockpt, "_unsloth_gemma4_carrier_outstanding", False) is False
 
-    # eval / no_grad never arms the marker (no backward to guard)
     m_eval = _make_gemma4_fake_model(torch, kv_shared=True, checkpointed=True)
     with torch.no_grad():
         wrapped(m_eval, x)
     assert getattr(m_eval, "_unsloth_gemma4_carrier_outstanding", False) is False
 
 
-# Stale BnB module re-installs the BnB router; patch_gpt_oss_bnb4bit_auto must restore stock
-# classes, invalidate on non-bnb4bit loads, and drop stale stock modules when switching into bnb.
+# patch_gpt_oss_bnb4bit_auto must restore stock classes and drop stale compiled modules.
 
 
 def test_invalidate_gpt_oss_compiled_module_drops_sys_modules_and_file(tmp_path, monkeypatch):
-    """_invalidate_gpt_oss_compiled_module drops the sys.modules entry and the on-disk .py so the next compile regenerates against the active classes."""
     import sys
     import types
     from unsloth_zoo.temporary_patches import gpt_oss as _M
@@ -714,15 +670,13 @@ def test_invalidate_gpt_oss_compiled_module_drops_sys_modules_and_file(tmp_path,
         assert not cache_file.exists(), (
             "stale on-disk compiled module .py must be deleted"
         )
-        # idempotent: a second call with nothing to clean must not raise
         _M._invalidate_gpt_oss_compiled_module()
     finally:
         sys.modules.pop("unsloth_compiled_module_gpt_oss", None)
 
 
 def test_gpt_oss_bnb4bit_auto_restores_and_invalidates_on_non_4bit_load():
-    """patch_gpt_oss_bnb4bit_auto's non-bnb branch restores stock classes, clears UNSLOTH_GPT_OSS_BNB4BIT_PATCHED and
-    syncs the on-disk module (the sole cache invalidator); asserted on the AST so it cannot be dropped."""
+    """The on-disk module sync is the sole cache invalidator, so the AST check pins it."""
     import ast
     import inspect
     from unsloth_zoo.temporary_patches import gpt_oss as _M
@@ -745,8 +699,7 @@ def test_gpt_oss_bnb4bit_auto_restores_and_invalidates_on_non_4bit_load():
 
 
 def test_sync_gpt_oss_compiled_flavor_drops_cross_process_stale_module(tmp_path, monkeypatch):
-    """A fresh process has no in-process flag, so _sync_gpt_oss_compiled_flavor must drop a stale module via the on-disk
-    marker and be a no-op when the flavor matches."""
+    """A fresh process has no in-process flag."""
     from unsloth_zoo.temporary_patches import gpt_oss as _M
 
     cache_dir = tmp_path / "unsloth_compiled_cache"
@@ -755,21 +708,18 @@ def test_sync_gpt_oss_compiled_flavor_drops_cross_process_stale_module(tmp_path,
     module = cache_dir / "unsloth_compiled_module_gpt_oss.py"
     marker = cache_dir / ".unsloth_gpt_oss_compiled_flavor"
 
-    # Prior 4bit process left a BnB-built module; a fresh 16bit (stock) load must drop it.
     module.write_text("# bnb-built\n")
     marker.write_text("bnb4bit")
     _M._sync_gpt_oss_compiled_flavor("stock")
     assert not module.exists(), "stale BnB module not invalidated for a fresh stock load"
     assert marker.read_text().strip() == "stock"
 
-    # Matching flavor is a strict no-op (no needless recompile).
     module.write_text("# stock-built\n")
     marker.write_text("stock")
     before = module.read_text()
     _M._sync_gpt_oss_compiled_flavor("stock")
     assert module.exists() and module.read_text() == before, "matching flavor wrongly invalidated"
 
-    # An older build with no marker is treated as unknown -> conservatively rebuilt.
     module.write_text("# unknown\n")
     if marker.exists():
         marker.unlink()
@@ -778,7 +728,7 @@ def test_sync_gpt_oss_compiled_flavor_drops_cross_process_stale_module(tmp_path,
 
 
 def test_patch_gpt_oss_auto_does_not_touch_cache_for_non_gpt_loads(tmp_path, monkeypatch):
-    """patch_gpt_oss_bnb4bit_auto runs on every load, so the flavor sync is gated on gpt-oss: an unrelated model must not delete a valid gpt-oss cache."""
+    """The flavor sync is gated on gpt-oss: other loads must not delete its cache."""
     from unsloth_zoo.temporary_patches import gpt_oss as _M
 
     cache_dir = tmp_path / "unsloth_compiled_cache"

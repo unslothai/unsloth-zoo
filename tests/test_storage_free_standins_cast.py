@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""The dtype pass keeps storage-free stand-ins storage-free: a pipeline rank holds the other stages' weights as one
-element expanded to the full shape, and a plain cast materializes the full tensor (OOM on a T4 rank for a 27B model)."""
+"""A plain cast would materialize storage-free stand-ins (OOM)."""
 
 import pytest
 import torch

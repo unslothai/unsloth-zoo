@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Half-input GEMM dtype: X follows _triton_moe_compute_dtype into every Triton GEMM (autocast cannot see the custom op,
-else gate_up ran float32 x bf16); float16 weights and FP32 flags keep float32."""
+"""Autocast cannot see the Triton custom op, so X's dtype must be set explicitly."""
 
 import sys
 import types
@@ -54,12 +53,11 @@ def test_float32_activations_run_the_gemms_in_bf16(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_TRITON_FP32", raising = False)
     tuned, gemm_inputs = _run(monkeypatch, torch.float32, torch.bfloat16)
     assert gemm_inputs == [(torch.bfloat16, torch.bfloat16)] * 2
-    # The kernels are tuned for the dtype they then run in.
     assert tuned == [torch.bfloat16] * 2
 
 
 def test_float16_weights_keep_float32_activations(monkeypatch):
-    # float16 has no bf16 range: the intermediate gradient can overflow, so X stays float32.
+    # float16 weights keep float32 X: the intermediate gradient can overflow.
     tuned, gemm_inputs = _run(monkeypatch, torch.float32, torch.float16)
     assert gemm_inputs[0] == (torch.float32, torch.float16)
 
@@ -74,7 +72,7 @@ def test_fp32_flags_keep_float32_activations(monkeypatch, flag):
 @pytest.mark.parametrize(
     "x_dtype,w_dtype",
     [
-        (torch.float32, torch.float32),  # float32 training: unchanged
+        (torch.float32, torch.float32),
         (torch.bfloat16, torch.bfloat16),
         (torch.float16, torch.float16),
     ],

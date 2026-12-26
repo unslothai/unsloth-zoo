@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Triton 3.9 Autotuner raises ValueError at import when key / reset_to_zero / restore_value name a non-argument;
-older Triton ignored it. Static checks, so they hold on older Triton too."""
 
 import ast
 import importlib
@@ -56,7 +40,7 @@ def test_autotune_names_are_kernel_arguments():
         for elt in value.elts:
             if isinstance(elt, ast.Constant) and elt.value not in params:
                 bad.append(f"{rel}:{line} {fn} {arg}={elt.value!r}")
-    assert checked > 50, checked  # the vendored fla tree alone has ~60
+    assert checked > 50, checked
     assert not bad, "Triton 3.9 raises at import for: " + "; ".join(bad)
 
 
@@ -89,7 +73,7 @@ def _resolve(dotted):
     return True
 
 
-# Probed with hasattr() before use (fla ops/utils/op.py, utils/_device.py), or Unsloth's own marker.
+# Probed with hasattr() before use, or Unsloth's own marker.
 _GUARDED = {
     "triton.language._experimental_make_tensor_descriptor",
     "triton._unsloth_allocator_set",
@@ -99,7 +83,7 @@ _GUARDED = {
 def test_triton_attributes_resolve_on_installed_triton():
     triton = pytest.importorskip("triton")
     if tuple(int(x) for x in triton.__version__.split(".")[:2]) < (3, 6):
-        # Older Triton reaches newer names (triton.knobs, libdevice.fast_tanhf) only behind version checks.
+        # Older Triton reaches newer names only behind version checks.
         pytest.skip(f"forward-compat check targets Triton >= 3.6, found {triton.__version__}")
     missing = set()
     for rel, tree in _trees():

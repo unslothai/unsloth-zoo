@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""from_pretrained(repo, subfolder = "checkpoint-200", tokenizer_name = other): the subfolder belongs to the model's
-weights. The GPU loaders read a separate tokenizer_name from its own root; the CPU loader used to look inside
-other/checkpoint-200 and fail."""
 
 import pytest
 
@@ -57,7 +40,7 @@ def test_separate_tokenizer_is_read_from_its_root(tmp_path):
 def test_same_repo_tokenizer_keeps_the_subfolder(tmp_path):
     from unsloth_zoo.cpu.loader import FastCPUModel
     _save_tiny(tmp_path / "repo" / "checkpoint-200")
-    # Different words in the subfolder than at the root: the subfolder's tokenizer must win, as before.
+    # The subfolder's tokenizer must win over the root's, so their words differ.
     _save_tokenizer(tmp_path / "repo" / "checkpoint-200", words = "c b a d e f")
     _save_tokenizer(tmp_path / "repo")
     model, tokenizer = FastCPUModel.from_pretrained(str(tmp_path / "repo"), subfolder = "checkpoint-200",
@@ -71,7 +54,7 @@ def test_same_repo_tokenizer_keeps_the_subfolder(tmp_path):
 
 
 def test_prequantized_redirect_keeps_the_subfolder(tmp_path):
-    # No tokenizer_name: load_in_4bit = False redirects m-bnb-4bit to m, the tokenizer still comes from m-bnb-4bit/ck.
+    # load_in_4bit=False redirects m-bnb-4bit to m; the tokenizer stays from m-bnb-4bit/ck.
     from unsloth_zoo.cpu.loader import FastCPUModel
     _save_tiny(tmp_path / "m" / "ck")
     _save_tiny(tmp_path / "m-bnb-4bit" / "ck")

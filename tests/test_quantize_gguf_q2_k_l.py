@@ -1,5 +1,4 @@
-"""Tests the Unsloth-side Q2_K_L preset: llama-quantize q2_k with Q3_K ffn_down overrides, Q6_K output and Q6_K token
-embeddings; ffn_down_exps must precede ffn_down (first match wins), both dot-anchored."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -21,7 +20,6 @@ def _load_llama_cpp_module():
 
 
 def _install_fake_subprocess_run(monkeypatch, llama_cpp):
-    """Replace subprocess.run with a capturing fake (no real binary invoked)."""
 
     captured: dict[str, object] = {}
 
@@ -37,7 +35,6 @@ def _install_fake_subprocess_run(monkeypatch, llama_cpp):
 
 
 def _stub_output_exists(monkeypatch):
-    """Pretend the output file was produced (no real quantization happened)."""
 
     monkeypatch.setattr(Path, "exists", lambda self: True)
     monkeypatch.setattr(Path, "stat", lambda self: SimpleNamespace(st_size=4096))
@@ -69,8 +66,7 @@ def test_q2_k_l_expands_to_q2_k_with_dynamic_recipe(monkeypatch):  # noqa: D401
     assert '--tensor-type "\\.ffn_down=Q3_K"' in cmd, (
         f'--tensor-type "\\.ffn_down=Q3_K" missing: {cmd!r}'
     )
-    # llama-quantize parses option flags before the positional model paths;
-    # the --tensor-type flags must land in the option region.
+    # llama-quantize parses option flags before the positional model paths.
     first_tt = cmd.index('--tensor-type "\\.ffn_down_exps=Q3_K"')
     assert first_tt < cmd.index("/tmp/in.gguf"), (
         f"--tensor-type must precede positional args: {cmd!r}"
@@ -81,13 +77,7 @@ def test_q2_k_l_expands_to_q2_k_with_dynamic_recipe(monkeypatch):  # noqa: D401
 
 
 def test_q2_k_l_ffn_down_pattern_order_is_specific_first(monkeypatch):
-    """llama-quantize iterates --tensor-type with first-match-wins
-    (`if (std::regex_search(...)) { ...; break; }` in src/llama-quant.cpp).
-    The more-specific MoE pattern `\\.ffn_down_exps` must therefore appear
-    BEFORE the dense pattern `\\.ffn_down` -- otherwise the dense regex
-    would absorb every MoE expert via its prefix match and the explicit
-    MoE override would be dead code. Asserting the order keeps this
-    invariant from sliding under a future cleanup pass."""
+    """llama-quantize --tensor-type is first match wins (src/llama-quant.cpp), so ffn_down_exps goes first."""
 
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -108,13 +98,10 @@ def test_q2_k_l_ffn_down_pattern_order_is_specific_first(monkeypatch):
     assert moe_idx < dense_idx, (
         f"MoE pattern must come first (first-match-wins): {cmd!r}"
     )
-    # Document the invariant that we do NOT enumerate per layer id -- both
-    # patterns are layer-agnostic regexes covering every block.
     assert "blk." not in cmd, f"per-layer enumeration leaked into command: {cmd!r}"
 
 
 def test_q2_k_l_is_case_insensitive(monkeypatch):
-    """Unsloth frontend may send Q2_K_L / Q2_k_L / etc. Treat them identically."""
 
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -139,10 +126,6 @@ def test_q2_k_l_is_case_insensitive(monkeypatch):
 
 
 def test_other_quant_types_are_untouched(monkeypatch):
-    """Non-preset ftypes traverse the original code path unchanged.
-
-    q3_k_l is a real llama.cpp ftype distinct from q2_k_l and must pass through verbatim.
-    """
 
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -177,7 +160,6 @@ def test_other_quant_types_are_untouched(monkeypatch):
 
 
 def test_q2_k_l_print_output_path_logs_preset_expansion(capsys, monkeypatch):
-    """When print_output=True the user sees both the original request and the expansion."""
 
     llama_cpp = _load_llama_cpp_module()
     _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -195,7 +177,6 @@ def test_q2_k_l_print_output_path_logs_preset_expansion(capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "Quantizing to q2_k_l" in out, out
     assert "Expanding Q2_K_L preset" in out, out
-    # Recipe details should appear in the log so users can audit what landed.
     assert "ffn_down" in out, out
     assert "output=Q6_K" in out, out
     assert "token_embd=Q6_K" in out, out
@@ -203,8 +184,6 @@ def test_q2_k_l_print_output_path_logs_preset_expansion(capsys, monkeypatch):
 
 
 def test_q2_k_l_error_message_keeps_original_preset_name(monkeypatch):
-    """If llama-quantize fails, the RuntimeError should mention q2_k_l (what the
-    user asked for) rather than q2_k (the rewritten internal ftype)."""
 
     llama_cpp = _load_llama_cpp_module()
 
@@ -230,7 +209,6 @@ def test_q2_k_l_error_message_keeps_original_preset_name(monkeypatch):
 
 
 def test_imatrix_flag_is_prepended_before_positional_args(tmp_path, monkeypatch):
-    """A provided imatrix must reach llama-quantize as --imatrix in the option region."""
 
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -257,7 +235,6 @@ def test_imatrix_flag_is_prepended_before_positional_args(tmp_path, monkeypatch)
 
 
 def test_imatrix_none_or_blank_is_a_noop(tmp_path, monkeypatch):
-    """None / empty / whitespace-only imatrix adds no flag (and is not validated)."""
 
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -278,7 +255,6 @@ def test_imatrix_none_or_blank_is_a_noop(tmp_path, monkeypatch):
 
 
 def test_imatrix_missing_file_raises(tmp_path):
-    """A non-existent imatrix path fails fast with a clear error, not a cryptic subprocess one."""
 
     llama_cpp = _load_llama_cpp_module()
     missing = tmp_path / "nope.dat"
@@ -299,7 +275,6 @@ def test_imatrix_missing_file_raises(tmp_path):
 
 
 def test_imatrix_windows_quotes_metacharacters(tmp_path, monkeypatch):
-    """On Windows (shell=True) the imatrix path is double-quoted so cmd metachars stay literal."""
 
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -323,7 +298,7 @@ def test_imatrix_windows_quotes_metacharacters(tmp_path, monkeypatch):
 
 
 def test_imatrix_quant_does_not_log_q2_k_l_preset(tmp_path, capsys, monkeypatch):
-    """An imatrix makes _extra_flags non-empty; the preset log must still be gated on q2_k_l only."""
+    """An imatrix makes _extra_flags non-empty; the preset log must still be gated on q2_k_l."""
 
     llama_cpp = _load_llama_cpp_module()
     _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -347,8 +322,7 @@ def test_imatrix_quant_does_not_log_q2_k_l_preset(tmp_path, capsys, monkeypatch)
 
 
 def test_imatrix_non_path_value_raises_cleanly(monkeypatch):
-    """A non-path value such as True must raise a clear error, not let os.path.exists() treat the
-    bool as file descriptor 1 and silently emit --imatrix "True"."""
+    """os.path.exists(True) would test file descriptor 1 and silently emit --imatrix "True"."""
 
     llama_cpp = _load_llama_cpp_module()
     _install_fake_subprocess_run(monkeypatch, llama_cpp)
@@ -370,7 +344,6 @@ def test_imatrix_non_path_value_raises_cleanly(monkeypatch):
 
 
 def test_imatrix_path_is_stripped(tmp_path, monkeypatch):
-    """A space-padded imatrix path is trimmed before the existence check and quoting."""
 
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)

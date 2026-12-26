@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""merged_16bit writes base config (#1073); in-memory RoPE and window must reach the export."""
 
 from __future__ import annotations
 
@@ -31,11 +16,10 @@ NATIVE, WIDE = H._POS, 4 * H._POS
 
 
 def _set_base_rope(base_dir, native):
-    """Give the saved base checkpoint a native RoPE scheme, under the key this transformers writes."""
     path = os.path.join(base_dir, "config.json")
     with open(path) as f:
         config = json.load(f)
-    if "rope_parameters" in config:  # transformers 5 keeps rope_theta inside
+    if "rope_parameters" in config:
         config["rope_parameters"] = {**native, "rope_theta": config["rope_parameters"].get("rope_theta", 10000.0)}
     else:
         config["rope_scaling"] = dict(native)
@@ -45,7 +29,6 @@ def _set_base_rope(base_dir, native):
 
 def _export(tmp_path, family, rope=None, wide=WIDE, in_memory_rope=None, rotary=None, base_rope=None,
             rotary_from_trained=False):
-    """Load like Unsloth's loader (scaling and window on the in-memory config), merge, and reload the export."""
     import transformers as T
     from peft import LoraConfig, get_peft_model
 
@@ -57,7 +40,7 @@ def _export(tmp_path, family, rope=None, wide=WIDE, in_memory_rope=None, rotary=
     kwargs = {"rope_scaling": rope} if rope else {}
     model = T.AutoModelForCausalLM.from_pretrained(
         base_dir, max_position_embeddings=wide, dtype=torch.float32, **kwargs)
-    # transformers 4.x reads rope_scaling only, which already holds the loader's dict from the kwarg.
+    # transformers 4.x reads only rope_scaling, set by the loader kwarg.
     if in_memory_rope is not None and getattr(model.config, "rope_parameters", None) is not None:
         model.config.rope_parameters = in_memory_rope
     if rotary is not None:
@@ -83,17 +66,16 @@ def _rope(config):
 
 
 def _theta(config):
-    # transformers 5 keeps rope_theta in rope_parameters, 4.x at the top level (the loader also puts it in rope_scaling).
     return _rope(config).get("rope_theta", config.get("rope_theta"))
 
 
-# As the loader builds them: rope_theta inside, since on transformers 5 rope_scaling replaces all of rope_parameters.
+# transformers 5 rope_scaling replaces all rope_parameters, so include rope_theta.
 LINEAR = {"rope_type": "linear", "factor": 4.0, "rope_theta": 10000.0}
 YARN = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": NATIVE, "rope_theta": 10000.0}
 
 
 @pytest.mark.parametrize("rope,in_memory_rope", [
-    # The automatic extension past the native window: the loader's own dict, with "type" and no "rope_type".
+    # The loader's auto-extension dict has "type", no "rope_type".
     (LINEAR, {"type": "linear", "factor": 4.0, "rope_theta": 10000.0}),
     (YARN, None),
 ], ids=["linear", "yarn"])
@@ -114,11 +96,11 @@ def test_merged_export_without_scaling_keeps_base_config(tmp_path):
 
 
 def test_rope_the_model_ignored_is_not_exported(tmp_path):
-    """Unsloth's Gemma 2 rotary reads only rope_theta, so linear scaling on the config never reached training."""
+    """Unsloth's Gemma 2 rotary ignores config rope scaling in training."""
     from transformers.models.gemma2.modeling_gemma2 import Gemma2RotaryEmbedding
 
     class GemmaFixedRotaryEmbedding(Gemma2RotaryEmbedding):
-        """Stand-in for unsloth/models/gemma.py's class: built from the unscaled base config."""
+        """Stands in for unsloth/models/gemma.py's rotary."""
 
     saved, base, diff = _export(tmp_path, "gemma2", LINEAR, rotary=GemmaFixedRotaryEmbedding)
     assert _rope(saved) == _rope(base)
@@ -140,12 +122,10 @@ def test_text_only_carry_over_targets_the_nested_text_config():
 
 
 def test_rope_a_fixed_gemma_rotary_applied_is_exported(tmp_path):
-    """A Gemma rotary that applied the loader's linear scaling records it as scaling_factor: export it."""
     from copy import deepcopy
     from transformers.models.gemma2.modeling_gemma2 import Gemma2RotaryEmbedding
 
     class GemmaFixedRotaryEmbedding(Gemma2RotaryEmbedding):
-        """Stand-in for a fixed unsloth/models/gemma.py: built from the loader's scaled config."""
 
         def __init__(self, config):
             config = deepcopy(config)
@@ -163,7 +143,6 @@ def test_rope_a_fixed_gemma_rotary_applied_is_exported(tmp_path):
 
 
 def test_native_llama3_past_the_window_keeps_its_rope_and_the_window(tmp_path):
-    """The loader keeps a native llama3 scheme and only widens max_position_embeddings past the window."""
     llama3 = {"rope_type": "llama3", "factor": 4.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
               "original_max_position_embeddings": NATIVE // 4}
     saved, base, diff = _export(tmp_path, "llama", base_rope=llama3)
@@ -184,17 +163,15 @@ def test_native_rope_below_the_window_is_untouched(tmp_path, native):
 
 
 def _unsloth_llama_rotary(applied):
-    """Stand-in for unsloth's LlamaRotaryEmbedding; unscaled RoPE if transformers can't scale."""
     from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding as HFLlamaRotaryEmbedding
 
     class LlamaRotaryEmbedding(HFLlamaRotaryEmbedding):
         def __init__(self, config):
-            # Built from the trained config when it applied the scaling, else from the unscaled base config.
             super().__init__(config)
             self.dim, self.base = H._H // H._HEADS, 10000.0
             self._unsloth_inv_freq_cpu = self.inv_freq.detach().clone()
             if not applied:
-                # The fallback's own expression, as unsloth/models/llama.py computes it.
+                # Copies the fallback expression of unsloth/models/llama.py.
                 self._unsloth_inv_freq_cpu = 1.0 / (self.base ** (torch.arange(0, self.dim, 2, dtype=torch.int64).float() / self.dim))
 
     return LlamaRotaryEmbedding
@@ -202,8 +179,7 @@ def _unsloth_llama_rotary(applied):
 
 @pytest.mark.parametrize("applied", [False, True], ids=["fell_back_unscaled", "applied"])
 def test_rope_a_llama_rotary_could_not_apply_is_not_exported(tmp_path, applied):
-    """transformers 4.57 cannot build YaRN for a config whose head_dim is None (Mistral), and Unsloth's rotary then
-    trains unscaled: exporting the config's YaRN would reload a different model."""
+    """transformers 4.57 can't build YaRN if head_dim is None, so Unsloth trains unscaled."""
     saved, base, diff = _export(tmp_path, "llama", YARN, rotary=_unsloth_llama_rotary(applied), rotary_from_trained=applied)
     got = _rope(saved)
     if applied:
@@ -215,7 +191,6 @@ def test_rope_a_llama_rotary_could_not_apply_is_not_exported(tmp_path, applied):
 
 
 def test_checkpoint_key_restore_keeps_the_carried_rope(tmp_path):
-    """Key restore from config.json keeps the carried RoPE and window; nothing else changes."""
     from unsloth_zoo.saving_utils import _restore_checkpoint_config_keys
 
     class AliasConfig:
@@ -237,7 +212,6 @@ def test_checkpoint_key_restore_keeps_the_carried_rope(tmp_path):
 
 @pytest.mark.parametrize("attention_scaling,exported", [(1.0, False), (1.1386, True)], ids=["fallback", "yarn_mscale_only"])
 def test_yarn_that_only_scales_attention_still_counts_as_applied(attention_scaling, exported):
-    """YaRN that only scales cos/sin (mscale), as on Qwen2, still counts as applied scaling."""
     from unsloth_zoo.saving_utils import _carry_over_rope_scaling
 
     class LlamaRotaryEmbedding(torch.nn.Module):
@@ -258,7 +232,6 @@ def test_yarn_that_only_scales_attention_still_counts_as_applied(attention_scali
 
 
 def test_wrapper_whose_text_config_is_itself_moves_rope_into_llm_config():
-    """A composite whose get_text_config() returns itself keeps RoPE and window in llm_config."""
     import transformers as T
     from unsloth_zoo.saving_utils import _carry_over_rope_scaling
 

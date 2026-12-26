@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""NemotronH's experts (up_proj, down_proj, no gate) with packed stacks give the outputs, the input and routing gradients
-and the expert LoRA gradients of transformers' own forward over the decoded stacks."""
+"""NemotronH's packed experts (no gate) give the outputs and gradients of transformers' forward over the decoded ones."""
 
 import pytest
 import torch

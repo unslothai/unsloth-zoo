@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Old-policy routing replay (R2) on looped models (Inkling-2 style: the same decoder layers and routers run once
-per loop pass). Every visit of a looped layer records and replays its own experts, in the forward and in the
-gradient checkpointing recompute (reentrant and non-reentrant). Rollout replay (R3) stays off there. CPU only."""
 
 from types import SimpleNamespace
 
@@ -56,7 +39,7 @@ def r2(monkeypatch):
 
 
 class _LoopedLayers(torch.nn.ModuleList):
-    """The decoder's `self.layers[:n]` walks the looped layers PASSES times, as Inkling-2's forward does."""
+    """self.layers[:n] walks the looped layers PASSES times, as Inkling-2's forward does."""
 
     def __getitem__(self, idx):
         if isinstance(idx, slice):
@@ -84,7 +67,6 @@ def _model(seed = 0):
 
 
 class _Calls:
-    """Expert ids of every router call of the last forward, in call order (registered after install: replayed ids)."""
 
     def __init__(self, model):
         self.calls = []
@@ -125,7 +107,7 @@ def _batch():
 
 
 def _assert_visits_differ(ids, mask):
-    # Each pass of a looped layer routes its tokens elsewhere: a store keyed by layer would replay the wrong pass.
+    # A store keyed by layer would replay the wrong pass.
     keep = mask.reshape(-1).bool()
     for layer in range(LOOP_START, LOOP_END):
         cols = [c for c, i in enumerate(ORDER) if i == layer]
@@ -154,7 +136,6 @@ def test_every_visit_replays_its_own_old_policy_experts(r2, old_mode):
 
 
 def test_without_r2_the_looped_passes_route_differently(monkeypatch):
-    # Base arm: the policy update really moves every pass's routes.
     monkeypatch.delenv(rr.ROUTING_REPLAY_R2_ENV, raising = False)
     model = _model()
     calls = _Calls(model)
@@ -199,7 +180,7 @@ def test_checkpoint_recompute_replays_each_visit(r2, use_reentrant):
     keep = mask.reshape(-1).bool()
     for _, _, old, now, _ in (plain, gc):
         assert torch.equal(now[keep], old[keep])
-    # Every looped visit's recompute found its own forward's routes (reentrant recomputes the router calls too).
+    # Reentrant checkpointing recomputes the router calls too.
     assert gc[4]["router_calls_recomputed"] >= len(ORDER) if use_reentrant else gc[4]["router_calls_recomputed"] > 0
     torch.testing.assert_close(gc[0], plain[0], rtol = 1e-5, atol = 1e-6)
     for got, want in zip(gc[1], plain[1]):
@@ -218,7 +199,7 @@ def test_r2_rows_hold_one_route_per_visit(r2):
     for col, layer in enumerate(ORDER):
         visit = ORDER[:col].count(layer)
         assert torch.equal(torch.from_numpy(rows[:, visit * NUM_LAYERS + layer]).long().sort(-1).values, old[:, col])
-    # Rows no call wrote (visits past the first of the unlooped layer 0) stay natural.
+    # Unwritten rows (layer 0's later visits) stay natural.
     assert (rows[:, NUM_LAYERS + 0] == -1).all() and (rows[:, 2 * NUM_LAYERS + 0] == -1).all()
 
 
@@ -232,7 +213,6 @@ def test_rollout_replay_stays_off_for_looped_models(monkeypatch):
         assert rr.routing_replay_engine_args(looped.config) == {}
     with pytest.warns(UserWarning, match = "looped model"):
         assert rr.install_routing_replay(looped, _llm(), SimpleNamespace(pad_token_id = PAD)) == 0
-    # R3 and R2 together: R2 is installed, the vLLM captures are never recorded.
     monkeypatch.setenv(rr.ROUTING_REPLAY_R2_ENV, "1")
     rr.reset_routing_replay()
     looped = _model()
@@ -299,7 +279,6 @@ def test_inkling2_loop_checkpointed_replay_matches(r2, use_reentrant):
     gc = run(True)
     keep = mask.reshape(-1).bool()
     for _, _, old, now, routers, _ in (plain, gc):
-        # More router calls than routers: the looped layers' routers run once per pass.
         assert len(old) == len(now) == routers + (PASSES - 1) * (LOOP_END - LOOP_START)
         assert sum(not torch.equal(a[keep], b[keep]) for a, b in zip(old[1:], old[:-1])) > 0
         for a, b in zip(old, now):

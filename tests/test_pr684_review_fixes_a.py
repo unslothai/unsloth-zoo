@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU regression tests for review-fix cluster A: trainer batching, SGD weight decay, tokenizer unwrap."""
 
 from __future__ import annotations
 
@@ -29,7 +14,6 @@ def _install_shim():
 
 
 class _SpaceTokenizer:
-    """Whitespace tokenizer that mimics the HF fast-tokenizer surface."""
 
     pad_token_id = 0
     eos_token_id = 99
@@ -50,7 +34,6 @@ class _SpaceTokenizer:
 
 
 def _identity_mask_fn(d):
-    """Keep all tokens as labels (no instruction masking)."""
     ids = list(d["input_ids"][0])
     return {"labels": [list(ids)]}
 
@@ -105,14 +88,12 @@ def test_thread4_coupled_decay_is_noop_when_disabled():
 
 
 def test_thread4_coupled_sgd_matches_torch_sgd_with_momentum():
-    """Wd coupled into the grad must match torch.optim.SGD with momentum; decoupled shrink diverged."""
     import mlx.core as mx
     import mlx.optimizers as optim
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     wd, lr, mom = 0.1, 0.5, 0.9
 
-    # Reference: torch SGD couples wd into the gradient (and momentum).
     ref = torch.tensor([3.0], requires_grad=True)
     ref_opt = torch.optim.SGD([ref], lr=lr, momentum=mom, weight_decay=wd)
     for _ in range(3):
@@ -146,7 +127,6 @@ def test_thread4_coupled_sgd_matches_torch_sgd_with_momentum():
 
 
 def test_thread4_decoupled_shrink_would_diverge_from_torch_sgd():
-    """Guards the regression: the old decoupled shrink diverges from torch SGD once momentum is involved."""
     import mlx.core as mx
     import mlx.optimizers as optim
     from unsloth_zoo.mlx.trainer import MLXTrainer
@@ -205,7 +185,6 @@ def test_thread2_labeled_torch_randperm_reseeds_per_epoch():
     second = [int(b[0][0, 0].item()) for b in batches[5:]]
     assert sorted(first) == [0, 1, 2, 3, 4]
     assert sorted(second) == [0, 1, 2, 3, 4]
-    # Per-epoch reseed means the two orders differ.
     assert first != second
 
 
@@ -215,7 +194,6 @@ class _StubModel:
 
 
 class _StubTrainer:
-    """Minimal trainer surface for the text train_on_responses_only path."""
 
     def __init__(self, args):
         self._is_vlm = False
@@ -231,12 +209,10 @@ class _StubTrainer:
         self._prepared_batches_include_epochs = None
 
     def _train_dataset_for_batches(self):
-        # mirror MLXTrainer: response-masked dataset overrides train_dataset when set
         return getattr(self, "_mlx_train_dataset_for_batches", self.train_dataset)
 
 
 def _run_train_on_responses_only(monkeypatch, args):
-    """Drive mlx.trainer.train_on_responses_only with an identity HF mask."""
     import unsloth_zoo.dataset_utils as dataset_utils
     import unsloth_zoo.mlx.trainer as trainer_mod
 
@@ -258,7 +234,6 @@ def _run_train_on_responses_only(monkeypatch, args):
 def test_thread3_step_based_run_does_not_materialize_all_epochs(monkeypatch):
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
 
-    # max_steps > 0 + num_train_epochs > 1: must NOT pre-build every epoch.
     args = MLXTrainingConfig(
         optim="adamw",
         per_device_train_batch_size=1,
@@ -270,7 +245,7 @@ def test_thread3_step_based_run_does_not_materialize_all_epochs(monkeypatch):
     )
     trainer = _run_train_on_responses_only(monkeypatch, args)
 
-    # Truncated to max_steps * grad_accum = 2 batches, not 6 * 5 = 30.
+    # max_steps * grad_accum = 2 batches, not 6 * 5 = 30.
     assert len(trainer._batches) == 2
     assert trainer._prepared_batches_include_epochs is False
 
@@ -295,14 +270,12 @@ def test_thread3_epoch_based_run_materializes_all_epochs(monkeypatch):
 
 
 class _RustBackend:
-    """Mimics tokenizers.Tokenizer: token_to_id, but no HF convenience API."""
 
     def token_to_id(self, token):
         return -1
 
 
 class _FastTokenizer:
-    """HF PreTrainedTokenizerFast: has convert_tokens_to_ids + a Rust _tokenizer."""
 
     chat_template = "FAST_TEMPLATE"
 
@@ -317,7 +290,6 @@ class _FastTokenizer:
 
 
 class _MlxWrapper:
-    """mlx-lm TokenizerWrapper: proxies HF API to an inner _tokenizer."""
 
     def __init__(self):
         self._tokenizer = _FastTokenizer()
@@ -329,7 +301,6 @@ class _MlxWrapper:
 
 
 class _VlmProcessor:
-    """HF VLM processor: tokenizer under .tokenizer, no top-level HF API."""
 
     def __init__(self):
         self.tokenizer = _FastTokenizer()
@@ -362,13 +333,11 @@ def test_thread5_vlm_processor_unwraps_to_inner_tokenizer():
 
     proc = _VlmProcessor()
     result = _get_processor_tokenizer(proc)
-    # A VLM processor lacks convert_tokens_to_ids and _tokenizer, so it falls to processor.tokenizer.
     assert result is proc.tokenizer
     assert hasattr(result, "convert_tokens_to_ids")
 
 
 def test_thread5_bare_wrapper_without_hf_api_still_unwraps_tokenizer():
-    """A _tokenizer wrapper with no HF API (e.g. an mlx-vlm processor) must still unwrap to the tokenizer."""
     from unsloth_zoo.mlx.utils import _get_processor_tokenizer
 
     inner = _FastTokenizer()
@@ -381,7 +350,6 @@ def test_thread5_bare_wrapper_without_hf_api_still_unwraps_tokenizer():
 
 
 def test_thread5_vlm_ignore_ids_resolve_with_fast_tokenizer():
-    """_get_vlm_ignore_token_ids must reach convert_tokens_to_ids on fast tokenizers, not the Rust backend."""
     from unsloth_zoo.mlx.utils import _get_vlm_ignore_token_ids
 
     class _ImageTokenizer(_FastTokenizer):
@@ -421,7 +389,6 @@ def test_thread5_noncallable_proxy_wrapper_unwraps_for_masking(monkeypatch):
     inner = _CallableTokenizer()
 
     class _ProxyWrapper:
-        """mlx-lm TokenizerWrapper shape: proxies attributes, not callable."""
 
         def __init__(self, tokenizer):
             self._tokenizer = tokenizer
@@ -448,7 +415,6 @@ def test_thread5_noncallable_proxy_wrapper_unwraps_for_masking(monkeypatch):
     assert received["tokenizer"] is inner, (
         "non-callable proxy wrapper must unwrap to its inner HF tokenizer"
     )
-    # A real fast tokenizer (callable + HF API) must pass through untouched.
     trainer_mod.train_on_responses_only(
         None,
         instruction_part="<user>",

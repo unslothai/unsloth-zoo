@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""UNSLOTH_FORCE_FLOAT32 boundary follows weight dtype; fp16 for uint8 4bit blobs and LoRA."""
 
 from __future__ import annotations
 
@@ -42,7 +27,6 @@ from unsloth_zoo.temporary_patches.gemma import (
 
 requires_gemma3 = pytest.mark.skipif(not HAS_GEMMA3, reason="transformers gemma3 not installed")
 
-# Tiny but real Gemma3 text config: head_dim * num_attention_heads == hidden_size.
 HIDDEN_SIZE, INTERMEDIATE_SIZE, HEADS, KV_HEADS, HEAD_DIM = 16, 32, 2, 1, 8
 
 
@@ -59,14 +43,12 @@ def _text_config():
 
 
 def _record_input_dtypes(module):
-    """Collect the dtype every call actually hands to ``module``."""
     seen = []
     module.register_forward_pre_hook(lambda _module, args: seen.append(args[0].dtype))
     return seen
 
 
 def _install(monkeypatch, force_float32, patchers):
-    """Installs the real zoo patches with torch.compile off, so tests see eager arithmetic; monkeypatch records each pre-patch forward so teardown restores it."""
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1" if force_float32 else "0")
     monkeypatch.setattr(patch_utils, "UNSLOTH_COMPILE_DISABLE", True)
     monkeypatch.setattr(gemma_patches, "torch_compile", lambda function, *args, **kwargs: function)
@@ -79,7 +61,7 @@ def _install(monkeypatch, force_float32, patchers):
     for patcher in patchers:
         patcher()
 
-    # Guards against a vacuous run: patch_function() silently declines when the upstream signature drifts, leaving these tests on stock transformers.
+    # patch_function() silently declines on upstream signature drift, so check what was patched.
     patched = {target for target in targets if target.forward is not before[target]}
     return patched
 
@@ -109,7 +91,6 @@ def generic_patches(monkeypatch):
 
 @requires_gemma3
 def test_forced_float32_mlp_runs_float16_activation_into_float32_projections(forced_float32_patches):
-    """Full finetuning: fp32 MLP weights fed the fp16 activation RMSNorm emits; before the fix self.gate_proj(x) raised RuntimeError."""
     torch.manual_seed(0)
     mlp = gemma3.Gemma3MLP(_text_config()).to(torch.float32)
     gate_seen = _record_input_dtypes(mlp.gate_proj)
@@ -129,7 +110,6 @@ def test_forced_float32_mlp_runs_float16_activation_into_float32_projections(for
 
 @requires_gemma3
 def test_forced_float32_mlp_float16_weights_are_bitwise_identical_to_pre_fix(forced_float32_patches):
-    """LoRA / QLoRA path: fp16 weights must reproduce the old algorithm exactly."""
     torch.manual_seed(0)
     mlp = gemma3.Gemma3MLP(_text_config()).to(torch.float16)
     gate_seen = _record_input_dtypes(mlp.gate_proj)
@@ -138,7 +118,7 @@ def test_forced_float32_mlp_float16_weights_are_bitwise_identical_to_pre_fix(for
 
     out = mlp(x)
 
-    # Pre-fix algorithm inline as the reference: fp16 projections, fp32 act_fn and product, a bare .to(torch.float16) before down_proj.
+    # Pre-fix algorithm as reference, including the bare .to(torch.float16) before down_proj.
     gate_proj_out = mlp.gate_proj(x)
     up_proj_out = mlp.up_proj(x)
     gate_proj_fp32 = gate_proj_out.to(torch.float32)
@@ -157,7 +137,6 @@ def test_forced_float32_mlp_float16_weights_are_bitwise_identical_to_pre_fix(for
 
 @requires_gemma3
 def test_forced_float32_attention_runs_float16_hidden_states_into_float32_projections(forced_float32_patches):
-    """The exact crash site from the traceback: fp32 q_proj fed fp16 hidden_states."""
     torch.manual_seed(0)
     attention = gemma3.Gemma3Attention(_text_config(), layer_idx = 0).to(torch.float32)
     q_seen = _record_input_dtypes(attention.q_proj)
@@ -181,7 +160,6 @@ def test_forced_float32_attention_runs_float16_hidden_states_into_float32_projec
 
 @requires_gemma3
 def test_generic_attention_runs_float16_hidden_states_into_float32_projections(generic_patches):
-    """The second (non forced-float32) Gemma3Attention forward needs the same fix."""
     torch.manual_seed(0)
     attention = gemma3.Gemma3Attention(_text_config(), layer_idx = 0).to(torch.float32)
     q_seen = _record_input_dtypes(attention.q_proj)
@@ -202,7 +180,6 @@ def test_generic_attention_runs_float16_hidden_states_into_float32_projections(g
 
 
 class _Projections:
-    """Bare attribute holder: ``_linear_boundary_dtype`` only reads ``.weight``."""
 
     def __init__(self, **projections):
         for name, value in projections.items():
@@ -221,11 +198,10 @@ def test_linear_boundary_dtype_reads_the_first_floating_point_projection_weight(
     bfloat16_module = _Projections(**{name: torch.nn.Linear(4, 4, bias = False, dtype = torch.bfloat16) for name in names})
     assert _linear_boundary_dtype(bfloat16_module, *names) == torch.bfloat16
 
-    # bitsandbytes 4bit keeps the base weight as a packed uint8 blob, not floating point, so no weight answers and the activation is left alone.
+    # bitsandbytes 4bit stores the weight as a uint8 blob, so no weight answers.
     quantized_module = _Projections(**{name: _Projections(weight = torch.zeros(8, 1, dtype = torch.uint8)) for name in names})
     assert _linear_boundary_dtype(quantized_module, *names) is None
 
-    # A uint8 blob must be skipped rather than end the search: the fp32 weight wins.
     mixed_module = _Projections(
         q_proj = _Projections(weight = torch.zeros(8, 1, dtype = torch.uint8)),
         k_proj = torch.nn.Linear(4, 4, bias = False, dtype = torch.float32),
@@ -245,8 +221,7 @@ _FLOAT8_DTYPES = [
 
 @pytest.mark.parametrize("float8_dtype", _FLOAT8_DTYPES, ids = lambda d: str(d).split(".")[-1])
 def test_a_float8_storage_weight_is_not_read_as_an_activation_dtype(float8_dtype):
-    """torch.float8_e4m3fn.is_floating_point is True, so a plain floating-point test hands back float8; FP8Linear and
-    FbgemmFp8Linear take bf16 or fp16 and scale themselves, and Q/K norm and SDPA do not support float8."""
+    """float8 is_floating_point is True, but FP8 linears take bf16/fp16 and SDPA rejects float8."""
     names = ("q_proj", "k_proj", "v_proj", "o_proj")
     fp8_module = _Projections(**{
         name: _Projections(weight = torch.zeros(8, 8).to(float8_dtype)) for name in names
@@ -254,7 +229,6 @@ def test_a_float8_storage_weight_is_not_read_as_an_activation_dtype(float8_dtype
     assert float8_dtype.is_floating_point, "the decoy must look like a float to the old test"
     assert _linear_boundary_dtype(fp8_module, *names) is None
 
-    # It is skipped, not treated as terminal: a real compute dtype further along wins.
     mixed = _Projections(
         q_proj = _Projections(weight = torch.zeros(8, 8).to(float8_dtype)),
         k_proj = torch.nn.Linear(4, 4, bias = False, dtype = torch.bfloat16),
@@ -263,7 +237,7 @@ def test_a_float8_storage_weight_is_not_read_as_an_activation_dtype(float8_dtype
 
 
 def test_a_bfloat16_activation_survives_a_4bit_model():
-    """The generic path on 4bit QLoRA sees only uint8 blobs, so nothing answers; a float16 fallback would narrow bfloat16 activations and lose their exponent range."""
+    """4bit gives no boundary dtype; an fp16 fallback would cost bfloat16 its exponent range."""
     names = ("q_proj", "k_proj", "v_proj", "o_proj")
     quantized = _Projections(**{
         name: _Projections(weight = torch.zeros(8, 1, dtype = torch.uint8)) for name in names
@@ -276,7 +250,7 @@ def test_a_bfloat16_activation_survives_a_4bit_model():
 
 
 def test_every_patch_installing_a_boundary_forward_publishes_the_helpers():
-    """Auto-compiled forwards import their free names from the modeling module or die with NameError, so helpers must be published there; checked by AST."""
+    """Auto-compiled forwards resolve free names in the modeling module, else they raise NameError."""
     import ast
     import pathlib
 
@@ -304,7 +278,7 @@ def test_every_patch_installing_a_boundary_forward_publishes_the_helpers():
 
 
 def test_the_publish_check_actually_finds_the_patches():
-    """Guards the AST publish check itself: if the walk stopped matching the patches, the check above would pass on an empty offender list."""
+    """Guards against the AST walk matching nothing and the publish check passing vacuously."""
     import ast
     import pathlib
 
@@ -337,7 +311,6 @@ def test_to_boundary_dtype_casts_to_the_weight_dtype_and_is_identity_when_it_mat
 
 
 class _FakeLinear4bit(torch.nn.Module):
-    """Linear4bit stand-in: uint8 blob, no answer; forward returns input dtype (changes QLoRA)."""
 
     def __init__(self, in_features, out_features):
         super().__init__()
@@ -358,7 +331,6 @@ pass
 
 @requires_gemma3
 def test_forced_float32_mlp_downcasts_to_float16_when_4bit_weights_cannot_answer(forced_float32_patches):
-    """4bit QLoRA: boundary dtype None; forced output still falls back to fp16, not fp32."""
     torch.manual_seed(0)
     mlp = gemma3.Gemma3MLP(_text_config()).to(torch.float16)
     _quantize_projections(mlp, ("gate_proj", "up_proj", "down_proj"))
@@ -377,7 +349,6 @@ def test_forced_float32_mlp_downcasts_to_float16_when_4bit_weights_cannot_answer
 
 @requires_gemma3
 def test_forced_float32_attention_downcasts_to_float16_when_4bit_weights_cannot_answer(forced_float32_patches):
-    """Same forced output boundary, on `o_proj` at the attention exit."""
     torch.manual_seed(0)
     attention = gemma3.Gemma3Attention(_text_config(), layer_idx = 0).to(torch.float16)
     _quantize_projections(attention, ("q_proj", "k_proj", "v_proj", "o_proj"))
@@ -401,7 +372,6 @@ def test_forced_float32_attention_downcasts_to_float16_when_4bit_weights_cannot_
 
 
 def test_to_forced_output_dtype_defaults_to_float16_and_is_not_identity_on_none():
-    """The whole distinction between the two helpers, asserted directly."""
     float32_reduction = torch.randn(2, 3, dtype = torch.float32)
 
     assert _to_forced_output_dtype(float32_reduction, None).dtype == torch.float16
@@ -409,19 +379,17 @@ def test_to_forced_output_dtype_defaults_to_float16_and_is_not_identity_on_none(
         _to_forced_output_dtype(float32_reduction, None),
         float32_reduction.to(torch.float16),
     )
-    # The generic input helper is deliberately identity on None.
     assert _to_boundary_dtype(float32_reduction, None) is float32_reduction
 
     assert _to_forced_output_dtype(float32_reduction, torch.float32) is float32_reduction
     assert _to_forced_output_dtype(float32_reduction, torch.bfloat16).dtype == torch.bfloat16
 
-    # Already fp16 with no answer: same tensor back, no pointless copy.
     float16_reduction = torch.randn(2, 3, dtype = torch.float16)
     assert _to_forced_output_dtype(float16_reduction, None) is float16_reduction
 
 
 class _QuantizedWeight(torch.Tensor):
-    """Tensor subclass carrying quant_state like Params4bit: bitsandbytes fills quant_state only on an accelerator, and the helper reads just dtype and quant_state."""
+    """bitsandbytes fills quant_state only on an accelerator, so this subclass fakes it."""
 
     quant_state = None
 
@@ -438,7 +406,7 @@ _QUANT_STORAGE_DTYPES = [torch.uint8, torch.bfloat16, torch.float16, torch.float
 @pytest.mark.parametrize("storage_dtype", _QUANT_STORAGE_DTYPES,
                          ids = lambda d: str(d).split(".")[-1])
 def test_a_quantized_weight_never_answers_whatever_its_storage_dtype_is(storage_dtype):
-    """Quantized weights never answer; bnb_4bit_quant_storage is not the compute dtype."""
+    """bnb_4bit_quant_storage is not the compute dtype."""
     names = ("q_proj", "k_proj", "v_proj", "o_proj")
     quantized = _Projections(**{
         name: _Projections(weight = _QuantizedWeight(
@@ -447,7 +415,6 @@ def test_a_quantized_weight_never_answers_whatever_its_storage_dtype_is(storage_
     })
     assert _linear_boundary_dtype(quantized, *names) is None
 
-    # Skipped, not terminal: a real unquantized compute dtype further along wins.
     mixed = _Projections(
         q_proj = _Projections(weight = _QuantizedWeight(
             torch.zeros(8, 1, dtype = storage_dtype), quant_state = object(),
@@ -460,7 +427,7 @@ def test_a_quantized_weight_never_answers_whatever_its_storage_dtype_is(storage_
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float16, torch.float32],
                          ids = lambda d: str(d).split(".")[-1])
 def test_an_unquantized_weight_still_answers_and_the_skip_is_not_blanket(weight_dtype):
-    """Skip quantized by quant_state, not dtype; unquantized bf16 must answer, or fp32 crashes."""
+    """Quantized weights are skipped by quant_state, not by dtype."""
     names = ("q_proj", "k_proj", "v_proj", "o_proj")
     module = _Projections(**{
         name: torch.nn.Linear(4, 4, bias = False, dtype = weight_dtype) for name in names
@@ -468,7 +435,6 @@ def test_an_unquantized_weight_still_answers_and_the_skip_is_not_blanket(weight_
     assert getattr(module.q_proj.weight, "quant_state", None) is None
     assert _linear_boundary_dtype(module, *names) == weight_dtype
 
-    # A plain nn.Parameter has no `quant_state` at all: getattr, not hasattr-then-read.
     bare = _Projections(**{name: torch.nn.Parameter(torch.zeros(4, 4, dtype = weight_dtype))
                            for name in names})
     assert _linear_boundary_dtype(bare, *names) == weight_dtype
@@ -478,7 +444,6 @@ def test_an_unquantized_weight_still_answers_and_the_skip_is_not_blanket(weight_
 @pytest.mark.parametrize("storage_dtype", _QUANT_STORAGE_DTYPES,
                          ids = lambda d: str(d).split(".")[-1])
 def test_a_real_bitsandbytes_params4bit_never_answers(storage_dtype):
-    """Same check against a real bitsandbytes Params4bit, which quantizes on the move to an accelerator and reports the storage container as its dtype."""
     bnb = pytest.importorskip("bitsandbytes")
     names = ("q_proj", "k_proj", "v_proj", "o_proj")
 

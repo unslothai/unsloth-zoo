@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Pinned cap reads the allocator's own count; CPU only, models torch 2.14's host allocator."""
 import weakref
 
 import pytest
@@ -14,8 +13,8 @@ MIB = 1 << 20
 class FakeHostAllocator:
     def __init__(self, round_max = float("inf"), cached_max = float("inf")):
         self.round_max, self.cached_max = round_max, cached_max
-        self.blocks = set()      # every block the allocator owns (allocated_bytes)
-        self.free = {}           # bucket -> list of cached free block sizes, as ids
+        self.blocks = set()
+        self.free = {}
         self.pending = []        # (block, event done) released with a copy event outstanding
         self.events_done = False
         self.peak_after_alloc = 0
@@ -94,7 +93,6 @@ def gc_module(monkeypatch):
 
 @pytest.fixture
 def allocator(monkeypatch, gc_module):
-    """Install the fake allocator for `settings`; returns a factory."""
     def install(settings, cap_bytes = None):
         round_max, cached_max = gc_module._parse_host_alloc_policy(settings)
         fake = FakeHostAllocator(round_max, cached_max)
@@ -125,7 +123,7 @@ def allocator(monkeypatch, gc_module):
 
 
 def pin(gc_module, fake, nbytes):
-    """What an offload buffer does: reserve, then torch really allocates. None = went pageable."""
+    """None means the buffer went pageable."""
     if not gc_module._reserve_pinned(nbytes): return None
     block = fake.allocate(nbytes)
     fake.peak_after_alloc = max(fake.peak_after_alloc, fake.held())
@@ -138,7 +136,6 @@ def unpin(gc_module, fake, nbytes, block, copy_event = False):
 
 
 def test_same_bucket_reuse_of_a_larger_block_cannot_bypass_the_cap(gc_module, allocator):
-    # Codex 4405695356: torch 2.14, threshold 1, cap 10.5 MiB.
     fake = allocator("pinned_max_round_threshold_mb:1", cap_bytes = 10.5 * MIB)
     a = pin(gc_module, fake, int(3.5 * MIB))
     b = pin(gc_module, fake, 2 * MIB)
@@ -149,20 +146,17 @@ def test_same_bucket_reuse_of_a_larger_block_cannot_bypass_the_cap(gc_module, al
     assert d == a and fake.held() == pytest.approx(7.5 * MIB, abs = 64)
     unpin(gc_module, fake, 2 * MIB, b)
     unpin(gc_module, fake, 2 * MIB, c)
-    e = pin(gc_module, fake, int(3.5 * MIB))      # no 3.5 MiB block is cached any more
-    # Real pinned bytes stay under the cap (the old simulation reached 11 MiB).
+    e = pin(gc_module, fake, int(3.5 * MIB))
     assert fake.peak <= 10.5 * MIB + 64
     assert e is not None and fake.held() == pytest.approx(7 * MIB, abs = 64)  # the flush returned the two 2 MiB blocks
 
 
 def test_released_block_waiting_on_its_copy_event_is_flushed(gc_module, allocator):
-    # Codex 4405695372: cached max 2 MiB, a 3 MiB buffer last used by a non_blocking copy.
     fake = allocator("pinned_max_cached_size_mb:2", cap_bytes = 4 * MIB)
     a = pin(gc_module, fake, 3 * MIB)
     assert a and fake.held() == pytest.approx(3 * MIB, abs = 64)
     unpin(gc_module, fake, 3 * MIB, a, copy_event = True)
     assert fake.held() == pytest.approx(3 * MIB, abs = 64)                # still pinned in torch's event queue
-    # The next offload must not stay pageable until an unrelated allocation drains the queue.
     b = pin(gc_module, fake, 3 * MIB)
     assert b is not None and fake.held() == pytest.approx(3 * MIB, abs = 64)
     assert fake.peak <= 4 * MIB
@@ -197,13 +191,11 @@ def test_settings_change_while_live_cannot_take_a_phantom_cached_block(gc_module
     assert a and b and fake.held() == pytest.approx(4 * MIB, abs = 64)
     unpin(gc_module, fake, 3 * MIB, a)
     unpin(gc_module, fake, MIB, b)
-    # A 4 MiB request finds no 4 MiB block cached; the flush returns the 3 and 1 MiB blocks first.
     c = pin(gc_module, fake, 4 * MIB)
     assert fake.peak <= 4 * MIB + 64 and c is not None and fake.held() == pytest.approx(4 * MIB, abs = 64)
 
 
 def test_cached_blocks_at_the_cap_are_flushed_not_overshot(gc_module, allocator):
-    # At the cap with only our cached blocks: return them and pin anew, never pin a trial block first.
     fake = allocator("pinned_max_round_threshold_mb:1", cap_bytes = 6 * MIB)
     a = pin(gc_module, fake, 3 * MIB)
     b = pin(gc_module, fake, 3 * MIB)
@@ -235,7 +227,6 @@ def test_unset_settings_keep_the_simulated_path(monkeypatch, gc_module, allocato
 
 @pytest.mark.parametrize("settings", ["pinned_max_round_threshold_mb:1", "pinned_max_cached_size_mb:1"])
 def test_foreign_pin_between_reservations_counts_against_the_cap(gc_module, allocator, settings):
-    # Codex 4405981969: foreign 6 MiB DataLoader pin still counts against the 10 MiB cap.
     fake = allocator(settings, cap_bytes = 10 * MIB)
     a = pin(gc_module, fake, 3 * MIB)
     assert a and fake.held() == pytest.approx(3 * MIB, abs = 64)
@@ -250,7 +241,6 @@ def test_foreign_pin_between_reservations_counts_against_the_cap(gc_module, allo
 
 @pytest.mark.parametrize("settings", ["pinned_max_round_threshold_mb:1", "pinned_max_cached_size_mb:1"])
 def test_foreign_pin_present_at_the_baseline_and_then_freed_cannot_lift_the_cap(gc_module, allocator, settings):
-    # Foreign pins count toward a user cap while held; returning them frees exactly their size.
     fake = allocator(settings, cap_bytes = 10 * MIB)
     foreign = fake.allocate(6 * MIB)
     assert pin(gc_module, fake, 3 * MIB) is not None
@@ -272,7 +262,7 @@ def test_counted_path_reads_the_allocator_on_every_reservation(monkeypatch, gc_m
 
 
 def test_unrelated_settings_update_keeps_counting_against_the_cap(monkeypatch, gc_module, allocator):
-    # torch keeps the pinned threshold when a later settings call names other keys; only the reported string changes.
+    # torch keeps the pinned threshold when a later settings call names other keys.
     fake = allocator("pinned_max_round_threshold_mb:1", cap_bytes = 10 * MIB)
     foreign = fake.allocate(6 * MIB)
     assert foreign and pin(gc_module, fake, MIB) is not None
@@ -299,7 +289,6 @@ GIB = 1 << 30
 
 @pytest.fixture
 def ram(monkeypatch, gc_module):
-    """Host RAM of 64 GiB behind a counter, and a clock the test moves."""
     from unsloth_zoo import memory_budget
     state = {"available": 40 * GIB, "reads": 0, "now": 100.0}
 
@@ -331,7 +320,6 @@ def test_blocks_granted_since_the_reading_count_and_tight_ram_is_read_again(gc_m
 
 
 def test_a_large_block_granted_by_a_fresh_reading_counts_too(monkeypatch, gc_module, allocator, ram):
-    # 40 GiB free, blocks of 30 GiB then 5 GiB: the last ones would leave under 1 GiB.
     allocator("pinned_max_round_threshold_mb:1")
     gc_module.GC_PINNED_CAP = gc_module._PIN_PER_BLOCK
     monkeypatch.setattr(gc_module, "_empty_host_cache", lambda: False)
