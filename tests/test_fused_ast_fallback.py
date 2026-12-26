@@ -334,7 +334,6 @@ def test_the_last_hidden_state_is_returned_alone_when_asked(src, keep, monkeypat
     hidden, labels = torch.randn(2, 9, H), torch.randint(0, V, (2, 9))
     kwargs = dict(logits_to_keep = keep) if keep else {}
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "1")
-    # As in the forwards of the regex rewrite, the request also comes before the labels.
     for given in (None, labels):
         loss, got = fused(model, hidden_states = hidden, labels = given, **kwargs)
         assert loss is None and heads == []

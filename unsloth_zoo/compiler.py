@@ -5440,7 +5440,7 @@ def _fused_lm_head_forward(module, module_class, modeling_module_name, source, i
             count_source = _count_aware_ce_fallback(new_source, module, module_class)
             if count_source is not None:
                 fused_source, route = count_source, "count"
-        # From the rewrite above or from the import hook. Without it, GRPO's wrapper asks for the hidden states of every layer.
+        # From the rewrite above or the import hook; otherwise GRPO's wrapper asks for every layer's hidden states.
         supports_return_hidden_states = "UNSLOTH_RETURN_HIDDEN_STATES" in fused_source
     if route is not None:
         from unsloth_zoo.fused_losses.aux_loss import rewrite_aux_loss_ga

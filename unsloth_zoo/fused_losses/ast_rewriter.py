@@ -707,8 +707,7 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
 
 
 def _returns_hidden_states(cap: TripletCapture) -> bool:
-    """Whether the head's input alone gives the logits. A softcap is allowed when it is Inkling 2's, whose value the RL losses read from
-    the config and apply themselves, as for Gemma."""
+    """Whether the head's input alone gives the logits, bar Inkling 2's softcap, which the RL losses apply themselves."""
     return (
         cap.head_attr == "lm_head" and not (cap.aligned or cap.aligned_target or cap.scale_kws)
         and cap.logits_bias_src is None and cap.guarded_scale_expr is None
@@ -749,8 +748,6 @@ def _plan(source: str, extended: bool, hidden_states: bool = False):
 
 
 def rewrite_forward_source(source: str, hidden_states: bool = False) -> tuple[str | None, TripletCapture | None]:
-    """Returns (new_source, capture), or (None, None) if the canonical triplet is missing.
-    hidden_states: UNSLOTH_RETURN_HIDDEN_STATES=1 returns the head's input as the logits, where that is enough to build them."""
     plan = _plan(source, extended = False, hidden_states = hidden_states)
     if plan is None:
         return (None, None)

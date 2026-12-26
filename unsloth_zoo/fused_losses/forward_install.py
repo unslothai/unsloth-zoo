@@ -200,7 +200,6 @@ def _can_fuse_loss(loss_function):
 
 
 def _decoder_only(cls):
-    # An encoder-decoder's RL losses do not read hidden states.
     return not getattr(getattr(cls, "config_class", None), "is_encoder_decoder", False)
 
 
@@ -346,7 +345,7 @@ def install_for_class(cls) -> bool:
 
     cls.forward = new_forward
     if "UNSLOTH_RETURN_HIDDEN_STATES" in new_src:
-        # Else GRPO's wrapper asks for the hidden states of every layer. On the function, so that a later forward does not inherit it.
+        # Set on the function, not the class, so a later forward does not inherit it.
         new_forward.__UNSLOTH_SUPPORTS_RETURN_HIDDEN_STATES__ = new_forward
     if unshifted:
         cls._unsloth_counts_unshifted_labels = True

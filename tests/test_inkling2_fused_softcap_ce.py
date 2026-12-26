@@ -64,7 +64,6 @@ def test_inkling_forwards_fuse_with_the_module_softcap(entry):
     assert statement in inlined and "self.logit_softcap(logits)" not in inlined
     new, route, returns_hidden = compiler.fused_lm_head_forward(cls.__name__, cls, mod.__name__, src)
     assert route == "ast", route
-    # The RL losses apply the softcap to the logits they build from the hidden states.
     assert returns_hidden and "if os.environ.get('UNSLOTH_RETURN_HIDDEN_STATES', '0') == '1':\n            logits = hidden_states\n" in new
     fused = next(line for line in new.splitlines() if "unsloth_fused_lm_head_loss(" in line)
     assert f"logit_softcapping=self.logit_softcap.{cap}" in fused
