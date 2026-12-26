@@ -316,11 +316,10 @@ def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr)
 
 @triton.jit
 def _iq3_quad(tab, idx, signs, m):
-    # The int8 table starts on a word boundary, so its rows of four can be read as words.
     tl.static_assert(_IQ3XXS_T % 4 == 0)
     grid = (tab + _IQ3XXS_T).to(tl.pointer_type(tl.uint32))
     word = tl.load(grid + idx, mask = m, other = 0)
-    # Four sign bits to four bytes. Magnitudes are 4 to 62: complement and add one never carries into the next byte.
+    # Four sign bits to four bytes. Magnitudes 4..62: complement-and-add-one never carries across bytes.
     bits = (((signs & 15) * 0x204081) & 0x01010101).to(tl.uint32)
     signed = (word ^ (bits * 255)) + bits
     shift = (tl.arange(0, 4) * 8)[None, None, None, :].to(tl.uint32)
@@ -350,7 +349,7 @@ def _iq_groups(
     ib = tl.arange(0, 8)[None, None, :, None]
     k = tl.arange(0, 8)[None, None, None, :]
     if (TYPE == _IQ2_XS) or (TYPE == _IQ2_S):
-        # Reading adjacent scale bytes as one makes Triton exchange the groups through shared memory.
+        # Not a no-op: reading adjacent scale bytes as one makes Triton exchange the groups through shared memory.
         ib = tl.max_contiguous(ib, (1, 1, 1, 1))
         if TYPE == _IQ2_XS:
             scales = _u8(b + 66 + ib, m)
@@ -422,7 +421,6 @@ def _iq1_groups(b, m, tab, TYPE: tl.constexpr):
         x1 = _iq1_m_eight(b, ib, k, m, tab, sc, d, 1)
         x2 = _iq1_m_eight(b, ib, k, m, tab, sc, d, 2)
         x3 = _iq1_m_eight(b, ib, k, m, tab, sc, d, 3)
-    # join appends an axis: put both part bits before k to get parts 0, 1, 2, 3.
     pairs = tl.join(tl.join(x0, x2), tl.join(x1, x3))
     return tl.reshape(tl.permute(pairs, (0, 1, 2, 4, 5, 3)), (b.shape[0], b.shape[1], 1, 256))
 
@@ -446,13 +444,12 @@ def _iq3_s_groups(b, m, tab):
     ib = tl.arange(0, 8)[None, None, :, None]
     sc = (_u8(b + 106 + ib // 2, m) >> (4 * (ib % 2))) & 15
     db = _f16(b, m) * (1 + 2 * sc).to(tl.float32)
-    # Keep the high byte on its indices' lane: vectorizing across groups can force eight cross-warp exchanges on aligned rows.
+    # Not a no-op: vectorizing across groups can force eight cross-warp exchanges on aligned rows.
     high = _u8(tl.max_contiguous(b + 66 + ib, (1, 1, 1, 1)), m)
     x0 = _iq3_s_eight(b, m, tab, ib, high, db, 0)
     x1 = _iq3_s_eight(b, m, tab, ib, high, db, 1)
     x2 = _iq3_s_eight(b, m, tab, ib, high, db, 2)
     x3 = _iq3_s_eight(b, m, tab, ib, high, db, 3)
-    # join appends an axis: put both part bits before k to get parts 0, 1, 2, 3.
     pairs = tl.join(tl.join(x0, x2), tl.join(x1, x3))
     return tl.reshape(tl.permute(pairs, (0, 1, 2, 4, 5, 3)), (b.shape[0], b.shape[1], 1, 256))
 
