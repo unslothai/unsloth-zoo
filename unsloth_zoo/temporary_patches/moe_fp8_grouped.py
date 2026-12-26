@@ -149,8 +149,7 @@ _CONFIGS = {
     "sm90": ((32, (32, 128, 128, 4, 4, 0)), (None, (128, 128, 64, 8, 4, 8))),
     "sm80": ((None, (64, 128, 128, 4, 3, 8)),),
 }
-# RTX 50: large stacks launch their tiles in groups of eight row tiles. Only the order changes, never the bits. Measured
-# 0 to 19% faster from 128 MB per stack on, but up to 19% slower at 31 to 75 MB and with fewer rows than experts.
+# Reorders tiles, never the bits. Slower at 31 to 75 MB per stack or with fewer rows than experts; faster from 128 MB.
 _SM120_GROUP_BYTES = 100_000_000
 _CAPABILITY = {}
 
