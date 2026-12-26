@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# SPDX-License-Identifier: AGPL-3.0-or-later
 
 """Keeps attention kernel outputs from a checkpoint's first pass so the backward replay can reuse them."""
 
