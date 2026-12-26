@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BF16 = torch.bfloat16
 OLD_ADD = "        tiled_out = tl.load(c_ptr, mask=c_mask)\n        tiled_c += tiled_out\n"
 KERNELS = """
-import triton_of_test as triton
+import fake_triton_jit as triton
 tl = None
 
 @triton.jit
@@ -67,25 +67,25 @@ def op(tmp_path, monkeypatch, add):
                 calls.append("by chance" if "0xFFFF0000" in inner else "vLLM")
             return launch
 
-    monkeypatch.setitem(sys.modules, "triton_of_test", types.SimpleNamespace(jit = Jit))
+    monkeypatch.setitem(sys.modules, "fake_triton_jit", types.SimpleNamespace(jit = Jit))
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(add, "_OP", "vllm_kernels_of_test")
+    monkeypatch.setattr(add, "_OP", "fake_vllm_kernels")
 
     def with_text(text = OLD_ADD):
-        (tmp_path / "vllm_kernels_of_test.py").write_text(KERNELS.format(add = text), encoding = "utf-8")
-        sys.modules.pop("vllm_kernels_of_test", None)
+        (tmp_path / "fake_vllm_kernels.py").write_text(KERNELS.format(add = text), encoding = "utf-8")
+        sys.modules.pop("fake_vllm_kernels", None)
         importlib.invalidate_caches()
         return calls
 
     yield with_text
-    sys.modules.pop("vllm_kernels_of_test", None)
+    sys.modules.pop("fake_vllm_kernels", None)
     sys.meta_path[:] = [f for f in sys.meta_path if type(f).__name__ != "_AfterImport"]
 
 
 def test_the_kernel_replaces_vllms_and_the_switch_gives_it_back(add, op, monkeypatch, capsys):
     calls = op()
     assert add.install() and add.installed() and add.install()
-    module = sys.modules["vllm_kernels_of_test"]
+    module = sys.modules["fake_vllm_kernels"]
     module._lora_expand()
     monkeypatch.setenv("UNSLOTH_MERGE_ROUNDING", "nearest")
     module._lora_expand()
@@ -97,7 +97,7 @@ def test_the_kernel_replaces_vllms_and_the_switch_gives_it_back(add, op, monkeyp
 def test_an_unknown_vllm_runs_as_before_and_says_so_once(add, op, capsys):
     calls = op("        tiled_c = tiled_c + tl.load(c_ptr, mask=c_mask)")
     assert not add.install() and not add.installed()
-    sys.modules["vllm_kernels_of_test"]._lora_expand()
+    sys.modules["fake_vllm_kernels"]._lora_expand()
     assert calls == ["vLLM"]
     for _ in range(3): add.say_not_installed()
     assert capsys.readouterr().out.count("Unsloth: vLLM adds the LoRA in 16 bit") == 1
@@ -106,7 +106,7 @@ def test_an_unknown_vllm_runs_as_before_and_says_so_once(add, op, capsys):
 def test_a_failed_launch_goes_to_vllms_kernel(add, op, capsys):
     calls = op()
     add.install()
-    module = sys.modules["vllm_kernels_of_test"]
+    module = sys.modules["fake_vllm_kernels"]
     module._lora_expand_kernel.by_chance.fails = True
     module._lora_expand()
     module._lora_expand()
@@ -119,9 +119,9 @@ def test_a_failed_launch_goes_to_vllms_kernel(add, op, capsys):
 def test_a_process_that_vllm_starts(add, op, monkeypatch, value, installs, imported):
     calls = op()
     if value is not None: monkeypatch.setenv(add._INHERITED, value)
-    if imported: importlib.import_module("vllm_kernels_of_test")
+    if imported: importlib.import_module("fake_vllm_kernels")
     add.register()
-    importlib.import_module("vllm_kernels_of_test")._lora_expand()
+    importlib.import_module("fake_vllm_kernels")._lora_expand()
     assert calls == ["by chance" if installs else "vLLM"]
 
 
