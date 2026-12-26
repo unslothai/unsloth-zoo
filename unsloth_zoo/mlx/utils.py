@@ -20242,8 +20242,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             by_name[path].unfreeze()
     model._unsloth_full_state_modules = dict(applied_full_state)
     model._unsloth_peft_converted = True
-    unread = tuple(f"{path}." for path in getattr(model, "_unsloth_unread_tables", ()))
-    mx.eval([value for name, value in _tree_flatten(model.parameters()) if not name.startswith(unread)])
+    mx.eval(model.parameters())
     model._unsloth_lora_module_scales = dict(module_scales)
     model._unsloth_lora_module_ranks = dict(module_ranks)
     return len(staged)
