@@ -7752,7 +7752,7 @@ def load_vllm(
     try:
 
         # Keep the block while an engine built under it lives: it still imports FlashInfer lazily at run time.
-        # https://docs.vllm.ai/en/latest/serving/env_vars.html
+        # https://docs.vllm.ai/en/latest/configuration/env_vars/
         _no_flashinfer = os.environ.get("UNSLOTH_VLLM_NO_FLASHINFER", "0") != "0"
         if not _no_flashinfer and _UNSLOTH_FLASHINFER_BLOCK_OWNERS == 0:
             _unblock_flashinfer_import()
