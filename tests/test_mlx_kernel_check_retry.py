@@ -1,4 +1,3 @@
-# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
@@ -14,7 +13,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A kernel check that macOS killed for memory is asked again later; a wrong or crashing kernel is remembered."""
+"""Retry kernel checks macOS OOM-killed"""
 
 import json
 

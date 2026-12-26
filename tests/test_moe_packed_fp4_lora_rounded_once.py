@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A LoRA on packed experts (NVFP4, MXFP4, MXFP8, GGUF, Mxfp4StackedExperts) is added to the base product before
-that product is rounded to 16 bit, so a small LoRA is not lost."""
+"""A LoRA on packed experts is added before the base product is rounded to 16 bit, so a small one is not lost."""
 
 import copy
 import sys
@@ -83,7 +82,7 @@ class _SimpleUngatedExperts(nn.Module):
 
 
 class _ToyQ8GgufExpertParam(_PackedExpertParam):
-    """Minimal GGUF Q8_0 (ggml_type=8, 34 bytes per 32 cols) packed expert stack for zoo-only CPU testing."""
+    """GGUF Q8_0: 34 bytes per 32 cols."""
 
     packed_format = "gguf"
 
@@ -94,7 +93,7 @@ class _ToyQ8GgufExpertParam(_PackedExpertParam):
         param = super().__new__(
             cls, data, requires_grad = requires_grad, packed_scales = scales, **kwargs
         )
-        param.ggml_type = 8  # GGML_TYPE_Q8_0
+        param.ggml_type = 8
         return param
 
     def packed_dims(self):
@@ -184,7 +183,7 @@ def _wrap_single_proj_lora(experts_mod: nn.Module, proj_name: str, dense_w: torc
         g = torch.Generator().manual_seed(7)
         A.copy_((torch.randn(A.shape, generator = g) * (A.shape[-1] ** -0.5)).to(BF16))
         B.copy_(torch.randn(B.shape, generator = g, dtype = BF16))
-        # Scale delta to `size` of base weight norm (sub-half-ULP of BF16 base outputs).
+        # Below half a BF16 ULP of the base outputs.
         delta = wrapper.get_delta_weight("default").float()
         B.mul_(size * dense_w.float().norm() / delta.norm())
     return pm.to(BF16).train()
@@ -214,7 +213,7 @@ def test_packed_moe_experts_small_lora_rounds_once_without_saving_16bit_weights(
     with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append(t) or t, lambda t: t):
         y = pm_packed.base_model.model.experts(x, top_k_index, top_k_weights)
 
-    # No dequantized [E, *, *] 16-bit/32-bit expert stack or FP32 [M, *] activation is saved.
+    # No dequantized expert stack is saved.
     full_3d_shapes = {(E, 2 * I, H), (E, H, 2 * I), (E, H, I), (E, I, H)}
     assert not any(
         t.is_floating_point()
@@ -230,7 +229,7 @@ def test_packed_moe_experts_small_lora_rounds_once_without_saving_16bit_weights(
     params = [p for p in pm_packed.parameters() if p.requires_grad]
     grads = torch.autograd.grad(y, [x, *params], dy)
 
-    # Exact FP32 single-rounded oracle with identical decoded weights and identical LoRA A / B.
+    # FP32 oracle, rounded once, same weights and LoRA.
     pm_fp32 = copy.deepcopy(pm_dense).float()
     fp32_experts = pm_fp32.base_model.model.experts
     x_f32 = x.detach().float().requires_grad_(True)
@@ -271,7 +270,7 @@ def test_ungated_packed_moe_and_non_reentrant_checkpoint_and_frozen_input_round_
     top_k_index = torch.arange(M * 2).remainder(E).view(M, 2)
     top_k_weights = torch.full((M, 2), 0.5, dtype = BF16)
 
-    # 1. Layer-0 frozen input (x.requires_grad=False) still rounds once and trains LoRA.
+    # Layer 0: a frozen input still rounds once and trains LoRA.
     y0 = experts(x_frozen, top_k_index, top_k_weights)
     lora_params = [p for p in pm.parameters() if p.requires_grad]
     gA, gB = torch.autograd.grad(y0, lora_params, dy)
@@ -293,7 +292,7 @@ def test_ungated_packed_moe_and_non_reentrant_checkpoint_and_frozen_input_round_
     kept = ((y0.detach().float() - y_off.float()) * term).sum() / term.square().sum()
     assert 0.9 < kept < 1.1, f"frozen input kept={kept.item():.4f}"
 
-    # 2. Non-reentrant torch.utils.checkpoint saves identical tensor counts on replay.
+    # Non-reentrant checkpoint must save the same tensor count on replay.
     x_req = x_frozen.clone().requires_grad_(True)
     y_ckpt = checkpoint(
         lambda inp: experts(inp, top_k_index, top_k_weights), x_req, use_reentrant = False
@@ -333,7 +332,7 @@ def test_mxfp4_stacked_experts_small_lora_rounds_once_and_kill_switch_disables(m
     diff_elems = int((y.detach() != y_off).sum())
     assert diff_elems > 20
 
-    # Kill-switch UNSLOTH_LORA_FIRST_PEFT=0 restores pre-rounded BF16 base behavior.
+    # Kill switch: base is rounded first again.
     monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
     with torch.no_grad():
         y_disabled = experts(x.detach(), top_k_index, top_k_weights)
@@ -366,7 +365,7 @@ def test_switches_restore_the_old_order(fmt, switch, monkeypatch):
     if switch == "env":
         monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
     else:
-        # What the trainer sets while it follows the rounding of its vLLM rollouts.
+        # The trainer sets this while following its vLLM rollouts' rounding.
         monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", types.SimpleNamespace(LORA_FUSED_PASSES = False))
     with torch.no_grad():
         experts(x, index, weights)
@@ -375,7 +374,7 @@ def test_switches_restore_the_old_order(fmt, switch, monkeypatch):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8", "gguf"])
 def test_compiled_experts_round_once_too(fmt, monkeypatch):
-    """Training compiles each layer: the LoRA term has to reach the kernels there as well, without a graph break."""
+    """The LoRA term must reach the kernels under compile too, without a graph break."""
     packed_mod, dense_ref = _pack_experts(_SimpleGatedExperts(seed = 3), fmt)
     pm = _wrap_single_proj_lora(packed_mod, "down_proj", dense_ref.down_proj.detach(), 2e-4)
     experts = pm.base_model.model.experts
@@ -395,7 +394,7 @@ def test_compiled_experts_round_once_too(fmt, monkeypatch):
             results[name, switch] = [y.detach(), xi.grad] + [p.grad.clone() for p in pm.parameters() if p.requires_grad]
     eager, compiled = results["eager", "1"], results["compiled", "1"]
     assert all(torch.equal(eager[i], compiled[i]) for i in (0, 2, 3))
-    # Older PyTorch adds up the two parts of the input's gradient in another order, in 16 bit, with either switch.
+    # Older PyTorch sums the input gradient's two parts in another order, in 16 bit.
     assert (eager[1].float() - compiled[1].float()).norm() < 0.01 * eager[1].float().norm()
     assert not torch.equal(results["compiled", "1"][0], results["compiled", "0"][0])
 
@@ -416,7 +415,7 @@ def _exact(x, dense, counts, addend, trans_b):
 @pytest.mark.parametrize("trans_b", [True, False])
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4", "mxfp8", "gguf"])
 def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
-    """Every route (one row per program, unpack in the product, unpack first) within one rounding of float64."""
+    """Every route within one rounding of float64."""
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("no bfloat16")
     from unsloth_zoo.packed_experts import packed_expert_grouped_linear

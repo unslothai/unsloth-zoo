@@ -8,11 +8,11 @@ import unsloth_zoo.fused_losses.fused_linear as fl
 
 
 @pytest.mark.parametrize("capability,on", [
-    ((7, 5), False),  # T4: up to 13% slower
-    ((8, 0), False),  # A100: unmeasured
+    ((7, 5), False),  # T4
+    ((8, 0), False),  # A100
     ((8, 6), True),  # RTX 30
     ((8, 9), True),  # RTX 40
-    ((9, 0), False),  # H100: unmeasured
+    ((9, 0), False),  # H100
     ((12, 0), True),  # RTX 50
 ])
 def test_only_measured_cards_use_it(monkeypatch, capability, on):

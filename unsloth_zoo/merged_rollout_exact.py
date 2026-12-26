@@ -178,7 +178,7 @@ if triton is not None:
         g = tile0 + (e * tl.num_programs(0) + pid_n) * tl.num_programs(1) + pid_k
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-        # Row/column products need 64-bit: rn * sWn passes 2**31 on a matrix of 2**31+ elements (even e = 0).
+        # 64-bit: rn * sWn passes 2**31 on a matrix of 2**31+ elements (even e = 0).
         rn64 = rn.to(tl.int64)
         rk64 = rk.to(tl.int64)
         mn = rn < N
@@ -289,7 +289,7 @@ if triton is not None:
         bb = back.to(tl.int16, bitcast = True).to(tl.int32)
         n_words = tl.load(wcnt + g).to(tl.int32)
         if n_words == 0:
-            # No codes in tile: back is the original everywhere (escapes apply after the kernel).
+            # No codes: back is the original (escapes apply after the kernel).
             tl.store(ptrs, back, mask = mask)
             tl.atomic_add(checksum, tl.sum(tl.sum(tl.where(mask, bb, 0), 1), 0).to(tl.int64))
         else:
@@ -597,13 +597,13 @@ def exact_fold(targets, stream = None):
         _offload(targets, stream)
         return {"bad": total_bad, "elements": elements, "store_bytes": store}
     finally:
-        # No store -> target cycle: dropping the folded targets frees the host lease at once.
+        # No store -> target cycle: dropping the targets frees the host lease at once.
         for s in stores: s.targets = None
 pass
 
 
 def _host_buffers(targets, stores):
-    # Pageable if pinning is disabled, over budget or refused (WSL2): still exact, only synchronous.
+    # Pageable if pinning is disabled, over budget or refused (WSL2): exact, but synchronous.
     nbytes = sum(_carve_bytes(s.shapes) for s in stores)
     from .block_swap import _pin_budget
     pin = targets[0].w.is_cuda and os.environ.get("UNSLOTH_DISABLE_PINNED_MEMORY", "0") != "1"
@@ -714,7 +714,7 @@ class _HostArena:
             self.used = [0] * len(self.chunks)
             if len(self.chunks) > 1:
                 total = self.capacity()
-                # Drop old chunks first (room for the new one); both lists stay consistent if it fails.
+                # Drop old chunks first to make room; both lists stay consistent if it fails.
                 self.chunks, self.used = [], []
                 self.chunks, self.used = [self._new(total)], [0]
 
@@ -754,7 +754,7 @@ def _offload(targets, stream):
         for s in stores:
             s.host.copy_(s.dev, non_blocking = s.host.is_pinned())
             s.dev.record_stream(stream)
-        # The unfold may run on another stream: it waits on this before reading the host stores.
+        # The unfold may run on another stream: it waits on this before reading the stores.
         ready = torch.cuda.Event()
         ready.record(stream)
     for s in stores:
@@ -766,7 +766,7 @@ pass
 
 
 def _escape_slices(s, group, idx, val, after):
-    # Allocate before the unfold kernels; targets share the scratch as they run in turn.
+    # Allocate before the unfold kernels; targets run in turn and share scratch.
     group = [t for t in group if s.escs[t.slot][1]]
     if not group:
         return []
@@ -914,7 +914,7 @@ def _unfolded(stores, members, pairs):
             t.restoring = False
             t.store = None
             s.live -= 1
-        # The checksum readback synced the device: every copy out of the store has landed.
+        # Checksum readback synced the device: every copy out of the store has landed.
         if s.live <= 0: s.release()
     return bad
 pass
