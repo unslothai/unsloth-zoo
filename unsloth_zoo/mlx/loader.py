@@ -929,8 +929,7 @@ _MLX_LM_CONFIG_BACKFILLS = {
 
 
 def _mlx_lm_rope_backfills(config, parameters):
-    """The top-level RoPE keys transformers 5 folds into rope_parameters. Most ModelArgs default them (llama: base 10000,
-    no scaling), so without them the model builds with the wrong rotations and no error."""
+    """The RoPE keys transformers 5 folds into rope_parameters. ModelArgs default them, so a missing one raises nothing."""
     rope = config.get("rope_parameters")
     if not isinstance(rope, dict) or "rope_parameters" in parameters:
         return {}
