@@ -114,3 +114,50 @@ def test_a_packed_base_is_checked_with_the_uploaded_names(tmp_path, monkeypatch,
     with pytest.raises(RuntimeError, match = "someone/merged"):
         _push(model, tmp_path)
     assert _tensors(uploaded)
+
+
+def _packed_base(monkeypatch, folder, family, kind, shards):
+    """Writes a packed base with one tensor per expert and returns its model with a LoRA."""
+    from peft import LoraConfig, get_peft_model
+    import test_merged_save_stacks_experts as T
+    if kind == "int4":
+        from test_compressed_int_pack_merge import VARIANTS, _decompress, _group, _pack
+        group = _group(VARIANTS["sym_g32"])
+
+        def pack(weight):
+            packed = _pack(weight, group)
+            return packed, _decompress(packed, group)
+
+        monkeypatch.setitem(T._KINDS, kind, (pack, "pack-quantized", group["weights"]))
+    elif kind == "gptq":
+        from test_gptq_awq_merge import VARIANTS, _pack
+        quant, how = VARIANTS["gptq_int4_asym"]
+        monkeypatch.setitem(T._KINDS, kind, (lambda weight: _pack(weight.shape, 0, **how), "", {}))
+    model = _build(family)
+    T._quantized(model, str(folder), kind, shards)
+    if kind == "gptq":
+        config = json.loads((folder / "quantized" / "config.json").read_text())
+        (folder / "quantized" / "config.json").write_text(json.dumps({**config, "quantization_config": quant}))
+    stacks = [n for n, _ in model.named_parameters() if n.endswith((".experts.gate_up_proj", ".experts.down_proj"))]
+    model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj"], target_parameters = stacks))
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if ".lora_" in name:
+                param.normal_(std = 0.05)
+    return model
+
+
+@needs_v5
+@pytest.mark.parametrize("shards", [1, 3])
+@pytest.mark.parametrize("family", ["qwen3_moe", "gemma4"])
+@pytest.mark.parametrize("kind", ["int4", "gptq", "nvfp4", "fp8"])
+def test_a_push_from_a_packed_base_is_the_local_save(tmp_path, monkeypatch, uploaded, family, kind, shards):
+    model = _packed_base(monkeypatch, tmp_path, family, kind, shards)
+    for push in (False, True):
+        saving_utils.merge_and_overwrite_lora(
+            get_model_name = lambda *args, **kwargs: str(tmp_path / "quantized"), model = model, tokenizer = None,
+            save_directory = "someone/merged" if push else str(tmp_path / "local"), save_method = "merged_16bit",
+            output_dtype = torch.bfloat16, low_disk_space_usage = push, push_to_hub = push, token = "hf_fake",
+        )
+    want, got = H.read_safetensors_dir(str(tmp_path / "local")), _tensors(uploaded)
+    assert got.keys() == want.keys() and all(torch.equal(got[name], x) for name, x in want.items())

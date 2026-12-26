@@ -7199,8 +7199,8 @@ def merge_and_overwrite_lora(
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
         # Stacks are made of several shards: upload after that.
         _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model)
-        if not _defer_low_disk and not base_model_is_quantized:
-            # The merge keeps these names, so stop before the first upload.
+        if not _defer_low_disk and not _is_quant_dequant:
+            # The merge keeps the names of a 16-bit base, so stop before the first upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
     _uploaded_names = set()
     _widened_total_size = 0
