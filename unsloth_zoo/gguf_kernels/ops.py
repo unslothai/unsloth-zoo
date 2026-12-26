@@ -864,7 +864,7 @@ _DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 6), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
-# Row caps (x @ W^T, x @ W) for 32-value-block types, measured on RTX 3090 and RTX 5060 Ti with Gemma 4 26B-A4B and Qwen4-35B-A3B experts.
+# Row caps (x @ W^T, x @ W) for 32-value-block types, measured on RTX 3090 and RTX 5060 Ti.
 _GROUPED_CAP_SMALL_BLOCKS = {
     (8, 6): {T.Q5_1: (16, 32), T.Q5_0: (16, 48), T.Q4_0: (16, 64), T.IQ4_NL: (32, 48)},
     (12, 0): {T.Q5_1: (64, 32), T.Q5_0: (32, 64), T.Q4_0: (32, 64), T.IQ4_NL: (64, 64), T.Q8_0: (64, 96)},
