@@ -248,15 +248,23 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
 
 @needs_impl
 @needs_fp8
-def test_native_engram_names_bind_and_decode_like_the_port(tmp_path):
+@pytest.mark.parametrize("rows", ["fp8", "fp4"])
+def test_native_engram_names_bind_and_decode_like_the_port(tmp_path, rows):
     # The released files: `layers.<i>.engram.embed.{weight,scale}`, bound to the model-level engram_tables.<i>.
+    # fp4: NVIDIA's NVFP4 repos store the same table as MXFP4, two e2m1 values per byte.
     from unsloth_zoo.temporary_patches.deepseek_v41 import _frozen_engram
     emb = modeling.DeepseekV41EngramEmbedding(96, 64)
     ref = modeling.DeepseekV41EngramEmbedding(96, 64)
     g = torch.Generator().manual_seed(0)
     q = (torch.randn(96, 64, generator=g) * 50).clamp(-448, 448).to(torch.float8_e4m3fn)
     s = torch.exp2(torch.randint(-8, 4, (96, 2), generator=g).float()).to(torch.float8_e8m0fnu)
-    save_file({"layers.14.engram.embed.weight": q, "layers.14.engram.embed.scale": s,
+    stored = q
+    if rows == "fp4":
+        e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+        codes = torch.randint(0, 16, (96, 64), generator=g)
+        q = torch.cat([e2m1, -e2m1])[codes].to(torch.float8_e4m3fn)
+        stored = (codes[:, 0::2] | codes[:, 1::2] << 4).to(torch.uint8)
+    save_file({"layers.14.engram.embed.weight": stored, "layers.14.engram.embed.scale": s,
                "layers.14.engram.wkv.weight": torch.zeros(4, 4)}, str(tmp_path / "m.safetensors"))
     with torch.no_grad():
         ref.weight = torch.nn.Parameter(q, requires_grad=False)
@@ -277,8 +285,13 @@ def test_native_engram_names_bind_and_decode_like_the_port(tmp_path):
         assert got.dtype == torch.float32 and torch.equal(got, want)
     # Kept fp8: the export is the fp8 rows and scales themselves, which reload with the quantization config.
     sd = model.state_dict()
-    assert torch.equal(sd["model.engram_tables.14.weight"].view(torch.uint8), q.view(torch.uint8))
+    assert torch.equal(sd["model.engram_tables.14.weight"].view(torch.uint8), stored.view(torch.uint8))
     assert torch.equal(sd["model.engram_tables.14.weight_scale_inv"].view(torch.uint8), s.view(torch.uint8))
+    save_file({k: v.contiguous() for k, v in sd.items()}, str(tmp_path / "again.safetensors"))
+    model.model.engram_tables["14"] = _frozen_engram(modeling, "14", emb)
+    fts.bind_frozen_tables(model, str(tmp_path / "again.safetensors"), mode="disk", quantizer=kept)
+    with torch.no_grad():
+        assert torch.equal(model.model.engram_tables["14"](ids), want)
 
 
 def test_fp8_kept_load_returns_float32_rows():

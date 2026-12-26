@@ -56,6 +56,7 @@ __all__ = [
     "make_view_decode",
     "make_fp8_tensor_scaled_decode",
     "make_fp8_block_decode",
+    "make_fp4_block_decode",
     "reset_frozen_table_stats",
     "bind_frozen_tables",
     "install_frozen_table_load_hook",
@@ -752,6 +753,30 @@ def make_fp8_block_decode(block_size: int = 32, weight_plane: str = "weight", sc
         scales = scales.float()
         out = values.float().unflatten(-1, (-1, block_size)) * scales.unsqueeze(-1)
         out = out.flatten(-2)
+        return out if dtype is None or dtype == out.dtype else out.to(dtype)
+
+    decode.block_size = block_size
+    return decode
+
+
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def make_fp4_block_decode(block_size: int = 32, weight_plane: str = "weight", scale_plane: str = "scale"):
+    """MXFP4 rows (two e2m1 values per byte, the low four bits first) times per-block e8m0 scales, float32 result."""
+    values = torch.tensor(_E2M1_VALUES + tuple(-v for v in _E2M1_VALUES), dtype=torch.float32)
+    byte = torch.arange(256)
+    pairs = torch.stack([values[byte & 15], values[byte >> 4]], -1)
+    on = {}
+
+    def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        codes = planes[weight_plane]
+        table = on.get(codes.device)
+        if table is None:
+            table = on[codes.device] = pairs.to(codes.device)
+        out = table[codes.view(torch.uint8).long()].flatten(-2)
+        scales = _e8m0_scale(planes[scale_plane].view(torch.uint8))
+        out = (out.unflatten(-1, (-1, block_size)) * scales.unsqueeze(-1)).flatten(-2)
         return out if dtype is None or dtype == out.dtype else out.to(dtype)
 
     decode.block_size = block_size
@@ -2030,6 +2055,8 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
             tables.append((weakref.ref(store), ids_of))
     if not tables:
         return None
+    from unsloth_zoo.temporary_patches.utils import uncompiled_in_this_thread
+
     waiting = threading.BoundedSemaphore(64)  # gradient accumulation collates all its micro-batches at once
 
     def read(tokens, lengths):
@@ -2037,7 +2064,9 @@ def frozen_table_read_ahead(model: nn.Module) -> Optional[Callable[[object], Non
             for ref, ids_of in tables:
                 store = ref()
                 if store is not None:
-                    store.read_ahead(ids_of(tokens, lengths))
+                    with uncompiled_in_this_thread():
+                        ids = ids_of(tokens, lengths)
+                    store.read_ahead(ids)
         except Exception:
             pass
         finally:

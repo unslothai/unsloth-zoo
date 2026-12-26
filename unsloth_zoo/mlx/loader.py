@@ -45,7 +45,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatch
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 
 from .compile import (
@@ -10045,48 +10045,106 @@ def _any_thread_streams() -> list:
     return [make(device) for device in (mx.cpu, mx.gpu) if mx.is_available(device)] if make is not None else []
 
 
-def _leave_media_weights_unread(model, model_dir=None) -> None:
-    """Keep the modules a text-only model never runs (vision and audio towers, projectors) as the lazy arrays the load
-    made of them: they take no memory, and whatever does need them reads them from the checkpoint, which stays open."""
+def _read_modules(modules, files) -> None:
+    """Read weights left in the checkpoint `files`, unless one of those was written over since."""
     from .utils import _vlm_file_identity
 
-    if getattr(model, "language_model", None) is None:
-        return
-    shared = {id(module) for module in model.language_model.modules()}
-    model._unsloth_unread_modules = frozenset(  # a tuple would become part of the module's state
-        name for name, child in model.children().items()
-        if name != "language_model" and callable(getattr(child, "modules", None))
-        and not any(id(module) in shared for module in child.modules()))
-    model._unsloth_unread_files = frozenset(
-        (os.path.realpath(path), _vlm_file_identity(path)) for path in (Path(model_dir).glob("*.safetensors") if model_dir else ()))
-
-
-def read_unread_weights(model) -> None:
-    """Read what `_leave_media_weights_unread` left, before a save that may write over the checkpoint."""
-    from .utils import _vlm_file_identity
-
-    unread = getattr(model, "_unsloth_unread_modules", ())
-    if not unread:
-        return
-    for path, loaded in getattr(model, "_unsloth_unread_files", ()):
+    for path, loaded in files:
         found = _vlm_file_identity(path)
         # A deleted or replaced file stays readable through the open one; one written in place would give wrong weights.
         if found and loaded and found != loaded and found[:2] == loaded[:2]:
             raise RuntimeError(
-                f"Unsloth: {path} was written to after this model was loaded from it with text_only=True, so its vision "
-                "and audio weights can no longer be read. Save the LoRA adapter, which does not need them, restore the "
-                "checkpoint and load both again."
+                f"Unsloth: {path} was written to after this model was loaded from it, so its vision and audio weights can no "
+                "longer be read. Save the LoRA adapter, which does not need them, restore the checkpoint and load both again. "
+                "UNSLOTH_MLX_READ_MEDIA_WEIGHTS=1 reads them at load."
             )
+    for module in modules:
+        _eval_in_chunks(module.parameters())
+
+
+@lru_cache(maxsize=None)
+def _reads_when_called(native):
+    def call(self, *args, **kwargs):
+        if not self.__dict__.get("_unsloth_weights_read"):
+            _read_modules([self], self._unsloth_unread_files)
+            object.__setattr__(self, "_unsloth_weights_read", True)
+        if type(self) is reading:  # a subclass put on it since stays
+            self.__class__ = native
+            return self(*args, **kwargs)
+        return native.__call__(self, *args, **kwargs)
+
+    reading = type(native.__name__, (native,), {
+        "__call__": call, "__module__": native.__module__, "__qualname__": native.__qualname__,
+        "_unsloth_reads_when_called": native,
+    })
+    return reading
+
+
+def _used_as_a_whole(model, name) -> bool:
+    """Whether the model's code only ever calls its module `name`, or asks it for a plain value. Some models run parts of
+    their vision tower (`self.vision_tower.embeddings(...)`) or hand it on, and then nothing would read its weights."""
+    child = model[name]
+    for module in {cls.__module__ for cls in type(model).__mro__ if not cls.__module__.startswith(("mlx.", "builtins"))}:
+        try:
+            source = inspect.getsource(sys.modules[module])
+        except (KeyError, OSError, TypeError):
+            return False
+        for use in re.finditer(rf"\bself\.{name}\b((?:\.\w+)*)(\s*\(|\s*=(?!=)|\s+is\b)?", source):
+            path, whole = use.groups()
+            if not path and whole or path == ".sanitize":
+                continue
+            value = child
+            for attribute in path.split(".")[1:]:
+                value = getattr(value, attribute, None)
+            if value is None or callable(value) or isinstance(value, (dict, list, tuple)) or hasattr(value, "astype"):
+                return False
+    return True
+
+
+def _leave_media_weights_unread(model, model_dir=None, text_only=True) -> None:
+    """Keep the modules that text never runs (vision and audio towers, projectors) as the lazy arrays the load made of
+    them: they take no memory until the first image or clip calls them. The checkpoint stays open until then."""
+    from .utils import _vlm_file_identity
+
+    if getattr(model, "language_model", None) is None:
+        return
+    # LoRA, DoRA and exports match the exact class of a plain nn.Linear projector, so it keeps that and is read at load.
+    plain = lambda child: type(child).__module__.startswith("mlx.")
+    shared = {id(module) for module in model.language_model.modules()}
+    model._unsloth_unread_modules = frozenset(  # a tuple would become part of the module's state
+        name for name, child in model.children().items()
+        if name != "language_model" and callable(getattr(child, "modules", None))
+        and not any(id(module) in shared for module in child.modules())
+        and (text_only or not plain(child) and _used_as_a_whole(model, name)))
+    model._unsloth_unread_files = frozenset(
+        (os.path.realpath(path), _vlm_file_identity(path)) for path in (Path(model_dir).glob("*.safetensors") if model_dir else ()))
+    for name in model._unsloth_unread_modules:
+        if callable(getattr(type(model[name]), "__call__", None)) and not plain(model[name]):
+            model[name].__class__ = _reads_when_called(type(model[name]))
+            object.__setattr__(model[name], "_unsloth_unread_files", model._unsloth_unread_files)
+
+
+def read_unread_weights(model) -> None:
+    """Read what `_leave_media_weights_unread` left, before a save that may write over the checkpoint."""
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    if not unread:
+        return
+    _read_modules([model[name] for name in unread], getattr(model, "_unsloth_unread_files", ()))
     for name in unread:
-        _eval_in_chunks(model[name].parameters())
+        model[name].__class__ = vars(type(model[name])).get("_unsloth_reads_when_called", type(model[name]))
+        object.__setattr__(model[name], "_unsloth_weights_read", True)  # a subclass put on it since still asks
     model._unsloth_unread_modules = frozenset()
 
 
-def read_trained_weights(model) -> None:
-    """Read the unread modules when one of them trains (LoRA on a vision tower): a compiled step has to hold those."""
+def read_trained_weights(model, batch=None) -> None:
+    """Read the unread modules when one of them trains (LoRA on a vision tower) or `batch` brings images or clips."""
     from mlx.utils import tree_flatten
 
-    if any(tree_flatten(model[name].trainable_parameters()) for name in getattr(model, "_unsloth_unread_modules", ())):
+    from .utils import _VLM_RAGGED_MEDIA_PAYLOAD_KEYS
+
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    media = isinstance(batch, dict) and any(batch.get(key) is not None for key in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS)
+    if media or any(tree_flatten(model[name].trainable_parameters()) for name in unread):
         read_unread_weights(model)
 
 
@@ -11184,7 +11242,7 @@ class FastMLXModel:
             is_vlm = _is_vlm(config_data)
         drop_vision = bool(drop_vision_weights and is_vlm)
         leave_media = (
-            force_vlm_text_path and not drop_vision and not full_finetuning and not distributed_requested
+            is_vlm and text_only is not False and not drop_vision and not full_finetuning and not distributed_requested
             and os.environ.get("UNSLOTH_MLX_READ_MEDIA_WEIGHTS", "0") != "1"
         )
 
@@ -11321,7 +11379,7 @@ class FastMLXModel:
                 _record_detached_quantization(model, detached_vision, quantization_spec, quant_predicate)
                 model._config = _with_packed_quantization(model, vlm_cfg)
                 if leave_media:
-                    _leave_media_weights_unread(model, local_path)
+                    _leave_media_weights_unread(model, local_path, force_vlm_text_path)
                 _run_with_vlm_config_view(
                     lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
@@ -11367,7 +11425,7 @@ class FastMLXModel:
                 if drop_vision:
                     detached_vision = _detach_vision_modules(model)
                 elif leave_media:
-                    _leave_media_weights_unread(model, local_path)
+                    _leave_media_weights_unread(model, local_path, force_vlm_text_path)
                 _apply_offload(
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
                 )

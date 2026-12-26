@@ -66,6 +66,12 @@ def _squeezed_bytes():
     return 0 if found is None else found[0].compressions * found[1]
 
 
+def _swapped_bytes():
+    """Bytes written to swap since boot."""
+    found = _vm_statistics()
+    return 0 if found is None else found[0].swapouts * found[1]
+
+
 def _pressure_level():
     return _sysctl(b"kern.memorystatus_vm_pressure_level", 1)
 

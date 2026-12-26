@@ -1097,23 +1097,25 @@ server.serve_forever()
 
 @pytest.fixture
 def real_server(tmp_path):
-    """`started` lists every child it ever spawned."""
+    """`started` lists the child that serves and every later one."""
     (tmp_path / "uvicorn.py").write_text(_FAKE_UVICORN)
     launch = functools.partial(
         rl_env.launch_openenv, working_directory = str(tmp_path), environment = dict(os.environ),
         openenv_class = _DummyClient,
     )
-    started, real_popen = [], subprocess.Popen
+    started, children, real_popen = [], [], subprocess.Popen
     def popen(*args, **kwargs):
-        started.append(real_popen(*args, **kwargs))
-        return started[-1]
+        children.append(real_popen(*args, **kwargs))
+        started.append(children[-1])
+        return children[-1]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(rl_env.subprocess, "Popen", popen)
-        port, client = launch()
         try:
+            port, client = launch()
+            del started[:-1]
             yield types.SimpleNamespace(launch = launch, port = port, client = client, started = started)
         finally:
-            for child in started:
+            for child in children:
                 child.kill()
                 child.wait(timeout = 10)
 
@@ -1182,8 +1184,8 @@ def test_an_interrupted_launch_leaves_no_server(real_server, monkeypatch, error,
         real_server.launch.keywords["openenv_class"] = fail
     with pytest.raises(error):
         real_server.launch()
-    assert len(real_server.started) == 2
-    assert real_server.started[1].wait(timeout = 10) is not None
+    assert len(real_server.started) > 1
+    assert all(child.wait(timeout = 10) is not None for child in real_server.started[1:])
     assert list(rl_env._OPENENV_CHILDREN) == [("127.0.0.1", real_server.port)] and not rl_env._OPENENV_RESERVED
     assert real_server.started[0].poll() is None
 
