@@ -206,7 +206,7 @@ def _checkpoint_files(source: Union[str, Sequence[str]]) -> Tuple[Optional[dict]
         with open(source, "r", encoding="utf-8") as f:
             weight_map = json.load(f)["weight_map"]
         base = os.path.dirname(source)
-        from .saving_utils import _shard_name_stays_inside
+        from .shard_names import _shard_name_stays_inside
         weight_map = {k: os.path.join(base, v) for k, v in weight_map.items() if _shard_name_stays_inside(v)}
         return weight_map, sorted(set(weight_map.values()))
     return None, [source]

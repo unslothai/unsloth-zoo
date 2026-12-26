@@ -3,6 +3,8 @@
 
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -96,3 +98,10 @@ def test_other_index_readers_keep_subfolder_shards(tmp_path):
     assert _resolve_safetensors_index(folder) == {"mtp.x.weight": path}
     assert resolve_tensor_locations(folder, names = ["mtp.x.weight"])["mtp.x.weight"].path == os.path.realpath(path)
     assert load_mtp_state_dict(folder)[0]["x.weight"].tolist() == [1, 1]
+
+
+def test_reading_a_shard_does_not_import_the_saving_code(tmp_path):
+    code = ("import sys; from unsloth_zoo.cpu import loader; assert loader._checkpoint_tensor(sys.argv[1], 'mtp.x.weight') is not None; "
+            "assert 'unsloth_zoo.saving_utils' not in sys.modules")
+    env = {**os.environ, "UNSLOTH_FORCE_CPU": "1", "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}
+    subprocess.run([sys.executable, "-c", code, _sharded(tmp_path, "part/x.safetensors")], env = env, check = True)

@@ -5163,11 +5163,10 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
 def _checkpoint_keys(path: Path) -> dict[str, Path]:
     from mlx_vlm.speculative.drafters.mtp_split import _safetensor_files, _weight_map
     from safetensors import safe_open
+    from unsloth_zoo.shard_names import _shard_name_stays_inside
 
     if weight_map := _weight_map(path):
-        # Not saving_utils' check: a Mac install has no torch.
-        return {key: path / file for key, file in weight_map.items()
-                if not Path(file).is_absolute() and ".." not in Path(file).parts}
+        return {key: path / file for key, file in weight_map.items() if _shard_name_stays_inside(file)}
     keys = {}
     for file in _safetensor_files(path):
         with safe_open(file, framework = "mlx") as handle:

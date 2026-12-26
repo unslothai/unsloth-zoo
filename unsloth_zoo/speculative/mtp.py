@@ -36,7 +36,7 @@ def _weight_map(source, revision = None):
         if index.is_file():
             with index.open("r", encoding = "utf-8") as f:
                 weight_map = dict(json.load(f)["weight_map"])
-            from unsloth_zoo.saving_utils import _shard_name_stays_inside
+            from unsloth_zoo.shard_names import _shard_name_stays_inside
             outside = sorted({str(v) for v in weight_map.values() if not _shard_name_stays_inside(v)})
             if outside:
                 raise FileNotFoundError(f"Unsloth: {index} names shards outside the folder: {outside[:3]}")

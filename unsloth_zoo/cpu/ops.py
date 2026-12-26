@@ -1623,7 +1623,7 @@ def map_tables_from_cache(model, resolve):
         return 0
     index = resolve("model.safetensors.index.json")
     if index is not None:
-        from unsloth_zoo.saving_utils import _shard_name_stays_inside
+        from unsloth_zoo.shard_names import _shard_name_stays_inside
         with open(index, encoding = "utf-8") as f:
             files = {key: resolve(name) if _shard_name_stays_inside(name) else None
                      for key, name in json.load(f)["weight_map"].items()}
