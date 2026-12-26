@@ -461,6 +461,8 @@ def load_teacher(model_name_or_path):
         _MLX_MODEL_FILE_TRUST,
         _ensure_qwen3_5_mtp_norm_sanitize,
         _install_mlx_model_file_guard,
+        _mlx_download,
+        _mlx_lm_config_backfill,
     )
 
     # Teachers never opt into repository code, even inside a trusted student load.
@@ -468,7 +470,8 @@ def load_teacher(model_name_or_path):
     _ensure_qwen3_5_mtp_norm_sanitize()
     token = _MLX_MODEL_FILE_TRUST.set(False)
     try:
-        teacher, teacher_tokenizer = load(model_name_or_path)
+        path = str(_mlx_download(model_name_or_path))
+        teacher, teacher_tokenizer = load(path, model_config=_mlx_lm_config_backfill(model_name_or_path, path, {}))
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
     teacher.eval()
