@@ -69,8 +69,8 @@ def _model_config(model_or_config):
     return model_or_config
 
 
-# These composites put their own head on the text tower and never apply the tower's logit_scale.
-_OWN_UNTRANSFORMED_HEAD = frozenset({"aya_vision", "cohere2_vision"})
+# Own head, tower's logit_scale never applied. Not aya_vision: its compiled forward applies it.
+_OWN_UNTRANSFORMED_HEAD = frozenset({"cohere2_vision"})
 
 _TRANSFORM_FIELDS = (
     ("logit_softcapping",
