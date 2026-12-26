@@ -3133,6 +3133,8 @@ def _checked_int8_cache_state(cache):
     qsa_batch = getattr(qwen4, "BatchQSAKVCache", None)
     kv_types = tuple(t for t in (BatchKVCache, KVCache, QuantizedKVCache, qsa_kv, qsa_qkv, *ragged) if t is not None)
     overwriting = (ArraysCache, getattr(caches, "RotatingKVCache", None))
+    inkling_kv = (KVCache, getattr(caches, "RotatingKVCache", None), getattr(caches, "AttentionSinkKVCache", None))
+    cache_list = getattr(caches, "CacheList", None)
     copy = lambda value: mx.array(value) if isinstance(value, mx.array) else value
     state = []
     for entry in cache:
@@ -3141,6 +3143,15 @@ def _checked_int8_cache_state(cache):
         entry_type = type(entry)
         if entry_type in overwriting:
             state.append((entry, tree_map(copy, vars(entry))))
+        elif entry_type is cache_list:
+            children = getattr(entry, "caches", ())
+            if (type(children) is not tuple or len(children) != 2 or type(children[0]) not in inkling_kv
+                    or type(children[1]) is not ArraysCache
+                    or any(getattr(child, "is_speculating", False) for child in children)):
+                return None
+            state.append((entry, {"caches": children}))
+            # MLX slice assignment replaces the descriptor. A second handle retains the old buffer.
+            state.extend((child, tree_map(copy, vars(child))) for child in children)
         elif entry_type in kv_types:
             state.append((entry, tree_map(copy, {k: v for k, v in vars(entry).items() if k not in ("keys", "values")})))
         elif qsa_batch is not None and entry_type is qsa_batch and type(getattr(entry, "kv_cache", None)) in kv_types:

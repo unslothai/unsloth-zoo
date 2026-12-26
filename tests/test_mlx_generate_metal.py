@@ -955,6 +955,90 @@ def test_int8_prefill_replays_with_evicted_rotating_rows(monkeypatch):
 
 
 @metal_only
+@pytest.mark.parametrize("looped", [False, True])
+def test_int8_prefill_retries_inkling2_after_window_updates(looped, monkeypatch):
+    from mlx.utils import tree_flatten, tree_unflatten
+    from unsloth_zoo.mlx import generate, inference, nax
+
+    lang = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    if not hasattr(lang, "AttentionSinkKVCache"):
+        pytest.skip("requires Inkling 2's sink cache")
+    model = lang.LanguageModel(lang.TextConfig(
+        hidden_size=32, num_hidden_layers=4, vocab_size=64, unpadded_vocab_size=64,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=16, swa_num_attention_heads=2,
+        swa_num_key_value_heads=1, swa_head_dim=16, d_rel=4, rel_extent=8, sliding_window_size=5,
+        local_layer_ids=[0, 2], intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2,
+        n_layers_per_attn_res_block=1,
+        loop_config=dict(core_start=1, core_end=3, num_passes=2, gate_rank=4) if looped else None,
+    ))
+    model.update(tree_unflatten([
+        (name, 0.1 * mx.random.normal(weight.shape, key=mx.random.key(i)))
+        for i, (name, weight) in enumerate(tree_flatten(model.parameters()))
+    ]))
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    mx.eval(model.parameters())
+    cache, control = model.make_cache(), model.make_cache()
+    assert len(cache) == (6 if looped else 4)
+    for entries in (cache, control):
+        for kv, conv in (entry.caches for entry in entries):
+            kv.step = 8
+            conv.left_padding = mx.array([1])
+
+    def fields(entries):
+        return [tree_flatten(vars(child)) for entry in entries for child in entry.caches]
+
+    def same_state():
+        for observed, expected in zip(fields(cache), fields(control), strict=True):
+            for (ka, a), (kb, b) in zip(observed, expected, strict=True):
+                assert ka == kb
+                if isinstance(b, mx.array):
+                    assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item(), ka
+                else:
+                    assert a == b, ka
+
+    checks = []
+    real_check = inference._int8_checks_pass
+
+    def verify(pending):
+        checks.append(len(pending))
+        return real_check(pending)
+
+    monkeypatch.setattr(inference, "_int8_checks_pass", verify)
+    start = 0
+    for width in (2, 4, 3, 1, 1, 2):
+        calls = []
+        tokens = mx.arange(start, start + width)[None, :]
+        start += width
+
+        def forward(ids, *, cache):
+            pending = inference._INT8_PREFILL_CHECKS.get()
+            calls.append(pending is not False)
+            if pending is False:
+                same_state()
+                return model(ids, cache=cache).logits
+            assert isinstance(pending, list) and nax._W8A8_ACT_CACHE.get() == [None]
+            rejected = model(ids + 31, cache=cache).logits
+            mx.eval(rejected, [v for child in fields(cache) for _, v in child if isinstance(v, mx.array)])
+            inference._checked_int8_result((rejected, (mx.array(True),)))
+            return inference._checked_int8_result((rejected, (mx.array(False),)))
+
+        observed = generate._checked_int8_prefill(forward, False, tokens, cache=cache)
+        expected = model(tokens, cache=control).logits
+        assert calls == [True, False]
+        assert mx.array_equal(observed.view(mx.uint16), expected.view(mx.uint16)).item()
+        same_state()
+    assert checks == [2] * 6
+
+    class UnprovenArrays(lang.ArraysCache):
+        pass
+
+    assert generate._checked_int8_cache_state([lang.CacheList(cache[0][0], UnprovenArrays(4))]) is None
+    cache[-1][1].start_speculation(2)
+    assert generate._checked_int8_cache_state(cache) is None
+
+
+@metal_only
 def test_vlm_stream_rows_resume_from_their_own_quantized_cache_bitwise(monkeypatch):
     from mlx_vlm import load
     from mlx_vlm.models.cache import QuantizedKVCache, make_prompt_cache
