@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Models Unsloth neither loads nor trains keep transformers' mask when require_model_marker() is on."""
 
 import json
 import os
@@ -91,8 +76,7 @@ SCRIPT = textwrap.dedent(
 
 def _run(arm, compile_disable = None):
     env = dict(os.environ, PYTHONPATH = ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""), CUDA_VISIBLE_DEVICES = "")
-    # CI sets UNSLOTH_COMPILE_DISABLE=1, under which the patch keeps transformers' own builder and never
-    # reaches the compiled one stubbed above: state it per test instead of inheriting it.
+    # CI sets UNSLOTH_COMPILE_DISABLE=1, which bypasses the stubbed builder, so set it per test.
     env.pop("UNSLOTH_COMPILE_DISABLE", None)
     if compile_disable is not None:
         env["UNSLOTH_COMPILE_DISABLE"] = compile_disable

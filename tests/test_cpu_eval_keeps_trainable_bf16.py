@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Eval-mode generate / for_inference on a PEFT model upcasts only frozen bf16-stored projections; modules_to_save stay bf16."""
 
 import pytest
 import torch
@@ -77,7 +62,7 @@ def test_eval_generate_keeps_trainable_stored_weights_bf16(switch):
 
 
 def test_disable_adapter_generate_keeps_trainable_bf16():
-    """disable_adapter() clears the modules_to_save copies' requires_grad; they must still stay bf16 for AdamW."""
+    """disable_adapter() clears requires_grad on modules_to_save copies; they must stay bf16."""
     lora = _model()
     saved = _stored(lora, True)
     optimizer = torch.optim.AdamW([p for p in lora.parameters() if p.requires_grad], lr = 1e-3, foreach = False)

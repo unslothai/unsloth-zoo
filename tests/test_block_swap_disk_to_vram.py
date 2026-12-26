@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""promote_disk_to_vram: disk-tier layers move into spare card memory; training, state_dict and remove() stay
-bitwise equal to no swap and to an unpromoted swap, and disk reads drop."""
 
 import copy
 import importlib.util
@@ -29,8 +13,7 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# The sibling modules are registered only while this copy of block_swap latches them, so test files loaded later
-# register (and patch) their own copies.
+# Register siblings only while this block_swap copy latches them; later test files load their own.
 _added = []
 for _name, _file in (("unsloth_zoo.block_swap_codec", "block_swap_codec.py"),
                      ("unsloth_zoo.block_swap_disk", "block_swap_disk.py")):
@@ -158,8 +141,7 @@ _gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a CUDA 
 
 
 def _disk_swap(base, monkeypatch):
-    # Raw (no codec in RAM or on disk, as packed GGUF layers read in place), 5 layers of host budget: 11 swapped
-    # layers put 5 in RAM and 6 on disk.
+    # Raw layers and 5 layers of host budget: 11 swapped put 5 in RAM, 6 on disk.
     monkeypatch.setenv("UNSLOTH_OFFLOAD_HOST_LIMIT", str(_limit_for(base, 5)))
     monkeypatch.setenv("UNSLOTH_BLOCK_SWAP_COMPRESS", "0")
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_COMPRESS", "0")
@@ -177,7 +159,7 @@ def test_spare_vram_takes_disk_layers_bitwise(monkeypatch, reentrant):
     want = _frozen(base)
     ref, _ = _train(copy.deepcopy(base), _NoSwap(), reentrant = reentrant)
     layers, sw = _disk_swap(base, monkeypatch)
-    # Room for 3 of the 6 disk layers ("cuda" without an index is the current card).
+    # "cuda" without an index is the current card.
     per = _per(base)
     moved, nbytes = sw.promote_disk_to_vram({"cuda": 3 * per + per // 2})
     assert (moved, nbytes) == (3, 3 * per)
@@ -187,8 +169,7 @@ def test_spare_vram_takes_disk_layers_bitwise(monkeypatch, reentrant):
     got, reads = _train(layers, sw, reentrant = reentrant)
     _equal(ref, got)
     _check_readback(base, layers, sw, want)
-    # The same swap without the promotion: 3 more disk layers, each read at least once per micro-batch (twice unless
-    # it sits at a turnaround), 2 micro-batches a step.
+    # Each disk layer is read at least once per micro-batch; there are 2 micro-batches a step.
     layers2, sw2 = _disk_swap(base, monkeypatch)
     got2, reads2 = _train(layers2, sw2, reentrant = reentrant)
     _equal(ref, got2)
@@ -202,11 +183,10 @@ def test_spare_vram_every_disk_layer_and_no_budget(monkeypatch):
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
     layers, sw = _disk_swap(base, monkeypatch)
     per = _per(base)
-    # No room, or less than one layer: nothing moves.
     assert sw.promote_disk_to_vram({}) == (0, 0)
     assert sw.promote_disk_to_vram({"cuda": per - 1}) == (0, 0)
     assert sw.stats()["disk_layers"] == 6
-    # Layers already fetched into their slot at install move too (their next fetch comes from the card).
+    # Layers already fetched into their slot move too.
     assert sw.promote_disk_to_vram({"cuda": 100 * per}) == (6, 6 * per)
     assert sw.stats()["disk_layers"] == 0
     got, reads = _train(layers, sw)
@@ -250,7 +230,7 @@ def test_promoted_mixed_dtype_layers_save(monkeypatch):
 
 @_gpu
 def test_host_auto_encode_skips_promoted_layers(monkeypatch):
-    # The stall-triggered host encoding pass must leave card-held layers raw: they have no host decoders.
+    # Card-held layers have no host decoders, so host encoding must leave them raw.
     base = _stack()
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
     layers, sw = _disk_swap(base, monkeypatch)
@@ -371,7 +351,6 @@ def test_host_to_vram_budget_kill_switch_and_disk_layers(monkeypatch):
 
 @_gpu
 def test_host_and_reversible_disk_promotions_compose(monkeypatch):
-    """Demoting reversible disk promotions returns only those layers; host RAM promotions stay on the card."""
     base = _stack()
     ref, _ = _train(copy.deepcopy(base), _NoSwap())
     layers, sw = _disk_swap(base, monkeypatch)

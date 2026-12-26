@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""fix_untrained_tokens' IGNORED_TOKENIZER_NAMES guard matches case-insensitively: UNSLOTH_IGNORED_TOKENIZER_NAMES is
-exported lowercased but callers may pass mixed-case IDs, so both sides are normalized."""
+"""The env list of ignored tokenizers is lowercased, but callers may pass mixed-case IDs."""
 
 import os
 from pathlib import Path

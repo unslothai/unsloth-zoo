@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Tests UNSLOTH_GDN_BACKEND=flashqla opt-in routing on CPU: fla and flash_qla are stubbed, checking routing, the kernel-hub signature contract and the fallback."""
+"""flashqla opt-in routing on CPU, with fla and flash_qla stubbed."""
 
 import inspect
 import os
@@ -102,14 +89,12 @@ def test_flashqla_routes_eligible_calls_and_falls_back(monkeypatch, fake_env):
     assert out == ("fla", {"use_gate_in_kernel": True})
     assert fv._flashqla_state["calls"] == 1
 
-    # Idempotent: a second patch run does not wrap the wrapper.
     assert fv._install_gdn_backend() is True
     assert gdr.chunk_gated_delta_rule is wrapped
 
 
 def test_flashqla_failure_falls_back_once_per_dtype(monkeypatch, fake_env):
-    # fp16 on SM100 can pass the verifier yet fail to compile (TileLang 0.1.12, nvcc 13.1); that call and later
-    # same-dtype calls fall back to fla with one warning.
+    # fp16 on SM100 can pass the verifier yet fail to compile (TileLang 0.1.12, nvcc 13.1).
     gdr, _, calls = fake_env
     monkeypatch.setenv("UNSLOTH_GDN_BACKEND", "flashqla")
     _supported_only_when(monkeypatch, lambda q: True)
@@ -139,8 +124,7 @@ def test_flashqla_failure_falls_back_once_per_dtype(monkeypatch, fake_env):
 
 
 def test_flashqla_failure_releases_its_buffers_before_fla(monkeypatch, fake_env):
-    # The fallback must run outside the except block, since the traceback would keep the failed backend's scratch alive
-    # while fla allocates, causing an avoidable OOM.
+    # Fall back outside except: the traceback keeps the failed backend's scratch alive, risking OOM.
     import gc
     import weakref
     torch = pytest.importorskip("torch")

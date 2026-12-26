@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __all__ = [
     "flex_attention_with_sink",
@@ -65,12 +52,6 @@ except Exception:
     _sink_scale_output = None
 
 def causal_mask_with_sink(batch, head, q_idx, kv_idx):
-    """
-      0 1 2 3     0 1 2 3
-    0 X X       1   X
-    1 X X X     2   X X
-    2 X X X X   3   X X X
-    """
     # +1 on q_idx since the first column is the sink token
     causal_mask = (q_idx + 1) >= kv_idx
     sink_first_column = kv_idx == 0
@@ -167,7 +148,7 @@ _PEER_COPY_STREAMS = {}
 
 
 def _mask_for_capture(attention_mask, device):
-    """Inside a capture, refuse a host mask and copy a peer-GPU mask to `device` so the graph replays that copy."""
+    """Under CUDA capture, refuses a host mask and copies a peer-GPU mask so the graph replays the copy."""
     if device.type != "cuda" or attention_mask.device.type not in ("cpu", "cuda"):
         return attention_mask
     # is_current_stream_capturing asks about the current device's stream: ask about the query device's.
@@ -178,17 +159,14 @@ def _mask_for_capture(attention_mask, device):
     source = attention_mask.device
     if source.type == "cuda" and source.index is None:
         source = torch.device("cuda", torch.cuda.current_device())
-    # Captured, a peer copy must run between the two streams' barriers. A host copy breaks capture (pinned ones
-    # synchronize the capture stream). Without peer access the copy is staged through the host, and a strided or
-    # non-strided-layout mask is first made contiguous on the source GPU before its stream joins the capture, so the
-    # replay would copy that stale temporary. With peer access a same-dtype strided copy is a direct copy kernel.
+    # A host copy breaks capture; without peer access the replay could copy a stale temporary.
     if source.type == "cpu" or attention_mask.layout != torch.strided or \
             not torch.cuda.can_device_access_peer(source.index, device.index):
         raise RuntimeError(
             f"Unsloth: attention_mask is on {attention_mask.device} but the query is on {device}. A CUDA graph "
             f"capture cannot copy it; move the mask to {device} before warm-up and capture."
         )
-    # A copy on the legacy default stream invalidates the capture (cudaErrorStreamCaptureImplicit): use a side stream.
+    # A copy on the legacy default stream invalidates the capture, so use a side stream.
     if torch.cuda.current_stream(source) != torch.cuda.default_stream(source):
         return attention_mask.to(device)
     stream = _PEER_COPY_STREAMS.get(source.index)
@@ -199,14 +177,12 @@ def _mask_for_capture(attention_mask, device):
 
 
 def _peer_mask_to_device(attention_mask: torch.Tensor, device: torch.device) -> torch.Tensor:
-    """_mask_for_capture, then the copy to `device`, both at run time: always a new tensor on `device`."""
     attention_mask = _mask_for_capture(attention_mask, device)
     return attention_mask if attention_mask.device == device else attention_mask.to(device)
 
 
 def _register_peer_mask_op():
-    # A traced caller must still check for a capture at run time, which a trace cannot decide: an opaque op does,
-    # without a graph break. Its output matches .to(device): same shape, dtype and strides.
+    # A trace cannot check for a capture, so an opaque op does it at run time without a graph break.
     try:
         return torch.ops.unsloth_zoo.flex_peer_mask_to_device   # registered by an earlier load of this module
     except Exception:
@@ -215,7 +191,7 @@ def _register_peer_mask_op():
         op = torch.library.custom_op("unsloth_zoo::flex_peer_mask_to_device", mutates_args = ())(_peer_mask_to_device)
         op.register_fake(lambda attention_mask, device: torch.empty_like(attention_mask, device = device))
         return torch.ops.unsloth_zoo.flex_peer_mask_to_device
-    except Exception:   # torch without torch.library.custom_op
+    except Exception:
         return None
 
 
@@ -231,7 +207,7 @@ def _mask_to_query_device(attention_mask, device):
 
 
 def _padding_start_on_device(attention_mask: torch.Tensor, device: torch.device) -> torch.Tensor:
-    """First valid index per row on `device`; under capture the mask is copied first, as a source-side argmax would not replay."""
+    """Under capture, copy the mask before argmax, as a source-side argmax would not replay."""
     captured = _mask_for_capture(attention_mask, device)
     if captured is not attention_mask:
         return captured.to(torch.int64).argmax(1)
@@ -275,8 +251,7 @@ def flex_attention_with_sink(
     compile = True,
     has_static_cache = True,
 ):
-    """One sink token for full/sliding window attention (cf. Efficient Streaming Language Models with Attention Sinks),
-    primarily GPT-OSS; higher error than old_flex_attention_with_sink but works for inference."""
+    """One attention sink (Efficient Streaming LMs paper); higher error than the old version, but does inference."""
     assert getattr(self_attn, "sinks", None) is not None, "Unsloth: self_attn must have sinks"
     sink_weights = self_attn.sinks
     enable_gqa = getattr(self_attn, "num_key_value_groups", 1) != 1
@@ -298,8 +273,7 @@ def flex_attention_with_sink(
             if is_training and attention_mask.shape[-1] == qlen_KV == qlen_Q:
                 if attention_mask.device != query.device:
                     attention_mask = _mask_to_query_device(attention_mask, query.device)
-                # Training reads the mask itself, not just its first valid index: right padding, gaps and empty rows
-                # are exact, and the mask stays a device input (CUDA graph replay sees a changed mask).
+                # Training reads the whole mask (right padding, gaps, empty rows), kept a device input for graph replay.
                 valid = attention_mask.to(device = query.device, dtype = torch.bool)
                 mask_mod = \
                     generate_sliding_window_mask_with_valid_tokens(sliding_window, valid) \
@@ -320,7 +294,7 @@ def flex_attention_with_sink(
                     del self_attn._flex_attention_cache
             else:
                 do_padding = torch.arange(max(qlen_Q, qlen_KV), device = query.device).repeat((bsz, 1)) < padding_start_idx.unsqueeze(0).T
-                # Padded tokens: Q=1 and K=-inf so Q*K=-inf gives exp=0; Q=K=0 would give Q*K=0 and exp(0)=1, which is wrong.
+                # Padded tokens need Q=1, K=-inf so exp(Q*K)=0; Q=K=0 would give exp(0)=1.
                 query.transpose(2, 1)[do_padding[:, :qlen_Q ]] = 1
                 key  .transpose(2, 1)[do_padding[:, :qlen_KV]] = -torch.inf
                 value.transpose(2, 1)[do_padding[:, :qlen_KV]] = 0
@@ -338,8 +312,7 @@ def flex_attention_with_sink(
             generate_sliding_window_mask(sliding_window) \
             if type(sliding_window) is int and sliding_window != 0 else \
             causal_mask
-        # Stateless mask_mod: causal_mask and sliding_window never read batch_idx or head_idx, so one broadcast (B = H =
-        # None) block mask serves all layers and replays, built in O(blocks), not O(bsz * heads * blocks).
+        # These masks never read batch or head, so one B = H = None block mask serves all layers and replays.
         if block_mask is None:
             block_mask = reused_compiled_create_block_mask(mask_mod, None, None, qlen_Q, qlen_KV, device = key.device)
     if block_mask is None:
@@ -351,28 +324,22 @@ def flex_attention_with_sink(
         key,
         value,
         block_mask = block_mask,
-        score_mod = None, # None needed
+        score_mod = None,
         enable_gqa = enable_gqa,
         scale = scale,
         kernel_options = PREFILL_KERNEL_OPTIONS,
         **FLEX_LSE_KWARGS, # log(sum(exp(xi)))
     ))
 
-    # Three sink-token variants: Version 1 (reciprocal denominator removal) is commented out, and Version 3 (sigmoid) below is the one in use.
-    
-    # Version 2 (commented out) uses logaddexp, i.e. log(exp(x1) + exp(x2)), to add the sink to the logsumexp.
-
     sink_scale = torch.sigmoid(logsumexp - self_attn.sinks.unsqueeze(1))
 
-    # All 3 versions scale the original attn_output!
     attn_output = attn_output * sink_scale.unsqueeze(-1).to(attn_output.dtype)
-    # To reduce error, one should do attn_output.to(torch.float32)
 
     attn_output = attn_output.transpose(1, 2).contiguous()
     return attn_output
 pass
 
-# Fails sometimes, so the decorator @torch.compile(dynamic = True, fullgraph = False, mode = 'reduce-overhead') is commented out.
+# @torch.compile(mode = 'reduce-overhead') is left off here because it fails sometimes.
 def flex_attention_with_sink_decoding(
     self_attn,
     query,
@@ -389,11 +356,11 @@ def flex_attention_with_sink_decoding(
         key,
         value,
         block_mask = block_mask,
-        score_mod = None, # None needed
+        score_mod = None,
         enable_gqa = enable_gqa,
         scale = scale,
         **decode_kernel_kwargs(),
-        **FLEX_LSE_KWARGS, # log(sum(exp(xi)))
+        **FLEX_LSE_KWARGS,
     ))
     return attn_output, logsumexp
 pass
@@ -412,8 +379,7 @@ def flex_attention_with_sink_inference(self_attn, query, key, value, block_mask,
     # Longer queries can have no valid flex_decoding config (#2100), so they force the main kernel.
     kwargs = {"kernel_options": decode_kernel_options() if query.shape[-2] == 1 else PREFILL_KERNEL_OPTIONS}
     if query.shape[-2] == 1:
-        # Inductor picks flex_decoding only for a static batch: a second batch size makes the batch dim dynamic and pads
-        # 1-row queries to BLOCK_M; mark dim 0 static, eager or traced; one recompile per batch size, never per step.
+        # Inductor picks flex_decoding only for a static batch, so mark dim 0 static; recompiles per batch size.
         for x in (query, key, value):
             torch._dynamo.mark_static(x, 0)
     attn_output, logsumexp = flex_output_and_lse(flex_attention(
@@ -475,12 +441,10 @@ def flash_attention_left_padded(
     K = key_states.transpose(1, 2)
     V = value_states.transpose(1, 2)
 
-    # ---- lengths & cumulative starts (int32 on CUDA) ----
     seqlens = attention_mask.to(dtype=torch.int32, device=device).sum(dim=1)
     cu_seqlens = F.pad(seqlens.cumsum(0, dtype=torch.int32), (1, 0))
     max_seqlen = int(seqlens.max().item())
 
-    # ---- unpad/pack ----
     flat_mask = attention_mask.reshape(-1).to(device=device)
     keep = flat_mask.nonzero(as_tuple=False).squeeze(-1)
 
@@ -492,7 +456,6 @@ def flash_attention_left_padded(
     K_unpad = K_flat.index_select(0, keep).contiguous()
     V_unpad = V_flat.index_select(0, keep).contiguous()
 
-    # ---- call flash attention ----
     if scale is None:
         scale = 1.0 / math.sqrt(head_dim)
 
@@ -525,7 +488,6 @@ def flash_attention_left_padded(
         return_debug_mask = False,
         **kwargs
     )
-    # All 3 versions scale the original attn_output!
     sink_scale = torch.sigmoid(logsumexp - self_attn.sinks.unsqueeze(1))
     attn_output = attn_output * sink_scale.unsqueeze(-1).transpose(0, 1).to(attn_output.dtype)
 

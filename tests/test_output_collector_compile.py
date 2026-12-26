@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""A capture hook inside a compiled submodule reads the eagerly set collector without a graph break."""
 import contextvars
 import subprocess
 import sys
@@ -57,7 +43,7 @@ def _run():
 
 
 def test_compiled_reader_sees_the_eager_collector_without_a_graph_break():
-    # In process, so the zoo import goes through conftest (no separate unsloth install needed).
+    # In process, so the zoo import goes through conftest.
     var = _patched_var("probe")
 
     @torch.compile(fullgraph = True, backend = "eager")
@@ -193,7 +179,7 @@ def test_a_thread_without_a_set_never_reads_the_mirror(monkeypatch):
 def test_compiled_reader_on_another_thread_gets_its_own_value():
     var = _patched_var("compiled_reader")
 
-    # Not fullgraph: the other thread falls back to ContextVar.get, which breaks the graph before torch 2.14.
+    # Not fullgraph: the other thread's ContextVar.get breaks the graph before torch 2.14.
     @torch.compile(backend = "eager")
     def hook(x):
         return x + (1.0 if var.get() is not None else 0.0)

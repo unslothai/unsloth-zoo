@@ -1,26 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""LoRALinear class + linear_to_lora_layers + load_adapters.
-
-Minimal-viable Phase 1 implementations.  Phase 5 expands to:
-- DoRA support (use_dora=True branch)
-- Quantized base layer support (LoRALinear wrapping QuantizedLinear)
-- adapter_config.json parsing for additional knobs
-"""
 
 from __future__ import annotations
 
@@ -30,10 +9,7 @@ import torch.nn.functional as F
 
 
 class LoRALinear:
-    """LoRALinear: base nn.Linear + low-rank adapter (lora_A @ lora_B).
-
-    Forward: y = base(x) + (x @ lora_A.T @ lora_B.T) * scale
-    """
+    """y = base(x) + (x @ lora_A.T @ lora_B.T) * scale"""
 
     def __init__(self, base, r, alpha, dropout=0.0, scale=None, *, use_dora=False):
         self.linear = base
@@ -42,7 +18,6 @@ class LoRALinear:
         self.r = r
         self.alpha = alpha
         self.scale = scale if scale is not None else (alpha / r if r else 1.0)
-        # MLX init: lora_A kaiming-uniform, lora_B zeros
         self.lora_A = torch.empty(r, in_features)
         torch.nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         self.lora_B = torch.zeros(out_features, r)
@@ -57,12 +32,6 @@ class LoRALinear:
 
 
 def linear_to_lora_layers(model, num_layers, config, use_dora=False):
-    """Walk model, replace nn.Linear at the right depths with LoRALinear.
-
-    Phase 1: lightweight impl that scans `model.layers[:num_layers]` if
-    that path exists.  PR-A's mlx_loader uses this to wrap fine-tuning
-    targets — full implementation is Phase 5.
-    """
     layers = getattr(model, "layers", None)
     if layers is None:
         return model
@@ -79,7 +48,6 @@ def linear_to_lora_layers(model, num_layers, config, use_dora=False):
 
 
 def load_adapters(model, adapter_path):
-    """Load LoRA adapter weights from a path."""
     import json
     import os
     from safetensors.torch import load_file
@@ -87,7 +55,6 @@ def load_adapters(model, adapter_path):
     config_path = os.path.join(adapter_path, "adapter_config.json")
     weights_path = os.path.join(adapter_path, "adapters.safetensors")
     if not os.path.exists(weights_path):
-        # Fallback: maybe path itself is the safetensors file.
         if adapter_path.endswith(".safetensors"):
             weights_path = adapter_path
             config_path = None
@@ -102,8 +69,7 @@ def load_adapters(model, adapter_path):
             config = json.load(f)
 
     weights = load_file(weights_path)
-    # Phase 1: store raw weights on model for tests; Phase 5 walks the
-    # adapter keys and applies them to matching LoRALinear modules.
+    # Raw weights are only stored on the model, not applied to LoRALinear modules.
     setattr(model, "_loaded_adapter_weights", weights)
     setattr(model, "_loaded_adapter_config", config)
     return model

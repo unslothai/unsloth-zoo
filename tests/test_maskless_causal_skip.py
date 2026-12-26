@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""create_causal_mask returns None (SDPA `is_causal=True`) only for a plain causal call; every other case keeps the mask."""
 import inspect
 
 import pytest
@@ -74,14 +60,12 @@ def _decide(patched, **kwargs):
 
 
 def _compile_disabled():
-    """patch_transformers_masks wraps the stock builders uncompiled under UNSLOTH_COMPILE_DISABLE=1 or partial."""
     from unsloth_zoo.temporary_patches import common
     return bool(common.UNSLOTH_COMPILE_DISABLE)
 
 
 def _reference(patched, kwargs):
-    """Reference mask the compiled path would build: UNSLOTH_SKIP_CAUSAL_MASK forced to 0 and is_compiling() reported
-    True, since under UNSLOTH_COMPILE_DISABLE=1 stock SDPA returns None for unpadded causal batches."""
+    """Under UNSLOTH_COMPILE_DISABLE=1 stock SDPA returns None for unpadded causal, so fake compiling."""
     import os
     from unittest import mock
     previous = os.environ.get("UNSLOTH_SKIP_CAUSAL_MASK")
@@ -117,7 +101,6 @@ def test_no_mask_and_no_position_ids_also_skips(patched):
 
 
 def test_the_mask_it_replaces_is_exactly_causal(patched):
-    """The skipped call would otherwise have built the plain causal mask."""
     kwargs = _kwargs(patched, batch = 2, length = 6)
     mask = _reference(patched, kwargs)
     assert isinstance(mask, torch.Tensor) and mask.dtype == torch.bool
@@ -140,7 +123,7 @@ def test_sdpa_turns_none_into_the_same_causal_attention(patched):
 
 @pytest.mark.parametrize("attn", ["eager", "flex_attention", "flash_attention_2", "flash_attention_3", None])
 def test_only_sdpa_consumes_none_as_causal(patched, attn, monkeypatch):
-    # Eager applies no mask at all to None, so returning None there trains on future tokens.
+    # Eager applies no mask to None, so returning None there trains on future tokens.
     if attn == "flex_attention":
         _register_flex(monkeypatch, reroutes = False)  # stock flex; an imported unsloth reroutes
     kwargs = _kwargs(patched, config = _config(attn))
@@ -212,7 +195,6 @@ def _packed_position_ids(batch = 2):
 
 @pytest.mark.parametrize("with_mask", [False, True])
 def test_packed_position_ids_keep_the_mask(patched, with_mask):
-    # Padding-free packing: reset position_ids. Unsloth drops the attention mask here.
     kwargs = _kwargs(
         patched, attention_mask = "ones" if with_mask else None, position_ids = _packed_position_ids(),
     )
@@ -223,7 +205,7 @@ def test_packed_batch_without_mask_never_attends_across_documents(patched):
     kwargs = _kwargs(patched, attention_mask = None, position_ids = _packed_position_ids())
     mask = patched.create_causal_mask(**kwargs)
     assert isinstance(mask, torch.Tensor)
-    # 4.57.6 cannot tell packed from unpacked and masks causally; newer builds block the documents.
+    # transformers 4.57.6 cannot tell packed from unpacked and masks causally.
     assert not bool(mask[0, 0, 3, :3].any()) or torch.equal(mask, _reference(patched, kwargs))
 
 
@@ -265,7 +247,7 @@ def test_bidirectional_image_tokens_survive(patched):
     kwargs = _kwargs(patched, or_mask_function = lambda b, h, q, kv: (q < 3) & (kv < 3))
     mask = patched.create_causal_mask(**kwargs)
     assert isinstance(mask, torch.Tensor)
-    assert bool(mask[0, 0, 0, 2])  # token 0 sees token 2: bidirectional block kept
+    assert bool(mask[0, 0, 0, 2])
 
 
 def test_allow_is_causal_skip_false_keeps_the_mask(patched):
@@ -370,10 +352,10 @@ def test_tiny_model_generate_is_unchanged(patched, monkeypatch):
     monkeypatch.setattr(modeling_llama, "create_causal_mask", patched.create_causal_mask, raising = False)
     ids = torch.randint(0, 64, (2, 5), generator = torch.Generator().manual_seed(2))
     attention_mask = torch.ones_like(ids)
-    attention_mask[1, 0] = 0  # left padded row
+    attention_mask[1, 0] = 0
     before = misc.CAUSAL_MASK_SKIP_STATS["skipped"]
     head = model.generate(input_ids = ids, attention_mask = attention_mask, max_new_tokens = 6, do_sample = False)
-    assert misc.CAUSAL_MASK_SKIP_STATS["skipped"] == before  # a cache is always present
+    assert misc.CAUSAL_MASK_SKIP_STATS["skipped"] == before
     monkeypatch.setenv("UNSLOTH_SKIP_CAUSAL_MASK", "0")
     base = model.generate(input_ids = ids, attention_mask = attention_mask, max_new_tokens = 6, do_sample = False)
     assert torch.equal(head, base)
@@ -430,7 +412,6 @@ def test_a_model_local_flex_override_keeps_the_mask(patched, monkeypatch):
     _register_flex(monkeypatch, reroutes = True)
     assert patched.create_causal_mask(**kwargs) is None
 
-    # transformers.models.*, and trust_remote_code's transformers_modules.* under any name.
     for name, attribute in (
         ("transformers.models.fake_local_flex.modeling_fake_local_flex", "ALL_ATTENTION_FUNCTIONS"),
         ("transformers_modules.someone.fake_remote.modeling_fake_remote", "MY_ATTENTION"),
@@ -446,7 +427,7 @@ def test_a_model_local_flex_override_keeps_the_mask(patched, monkeypatch):
 
 
 def test_a_local_flex_registered_after_the_scan_keeps_the_mask(patched, monkeypatch):
-    # The scan is cached; registering a local flex on an already-loaded interface must invalidate it.
+    # The scan is cached; registering a local flex later must invalidate it.
     import sys, types
     from transformers.modeling_utils import AttentionInterface
     kwargs = _kwargs(patched, config = _config("flex_attention"))
@@ -455,7 +436,7 @@ def test_a_local_flex_registered_after_the_scan_keeps_the_mask(patched, monkeypa
     module = types.ModuleType("transformers_modules.someone.late_flex.modeling_late_flex")
     module.ATTENTION = interface
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    assert patched.create_causal_mask(**kwargs) is None  # scanned and cached: nothing local yet
+    assert patched.create_causal_mask(**kwargs) is None
     interface["flex_attention"] = lambda *args, **kw: None
     assert patched.create_causal_mask(**kwargs) is not None
     del interface["flex_attention"]
@@ -477,7 +458,6 @@ def test_right_padding_skips_the_mask_when_opted_in(patched, monkeypatch):
     assert patched.create_causal_mask(**kwargs) is None
     assert misc.CAUSAL_MASK_SKIP_STATS["skipped"] == before["skipped"] + 1
     assert misc.CAUSAL_MASK_SKIP_STATS["right_padded"] == before["right_padded"] + 1
-    # Every real query row of the mask it replaces is exactly causal.
     reference = _reference(patched, kwargs)
     real = _right_padded().bool()
     for row in range(3):
@@ -551,7 +531,6 @@ def test_right_padded_training_matches_the_masked_path(patched, monkeypatch, att
     for name in base_grads:
         torch.testing.assert_close(head_grads[name], base_grads[name], rtol = 1e-4, atol = 1e-6)
 
-    # The pad tail cannot reach a real token.
     changed = ids.clone()
     changed[~real] = (changed[~real] + 7) % 64
     with torch.no_grad():
@@ -560,7 +539,7 @@ def test_right_padded_training_matches_the_masked_path(patched, monkeypatch, att
 
 
 def test_right_padding_keeps_the_mask_without_flash_sdpa(patched, monkeypatch):
-    # fp32 / CPU / pre-sm80 SDPA would run enable_gqa on the math kernel: keep the mask there.
+    # fp32 / CPU / pre-sm80 SDPA would run enable_gqa on the math kernel.
     monkeypatch.setenv("UNSLOTH_SKIP_RIGHT_PADDING_MASK", "1")
     kwargs = _kwargs(patched, batch = 3, length = 8, attention_mask = _right_padded())
     assert _decide(patched, **kwargs) is None
@@ -611,8 +590,7 @@ def _flash_rule(capability, torch_2_6):
 @pytest.mark.parametrize("dropout", [0.0, 0.1])
 @pytest.mark.parametrize("grad", [True, False])
 def test_flash_sdpa_check_defers_to_the_dispatcher(monkeypatch, torch_2_6, capability, head_dim, dropout, grad):
-    # Gemma-2B GQA training (head_dim 256, 8:1 heads, dropout 0.1) on sm86 / sm89 must keep the mask; without it flash
-    # refuses and SDPA falls to the quadratic math kernel.
+    # Unmasked, flash refuses this Gemma-2B shape on sm86 / sm89 and SDPA uses the quadratic math kernel.
     import types
     from transformers import GemmaConfig
     monkeypatch.setattr(torch.version, "hip", None)
@@ -652,8 +630,7 @@ def test_flash_sdpa_check_keeps_the_mask_when_the_probe_fails(monkeypatch):
 @pytest.mark.parametrize("efficient", [True, False])
 @pytest.mark.parametrize("efficient_enabled", [True, False])
 def test_mha_rejected_by_flash_runs_maskless_on_the_efficient_kernel(monkeypatch, kv_heads, efficient, efficient_enabled):
-    # sm86 / sm89 / sm120 flash refuses some training shapes; equal head counts need no enable_gqa, so mem-efficient
-    # SDPA still runs maskless causal, while GQA would fall to the math kernel.
+    # With equal head counts mem-efficient SDPA runs maskless causal; GQA would hit the math kernel.
     import types
     from transformers import LlamaConfig
     monkeypatch.setattr(torch.version, "hip", None)
@@ -706,7 +683,6 @@ def test_flash_sdpa_check_matches_the_real_dispatcher():
 
 
 class _FakeProbe:
-    """Stands in for torch's CUDA probe on a CPU host: records the current device per flash check."""
     def __init__(self, monkeypatch, gqa_argument = True, accepts_on = ("cuda:1",)):
         import contextlib
         self.current = "cuda:0"
@@ -736,7 +712,7 @@ class _FakeProbe:
 
 
 def test_flash_probe_runs_on_the_embeds_device(monkeypatch):
-    # torch reads the current device's arch: with device_map across mixed GPUs a cuda:1 probe must not ask cuda:0.
+    # torch reads the current device's arch, so a cuda:1 probe must not ask cuda:0.
     probe = _FakeProbe(monkeypatch, accepts_on = ("cuda:1",))
     assert misc._flash_sdpa_accepts("cuda:1", torch.bfloat16, 8, 1, 256, 0.1, True) is True
     assert misc._flash_sdpa_accepts("cuda:0", torch.bfloat16, 8, 1, 256, 0.1, True) is False
@@ -745,7 +721,7 @@ def test_flash_probe_runs_on_the_embeds_device(monkeypatch):
 
 
 def test_flash_probe_without_enable_gqa_argument(monkeypatch):
-    # torch 2.4 SDPAParams has no enable_gqa: MHA is still probed, GQA keeps the mask.
+    # torch 2.4 SDPAParams has no enable_gqa.
     probe = _FakeProbe(monkeypatch, gqa_argument = False, accepts_on = ("cuda:0",))
     assert misc._flash_sdpa_accepts("cuda:0", torch.bfloat16, 8, 8, 128, 0.0, True) is True
     assert misc._flash_sdpa_accepts("cuda:0", torch.bfloat16, 8, 1, 128, 0.0, True) is False
@@ -753,7 +729,6 @@ def test_flash_probe_without_enable_gqa_argument(monkeypatch):
 
 
 class _SplitModel(torch.nn.Module):
-    """Stands in for a decoder whose forward builds the mask; `devices` fakes where its layers live."""
 
     def __init__(self, devices = None, hf_device_map = None):
         super().__init__()
@@ -784,7 +759,6 @@ def test_right_padding_keeps_the_mask_on_a_split_model_by_default(patched, monke
     before = misc.CAUSAL_MASK_SKIP_STATS["right_padded"]
     assert isinstance(model(patched.create_causal_mask, kwargs), torch.Tensor)
     assert misc.CAUSAL_MASK_SKIP_STATS["right_padded"] == before
-    # The explicit opt-in keeps skipping on split models.
     monkeypatch.setenv("UNSLOTH_SKIP_RIGHT_PADDING_MASK", "1")
     assert model(patched.create_causal_mask, kwargs) is None
     assert misc.CAUSAL_MASK_SKIP_STATS["right_padded"] == before + 1

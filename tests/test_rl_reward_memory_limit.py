@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A reward or strategy that allocates far more memory than allowed must fail inside its child process
-(MemoryError) under memory_limit_mb / UNSLOTH_RL_REWARD_MAX_MEMORY_MB, while the trainer process survives
-and a normal reward is unaffected."""
 
 import os
 import sys
@@ -32,9 +15,9 @@ from unsloth_zoo.rl_environments import (
 
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "RLIMIT_DATA cap is Linux only")
 
-BIG = 4 << 30      # 4 GiB, far above the cap
-SMALL = 64 << 20   # 64 MiB, well inside it
-MID = 1 << 30      # 1 GiB, above the 512 MiB cap: proves no cap without committing 4 GiB uncapped
+BIG = 4 << 30
+SMALL = 64 << 20
+MID = 1 << 30      # 1 GiB: above the 512 MiB cap, yet safe to commit when uncapped.
 
 
 def _reward(n):
@@ -57,8 +40,8 @@ def test_process_backend_caps_memory(start_method):
     rss_before = _rss_bytes()
     with pytest.raises(RemoteTracebackError, match = "MemoryError"):
         capped(BIG)
-    assert _rss_bytes() - rss_before < (256 << 20)  # the parent did not grow
-    assert capped(SMALL) == 64.0  # a normal reward still runs under the cap
+    assert _rss_bytes() - rss_before < (256 << 20)
+    assert capped(SMALL) == 64.0
     assert R._resolve_memory_limit(None) is None or os.environ.get(R._MEMORY_LIMIT_ENV)
 
 
@@ -74,7 +57,6 @@ def test_default_is_unbounded(monkeypatch):
     monkeypatch.delenv("UNSLOTH_RL_REWARD_MAX_MEMORY_MB", raising = False)
     assert R._resolve_memory_limit(None) is None
     assert R._resolve_memory_limit(0) is None
-    # No cap configured: a request above the cap is served, as before.
     uncapped = execute_with_time_limit(60, backend = "process", start_method = "fork")(lambda n: len(bytearray(n)))
     assert uncapped(MID) == MID
 
@@ -95,7 +77,7 @@ def _play(strategy, n):
 
 
 def test_catch_all_helper_caps_memory(monkeypatch):
-    # Generated code that can swallow any exception runs in the long-lived helper process.
+    # Code that can swallow any exception runs in the long-lived helper process.
     strategy = create_locked_down_function(
         "def strategy(n):\n"
         "    try:\n"
@@ -113,9 +95,8 @@ def test_catch_all_helper_caps_memory(monkeypatch):
             play(strategy, BIG)
         helper = R._catch_all_helper[0]
         assert R._catch_all_helper[4] == 512 << 20
-        assert play(strategy, SMALL) == SMALL  # same helper, still alive
+        assert play(strategy, SMALL) == SMALL
         assert R._catch_all_helper[0] is helper and helper.poll() is None
-        # A different limit respawns the helper with it.
         assert execute_with_time_limit(60)(_play)(strategy, MID) == MID
         assert R._catch_all_helper[4] is None and R._catch_all_helper[0] is not helper
     finally:

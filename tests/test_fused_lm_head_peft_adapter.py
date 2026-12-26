@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fused CE on an lm_head with a live PEFT adapter must match lm_head.forward(): the kernel reads
-only the base weight, so the adapter got no gradient; such heads now score via their own forward
-with the kernel's reduction; plain heads, modules_to_save and merged adapters stay fused."""
 
 import inspect
 import os
@@ -41,13 +24,12 @@ V, H = 96, 32
 
 @pytest.fixture(autouse = True)
 def _fresh_state(monkeypatch):
-    # The CE dispatcher reads its compile flag at import: set the module value, not the environment.
+    # The CE compile flag is read at import, so set the module value, not the environment.
     monkeypatch.setattr(ce, "_FUSED_CE_COMPILE_DISABLED", True)
     monkeypatch.setattr(ce, "_WARNED_MODULE_HEADS", set())
 
 
 class _Spy:
-    """Counts calls of the module-forward route."""
 
     def __init__(self, monkeypatch):
         self.calls = 0
@@ -84,7 +66,7 @@ def _wrap(dropout = 0.0, mts = False, **extra):
     model = peft.get_peft_model(Toy(), cfg).train()
     inner = model.base_model.model
     if mts:
-        with torch.no_grad():  # a per-row perturbation, so which head scored shows in the loss
+        with torch.no_grad():  # A per-row perturbation makes the loss show which head scored.
             weight = inner.lm_head.modules_to_save["default"].weight
             weight.add_(0.5 * torch.randn(weight.shape, generator = torch.Generator().manual_seed(7)))
     return model, inner
@@ -111,8 +93,7 @@ def _assert_match(inner, model, ids, rtol = 1e-4, atol = 1e-6, hidden_fn = None)
 
 @pytest.mark.parametrize("dropout", [0.0, 0.3])
 def test_lora_head_trains_through_its_forward(dropout, monkeypatch):
-    # The reference draws one dropout mask over the whole head; the chunked live-dropout head draws per chunk
-    # (tests/test_module_head_chunked_ce.py checks that path), so this exact-draw comparison keeps one chunk.
+    # One chunk, because the reference draws one dropout mask and chunked live dropout draws per chunk.
     import unsloth_zoo.fused_losses.cross_entropy_loss as ce
     monkeypatch.setattr(ce, "_CHUNKED_DROPOUT_HEAD", False)
     spy = _Spy(monkeypatch)
@@ -141,7 +122,6 @@ def test_adalora_head_uses_its_projection():
 
 
 class _FakeQuantLinear(torch.nn.Linear):
-    """A custom base projection whose forward is not x @ weight.T (int8 round trip)."""
 
     def forward(self, x):
         scale = self.weight.detach().abs().amax(dim = 1, keepdim = True) / 127
@@ -163,7 +143,6 @@ def test_quantized_base_under_live_lora_uses_the_heads_forward():
 
 
 def test_disabled_lora_over_custom_base_uses_the_heads_forward():
-    """Row 14: a disabled adapter runs base_layer(x), which a custom base computes its own way."""
     model, inner = _wrap()
     _quant_base(inner)
     inner.proj.base_layer.weight.requires_grad_(True)  # disabling freezes every adapter: keep one grad to compare
@@ -173,7 +152,6 @@ def test_disabled_lora_over_custom_base_uses_the_heads_forward():
 
 
 def test_merged_lora_over_custom_base_uses_the_heads_forward():
-    """Row 15: merged into a custom base, the stored weight is not what the base forward computes."""
     model, inner = _wrap()
     _quant_base(inner)
     inner.lm_head.merge()
@@ -183,7 +161,6 @@ def test_merged_lora_over_custom_base_uses_the_heads_forward():
 
 
 def test_fp16_lora_head_matches_stock():
-    """A large LoRA scale: PEFT applies it after B in the base dtype; the head's own forward keeps that order."""
     torch.manual_seed(0)
     model = peft.get_peft_model(
         Toy(), peft.LoraConfig(r = 1, lora_alpha = 64, target_modules = ["lm_head"], init_lora_weights = False)
@@ -193,7 +170,6 @@ def test_fp16_lora_head_matches_stock():
 
 
 def test_fp16_overflow_on_an_ignored_row_stays_out_of_backward():
-    """Row 12: an ignored row whose half precision logits overflow must not turn the gradients into NaN."""
     torch.manual_seed(0)
     model = peft.get_peft_model(
         Toy(), peft.LoraConfig(r = 4, target_modules = ["lm_head"], init_lora_weights = False)
@@ -214,7 +190,6 @@ def test_fp16_overflow_on_an_ignored_row_stays_out_of_backward():
     assert torch.isfinite(loss)
     assert torch.isfinite(hidden.grad).all()
     assert torch.isfinite(inner.lm_head.lora_B["default"].weight.grad).all()
-    # The valid rows alone give the same loss and adapter gradient.
     grad = inner.lm_head.lora_B["default"].weight.grad.clone()
     inner.lm_head.zero_grad()
     keep = hidden.detach().clone()
@@ -226,7 +201,6 @@ def test_fp16_overflow_on_an_ignored_row_stays_out_of_backward():
 
 
 def test_half_hidden_states_feed_an_fp32_lora_head():
-    """Row 13: the kernel casts the head input to the weight dtype outside autocast; the module route does too."""
     model, inner = _wrap()
     ids = _ids()
     hidden = inner.proj(inner.embed(ids)).to(torch.bfloat16)
@@ -236,7 +210,6 @@ def test_half_hidden_states_feed_an_fp32_lora_head():
 
 
 def test_confident_rows_keep_their_target_gradient():
-    """Row 18: a 20-nat margin gives loss exp(-20), not 0, with the stable row nll the kernel uses."""
     base = torch.nn.Linear(2, 2, bias = False)
     with torch.no_grad():
         base.weight.copy_(torch.eye(2))  # logits = the input
@@ -247,7 +220,7 @@ def test_confident_rows_keep_their_target_gradient():
     loss.backward()
     oracle = torch.nn.functional.cross_entropy(torch.tensor([[20.0, 0.0]], dtype = torch.float64), torch.tensor([0]))
     torch.testing.assert_close(loss.double(), oracle, rtol = 1e-4, atol = 0)
-    assert hidden.grad[0, 0, 0] < 0  # the target logit still gets its gradient
+    assert hidden.grad[0, 0, 0] < 0
 
 
 def test_merged_and_disabled_heads_stay_fused(monkeypatch):
@@ -257,11 +230,11 @@ def test_merged_and_disabled_heads_stay_fused(monkeypatch):
     inner.proj.base_layer.weight.requires_grad_(True)
     with model.disable_adapter():
         assert not lm_head_needs_module_forward(inner.lm_head)
-        _assert_match(inner, model, ids)  # disabled and unmerged: forward is base_layer(x), the kernel's product
+        _assert_match(inner, model, ids)
     assert spy.calls == 0
     inner.lm_head.merge()
     model.base_model.model.proj.merge()
-    _assert_match(inner, model, ids)  # fully merged into a plain Linear: the kernel
+    _assert_match(inner, model, ids)
     assert spy.calls == 0
 
 
@@ -288,7 +261,6 @@ def test_modules_to_save_head_trains_the_copy(monkeypatch):
 
 @pytest.mark.parametrize("mts", [False, True])
 def test_per_example_adapter_names_take_the_heads_forward(mts):
-    """Row 1: the adapter_names hook sits on a LoRA head or on a modules_to_save wrapper; each row picks its head."""
     model, inner = _wrap(mts = mts)
     model.eval()  # PEFT takes adapter_names only in eval (labelled evaluation)
     with model.base_model._enable_peft_forward_hooks(adapter_names = ["__base__", "default"]):
@@ -297,10 +269,9 @@ def test_per_example_adapter_names_take_the_heads_forward(mts):
 
 
 def _nest(outer_active):
-    """LoRA inside LoRA: an outer tuner whose own adapter is inactive, or merged, over a live inner LoRA."""
     torch.manual_seed(0)
     cfg = peft.LoraConfig(init_lora_weights = False)
-    # config by keyword: PEFT 0.18 has no config parameter (a positional one binds to r), later versions do.
+    # Pass config by keyword: PEFT 0.18 has no config parameter, so a positional one binds to r.
     inner_head = LoraLinear(torch.nn.Linear(H, V, bias = False), "inner", config = cfg, r = 2, lora_alpha = 4,
                             init_lora_weights = False)
     outer = LoraLinear(inner_head, "outer", config = cfg, r = 2, lora_alpha = 4, init_lora_weights = False)
@@ -311,7 +282,6 @@ def _nest(outer_active):
 
 @pytest.mark.parametrize("state", ["inactive", "merged"])
 def test_outer_tuner_does_not_hide_a_live_inner_one(state):
-    """Rows 5 and 17: an inactive or merged outer tuner still runs the inner LoRA in its forward."""
     head = _nest(outer_active = state != "inactive")
     if state == "merged":
         head.merge(adapter_names = ["outer"])
@@ -327,7 +297,6 @@ def test_outer_tuner_does_not_hide_a_live_inner_one(state):
 
 
 def test_dotted_adapter_containers_are_resolved():
-    """Row 28: PEFT layer names such as token_adapter.trainable_tokens_delta are attribute paths."""
     holder = types.SimpleNamespace(trainable_tokens_delta = {"default": None})
     layer = types.SimpleNamespace(adapter_layer_names = ("token_adapter.trainable_tokens_delta",),
                                   token_adapter = holder, merged_adapters = ["default"])
@@ -384,7 +353,6 @@ def test_module_ce_all_ignored_is_zero_and_row_mismatch_raises():
 
 
 def test_module_ce_moves_the_count_to_the_loss_device(monkeypatch):
-    # n_items on another GPU than the head (a split model): the divisor must be moved to the logits' device.
     moved = []
 
     class _Count(torch.Tensor):
@@ -441,11 +409,11 @@ def test_fullgraph_trace_with_the_notice(capsys):
 
 
 def _fused_gemma3_forward():
-    # Gemma 3 as in test_fused_lm_head_qat.py: the conftest's unsloth import leaves its forward stock.
+    # The conftest's unsloth import leaves Gemma 3's forward stock, so fix it up here.
     source = inspect.getsource(gemma3.Gemma3ForCausalLM.forward)
     source = compiler.fixup_fused_lm_head(source)
     source, _ = compiler.apply_fused_lm_head(source, "Gemma3ForCausalLM")
-    assert "explicit_shift_labels" in source  # cross_entropy_replacement_2
+    assert "explicit_shift_labels" in source
     return _exec_forward(source, dict(vars(gemma3)))
 
 
@@ -475,7 +443,7 @@ def test_pattern2_forward_trains_the_head_adapter(softcap, use_dora, monkeypatch
     want = model(input_ids = ids, labels = ids).loss
     want_grads = _grad(want, params)
     out = _fused_gemma3_forward()(inner, input_ids = ids, labels = ids)
-    assert out.logits.numel() == 0  # row 2: logits stay the EMPTY_LOGITS sentinel when not requested
+    assert out.logits.numel() == 0
     got_grads = _grad(out.loss, params)
     torch.testing.assert_close(out.loss, want)
     for g, w in zip(got_grads, want_grads):
@@ -483,7 +451,6 @@ def test_pattern2_forward_trains_the_head_adapter(softcap, use_dora, monkeypatch
 
 
 def test_pattern2_bf16_softcap_rounds_like_stock(monkeypatch):
-    """Row 3: the softcap runs in the head's dtype before the fp32 loss, as in the stock forward."""
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
     model, inner = _gemma3_model(30.0, False, torch.bfloat16)
     ids = _ids()
@@ -525,7 +492,6 @@ def forward(self, input_ids=None, labels=None, **kwargs):
     return types.SimpleNamespace(loss=loss, logits=logits)
 """
 
-# A loss call without **kwargs (Qwen3-VL, ViP-LLaVA on transformers 4.57).
 PATTERN_2_NO_KWARGS = """
 def forward(self, input_ids=None, labels=None):
     hidden_states = self.proj(self.embed(input_ids))
@@ -622,7 +588,7 @@ def test_ast_rewritten_forward_trains_the_head_adapter(use_dora, monkeypatch):
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
     new, _ = rewrite_forward_source(AST_CANONICAL)
     assert "unsloth_fused_lm_head_loss(" in new
-    # Row 25: only the names forward_install puts in the namespace, no compiler header.
+    # Only the names forward_install puts in the namespace, with no compiler header.
     rewritten = _exec_forward(new, dict(
         unsloth_fused_lm_head_loss = unsloth_fused_lm_head_loss, _can_fuse_loss = _can_fuse_loss, _fuses_model = _fuses_model,
         EMPTY_LOGITS = torch.empty(0),
@@ -637,7 +603,6 @@ def test_ast_rewritten_forward_trains_the_head_adapter(use_dora, monkeypatch):
 
 
 def test_module_ce_rejects_out_of_vocabulary_targets():
-    """Row 9: like F.cross_entropy and the kernel, a labelled id outside the vocabulary raises."""
     head = torch.nn.Linear(H, V, bias = False)
     hidden = torch.randn(2, 9, H)
     for bad in (V, -3):
@@ -652,7 +617,6 @@ def test_module_ce_rejects_out_of_vocabulary_targets():
 
 @pytest.mark.parametrize("smoothing", [None, -0.1, 1.5])
 def test_module_ce_label_smoothing_matches_the_kernel_contract(smoothing):
-    """Row 10: None means no smoothing and a coefficient outside [0, 1] raises, as in fused_linear."""
     torch.manual_seed(0)
     head = torch.nn.Linear(H, V, bias = False)
     hidden = torch.randn(2, 9, H)
@@ -665,7 +629,6 @@ def test_module_ce_label_smoothing_matches_the_kernel_contract(smoothing):
 
 
 class _FP8Linear(torch.nn.Linear):
-    """FP8 storage dequantized in forward: the input must keep its own dtype."""
 
     def __init__(self, src):
         super().__init__(src.in_features, src.out_features, bias = False)
@@ -676,7 +639,6 @@ class _FP8Linear(torch.nn.Linear):
 
 
 def test_storage_dtype_is_not_an_activation_dtype():
-    """Row 13: an FP8 stored base must not get FP8 activations (stock lm_head(hidden) works)."""
     torch.manual_seed(0)
     head = LoraLinear(_FP8Linear(torch.nn.Linear(H, V, bias = False)), "default", config = peft.LoraConfig(),
                       r = 2, lora_alpha = 4, init_lora_weights = False)
@@ -688,7 +650,6 @@ def test_storage_dtype_is_not_an_activation_dtype():
 
 
 def test_accelerate_hooked_head_still_gets_its_input_dtype():
-    """Row 17: an Accelerate hook places the input, but the dtype cast for a resident fp32 head still applies."""
     model, inner = _wrap()
     inner.lm_head._hf_hook = types.SimpleNamespace()
     ids = _ids()
@@ -698,7 +659,6 @@ def test_accelerate_hooked_head_still_gets_its_input_dtype():
 
 
 def test_every_merged_tuner_base_is_checked():
-    """Row 14: a merged tuner over a custom base is caught even when a merged plain one is visited first."""
 
     class _Pair(torch.nn.Module):
         def __init__(self, first, second):
@@ -717,7 +677,6 @@ def test_every_merged_tuner_base_is_checked():
 
 
 def test_merged_trainable_tokens_head_keeps_its_bias():
-    """Row 18: a merged TrainableTokensWrapper exposes weight only; its base bias must still reach the loss."""
     from peft.utils.other import TrainableTokensWrapper
 
     torch.manual_seed(0)
@@ -733,20 +692,17 @@ def test_merged_trainable_tokens_head_keeps_its_bias():
 
 
 def test_unknown_adapter_container_is_treated_as_live():
-    """Row 23: a container without keys() (a bare Parameter) is not a layout the merge check knows."""
     layer = types.SimpleNamespace(adapter_layer_names = ("delta",), delta = torch.nn.Parameter(torch.zeros(1)),
                                   merged_adapters = ["default"])
     assert not ce._adapter_containers_fully_merged(layer)
 
 
 def test_detector_is_exported_from_the_package():
-    """Row 29: fused_losses star-imports cross_entropy_loss."""
     from unsloth_zoo.fused_losses import lm_head_needs_module_forward as exported
     assert exported is lm_head_needs_module_forward
 
 
 class _ActQuant(torch.nn.Module):
-    """A non-idempotent stand-in for a TorchAO activation fake quantizer, counting its calls."""
 
     def __init__(self):
         super().__init__()
@@ -773,7 +729,6 @@ class _QATToy(Toy):
 
 
 def _qat_mixed_batch():
-    """modules_to_save over a QAT head, scored per row by adapter_names: each selected head quantizes once."""
     torch.manual_seed(0)
     cfg = peft.LoraConfig(r = 4, target_modules = ["proj"], modules_to_save = ["lm_head"])
     model = peft.get_peft_model(_QATToy(), cfg).eval()
@@ -788,7 +743,6 @@ def _qat_mixed_batch():
 
 @pytest.mark.parametrize("route", ["ast", "p1", "p2_no_kwargs", "p3"])
 def test_qat_head_is_quantized_once_on_the_module_route(route, monkeypatch):
-    """Rows 2-5: the module route passes raw activations; the selected heads apply their own quantizer once."""
     from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source
 
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
@@ -817,7 +771,6 @@ def test_qat_head_is_quantized_once_on_the_module_route(route, monkeypatch):
 
 @pytest.mark.parametrize("pattern", [PATTERN_1, PATTERN_2_NO_KWARGS], ids = ["p1", "p2_no_kwargs"])
 def test_cce_gate_skips_a_live_lora_head_and_admits_a_merged_one(pattern, monkeypatch):
-    """Row 30: with Cut Cross Entropy on, a live head adapter stays off CCE (which reads only the weight)."""
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
     new, fused = compiler.apply_fused_lm_head(pattern, "ToyForCausalLM")
     assert fused

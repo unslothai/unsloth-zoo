@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Sparse attention dispatch across Triton / torch versions and under torch.compile: gather is only selected where
-its Triton kernels import, and traced dispatch does not recompile on lazily-filled state."""
 
 import os
 import sys
@@ -86,23 +70,22 @@ print("COLD_OK", sk.SPARSE_MQA_STATS["fwd"] + sk.SPARSE_MQA_STATS["window_fwd"])
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8, reason = "bf16 CUDA kernels")
 @pytest.mark.parametrize("case", ["index_default", "window_triton", "import_in_trace"])
 def test_cold_compiled_dispatch_does_not_recompile_across_lengths(case):
-    # Dispatch state filled during the first trace must not become a guard that recompiles the second length.
     import subprocess
     from pathlib import Path
     root = str(Path(__file__).resolve().parents[1])
     proc = subprocess.run([sys.executable, "-c", _COLD, root, case], capture_output = True, text = True, timeout = 900,
                           env = dict(os.environ, PYTHONPATH = root + os.pathsep + os.environ.get("PYTHONPATH", ""),
-                                     OMP_NUM_THREADS = "4"))   # tiny host tensors: a full-width pool only spins
+                                     OMP_NUM_THREADS = "4"))
     line = next((ln for ln in proc.stdout.splitlines() if ln.startswith("COLD_OK")), None)
     assert line is not None, proc.stderr[-3000:]
     if case == "index_default" and torch.cuda.get_device_capability()[0] in (10, 11):
-        # Blackwell picks gather first; a cold trace used to skip it (the import had not run yet) and take Triton.
+        # Blackwell tries gather first; a cold trace must not skip it.
         assert int(line.split()[1]) == 0, line
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8, reason = "bf16 CUDA kernels")
 def test_triton_kernels_compile_once_across_lengths():
-    # 8 heads: lse stride s * 8 is 16-aligned only for even s; one kernel variant must cover both.
+    # lse stride s * 8 is 16-aligned only for even s; one variant covers both.
     import triton
     from unsloth_zoo import sparse_mqa_kernel as sk
     names = ("_sparse_mqa_fwd", "_sparse_mqa_bwd", "_window_fwd", "_window_bwd_dq", "_window_bwd_dkv")
@@ -112,14 +95,14 @@ def test_triton_kernels_compile_once_across_lengths():
             k = k.fn
         return k
 
-    def caches(n):   # Triton >= 3.3: device_caches {device: (kernels, ...)}; older: cache {device: kernels}
+    def caches(n):   # device_caches on Triton >= 3.3, cache on older.
         k = jit(getattr(sk, n))
         return k.device_caches if hasattr(k, "device_caches") else k.cache
 
     def variants():
         return {n: sum(len(c[0] if isinstance(c, tuple) else c) for c in caches(n).values()) for n in names}
 
-    for n in names:   # earlier tests may have compiled the same signatures
+    for n in names:   # Earlier tests may have compiled these.
         caches(n).clear()
     before = variants()
     h, d, dt = 8, 64, torch.bfloat16
@@ -133,14 +116,13 @@ def test_triton_kernels_compile_once_across_lengths():
         sk.sparse_mqa_attention(q, kv, sink, idx, d ** -0.5).float().square().mean().backward()
         sk.sparse_mqa_window_attention(q, wkv, ckv, cidx, sink, d ** -0.5, 32).float().square().mean().backward()
     grown = {n: variants()[n] - before[n] for n in names}
-    # index fwd: with the sink, and without it for the window's compressed part; window fwd / dq: one with prior.
+    # Index fwd compiles with and without the sink; window fwd and dq once, with prior.
     assert grown == {"_sparse_mqa_fwd": 2, "_sparse_mqa_bwd": 1, "_window_fwd": 1, "_window_bwd_dq": 1,
                      "_window_bwd_dkv": 1}, grown
 
 
 @pytest.mark.parametrize("form", ["index", "window"])
 def test_dispatch_traces_fullgraph_with_env_reads(monkeypatch, form):
-    # torch 2.4 cannot inline os.environ.get under fullgraph.
     monkeypatch.setenv("UNSLOTH_SPARSE_ATTN_BACKEND", "torch")
     torch._dynamo.reset()
     q, kv = torch.randn(1, 9, 2, 16), torch.randn(1, 11, 16)
@@ -156,12 +138,10 @@ def test_dispatch_traces_fullgraph_with_env_reads(monkeypatch, form):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8, reason = "bf16 CUDA kernels")
 def test_window_support_check_traces_with_symbolic_head_dim():
-    # torch 2.4 SymInts have no bitwise and: d & (d - 1) failed every compiled window call.
     from unsloth_zoo import sparse_mqa_kernel as sk
     torch._dynamo.reset()
     fn = torch.compile(lambda q, kv: q.sum() if sk.sparse_mqa_window_supported(q, kv) else q.sum() * 0,
                        backend = "eager", fullgraph = True, dynamic = True)
-    # 48 is not a power of two: traced and eager both decline.
     for d in (64, 128, 48):
         q = torch.randn(1, 8, 16, d, device = "cuda", dtype = torch.bfloat16)
         kv = torch.randn(1, 8, d, device = "cuda", dtype = torch.bfloat16)
@@ -171,7 +151,6 @@ def test_window_support_check_traces_with_symbolic_head_dim():
 
 
 def test_flex_is_never_eligible_without_flex_attention(monkeypatch):
-    # torch 2.4 has no flex_attention: go straight to the kernel fold, no warn-and-latch.
     import importlib.util
     assert sa._HAS_FLEX == (importlib.util.find_spec("torch.nn.attention.flex_attention") is not None)
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
@@ -186,13 +165,12 @@ def test_flex_is_never_eligible_without_flex_attention(monkeypatch):
 def _backend_compiler_failed(inner):
     from torch._dynamo.exc import BackendCompilerFailed
     try:
-        return BackendCompilerFailed(lambda *args: None, inner, None)   # torch >= 2.7: + first_useful_frame
+        return BackendCompilerFailed(lambda *args: None, inner, None)
     except TypeError:
         return BackendCompilerFailed(lambda *args: None, inner)
 
 
 def test_a_backend_compile_failure_is_latched_not_raised(monkeypatch):
-    # torch 2.6 BackendCompilerFailed on flex must latch and fall back; real trace-time / memory failures propagate.
     import torch._dynamo.exc
     monkeypatch.setattr(sa, "_FAILED", {})
     q = torch.randn(1, 4, 2, 16)
@@ -247,7 +225,6 @@ def test_gather_compiles_one_variant_set_per_width_bucket(form):
         got = run(fn, q, kv, ckv, sink)
         exact = run(ref, q.double(), kv.double(), ckv.double(), sink.double())
         low = run(ref, q, kv, ckv, sink)
-        # Within twice the same-dtype torch path's error vs fp64, plus 4 bf16 ulp (as test_cuda_backend_matches_fp64).
         for x, r, lo in zip(got, exact, low):
             err, base = (x.double() - r).abs().max().item(), (lo.double() - r).abs().max().item()
             assert err <= 2 * base + 4 * torch.finfo(torch.bfloat16).eps * max(1.0, r.abs().max().item()), (width, err, base)
@@ -256,7 +233,7 @@ def test_gather_compiles_one_variant_set_per_width_bucket(form):
 
 
 def test_gather_width_bucketing_does_not_recompile_under_dynamic(monkeypatch):
-    # The bucket pad is eager-only: traced with dynamic=True it guarded on each exact width (one graph per length).
+    # The bucket pad is eager-only: under dynamic=True it would guard on each exact width.
     monkeypatch.setattr(sa, "_gather_fn", lambda: lambda q, lkv, skv, idx, sink, **kw: q * idx.shape[-1])
     torch._dynamo.reset()
     from torch._dynamo.utils import counters
@@ -268,11 +245,10 @@ def test_gather_width_bucketing_does_not_recompile_under_dynamic(monkeypatch):
         assert torch.equal(fn(q, kv, torch.zeros(1, 8, width, dtype = torch.int32)), q * width)
     assert counters["stats"]["unique_graphs"] == 1, dict(counters["stats"])
     eager = sa._gather_call(q, None, kv, torch.zeros(1, 8, 40, dtype = torch.int32), None, 0.1, 0)
-    assert torch.equal(eager, q * 64)   # eager calls still pad to the bucket
+    assert torch.equal(eager, q * 64)
 
 
 def test_torch_path_compiles_once_across_lengths():
-    # Torch path (T4 / CPU / ROCm): its chunk loop over the length recompiled per length.
     torch._dynamo.reset()
     fn = torch.compile(lambda q, kv, sink, idx: sa.sparse_attn(q, kv, sink, idx, 0.1, backend = "torch"),
                        backend = "eager", fullgraph = True, dynamic = True)

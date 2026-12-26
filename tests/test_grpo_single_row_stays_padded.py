@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A one-row GRPO batch (every advantage zero: the zero-advantage skip keeps row 0 alone) takes the padded loop,
-before and after packing is trusted. Taking the packed path once trusted gave the compiled decoder layers a new
-one-document (size-1) packed shape, a 20-40 s forward + backward recompile at the first all-zero step after the
-first step with a nonzero advantage. The real grad block of grpo_accumulated_loss is exec'd on CPU."""
+"""A new size-1 packed shape forces a long recompile."""
 
 import sys
 from pathlib import Path
@@ -60,7 +44,6 @@ def test_single_row_stays_padded_after_packing_is_trusted():
     ns = h._run(model, _one_row())
     assert ns["_pack_use"] is False, "one row must not take the packed path"
     assert model.packed_calls == calls
-    # the padded loop still scores it: nothing was disabled for later multi-row batches
     assert model._unsloth_seq_packing_grad_ok is True
 
     ns = h._run(model, h.LONG)
