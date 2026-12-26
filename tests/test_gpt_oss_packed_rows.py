@@ -106,9 +106,13 @@ def test_a_padded_tail_is_a_document_of_its_own_and_empty_ones_are_dropped():
     assert documents.document.tolist() == [0] * 5 + [1] * 3 + [2] * 8
 
 
+def test_one_length_per_row_is_an_ordinary_batch():
+    assert _flash_sink().packed_documents(torch.tensor([8, 5]), 2, 8, torch.device("cpu")) is None
+
+
 def test_lengths_that_do_not_fit_the_row_are_refused():
     fs, cpu = _flash_sink(), torch.device("cpu")
-    for lengths, rows in (([5, 6], 1), ([4, 4], 2)):
+    for lengths, rows in (([5, 6], 1), ([4, 2, 2], 2)):
         with pytest.raises(ValueError, match = "packed_seq_lengths"):
             fs.packed_documents(torch.tensor(lengths), rows, 8, cpu)
 
@@ -129,7 +133,7 @@ def dense_sink(self_attn, q, k, v, attention_mask = None, dropout = 0.0, documen
         keep = keep.triu(1 - self_attn.sliding_window)
     k, v = (x.repeat_interleave(self_attn.num_key_value_groups, 1) for x in (k, v))
     scores = (q @ k.transpose(2, 3) * self_attn.scaling).masked_fill(~keep, float("-inf"))
-    sinks = self_attn.sinks.view(1, -1, 1, 1).expand(1, -1, n, 1)
+    sinks = self_attn.sinks.view(1, -1, 1, 1).expand(q.shape[0], -1, n, 1)
     return (torch.cat([scores, sinks], -1).softmax(-1)[..., :-1] @ v).transpose(1, 2)
 flash_sink.flash_attention_with_sink_or_none = dense_sink
 
@@ -162,6 +166,17 @@ for training in (False, True):
     assert (row - alone).abs().max() < 1e-4, (training, float((row - alone).abs().max()))
     assert len(given) == (4 if training else 0)
 assert given[0] is not None and all(documents is given[0] for documents in given)
+
+# Two padded rows with one length each stay an ordinary batch, and evaluation keeps the cache it was asked for.
+batch = dict(attention_mask = torch.tensor([[1] * 6, [1] * 4 + [0] * 2]))
+one_each = dict(batch, packed_seq_lengths = torch.tensor([6, 4], dtype = torch.int32))
+for training in (False, True):
+    model.train(training)
+    seen.clear()
+    with torch.no_grad():
+        plain, lengths_given = (model(ids[:, :12].view(2, 6), use_cache = not training, **x) for x in (batch, one_each))
+    assert torch.equal(plain.logits, lengths_given.logits) and seen == [None] * (8 if training else 0)
+    assert training or lengths_given.past_key_values is not None
 print("SUBPROCESS_OK")
 """
 

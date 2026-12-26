@@ -3844,6 +3844,7 @@ def patch_GptOssModel():
         flex_attention_with_sink_decoding,
     )
     from unsloth_zoo.flex_attention.flash_sink import has_padding_before_tokens
+    from unsloth_zoo.temporary_patches.sdpa_gqa import has_packed_documents
 
     _modeling = transformers.models.gpt_oss.modeling_gpt_oss
     _layer_cache_kwarg = cache_kwarg_name(_modeling.GptOssDecoderLayer.forward)
@@ -3955,7 +3956,9 @@ def patch_GptOssModel():
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         # Evaluation of a packed row: transformers' mask keeps documents apart by position_ids, without a cache only.
-        _packed_eval = not self.training and past_key_values is None and kwargs.get("packed_seq_lengths") is not None
+        _packed_eval = not self.training and past_key_values is None and has_packed_documents(
+            kwargs.get("packed_seq_lengths"), (input_ids if inputs_embeds is None else inputs_embeds).shape[0]
+        )
         if _packed_eval:
             use_cache = False
         # Match stock: an omitted use_cache follows the config, else a manual prefill loses its cache.
