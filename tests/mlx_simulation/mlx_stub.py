@@ -51,6 +51,10 @@ class _Noop:
     def __bool__(self):
         return False
 
+    # `isinstance(table, mlx_vlm...PleTable)` answers no instead of raising TypeError.
+    def __instancecheck__(self, instance):
+        return False
+
     def __mro_entries__(self, bases):
         return (object,)
 
