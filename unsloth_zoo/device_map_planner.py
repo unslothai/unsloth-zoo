@@ -574,7 +574,7 @@ def _keeps_ungated_experts(module) -> bool:
     loader = sys.modules.get("unsloth.models.packed_expert_loader")
     if not hasattr(loader, "_runs_packed"):
         return False
-    from .temporary_patches.moe_experts_interface import runs_packed_ungated_experts
+    from unsloth_zoo.temporary_patches.moe_experts_interface import runs_packed_ungated_experts
     return runs_packed_ungated_experts(module)
 
 
