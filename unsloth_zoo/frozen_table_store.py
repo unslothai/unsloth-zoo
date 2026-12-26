@@ -1072,8 +1072,7 @@ class FrozenTableStore:
         self._finalizer()
 
     def share_rows(self, rows: torch.Tensor):
-        """Read from ``rows``, another holder's copy of this one-plane table (vLLM's), instead of the files. Rows past
-        the table's own (vocab padding) are ignored; the caller keeps ``rows`` unchanged."""
+        """Read this one-plane table from vLLM's copy, which may have padding rows, instead of from the files."""
         (plane,) = self.planes.values()
         raw = rows.detach().view(torch.uint8)
         if raw.dim() != 2 or raw.shape[0] < self.num_rows or raw.shape[1] != plane.row_bytes:
@@ -1091,7 +1090,7 @@ class FrozenTableStore:
         for shard in plane.shards:
             if shard.view is not None:
                 shard.view = raw[shard.row_start:shard.row_start + shard.rows]
-        self.mode, self.reader = "ram", "mmap"  # no read ahead from the drive
+        self.mode, self.reader = "ram", "mmap"  # pread would read the files
 
     def __deepcopy__(self, memo):
         return self  # read-only, shared

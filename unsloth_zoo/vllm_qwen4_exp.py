@@ -452,8 +452,7 @@ pass
 
 
 def _bind_fp8_tables(new_model, tables, source):
-    """An FP8 checkpoint's n-gram table: the frozen table a normal load uses (it applies the checkpoint's scale and saves
-    the FP8 rows back), reading the rows vLLM already holds. `tables`: {parameter name: vLLM's table}."""
+    """Binds the frozen table a normal load uses (it applies the checkpoint's scale) to the FP8 rows vLLM holds."""
     # All Unsloth Zoo code licensed under LGPLv3
     from .empty_model import _resolve_safetensors_index
     from .frozen_table_store import UnslothFrozenTableEmbedding, bind_frozen_tables

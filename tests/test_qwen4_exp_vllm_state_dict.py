@@ -241,7 +241,7 @@ def test_qwen4_exp_unshareable_layouts_refused(monkeypatch, case):
 
 
 def _fp8_table_checkpoint(folder, root, scale = 2.0 ** -6, shards = 3):
-    """The FP8 repos' layout: the rows in shards and one scale; vLLM holds the same rows, padded, and the scale."""
+    """The FP8 repos' layout: sharded rows and one scale; vLLM holds the same rows, padded."""
     from safetensors.torch import save_file
     embedding = root.model.layers[1].ple.ple_embedding.ngram_embedding
     rows = embedding.weight.data
@@ -258,7 +258,6 @@ def _fp8_table_checkpoint(folder, root, scale = 2.0 ** -6, shards = 3):
 
 def _fp8_table_rebuild(monkeypatch, tmp_path):
     from unsloth_zoo import vllm_utils
-    if not hasattr(torch, "float8_e4m3fn"): pytest.skip("no float8")
     hf, config = _tiny(monkeypatch)
     monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
     llm, root = _vllm_qwen4_exp_from_hf(hf)
@@ -276,13 +275,12 @@ def test_qwen4_exp_fp8_table_trains_from_vllms_rows(monkeypatch, tmp_path):
     with torch.no_grad():
         hf.model.layers[1].ple.ple_embedding.ngram_embedding.weight.copy_(rows)
         torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-5, atol = 1e-5)
-    # A save writes the checkpoint's own FP8 rows and scale, or the decoded rows; never unscaled ones.
+    # Either decoded rows or FP8 rows with their scale, never unscaled ones.
     saved = {k: v for k, v in rebuilt.state_dict().items() if ".ngram_embedding." in k}
     if name + "weight" in saved:
         torch.testing.assert_close(saved[name + "weight"].float(), rows)
     elif saved:
         assert set(saved) == set(tensors) and all(torch.equal(saved[k].float(), tensors[k].float()) for k in saved)
-    # vLLM's memory is what a lookup reads: no second copy of the table.
     table = rebuilt.model.layers[1].ple.ple_embedding.ngram_embedding
     probe = torch.arange(rows.shape[0])
     torch.testing.assert_close(table(probe).float(), rows)
