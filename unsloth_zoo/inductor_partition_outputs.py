@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Inductor cuts a graph into pieces around ops that must stay outside a CUDA graph. In a pass without gradients
-memory_planning (patch_torch_compile turns it on) ends the lifetime of a piece's results at their last use inside that piece,
-so results handed to the next piece shared one address: 4-bit DoRA with block CUDA graphs trained with a NaN loss.
-Here they count as outputs, as the whole graph's results do. Graphs of one piece compile to the same code."""
+"""Inductor may reuse the memory of a cut graph piece's results too early, so here they count as outputs."""
 
 import functools
 import os
@@ -57,7 +41,7 @@ def _tag_inductor_cache():
 
 
 def _guard_subprocess_compiles():
-    # TORCHINDUCTOR_FX_COMPILE_MODE=subprocess compiles in a worker without this patch, but with the parent's config.
+    # TORCHINDUCTOR_FX_COMPILE_MODE=subprocess workers lack this patch but take the parent's config.
     if "subprocess" not in os.environ.get("TORCHINDUCTOR_FX_COMPILE_MODE", "").lower():
         return
     import torch._inductor.config as inductor_config
@@ -66,7 +50,7 @@ def _guard_subprocess_compiles():
 
 
 def patch_inductor_partition_outputs():
-    """True when a piece's results keep their memory (patched now or before), False where torch does not cut graphs."""
+    """False where torch does not cut graphs."""
     try:
         from torch._inductor.codegen import wrapper
         from torch._inductor.codegen.memory_planning import MemoryPlanner
