@@ -106,7 +106,7 @@ def _signed(v, s):
 def _decode(
     b, j, jh, m, tab,
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
-    PAIR_Q4_K: tl.constexpr = False,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
 ):
     """jh = j // 8 * 8: fields it indexes load once per 8 values."""
     if TYPE == _Q8_0:
@@ -293,7 +293,7 @@ def _decode(
 
 
 @triton.jit
-def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr):
+def _iq_eight(b, ib, k, m, tab, aux, db, PART: tl.constexpr, TYPE: tl.constexpr):  # which 8 of 32 values; ggml type id
     if TYPE == _IQ2_XS:
         code = _u16(b + 2 + 2 * (4 * ib + PART), m)
         grid = _lut(tab + _IQ2XS_T, (code & 511) * 8 + k, m)
@@ -327,7 +327,7 @@ def _iq3_quad(tab, idx, signs, m):
 
 
 @triton.jit
-def _iq3_eight(b, ib, m, tab, aux, db, PART: tl.constexpr):
+def _iq3_eight(b, ib, m, tab, aux, db, PART: tl.constexpr):  # which 8 of 32 values
     code = ((aux >> (7 * PART)) & 0x7F).to(tl.int32)
     # Bit n of 0x6996 is the parity of nibble n. The eighth sign makes the parity even.
     parity = (0x6996 >> ((code ^ (code >> 4)) & 15)) & 1
@@ -341,10 +341,10 @@ def _iq3_eight(b, ib, m, tab, aux, db, PART: tl.constexpr):
 @triton.jit
 def _iq_groups(
     b, m, tab,
-    TYPE: tl.constexpr,
-    QUADS: tl.constexpr,
-    G: tl.constexpr,
-    W: tl.constexpr,
+    TYPE: tl.constexpr,  # ggml type id
+    QUADS: tl.constexpr,  # IQ3_XXS: 4 values per table read
+    G: tl.constexpr,  # groups per block
+    W: tl.constexpr,  # values per group
 ):
     ib = tl.arange(0, 8)[None, None, :, None]
     k = tl.arange(0, 8)[None, None, None, :]
@@ -384,13 +384,13 @@ def _iq_groups(
 
 
 @triton.jit
-def _iq1_s_eight(b, ib, k, m, tab, qh, dl, delta, PART: tl.constexpr):
+def _iq1_s_eight(b, ib, k, m, tab, qh, dl, delta, PART: tl.constexpr):  # which 8 of 32 values
     idx = _u8(b + 2 + 4 * ib + PART, m) | (((qh >> (3 * PART)) & 7) << 8)
     return dl * (_lut(tab + _IQ1S_T, idx * 8 + k, m).to(tl.float32) + delta)
 
 
 @triton.jit
-def _iq1_m_eight(b, ib, k, m, tab, sc, d, PART: tl.constexpr):
+def _iq1_m_eight(b, ib, k, m, tab, sc, d, PART: tl.constexpr):  # which 8 of 32 values
     dl = d * (2 * ((sc >> (3 * (PART // 2))) & 7) + 1).to(tl.float32)
     hb = _u8(b + 32 + 2 * ib + PART // 2, m) >> (4 * (PART % 2))
     idx = _u8(b + 4 * ib + PART, m) | ((hb & 7) << 8)
@@ -399,7 +399,7 @@ def _iq1_m_eight(b, ib, k, m, tab, sc, d, PART: tl.constexpr):
 
 
 @triton.jit
-def _iq1_groups(b, m, tab, TYPE: tl.constexpr):
+def _iq1_groups(b, m, tab, TYPE: tl.constexpr):  # IQ1_S or IQ1_M
     ib = tl.arange(0, 8)[None, None, :, None]
     k = tl.arange(0, 8)[None, None, None, :]
     if TYPE == _IQ1_S:
@@ -426,7 +426,7 @@ def _iq1_groups(b, m, tab, TYPE: tl.constexpr):
 
 
 @triton.jit
-def _iq3_s_eight(b, m, tab, ib, high, db, PART: tl.constexpr):
+def _iq3_s_eight(b, m, tab, ib, high, db, PART: tl.constexpr):  # which 8 of 32 values
     lane = tl.arange(0, 4)[None, None, None, :]
     j: tl.constexpr = 2 * PART
     i0 = _u8(b + 2 + 8 * ib + j, m) | (((high >> j) & 1) << 8)
@@ -462,8 +462,8 @@ def _tile3(
     BS: tl.constexpr,  # bytes per ggml block
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
-    PAIR_Q4_K: tl.constexpr = False,
-    IQ_GROUPS: tl.constexpr = 0,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
+    IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
 ):
     """float32 tile (rows, NB, G, QK // G) from block blk0."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1  # groups per block
@@ -667,8 +667,8 @@ def mm_kernel(
     BLOCK_N: tl.constexpr,  # output columns per program
     BLOCK_K: tl.constexpr,  # reduction elements per loop step
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
-    PAIR_Q4_K: tl.constexpr = False,
-    IQ_GROUPS: tl.constexpr = 0,
+    PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
+    IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
 ):
     """W[e] is (R, C): x @ W[e]^T (K = C) if TRANS_B, else x @ W[e] (K = R)."""
     pid_m = tl.program_id(0)
