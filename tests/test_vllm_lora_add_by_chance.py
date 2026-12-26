@@ -222,7 +222,7 @@ def test_a_small_update_arrives_on_average(size):
     term = (torch.randn(512, 384, generator = g) * size).to(BF16)
     new = _reference(out, term)
     moved, want = (new.float() - out.float()).double(), term.double()
-    noise =((new.float() - out.float() - term.float()).double() * want).square().sum().sqrt()
+    noise = ((new.float() - out.float() - term.float()).double() * want).square().sum().sqrt()
     assert ((moved * want).sum() - want.square().sum()).abs() < 5 * noise
     exact = out.float() + term.float()
     assert ((new.float() - exact).abs() <= torch.maximum(out.float().abs(), exact.abs()) * 2.0 ** -7).all()
@@ -309,7 +309,7 @@ def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapter
     slots, total = 4, sum(widths)
     B = [(rand(slots, n, rank) * 1e-3).to(BF16) for n in widths]
     x = rand(len(widths), rows, rank) * 0.1
-    mapping =torch.arange(rows, device = "cuda") % adapters
+    mapping = torch.arange(rows, device = "cuda") % adapters
     mapping[3::7] = -1
     ids = torch.unique(mapping)
     pad = lambda t, fill: torch.cat([t, t.new_full((slots + 1 - len(t),), fill)])

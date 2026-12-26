@@ -10317,6 +10317,7 @@ pass
 
 
 def _vllm_lora_keeps_updates(model):
+    """The same where vLLM adds the LoRA itself: every layer has to end in the kernel of vllm_lora_add."""
     if not vllm_lora_add.wanted(): return False
     if not vllm_lora_add.installed():
         vllm_lora_add.say_not_installed()
