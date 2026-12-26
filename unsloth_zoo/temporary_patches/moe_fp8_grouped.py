@@ -434,6 +434,8 @@ def _register_fold_op():
     """The folded kernel as one opaque op: a compiled layer launches it as eager code does, fallback included."""
     if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
         return None
+    if os.environ.get("UNSLOTH_MOE_FP8_COMPILE", "1").strip().lower() in ("0", "false", "off", "no"):
+        return None
     try:
         return torch.ops.unsloth_zoo.fp8_block_lora_fold_v1.default
     except (AttributeError, RuntimeError):
