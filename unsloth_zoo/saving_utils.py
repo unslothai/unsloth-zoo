@@ -7014,6 +7014,7 @@ def merge_and_overwrite_lora(
     _merge_base_model = find_lora_base_model(model)
     _merge_model_class_name = _merge_base_model.__class__.__name__
     _MERGE_MODEL_CLASSES[_merge_model_class_name] = type(_merge_base_model)
+    _MERGE_SUBMODEL_PREFIXES[_merge_model_class_name] = _submodel_dropped_prefixes(_merge_base_model)
     _merge_tie_word_embeddings = bool(
         getattr(_merge_base_model.config, "tie_word_embeddings", False)
     )
@@ -7926,6 +7927,51 @@ pass
 
 # Class being merged, by name: a same-named remote class from another model must not lend its renames.
 _MERGE_MODEL_CLASSES = {}
+# Same key: `{module path : [checkpoint prefix]}` that the class's nested sub-models drop on load.
+_MERGE_SUBMODEL_PREFIXES = {}
+
+
+def _submodel_dropped_prefixes(model):
+    """`{module path : [prefix]}` for each nested sub-model whose registered conversion drops a checkpoint
+    prefix on load. Gemma 3 and LLaVA Hub checkpoints keep the tower at `vision_tower.vision_model.`;
+    Transformers 5 loads it as `model.vision_tower.` through a rename on `SiglipVisionModel` /
+    `CLIPVisionModel`, which the composite class's own mapping does not list."""
+    try:
+        from transformers import PreTrainedModel
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    except ImportError:     # Transformers 4 keeps `vision_model` in the module path.
+        return {}
+    prefixes = {}
+    for name, module in model.named_modules():
+        if not name or not isinstance(module, PreTrainedModel): continue
+        transforms = get_checkpoint_conversion_mapping(type(module).__name__) or \
+            get_checkpoint_conversion_mapping(getattr(module.config, "model_type", None))
+        for transform in transforms or ():
+            prefix = getattr(transform, "prefix_to_remove", None)
+            if isinstance(prefix, str) and prefix and not getattr(transform, "model_prefix", ""):
+                prefixes.setdefault(name, []).append(prefix)
+    return prefixes
+pass
+
+
+def _with_submodel_renames(mapping, dropped_prefixes):
+    r"""Add `^<module path>.<prefix>` -> `<module path>` for each sub-model dropping `<prefix>`
+    (LFM2-VL: `^model\.vision_tower\.vision_model`), and `^<source>.<rest>.<prefix>` -> `<module path>` under
+    each literal top-level rename that covers it (`^vision_tower\.vision_model` -> `model.vision_tower`). They
+    reverse onto the same target after the top-level rename, so a backed flat key still wins."""
+    top_level = list(mapping.items())
+    for path, prefixes in (dropped_prefixes or {}).items():
+        for prefix in prefixes:
+            mapping.setdefault("^" + re.escape(f"{path}.{prefix}"), path)
+        for pattern, target in top_level:
+            literal = _pattern_literal_prefix(pattern)
+            if not literal or pattern != "^" + re.escape(literal): continue
+            live = target.rstrip(".")
+            if path != live and not path.startswith(live + "."): continue
+            for prefix in prefixes:
+                mapping.setdefault("^" + re.escape(f"{literal.rstrip('.')}{path[len(live):]}.{prefix}"), path)
+    return mapping
+pass
 
 
 def _model_classes_named(model_class_name):
@@ -7990,16 +8036,18 @@ _LOADER_CHECKPOINT_CONVERSION_MAPPINGS = {
 
 def _get_checkpoint_conversion_mapping(model_class_name):
     """Without the Transformers 5 registry fallback, pre-5 flat composite checkpoints fail to merge silently (#5290)."""
+    mapping = None
     for model_class in _model_classes_named(model_class_name):
         # DeepSeek-V4.1 loads a foreign layout; its renames are stated here for the merge.
         mapping = getattr(model_class, '_unsloth_checkpoint_conversion_mapping', None) or \
             getattr(model_class, '_checkpoint_conversion_mapping', {})
-        if mapping:
-            return dict(mapping)
-    mapping = _registry_checkpoint_conversion_mapping(model_class_name)
-    if mapping:
-        return mapping
-    return dict(_LOADER_CHECKPOINT_CONVERSION_MAPPINGS.get(model_class_name, {}))
+        if mapping: break
+    mapping = dict(
+        mapping
+        or _registry_checkpoint_conversion_mapping(model_class_name)
+        or _LOADER_CHECKPOINT_CONVERSION_MAPPINGS.get(model_class_name, {})
+    )
+    return _with_submodel_renames(mapping, _MERGE_SUBMODEL_PREFIXES.get(model_class_name))
 pass
 
 
@@ -8578,6 +8626,21 @@ def _prefix_deletion_candidates(key):
 pass
 
 
+def _prefix_insertion_candidates(disk_module_shapes):
+    """`{key : [(candidate, lora_prefix, disk_prefix)]}`, each candidate an export module that is `key` plus one
+    prefix component: a nested sub-model rename (`vision_tower.` stored as `vision_tower.vision_model.`). Never the
+    first component, which anchors the namespace, nor the last two, which identify the layer."""
+    candidates = defaultdict(list)
+    for module in disk_module_shapes:
+        parts = module.split(".")
+        for i in range(1, len(parts) - 2):
+            candidates[".".join(parts[: i] + parts[i + 1 :])].append(
+                (module, ".".join(parts[: i]) + ".", ".".join(parts[: i + 1]) + "."),
+            )
+    return candidates
+pass
+
+
 def _disk_module_shapes(save_directory, safetensors_list, sources = None):
     """Returns raw keys too (module paths drop biases and mxfp4 pairs); must read every shard."""
     keys, shapes = set(), {}
@@ -8622,13 +8685,14 @@ pass
 
 def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                              tie_word_embeddings = False, count_packed_mxfp4 = True):
-    """LoRA targets whose weight is on disk under another prefix; the count check misses them (#5290)."""
+    """LoRA targets whose weight is on disk under another prefix (one deleted or inserted component); the count check misses them (#5290)."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, disk_keys, model_class_name = model_class_name,
     )
     backed = _backed_lora_keys(converted, disk_keys, tie_word_embeddings,
                                count_packed_mxfp4 = count_packed_mxfp4)
     groups = defaultdict(dict)
+    insertions = None
     for key, lora_stats in converted.items():
         if not isinstance(key, str) or key in backed: continue
         # A `modules_to_save` weight with no adapter is the seeding pass's job.
@@ -8636,14 +8700,16 @@ def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_
         if getattr(lora_stats, "lora_B", None) is None: continue
         shape = _lora_target_logical_shape(lora_stats)
         if shape is None: continue
-        for candidate, lora_prefix, disk_prefix in _prefix_deletion_candidates(key):
+        if insertions is None:
+            insertions = _prefix_insertion_candidates(disk_module_shapes)
+        for candidate, lora_prefix, disk_prefix in (*_prefix_deletion_candidates(key), *insertions.get(key, ())):
             disk_shape = disk_module_shapes.get(candidate)
             if disk_shape is None or tuple(disk_shape) != shape: continue
             # Already a resolved module's target: a dimension coincidence, not a missed bridge.
             if candidate in backed: continue
             if _lora_adds_nothing(lora_stats): break
             groups[(lora_prefix, disk_prefix)][key] = candidate
-            break       # one vote per module, at its smallest deletion
+            break       # one vote per module: its smallest deletion, else an insertion
     # A rewrite aliasing two modules onto one tensor is a coincidence, not a missed bridge.
     return {
         prefixes : claimed for prefixes, claimed in groups.items()
