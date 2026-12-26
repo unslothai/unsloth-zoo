@@ -66,7 +66,7 @@ def test_subset_dequant_matches_full_stack(nested, monkeypatch):
 
 @pytest.mark.parametrize("width", [128, 36])
 def test_native_loop_fused_4bit_experts(width):
-    # GPT-OSS stores [expert, input, output]. Width 36 shares quantization blocks across experts.
+    # Width 36 shares quantization blocks across experts.
     torch.manual_seed(0)
     for out in (2 * width, width):
         param = _quantized((E, width, out), nested = True)

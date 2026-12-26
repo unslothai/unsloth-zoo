@@ -6525,7 +6525,7 @@ def _apply_own_gate(module, gate_up):
 
 
 def _loop_expert_weight(param, expert_idx, dtype):
-    # All experts of a 4-bit stack lie in one packed column, so an index would select a single element.
+    # A 4-bit stack is one packed column: indexing by expert would select a single element.
     if HAS_BNB and isinstance(param, Params4bit) and getattr(param, "quant_state", None) is not None:
         if _bnb4bit_expert_split(param) is not None:
             return _dequantize_bnb4bit_experts(param, slice(expert_idx, expert_idx + 1), dtype)[0]
