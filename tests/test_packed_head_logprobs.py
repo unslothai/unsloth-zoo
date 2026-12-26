@@ -161,3 +161,59 @@ def test_no_rows():
                                            entropy_requires_grad = False)
     logps.sum().backward()
     assert logps.shape == entropy.shape == (0, 4) and x.grad.shape == (0, 4, H)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("chunk", [77, 0])
+def test_targets_outside_the_vocabulary_score_zero_as_with_the_decoded_matrix(monkeypatch, device, chunk):
+    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", chunk)
+    head, hidden, targets = _inputs(device)
+    targets[0, :4] = torch.tensor([-1, -100, V, V + 7])
+    weight = packed_head.PackedHeadWeight(head)
+    results = []
+    for w in (weight, head.table):
+        x = hidden.clone().requires_grad_()
+        logps, entropy = fused_linear_logprobs(x, w, targets, return_entropy = True, entropy_requires_grad = False)
+        logps.sum().backward()
+        assert not logps[0, :4].any() and not entropy[0, :4].any() and not x.grad[0, :4].any()
+        assert logps[0, 4:].all() and x.grad[0, 4:].any(-1).all()
+        results.append((logps, entropy, x.grad))
+    assert weight._dense is None
+    for packed, decoded in zip(*results):
+        torch.testing.assert_close(packed, decoded, rtol = 1e-4, atol = 1e-5)
+
+
+@pytest.mark.parametrize("mini_batch", [1, 3])
+def test_the_grpo_loss_scores_a_packed_head_without_decoding_it(monkeypatch, mini_batch):
+    import test_grpo_fused_route as route
+
+    class Head(PackedHead):
+        weight = property(lambda self: self.table)
+
+        def __init__(self, table):
+            super().__init__(table)
+            self.weights = []
+
+        def unsloth_scoring_weight(self):
+            self.weights.append(packed_head.PackedHeadWeight(self))
+            return self.weights[-1]
+
+    heads = []
+
+    class Model(route._Model):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.head = Head(self.head.weight.detach().clone())
+            heads.append(self.head)
+
+    old = route._side_inputs()[0]
+    want, want_grads, _ = route._run(True, monkeypatch, old = old, mini_batch = mini_batch, without_entropy = False)
+    monkeypatch.setattr(route, "_Model", Model)
+    before = packed_head.PACKED_HEAD_LOGPROB_STATS["packed"]
+    got, grads, _ = route._run(True, monkeypatch, old = old, mini_batch = mini_batch, without_entropy = False)
+    assert packed_head.PACKED_HEAD_LOGPROB_STATS["packed"] - before == mini_batch
+    assert heads[0].weights and all(weight._dense is None for weight in heads[0].weights)
+    torch.testing.assert_close(got[0], want[0])
+    assert grads.keys() == want_grads.keys() and grads
+    for name in grads:
+        torch.testing.assert_close(grads[name], want_grads[name], rtol = 1e-4, atol = 1e-6)

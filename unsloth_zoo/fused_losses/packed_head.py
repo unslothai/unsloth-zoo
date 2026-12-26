@@ -282,7 +282,7 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
     return _PackedHeadCE.apply(rows, head, targets, divisor, scale, dtype, chunk, multiply, divide, softcap)
 
 
-_LOGPROBS =os.environ.get("UNSLOTH_PACKED_HEAD_LOGPROBS", "1").strip().lower() not in ("0", "false", "off", "no")
+_LOGPROBS = os.environ.get("UNSLOTH_PACKED_HEAD_LOGPROBS", "1").strip().lower() not in ("0", "false", "off", "no")
 PACKED_HEAD_LOGPROB_STATS = {"packed": 0, "dense": 0}
 
 
@@ -379,8 +379,10 @@ def _logprob_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap
             _addmm_fp32(acc, e, weight)
         del e, weight
     gap = m + torch.log(s) - t
-    logps = -torch.nn.functional.softplus(gap)
-    others = torch.sigmoid(gap)
+    # A target outside the vocabulary (an image placeholder in a prompt) scores 0 without gradient, as in the fused op.
+    known = ((targets >= 0) & (targets < V)).float()
+    logps = -torch.nn.functional.softplus(gap) * known
+    others = torch.sigmoid(gap) * known
     entropy = None
     if need_entropy:
         # -sum p log p, with every log p taken against the maximum of its row.
@@ -395,7 +397,7 @@ def _logprob_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap
     group = max(1, min(n, budget // ((size + 8) * H)))
     for begin in range(0, n, group):
         end = min(n, begin + group)
-        rows = head.unsloth_gather_rows(targets[begin:end], dtype).float()
+        rows = head.unsloth_gather_rows(targets[begin:end].clamp(0, V - 1), dtype).float()
         acc[begin:end].add_(rows.mul_(factor[begin:end].unsqueeze(1)))
         del rows
     return logps, entropy, acc
