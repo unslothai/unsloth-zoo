@@ -156,8 +156,7 @@ def stacked_layout(header, model, other_keys = ()):
 
 
 def has_single_experts(paths, model):
-    """True if the files at `paths` (packed or not) keep one tensor per expert where `model` has stacks and Transformers
-    would not make them."""
+    """True if the files at `paths` (packed or not) keep one tensor per expert where `model` has stacks that Transformers would not make."""
     for path in paths:
         for key in _header(path)[0]:
             match = _STORED_KEY.match(key)

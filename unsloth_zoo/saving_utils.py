@@ -5218,8 +5218,6 @@ def _names_in(paths):
 
 
 def _refuse_unreadable_names(names, model, where):
-    """Stops a merged save of these tensor names that Transformers would load with random weights. `where` is what it is
-    saved to."""
     random, unread = names_transformers_cannot_read(names, model)
     if random:
         raise RuntimeError(

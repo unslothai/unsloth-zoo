@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A merged push uploads and deletes one shard after the other, so what needs all shards has to come before."""
-
 import json
 import os
 
@@ -19,7 +17,6 @@ SHARDS = [f"model-{i:05}-of-00003.safetensors" for i in (1, 2, 3)]
 
 @pytest.fixture
 def uploaded(monkeypatch, tmp_path):
-    """{name: bytes} of what reached the Hub."""
     from huggingface_hub import HfApi, ModelCard
     H.set_offline_cpu_env()
     files = {}
@@ -46,7 +43,6 @@ def uploaded(monkeypatch, tmp_path):
 
 
 def _push(model, folder, low_disk = True):
-    """Push `model` with a LoRA, merged into a 16-bit base with one tensor per expert in three shards."""
     from peft import LoraConfig, get_peft_model
     model.save_pretrained(folder / "dense")
     tensors = {}
@@ -107,7 +103,6 @@ def test_names_are_checked_before_the_first_upload(tmp_path, monkeypatch, upload
 
 @needs_v5
 def test_a_packed_base_is_checked_with_the_uploaded_names(tmp_path, monkeypatch, uploaded):
-    """Its own names differ from those of the 16-bit files."""
     monkeypatch.setattr(saving_utils, "has_single_experts", lambda *args: False)
     model, answers = _build("qwen3_moe"), iter([([], []), (["a.weight"], ["b.weight"])])
     monkeypatch.setattr(saving_utils, "names_transformers_cannot_read", lambda names, model: next(answers))
@@ -117,7 +112,6 @@ def test_a_packed_base_is_checked_with_the_uploaded_names(tmp_path, monkeypatch,
 
 
 def _packed_base(monkeypatch, folder, family, kind, shards):
-    """Writes a packed base with one tensor per expert and returns its model with a LoRA."""
     from peft import LoraConfig, get_peft_model
     import test_merged_save_stacks_experts as T
     if kind == "int4":
