@@ -68,7 +68,7 @@ def patch_mixtral_moe():
     _mixtral_lora_extractor = _make_mixtral_moe_lora_extractor()
     MixtralExperts._unsloth_lora_extractor_fn = staticmethod(_mixtral_lora_extractor)
 
-    # No closure: patch_function serializes the source, so a closure variable would be a NameError.
+    # No closure: patch_function serializes the source, so a closure variable would be a NameError. Mirrors lfm2_moe.py.
     patch_function(MixtralExperts, "forward", get_forward_moe_backend())
     MixtralExperts._unsloth_already_patched = True
 

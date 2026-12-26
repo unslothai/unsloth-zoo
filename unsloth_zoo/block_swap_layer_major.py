@@ -285,7 +285,7 @@ _MIRROR = [None]   # (collector variable, its mirror state when the window start
 
 
 def _collector_var():
-    """transformers 5.x's output collector, when Unsloth mirrors it for compiled code."""
+    """transformers 5.x's output collector, when Unsloth mirrors it for compiled code (temporary_patches/misc.py)."""
     var = getattr(sys.modules.get("transformers.utils.output_capturing"), "_active_collector", None)
     return var if var is not None and getattr(type(var), "_unsloth_eager_mirror", False) else None
 
