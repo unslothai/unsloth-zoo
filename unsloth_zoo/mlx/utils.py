@@ -5411,9 +5411,7 @@ def _vlm_token_messages(processor, messages):
 def _mark_vlm_image_parts(messages, image_token):
     """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render.
 
-    With its pictures marked, a row looks like a chat of only text. For a template that reads strings, Unsloth would join
-    those blocks with line breaks (unsloth#26857) and put them around the image token. It leaves blocks with another
-    field alone."""
+    Without the extra field, Unsloth would join the blocks of such a row with line breaks (unsloth#26857)."""
     if not image_token:
         return messages
     marked = []
