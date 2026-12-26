@@ -259,3 +259,31 @@ def test_flash_reads_a_strided_head(monkeypatch):
     a, b = grad(w), grad(ws)
     assert fl.CALLS["flash"] == n + 2
     assert float((b.double() - a.double()).norm() / a.double().norm()) < 1e-2
+
+
+@pytest.mark.parametrize("T", [1.0, 0.7])
+@pytest.mark.parametrize("want_entropy", [False, True])
+def test_one_read_per_vocabulary_tile_gives_the_same_bits(monkeypatch, T, want_entropy):
+    # The new kernel is off by default on cards where it is not faster; its result must not depend on that.
+    monkeypatch.setattr(fl, "_flash_tile_card", lambda device: True)
+    for dtype in _dtypes():
+        for V, N, late in ((40001, 1536, False), (65536, 700, True)):
+            h, w, _, t, mask = _inputs(dtype, N, 64, V, seed = 3, late_max = late)
+            g = torch.randn(N, device = "cuda")
+
+            def run(on):
+                monkeypatch.setattr(fl, "_FLASH_TILE", on)
+                hh = h.detach().clone().requires_grad_(True)
+                before = fl.CALLS["flash_tile"]
+                out = fused_linear_logprobs(
+                    hh, w, t, mask = mask, temperature = T, return_entropy = want_entropy, entropy_requires_grad = False,
+                )
+                parts = out if want_entropy else (out,)
+                (grad,) = torch.autograd.grad(parts[0], (hh,), g)
+                return [p.detach() for p in parts] + [grad], fl.CALLS["flash_tile"] - before
+
+            old, n_old = run(False)
+            new, n_new = run(True)
+            assert n_old == 0 and n_new >= V // 16384, (n_old, n_new)
+            for a, b in zip(old, new):
+                assert torch.equal(a, b), (dtype, V, float((a - b).abs().max()))
