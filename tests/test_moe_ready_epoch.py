@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""MoE readiness verdicts and NF4 pointer tables survive expert-state changes (transformers < 5
-ModuleList, gpt-oss NF4); verdicts match full checks; bitwise equal to UNSLOTH_MOE_FAST_READY=0."""
 import contextlib
 import os
 import sys
@@ -31,12 +16,12 @@ from unsloth_zoo.temporary_patches import moe_ready_epoch as RE  # noqa: E402
 from peft import LoraConfig  # noqa: E402
 from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as GQ  # noqa: E402
 
-# NF4 stack kernel is CUDA-only (no libdevice mul_rn on HIP); tables are not built elsewhere.
+# The NF4 stack kernel is CUDA-only, since HIP has no libdevice mul_rn.
 NF4_TABLES = torch.cuda.is_available() and GQ.stacked_dequant_available(
     torch.device("cuda", torch.cuda.current_device()))
 needs_nf4_tables = pytest.mark.skipif(not NF4_TABLES, reason = "stacked NF4 dequant kernel is CUDA-only")
 
-# Cases build through L.build, so they need what that module needs; importing it does not carry its module-level skip over to this file.
+# Importing L does not carry over its module-level skip.
 pytestmark = L.pytestmark
 
 FAST = "UNSLOTH_MOE_FAST_READY"
@@ -71,7 +56,6 @@ def _delta(before):
     return {k: RE.COUNTS[k] - before[k] for k in before}
 
 
-# ----------------------------------------------------------------------------- ModuleList
 def _ml(base = "nf4", stack = True, **kw):
     os.environ["UNSLOTH_MOE_STACKED_LORA"] = "1" if stack else "0"
     model, blk = L.build("qwen3", base = base, **kw)
@@ -99,7 +83,6 @@ def _forward(blk, x):
 
 
 def _warm(blk, x):
-    """Fast state built and hit: a cheap verdict and cheap NF4 tables on the second forward."""
     with _fast(True):
         _forward(blk, x)
         before = dict(RE.COUNTS)
@@ -110,7 +93,6 @@ def _warm(blk, x):
 
 
 def _agree(blk, x, grouped = None, output = True):
-    """The fast verdict is the full check's; the fast forward equals the FAST_READY=0 forward."""
     with _fast(True):
         truth = _truth(blk, x)
         assert _verdict(blk, x) == truth
@@ -177,7 +159,6 @@ def test_modulelist_bitwise_vs_switch_off(base, stack, ckpt):
 
 @pytest.mark.parametrize("opt", ["adamw", "adamw8bit"])
 def test_modulelist_steady_state_counters(opt):
-    """Steady state: one lean re-read per block per optimizer step; forward, checkpoint replay and backward rebuilds stay cheap, with no full check or table re-key."""
     model, blk = _ml("nf4", True)
     blk.train()
     params = [p for p in model.parameters() if p.requires_grad]
@@ -219,8 +200,7 @@ def test_kill_switch_reads_every_expert(monkeypatch):
     assert calls[0] == L.E and set(calls[1:]) == {2}   # one full read, then only the end experts
 
 
-# One test per invalidation path: after change(model, blk) the fast verdict and forward must equal the full check;
-# grouped is the expected verdict (None: not asserted).
+# None means the grouped verdict is not asserted.
 def _add_and_switch(model, blk):
     model.add_adapter("b", LoraConfig(r = 8, lora_alpha = 16, target_modules = ["gate_proj", "up_proj", "down_proj"]))
     with torch.no_grad():
@@ -237,7 +217,7 @@ def _delete(model, blk):
 
 
 def _requires_grad_mid(model, blk):
-    blk.experts[MID].requires_grad_(True)   # Module.requires_grad_: base weights trainable
+    blk.experts[MID].requires_grad_(True)
 
 
 def _params4bit_setattr(model, blk):
@@ -273,7 +253,7 @@ def _compute_dtype_then_step(model, blk):
 
 
 def _lora_dtype_mid(model, blk):
-    blk.experts[MID].up_proj.lora_B.to(torch.float16)   # lora_A / lora_B dtypes now differ
+    blk.experts[MID].up_proj.lora_B.to(torch.float16)
 
 
 def _dropout_mid_train(model, blk):
@@ -291,7 +271,7 @@ def _env_toggle(model, blk):
 
 
 def _first_expert_direct(model, blk):
-    blk.experts[0].gate_proj.merged_adapters.append("default")   # hook-less: the spot sees it
+    blk.experts[0].gate_proj.merged_adapters.append("default")
 
 
 CHANGES = {
@@ -324,7 +304,7 @@ def test_modulelist_invalidation(name, stack):
     _warm(blk, x)
     change(model, blk)
     _agree(blk, x, grouped, output = name != "lora_dtype_mid")   # the loop itself rejects mixed A / B dtypes
-    if name == "hf_hook":   # hooked experts never get a record: every call is a full check
+    if name == "hf_hook":   # hooked experts never get a record
         with _fast(True):
             _forward(blk, x)
             before = dict(RE.COUNTS)
@@ -336,7 +316,6 @@ def test_modulelist_invalidation(name, stack):
 @pytest.mark.parametrize("change", ["nested_absmax", "quant_state"])
 @pytest.mark.parametrize("stack", [True, False])
 def test_mixed_block_tracks_its_nf4_states(change, stack):
-    """Plain gate / up with NF4 down: an interior down quant state swap and a step re-key the tables."""
     model, blk = _ml("nf4_down", stack)
     x = _x()
     _warm(blk, x)
@@ -354,14 +333,14 @@ def test_disable_merge_unmerge_train_eval_and_grad_toggle():
     model, blk = _ml("nf4", False, lora_dropout = 0.1)
     x = _x()
     _warm(blk, x)
-    with model.disable_adapter():   # every adapter off: grouped on the base
+    with model.disable_adapter():
         _agree(blk, x, True)
     _agree(blk, x, True)
-    blk.experts[MID].up_proj.enable_adapters(False)   # one expert off: the loop
+    blk.experts[MID].up_proj.enable_adapters(False)
     _agree(blk, x, False)
     blk.experts[MID].up_proj.enable_adapters(True)
     _agree(blk, x, True)
-    blk.train()   # dropout 0.1 while training: the loop
+    blk.train()
     _agree(blk, x, False)
     blk.eval()
     _agree(blk, x, True)
@@ -406,7 +385,6 @@ def test_nf4_device_round_trip_rebuilds_the_tables():
 
 @needs_nf4_tables
 def test_move_releases_the_tables():
-    """A move drops the tables (and the storages they hold) instead of pinning the old copy."""
     model, blk = _ml("nf4", True)
     x = _x()
     _warm(blk, x)
@@ -419,7 +397,6 @@ def test_move_releases_the_tables():
 
 @needs_nf4_tables
 def test_child_move_releases_the_owner_tables():
-    """Moving one expert or one projection drops the tables held on the experts container."""
     model, blk = _ml("nf4", True)
     x = _x()
     for move in (lambda: blk.experts[MID].cpu(), lambda: blk.experts[0].up_proj.base_layer.cpu()):
@@ -458,7 +435,7 @@ def test_tracked_modules_still_pickle():
 
 @needs_nf4_tables
 def test_tables_hold_the_storages():
-    """A hook-less swap leaves the old storage alive in the table (stale values, not freed memory)."""
+    """A hook-less swap leaves the old storage alive in the table: stale values, not freed memory."""
     model, blk = _ml("nf4", True)
     x = _x()
     _warm(blk, x)
@@ -468,7 +445,6 @@ def test_tables_hold_the_storages():
 
 
 def test_stacking_invalidates():
-    """Stacking registers the stack on a tracked module: the registration hook bumps."""
     os.environ["UNSLOTH_MOE_STACKED_LORA"] = "1"
     model, blk = L.build("qwen3", base = "nf4")
     assert ML.enable_grouped_moe(model, verbose = False) == 1
@@ -480,7 +456,6 @@ def test_stacking_invalidates():
     _agree(blk, x, True)
 
 
-# ----------------------------------------------------------------------------- gpt-oss
 def _gpt_oss():
     return pytest.importorskip("test_gpt_oss_stacked_lora")
 
@@ -534,7 +509,6 @@ def _go_forward(ex, x, idx, w):
                                     "params4bit_setattr", "disable", "bias_grad_then_step",
                                     "set_adapter", "first_direct", "hf_hook"])
 def test_gpt_oss_invalidation(change):
-    """After each change the fast verdict and forward equal the switch-off ones (bitwise)."""
     S = _gpt_oss()
     if not S.BF16_OK:
         pytest.skip("bf16 grouped_mm unavailable")
@@ -571,7 +545,7 @@ def test_gpt_oss_invalidation(change):
         mid.enable_adapters(False)
         expect = False
     elif change == "bias_grad_then_step":
-        base.bias.requires_grad_(True)   # tensor-level: no hook, the step's lean re-read sees it
+        base.bias.requires_grad_(True)   # no hook fires; the step's lean re-read sees it
         _opt_step()
         expect = False
     elif change == "set_adapter":

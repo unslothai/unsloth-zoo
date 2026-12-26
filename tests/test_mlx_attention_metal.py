@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Quantized-KV attention over a dequantized copy, against the runtime's own path, on real Metal."""
 
@@ -27,22 +14,7 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
 
-# "Is mlx importable" is not "is this real mlx", and this file needs the second.
-# simulate_mlx_on_torch() installs process-wide and one sibling module calls it
-# while being IMPORTED (test_mlx_arrays_cache_advance.py, which sorts just before
-# this one), so collection alone is enough to make the importorskip above succeed
-# against the shim. These tests then run against a simulation that refuses the
-# operation they are built on:
-#
-#     NotImplementedError: mlx-shim: mx.quantize is not implemented in the
-#     simulation. Use real MLX on a Mac to produce quantized weights.
-#
-# 40 failures, every one of them on a box that simply has no MLX. That is the
-# trap test_mlx_real_detection_is_order_independent.py documents; it guards the
-# find_spec spellings of it, and importorskip is a third spelling that lies the
-# same way. Alone this file skips and passes, which is why it stayed hidden here
-# while failing unsloth's Core job, the one place that runs this suite as a
-# whole directory rather than a curated list.
+# The mlx_simulation shim makes importorskip succeed, so also skip when mlx is simulated.
 from mlx_simulation import mlx_is_simulated  # noqa: E402
 
 if mlx_is_simulated():
@@ -348,13 +320,7 @@ def _assert_fuses_as_mlx_does(D, Dv, HQ, HKV, L, S, mask, dtype=mx.bfloat16):
 @pytest.mark.parametrize("runtime", ["mlx_lm", "mlx_vlm"])
 def test_matches_the_runtime_path_on_both_sides_of_the_threshold(runtime, mask, bits, group_size,
                                                                  last):
-    """mlx-vlm runs batched, as its array masks are; those masks also drop every seventh key.
-
-    Both array masks carry a leading 1: `mlx_vlm<0.6.5` -- which is what `mlx-vlm<=0.7.12` against
-    unsloth's `transformers<=5.5.0` resolves to -- broadcasts a `[B, 1, L, S]` mask against its own
-    5-D grouped scores only when B is 1. A per-row batched mask above the tie is covered by
-    `test_a_batched_mask_the_pinned_runtime_cannot_broadcast` below.
-    """
+    """mlx_vlm<0.6.5 broadcasts a [B, 1, L, S] mask against 5-D grouped scores only when B is 1."""
     unfused = _runtime(runtime)
     B, HQ, HKV, S, D = (2 if runtime == "mlx_vlm" else 1), 32, 8, 640, 128
     cache = _cache(B, HKV, S, D, bits, group_size)
@@ -382,8 +348,7 @@ def test_matches_the_runtime_path_on_both_sides_of_the_threshold(runtime, mask, 
 @pytest.mark.parametrize("lead,fused", [((), True), ((1,), True), ((2,), False), ((2, 1), True), ((1, 32), True),
                                         ((2, 8), False), ((1, 1, 1), False)])
 def test_fused_kernel_refuses_masks_it_would_broadcast_over_other_axes(lead, fused):
-    """mlx reads a mask from the right against [B, HQ, L, S]; a runtime aligning it to its own scores reads a 3-D
-    mask's leading axis as the batch."""
+    """mlx reads a mask from the right; a runtime may read a 3-D mask's leading axis as batch."""
     B, HQ, L, S = 2, 32, 16, 512
     mask = mx.ones((*lead, L, S), mx.bool_)
     assert fused_kernel_exists(_queries(B, HQ, L, 128), *_cache(B, 8, S, 128, 8, group_size=32), 32, mask) is fused
@@ -409,9 +374,7 @@ def test_a_batched_mask_on_a_fusible_wide_head_call_stays_on_the_runtime(monkeyp
 
 @pytest.mark.parametrize("runtime", ["mlx_lm", "mlx_vlm"])
 def test_a_batched_mask_the_pinned_runtime_cannot_broadcast(runtime):
-    """A per-row `[B, 1, L, S]` mask over grouped heads, which above the tie no longer reaches the
-    runtime. `mlx_lm` 0.31.3 and `mlx_vlm` 0.6.4 raise on it (mlx_lm 0.32 broadcasts it); the fused kernel takes it as
-    given, so gate on a float32 reference rather than on their answer."""
+    """mlx_lm 0.31.3 and mlx_vlm 0.6.4 raise on this mask, so gate on a float32 reference."""
     unfused = _runtime(runtime)
     B, HQ, HKV, S, L, D, bits = 2, 32, 8, 640, 256, 128, 4
     cache = _cache(B, HKV, S, D, bits)
@@ -492,8 +455,7 @@ def test_a_fused_call_returns_the_dtype_its_runtime_returns(monkeypatch, runtime
 
 @pytest.mark.parametrize("mask_dtype", [mx.bfloat16, mx.float16, mx.float32])
 def test_an_additive_mask_the_fused_kernel_would_reject_stays_on_the_runtime(mask_dtype):
-    """`scores += mask` widens the runtime's result, where the fused kernel refuses any mask that
-    does not promote to its output. Whichever it is, the caller must get the runtime's answer."""
+    """The fused kernel refuses masks that do not promote to its output dtype."""
     unfused = _runtime("mlx_lm")
     B, HQ, HKV, S, L, D, bits = 1, 32, 8, 256, 128, 128, 4
     cache = _cache(B, HKV, S, D, bits)
@@ -1060,8 +1022,7 @@ def test_installing_the_fused_route_twice_wraps_once(fused_attention):
 
 
 def test_every_model_load_path_installs_the_patch():
-    """Checked as a shape: every model-returning `return` in `from_pretrained` goes through
-    `_finish_load`, since reaching each branch needs repositories this suite lacks."""
+    """Checked by AST since reaching each loader branch needs repositories this suite lacks."""
     import ast
     import inspect
 
@@ -1686,6 +1647,73 @@ def test_qsa_split_attention_covers_query_groups_up_to_8(change):
     }.get(change, (1, 16, 2, 256, 4, mx.bfloat16))
     queries, keys = mx.zeros((B, H, 4, D), dtype), mx.zeros((B, KV, 4096, D), dtype)
     assert split_attention_supported(queries, keys, keys, block) == (change in (None, "group", "width"))
+
+
+@pytest.mark.parametrize("dim, kv, gqa", [(64, 2, 1), (128, 2, 4), (256, 2, 8)])
+def test_qsa_split_attention_nax_multi_split_tail_and_fallback(monkeypatch, dim, kv, gqa):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import attention, inference, nax
+
+    monkeypatch.delenv("UNSLOTH_MLX_NAX", raising = False)
+    H, L, klen, topk = kv * gqa, 6, 307, 64  # topk % 32 == 0 with 3-token tail block across 2 splits
+    q = mx.random.normal((1, H, L, dim), key = mx.random.key(dim + 1)).astype(mx.bfloat16)
+    k = mx.random.normal((1, kv, klen, dim), key = mx.random.key(dim + 2)).astype(mx.bfloat16)
+    v = mx.random.normal((1, kv, klen, dim), key = mx.random.key(dim + 3)).astype(mx.bfloat16)
+    ends = mx.array([[304, 305, 306, 307, 305, 307]], mx.int32)
+    picks = mx.stack([mx.arange(topk, dtype = mx.int32) + (i % 5) for i in range(L)])[None]
+    want = _fp32_prefill(q, k, v, picks, ends, dim ** -0.5)
+    calls, real_nax = [], attention._nax_split_kernel()
+    assert real_nax is not None
+    has_nax = nax.nax_available()
+    with monkeypatch.context() as patch:
+        def _wrapped_nax(*args, **kwargs):
+            calls.append(dict(kwargs.get("template", ())))
+            return real_nax(*args, **kwargs)
+        patch.setattr(attention, "_nax_split_kernel", lambda: _wrapped_nax)
+        q_unaligned = mx.pad(q.reshape(-1), [(1, 0)])[1:].reshape(q.shape)
+        got = split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5)
+        _assert_rounding_close(got, want, (dim, kv, gqa))
+        assert (len(calls) == 1 and calls[0]["SPLITS"] == 2) if has_nax else not calls
+        # Out-of-range tail positions past kL and masked NaN values (including unselected row 0) must not leak.
+        z_q = mx.zeros((1, H, 1, dim), mx.bfloat16)
+        z_k = mx.zeros((1, kv, 5, dim), mx.bfloat16)
+        z_v = mx.concatenate([mx.zeros((1, kv, 4, dim), mx.bfloat16), mx.ones((1, kv, 1, dim), mx.bfloat16)], axis = 2)
+        calls.clear()
+        out_oob = split_attention(z_q, z_k, z_v, mx.zeros((1, 1, 1), mx.int32), mx.array([[7]], mx.int32), dim ** -0.5)
+        assert mx.allclose(out_oob.astype(mx.float32), mx.array(0.2, mx.float32), atol = 0.01).item()
+        out_past = split_attention(z_q, z_k, z_v, mx.ones((1, 1, 1), mx.int32), mx.array([[8]], mx.int32), dim ** -0.5, rows = mx.zeros((1, 1), mx.int32), past = mx.array([9], mx.int32))
+        assert mx.allclose(out_past.astype(mx.float32), mx.array(1.0, mx.float32), atol = 0.01).item()
+        assert bool(calls) == has_nax
+        calls.clear()
+        if has_nax:
+            nan_row0_v = mx.concatenate([mx.full((1, kv, 4, dim), float("nan"), mx.bfloat16), mx.ones((1, kv, 5, dim), mx.bfloat16)], axis = 2)
+            out_nan = split_attention(z_q, mx.zeros((1, kv, 9, dim), mx.bfloat16), nan_row0_v, mx.ones((1, 1, 1), mx.int32), mx.array([[9]], mx.int32), dim ** -0.5)
+            assert mx.allclose(out_nan.astype(mx.float32), mx.array(1.0, mx.float32), atol = 0.01).item()
+            assert len(calls) == 1
+            calls.clear()
+        with monkeypatch.context() as off:
+            off.setenv("UNSLOTH_MLX_NAX", "0")
+            got_off = split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5)
+            _assert_rounding_close(got_off, want, (dim, "nax_off"))
+            assert not calls
+            if has_nax:
+                _assert_rounding_close(split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5, use_nax = True), want, (dim, "pin_on"))
+                assert len(calls) == 1
+                calls.clear()
+            with monkeypatch.context() as no_hw:
+                no_hw.setattr(nax, "_nax_gpu", lambda: False)
+                _assert_rounding_close(split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5, use_nax = True), want, (dim, "no_hw"))
+                assert not calls
+        got_back = split_attention(q_unaligned, k, v, picks, ends, dim ** -0.5)
+        _assert_rounding_close(got_back, want, (dim, "nax_on"))
+        assert bool(calls) == has_nax
+        calls.clear()
+        sel_off = SimpleNamespace(block_size = 4, split = True, split_nax = False, selected_blocks = picks, query_ends = ends, rows = None, past = None)
+        _assert_rounding_close(inference._qsa_tree_attention(q_unaligned, k, v, dim ** -0.5, sel_off), want, (dim, "pin_off"))
+        assert not calls
+        got_f16 = split_attention(q.astype(mx.float16), k.astype(mx.float16), v.astype(mx.float16), picks, ends, dim ** -0.5)
+        _assert_rounding_close(got_f16, _fp32_prefill(q.astype(mx.float16), k.astype(mx.float16), v.astype(mx.float16), picks, ends, dim ** -0.5), (dim, "f16"))
+        assert not calls
 
 @pytest.mark.parametrize("dtype, heads, kv_heads, dim", [(mx.bfloat16, 16, 2, 256), (mx.bfloat16, 8, 1, 128), (mx.bfloat16, 4, 4, 64)])
 def test_tree_attention_rows_are_their_paths_own_and_near_fp32(dtype, heads, kv_heads, dim):
@@ -2525,6 +2553,18 @@ def split_verify_kernel():
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("D,H,HKV", [(64, 16, 4), (128, 32, 2), (256, 16, 2)])
 def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_kernel, dtype, D, H, HKV):
+    if D == 128 and dtype == mx.bfloat16:
+        from unittest.mock import patch
+
+        from unsloth_zoo.mlx import attention
+        with patch.object(attention, "split_verify_attention", wraps=split_verify_kernel) as fused:
+            attention.probe_split_tree_attention()
+            attention.probe_wide_split_tree_attention()
+        assert [call.args[0].shape[2] for call in fused.call_args_list] == [8, 8, 16, 16]
+        for wrong in (mx.bfloat16, mx.float16):
+            off = lambda q, *args, **kwargs: split_verify_kernel(q, *args, **kwargs) + (q.dtype == wrong)
+            with patch.object(attention, "split_verify_attention", off), pytest.raises(AssertionError):
+                attention.probe_wide_split_tree_attention()
     split = split_verify_kernel
     scale = D ** -0.5
     cases = ((2, 65, 64, False, False), (4, 67, 64, True, True), (8, 71, 64, False, False),
@@ -2540,6 +2580,41 @@ def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_ker
         sinks = _split_rn((H,), seed + 3, dtype) if use_sinks else None
         got = split(q, k, v, scale, window_size=W, sinks=sinks)
         _assert_no_worse_than_stock(got, q, k, v, scale, window_size=W, sinks=sinks, rows=(0, T - 1))
+
+
+@pytest.mark.skipif(not nax.nax_available(), reason="needs NAX")
+@pytest.mark.parametrize("B,HKV,T,S", [(1, 2, 16, 2063), (1, 8, 13, 2077), (2, 4, 9, 2049)])
+def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
+    from unsloth_zoo.mlx import attention
+
+    monkeypatch.setitem(attention._SPLIT_TREE_PROBES, ":nax", True)
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
+    q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
+    k, v = k[:, :, :S], v[:, :, :S]
+    mask = mx.random.uniform(shape=(T, S), key=mx.random.key(T)) < 0.5
+    mask[3], mask[5] = False, mx.arange(S) >= S - 5
+    got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
+    with mx.stream(mx.cpu):
+        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask)
+    kept = mx.array([i for i in range(T) if i != 3])
+    assert mx.allclose(got[:, :, kept], want[:, :, kept], atol=0.002, rtol=0.012).item()
+    assert mx.all(got[:, :, 3] == 0).item()
+
+
+@pytest.mark.parametrize("cell, taken", [
+    ({}, True), ({"T": 7}, False), ({"S": 2047}, False), ({"D": 64}, False), ({"dtype": mx.float16}, False),
+    ({"probe": False}, False), ({"on": False}, False),
+])
+def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, cell, taken):
+    from unsloth_zoo.mlx import attention
+
+    c = {"T": 8, "S": 2048, "D": 128, "dtype": mx.bfloat16, "probe": True, "on": True, **cell}
+    monkeypatch.setattr(attention.nax, "nax_available", lambda: c["on"])
+    monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": c["probe"]})
+    monkeypatch.setattr(attention, "_split_tree_nax", lambda *args: "nax")
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
+    q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
+    assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
 
 
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):

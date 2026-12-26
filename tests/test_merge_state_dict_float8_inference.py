@@ -2,9 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""save_pretrained_merged after load_in_fp8: create_lora_statistics runs in inference mode, where state_dict() detaches
-torchao Float8Tensor weights and raises "Cannot set version_counter for inference tensor". The key scans and the state
-dict it builds must work there and keep the same keys and storage."""
+"""In inference mode, state_dict() raises on torchao Float8Tensor weights."""
 
 import pytest
 import torch
@@ -28,7 +26,6 @@ def _model():
 
 
 def test_plain_state_dict_fails_in_inference_mode():
-    # The failure being fixed; if torchao stops raising, the fallback is simply never taken.
     model = _model()
     with torch.inference_mode():
         try:
@@ -62,7 +59,7 @@ def test_plain_modules_keep_the_plain_state_dict():
     assert all(torch.equal(state[k], plain[k]) for k in plain)
 
 
-# The 16-bit merge after load_in_fp8 reads the 16-bit source, never the torchao FP8 copy it trained on.
+# The 16-bit merge after load_in_fp8 reads the 16-bit source, never the torchao FP8 copy.
 import json
 
 

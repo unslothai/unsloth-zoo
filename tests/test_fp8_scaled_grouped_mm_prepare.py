@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""SM90 _scaled_grouped_mm on meta/CPU: rhs (E,K,N) column major; weight_scale_inv multiplies."""
+"""rhs is (E,K,N) column major; weight_scale_inv multiplies."""
 import pytest
 import torch
 import torch.nn as nn
@@ -46,7 +33,6 @@ def test_prepared_rhs_and_scale(kind, proj, proj_type, out_dim):
     rhs, scale = prepared
     in_dim = H if proj_type == "gate_up" else I
     assert tuple(rhs.shape) == (E, in_dim, out_dim)
-    # torch's own meta checks for _scaled_grouped_mm (column-major mat_b, contraction dim, scale shape).
     torch._scaled_grouped_mm(
         torch.empty(8, in_dim, dtype = FP8, device = "meta"),
         torch.empty_strided(rhs.shape, rhs.stride(), dtype = FP8, device = "meta"),

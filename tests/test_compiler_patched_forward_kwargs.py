@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A patched forward runs under the stock class definition, so it may only pass on names that definition has.
-The Qwen4Exp PLE replacement takes the `**kwargs` transformers 5.25 passes; 5.18's stock PLE forward has none, so the
-compiled class forwarded an undefined `kwargs` and every Qwen3.8-Flash-Next training step on 5.18 raised
-NameError: name 'kwargs' is not defined."""
+"""A patched forward runs under the stock class definition, so may pass on only names it has."""
 
 import importlib.util
 import sys
@@ -97,7 +81,6 @@ def test_stock_definition_without_kwargs_forwards_none(tmp_path, monkeypatch):
     call = next(line for line in generated.splitlines() if "return zoo_ple_forward(self, hidden_states=" in line)
     assert "**kwargs" not in call
     x, ids = torch.randn(1, 2, 4), torch.zeros(1, 2, dtype = torch.long)
-    # Before: NameError: name 'kwargs' is not defined.
     out, kwargs = layer(x, ids, None)
     assert kwargs == {} and torch.equal(out, layer.proj(x))
     # `scale` is not in the stock definition either: the replacement's default applies.

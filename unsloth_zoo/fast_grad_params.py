@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Clip and zero only params with a grad, skipping the module walk; bitwise identical to torch's clip_grad_norm_ and
-zero_grad; flagged models, clip only with plain/DDP Accelerators; cache invalidated on registration, Trainer.train(),
-prepare_model, bump(); UNSLOTH_FAST_GRAD_PARAMS=0 disables."""
+"""Results match torch's clip_grad_norm_ and zero_grad bitwise; UNSLOTH_FAST_GRAD_PARAMS=0 disables this."""
 import functools
 import inspect
 import os
@@ -39,7 +24,6 @@ def _enabled():
 
 
 def bump(*args, **kwargs):
-    """Invalidate every cached parameter tuple."""
     _GEN[0] += 1
 
 
@@ -50,7 +34,7 @@ def _registration_hook(module, name, value):
 
 
 def _flat_params(module):
-    """Cached module.parameters() in torch order; valid until bump(); marks the tree's modules."""
+    """Same order as module.parameters(); valid until bump()."""
     d = module.__dict__
     hit = d.get(_CACHE)
     if hit is not None and hit[0] == _GEN[0]:
@@ -75,7 +59,6 @@ def _with_grad(module):
 
 
 def _zero_grad(self, set_to_none: bool = True) -> None:
-    # torch's Module.zero_grad over the cached selection
     if not _enabled():
         return type(self).zero_grad(self, set_to_none)
     if getattr(self, "_is_replica", False):
@@ -103,7 +86,7 @@ _zero_grad.__name__ = _zero_grad.__qualname__ = "zero_grad"
 
 
 def _flag(module):
-    """Marks the exact module Trainer calls for the fast path; declines a class that overrides zero_grad or the parameter walk."""
+    """Declines a class that overrides zero_grad or the parameter walk."""
     cls, M = type(module), torch.nn.Module
     d = module.__dict__
     for name in ("zero_grad", "parameters", "named_parameters", "_named_members", "named_modules", "modules"):
@@ -154,7 +137,7 @@ def _accelerator_ok(acc):
 
 
 def _module_of(parameters):
-    """The module of an unstarted `module.parameters()` (recurse=True) generator, else None."""
+    """Returns None unless the generator is unstarted and has recurse=True."""
     if not inspect.isgenerator(parameters) or parameters.gi_code is not _PARAMETERS_CODE:
         return None
     if inspect.getgeneratorstate(parameters) != inspect.GEN_CREATED:
@@ -214,7 +197,7 @@ def _wrap_trainer():
 
     @functools.wraps(train)
     def wrapped(self, *args, **kwargs):
-        bump()   # every train() rebuilds the tuples once
+        bump()
         return train(self, *args, **kwargs)
 
     wrapped._unsloth_fast_grad = True
@@ -238,7 +221,7 @@ def _install():
 
 
 def enable_fast_grad_params(model):
-    """Flags model so Trainer's per-step clip and zero_grad skip the module-tree walk; idempotent, returns True if flagged, never raises."""
+    """Speeds up Trainer's per-step clip and zero_grad; returns True if flagged, never raises."""
     try:
         if not _enabled() or not isinstance(model, torch.nn.Module) or _offloaded(model):
             return False

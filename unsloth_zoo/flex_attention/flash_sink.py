@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Sink attention on the flash kernel: O * sigmoid(lse - sink); backward feeds it grad_out * w and out = O_sink, keeping dq/dk/dv exact."""
 
 __all__ = [
     "flash_attention_with_sink",
@@ -59,10 +44,10 @@ _HAS_WINDOW = _flash_ops_have_window()
 
 
 def _flash_attention_built():
-    # SDPA's flash gate first checks the build (USE_FLASH_ATTENTION); without it the native op throws (e.g. MSVC wheels).
+    # Without USE_FLASH_ATTENTION in the build, the native flash op throws.
     probe = getattr(torch.backends.cuda, "is_flash_attention_available", None)
     if probe is None:
-        # torch < 2.5 has no build probe: None defers to SDPA's own flash gate on the first CUDA query.
+        # torch < 2.5 has no build probe: None defers to SDPA's flash gate on the first CUDA query.
         return None
     try:
         return bool(probe())
@@ -70,15 +55,14 @@ def _flash_attention_built():
         return False
 
 
-# Build properties: computed once at import, so the gate stays a constant under torch.compile.
+# Computed once at import so the gate stays constant under torch.compile.
 _FLASH_BUILT = _flash_attention_built()
-# torch < 2.5 only: per device, whether SDPA's flash gate accepts a plain causal fp16 call. It is False when the build
-# lacks FlashAttention (any OS) and on GPUs that release's kernel does not support.
+# torch < 2.5 only: per device, whether SDPA's flash gate accepts a plain causal fp16 call.
 _FLASH_RUNS_ON = {}
 
 
 def _sdpa_flash_gate(device):
-    # SDPA's gate reads the current device's properties, not the operands': make the probed device current.
+    # SDPA's gate reads the current device's properties, not the operands'.
     with torch.cuda.device(device):
         q = torch.zeros(1, 1, 8, 64, device = device, dtype = torch.float16)
         try:
@@ -108,7 +92,7 @@ def _probe_flash_runs_on(index):
 
 
 def _flash_runs_on(device):
-    # The cached read stays traceable (fullgraph compiles after a warm-up); only the uncached probe leaves the graph.
+    # The cached read stays traceable; only the uncached probe leaves the graph.
     index = device.index if device.index is not None else torch.cuda.current_device()
     ok = _FLASH_RUNS_ON.get(index)
     return _probe_flash_runs_on(index) if ok is None else ok
@@ -137,7 +121,7 @@ def _rescale_backward(grad_out, out, lse, sinks, varlen: bool):
     return (g * w).to(out.dtype), dsinks
 
 
-# Fused: eager costs more than the kernel at short windows. Built at import: a lazy cache in forward splits the torch.compile graph.
+# Built at import: a lazy cache in forward splits the torch.compile graph.
 if os.environ.get("UNSLOTH_FLASH_SINK_EAGER", "0") == "1":
     _FUSED = {"fwd": _rescale_forward, "bwd": _rescale_backward}
 else:
@@ -156,7 +140,7 @@ def _window_kwargs(window_left):
 class _FlashSinkAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, sinks, cu_seqlens, max_q, max_k, scale, window_left):
-        # Pass cu_seqlens once (it serves q and k): the same tensor passed twice splits the compile graph.
+        # Pass cu_seqlens once: the same tensor passed twice splits the compile graph.
         out, lse, rng_state, unused, _ = aten._flash_attention_forward(
             q, k, v, cu_seqlens, cu_seqlens, max_q, max_k, 0.0, True, False,
             scale = scale, **_window_kwargs(window_left),
@@ -182,7 +166,7 @@ class _FlashSinkAttention(torch.autograd.Function):
 
 def flash_attention_with_sink(q, k, v, sinks, scale = None, sliding_window = None,
                               cu_seqlens = None, max_seqlen = None):
-    """Causal sink attention on dense (B, S, H, D) or packed (T, H, D); keeps q - k < sliding_window, as flex does."""
+    """Causal sink attention on dense (B, S, H, D) or packed (T, H, D); keeps q - k < sliding_window."""
     window_left = None
     if type(sliding_window) is int and sliding_window > 0:
         window_left = sliding_window - 1
@@ -195,7 +179,7 @@ def _env_mode():
     return os.environ.get("UNSLOTH_FLASH_SINK_ATTENTION", "auto").strip().lower()
 
 
-# Measured no slower than flex. "full": full-attention layers only; 128-wide windows were 2-8% slower on L4/RTX 5090.
+# "full": full-attention layers only; 128-wide windows were 2-8% slower than flex on L4/RTX 5090.
 _AUTO_CAPABILITIES = {(8, 0): True, (8, 9): "full", (12, 0): "full"}
 
 
@@ -225,13 +209,12 @@ def flash_sink_attention_available(q, head_dim, dropout = 0.0):
 _MASK_CACHE = [None, -1, -1, None]
 
 
-# Stream ids without building torch.cuda.Stream objects (about 10 us per call through the public API).
 _CURRENT_STREAM = getattr(torch._C, "_cuda_getCurrentStream", None)
 _DEFAULT_STREAM = getattr(torch._C, "_cuda_getDefaultStream", None)
 
 
 def _off_default_stream(device):
-    # CUDA graph capture always runs on a side stream, and torch.cuda.graph / make_graphed_callables warm up on one.
+    # CUDA graph capture runs on a side stream, and graph warm-ups use one too.
     if device.type != "cuda":
         return False
     index = device.index if device.index is not None else torch.cuda.current_device()
@@ -245,7 +228,7 @@ _MASK_STATS = [None, -1, None]
 
 
 def _mask_stats(attention_mask):
-    """(shortest, longest, most real-token runs, most pad-to-token steps) of a 2D mask's rows, from one host read."""
+    """Returns (min row length, max length, max real-token runs, max pad-to-token steps) of a 2D mask."""
     # Inference tensors have no version counter.
     cacheable = not attention_mask.is_inference()
     if cacheable:
@@ -268,7 +251,7 @@ def _mask_stats(attention_mask):
 def has_padding_before_tokens(attention_mask, device):
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 2 or attention_mask.numel() == 0:
         return False
-    # Off the default stream (e.g. graph capture) the host can't read the mask, and a replay reuses one answer: keep it.
+    # Off the default stream (e.g. graph capture), assume padding: a replay reuses one answer.
     if _off_default_stream(device):
         return True
     return _mask_stats(attention_mask)[3] > 0
@@ -276,15 +259,11 @@ def has_padding_before_tokens(attention_mask, device):
 
 @torch.compiler.disable
 def _padding_layout(attention_mask, q_len, device = None):
-    """Returns None (no padding), False (stay on flex: gaps, empty rows, side stream), or (keep, cu_seqlens, max_seqlen)
-    for the packed path."""
-    # The packed layout is read on the host from the mask's values, so a captured graph would replay it stale after the
-    # mask changes (and could keep cached buffers this cache later frees): on a side stream keep flex, which reads the
-    # mask on device. Side streams, not only an active capture, so the warm-up compiles the same flex path the capture
-    # replays. Checked here, in eager, because Dynamo has no capture query: it holds under an enclosing torch.compile.
+    """Returns None (no padding), False (stay on flex), or (keep, cu_seqlens, max_seqlen) for packed."""
+    # Side stream: stay on flex, as a captured graph would replay a host-read packed layout stale.
     if device is not None and _off_default_stream(device):
         return False
-    # Inference tensors have no version counter; layouts built under inference_mode cannot be saved for backward.
+    # No version counter on inference tensors; inference_mode layouts can't be saved for backward.
     cacheable = not attention_mask.is_inference() and not torch.is_inference_mode_enabled()
     if cacheable:
         ref, version, cached_len, result = _MASK_CACHE
@@ -344,7 +323,6 @@ def flash_attention_with_sink_or_none(self_attn, query, key, value, attention_ma
         _count(FLASH_SINK_STATS, "dense")
         return flash_attention_with_sink(q, k, v, sinks, scale = scale, sliding_window = sliding_window)
     keep, cu_seqlens, max_seqlen = layout
-    # Mask may live on another device (device_map splits, CPU masks).
     if keep.device != query.device:
         keep, cu_seqlens = keep.to(query.device), cu_seqlens.to(query.device)
     _count(FLASH_SINK_STATS, "varlen")

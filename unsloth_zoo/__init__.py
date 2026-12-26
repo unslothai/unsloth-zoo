@@ -1,35 +1,26 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Keeps PEP 604 annotations (`str | Path`) from being evaluated at def time, which
-# is a TypeError on the 3.9 floor pyproject declares.
+# Keeps `str | Path` annotations unevaluated: evaluating them is a TypeError on Python 3.9.
 from __future__ import annotations
 
-__version__ = "2026.12.11"
+__version__ = "2026.12.13"
 
 import os
+import multiprocessing
 import platform
 import sys
 import warnings
 import re
-# Stop TOKENIZERS_PARALLELISM warning
-if "TOKENIZERS_PARALLELISM" not in os.environ:
-    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+# Stops the tokenizers fork warning; Windows never forks and keeps the threads.
+_TOKENIZER_THREADS_OFF = sys.platform != "win32" and "TOKENIZERS_PARALLELISM" not in os.environ
+# A forked child inherits a dead thread pool and would hang on it.
+_TOKENIZER_THREADS_PID = os.getpid() if multiprocessing.parent_process() is None else None
+if _TOKENIZER_THREADS_OFF:
+    # "False", so that a "false" the user sets later is told apart; the tokenizers read both alike.
+    os.environ["TOKENIZERS_PARALLELISM"] = "False"
 
-# Detect offline mode first: hf_transfer bypasses huggingface_hub's offline guard, so leaving it on defeats HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE.
+# Detect offline mode first: hf_transfer bypasses huggingface_hub's offline guard.
 _OFFLINE_TRUE = {"1", "true", "yes", "on"}
 _offline_env = (
     os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in _OFFLINE_TRUE
@@ -37,13 +28,13 @@ _offline_env = (
     or os.environ.get("HF_DATASETS_OFFLINE", "").strip().lower() in _OFFLINE_TRUE
 )
 
-# hf_transfer cannot complete downloads on Windows on ARM (every fetch fails), so it is not enabled there; the same fetch succeeds once it is off.
+# hf_transfer cannot complete downloads on Windows on ARM.
 def _detect_windows_on_arm() -> bool:
     if sys.platform != "win32":
         return False
     if platform.machine().lower() in ("arm64", "aarch64"):
         return True
-    # Py<3.12 shows AMD64 under x64 emulation; IsWow64Process2 pNativeMachine names real host.
+    # Python < 3.12 reports AMD64 under x64 emulation; IsWow64Process2 gives the real host.
     try:
         import ctypes
 
@@ -54,13 +45,13 @@ def _detect_windows_on_arm() -> bool:
         ):
             return native.value == 0xAA64  # IMAGE_FILE_MACHINE_ARM64
     except Exception:
-        pass  # pre-1709 Windows has no IsWow64Process2; fall back to "not ARM".
+        pass
     return False
 
 
 _windows_on_arm = _detect_windows_on_arm()
 
-# Set hf_transfer only if importable: huggingface_hub below 1.0 refuses every download when the flag is set without the package, e.g. after a --no-deps install.
+# huggingface_hub below 1.0 refuses every download when the flag is set without the package.
 import importlib.util as _importlib_util
 
 
@@ -68,7 +59,7 @@ def _hf_transfer_importable() -> bool:
     try:
         return _importlib_util.find_spec("hf_transfer") is not None
     except (ImportError, ValueError):
-        # A sys.modules stub without __spec__ makes find_spec raise; the probe must not fail on it, and a stub is not the real downloader.
+        # A sys.modules stub without __spec__ makes find_spec raise.
         return False
 
 
@@ -76,7 +67,7 @@ _hf_transfer_installed = _hf_transfer_importable()
 
 
 def _hub_supports_hf_transfer() -> bool:
-    # Hub 1.0 dropped hf_transfer and warns on the flag; read metadata, since importing Hub freezes its env settings.
+    # Read metadata: importing huggingface_hub freezes its env settings.
     from importlib.metadata import PackageNotFoundError, version
     from packaging.version import InvalidVersion, Version
 
@@ -94,34 +85,41 @@ if (
     and _hub_supports_hf_transfer()
 ):
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+elif (
+    not _hf_transfer_installed
+    and os.environ.get("HF_HUB_ENABLE_HF_TRANSFER", "").upper() in ("1", "ON", "YES", "TRUE")
+    and _hub_supports_hf_transfer()
+):
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+    if "huggingface_hub.constants" in sys.modules:
+        sys.modules["huggingface_hub.constants"].HF_HUB_ENABLE_HF_TRANSFER = False
 
 if os.environ.get("UNSLOTH_STABLE_DOWNLOADS", "0") == "1":
-    os.environ["HF_HUB_ETAG_TIMEOUT"] = "30" # Default is 10 seconds
-    os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "30" # Default is 10 seconds
-    os.environ["HF_HUB_DISABLE_XET"] = "1" # Disable XET
+    os.environ["HF_HUB_ETAG_TIMEOUT"] = "30"
+    os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "30"
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "0" # This causes "429 Too Many Requests"
 
-# Setting any offline flag implies all three; HF_DATASETS_OFFLINE is needed because load_dataset() otherwise still hits the network for metadata.
+# load_dataset() still hits the network for metadata without HF_DATASETS_OFFLINE.
 if _offline_env:
     for _v in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         os.environ[_v] = "1"
 del _OFFLINE_TRUE, _offline_env
 
-# A 429 in hf_xet logs means the account, not the machine, is the bottleneck, so it lowers the stream ceiling rather than the memory caps.
+# A 429 means the account is the bottleneck, so it lowers the stream ceiling, not the memory caps.
 from pathlib import Path
 def has_429_exact_full_read(log_dir: str | Path) -> bool:
     log_dir = Path(log_dir).expanduser()
     if not log_dir.is_dir():
         return False
-    # hf_xet logs reach hundreds of MB, scanned per import; append-only, so unchanged inode, size
-    # and mtime reuse the answer; missing, unreadable or unwritable manifest forces a full scan.
+    # Logs are append-only and can be huge: unchanged inode, size and mtime reuse the last answer.
     marker = b"429 Too Many Requests"
     keep = len(marker) - 1
     manifest_path = log_dir / ".unsloth_429_scan.json"
     import json
     import os
     import stat
-    # Shared HF cache: another account can plant a FIFO or device link here, and open() / read() would hang every import.
+    # In a shared HF cache another account can plant a FIFO here, and open() would hang every import.
     def open_regular(path):
         f = open(path, "rb", opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
@@ -178,20 +176,17 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                 pass
     return found
 
-# Redirect the HF cache off a read-only default so snapshot_download() can write; must run before any huggingface_hub import.
+# Must run before any huggingface_hub import.
 from .hf_cache import redirect_hf_cache_if_readonly, _active_caches
 redirect_hf_cache_if_readonly()
 
-# HF_XET_HIGH_PERFORMANCE=1 stays opt-in (64GB buffer cap, multi-GB RSS spikes); _active_caches
-# mirrors Hub env layering (XDG_CACHE_HOME) and returns None entries rather than raising.
+# HF_XET_HIGH_PERFORMANCE=1 stays opt-in: it can spike RSS by several GB.
 from .hf_xet_tuning import apply_xet_env
 _, _, xet_cache = _active_caches()
 apply_xet_env(throttled = has_429_exact_full_read(xet_cache / "logs") if xet_cache is not None else False)
 del has_429_exact_full_read, xet_cache, redirect_hf_cache_if_readonly, _active_caches, apply_xet_env
 
-# NVRTC opens its nvrtc-builtins DLL by name through PATH, not torch's DLL directories, so a torch whose
-# torch\lib is not otherwise reachable fails every jiterator kernel (fused CE among them). Before torch loads,
-# and after hf_cache / hf_xet_tuning so those stay registered even if this import fails.
+# NVRTC finds its builtins DLL through PATH, so this must run before torch loads.
 from .windows_nvrtc import expose_torch_lib_to_nvrtc as _expose_torch_lib_to_nvrtc
 
 _expose_torch_lib_to_nvrtc()
@@ -200,35 +195,37 @@ del _expose_torch_lib_to_nvrtc
 if os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
     os.environ["HF_HUB_VERBOSITY"] = "info"
 
-# More logging for Triton
-# setdefault: a user's value wins.
-os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1") # Reduces Triton binary size
-os.environ.setdefault("TRITON_FRONT_END_DEBUGGING", "0") # Disables debugging
+os.environ.setdefault("TRITON_DISABLE_LINE_INFO", "1")
+os.environ.setdefault("TRITON_FRONT_END_DEBUGGING", "0")
 
 if (os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1") or \
     (os.environ.get("UNSLOTH_COMPILE_DEBUG", "0") == "1"):
-    os.environ["TRITON_PRINT_AUTOTUNING"] = "1" # Prints out Triton best configs
-    os.environ["TRITON_DISABLE_LINE_INFO"] = "0" # Enables Triton line info
-    os.environ["TRITON_FRONT_END_DEBUGGING"] = "0" # Debugging
-    os.environ["TRITON_ALWAYS_COMPILE"] = "1" # Always compile kernels
-    os.environ["NCCL_DEBUG"] = "WARN" # Warn on NCCL issues
+    os.environ["TRITON_PRINT_AUTOTUNING"] = "1"
+    os.environ["TRITON_DISABLE_LINE_INFO"] = "0"
+    os.environ["TRITON_FRONT_END_DEBUGGING"] = "0"
+    os.environ["TRITON_ALWAYS_COMPILE"] = "1"
+    os.environ["NCCL_DEBUG"] = "WARN"
 
-# Triton compile debugging
 if (os.environ.get("UNSLOTH_COMPILE_DEBUG", "0") == "1"):
-    # Lots of debugging info, but it weirdly blocks torch.compile, so TRITON_ENABLE_LLVM_DEBUG is forced to 0.
+    # Kept at 0: LLVM debug blocks torch.compile.
     os.environ["TRITON_ENABLE_LLVM_DEBUG"] = "0"
-    # TRITON_INTERPRET allows print statements but is slower and fails on bool types (get_int1_ty), so it is forced to 0.
+    # Kept at 0: the interpreter is slower and fails on bool types (get_int1_ty).
     os.environ["TRITON_INTERPRET"] = "0"
-    os.environ["CUDA_LAUNCH_BLOCKING"] = "1" # Blocking calls for debugging
+    os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
 
 
 from importlib.util import find_spec
 from unsloth_zoo.mlx.runtime import is_mlx_available
 from .model_lists import FORCE_FLOAT32
 
-# Import-time fixes live in unsloth/import_fixes.py and run at import unsloth; zoo's GPU init needs find_spec for unsloth, so they are always in place.
+if os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT", "0") != "1":
+    from .version_check import warn_about_versions
+    warn_about_versions(__version__)
+    del warn_about_versions
 
-# Detect Apple Silicon MLX mode: torch absent (pure MLX) or unsloth detected MLX
+# Import-time fixes live in unsloth/import_fixes.py and run at import unsloth.
+
+# Apple Silicon MLX mode: torch is absent or unsloth detected MLX.
 _is_mlx_only = is_mlx_available()
 
 if _is_mlx_only:
@@ -238,21 +235,18 @@ if _is_mlx_only:
     DEVICE_TYPE_TORCH = "mps"
     DEVICE_COUNT = 1
     ALLOW_PREQUANTIZED_MODELS = True
-    # The GPU-only init below installs temporary_patches; keep their device-independent security guards on MLX.
+    # MLX skips temporary_patches, so its security guards are installed here.
     from unsloth_zoo.mlx.runtime import install_mlx_security_patches
     install_mlx_security_patches()
     del install_mlx_security_patches
     del _is_mlx_only, is_mlx_available, find_spec
-    # Everything below this point is GPU-only. Use a flag to gate it.
     _SKIP_GPU_INIT = True
 else:
-    # Opt-in via UNSLOTH_ZOO_DISABLE_GPU_INIT=1 (off by default) skips heavy
-    # torch/transformers/device init for download-only children like hf_xet_fallback; the HF cache
-    # redirect still runs so they share the parent's cache.
+    # UNSLOTH_ZOO_DISABLE_GPU_INIT=1 (off by default) is for download-only children like hf_xet_fallback.
     _SKIP_GPU_INIT = os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT", "0") == "1"
     del _is_mlx_only, is_mlx_available
     if _SKIP_GPU_INIT:
-        # `compiler.py` imports DEVICE_TYPE at module scope, so these constants must still be defined when GPU init is skipped.
+        # compiler.py imports DEVICE_TYPE at module scope.
         DEVICE_TYPE = "cpu"
         DEVICE_TYPE_TORCH = "cpu"
         DEVICE_COUNT = 0
@@ -260,13 +254,10 @@ else:
 
 _IS_CPU_BACKEND = False
 
-# Skipped GPU init stubs CUDA-only imports as loud no-ops, not ImportError; CUDA/CPU stay real.
 if _SKIP_GPU_INIT:
     from unsloth_zoo.stubs.triton_stub import inject_into_sys_modules as _inject_triton
     _inject_triton()
-    # bitsandbytes, unlike triton, ships a working arm64 macOS wheel, and shadowing a
-    # real install makes bnb-quantized checkpoints unloadable. Locating it imports
-    # nothing, so the download-only child can take this path too.
+    # Shadowing a real bitsandbytes install makes bnb-quantized checkpoints unloadable.
     from unsloth_zoo.stubs.bitsandbytes_stub import (
         inject_into_sys_modules as _inject_bnb,
         real_bitsandbytes_available as _real_bnb,
@@ -275,11 +266,7 @@ if _SKIP_GPU_INIT:
         _inject_bnb()
     del _inject_triton, _inject_bnb, _real_bnb
 
-# Lazy bridge for downstream code that still imports the old flat MLX module
-# names. Installed on every host so external scripts don't hit a hard
-# ModuleNotFoundError at import time; the real import (which pulls in mlx)
-# is deferred to first attribute access. On non-MLX hosts that access
-# surfaces the same ModuleNotFoundError("mlx") users got pre-refactor.
+# Old flat MLX module names for downstream code; mlx is imported on first attribute access.
 import importlib as _importlib
 import sys as _sys
 import types as _types
@@ -309,7 +296,7 @@ class _LazyMLXAlias(_types.ModuleType):
         try:
             real = self._resolve()
         except ModuleNotFoundError:
-            # Raise AttributeError so torch._inductor FX hash pickler skips this stub.
+            # torch._inductor's FX hash pickler skips this stub on AttributeError.
             raise AttributeError(name)
         return getattr(real, name)
 
@@ -330,12 +317,10 @@ if not _SKIP_GPU_INIT:
         )
 
 if not _SKIP_GPU_INIT:
-    # Keep original allocator settings to preserve explicit user config precedence.
     _ORIGINAL_PYTORCH_CUDA_ALLOC_CONF = os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
     _ORIGINAL_PYTORCH_HIP_ALLOC_CONF = os.environ.get("PYTORCH_HIP_ALLOC_CONF")
     _HAS_ORIGINAL_PYTORCH_ALLOC_CONF = "PYTORCH_ALLOC_CONF" in os.environ
 
-    # Supports PyTorch 2; fixes unslothai/unsloth issue 38.
     from importlib.metadata import version as importlib_version
     torch_version_raw = str(importlib_version("torch"))
     torch_version = str(re.match(r"[0-9\.]{3,}", torch_version_raw).group(0)).split(".")
@@ -348,7 +333,7 @@ if not _SKIP_GPU_INIT:
     def _is_wsl():
         if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
             return True
-        # WSL2 Docker: no WSL_* vars; expandable_segments fails (unslothai/unsloth issue 3511)
+        # WSL2 Docker sets no WSL_* variables (unslothai/unsloth issue 3511).
         try:
             return "microsoft" in os.uname().release.lower()
         except Exception:
@@ -356,11 +341,10 @@ if not _SKIP_GPU_INIT:
     IS_WSL_OR_WINDOWS = os.name == "nt" or _is_wsl()
     del _is_wsl
 
-    # Tegra also fails CUDA VMM (unslothai/unsloth issue 2401); filesystem check, no torch yet.
+    # Tegra also fails CUDA VMM (unslothai/unsloth issue 2401).
     from .integrated_device import expandable_segments_unsupported
     EXPANDABLE_SEGMENTS_UNSUPPORTED = expandable_segments_unsupported()
 
-    # Reduce VRAM fragmentation and optimize memory pinning
     if os.environ.get("UNSLOTH_VLLM_STANDBY", "0") == "0" and not EXPANDABLE_SEGMENTS_UNSUPPORTED:
         if IS_TORCH_2_10_OR_NEWER:
             if "PYTORCH_ALLOC_CONF" not in os.environ:
@@ -371,7 +355,6 @@ if not _SKIP_GPU_INIT:
                     "expandable_segments:True,"\
                     "roundup_power2_divisions:[32:256,64:128,256:64,>:32]"
             if "PYTORCH_HIP_ALLOC_CONF" not in os.environ:
-                # [TODO] Check if AMD works with roundup_power2_divisions
                 os.environ["PYTORCH_HIP_ALLOC_CONF"] = "expandable_segments:True"
             if "PYTORCH_ALLOC_CONF" not in os.environ:
                 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
@@ -429,7 +412,6 @@ if not _SKIP_GPU_INIT:
         delete_key("PYTORCH_HIP_ALLOC_CONF")
         delete_key("PYTORCH_ALLOC_CONF")
     elif IS_WSL_OR_WINDOWS:
-        # Strip only expandable_segments and keep other user config; a roundup fallback is applied below (unslothai/unsloth issue 7203).
         remove_expandable_segments("PYTORCH_CUDA_ALLOC_CONF")
         remove_expandable_segments("PYTORCH_HIP_ALLOC_CONF")
         remove_expandable_segments("PYTORCH_ALLOC_CONF")
@@ -440,7 +422,7 @@ if not _SKIP_GPU_INIT:
         remove_expandable_segments("PYTORCH_HIP_ALLOC_CONF")
         remove_expandable_segments("PYTORCH_ALLOC_CONF")
 
-    # Run the ROCm cleanup before importing device_type (which imports torch), since HIP allocator settings can be read during torch init.
+    # Must run before device_type imports torch, whose init can read HIP allocator settings.
     if IS_TORCH_ROCM_BUILD:
         remove_expandable_segments("PYTORCH_CUDA_ALLOC_CONF")
         remove_expandable_segments("PYTORCH_HIP_ALLOC_CONF")
@@ -448,8 +430,7 @@ if not _SKIP_GPU_INIT:
         delete_key("PYTORCH_CUDA_ALLOC_CONF")
         delete_key("PYTORCH_HIP_ALLOC_CONF")
 
-    # Suppress WARNING:torchao:Skipping import of cpp extensions due to incompatible torch version 2.7.0+cu126 for torchao version 0.14.1
-    # Please see https://github.com/pytorch/ao/issues/2919 for more info
+    # Skipping import of cpp extensions due to incompatible torch version https://github.com/pytorch/ao/issues/2919
     import logging
     torchao_logger = logging.getLogger("torchao")
     class HideLoggingMessage(logging.Filter):
@@ -469,16 +450,14 @@ if not _SKIP_GPU_INIT:
         ALLOW_PREQUANTIZED_MODELS,
     )
     IS_HIP_RUNTIME = (DEVICE_TYPE == "hip") or bool(is_hip())
-    # No accelerator: unsloth_zoo.cpu trains with stock torch, so none of the GPU patches below load.
     _IS_CPU_BACKEND = DEVICE_TYPE == "cpu"
 
-    # Torch >= 2.10 reads PYTORCH_ALLOC_CONF and treats legacy per-backend vars as deprecated.
     if IS_TORCH_2_10_OR_NEWER:
         if not _HAS_ORIGINAL_PYTORCH_ALLOC_CONF:
             promoted = _ORIGINAL_PYTORCH_CUDA_ALLOC_CONF
             if promoted is None:
                 promoted = _ORIGINAL_PYTORCH_HIP_ALLOC_CONF
-            # WSL/Windows included: UNSLOTH_DISABLE_ALLOC_FALLBACK=1 skips the strip below.
+            # UNSLOTH_DISABLE_ALLOC_FALLBACK=1 skips the later strip on Windows and WSL.
             if (
                 os.environ.get("UNSLOTH_VLLM_STANDBY", "0") == "1"
                 or IS_TORCH_ROCM_BUILD
@@ -493,7 +472,7 @@ if not _SKIP_GPU_INIT:
 
     if IS_HIP_RUNTIME:
         if IS_TORCH_2_10_OR_NEWER:
-            # PyTorch >= 2.10 uses PYTORCH_ALLOC_CONF. expandable_segments is unsupported on HIP.
+            # expandable_segments is unsupported on HIP.
             remove_expandable_segments("PYTORCH_ALLOC_CONF")
             delete_key("PYTORCH_CUDA_ALLOC_CONF")
             delete_key("PYTORCH_HIP_ALLOC_CONF")
@@ -512,9 +491,7 @@ if not _SKIP_GPU_INIT:
         delete_key("PYTORCH_HIP_ALLOC_CONF")
         delete_key("PYTORCH_ALLOC_CONF")
 
-    # Windows/WSL lack expandable_segments, so the branches above leave long context
-    # training with no fragmentation mitigation (cudaMalloc retry storms / OOM). Give
-    # NVIDIA CUDA a roundup_power2_divisions fallback instead (unslothai/unsloth#7203).
+    # Windows and WSL lack expandable_segments; this limits fragmentation (unslothai/unsloth#7203).
     if (
         IS_WSL_OR_WINDOWS
         and DEVICE_TYPE == "cuda" and not IS_HIP_RUNTIME
@@ -522,25 +499,22 @@ if not _SKIP_GPU_INIT:
         and os.environ.get("UNSLOTH_DISABLE_ALLOC_FALLBACK", "0") == "0"
         and not (major_torch == 2 and minor_torch < 2)
     ):
-        # torch <= 2.9.x reads the legacy var; >= 2.10 reads the unified one.
         _alloc_key = "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF"
         remove_expandable_segments(_alloc_key)
-        # Only set when absent; an explicit empty value opts out, as gradient_checkpointing.py advises with PYTORCH_CUDA_ALLOC_CONF set to empty.
+        # An explicit empty value opts out, as gradient_checkpointing.py advises.
         if _alloc_key not in os.environ:
             os.environ[_alloc_key] = "roundup_power2_divisions:[32:256,64:128,256:64,>:32]"
         del _alloc_key
 
-    # CCE fails on torch 2.8 and above (OutOfResources: shared memory 98304 over the 65536 hardware limit), so UNSLOTH_ENABLE_CCE is disabled.
+    # CCE fails on torch 2.8 and above with OutOfResources on shared memory.
     if (major_torch >= 2 and minor_torch >= 8) or (major_torch > 2):
         os.environ["UNSLOTH_ENABLE_CCE"] = "0"
     elif DEVICE_TYPE == "hip":
-        # CCE also fails in HIP / AMD
         os.environ["UNSLOTH_ENABLE_CCE"] = "0"
 
-    # RDNA2-4: rocBLAS at import (hipBLASLt may lack Tensile kernels); rules in rocm_blas.py.
-    # DISABLE_ADDMM_HIP_LT is read at addmm dispatch, so it still acts where the setter is a no-op (Windows).
+    # DISABLE_ADDMM_HIP_LT is read at addmm dispatch, so it acts even where the setter is a no-op (Windows).
     if IS_HIP_RUNTIME:
-        import sys as _sys  # the MLX-alias _sys was del'd above; re-import locally
+        import sys as _sys
         from . import rocm_blas as _rocm_blas
         try:
             import torch as _torch
@@ -548,6 +522,10 @@ if not _SKIP_GPU_INIT:
             _torch = None
         _rocm_arch = _rocm_blas.rocm_arch(_torch) if _torch is not None else ""
         _rocm_blas.ROCM_BLAS_STATE["arch"] = _rocm_arch
+        if _torch is not None:
+            # RX 9070 / R9700: some matmul kernels of both libraries return wrong numbers now and then.
+            from . import rocm_gemm_tables as _rocm_gemm_tables
+            _rocm_gemm_tables.protect(_torch, _rocm_blas.visible_archs(_torch))
         # Before the setdefaults below, which training must not read as a user pin.
         _rocm_blas.ROCM_BLAS_STATE["user_pinned"] = _rocm_blas.user_pinned()
         _backend = _rocm_blas.import_backend(_rocm_arch)
@@ -569,6 +547,9 @@ if not _SKIP_GPU_INIT:
             _rocm_blas.ROCM_BLAS_STATE["applied"] = _rocm_blas.set_blas_backend(_torch, "hipblaslt")
             if not _rocm_blas.ROCM_BLAS_STATE["applied"]:
                 _rocm_blas._warn_not_applied("hipblaslt")
+        if _torch is not None:
+            _rocm_gemm_tables.check_late(_torch)
+            del _rocm_gemm_tables
         del _torch, _rocm_arch, _sys, _rocm_blas, _backend, _user_wants_lt
     del remove_expandable_segments, delete_key, IS_HIP_RUNTIME, IS_TORCH_2_10_OR_NEWER, IS_WSL_OR_WINDOWS, IS_TORCH_ROCM_BUILD, major_torch, minor_torch, torch_version, torch_version_raw, importlib_version, find_spec
     del clean_expandable_segments_value
@@ -591,6 +572,10 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     from .triton_ptxas import keep_newest_blackwell_ptxas as _keep_newest_blackwell_ptxas
     _keep_newest_blackwell_ptxas()
     del _keep_newest_blackwell_ptxas
+    # After the pin, which picks the ptxas this one wraps.
+    from .triton_ptxas import fix_sm120_division as _fix_sm120_division
+    _fix_sm120_division()
+    del _fix_sm120_division
 
     try:
         from .triton_autotune_lock import install_autotune_lock as _install_autotune_lock
@@ -603,8 +588,6 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
         encode_conversations_with_harmony,
     )
 
-    # Fused lm_head + cross_entropy auto-installer. On by default; set
-    # UNSLOTH_FUSED_FORWARD=0 to disable.
     try:
         from unsloth_zoo.fused_losses.forward_install import install_modeling_import_hook as _install_fused_forward
         _install_fused_forward()
@@ -621,14 +604,13 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     )
 
     try:
-        # Silences pydantic UnsupportedFieldAttributeWarning: frozen=True on Field() has no effect inside type-statement aliases or union members.
+        # Pydantic warns that frozen=True has no effect inside type-statement aliases or union members.
         from pydantic.warnings import UnsupportedFieldAttributeWarning
         warnings.filterwarnings(action = "ignore", category = UnsupportedFieldAttributeWarning)
         del UnsupportedFieldAttributeWarning
     except:
         pass
 elif not _SKIP_GPU_INIT and _IS_CPU_BACKEND:
-    # Device-independent (stdlib + numpy): keep the root exports on the CPU backend too.
     from .rl_environments import (
         check_python_modules,
         create_locked_down_function,
@@ -642,19 +624,7 @@ if not _SKIP_GPU_INIT:
     del os, warnings, re
 
 
-# Device constants under UNSLOTH_ZOO_DISABLE_GPU_INIT. The MLX branch sets these
-# four eagerly and the normal path imports them from `.device_type`; the skip
-# branch did neither, so `from . import DEVICE_TYPE` (compiler.py) raised.
-#
-# Lazy, not a top-level import: `.device_type` costs ~1.4s and pulls in torch,
-# and the download-only child the flag exists for never reads a constant.
-#
-# PEP 562: __getattr__ runs only when normal lookup fails, so the MLX and normal
-# paths, where all four are real globals, are unaffected.
-#
-# No "cpu" fallback: compiler.py has cuda/hip/xpu arms only, so "cpu" would fall
-# through all three. Driverless hosts opt in with UNSLOTH_ALLOW_CPU=1, which
-# `get_device_type` honours by returning the "cuda" sentinel.
+# Lazy: .device_type imports torch, which the download-only child never needs.
 _LAZY_DEVICE_CONSTANTS = frozenset((
     "DEVICE_TYPE",
     "DEVICE_TYPE_TORCH",
@@ -668,5 +638,5 @@ def __getattr__(name):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     from . import device_type as _device_type
     value = getattr(_device_type, name)
-    globals()[name] = value # resolve once; later lookups skip __getattr__
+    globals()[name] = value
     return value

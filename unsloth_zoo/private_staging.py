@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stdlib only (imported by the MLX path on Mac, where torch may be absent)."""
+"""Stdlib only: torch may be absent on the MLX path."""
 
 import os
 import shutil
@@ -24,9 +11,7 @@ __all__ = ["precreate_private_temp", "current_umask", "keep_mode", "copy_keep_mo
 
 
 def precreate_private_temp(temporary, final):
-    """On a re-export over an existing file, create the staging temp at 0600 before the writer fills it, so weights
-    the user restricted are never readable at the umask default while written (writers that open with truncate keep
-    the mode; the caller copies the old file's mode on before os.replace). First exports and Windows are unchanged."""
+    """Temp at 0600 on re-export; the caller restores the old file's mode before os.replace."""
     if os.name == "nt" or not os.path.isfile(str(final)):
         return
     temporary = str(temporary)
@@ -44,7 +29,6 @@ def precreate_private_temp(temporary, final):
 
 
 def current_umask():
-    """The process umask, read without changing it where /proc allows (else briefly narrowed to 077 and restored)."""
     try:
         with open("/proc/self/status", encoding = "ascii") as f:
             for line in f:
@@ -58,9 +42,7 @@ def current_umask():
 
 
 def keep_mode(temporary, final, source_mode = None, like = (), add = 0):
-    """Temp takes the mode of existing final (or first existing in like), so re-exports never widen
-    it; with none, source_mode narrowed by umask; add bits ORed in; idempotent, never raises; on
-    Windows only add applies (read-only copy would block replace)."""
+    """Re-exports never widen the mode; on Windows only add applies, as a read-only copy would block replace."""
     if os.name == "nt":
         if add:
             try:
@@ -89,12 +71,12 @@ def keep_mode(temporary, final, source_mode = None, like = (), add = 0):
 
 
 def copy_keep_mode(src, dst, *, follow_symlinks = True):
-    """shutil.copy2 replacement: keeps an existing dst's mode, else narrows the source mode by the umask."""
+    """Keeps an existing dst's mode, else narrows the source mode by the umask."""
     try:
         existing = stat.S_IMODE(os.stat(dst).st_mode)
     except OSError:
         existing = None
-    # A first copy starts at 0600 so a restricted source is never readable at the umask default while written.
+    # Starts at 0600 so a restricted source is never readable at the umask default while written.
     created = False
     if existing is None and os.name != "nt" and (follow_symlinks or not os.path.islink(src)):
         try:
@@ -124,7 +106,6 @@ def copy_keep_mode(src, dst, *, follow_symlinks = True):
 
 
 def copytree_keep_mode(src, dst):
-    """copytree with copy_keep_mode: existing folders keep their mode, so a re-save never reopens them."""
     existing = {}
     if os.name != "nt":
         for root, dirs, _ in os.walk(dst):

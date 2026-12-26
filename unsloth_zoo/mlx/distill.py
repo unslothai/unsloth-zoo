@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Off-policy knowledge distillation (GKD) for the MLX trainer: a frozen teacher scores the student's batch and the student trains on TRL's generalized JSD."""
 
@@ -111,10 +98,18 @@ def _jsd_chunk_kernel(beta, temperature):
             r = student_log_probs - mixture_log_probs
             grad = (1 - beta) * p * (r - (p * r).sum(axis=-1, keepdims=True))
         value = (per_token.sum(axis=-1) * weights).sum()
-        grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
+        # In float16 this product can underflow, so _scale_grad applies it with the loss scale.
+        if student_logits.dtype != mx.float16:
+            grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
         return value, grad.astype(student_logits.dtype)
 
     return chunk_value_and_grad
+
+
+def _scale_grad(grad, cotangent, weights, temperature):
+    if grad.dtype != mx.float16:
+        return grad * cotangent
+    return (grad.astype(mx.float32) * (weights * cotangent / temperature)[..., None]).astype(mx.float16)
 
 
 def _spans(chunk_size, sequence_length):
@@ -129,7 +124,7 @@ def _chunked_jsd_sum(beta, temperature, chunk_size):
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
-        # (loss, d loss / d student_logits); the gradient stays lazy unless backward asks.
+        # (loss, d loss / d student_logits as _scale_grad takes it); the gradient stays lazy unless backward asks.
         total, grads = mx.zeros((), dtype=mx.float32), []
         for start, end in _spans(chunk_size, student_logits.shape[1]):
             chunk = student_logits[:, start:end]
@@ -145,7 +140,7 @@ def _chunked_jsd_sum(beta, temperature, chunk_size):
     def backward(primals, cotangents, outputs):
         student_logits, teacher_logits, weights = primals
         return (
-            (outputs[1] * cotangents[0]).astype(student_logits.dtype),
+            _scale_grad(outputs[1], cotangents[0], weights, temperature).astype(student_logits.dtype),
             mx.zeros_like(teacher_logits),
             mx.zeros_like(weights),
         )
@@ -263,6 +258,9 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
                 grad = (grad.astype(mx.float32) * (1 - mx.square(cap.astype(mx.float32)))).astype(grad.dtype)
             grads.append(_project_back(grad, student_head, student))
             if student.trainable:
+                if grad.dtype == mx.float16:
+                    grad = grad.astype(mx.float32) * (weights[:, start:end] / temperature)[..., None]
+                    rows = rows.astype(mx.float32)
                 part = (grad.reshape((-1, grad.shape[-1])).T @ rows.reshape((-1, rows.shape[-1]))).astype(mx.float32)
                 weight_grad = part if weight_grad is None else weight_grad + part
             total = total + value
@@ -276,7 +274,7 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher):
         if student.trainable:
             head_grads[0] = (outputs[2] * cotangents[0]).astype(student_head[0].dtype)
         return (
-            (outputs[1] * cotangents[0]).astype(student_hidden.dtype),
+            _scale_grad(outputs[1], cotangents[0], weights, temperature).astype(student_hidden.dtype),
             mx.zeros_like(teacher_hidden),
             mx.zeros_like(weights),
             tuple(head_grads),
@@ -294,9 +292,7 @@ def generalized_jsd_loss(
     temperature = 1.0,
     chunk_size = DEFAULT_CHUNK_SIZE,
 ):
-    """MLX port of TRL's GKDTrainer.generalized_jsd_loss: beta 0 is forward KL, 1 reverse KL; mean over non -100
-    positions (TRL's labels=None batchmean divides by batch size); chunk_size positions at a time (0 is unchunked);
-    teacher logits are constants."""
+    """TRL's generalized_jsd_loss in MLX: beta 0 is forward KL, 1 reverse; unlike TRL, labels=None averages positions."""
     if labels is None:
         mask = mx.ones(student_logits.shape[:2])
     else:
@@ -350,8 +346,6 @@ def assert_tokenizers_compatible(student_tokenizer, teacher_tokenizer,
 
 
 def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
-    """Every token must map to the same id: the divergence compares every vocab column, so even an added token absent
-    from the data (Qwen3's <think> vs a Qwen2.5 teacher) moves targets; tokenizers without get_vocab skip this."""
     try:
         student_vocab = student_tokenizer.get_vocab()
         teacher_vocab = teacher_tokenizer.get_vocab()

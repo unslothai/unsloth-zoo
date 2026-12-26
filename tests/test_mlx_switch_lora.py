@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """MLX wrapper-selection tests: routed SwitchLinear experts and DoRA wrappers, which accept only exact dense linear bases."""
 
@@ -25,9 +12,7 @@ import pytest
 
 
 def _real_mlx_runtime():
-    """True only for genuine mlx and mlx_lm switch layers; sibling files install the mlx_simulation stub, so import mlx
-    still succeeds; reject the pure stub (placeholder SwitchLinear) and a hybrid with mlx.core swapped under real
-    switch layers."""
+    """Rejects the mlx_simulation stub, including mlx.core swapped under real switch layers."""
     try:
         switch_layers = importlib.import_module("mlx_lm.models.switch_layers")
     except Exception:  # mlx / mlx-lm absent entirely
@@ -71,6 +56,18 @@ def test_mlx_lm_switch_targets_are_discovered():
     assert _resolve_lora_keys(model, ["gate_proj", "down_proj", "quant_proj"]) == {
         name for name, _ in modules
     }
+
+
+def test_sparse_attention_indexers_are_left_out_unless_named():
+    import mlx.nn as nn
+    from unsloth_zoo.mlx.loader import _collect_all_linear_target_names, _resolve_lora_keys
+
+    names = ("self_attn.q_proj", "self_attn.indexer.q_proj", "self_attn.indexer.wk")
+    model = _Model([(name, nn.Linear(8, 8, bias=False)) for name in names])
+    assert _collect_all_linear_target_names(model) == ["q_proj"]
+    assert _resolve_lora_keys(model, ["q_proj"]) == {"self_attn.q_proj"}
+    with pytest.warns(UserWarning, match="will not train"):
+        assert _resolve_lora_keys(model, ["wk"]) == {"self_attn.indexer.wk"}
 
 
 def _install_vlm_types(monkeypatch):
@@ -469,8 +466,7 @@ def test_switch_adapter_public_lifecycle(
         assert config["base_resolved_quantization_map_supports_switch"] is True
     weights_path = adapter / "adapters.safetensors"
     weights = mx.load(str(weights_path))
-    # Arrays stay backed by weights_path, which corrupt branches rewrite in place; materialize first, or saving
-    # truncates the source and mlx raises [read] Unable to read from file instead of the corruption under test.
+    # Materialize first: corrupt branches rewrite weights_path, which backs these lazy arrays.
     mx.eval(*weights.values())
     assert {value.ndim for value in weights.values()} == (
         {1, 3} if external_case else {3}
@@ -520,12 +516,16 @@ def test_switch_adapter_public_lifecycle(
             expected_trainable
         )
     if not quantized:
-        monkeypatch.setattr(mlx_lm_utils, "save_model", lambda *args, **kwargs: None)
+        merged = []
+        def look(path, model, **kwargs):
+            assert not hasattr(model.layers[0].proj, "lora_a")
+            merged.append(model.layers[0].proj(x, indices))
+        monkeypatch.setitem(save_merged_model.__globals__, "_save_model_files", look)
         monkeypatch.setattr(mlx_lm_utils, "create_model_card", lambda *args, **kwargs: None)
         tokenizer.save_pretrained = lambda *args, **kwargs: None
         save_merged_model(loaded, tokenizer, tmp_path / f"merged-{backend}")
-        assert not hasattr(loaded.layers[0].proj, "lora_a")
-        assert bool(mx.allclose(loaded.layers[0].proj(x, indices), expected, atol=1e-5))
+        assert hasattr(loaded.layers[0].proj, "lora_a")  # the caller keeps its adapters
+        assert bool(mx.allclose(merged[0], expected, atol=1e-5))
 
 
 def test_legacy_switch_rank_layout(tmp_path):

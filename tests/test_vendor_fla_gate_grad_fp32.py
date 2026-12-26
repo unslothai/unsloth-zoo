@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Vendored fla gate-gradient numerics: fp32 h * dh reduction (GDN chunk_o, KDA chunk_bwd),
-g_gamma partial-chunk mask, fp32 gate-bias gradient, saturated KDA sigmoid derivative and
-sequence ids with zero-length segments."""
+"""Vendored fla gate-gradient numerics."""
 
 import os
 import pathlib

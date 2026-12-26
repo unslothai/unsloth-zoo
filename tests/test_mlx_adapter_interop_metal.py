@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """PEFT <-> MLX adapter interop contracts, on genuine peft-generated files."""
 
@@ -32,6 +19,7 @@ nn = pytest.importorskip("mlx.nn")
 load_model = pytest.importorskip("mlx_lm.utils").load_model
 st_load_file = pytest.importorskip("safetensors.torch").load_file
 
+from mlx_simulation import mlx_is_simulated
 from unsloth_zoo.mlx.utils import (
     attach_and_bind_peft_adapter,
     detect_adapter_format,
@@ -44,6 +32,8 @@ from unsloth_zoo.mlx.peft_interop import (
     convert_peft_dir_to_mlx,
     _resolve_pattern,
 )
+
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "needs real mlx, not the simulation shim")
 
 VOCAB, HIDDEN, LAYERS = 256, 64, 2
 IDS = [1, 5, 9, 13]
@@ -898,6 +888,47 @@ def test_float16_import_trains_modules_to_save_in_float32(tmp_path, base_dir):
     for name in names:
         assert mx.all(mx.isfinite(mods[name].weight)).item()
         assert not mx.array_equal(mods[name].weight, before[name])
+
+
+def test_trainer_keeps_modules_to_save_norms_trainable(tmp_path, base_dir):
+    from mlx.utils import tree_flatten
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+    peft_dir = str(tmp_path / "peft")
+    _make_peft_adapter(base_dir, peft_dir, modules_to_save=["model.norm"])
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+    before = set(dict(tree_flatten(model.trainable_parameters())))
+    assert "model.norm.weight" in before
+    model.model.layers[0].input_layernorm.unfreeze()  # an accident: still frozen
+    MLXTrainer._ensure_lora_frozen(model)
+    assert set(dict(tree_flatten(model.trainable_parameters()))) == before
+
+
+def test_preference_reference_for_modules_to_save_norms(tmp_path, base_dir):
+    """The base cannot be recovered under a trained norm; the copy the error asks for works as the reference."""
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.preference import build_reference_policy
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+
+    def _mutate(pm):
+        for name, param in pm.named_parameters():
+            if "modules_to_save" in name:
+                param += 0.01
+    peft_dir, mlx_dir = str(tmp_path / "peft"), str(tmp_path / "mlx")
+    _make_peft_adapter(base_dir, peft_dir, modules_to_save=["model.norm"], mutate=_mutate)
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+    MLXTrainer._ensure_lora_frozen(model)
+
+    def _reference(path=None):
+        return build_reference_policy(
+            model, reference_free=False, resume_provenance=None, ref_adapter_name=path,
+        )[1]["kind"]
+    with pytest.raises(ValueError, match=r"'model\.norm\.weight'.*save_pretrained\(path\)"):
+        _reference()
+    with pytest.raises(ValueError, match=r"holds a PEFT adapter.*save_pretrained\(path\)"):
+        _reference(peft_dir)
+    model.save_pretrained(mlx_dir)
+    assert _reference(mlx_dir) == "reference_adapter"
 
 
 def test_full_state_shape_mismatch_rejected(tmp_path, base_dir):

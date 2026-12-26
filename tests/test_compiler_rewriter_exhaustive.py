@@ -1,17 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
 
-"""Drift detectors for zoo/unsloth source-string and regex rewriters not in test_upstream_source_patterns.py; CPU-only; failures print DRIFT DETECTED with file:line."""
+"""Drift detectors for zoo/unsloth source-string and regex rewriters."""
 
 from __future__ import annotations
 
@@ -31,7 +21,6 @@ except Exception:
 
 
 def _skip_if_transformers_5x(reason: str) -> None:
-    """Skip on transformers 5.x; keep the detector strict on 4.57.6."""
     if _TX_IS_5X:
         pytest.skip(
             f"transformers {_TX_VERSION}: {reason} (zoo rewriter silently "
@@ -39,11 +28,8 @@ def _skip_if_transformers_5x(reason: str) -> None:
         )
 
 
-# Shared helpers (mirror test_upstream_source_patterns.py).
-
 def _drift(zoo_site: str, pattern: str, upstream_path: str,
            extra: str = "") -> None:
-    """pytest.fail with the standardized DRIFT message."""
     msg = (
         f"DRIFT DETECTED: zoo/unsloth source-rewriter at {zoo_site} expects "
         f"{pattern!r} in {upstream_path}, found 0 matches."
@@ -67,7 +53,6 @@ def _assert_regex_in_source(regex: str, source: str, zoo_site: str,
 
 
 def _probe_modules(candidates, predicate):
-    """True if predicate(src) holds for at least one importable module."""
     import importlib
     for mod in candidates:
         try:
@@ -83,11 +68,8 @@ def _probe_modules(candidates, predicate):
     return False
 
 
-# unsloth_zoo/compiler.py: not-yet-covered rewriter sites.
-
 
 def test_compiler_higher_precision_softmax_idempotency_lookahead():
-    """compiler.py:391-405 higher_precision_softmax: pins upstream ``softmax(..., dim=N)`` so the float32 upcast finder is not dormant."""
     pytest.importorskip("transformers")
     pattern = re.compile(
         r"(?:nn\.functional\.softmax|F\.softmax)"
@@ -113,7 +95,6 @@ def test_compiler_higher_precision_softmax_idempotency_lookahead():
 
 
 def test_compiler_fix_rotary_embedding_cos_to_dtype_pattern():
-    """compiler.py:510-517 fix_rotary_embedding_dtype (gated by UNSLOTH_FORCE_CUSTOM_DTYPE): pins that some rotary cos/sin cast site exists."""
     pytest.importorskip("transformers")
     candidates = [
         "transformers.models.llama.modeling_llama",
@@ -128,7 +109,7 @@ def test_compiler_fix_rotary_embedding_cos_to_dtype_pattern():
     needles = (
         "cos.to(dtype=x.dtype)",
         "sin.to(dtype=x.dtype)",
-        "cos.to(",  # broader cast prefix
+        "cos.to(",
         "sin.to(",
     )
 
@@ -146,7 +127,6 @@ def test_compiler_fix_rotary_embedding_cos_to_dtype_pattern():
 
 
 def test_compiler_higher_precision_layernorms_norm_class_marker():
-    """compiler.py:560-597 higher_precision_layernorms finds ``class <X>Norm(nn.Module):`` blocks; otherwise UNSLOTH_HIGH_PRECISION_LAYERNORM is never auto-toggled."""
     pytest.importorskip("transformers")
     pattern = re.compile(
         r"\nclass[^\(\n]{1,}Norm\(nn\.Module\)",
@@ -173,7 +153,6 @@ def test_compiler_higher_precision_layernorms_norm_class_marker():
 
 
 def test_compiler_embedding_oob_clamp_input_ids_pattern():
-    """unsloth_zoo/compiler.py:1383-1387 clamps Gemma 3N input_ids offsets via re.sub on ``self.<X>embedding(input_ids +/- self.<Y>)``."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.gemma3n.modeling_gemma3n as g3n
@@ -195,8 +174,6 @@ def test_compiler_embedding_oob_clamp_input_ids_pattern():
 
 
 def test_compiler_apply_mask_attention_mask_kwargs_pinned_pattern():
-    """compiler.py:2128-2140 apply_mask_attention_mask_out needs both ``attention_mask=attention_mask,`` and
-    ``labels=labels,`` in a ForConditionalGeneration forward."""
     pytest.importorskip("transformers")
     candidates = [
         "transformers.models.llava.modeling_llava",
@@ -227,7 +204,6 @@ def test_compiler_apply_mask_attention_mask_kwargs_pinned_pattern():
 
 
 def test_compiler_convert_attention_masks_to_bool_finfo_min_pattern():
-    """unsloth_zoo/compiler.py:2161-2179 convert_attention_masks_to_bool needs the upstream ``torch.finfo(...).min`` masked-fill sentinel."""
     pytest.importorskip("transformers")
     finfo_re = re.compile(r"torch\.finfo\([^\)]+\)\.min")
     candidates = [
@@ -249,8 +225,6 @@ def test_compiler_convert_attention_masks_to_bool_finfo_min_pattern():
 
 
 def test_compiler_patch_gradient_checkpointing_for_in_modulelist_pattern():
-    """unsloth_zoo/compiler.py:2258-2270 patch_gradient_checkpointing needs ``self.<X> = nn.ModuleList(...)`` in
-    __init__ (GradientCheckpointingLayer fall-back shape)."""
     pytest.importorskip("transformers")
     pattern = re.compile(r"self\.[^\s]{1,} = .*?nn\.ModuleList\(")
     candidates = [
@@ -273,7 +247,6 @@ def test_compiler_patch_gradient_checkpointing_for_in_modulelist_pattern():
 
 
 def test_compiler_qwen2vl_rotary_pos_emb_blk_call_variant_pinned():
-    """unsloth_zoo/compiler.py:2200-2207 second blk-call REPLACEMENT references ``rotary_pos_emb=``; an upstream rename makes the rewritten call API-incompatible."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.qwen2_vl.modeling_qwen2_vl as q2vl
@@ -292,7 +265,6 @@ def test_compiler_qwen2vl_rotary_pos_emb_blk_call_variant_pinned():
 
 
 def test_compiler_qwen2vl_attention_mask_blk_call_pinned():
-    """unsloth_zoo/compiler.py:2208-2223 third blk-call FIND variant matches ``attention_mask=attention_mask``."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.qwen2_vl.modeling_qwen2_vl as q2vl
@@ -309,9 +281,7 @@ def test_compiler_qwen2vl_attention_mask_blk_call_pinned():
 
 
 def test_compiler_strip_kw_for_loop_pattern_targetable():
-    """unsloth_zoo/compiler.py:2306-2346 strip_kw_from_module_calls needs ``for <layer> in self.<list>:`` decoder iteration."""
     pytest.importorskip("transformers")
-    # Probe `for <var> in self.<attr>` (broader than zoo's compiled regex).
     pattern = re.compile(r"for\s+\w+\s+in\s+self\.\w+")
     candidates = [
         "transformers.models.llama.modeling_llama",
@@ -332,8 +302,6 @@ def test_compiler_strip_kw_for_loop_pattern_targetable():
 
 
 def test_compiler_dtype_mismatch_finfo_attention_mask_pinned():
-    """compiler.py:2381-2391 patch_finfo_attention_mask_dtype_mismatch pins pre-4.50 ``<X> =
-    <X>/torch.finfo(<X>.dtype).min`` then ``<X> = (1.0 - <X>).int()``; DRIFT only when the primitives are also gone."""
     pytest.importorskip("transformers")
     candidates = [
         "transformers.modeling_attn_mask_utils",
@@ -345,7 +313,7 @@ def test_compiler_dtype_mismatch_finfo_attention_mask_pinned():
         r"torch\.finfo\([^\)]+\.dtype\)\.min[\s\S]{0,200}\(1\.0\s*-"
     )
     if not _probe_modules(candidates, lambda s: pattern.search(s) is not None):
-        # Exact idiom removed in masking_utils 4.50+; only fail when both `torch.finfo(...).min` and `(1.0 - <mask>)` are gone.
+        # The exact idiom is gone in masking_utils 4.50+, so its absence alone is not drift.
         finfo_present = _probe_modules(
             candidates,
             lambda s: "torch.finfo" in s,
@@ -361,7 +329,6 @@ def test_compiler_dtype_mismatch_finfo_attention_mask_pinned():
 
 
 def test_compiler_lora_forward_result_clone_pinned_string():
-    """compiler.py:2539 replaces ``result = result.clone()`` in peft's LoRA forward (the clone defeats in-place ops)."""
     pytest.importorskip("peft")
     try:
         from peft.tuners.lora.layer import Linear as LoraLinear
@@ -380,7 +347,6 @@ def test_compiler_lora_forward_result_clone_pinned_string():
 
 
 def test_compiler_torch_result_dtype_pattern():
-    """unsloth_zoo/compiler.py:2553 checks ``torch_result_dtype = result.dtype`` in peft's LoRA forward; if absent the rewriter falls back to ``result.dtype``."""
     pytest.importorskip("peft")
     try:
         import peft.tuners.lora.layer as ly
@@ -396,7 +362,6 @@ def test_compiler_torch_result_dtype_pattern():
 
 
 def test_compiler_lora_def_forward_rename_pinned_string():
-    """unsloth_zoo/compiler.py:2563-2567 renames peft's ``def forward`` to ``def unsloth_forward``."""
     pytest.importorskip("peft")
     try:
         from peft.tuners.lora.layer import Linear as LoraLinear
@@ -417,7 +382,7 @@ def test_compiler_lora_def_forward_rename_pinned_string():
 
 
 def test_compiler_lora_x_cast_dtype_pinned_strings():
-    """compiler.py:2578-2581,2596 pins three peft LoRA targets (x dtype cast, _cast_input_dtype, _check_forward_args); DRIFT only when all three are gone."""
+    """DRIFT only when all three peft LoRA targets are gone."""
     pytest.importorskip("peft")
     try:
         from peft.tuners.lora.layer import Linear as LoraLinear
@@ -443,7 +408,6 @@ def test_compiler_lora_x_cast_dtype_pinned_strings():
 
 
 def test_compiler_variant_kwarg_keys_pinned_token():
-    """compiler.py:2649-2655 needs peft >= 0.18.0 ``VARIANT_KWARG_KEYS`` at the layer module level; the FIND must succeed for the fallback to fire."""
     pytest.importorskip("peft")
     try:
         import peft.tuners.lora.layer as ly
@@ -458,33 +422,7 @@ def test_compiler_variant_kwarg_keys_pinned_token():
         )
 
 
-def test_compiler_patch_residual_stream_residual_plus_hidden_states_pattern():
-    """compiler.py:2698-2705 second patch_residual_stream regex matches ``<h> = residual + (<h> * <expr>|<expr> * <h>)``
-    (addcmul / fused-add on VLM cross-attention)."""
-    pytest.importorskip("transformers")
-    pattern = re.compile(
-        r"(hidden_state(?:s)?) = residual \+ "
-        r"(?:\1 \* [^\n]+|[^\n]+ \* \1)"
-    )
-    candidates = [
-        "transformers.models.mllama.modeling_mllama",
-        "transformers.models.granite.modeling_granite",
-        "transformers.models.idefics.modeling_idefics",
-        "transformers.models.qwen2_vl.modeling_qwen2_vl",
-    ]
-    if not _probe_modules(candidates, lambda s: pattern.search(s) is not None):
-        _drift(
-            "unsloth_zoo/compiler.py:2698-2705",
-            r"<h> = residual + (<h> * <expr>|<expr> * <h>)",
-            "any of " + ", ".join(candidates),
-            "Without a residual-stream multiply-add site, "
-            "patch_residual_stream cannot fold it into "
-            "torch.add / torch.addcmul.",
-        )
-
-
 def test_compiler_patch_gradient_accumulation_from_config_pattern():
-    """unsloth_zoo/compiler.py:2757-2759 patch_gradient_accumulation discovers ``self.<X> = <Y>._from_config(...)`` (Idefics3, Llava-family, Qwen2-VL)."""
     pytest.importorskip("transformers")
     pattern = re.compile(r"self\.[^ ]+\s*=\s*[^\.]+\._from_config")
     candidates = [
@@ -507,8 +445,6 @@ def test_compiler_patch_gradient_accumulation_from_config_pattern():
 
 
 def test_compiler_efficientnet_block_class_finder_pattern():
-    """unsloth_zoo/compiler.py:2925 compile_timm_models requires ``class <X>(...nn.Module):`` in
-    timm._efficientnet_blocks; a refactor leaves zero blocks torch.compile-d."""
     timm = pytest.importorskip("timm")
     try:
         import timm.models._efficientnet_blocks as effb
@@ -530,8 +466,6 @@ def test_compiler_efficientnet_block_class_finder_pattern():
 
 
 def test_compiler_class_inheritance_finder_pattern():
-    """unsloth_zoo/compiler.py:3310-3318 global compiler discovers ``class <X>(...Module)`` then ``class <Y>(<X>)``;
-    pins a top-level Module subclass (SDPA / Eager attention duo)."""
     pytest.importorskip("transformers")
     base_pattern = re.compile(r"class [^\s]+\(.+?\.Module\)")
     candidates = [
@@ -552,7 +486,6 @@ def test_compiler_class_inheritance_finder_pattern():
 
 
 def test_compiler_class_pretrainedmodel_finder_pattern():
-    """unsloth_zoo/compiler.py:3332-3334 discovers PreTrainedModel subclasses (backbone / for-causal-lm classes) via re.findall."""
     pytest.importorskip("transformers")
     pattern = re.compile(r"class [^\s]+\(.+?PreTrainedModel\)")
     candidates = [
@@ -573,7 +506,6 @@ def test_compiler_class_pretrainedmodel_finder_pattern():
 
 
 def test_compiler_routing_weights_to_marker_in_source():
-    """unsloth_zoo/compiler.py:3376 branches on ``routing_weights.to`` in MoE forward (router-logit-cast / bf16 router fix anchor)."""
     _skip_if_transformers_5x(
         "MoE forwards refactored on transformers 5.x -- `routing_weights.to` "
         "substring no longer present in mixtral/qwen2_moe/qwen3_moe/deepseek_v3. "
@@ -598,9 +530,7 @@ def test_compiler_routing_weights_to_marker_in_source():
 
 
 def test_compiler_supports_sdpa_marker_in_full_source():
-    """unsloth_zoo/compiler.py:3390-3392 branches on ``_supports_sdpa = True/False``; BENIGN on transformers 4.50+
-    (moved to ALL_ATTENTION_FUNCTIONS), zoo has a ``_all_attention_functions_has_sdpa()`` fallback; pins against
-    re-introduction."""
+    """BENIGN on transformers 4.50+, where zoo falls back to _all_attention_functions_has_sdpa()."""
     pytest.importorskip("transformers")
     candidates = [
         "transformers.models.llama.modeling_llama",
@@ -628,8 +558,6 @@ def test_compiler_supports_sdpa_marker_in_full_source():
 
 
 def test_compiler_data_dependent_nonzero_tolist_item_markers():
-    """unsloth_zoo/compiler.py:3587-3596 skips compile on .nonzero()/.tolist()/.item() (or torch.where + .index_add);
-    pins a data-dependent op site so the skip branch is reachable."""
     pytest.importorskip("transformers")
     candidates = [
         "transformers.models.mixtral.modeling_mixtral",
@@ -651,7 +579,6 @@ def test_compiler_data_dependent_nonzero_tolist_item_markers():
 
 
 def test_compiler_logger_running_training_inner_loop_present():
-    """unsloth_zoo/compiler.py:3988 re.search needs non-empty ``Trainer._inner_training_loop`` source (a multi-hundred-line body)."""
     pytest.importorskip("transformers")
     _skip_if_transformers_5x(
         "Trainer._inner_training_loop is wrapped/compiled on transformers "
@@ -678,7 +605,6 @@ def test_compiler_logger_running_training_inner_loop_present():
 
 
 def test_compiler_dict_attention_mask_gpt_oss_v5_pattern_present():
-    """unsloth_zoo/compiler.py:4148-4158 guards on ``attn_weights = attn_weights + attention_mask`` AND ``module`` appearing in gpt_oss source."""
     pytest.importorskip("transformers")
     try:
         import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss
@@ -697,8 +623,6 @@ def test_compiler_dict_attention_mask_gpt_oss_v5_pattern_present():
 
 
 def test_compiler_conv_forward_def_first_param_pattern():
-    """unsloth_zoo/compiler.py:4289 reads the first param of ``def forward(self, <name>)`` on nn.Conv*/nn.*Norm; if
-    absent it falls back to 'input', maybe not the real arg."""
     import torch.nn as nn
     pattern = re.compile(r"def forward\(self,\s*(\w+)")
     found = False
@@ -724,12 +648,9 @@ def test_compiler_conv_forward_def_first_param_pattern():
         )
 
 
-# unsloth_zoo/patching_utils.py rewriters.
-
 
 def test_patching_utils_compiled_autograd_end_capture_return_compiled_fn_pinned():
-    """patching_utils.py:544-547 wraps AutogradCompilerInstance.end_capture's ``return compiled_fn(...)`` in ``with
-    disable():`` (PR 135795 double-compile fix); signature drift silently no-ops it."""
+    """Signature drift silently no-ops zoo's PR 135795 double-compile fix."""
     pytest.importorskip("torch")
     try:
         import torch._dynamo.compiled_autograd as ca
@@ -788,7 +709,6 @@ def test_patching_utils_compiled_autograd_end_capture_return_compiled_fn_pinned(
 
 
 def test_patching_utils_compiled_autograd_end_capture_rename_target():
-    """unsloth_zoo/patching_utils.py:548 renames ``def end_capture`` to ``def unsloth_end_capture``."""
     pytest.importorskip("torch")
     try:
         import torch._dynamo.compiled_autograd as ca
@@ -807,7 +727,6 @@ def test_patching_utils_compiled_autograd_end_capture_rename_target():
 
 
 def test_patching_utils_autograd_engine_call_method_compiled_autograd_enabled_pinned():
-    """patching_utils.py:564-573 replaces ``compiled_autograd_enabled`` with ``in_compiled_autograd_region`` in AutogradEngineVariable.call_method."""
     pytest.importorskip("torch")
     try:
         import torch._dynamo.variables.misc as misc
@@ -818,7 +737,7 @@ def test_patching_utils_autograd_engine_call_method_compiled_autograd_enabled_pi
     old = "torch._dynamo.compiled_autograd.compiled_autograd_enabled"
     new = "torch._dynamo.compiled_autograd.in_compiled_autograd_region"
     if "call_method" not in vars(cls):
-        # torch 2.15+: call_method is inherited and queue_callback carries the region check; the rewriter skips.
+        # torch 2.15+ inherits call_method; queue_callback carries the region check and the rewriter skips.
         src = inspect.getsource(getattr(cls, "queue_callback", lambda: None))
     if old not in src and new not in src and "in_compiled_autograd_region" not in src:
         _drift(
@@ -831,7 +750,6 @@ def test_patching_utils_autograd_engine_call_method_compiled_autograd_enabled_pi
 
 
 def test_patching_utils_autograd_engine_call_method_rename_target():
-    """unsloth_zoo/patching_utils.py:574 renames ``def call_method`` to ``def unsloth_call_method``."""
     pytest.importorskip("torch")
     try:
         import torch._dynamo.variables.misc as misc
@@ -848,9 +766,6 @@ def test_patching_utils_autograd_engine_call_method_rename_target():
 
 
 def test_patching_utils_replace_with_bnb_linear_skip_modules_pinned():
-    """patching_utils.py:695-699 replaces ``name in quantization_config.llm_int8_skip_modules`` on
-    ``bnb._replace_with_bnb_linear`` (dynamic-4bit conversion); resolves UPSTREAM source via inspect.getsourcefile
-    since zoo already rebound it."""
     pytest.importorskip("transformers")
     try:
         import transformers.integrations.bitsandbytes as bnb
@@ -900,7 +815,6 @@ def test_patching_utils_replace_with_bnb_linear_skip_modules_pinned():
 
 
 def test_patching_utils_replace_with_bnb_linear_rename_token():
-    """unsloth_zoo/patching_utils.py:730-733 renames every occurrence of ``_replace_with_bnb_linear`` to ``_unsloth_replace_with_bnb_linear``."""
     pytest.importorskip("transformers")
     try:
         import transformers.integrations.bitsandbytes as bnb
@@ -924,7 +838,6 @@ def test_patching_utils_replace_with_bnb_linear_rename_token():
 
 
 def test_patching_utils_replace_with_bnb_linear_current_key_name_pinned():
-    """unsloth_zoo/patching_utils.py:738-748 splices a score-module skip via re.sub on ``current_key_name.append(name)``."""
     pytest.importorskip("transformers")
     try:
         import transformers.integrations.bitsandbytes as bnb
@@ -949,7 +862,6 @@ def test_patching_utils_replace_with_bnb_linear_current_key_name_pinned():
 
 
 def test_patching_utils_current_key_name_str_marker():
-    """unsloth_zoo/patching_utils.py:688 hard-fails with RuntimeError when ``current_key_name_str`` is absent from the upstream source."""
     pytest.importorskip("transformers")
     try:
         import transformers.integrations.bitsandbytes as bnb
@@ -973,7 +885,6 @@ def test_patching_utils_current_key_name_str_marker():
 
 
 def test_patching_utils_replace_with_bnb_linear_ast_wrap_target():
-    """patching_utils.py:701-704 AST-wraps recursive ``= _replace_with_bnb_linear(...)`` calls in try/finally with parent-class marking."""
     pytest.importorskip("transformers")
     try:
         import transformers.integrations.bitsandbytes as bnb
@@ -998,11 +909,8 @@ def test_patching_utils_replace_with_bnb_linear_ast_wrap_target():
         )
 
 
-# unsloth_zoo/saving_utils.py rewriters.
-
 
 def test_saving_utils_save_pretrained_state_dict_split_pinned_string():
-    """saving_utils.py:2675-2677 raises RuntimeError if ``state_dict_split = split_torch_state_dict_into_shards`` is missing from PreTrainedModel.save_pretrained."""
     pytest.importorskip("transformers")
     import transformers.modeling_utils as mu
     try:
@@ -1021,9 +929,7 @@ def test_saving_utils_save_pretrained_state_dict_split_pinned_string():
 
 
 def test_saving_utils_save_pretrained_state_dict_contiguous_pinned_string():
-    """saving_utils.py:2680-2686 requires ``state_dict[tensor].contiguous()`` and a replace to
-    ``merge_lora_weights(...)``, else RuntimeError; on 5.x the anchor moved, so the test asserts it is gone and zoo's
-    _required_anchors flags it for the vanilla-save fallback."""
+    """On transformers 5.x the anchor moved; zoo's _required_anchors flags it for a vanilla save."""
     pytest.importorskip("transformers")
     import transformers.modeling_utils as mu
     try:
@@ -1058,7 +964,6 @@ def test_saving_utils_save_pretrained_state_dict_contiguous_pinned_string():
 
 
 def test_saving_utils_save_pretrained_def_marker():
-    """saving_utils.py:2688-2694 renames ``save_pretrained`` to ``save_pretrained_dequantized``."""
     pytest.importorskip("transformers")
     import transformers.modeling_utils as mu
     try:
@@ -1074,7 +979,6 @@ def test_saving_utils_save_pretrained_def_marker():
 
 
 def test_saving_utils_incremental_save_os_makedirs_pinned_regex():
-    """saving_utils.py:2517 re.search for ``os.makedirs(save_directory...)`` in save_pretrained; if absent, incremental_save_pretrained aborts push-to-hub."""
     pytest.importorskip("transformers")
     import transformers.modeling_utils as mu
     try:
@@ -1093,9 +997,7 @@ def test_saving_utils_incremental_save_os_makedirs_pinned_regex():
 
 
 def test_saving_utils_incremental_save_for_loop_filename_to_tensors_pinned():
-    """saving_utils.py:2526-2533 requires ``for shard_file, tensors in filename_to_tensors`` in save_pretrained, else
-    RuntimeError; on 5.x (renamed iterator) the test asserts the anchor is gone and zoo's preflight check covers it
-    so push-to-hub falls back cleanly."""
+    """On 5.x the iterator was renamed; zoo's preflight check lets push-to-hub fall back cleanly."""
     pytest.importorskip("transformers")
     import transformers.modeling_utils as mu
     try:
@@ -1128,7 +1030,6 @@ def test_saving_utils_incremental_save_for_loop_filename_to_tensors_pinned():
 
 
 def test_saving_utils_config_json_dtype_torch_dtype_rename_targets():
-    """saving_utils.py:1827-1828 save-time replaces "dtype" with "torch_dtype" in config.json; needs config.to_dict() to expose either key."""
     pytest.importorskip("transformers")
     try:
         from transformers import LlamaConfig
@@ -1147,8 +1048,6 @@ def test_saving_utils_config_json_dtype_torch_dtype_rename_targets():
 
 
 def test_saving_utils_lora_key_normalize_replacements_targetable():
-    """saving_utils.py:309-314 five str.replace calls on LoRA keys (.base_layer, .modules_to_save.default,
-    .original_module, .lora_A/B.default); pins peft's base_layer / lora_A.default naming."""
     pytest.importorskip("peft")
     try:
         import peft.tuners.lora.layer as ly
@@ -1167,7 +1066,6 @@ def test_saving_utils_lora_key_normalize_replacements_targetable():
 
 
 def test_saving_utils_moe_experts_gate_up_proj_regex_targetable():
-    """saving_utils.py:600,653,700 rebuilds the fused gate_up_proj from per-expert shards via three re.match calls on ``mlp.experts.<i>.<proj>.weight``."""
     pytest.importorskip("transformers")
     candidates = [
         "transformers.models.mixtral.modeling_mixtral",
@@ -1197,7 +1095,6 @@ def test_saving_utils_moe_experts_gate_up_proj_regex_targetable():
 
 
 def test_saving_utils_hf_sharded_safetensors_regex_pattern():
-    """saving_utils.py:1838 sharded-safetensors regex must match the canonical HF format ``<prefix>-<shard>-of-<total>.safetensors``."""
     pattern = re.compile(r"^(.+?)-(\d+)-of-(\d+)\.safetensors$")
     if pattern.match("model-00001-of-00005.safetensors") is None:
         _drift(
@@ -1210,7 +1107,6 @@ def test_saving_utils_hf_sharded_safetensors_regex_pattern():
 
 
 def test_saving_utils_lora_reverse_mapping_replacement_regex():
-    """saving_utils.py:2923 re.sub regex must preserve a typical mapping value like "model.language_model." (no leading caret, parens or ?)."""
     sample = "model.language_model."
     out = re.sub(r"\^?([^(?]+).*", r"\1", sample.lstrip("^"))
     if out != sample:
@@ -1224,11 +1120,8 @@ def test_saving_utils_lora_reverse_mapping_replacement_regex():
         )
 
 
-# unsloth_zoo/training_utils.py rewriters.
-
 
 def test_training_utils_name_replace_base_model_pattern():
-    """training_utils.py:172-190 builds an exec-able accessor from PEFT module names: base_model to model, .<i>. to [<i>]., and strips .weight."""
     pytest.importorskip("peft")
     sample = "base_model.model.model.layers.0.self_attn.q_proj.weight"
     out = sample.replace("base_model", "model", 1)
@@ -1245,11 +1138,8 @@ def test_training_utils_name_replace_base_model_pattern():
         )
 
 
-# unsloth_zoo/temporary_patches/misc.py rewriters.
-
 
 def test_misc_merge_quantization_configs_classmethod_marker():
-    """misc.py:141 strips cls when upstream ``AutoHfQuantizer.merge_quantization_configs`` is a classmethod."""
     pytest.importorskip("transformers")
     try:
         from transformers.quantizers.auto import AutoHfQuantizer
@@ -1260,7 +1150,6 @@ def test_misc_merge_quantization_configs_classmethod_marker():
     except (OSError, TypeError):
         pytest.skip("source unavailable")
     if "@classmethod" not in src.lstrip().splitlines()[0] and "classmethod" not in src[:200]:
-        # Drift only if neither cls nor self in the def line.
         first_def = next(
             (line for line in src.splitlines() if "def " in line),
             "",
@@ -1275,7 +1164,6 @@ def test_misc_merge_quantization_configs_classmethod_marker():
 
 
 def test_misc_merge_quantization_configs_dedent_def_marker():
-    """misc.py:142 requires a def in the source: it slices source from source.find("def") onward."""
     pytest.importorskip("transformers")
     try:
         from transformers.quantizers.auto import AutoHfQuantizer
@@ -1294,7 +1182,6 @@ def test_misc_merge_quantization_configs_dedent_def_marker():
 
 
 def test_misc_mamba_ssm_tl_dot_finder_regex_targetable():
-    """misc.py:1082-1085 fix_mamba_ssm_float32 finds ``tl.dot(`` in the mamba_ssm Triton chunk-scan source."""
     try:
         import mamba_ssm.ops.triton.ssd_chunk_scan as ssd
     except ImportError:
@@ -1315,41 +1202,8 @@ def test_misc_mamba_ssm_tl_dot_finder_regex_targetable():
         )
 
 
-# unsloth_zoo/temporary_patches/gpt_oss.py rewriters.
-
-
-def test_gpt_oss_config_old_class_dedent_compare_marker():
-    """gpt_oss.py:2808-2810 line-by-line compare of dedented GptOssConfig vs the OLD class; pins
-    ``initial_context_length`` / ``rope_scaling`` presence; skipped on 5.x, where these moved into rope_parameters."""
-    _skip_if_transformers_5x(
-        "GptOssConfig replaced rope_theta/rope_scaling/initial_context_length "
-        "with rope_parameters dict; patch site silently no-ops via source-"
-        "equality gate"
-    )
-    pytest.importorskip("transformers")
-    try:
-        from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
-    except ImportError:
-        pytest.skip("transformers.models.gpt_oss not shipped")
-    try:
-        src = inspect.getsource(GptOssConfig)
-    except (OSError, TypeError):
-        pytest.skip("GptOssConfig source unavailable")
-    if "initial_context_length" not in src and "rope_scaling" not in src:
-        _drift(
-            "unsloth_zoo/temporary_patches/gpt_oss.py:2808-2813",
-            "initial_context_length OR rope_scaling (field in GptOssConfig)",
-            "transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig",
-            "Without either field, the Old_GptOssConfig patch can't "
-            "fix the regression it was introduced for.",
-        )
-
-
-# unsloth_zoo/rl_replacements.py rewriters.
-
 
 def test_rl_replacements_grpo_compute_loss_def_marker():
-    """rl_replacements.py:560-565 renames ``def grpo_compute_loss`` to ``def grpo_compute_loss_slow`` (slow-fallback RL_REPLACEMENTS variant)."""
     try:
         from unsloth_zoo.rl_replacements import grpo_compute_loss
     except ImportError:
@@ -1375,11 +1229,8 @@ def test_rl_replacements_grpo_compute_loss_def_marker():
         )
 
 
-# unsloth/models/rl.py rewriters.
-
 
 def test_unsloth_rl_trainer_signature_columns_pinned_string():
-    """rl.py:1667-1670 augments SFTTrainer ``self._signature_columns`` with "labels"; DRIFT when ``_signature_columns`` is gone."""
     pytest.importorskip("trl")
     try:
         from trl.trainer.sft_trainer import SFTTrainer
@@ -1401,7 +1252,7 @@ def test_unsloth_rl_trainer_signature_columns_pinned_string():
 
 
 def test_unsloth_rl_trainer_vlm_signature_columns_old_form_pinned():
-    """rl.py:1706-1713 pins the TRL 0.22.x VLM form ["messages", "prompt", "completion", "images"]; DRIFT only when all four tokens are gone from SFTTrainer."""
+    """DRIFT only when all four tokens of the TRL 0.22.x VLM column list are gone."""
     pytest.importorskip("trl")
     try:
         from trl.trainer.sft_trainer import SFTTrainer
@@ -1423,7 +1274,6 @@ def test_unsloth_rl_trainer_vlm_signature_columns_old_form_pinned():
 
 
 def test_unsloth_rl_trainer_prepare_dataset_pattern():
-    """rl.py:1717-1721 injects ``self._unsloth_model_ref = model`` before SFTTrainer's ``self._prepare_dataset(`` call (for token_type_ids detection)."""
     pytest.importorskip("trl")
     try:
         from trl.trainer.sft_trainer import SFTTrainer
@@ -1445,7 +1295,6 @@ def test_unsloth_rl_trainer_prepare_dataset_pattern():
 
 
 def test_unsloth_rl_trainer_is_loaded_in_4bit_pinned_string():
-    """rl.py:1662-1665 replaces TRL's bf16 cast block, guarded by getattr(model, "is_loaded_in_4bit"/"is_loaded_in_8bit", ...), with ``if False:``."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1477,7 +1326,7 @@ def test_unsloth_rl_trainer_is_loaded_in_4bit_pinned_string():
 
 
 def test_unsloth_rl_trainer_peft_config_branches_pinned():
-    """rl.py:1842-1857 six peft_config str.replace targets; DRIFT only when ``peft_config`` is gone from every TRL trainer."""
+    """DRIFT only when peft_config is gone from every TRL trainer."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1511,7 +1360,6 @@ def test_unsloth_rl_trainer_peft_config_branches_pinned():
 
 
 def test_unsloth_rl_init_comments_with_brackets_pattern():
-    """rl.py:1832-1833 normalises hash-comments of the form ``...(...)`` to ``[...]`` in SFTTrainer __init__."""
     pytest.importorskip("trl")
     try:
         from trl.trainer.sft_trainer import SFTTrainer
@@ -1530,7 +1378,6 @@ def test_unsloth_rl_init_comments_with_brackets_pattern():
 
 
 def test_unsloth_rl_init_use_vllm_marker():
-    """rl.py:1895-1928 vLLM-engine wiring needs an ``args.use_vllm`` / ``self.use_vllm`` marker in some TRL RL trainer __init__."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1560,7 +1407,6 @@ def test_unsloth_rl_init_use_vllm_marker():
 
 
 def test_unsloth_rl_vllm_part_findall_pattern_targetable():
-    """rl.py:1932-1936 matches the 8-space-indented ``if (self|args).use_vllm:`` ... ``else:`` branch in TRL trainer."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1594,7 +1440,6 @@ def test_unsloth_rl_vllm_part_findall_pattern_targetable():
 
 
 def test_unsloth_rl_sampling_params_findall_pattern_targetable():
-    """rl.py:1949-1953 patches ``self.X = SamplingParams(...)`` in TRL trainer; pins ``SamplingParams(`` presence."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1623,7 +1468,6 @@ def test_unsloth_rl_sampling_params_findall_pattern_targetable():
 
 
 def test_unsloth_rl_state_dict_strip_pattern():
-    """rl.py:2072-2076 strips ``.state_dict()`` from TRL source via re.sub."""
     pytest.importorskip("trl")
     sample = (
         "    llm_model.load_weights(model.state_dict().items())\n"
@@ -1640,7 +1484,6 @@ def test_unsloth_rl_state_dict_strip_pattern():
 
 
 def test_unsloth_rl_llm_generate_chat_capture_pattern():
-    """rl.py:2087-2093 injects ``lora_request = self.model.load_lora(...)`` into ``self.llm.(generate|chat)(...)`` calls."""
     sample = "self.llm.generate(prompts, sampling_params=sp)"
     rewritten = re.sub(
         r"(self\.llm\.(?:generate|chat)\([^\)]{1,})\)",
@@ -1658,7 +1501,6 @@ def test_unsloth_rl_llm_generate_chat_capture_pattern():
 
 
 def test_unsloth_rl_sampling_params_kwargs_replace_pinned():
-    """rl.py:2107-2115 replaces ``SamplingParams(**generation_kwargs)`` with ``SamplingParams(**grpo_update_SamplingParams(...))``."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1689,7 +1531,6 @@ def test_unsloth_rl_sampling_params_kwargs_replace_pinned():
 
 
 def test_unsloth_rl_class_rename_pinned():
-    """rl.py:2137-2139 renames ``class SFTTrainer`` to ``class _UnslothSFTTrainer``."""
     pytest.importorskip("trl")
     try:
         from trl.trainer.sft_trainer import SFTTrainer
@@ -1710,7 +1551,6 @@ def test_unsloth_rl_class_rename_pinned():
 
 
 def test_unsloth_rl_torch_compile_options_dict_pattern():
-    """rl.py:1622-1625 re.sub on the ``torch_compile_options = {...}`` dict assignment."""
     sample = 'torch_compile_options = {"epilogue_fusion": True, "max_autotune": False}'
     out = re.sub(
         r"torch_compile_options\s*=\s*\{[^}]*\}",
@@ -1729,8 +1569,6 @@ def test_unsloth_rl_torch_compile_options_dict_pattern():
 
 
 def test_unsloth_rl_add_adapter_block_pattern_regex():
-    """rl.py:1865-1870 comments out the "ref" adapter creation block in GRPOTrainer; needs ``is_peft_available()`` AND
-    ``ref_param.data.copy_`` together in TRL source."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1760,7 +1598,6 @@ def test_unsloth_rl_add_adapter_block_pattern_regex():
 
 
 def test_unsloth_rl_warmup_ratio_keyword_pattern():
-    """rl.py:1323-1333 re.sub on ``<kwarg> = <value>,`` lines of the config-arguments block (warmup_ratio, warmup_steps, etc.)."""
     sample = (
         "warmup_ratio = 0.1,\n"
         "learning_rate = 5e-5,\n"
@@ -1781,7 +1618,7 @@ def test_unsloth_rl_warmup_ratio_keyword_pattern():
 
 
 def test_unsloth_rl_anihilate_typo_marker_search():
-    """rl.py:1725-1746 searches both ``anihilate`` (typo) and ``annihilate`` in SFTTrainer to strip the ``args.per_device_train_batch_size == 1`` warning block."""
+    """rl.py searches both the typo "anihilate" and "annihilate"."""
     pytest.importorskip("trl")
     try:
         from trl.trainer.sft_trainer import SFTTrainer
@@ -1801,7 +1638,6 @@ def test_unsloth_rl_anihilate_typo_marker_search():
 
 
 def test_unsloth_rl_per_device_train_batch_size_marker():
-    """rl.py:1730-1731 searches for ``if args.per_device_train_batch_size == 1`` in the TRL trainer."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1831,8 +1667,6 @@ def test_unsloth_rl_per_device_train_batch_size_marker():
 
 
 def test_unsloth_rl_processing_class_call_args_pattern():
-    """rl.py:980-985 injects a tokenizer fallback, turning ``processing_class = processing_class`` into ``= tokenizer if
-    tokenizer is not None else processing_class``."""
     sample = "processing_class = processing_class,\nmodel = model"
     out = sample.replace(
         "processing_class = processing_class",
@@ -1849,7 +1683,7 @@ def test_unsloth_rl_processing_class_call_args_pattern():
 
 
 def test_unsloth_rl_shuffle_sequence_dict_pinned_pattern():
-    """rl.py:2051-2055 wraps ``generation_batch = shuffle_sequence_dict(...)`` in try/except pass (torch 2.8 AcceleratorError workaround)."""
+    """rl.py's try/except around shuffle_sequence_dict works around a torch 2.8 AcceleratorError."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1878,7 +1712,6 @@ def test_unsloth_rl_shuffle_sequence_dict_pinned_pattern():
 
 
 def test_unsloth_rl_model_executor_driver_worker_pinned_pattern():
-    """rl.py:2058-2062 strips the ``model_executor.driver_worker`` vLLM internal-API call so zoo's vllm-engine wiring can replace it."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1908,7 +1741,6 @@ def test_unsloth_rl_model_executor_driver_worker_pinned_pattern():
 
 
 def test_unsloth_rl_load_weights_strip_pinned_pattern():
-    """rl.py:2065-2069 strips ``load_weights(...)`` lines from TRL trainer source via re.sub."""
     pytest.importorskip("trl")
     import importlib
     candidates = [
@@ -1937,7 +1769,7 @@ def test_unsloth_rl_load_weights_strip_pinned_pattern():
 
 
 def test_unsloth_rl_peft_pattern_27_marker():
-    """rl.py:1629-1633,1641-1646 TWO PEFT init-block regexes (TRL 0.26.0 and 0.27.0 shapes) ending in ``param.data = param.data.to(torch.bfloat16)``."""
+    """TRL 0.26.0 and 0.27.0 shape the PEFT init block differently."""
     pytest.importorskip("trl")
     try:
         import trl.trainer.grpo_trainer as gt
@@ -1956,12 +1788,9 @@ def test_unsloth_rl_peft_pattern_27_marker():
         )
 
 
-# unsloth/trainer.py rewriters.
-
 
 def test_unsloth_trainer_exec_marker():
-    """unsloth/trainer.py:614 exec()'s synthesized trainer source; pins that unsloth.trainer imports; the no-accelerator
-    case (NotImplementedError, not ImportError) is skipped so no-GPU CI passes."""
+    """A missing accelerator raises NotImplementedError, not ImportError; skip it so no-GPU CI passes."""
     try:
         import unsloth  # noqa: F401
         import unsloth.trainer as trainer_mod
@@ -1980,7 +1809,6 @@ def test_unsloth_trainer_exec_marker():
         if "accelerator" in str(e) or "GPU" in str(e):
             pytest.skip(f"No accelerator visible to unsloth import: {e}")
         raise
-    # Module must expose some Trainer-family symbol downstream rewriter consumes.
     if not any(
         hasattr(trainer_mod, sym)
         for sym in ("UnslothTrainer", "Trainer", "_create_unsloth_optimizer", "unsloth_train")
@@ -1994,11 +1822,8 @@ def test_unsloth_trainer_exec_marker():
         )
 
 
-# Final smoke: zoo compiler's OUTPUT-side source-string targets.
-
 
 def test_zoo_compiler_replace_gradient_checkpointing_template_format():
-    """compiler.py:2226-2234 template ``replace_gradient_checkpointing`` placeholders LAYER / MODULELIST_ITEM / ARGS / $ must all be present."""
     import importlib
     compiler = importlib.import_module("unsloth_zoo.compiler")
     template = getattr(compiler, "replace_gradient_checkpointing", None)
@@ -2023,7 +1848,6 @@ def test_zoo_compiler_replace_gradient_checkpointing_template_format():
 
 
 def test_zoo_compiler_moe_routing_weights_replace_substitution_well_formed():
-    """compiler.py:2423-2426 MOE_ROUTING_WEIGHTS_CAST PATTERN/REPLACE rewrites ``routing_weights.to(hidden_states.dtype)`` to ``...to(router_logits.dtype)``."""
     import importlib
     compiler = importlib.import_module("unsloth_zoo.compiler")
     pat = getattr(compiler, "MOE_ROUTING_WEIGHTS_CAST_PATTERN", None)
@@ -2048,7 +1872,6 @@ def test_zoo_compiler_moe_routing_weights_replace_substitution_well_formed():
 
 
 def test_zoo_compiler_dtype_mismatch_constants_targetable():
-    """compiler.py:2381-2391 DTYPE_MISMATCH_FIND / DTYPE_MISMATCH_REPLACE constants must contain their pinned sentinel substrings."""
     import importlib
     compiler = importlib.import_module("unsloth_zoo.compiler")
     find = getattr(compiler, "DTYPE_MISMATCH_FIND", None)

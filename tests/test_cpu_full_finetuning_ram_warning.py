@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""CPU float32 full finetuning warns before loading when weights, grads and AdamW states do not fit in free RAM (it
-would swap: Qwen3-0.6B on a 7 GB Apple M1 took 266 s per step). Every checkpoint is built locally: no hub access."""
 
 import pytest
 import torch
@@ -72,7 +56,6 @@ class _Captured(Exception):
 
 
 def _load(monkeypatch, path, ram, bf16, **kwargs):
-    """What the loader printed and the dtype it hands transformers, without building the model."""
     import transformers
     from unsloth_zoo.cpu import loader
     seen, printed = {}, []
@@ -115,7 +98,6 @@ def test_forced_float32_master_weights_warn_when_they_do_not_fit(tiny, monkeypat
 
 
 def test_bfloat16_fallback_does_not_warn(tiny, monkeypatch):
-    """Native bf16 and float32 too big: the loader already picks bfloat16 weights and says so."""
     dtype, out = _load(monkeypatch, tiny, _needed(tiny) // 2, True, full_finetuning = True)
     assert dtype == torch.bfloat16
     assert not _warned(out), out
@@ -138,8 +120,7 @@ def test_several_processes_do_not_warn(tiny, monkeypatch):
 
 @pytest.mark.parametrize("key", ["dtype", "torch_dtype"])
 def test_auto_dtype_sizes_the_dtype_that_loads(tiny, tiny_fp32, tiny_fp16, monkeypatch, key):
-    """dtype = "auto" loads the checkpoint's dtype: a bf16 checkpoint stays bf16 (no float32 state, no warning) even on a
-    CPU without native bf16, a float32 one is float32 even on a native-bf16 CPU, and float16 becomes the CPU's."""
+    """"auto" loads the checkpoint's dtype, except float16 becomes the CPU's."""
     low = _needed(tiny) // 2
     _, out = _load(monkeypatch, tiny, low, False, full_finetuning = True, **{key: "auto"})
     assert not _warned(out), out

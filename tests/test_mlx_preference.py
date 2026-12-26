@@ -1,4 +1,4 @@
-"""Focused behavioral coverage for MLX ORPO, DPO, and CPO."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -21,9 +21,7 @@ def _install_shim():
             or any(name == prefix or name.startswith(f"{prefix}.") for prefix in prefixes)
         )
 
-    # Saves unsloth_zoo.mlx.* entries too: dropping them lets the next importer build a new module, so earlier
-    # from-imports keep the old copy and gated-delta takes the cached path, not the VJP; serial runs never hit it, but
-    # under -n N --dist loadfile it depends on the worker.
+    # Restore unsloth_zoo.mlx.* too: a re-import splits module copies and fails under -n --dist loadfile.
     from mlx_simulation import (
         restore_modules,
         simulate_mlx_on_torch,
@@ -75,7 +73,6 @@ class MappingTokenizer:
 
 
 class CapturingTokenizer(Tokenizer):
-    """Records every rendering, so which messages were rendered is observable."""
 
     def __init__(self):
         self.calls = []
@@ -86,7 +83,7 @@ class CapturingTokenizer(Tokenizer):
 
 
 class SpecialTokenizer(Tokenizer):
-    """Character-level, but its add_special_tokens really adds a special token; the other test tokenizers ignore the flag, so overrides are indistinguishable."""
+    """add_special_tokens really adds a BOS here; other test tokenizers ignore it, hiding overrides."""
 
     bos_token = "<bos>"
     bos_token_id = 1
@@ -102,20 +99,19 @@ class SpecialTokenizer(Tokenizer):
 
 
 class DeclaredOnlyBosTokenizer(Tokenizer):
-    """Declares a bos_token_id that add_special_tokens never emits, as Phi-4-mini does; asking for the id alone would add a BOS for DPO only."""
+    """Declares a bos_token_id that add_special_tokens never emits, as Phi-4-mini does."""
 
     bos_token = None
     bos_token_id = 7
 
 
 class TrailingSpecialTokenizer(SpecialTokenizer):
-    """Also closes with its EOS, as tokenizers with add_eos_token set do."""
 
     trailing_special = True
 
 
 class TemplateScriptTokenizer(Tokenizer):
-    """Scripts the three renderings and merges; a template may re-render the prompt's last turn, and a merge can break character-prefix to token-prefix equality."""
+    """A template may re-render the prompt's last turn, and a merge can break token-prefix equality."""
 
     def __init__(self, renders, merges=()):
         self.renders = list(renders)
@@ -524,7 +520,6 @@ def test_an_inherited_max_length_says_it_narrowed_the_budget():
 def test_orpo_says_what_an_open_prompt_bound_costs_only_when_it_matters():
     from unsloth_zoo.mlx.preference import tokenize_preference_row
 
-    # A row that fits never consults the bound, so leaving it open still works.
     open_bound = policy("orpo", max_length=64, max_prompt_length=None)
     assert open_bound.max_prompt_length is None
     assert tokenize_preference_row(
@@ -585,7 +580,7 @@ SCRIPTED_ROW = {
 
 
 def test_orpo_scans_for_the_boundary_only_once_the_prompt_stops_being_a_prefix():
-    # Neither branch still starts with the rendered prompt, so a strict check would refuse a row that only has to split earlier.
+    # A strict prefix check would refuse a row that only has to split earlier.
     tokenized = tokenize(
         SCRIPTED_ROW, "orpo", append_eos=False, max_length=8, max_prompt_length=4,
         tokenizer=TemplateScriptTokenizer(["abc", "aXY", "aXZ"]),
@@ -596,7 +591,6 @@ def test_orpo_scans_for_the_boundary_only_once_the_prompt_stops_being_a_prefix()
 
 
 def test_orpo_keeps_only_the_boundary_both_branches_prove_shared():
-    # The boundaries disagree, so both prompts stop at the lower.
     tokenized = tokenize(
         SCRIPTED_ROW, "orpo", append_eos=False, max_length=8, max_prompt_length=4,
         tokenizer=TemplateScriptTokenizer(["ab", "abc", "aXc"]),
@@ -607,7 +601,6 @@ def test_orpo_keeps_only_the_boundary_both_branches_prove_shared():
 
 
 def test_dpo_clips_the_prompt_to_what_both_branches_still_agree_with():
-    # Mid-token clip: what DPO tolerates, and what the whole prompt would empty.
     tokenizer = TemplateScriptTokenizer(
         ["abXc", "abXd", "abXe"], merges=("Xc", "Xd", "Xe"),
     )
@@ -639,7 +632,7 @@ def test_the_dpo_prompt_keeps_its_bos_and_gains_no_trailing_special():
 
 
 def test_dpo_adds_no_bos_the_tokenizer_itself_would_not_emit():
-    """bos_token_id alone does not mean BOS is emitted; DPO must not re-add a BOS that SFT, ORPO and TRL's DPOTrainer leave out, or the objectives disagree."""
+    """bos_token_id alone does not mean BOS is emitted; SFT, ORPO and TRL's DPOTrainer add none."""
     tokenizer = DeclaredOnlyBosTokenizer()
     rows = {"prompt": "ab", "chosen": "cd", "rejected": "ef"}
     dpo = tokenize(rows, "dpo", tokenizer=tokenizer, append_eos=False,
@@ -651,7 +644,6 @@ def test_dpo_adds_no_bos_the_tokenizer_itself_would_not_emit():
 
 
 def test_dpo_still_adds_a_bos_the_tokenizer_does_emit():
-    """The converse: where add_special_tokens emits a BOS, DPO keeps it."""
     tokenizer = SpecialTokenizer()
     tokenized = tokenize(
         {"prompt": "ab", "chosen": "cd", "rejected": "ef"}, "dpo",
@@ -680,7 +672,6 @@ def test_an_explicit_partial_assistant_turn_is_finished_by_its_completions():
 def test_a_recovered_prompt_never_absorbs_its_completions():
     from unsloth_zoo.mlx.preference import tokenize_preference_row
 
-    # A recovered prompt's last assistant message is a whole turn.
     tokenizer = CapturingTokenizer()
     tokenize_preference_row(
         tokenizer,
@@ -811,7 +802,7 @@ def test_dpo_label_smoothing_matches_conservative_formula():
     assert int(weight) == 1
 
 
-# Run from TRL 0.23.1's own dpo_loss, not transcribed; the fourth pair pushes past 1 / beta where hinge clamps; the first three sort out of their order.
+# Run from TRL 0.23.1's dpo_loss; pair four passes 1/beta, where hinge clamps.
 _DPO_FIXTURE = dict(
     chosen=[-1.0, -2.5, -0.4, -0.2], rejected=[-1.8, -0.6, -2.2, -3.6],
     ref_chosen=[-1.3, -2.0, -0.9, -2.4], ref_rejected=[-1.1, -1.4, -2.6, -1.9],
@@ -883,7 +874,7 @@ def test_discopop_extreme_margins_have_finite_loss_and_gradients(tau):
     assert gradient.tolist() == pytest.approx(reference.grad.tolist(), rel=1e-5, abs=1e-6)
 
 
-# Run from TRL 0.24.0's own cpo_loss at beta 0.3, with smoothing 0.15 where it applies.
+# Run from TRL 0.24.0's cpo_loss at beta 0.3, with smoothing 0.15 where it applies.
 _TRL_CPO_LOSSES = {
     ("sigmoid", 0.0): (0.61633, 0.9327215, 0.5401627, 0.4609221),
     ("simpo", 0.0): (0.7925735, 1.204412, 0.6793472, 0.5445731),
@@ -985,7 +976,6 @@ def test_an_objective_is_valid_however_it_was_built():
         resolve_preference_objective("cpo", beta=0.1, loss_type="ipo",
                                      label_smoothing=0.1)
 
-    # A bound binds only where a loss reads the value.
     kept = PreferenceObjective(
         kind="dpo", beta=0.1, loss_types=["sigmoid", "exo_pair"],
         weights=[0.0, -1.0], discopop_tau=0.0)
@@ -1024,7 +1014,7 @@ def _assert_reported_stats(kind, stats, expected, counts, over):
 
     names = preference.PREFERENCE_EVAL_METRICS[kind]
     for metric, value in expected.items():
-        # Logit sums cancel to well below their terms, so float32 reduction order needs an absolute floor.
+        # Logit sums cancel, so float32 reduction order needs an absolute floor.
         assert float(stats[names.index(metric)]) == pytest.approx(
             float(value), rel=1e-5, abs=1e-5), metric
     assert [float(stats[len(names) + at]) for at in range(len(counts))] == [
@@ -1039,7 +1029,7 @@ def test_the_training_loss_and_its_reported_metrics_follow_the_objective():
     import mlx.core as mx
     from unsloth_zoo.mlx import preference
 
-    # Rows of unlike length, so a count scaled from the first row is wrong.
+    # Unlike row lengths, so a count scaled from the first row is wrong.
     batch, lengths, normalizers = build_plan([
         {"prompt": f"question {index}: ", "chosen": "yes " * (index + 1),
          "rejected": "no " * (2 - index)} for index in range(2)],
@@ -1074,7 +1064,7 @@ def test_the_training_loss_and_its_reported_metrics_follow_the_objective():
     assert resolve("dpo", beta=beta,
                    loss_type=["hinge", "sigmoid"]).weights == (1.0, 1.0)
 
-    # Weights summing to zero separate TRL's per-entry copies from one scaled copy.
+    # Zero-sum weights separate TRL's per-entry copies from one scaled copy.
     reward_chosen = _ordered(beta * (chosen - ref_chosen), weights)
     reward_rejected = _ordered(beta * (rejected - ref_rejected), weights)
     mask = preference._response_mask(batch[:, 1:], lengths)
@@ -1159,7 +1149,6 @@ def test_orpo_nll_covers_the_full_chosen_sequence():
     assert float(actual) == pytest.approx(float(full_nll + beta * odds), rel=1e-6)
 
     chosen_lp, rejected_lp = response_logp[:pairs], response_logp[pairs:]
-    # TRL's odds, written out rather than taken from the helper under test.
     odds_of = lambda logp: logp - mx.log(1.0 - mx.exp(logp))
     log_odds = odds_of(chosen_lp) - odds_of(rejected_lp)
     raw = preference._model_logits(model(batch[:, :-1]))
@@ -1339,7 +1328,7 @@ def test_repeated_prompt_layout_maps_repeats_to_their_pair_and_softcap_sums_keep
     grid = np.arange(20).reshape(4, 5)
     assert np.asarray(once).tolist() == [i for i in range(20) if i < 10 or i % 5 >= 3]
     assert np.asarray(once)[np.asarray(positions)].reshape(4, 5).tolist() == np.concatenate([grid[:2], np.concatenate([grid[:2, :3], grid[2:, 3:]], 1)]).tolist()  # noqa: E501
-    # Past this budget the vocabulary chunk follows the row count: 12 rows take 2048-entry chunks, 6 rows 4096.
+    # Past this budget the vocabulary chunk follows the row count.
     monkeypatch.setattr(runtime_cce, "_CHUNK_BUDGET", 12 * 4 * 2048)
     hidden, weight = mx.random.normal((12, 8)), mx.random.normal((65536, 8))
     widths = []
@@ -1353,7 +1342,7 @@ def test_repeated_prompt_layout_maps_repeats_to_their_pair_and_softcap_sums_keep
     whole = p._head_logit_sums(hidden, weight, None, None, {}, 30.0)
     whole_widths, widths[:] = list(widths), []
     part = p._head_logit_sums(hidden[:6], weight, None, None, {}, 30.0, chunk_rows=12)
-    # The chunks themselves are the contract; a CPU BLAS may round a 6-row product differently from a 12-row one.
+    # A CPU BLAS may round 6-row and 12-row products differently, so compare chunk widths.
     assert widths == whole_widths == [2048] * 32
     assert np.allclose(np.asarray(part), np.asarray(whole[:6]), rtol=1e-6, atol=0)
     widths[:] = []
@@ -1383,7 +1372,6 @@ def test_a_pair_plan_recomputes_shared_prompts_when_the_window_sort_layout_switc
 
 
 def test_a_pair_plan_runs_each_shared_prompt_once_where_it_pays_and_says_why_not(said):
-    # The prefix: on the 32 rung, before each row's last prompt token and the chosen/rejected split, from the batch.
     from unsloth_zoo.mlx import preference as p
     row = lambda prompt, chosen, rejected, part=None: p.TokenizedPreferenceRow(ids := tuple(range(3, 3 + prompt)), tuple(range(500, 500 + chosen)), tuple(2 if i == part else t for i, t in enumerate(ids)), tuple(range(900, 900 + rejected)))  # noqa: E501, E731
     pairs = [row(70, 30, 20), row(97, 10, 25), row(64, 60, 50), row(98, 60, 50), row(98, 60, 50, part=45), row(98, 60, 50, part=10)]  # noqa: E501
@@ -1420,14 +1408,14 @@ def test_the_shared_prompt_gate_refuses_inexact_models_and_hints_where_it_applie
     assert ratio() == ratio(trainer(ref_model=model())) == 1.5 and ratio(options=args(shared_prompt_forward=False)) is None  # noqa: E501
     vlm = lambda kind, moe=False: NS(config=NS(model_type=kind), language_model=NS(model=NS(layers=[NS(enable_moe=moe)], named_modules=lambda: [])), vision_tower=None, named_modules=lambda: [])  # noqa: E501, E731
     assert not any(p.shared_prompt_problem(vlm(kind), 512) for kind in ("qwen3_5", "gemma4")) and all(p.shared_prompt_problem(m, 512) for m in (vlm("qwen2_5_vl"), vlm("gemma4", moe=True), model("qwen3_5"), model("gemma4"))) and ratio(trainer(_is_vlm=True, model=vlm("gemma4"))) == 1.5  # noqa: E501
-    with warnings.catch_warnings():  # said only once delivered: an "error" filter raises on every try
+    with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         for run in [trainer()] * 2:
             with pytest.raises(UserWarning, match="is off, since use_cce=False"):
                 ratio(run, args(use_cce=False))
     capsys.readouterr()
     said.clear()
-    # The last run repeats the first on a fresh trainer: a plain warnings.warn would stay silent there.
+    # A fresh trainer repeats the first run: a plain warnings.warn would stay silent there.
     for run, options, reason in [(trainer(), args(use_cce=False), "use_cce=False"), (trainer(distributed_world_size=2), args(), "distributed processes"), (trainer(), args(neftune_noise_alpha=5.0), "NEFTune"), (trainer(model=model(keep=0.9)), args(disable_dropout=False), "LoRA dropout"), (trainer(ref_model=model("gemma3")), args(), "model_type='gemma3'"), (trainer(), args(use_cce=False), "use_cce=False")]:  # noqa: E501
         results = ratio(run, options), ratio(run, options)
         messages = [(w.category, str(w.message)) for w in said]
@@ -1438,12 +1426,12 @@ def test_the_shared_prompt_gate_refuses_inexact_models_and_hints_where_it_applie
         printed = capsys.readouterr().out
         assert results == (None, None) and not said and (printed.count(hint) == 1 if hint else printed == "")
     for first, then in ((args(shared_prompt_forward=False), args(use_cce=False)), (args(use_cce=False), args(shared_prompt_forward=False))):  # noqa: E501
-        ratio(run := trainer(), first), ratio(run, then)  # a hint and a refusal, in both orders, each said
+        ratio(run := trainer(), first), ratio(run, then)
         printed, messages = capsys.readouterr().out, [str(w.message) for w in said]
         said.clear()
         assert printed.startswith("Unsloth: shared_prompt_forward=True would run") and len(messages) == 1
 
-    class Opaque:  # a model the gate cannot inspect: off, no hint and no error; on, the error
+    class Opaque:
         def __getattr__(self, name):
             raise RuntimeError(name)
     result = ratio(trainer(model=Opaque()), args(shared_prompt_forward=False))
@@ -1459,7 +1447,6 @@ def test_the_shared_prompt_gate_refuses_inexact_models_and_hints_where_it_applie
 
 
 def test_a_vision_pair_plan_keeps_every_image_in_its_shared_prompt(monkeypatch, said):
-    # An image token past the prefix, sidecars differing below it or unknown image tokens refuse; rows are not re-encoded.
     from unsloth_zoo.mlx import preference as p
     monkeypatch.setattr(p, "_vision_batch", lambda *args, **options: (*args, options))
     row = lambda at=3, part=70: p.VisionPreferenceRow(ids := tuple(9 if i == at else 10 + i for i in range(70)), (1, 2), ids, (3, 4), images=("cat",), chosen_prompt_arrays=(("mm", ids),), rejected_prompt_arrays=(("mm", ids[:part] + (0,) * (70 - part)),))  # noqa: E501, E731
@@ -1467,7 +1454,6 @@ def test_a_vision_pair_plan_keeps_every_image_in_its_shared_prompt(monkeypatch, 
     assert [plan(**kw).shared_prompt_length(0) for kw in ({}, {"at": 66}, {"part": 5}, {"config": {}})] == [64, 0, 0, 0]
     assert [str(w.message).partition(", since ")[2] for w in said] == ["an image's tokens reach past the shared prompt.", "a pair's chosen and rejected prompts carry different image inputs within the shared prompt.", "the model config names no image tokens to place inside the shared prompt."]  # noqa: E501
     assert not isinstance((batch := plan().materialize(0))[0], tuple) and batch[-1][4].shape == (1, 64) and len(batch[-1][3][0]) == 1  # noqa: E501
-    # Two pairs, the second's rejected prompt alone holding an image past the prefix; the planner surveys the prefix.
     pairs = lambda second: p.FiniteVisionPreferenceBatchPlan([row(), second], [(0, 1)], normalizers=[(1, 2, 1)], cycle_length=1, max_seq_length=96, pad_id=0, shared_prompt_ratio=1.0, processor=None, model_config={"image_token_id": 9})  # noqa: E501, E731
     late = tuple(9 if i in (3, 66) else 10 + i for i in range(70))
     assert pairs(p.VisionPreferenceRow(row().chosen_prompt_ids, (1, 2), late, (3, 4), images=("cat",), chosen_prompt_arrays=(("mm", row().chosen_prompt_ids),), rejected_prompt_arrays=(("mm", late),))).shared_prompt_length(0) == 0  # noqa: E501
@@ -1627,7 +1613,6 @@ class _StopMidWindow:
 def test_a_logged_window_holds_its_own_metrics_and_nothing_earlier(
     logging_steps, steps, epochs, stop, windows, monkeypatch, tmp_path,
 ):
-    """Each log line covers its own window, not one already reported or dropped."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     model = _tiny_model()
@@ -1858,7 +1843,6 @@ def test_the_trainer_syncs_the_reference_on_its_cadence(tmp_path, monkeypatch, s
 
 
 def _owned_scorers(monkeypatch, value=lambda model: 0.0):
-    """Stand-in CCE scorers that remember the model they were built for and score ``value(model)`` per position."""
     import mlx.core as mx
     from unsloth_zoo.mlx import preference
 
@@ -1889,7 +1873,6 @@ def test_the_trainer_precomputes_a_reference_model_through_its_own_scorer(tmp_pa
         args=MLXDPOConfig(**_generation_common(
             tmp_path, precompute_ref_log_probs=True, generate_during_eval=False, force_use_ref_model=True)))
     _run_generation_trainer(trainer, monkeypatch, [])
-    # The training and the evaluation tables, each scored by the reference model's own scorer.
     assert owners == [reference, reference]
 
 
@@ -1905,7 +1888,6 @@ def test_grpo_scores_a_reference_model_through_its_own_scorer(monkeypatch):
                             scorer=make(policy, temperature=0.5))
     tokens, lengths = mx.array([[1, 2, 3]]), mx.array([[1, 3]])
     assert plan._logps(policy, tokens, lengths).tolist() == [[-1.0, -1.0]]
-    # The reference model's own scorer, at the scoring temperature.
     assert held.forward(policy, tokens, lengths, response_scorer=plan._reference_logps).tolist() == [[-0.5, -0.5]]
     # Neither pass is differentiated, so neither takes the training kernel.
     assert make.calls == [(policy, False), (reference, False)]
@@ -1913,7 +1895,6 @@ def test_grpo_scores_a_reference_model_through_its_own_scorer(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["dpo", "kto", "grpo"])
 def test_a_reference_model_scores_live_through_its_own_scorer(tmp_path, monkeypatch, kind):
-    # GRPO's rollout and DPO/KTO evaluation score a separate ref_model through its own scorer, not the policy's or dense.
     from unsloth_zoo.mlx import trainer as trainer_module
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer, MLXGRPOTrainer, MLXKTOConfig, MLXKTOTrainer
 
@@ -1945,7 +1926,7 @@ def test_a_reference_model_scores_live_through_its_own_scorer(tmp_path, monkeypa
         trainer = MLXKTOTrainer(policy, Tokenizer(), kto_rows(4), eval_dataset=kto_rows(4), ref_model=reference,
                                 args=MLXKTOConfig(**_generation_common(tmp_path, **common)))
     _run_generation_trainer(trainer, monkeypatch, [])
-    # GRPO scores its reference only in the rollout; evaluation scores it live, each through ref_model's own scorer.
+    # GRPO scores its reference only in the rollout.
     scored = make.calls if kind == "grpo" else evaluated
     assert (reference, False) in scored and all(owner is reference for owner, _ in scored if owner is not policy)
 
@@ -2163,7 +2144,6 @@ def _generation_common(tmp_path, **overrides):
 def _run_generation_trainer(
     trainer, monkeypatch, calls, generate_batch=None, probe=None,
 ):
-    """Drive one training step whose evaluation samples, recording engine calls."""
     import mlx.core as mx
     import mlx.nn as nn
     from mlx.utils import tree_map
@@ -2231,7 +2211,6 @@ def test_a_preference_field_a_dump_predates_still_reads_as_a_wholesale_copy(
 def test_callback_requested_eval_samples_without_a_step_cadence(
     tmp_path, monkeypatch,
 ):
-    """A callback raising should_evaluate reaches the sampling pass."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2258,7 +2237,6 @@ def test_callback_requested_eval_samples_without_a_step_cadence(
      "smaller than max_seq_length"),
     ({"num_generation_prompts": 0}, True, ValueError,
      "num_generation_prompts must be at least 1"),
-    # The engine validates these itself; both of its rejections must land at configuration time, not at the first evaluation.
     ({"generation_max_tokens": 0}, True, ValueError,
      "generation_max_tokens is invalid"),
     ({"generation_max_tokens": 8.5}, True, TypeError,
@@ -2269,7 +2247,6 @@ def test_callback_requested_eval_samples_without_a_step_cadence(
 def test_generate_during_eval_rejects_a_configuration_it_cannot_honour(
     tmp_path, overrides, with_eval, error, message,
 ):
-    """What a sampling pass cannot honour fails while the config is checked."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2283,7 +2260,7 @@ def test_generate_during_eval_rejects_a_configuration_it_cannot_honour(
 
 
 def test_generation_prompt_is_the_standalone_encoding_not_the_training_boundary():
-    """Generation uses the standalone prompt encoding, not the training boundary; only ORPO merges the seam, since DPO tokenizes completions apart from the prompt."""
+    """Only ORPO merges the seam, since DPO tokenizes completions apart from the prompt."""
     from unsloth_zoo.mlx.preference import (
         encode_generation_prompt, tokenize_preference_row,
     )
@@ -2302,7 +2279,6 @@ def test_generation_prompt_is_the_standalone_encoding_not_the_training_boundary(
 
 
 def test_generation_prompt_reserves_room_for_the_sample():
-    """The prompt keeps its end and leaves max_new_tokens of context free."""
     from unsloth_zoo.mlx.preference import encode_generation_prompt
 
     tokenizer = MappingTokenizer({"p": [1, 2, 3, 4, 5, 6, 7, 8]})
@@ -2357,7 +2333,6 @@ def test_referenced_dpo_samples_the_reference_with_scales_zeroed(
 def test_unreferenced_objectives_sample_the_policy_only(
     tmp_path, monkeypatch, objective,
 ):
-    """ORPO has no reference and reference-free DPO has none either."""
     from unsloth_zoo.mlx.trainer import (
         MLXDPOConfig, MLXDPOTrainer, MLXORPOConfig, MLXORPOTrainer,
     )
@@ -2383,7 +2358,7 @@ def test_unreferenced_objectives_sample_the_policy_only(
         text, expected = encode_generation_prompt(
             Tokenizer(), row, max_seq_length=64, max_new_tokens=56,
         )
-        # Token ids, not text: the engine encodes without special tokens, so text would drop what training adds; the budget bites at this length.
+        # Token ids, not text: the engine adds no special tokens, so text would drop what training adds.
         assert request.prompt is None
         assert tuple(request.prompt_token_ids) == expected
         assert len(request.prompt_token_ids) == 64 - 56
@@ -2395,7 +2370,7 @@ def test_unreferenced_objectives_sample_the_policy_only(
 def test_generation_samples_every_split_of_a_dict_eval_dataset(
     tmp_path, monkeypatch,
 ):
-    """A dict of eval splits is resolved per split, not iterated as keys; each split has more rows than num_generation_prompts, so the per-split cap applies."""
+    """Each split has more rows than num_generation_prompts, so the per-split cap applies."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2414,7 +2389,7 @@ def test_generation_samples_every_split_of_a_dict_eval_dataset(
 
 @pytest.mark.parametrize("eval_steps,expected", [(0, True), (0.5, False), (2, False)])
 def test_sampling_without_a_cadence_says_so(tmp_path, capsys, eval_steps, expected):
-    """With no eval cadence, sampling is skipped and a notice printed; eval_steps is an HF interval, so a ratio in (0, 1) is a real cadence."""
+    """eval_steps is an HF interval, so a ratio in (0, 1) is a real cadence."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2430,7 +2405,6 @@ def test_sampling_without_a_cadence_says_so(tmp_path, capsys, eval_steps, expect
 def test_a_reused_trainer_does_not_report_the_previous_run_samples(
     tmp_path, monkeypatch,
 ):
-    """Same contract the eval metrics get: a run reports only its own."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2448,15 +2422,13 @@ def test_a_reused_trainer_does_not_report_the_previous_run_samples(
 def test_sampling_runs_in_eval_mode_and_restores_training_mode(
     tmp_path, monkeypatch,
 ):
-    """Sampling enters eval mode itself since _evaluate restores training mode first, as TRL's evaluation_loop does;
-    decoding under NEFTune noise misstates the policy."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
         _tiny_model(), Tokenizer(), rows(3), eval_dataset=rows(2),
         args=MLXDPOConfig(**_generation_common(tmp_path, reference_free=True)),
     )
-    # The shim's Module.eval() is a no-op with no `training` attribute, so the observable is call order, not the flag; the Metal lane covers the flag.
+    # The shim's eval() is a no-op with no `training` attribute, so assert call order, not the flag.
     order = []
     _eval, _train = trainer.model.eval, trainer.model.train
     trainer.model.eval = lambda: (order.append("eval"), _eval())[1]
@@ -2467,14 +2439,13 @@ def test_sampling_runs_in_eval_mode_and_restores_training_mode(
 
     assert calls, "the sampler never ran"
     assert order[-1] == "train", f"run did not end in training mode: {order}"
-    # Scoring's own eval/train pair, then a second pair around the sampler.
+    # Scoring makes one eval/train pair, the sampler a second.
     assert order.count("eval") >= 2, (
         f"sampling did not enter eval mode of its own: {order}"
     )
 
 
 def test_a_failing_sampler_does_not_take_the_run_down(tmp_path, monkeypatch):
-    """Sampling is only a diagnostic, so its failure must not abort training or drop an evaluation already computed but not yet logged."""
     from unsloth_zoo.mlx import generate as generate_module
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
@@ -2484,7 +2455,7 @@ def test_a_failing_sampler_does_not_take_the_run_down(tmp_path, monkeypatch):
     )
 
     class Exploding:
-        # Not generate_batch: _run_generation_trainer substitutes its own, so a failure injected there is overwritten before the sampler sees it.
+        # Not generate_batch: _run_generation_trainer substitutes its own, overwriting an injected failure.
         def __init__(self, *_args, **_kwargs):
             raise RuntimeError("engine out of memory")
 
@@ -2499,7 +2470,6 @@ def test_a_failing_sampler_does_not_take_the_run_down(tmp_path, monkeypatch):
 
 
 def test_prompt_preparation_runs_inside_the_rng_guard(tmp_path, monkeypatch):
-    """Building eval batches draws from the shared RNG, so it must run inside the RNG preservation guard."""
     import random
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
@@ -2529,7 +2499,6 @@ def test_prompt_preparation_runs_inside_the_rng_guard(tmp_path, monkeypatch):
 
 
 def test_generation_prompt_rejects_a_budget_with_no_room():
-    """A non-positive budget would slice the wrong end, or the whole prompt."""
     from unsloth_zoo.mlx.preference import encode_generation_prompt
 
     with pytest.raises(ValueError, match="at least one"):
@@ -2547,7 +2516,7 @@ def test_evaluation_reports_the_trl_metric_set(objective, tmp_path, monkeypatch)
     from unsloth_zoo.mlx import trainer as trainer_module
     from unsloth_zoo.mlx.trainer import _preference_metric_values
 
-    # A window sum over the denominator it names; TRL averages per-batch means.
+    # A window sum over its named denominator; TRL averages per-batch means.
     batches = [[4.0, 9.0, 2.0, 3.0], [1.0, 1.0, 1.0, 1.0]]
     summed = [sum(column) for column in zip(*batches)]
     weighted = _preference_metric_values(("a", "b"), {0: 2, 1: 3}, summed)
@@ -2614,7 +2583,6 @@ def test_the_config_carries_every_objective_field_into_the_run(tmp_path,
 
 
 def test_eval_loss_weights_every_pair_once_across_a_ragged_tail():
-    """Eval loss weights each pair once; weighting each batch equally would give a ragged tail the same say as full batches."""
     from unsloth_zoo.mlx.preference import (
         create_preference_batch_plan, make_preference_eval_fn,
         resolve_preference_objective,
@@ -2655,7 +2623,7 @@ def test_the_orpo_logit_sum_is_accumulated_in_float32():
 
 
 def test_a_token_mean_is_taken_over_every_token_not_every_batch():
-    """Token mean spans all tokens: two pairs averaging 1 over two tokens and a tail averaging 10 over four is 7, not 4 (by-pair) or 5.5 (equal batch)."""
+    """By-pair weighting would give 4 and equal-batch 5.5; the token mean is 7."""
     import mlx.core as mx
     from unsloth_zoo.mlx import preference as pref
     from unsloth_zoo.mlx.trainer import MLXTrainer
@@ -2697,7 +2665,6 @@ def test_a_token_mean_is_taken_over_every_token_not_every_batch():
 def test_an_evaluation_that_cannot_be_trusted_is_rejected_before_the_run(
     eval_dataset, overrides, message, tmp_path,
 ):
-    """Each would otherwise report a number that reads like a real evaluation."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2710,7 +2677,7 @@ def test_an_evaluation_that_cannot_be_trusted_is_rejected_before_the_run(
 
 
 def test_the_best_metric_direction_reaches_callbacks_that_read_it(tmp_path):
-    """HF's EarlyStoppingCallback reads args.greater_is_better directly, so an unresolved direction would stop a run whose reward accuracy is still rising."""
+    """HF's EarlyStoppingCallback reads args.greater_is_better directly."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2722,7 +2689,7 @@ def test_the_best_metric_direction_reaches_callbacks_that_read_it(tmp_path):
 
 
 def test_sampled_text_cannot_drive_the_terminal(tmp_path, monkeypatch, capsys):
-    """Dataset prompts and model completions are untrusted terminal text; str.split() leaves ESC and BEL intact, so raw OSC or CSI escapes must not reach output"""
+    """str.split() leaves ESC and BEL intact in untrusted prompts and completions."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2753,7 +2720,7 @@ def test_sampled_text_cannot_drive_the_terminal(tmp_path, monkeypatch, capsys):
 
 
 def test_a_failing_decode_joins_the_rank_consensus(tmp_path, monkeypatch):
-    """A failing rank must join the _distributed_should_stop() consensus before unwinding, or a healthy peer is stranded at the call between the two decodes."""
+    """A failing rank must join the stop consensus before unwinding, or a healthy peer is stranded."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2784,7 +2751,7 @@ def test_a_failing_decode_joins_the_rank_consensus(tmp_path, monkeypatch):
 def test_a_failed_reference_decode_publishes_no_samples(
     tmp_path, monkeypatch, capsys,
 ):
-    """If the reference decode fails, publish no samples: reference=None is what ORPO and reference-free DPO publish, so the policy half would look legitimate."""
+    """reference=None is what ORPO and reference-free DPO publish, so partial samples would look legitimate."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
     from unsloth_zoo.mlx.utils import iter_mlx_lora_modules
 
@@ -2827,7 +2794,6 @@ def test_a_failed_reference_decode_publishes_no_samples(
 
 
 def test_best_model_without_a_cadence_says_so(tmp_path, capsys):
-    """Best-model selection with no eval cadence leaves _best_step None and skips the restore, so a notice is printed; a callback owning the cadence stays legal."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     def _notice(eval_strategy=None, **overrides):
@@ -2851,7 +2817,6 @@ def test_best_model_without_a_cadence_says_so(tmp_path, capsys):
 def test_the_sampling_cadence_notice_understands_an_epoch_strategy(
     tmp_path, capsys,
 ):
-    """eval_strategy 'epoch' is a real cadence without eval_steps, so the cadence notice must check the strategy, not only eval_steps."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2865,11 +2830,9 @@ def test_the_sampling_cadence_notice_understands_an_epoch_strategy(
 
 
 def test_an_eval_split_is_held_to_the_length_it_declares(tmp_path, monkeypatch):
-    """Eval splits are held to their declared len(): the plan builder must stop at that length, not score extra rows or hang on an endless iterable."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     class LyingSplit:
-        """Declares two rows, yields three."""
 
         def __init__(self, rows_):
             self._rows = rows_
@@ -2892,7 +2855,6 @@ def test_an_eval_split_is_held_to_the_length_it_declares(tmp_path, monkeypatch):
 
 
 def test_a_step_cadence_under_eval_strategy_no_is_no_cadence(tmp_path, capsys):
-    """eval_steps > 0 with eval_strategy 'no' never evaluates, so the cadence notice must check the strategy; reading eval_steps alone suppressed it."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
 
     trainer = MLXDPOTrainer(
@@ -2907,7 +2869,7 @@ def test_a_step_cadence_under_eval_strategy_no_is_no_cadence(tmp_path, capsys):
 
 @pytest.mark.parametrize("objective", ["orpo", "dpo"])
 def test_evaluation_accepts_a_wrapped_model_output(objective):
-    """mlx-vlm wrappers return a LanguageModelOutput where mlx_lm returns the array; evaluation shares the training loss forward, so it must accept both."""
+    """mlx-vlm wrappers return a LanguageModelOutput where mlx_lm returns the array."""
     from unsloth_zoo.mlx.preference import (
         create_preference_batch_plan, make_preference_eval_fn,
         resolve_preference_objective,
@@ -3004,7 +2966,6 @@ def test_a_kl_pair_joins_the_processed_prompt_to_the_raw_answer():
 
 
 class SpelledSpecialsTokenizer(Tokenizer):
-    """Spells BOS as "^" and EOS as "$", so rows can lead or end with them."""
 
     bos_token_id = 1
 
@@ -3014,7 +2975,7 @@ class SpelledSpecialsTokenizer(Tokenizer):
 
 
 @pytest.mark.parametrize("tokenizer,append_eos,expected_max_length,expected", [
-    # A BOS-led prompt and an EOS-ended answer both lose a token to the cut and get it back, two tokens TRL reserved no room for.
+    # The BOS and EOS each lose a token to the cut and return, past the room TRL reserved.
     (SpelledSpecialsTokenizer(), True, 8, (1, *Tokenizer().encode("defgxxxx"), 2)),
     # With no EOS appended only the BOS comes back.
     (SpelledSpecialsTokenizer(), False, 9, (1, *Tokenizer().encode("defgxxxxx"))),
@@ -3135,7 +3096,7 @@ def test_kto_compaction_indexes_each_rows_completion_and_kl_positions():
     plan.configure_cce_compaction()
     *head, reference, completion, kl = plan.prepare_cce_batch(0, plan[0])
     width = head[0].shape[1]
-    # Each row's own prompt length, and each half's own grid; an empty prompt starts at the first next-token position.
+    # Each row uses its own prompt length and grid; an empty prompt starts at the first next-token position.
     steps = lambda spans, width=width: [
         row * (width - 1) + step - 1 for row, span in enumerate(spans) for step in range(*span)]
     spans = [(100, 140), (107, 156), (1, 20)], [(90, 120), (89, 120), (1, 25)]
@@ -3181,7 +3142,7 @@ def test_the_kto_loss_is_trls_weighted_row_mean(loss_type, labels):
         resolve_preference_objective)
     objective = resolve_preference_objective(
         "kto", beta=0.5, loss_type=loss_type, desirable_weight=1.5, undesirable_weight=0.7)
-    # TinyModel's logits see one token, so answers starting alike would give the KL rows the completions' own log probabilities.
+    # TinyModel's logits see one token, so alike answer starts would give KL rows the completions' logps.
     dataset = [{"prompt": f"p{i}", "completion": ("a", "bc", "def")[i], "label": label}
                for i, label in enumerate(labels)]
     plan = kto_plan(dataset, with_kl=objective.with_kl)
@@ -3305,7 +3266,7 @@ def test_the_kto_trainer_refuses_a_run_trl_would_not_train(
 
 
 class VisionModel(TinyModel):
-    """Takes the full sequence, pixel_values and a mask as an mlx-vlm model does; token 64 is an image placeholder past the 64-entry output head."""
+    """Token 64 is an image placeholder past the 64-entry output head."""
 
     extra = 0
 
@@ -3365,7 +3326,6 @@ def test_a_vision_batch_scores_through_the_vision_forward(objective, monkeypatch
 
 
 class VisionProcessor:
-    """Renders an image part as <img> and encodes it as two image tokens."""
 
     chat_template = "parts"
     image_token = "<img>"
@@ -3551,7 +3511,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     def paint(index, shade=0, width=4):
         Image.new("RGB", (width, 4), (shade, index, 0)).save(tmp_path / f"{index}.png")
 
-    def decoding():  # a Hugging Face dataset decoding its image files on every read
+    def decoding():
         for index in (0, 1):
             paint(index)
         return Dataset.from_dict({
@@ -3570,7 +3530,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
 
     plan = plan_for(decoding())
     assert plan[0][0]["pixel_values"].tolist() == [[0.0], [1.0]] * 2
-    paint(0, 9), paint(1, 9)  # fresh pixels of the same size reach the batch, as on TRL
+    paint(0, 9), paint(1, 9)
     assert plan[0][0]["pixel_values"].tolist() == [[90.0], [91.0]] * 2
     paint(0)  # only the later row differs, so a check of the first alone misses it
     with pytest.raises(ValueError, match="other pixels than the policy"):
@@ -3585,7 +3545,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     with pytest.raises(ValueError, match="different tokens"):
         plan[0]
     data = decoding()
-    paint(1, width=8)  # unequal prompt lengths, padded on the left, are not a change
+    paint(1, width=8)
     assert plan_for(data)[0][0]["pixel_values"].tolist() == [[0.0], [1.0]] * 2
     paint(0, width=8), paint(1)  # two images trading sizes keep the count, not the layout
     pair = Dataset.from_dict({
@@ -3606,7 +3566,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
         return [vision_row(images=[Image.open(io.BytesIO(encoded(shade)))], index=index)
                 for index, shade in enumerate((1, 2))]
     cached = cache()
-    class Stored:  # hands back the rows it stores
+    class Stored:
         def __len__(self):
             return 2
         def __getitem__(self, index):
@@ -3615,7 +3575,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
         format = "pil"
     transformed = Dataset.from_dict({"index": [0, 1]}).with_transform(
         lambda batch: {key: [cached[index][key] for index in batch["index"]] for key in cached[0]})
-    for data, formatting_func in (  # each holds its rows, as the caller may close them
+    for data, formatting_func in (
             (Stored, None), (lambda: Formatted(cached), None), (lambda: transformed, None),
             (lambda: Dataset.from_dict({"index": [0, 1]}), lambda row: cached[row["index"]])):
         plan = plan_for(data(), formatting_func=formatting_func)
@@ -3626,7 +3586,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     from unsloth_zoo.mlx.preference import create_kto_batch_plan
     kto = create_kto_batch_plan(decoding(), None, batch_size=4, kl_batch_size=4, with_kl=False, num_epochs=1,
                                 dataset_order="sequential", length_policy=policy("kto", max_seq_length=66), processor=Sized(), model_config={})
-    paint(0, 9), paint(1, 9)  # chosen rows, then rejected; each reads its source row back, sent once
+    paint(0, 9), paint(1, 9)
     assert kto[0][0]["pixel_values"].tolist() == [[90.0], [91.0]] * 2
 
     def rewritten():  # one row object, rewritten per row
@@ -3678,7 +3638,7 @@ def test_vision_rows_refuse_media_the_cuda_path_does_not_condition_on(kind, row,
 
 
 @pytest.fixture
-def video_prompt(monkeypatch):  # a prompt builder; "<n>.mp4" decodes to 4 frames of shade n, sampled at 2 fps
+def video_prompt(monkeypatch):  # "<n>.mp4" decodes to 4 frames of shade n at 2 fps.
     import numpy as np
     import unsloth_zoo.vision_utils as vision_utils
     monkeypatch.setattr(vision_utils, "fetch_video", lambda info, **_: (np.full((4, 3, 8, 8), int(info["video"][0]), np.uint8), 2.0))
@@ -3691,7 +3651,7 @@ def test_dpo_rows_carry_their_own_clips(video_prompt):
     dpo = create_preference_batch_plan(pairs, None, batch_size=2, length_policy=policy(), dataset_order="sequential",
                                        grad_accum=1, processor=VisionProcessor(), model_config={})
     assert dpo._rows[1].chosen_prompt_ids.count(62) == 3 and dpo._rows[1].images.load()[0].fps == 2.0
-    assert dpo[0][0]["pixel_values_videos"].tolist() == [[1.0], [2.0]] * 2  # each branch scores its row's clip
+    assert dpo[0][0]["pixel_values_videos"].tolist() == [[1.0], [2.0]] * 2
 
 
 def test_dpo_trains_and_evaluates_image_rows_on_a_vision_language_model(monkeypatch, tmp_path):
@@ -3743,14 +3703,13 @@ def test_a_vision_kto_plan_follows_trls_vision_collator():
             processor=VisionProcessor(), model_config={}, **options)
 
     made = plan([kto_vision_row("yes"), text, kto_vision_row("noooo", False)])
-    # No BOS or EOS is added; the whole sequence is cut at max_length, keeping its start.
+    # No BOS or EOS is added; max_length cuts the whole sequence, keeping its start.
     assert [(row.prompt_ids, row.completion_ids) for row in made.rows] == [
         (prompt, answers[0]), (encode("q"), answers[1]), (prompt, answers[2][:3])]
     # KL pairs roll within the batch, not within kl_batch_size chunks.
     assert [row.kl for row in made.rows] == [
         prompt + answers[2][:3], encode("q") + answers[0], prompt + answers[1][:3]]
     batch, _, _, labels, *_, kl = made[0]
-    # The KL rows share their row's prompt and images, in a dict of their own.
     assert batch["pixel_values"].tolist() == kl["pixel_values"].tolist() == [[4.0]] * 2
     assert labels.tolist() == [True, False, False]
     assert [sum(row) for part in (batch, kl) for row in part["token_type_ids"].tolist()] == [2, 0, 2, 2, 0, 2]
@@ -3761,7 +3720,7 @@ def test_a_vision_kto_plan_follows_trls_vision_collator():
         [{"role": "assistant", "content": "r"}], [{"role": "assistant", "tool_calls": []}, {"role": "tool", "content": "r"}])],
         max_length=64, with_kl=False)
     assert [row.completion_ids for row in turns.rows] == [encode("<assistant>yes"), encode("yes")]
-    text_part = lambda text: {"type": "text", "text": text}  # every string content, as prepare_multimodal_messages does
+    text_part = lambda text: {"type": "text", "text": text}
     parts = _with_trl_image_parts({**kto_vision_row("yes"), "prompt": [{"role": "system", "content": "s"}, *({"role": "user", "content": t} for t in ("hi", "u"))]})
     assert [m["content"] for m in parts["prompt"] + parts["completion"]] == [
         [text_part("s")], [{"type": "image"}, text_part("hi")], [text_part("u")], [text_part("yes")]]
@@ -3774,7 +3733,7 @@ def test_a_vision_kto_plan_follows_trls_vision_collator():
 
 
 def test_a_surveyed_vision_kto_plan_compacts_like_its_text_layout():
-    # KTO admission sizes a batch by its labels' row count, also once a vision plan appends its surveyed family.
+    # KTO admission sizes a batch by its labels' row count, even with a surveyed vision family.
     from unsloth_zoo.mlx.preference import create_kto_batch_plan
 
     def admitted(sizes):
@@ -3788,7 +3747,7 @@ def test_a_surveyed_vision_kto_plan_compacts_like_its_text_layout():
         made.configure_cce_compaction()
         assert list(made._cce_capacities.values()) == text and all(len(family) == 6 for family, _ in made._cce_capacities)  # noqa: E501
         return text
-    # 4 rows of 159 next-token positions: 512 slots per half are under that grid, 768 are not.
+    # 159 next-token positions x 4 rows: 512 slots per half fit under that grid, 768 do not.
     assert admitted((150, 100, 100, 4)) == [(512, 512)] and admitted((150, 150, 150, 150)) == []
 
 
@@ -3806,9 +3765,8 @@ def test_a_vision_kto_row_keeps_the_whole_length_budget():
         return create_kto_batch_plan(
             rows, None, batch_size=1, kl_batch_size=1, num_epochs=1, grad_accum=1, with_kl=False,
             length_policy=length_policy, processor=VisionProcessor(), model_config={})
-    # TRL's vision collator adds no special token past max_length, so none is reserved for it.
+    # TRL's vision collator adds no special token past max_length, so none is reserved.
     assert build([kto_vision_row("yes")]).rows[0].completion_ids == encode("yes")[:1]
-    # A text split under the same policy (an eval set, say) keeps the reserve.
     assert build([{"prompt": "q", "completion": "a", "label": True}]).rows[0].completion_ids
 
 
@@ -3847,14 +3805,13 @@ def test_a_vision_kto_batch_scores_its_kl_rows_in_their_own_forward():
             policy.scale = scale
             return fn(policy, batch, *rest, *kl)[0]
 
-        # The KL rows add nothing to the gradient, as under TRL's no_grad.
+        # KL rows add nothing to the gradient, as under TRL's no_grad.
         gradient = mx.grad(loss)(mx.array(1.5))
         policy.scale = 1.5
         return [*fn(policy, batch, *rest, *kl)[::2], gradient]
 
     half = lambda rows: {"input_ids": rows, "pixel_values": "pixels"}
     text, vision = run(0, ids), run(1, half(ids[:3]), None, None, None, half(ids[3:]))
-    # Policy and reference forwards alike see one half at a time.
     assert sizes and set(sizes) == {3}
     for expected, got in zip(text, vision):
         assert np.allclose(np.asarray(got.tolist()), np.asarray(expected.tolist()), rtol=1e-5)
@@ -3874,16 +3831,15 @@ def test_kto_trains_and_evaluates_image_rows_on_a_vision_language_model(monkeypa
     from unsloth_zoo.mlx import preference
     readers, read_from = [], preference._dataset_image_reader
     monkeypatch.setattr(preference, "_dataset_image_reader", lambda *a: readers.append(read_from(*a)) or readers[-1])
-    split = Dataset.from_list([vision_row()])  # paired; unpaired, then read back by eval
-    run = MLXKTOTrainer(  # the processor as the tokenizer; KTO's length budget reads its inner one
+    split = Dataset.from_list([vision_row()])
+    run = MLXKTOTrainer(  # KTO's length budget reads the processor's inner tokenizer.
         Model(), VisionProcessor(), [kto_vision_row("yes"), kto_vision_row("no", False)],
         eval_dataset=split, args=MLXKTOConfig(**_generation_common(
             tmp_path, generate_during_eval=False, precompute_ref_log_probs=True)))
     run.args.include_num_input_tokens_seen = mode
     assert _run_generation_trainer(run, monkeypatch, [])["train_steps"] == 1
-    # Both halves' rows count, as when one dict held them: 2 x 2 x 33 positions, 94 of them not padding.
+    # Both halves count: 2 x 2 x 33 positions, 94 of them not padding.
     assert run.state.num_input_tokens_seen == seen
-    # Training, evaluation, and the reference precomputed for each, the KL rows in forwards of their own; the rest are probes.
     assert sum(Model.pixels) == 8 and [reader is not None for reader in readers] == [False, True]
 
 
@@ -3895,7 +3851,7 @@ def test_cpo_trains_and_evaluates_text_rows_on_a_vision_language_model(monkeypat
         _is_vlm_model = True
         def __call__(self, tokens, pixel_values=None, mask=None, **kwargs):
             return super().__call__(tokens)
-    class Bypassed(Tokenizer):  # rows must tokenize through the processor's own tokenizer
+    class Bypassed(Tokenizer):
         def encode(self, *args, **kwargs):
             raise AssertionError("tokenized outside the processor")
     def run(data):
@@ -3971,7 +3927,7 @@ def test_grpo_loss_and_metrics_leave_out_truncated_rows():
     advantages, normalizers = mx.array([1.0, -1.0]), mx.array([2.0, 5.0])
     both = loss_fn(Model(), batch, lengths, normalizers, advantages, mx.array([1, 1]))
     first = loss_fn(Model(), batch, lengths, normalizers, advantages, mx.array([1, 0]))
-    assert both[0].item() == pytest.approx(0.0, abs=1e-6)  # on-policy: -(A * 1) summed over +1/-1 rows
+    assert both[0].item() == pytest.approx(0.0, abs=1e-6)
     assert first[0].item() == pytest.approx(2 * -2 / 5)
     assert [grpo_metric_values(out[2].tolist())["completion_length"] for out in (both, first)] == [2.0, 1.0]
     assert loss_fn._unsloth_supervised_tokens((batch, lengths)).item() == 4
@@ -3982,7 +3938,6 @@ def test_grpo_loss_and_metrics_leave_out_truncated_rows():
 
 
 def _dense_scorer(model, batch, supervised, indices=None, *, logit_sums, differentiated, hidden=None):
-    """The CCE scorer's contract on the logits: zero outside supervised, and outside indices when given."""
     import mlx.core as mx
     from unsloth_zoo.mlx.grpo import completion_logps
     from unsloth_zoo.mlx.preference import _scatter_rows
@@ -3993,8 +3948,7 @@ def _dense_scorer(model, batch, supervised, indices=None, *, logit_sums, differe
 
 
 def _grpo_window(monkeypatch, objective, rewards, *, iterations=1, compact=False, sizes=(4, 17, 30, 43), keep=False, **plan):  # noqa: E501
-    """One generation's micro-step batches, the summed loss, gradient in the logit scale and stats of some, and the plan;
-    keep hands each run micro-step's log-probs back as the trainer does."""
+    """keep hands each run micro-step's log-probs back as the trainer does."""
     import numpy as np
     import mlx.core as mx
     from unsloth_zoo.mlx import generate as generate_module
@@ -4024,7 +3978,6 @@ def _grpo_window(monkeypatch, objective, rewards, *, iterations=1, compact=False
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo"])
 @pytest.mark.parametrize("beta,iterations", [(0.0, 1), (0.04, 2)])
 def test_grpo_cce_compaction_matches_the_full_head(monkeypatch, loss_type, beta, iterations):
-    # Catches indices that drop or shift a completion position, and old or reference log-probs scored without them.
     import numpy as np
     from unsloth_zoo.mlx.grpo import GRPOObjective
     run = lambda compact: _grpo_window(monkeypatch, GRPOObjective(loss_type, beta, max_completion_length=60), [0.0, 1.0, 3.0, 1.0], iterations=iterations, compact=compact)  # noqa: E501, E731
@@ -4090,13 +4043,11 @@ def test_grpo_skipped_first_pass_micro_steps_keep_their_zero_old_log_probs(monke
 
 @pytest.mark.parametrize("spg,iterations,accum", [(4, 2, 6), (3, 2, 4), (2, 2, 2), (4, 3, 2), (2, 1, 3), (2, 4, 12)])
 def test_grpo_first_pass_micro_steps_precede_every_update_the_trainer_applies(spg, iterations, accum):
-    # Updates as the trainer applies them: a full window, an epoch's or the run's last micro-step, resumed after any.
-    # Two slots precede an update when (3, 2, 4) opens a generation mid-window or (4, 2, 6) resumes before a flush.
     from unsloth_zoo.mlx.grpo import GRPOSampling, create_grpo_batch_plan
     plan = create_grpo_batch_plan([{"prompt": "a" * 5}] * 6, DecodingTokenizer(), num_generations=2, batch_size=2, steps_per_generation=spg, num_iterations=iterations, grad_accum=accum, sampling=GRPOSampling(max_tokens=8), max_seq_length=64, shuffle=False, num_epochs=5, first_pass_old_logps=True)  # noqa: E501
     epoch, total = plan.cycle_length, len(plan)
 
-    def updates(origin):  # the trainer's: a window fills, an epoch ends, or the run does
+    def updates(origin):
         done, filled = [], 0
         for step in range(origin, total):
             filled += 1
@@ -4138,7 +4089,7 @@ def test_grpo_old_log_probs_not_yet_known_are_the_steps_own():
 
     on_policy = run()
     assert on_policy[1] != 0 and run((unknown, mx.array(False))) == on_policy
-    assert math.isnan(run((unknown, mx.array(True)))[0])  # a scored NaN surfaces
+    assert math.isnan(run((unknown, mx.array(True)))[0])
     stats, logps = reporting(model, *batch)[2]
     assert np.array_equal(stats, loss_fn(model, *batch)[2]) and np.allclose(logps, completion_logps(model, batch[0], 0.7), atol=1e-6)  # noqa: E501
 
@@ -4148,12 +4099,12 @@ def test_grpo_scalerl_weights_follow_unsloth_cuda(monkeypatch):
     from unsloth_zoo.mlx.grpo import GRPOObjective
     run = lambda rewards, weighting, sizes=(10,), beta=0.0: _grpo_window(monkeypatch, GRPOObjective("dapo", beta, max_completion_length=60), rewards, sizes=sizes, sample_weighting=weighting)  # noqa: E501, E731
     (plain, score, _), (excluded, rescore, plan) = run([1.0, 1.0, 0.0, 2.0], None, beta=0.04), run([1.0, 1.0, 0.0, 2.0], (True, False), beta=0.04)  # noqa: E501
-    # Half the groups excluded and equal lengths: the rest's gradient, KL included, doubles, exactly 1 / (1 - 0.5).
+    # Half the groups excluded, equal lengths: the rest's gradient, KL included, exactly doubles.
     rest = [(*batch[:4], batch[4] * (batch[3] != 0), *batch[5:]) for batch in plain]
     assert np.allclose(rescore(excluded)[1], 2 * score(rest)[1], rtol=1e-6) and plan.pop_metrics()["frac_reward_zero_std_excluded"] == 0.5  # noqa: E501
     (plain, score, _), (varied, rescore, _) = run([0.0, 1.0, 3.0, 1.0], None), run([0.0, 1.0, 3.0, 1.0], (True, False))
     assert all(np.allclose(got, want, rtol=1e-6) for got, want in zip(rescore(varied)[:2], score(plain)[:2]))  # no degenerate group: dapo  # noqa: E501
-    batches = run([0.0, 1.0, 3.0, 1.0], (False, True), sizes=(4, 17, 30, 43))[0]  # group tokens 21 and 73, two groups
+    batches = run([0.0, 1.0, 3.0, 1.0], (False, True), sizes=(4, 17, 30, 43))[0]  # Group tokens are 21 and 73.
     assert all(np.allclose(np.array(batch[8]), [1 / (2 * (21 if prompt == 130 else 73)) for prompt, _ in batch[1].tolist()]) for batch in batches)  # noqa: E501
 
 
@@ -4168,7 +4119,7 @@ def test_the_grpo_trainer_counts_a_skipped_micro_step_as_a_trained_one(tmp_path,
     from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
     scorer = lambda *args, **kwargs: _dense_scorer(*args, **kwargs)  # noqa: E731
     scorer.compaction, _dense_scorer.calls, plans, value_and_grad, forwards, rewarded = True, [], [], nn.value_and_grad, [], []
-    # The simulation's tree differs from trainable_parameters(), which skipped zeros follow; one call per micro-step.
+    # The simulation's tree differs from trainable_parameters(), which skipped zeros follow.
     def graded(model, fn):
         def run(*args):
             forwards.append(1)
@@ -4180,8 +4131,7 @@ def test_the_grpo_trainer_counts_a_skipped_micro_step_as_a_trained_one(tmp_path,
     monkeypatch.setattr(generate_module, "generate_batch", lambda model, tokenizer, requests, defaults=None: [types.SimpleNamespace(token_ids=[1 + row % 3, 2], finish_reason="length") for row in range(len(requests))])  # noqa: E501
     for name in ("create_grpo_batch_plan", "create_grpo_eval_plan"):
         monkeypatch.setattr(trainer_module, name, lambda *a, make=getattr(trainer_module, name), **kw: plans.append(make(*a, **kw)) or plans[-1])  # noqa: E501
-    # Closing: step 1's second micro-step is all zero-advantage, and step 2's both are, which opens a window with no gradient.
-    # Opening: a window spans two generations of two micro-steps, and the first generation is all zero-advantage.
+    # Closing skips step 1's second micro-step and all of step 2; opening skips the first generation.
     reward = lambda completion_ids, answer, trainer_state, **_: [ids[0] * (a == 0 and trainer_state.global_step == 0) for ids, a in zip(completion_ids, answer)]  # noqa: E501, E731
     if opening:
         reward = lambda completion_ids, **_: rewarded.append(1) or [ids[0] * (len(rewarded) > 1) for ids in completion_ids]  # noqa: E731
@@ -4227,35 +4177,33 @@ def test_grpo_scalerl_options_read_unsloth_cuda_environment(monkeypatch):
 
 @pytest.mark.parametrize("loss_type", ["grpo", "dr_grpo", "dapo"])
 def test_grpo_prefix_grouping_keeps_whole_groups_and_every_window_gradient(monkeypatch, loss_type):
-    # Catches split groups, a prefix off the 32 rung or past a prompt, old log-probs without it, and a tok_r gate.
     import numpy as np
     from unsloth_zoo.mlx import grpo
     seen = []
     monkeypatch.setattr(grpo, "_shared_prefix_hidden", lambda model, batch, prefix: seen.append(prefix))
     objective, rewards = grpo.GRPOObjective(loss_type, 0.0, max_completion_length=60), [0.0, 1.0, 3.0, 1.0, 2.0, 0.5, 1.0, 4.0]  # noqa: E501
-    # Sorted by length alone, rows of the two prompts would interleave: totals 134, 190 and 200, 180.
+    # Sorted by length alone, rows of the two prompts would interleave.
     run = lambda flag, **kw: _grpo_window(monkeypatch, objective, rewards, sizes=(4, 60, 30, 10), group_by_length=True, prefix_grouping=flag, **kw)  # noqa: E501, E731
     (random, score, _), (grouped, regrouped, _) = run(False, iterations=2), run(True, iterations=2)
     assert len(seen) == 2 and all(len(batch) == 10 and np.array_equal(np.array(seen[index % 2]), np.array(batch[9])) for index, batch in enumerate(grouped))  # noqa: E501
     for ids, lengths, prefix in ((np.array(batch[0]), np.array(batch[1]), np.array(batch[9])) for batch in grouped):
         assert (lengths[0::2, 0] == lengths[1::2, 0]).all() and np.array_equal(prefix, ids[::2, :prefix.shape[1]])
         assert prefix.shape[1] % 32 == 0 and 0 < prefix.shape[1] < lengths[:, 0].min()
-    for start in (0, 2):  # loss and gradient; clip ratios are per-micro-batch means, so they follow the layout
-        # atol: grpo's loss nearly cancels, so fp32 reassociation of its terms shows as a relative error above 1e-6.
+    for start in (0, 2):  # Clip ratios are per-micro-batch means, so they follow the layout.
+        # atol: grpo's loss nearly cancels, so fp32 reassociation exceeds rtol 1e-6.
         assert all(np.allclose(got, want, rtol=1e-6, atol=1e-7) for got, want in zip(regrouped(grouped[start:start + 2])[:2], score(random[start:start + 2])[:2]))  # noqa: E501
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "2")
     assert all(batch[9] is None for batch in run(True)[0])
 
 
 def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
-    # Catches layouts moving rows across steps, uncovered models or RoPEs, LoRA dropout, and the environment default.
     from types import SimpleNamespace
     from unsloth_zoo.mlx import grpo, utils as mlx_utils
     from unsloth_zoo.mlx.grpo import grpo_prefix_grouping, grpo_prefix_problem
     from unsloth_zoo.mlx.trainer import MLXGRPOConfig
     monkeypatch.delenv("UNSLOTH_GRPO_PREFIX_GROUPER", raising=False)
     config = lambda **kw: MLXGRPOConfig(**{"loss_type": "dapo", "num_generations": 2, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 2, "prefix_grouper": True, **kw})  # noqa: E501, E731
-    assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is False and grpo_prefix_grouping(config()) and grpo_prefix_grouping(config(num_iterations=2))  # noqa: E501
+    assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is None and grpo_prefix_grouping(config()) and grpo_prefix_grouping(config(num_iterations=2))  # noqa: E501
     refused = [config(loss_type="bnpo"), config(num_generations=4, steps_per_generation=2), config(steps_per_generation=4), config(neftune_noise_alpha=5.0)]  # noqa: E501
     with pytest.warns(UserWarning, match="prefix_grouper is off"):
         assert not any(grpo_prefix_grouping(c) for c in refused) and not grpo_prefix_grouping(config(), distributed=True)
@@ -4263,6 +4211,8 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "1")
     with pytest.warns(UserWarning, match="UNSLOTH_GRPO_PREFIX_GROUPER=1 sets"):
         assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is True
+    monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
+    assert MLXGRPOConfig(loss_type="dapo").prefix_grouper is False
     layers = lambda sliding: [SimpleNamespace(use_sliding=sliding)] * 2  # noqa: E731
     lora = lambda keep: [("q_proj", SimpleNamespace(lora_a=0, lora_b=0, dropout=SimpleNamespace(_p_1=keep)))]  # noqa: E731
     ropes = lambda *names: lambda: [(name, type(name, (), {})()) for name in names]  # noqa: E731
@@ -4280,17 +4230,34 @@ def test_grpo_prefix_grouping_gates_layouts_and_models(monkeypatch, capsys):
     assert grpo_prefix_problem(vlm("gemma4"), print, 512) is None
     assert all(grpo_prefix_problem(m, print, 512) for m in (vlm("qwen2_5_vl"), vlm("gemma4", moe=True), vlm("gemma4", rope="SuScaledRoPE"), model("qwen3_5"), model("gemma4")))  # noqa: E501
     capsys.readouterr()
-    assert not grpo_prefix_grouping(config(prefix_grouper=False), model=vlm("gemma4"))
+    monkeypatch.delenv("UNSLOTH_GRPO_PREFIX_GROUPER")
+    assert not grpo_prefix_grouping(config(prefix_grouper=None), model=vlm("gemma4"))
     assert "each shared prompt and its images once" in capsys.readouterr().out
-    assert not grpo_prefix_grouping(config(prefix_grouper=False), model=vlm("gemma4", moe=True))
+    assert not grpo_prefix_grouping(config(prefix_grouper=None), model=vlm("gemma4", moe=True))
     assert capsys.readouterr().out == ""
     monkeypatch.setattr(mlx_utils, "_shared_kv_slot_count", lambda model: 2)
     assert "own slots" in grpo_prefix_problem(vlm("gemma4"), print, 512)
 
 
-def test_grpo_prefix_grouper_hints_when_admitted_and_gives_each_message_once_per_trainer(monkeypatch, capsys):
-    # Catches hints or refusals lost to an earlier message, the once-per-line warning filter, or
-    # repeats.
+def test_shared_prompts_of_every_length_add_a_bounded_number_of_compiled_shapes():
+    import numpy as np
+    from unsloth_zoo.mlx import grpo
+    from unsloth_zoo.mlx.preference import shared_prompt_rung
+
+    rungs = [shared_prompt_rung(tokens) for tokens in range(-1, 8193)]
+    assert all(rung % 32 == 0 and max(tokens, 0) - rung < max(32, tokens / 4) for tokens, rung in enumerate(rungs, -1))
+    assert rungs == sorted(rungs) and len(set(rungs) - {0}) == 28
+    # GRPO learns widths while sampling: past the limit, new pairs reuse a seen shape or get none.
+    plan = object.__new__(grpo.GRPOBatchPlan)
+    plan._prefix, plan._prefix_shapes, plan._prefix_tokr, plan._processor, plan.num_generations = True, set(), 1.0, None, 2
+    ids = lambda prompt, width: plan._prefix_ids(np.zeros((2, width), np.int32), np.array([[prompt, width]] * 2))  # noqa: E731
+    assert ids(129, 200).shape == (1, 128) and plan._prefix_shapes == {(128, 200)}
+    plan._prefix_shapes.update((32, width) for width in range(1000, 1000 + grpo._PREFIX_MAX_SHAPES))
+    assert ids(193, 200).shape == (1, 128) and ids(129, 200).shape == (1, 128) and ids(97, 200) is None
+    assert ids(193, 300) is None and (192, 200) not in plan._prefix_shapes
+
+
+def test_grpo_prefix_grouper_is_on_for_text_models_it_fits_and_gives_each_message_once_per_trainer(monkeypatch, capsys):
     import warnings
     from types import SimpleNamespace
     from unsloth_zoo.mlx import grpo
@@ -4301,35 +4268,36 @@ def test_grpo_prefix_grouper_hints_when_admitted_and_gives_each_message_once_per
     config = lambda **kw: MLXGRPOConfig(**{"loss_type": "dapo", "num_generations": 2, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 2, **kw})  # noqa: E501, E731
     backbone = SimpleNamespace(layers=[SimpleNamespace(use_sliding=False)] * 2, named_modules=lambda: [])
     model = lambda kind: SimpleNamespace(model_type=kind, model=backbone, named_modules=lambda: [])  # noqa: E731
-    hint = "would run each shared prompt once for its 2 completions"
+    vision = SimpleNamespace(model_type="gemma4", language_model=SimpleNamespace(model=backbone), vision_tower=None, named_modules=lambda: [])  # noqa: E501
+    hint = "would run each shared prompt and its images once for its 2 completions"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("default")
         refusals = lambda: [w.category for w in caught if "prefix_grouper is off" in str(w.message)]  # noqa: E731
+        assert grpo.grpo_prefix_grouping(config(), model=model("qwen3"))
+        assert not grpo.grpo_prefix_grouping(config(prefix_grouper=False), model=model("qwen3"))
+        assert not grpo.grpo_prefix_grouping(config(prefix_grouper=False), model=vision)
         assert not grpo.grpo_prefix_grouping(config(), model=model("gemma3"))
         assert not grpo.grpo_prefix_grouping(config(loss_type="bnpo"), model=model("qwen3"))
         assert capsys.readouterr().out == "" and refusals() == []
-        # One trainer, hint first: the later refusal still warns, and neither repeats.
         announced = set()
         for _ in range(2):
-            assert not grpo.grpo_prefix_grouping(config(), model=model("qwen3"), announced=announced)
+            assert not grpo.grpo_prefix_grouping(config(), model=vision, announced=announced)
             assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True, loss_type="bnpo"), model=model("qwen3"), announced=announced)  # noqa: E501
         assert capsys.readouterr().out.count(hint) == 1 and refusals() == [UserWarning]
-        # Another trainer, refusal first: the later hint still prints.
         announced = set()
         assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True, loss_type="bnpo"), model=model("qwen3"), announced=announced)  # noqa: E501
-        assert not grpo.grpo_prefix_grouping(config(), model=model("qwen3"), announced=announced)
+        assert not grpo.grpo_prefix_grouping(config(), model=vision, announced=announced)
         assert capsys.readouterr().out.count(hint) == 1 and refusals() == [UserWarning] * 2
-        # Without a set, every call warns; hint=False (a non-main process) still warns but never hints.
+        # hint=False (a non-main process) still warns but never hints.
         for _ in range(2):
             grpo.grpo_prefix_grouping(config(prefix_grouper=True), model=model("gemma3"))
         assert refusals() == [UserWarning] * 4
         assert not grpo.grpo_prefix_grouping(config(prefix_grouper=True), model=model("gemma3"), hint=False)
-        assert not grpo.grpo_prefix_grouping(config(), model=model("qwen3"), hint=False)
+        assert not grpo.grpo_prefix_grouping(config(), model=vision, hint=False)
         assert refusals() == [UserWarning] * 5 and capsys.readouterr().out == ""
 
 
 def test_grpo_prefix_problem_refuses_vision_loads_of_admitted_text_types():
-    # Catches a vision model, or a text-only load of one, admitted for carrying a text model_type.
     from types import SimpleNamespace
     from unsloth_zoo.mlx.grpo import grpo_prefix_problem
 
@@ -4343,7 +4311,6 @@ def test_grpo_prefix_problem_refuses_vision_loads_of_admitted_text_types():
 
 
 def test_grpo_bind_refuses_an_engaged_plan_without_a_scorer():
-    # Catches old, reference and policy log-probs scored without the shared prompt the plan laid out for.
     from types import SimpleNamespace
     from unsloth_zoo.mlx.grpo import GRPOBatchPlan
 
@@ -4352,12 +4319,12 @@ def test_grpo_bind_refuses_an_engaged_plan_without_a_scorer():
 
 
 def test_grpo_shared_prefix_vision_batches_hold_each_groups_images():
-    # Catches a prefix cutting an image or built from every row, completion tokens read as prompt, a compiled survey.
     from types import SimpleNamespace
     import numpy as np
+    from unsloth_zoo.mlx import grpo
     from unsloth_zoo.mlx.grpo import GRPOBatchPlan
     calls = []
-    plan = SimpleNamespace(_prefix=True, num_generations=2, _prefix_tokr=1.0, _processor=object(), _model_config={"image_token_id": 9}, _inputs=lambda *args, **_: calls.append(args) or "vision")  # noqa: E501
+    plan = SimpleNamespace(_prefix=True, num_generations=2, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=object(), _model_config={"image_token_id": 9}, _inputs=lambda *args, **_: calls.append(args) or "vision")  # noqa: E501
     batch, lengths = np.repeat(np.arange(256, dtype=np.int32).reshape(2, 128) + 10, 2, axis=0), np.array([[70, 100]] * 4, dtype=np.int32)  # noqa: E501
     batch[:, 3], batch[:, 90] = 9, 9
     media = [("a", ("cat",)), ("a", ("cat",)), ("b", ("dog",)), ("b", ("dog",))]
@@ -4369,10 +4336,14 @@ def test_grpo_shared_prefix_vision_batches_hold_each_groups_images():
     batch[2:, 69] = 0
     assert GRPOBatchPlan._prefix_ids(SimpleNamespace(**{**vars(plan), "_model_config": {}}), batch, lengths, media) is None  # noqa: E501
     assert len(calls) == 1 and not GRPOBatchPlan.ensure_descriptors(SimpleNamespace(_families=None, _processor=object(), _prefix=True))  # noqa: E501
+    # Image tokens exceed the 256 a prompt this long would share, and all text shapes are taken.
+    batch, lengths = np.full((4, 400), 10, dtype=np.int32), np.array([[300, 390]] * 4, dtype=np.int32)
+    batch[:, 5:280] = 9
+    plan._prefix_shapes.update((32, width) for width in range(1000, 1000 + grpo._PREFIX_MAX_SHAPES))
+    assert GRPOBatchPlan._prefix_ids(plan, batch, lengths, media) == "vision" and calls[-1][0].shape == (2, 288)
 
 
 def test_grpo_shared_prompt_rows_skip_the_processor():
-    # Catches rows' batches still processed (training or scoring) once the prefix carries images, or a fallback without.
     import numpy as np
     from unsloth_zoo.mlx.grpo import GRPOBatchPlan, _Generation
 
@@ -4384,11 +4355,10 @@ def test_grpo_shared_prompt_rows_skip_the_processor():
 
     plan = object.__new__(GRPOBatchPlan)
     vars(plan).update(
-        _prefix=True, num_generations=2, _prefix_tokr=1.0, _processor=object(), _model_config={"image_token_id": 9},
+        _prefix=True, num_generations=2, _prefix_tokr=1.0, _prefix_shapes=set(), _processor=object(), _model_config={"image_token_id": 9},
         batch_size=4, steps_per_generation=1, _anchor=0, _repeats=1, _families=None, _shape_plan=None,
         _cce_bounds=None, max_seq_length=512, pad_id=0, _inputs=inputs, _features=None,
     )
-    # Two groups of two rows: 70 prompt tokens each, then 3 to 6 completion tokens.
     sequences = [tuple(range(10 + 100 * (row // 2), 80 + 100 * (row // 2))) + (5,) * (3 + row) for row in range(4)]
     media, lengths = [("a", ("cat",))] * 2 + [("b", ("dog",))] * 2, np.full(4, 70)
     plan._current = _Generation(
@@ -4400,11 +4370,9 @@ def test_grpo_shared_prompt_rows_skip_the_processor():
     def scorer(inputs, lengths, indices, prefix):
         return np.zeros((4, width - 1), np.float32)
 
-    # The prefix carries each group's images once; the rows' batches are ids only, for training and for scoring.
     assert plan.materialize(0)[-1] == "batch"
     assert len(plan._score(scorer, 0, sequences, lengths, media)) == 4
     assert calls == [(64, media[::2]), (width, None)] * 2
-    # An image token past the shared 64 tokens: no prefix, and the rows keep their images.
     calls.clear()
     plan._current.sequences = sequences = [s[:66] + (9,) + s[67:] for s in sequences]
     assert plan.materialize(0)[-1] is None
@@ -4413,8 +4381,6 @@ def test_grpo_shared_prompt_rows_skip_the_processor():
 
 
 def test_the_grpo_trainer_warns_each_refusal_once_on_every_rank_and_hints_on_main(tmp_path, monkeypatch, capsys):
-    # Catches a refusal swallowed after a silent plan, a raising "error" filter or on a non-main rank, one repeated in a
-    # trainer, a plan decided without the trainer's model, and a hint missing on the main rank or printed on another.
     import warnings
     from unsloth_zoo.mlx import grpo, trainer as mlx_trainer
 
@@ -4436,7 +4402,7 @@ def test_the_grpo_trainer_warns_each_refusal_once_on_every_rank_and_hints_on_mai
 
     bnpo = "loss_type='bnpo' normalizes each micro-batch by its own tokens."
     assert refusals(trainer_for(loss_type="bnpo"), (False, True, True)) == [bnpo]
-    # The config admits it; only the model's own check finds the tiny model's head has no runtime CCE.
+    # Only the model's own check finds that the tiny model's head has no runtime CCE.
     (reason,) = refusals(trainer_for(loss_type="dapo"), (True, True))
     assert reason.startswith("it scores through the runtime CCE head")
     main, other = (trainer_for(loss_type="bnpo", prefix_grouper=True) for _ in range(2))
@@ -4451,6 +4417,7 @@ def test_the_grpo_trainer_warns_each_refusal_once_on_every_rank_and_hints_on_mai
     for trainer in (main, other):
         assert refusals(trainer, (True,)) == [bnpo] and refusals(trainer, (True,)) == []
     monkeypatch.setattr(grpo, "grpo_prefix_problem", lambda *_, **__: None)
+    monkeypatch.setattr(grpo, "_is_vlm_model", lambda model: True)
     main, other = (trainer_for(loss_type="dapo") for _ in range(2))
     other._distributed_is_main_process = False
     assert other.is_main_process is False
@@ -4579,12 +4546,12 @@ def test_grpo_rollout_warper_matches_hf_sampling_processors(settings):
     assert torch.allclose(ours[~torch.isinf(ours)], expected[~torch.isinf(expected)], rtol=1e-5)
     penalized, scores = GRPOSampling(repetition_penalty=2.0), torch.tensor([[1.0, 2.0, 3.0, 4.0]])
     plain = hf_logits_warper(penalized, [1, 2])(torch.tensor([2]), scores.clone())
-    for placeholder in (-2, 9):  # image ids outside the head penalize nothing, in the prefix or last
+    for placeholder in (-2, 9):
         assert torch.equal(hf_logits_warper(penalized, [placeholder, 1, placeholder])(torch.tensor([placeholder, 2]), scores.clone()), plain)
     tied =hf_logits_warper(GRPOSampling(top_p=0.5), [1])(torch.tensor([1]), torch.tensor([[0.0, 1.0, 1.0, 1.0]]))
     assert torch.isfinite(tied).sum() == 2  # HF keeps two of the three tied logits
     plain, rows = GRPOSampling(**{**settings, "repetition_penalty": 1.0}), torch.randn(3, 12) * 3
-    batched = _rollout_sampling(plain, ())[1](rows[:, None])[:, 0]  # every row at once, shaped as decode logits
+    batched = _rollout_sampling(plain, ())[1](rows[:, None])[:, 0]
     assert torch.allclose(batched, torch.cat([hf_logits_warper(plain, [1])(torch.tensor([1]), row[None]) for row in rows]))
 
 
@@ -4748,7 +4715,7 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     assert [r.prompt_token_ids for r in requests] == [(14,), (14,), (14, 14), (14, 14)]
     assert seen["ids"] == [[1, 2], [1, 1, 1]] * 2 and seen["completions"][:2] == ["b", "bbb"] and seen["answer"] == [0, 0, 1, 1]  # noqa: E501
     tokens, lengths, normalizers, advantages, kept, old, ref = first
-    assert normalizers.tolist() == [2.0, 4.0] and tokens.shape == (2, 6)  # stopped rows only
+    assert normalizers.tolist() == [2.0, 4.0] and tokens.shape == (2, 6)
     assert plan[1][4].tolist() == [0, 1]  # the seeded shuffle moved a truncated row ahead of a stopped one
     for micro in (first, plan[1]):
         ends = [end for _, end in micro[1].tolist()]
@@ -4894,18 +4861,18 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
               trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
     reads.clear()
     micros = [plan.materialize(index) for index in range(3)]
-    assert reads == [0, 1, 2] and calls[0][0] is processor  # one read per prompt, none retained
+    assert reads == [0, 1, 2] and calls[0][0] is processor
     assert calls[0][3].token_ids_only and calls[0][3].batched_draws and calls[0][3].share_prompt_prefill
     assert [None if r.vision_inputs is None else r.vision_inputs["pixel_values"].tolist() for r in calls[0][1][::2]] == [[[4.0]], None, [[6.0], [8.0]]]
     parts = lambda count, text: [{"role": "user", "content": [{"type": "image"}] * count + [{"type": "text", "text": text}]}]
-    assert seen["prompts"][::2] == [parts(1, "hi"), parts(0, "yo"), parts(2, "ok")]  # TRL's placeholders reach rewards
+    assert seen["prompts"][::2] == [parts(1, "hi"), parts(0, "yo"), parts(2, "ok")]
     for batch, lengths, *rest in micros:
         ids = batch["input_ids"]
         prompts = [plan._prompt_ids.index(tuple(row[:start])) for row, (start, _) in zip(ids.tolist(), lengths.tolist())]
         widths = {0: [[4.0]], 1: [], 2: [[6.0], [8.0]]}
         pixels = [] if batch.get("pixel_values") is None else batch["pixel_values"].tolist()
         assert pixels == [w for prompt in prompts for w in widths[prompt]]
-        assert batch["token_type_ids"].tolist() == (np.array(ids) >= 60).astype(int).tolist()  # zero over completions
+        assert batch["token_type_ids"].tolist() == (np.array(ids) >= 60).astype(int).tolist()
         scored = np.arange(ids.shape[1] - 1)[None, :] < np.array(lengths[:, 1:]) - 1
         assert np.allclose(np.array(rest[3])[scored], np.array(mx.stop_gradient(completion_logps(model, batch, 1.0)))[scored], atol=1e-6)
         assert make_grpo_loss_fn(GRPOObjective(beta=0.0))(model, batch, lengths, *rest[:4])[2][4].item() == 0  # ratio 1
@@ -4956,11 +4923,11 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     padded.bind(model, [lambda completions, **_: [0.0] * len(completions)],
                 trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
     batch, lengths = padded.materialize(0)[:2]
-    assert len({start for start, _ in lengths.tolist()}) == 2  # prompts of two lengths share the batch
+    assert len({start for start, _ in lengths.tolist()}) == 2
     assert batch["token_type_ids"].tolist() == (np.array(batch["input_ids"]) >= 60).astype(int).tolist()
     index = next(index for index, micro in enumerate(micros) if micro[0].get("pixel_values") is not None)
     shifted = np.array(micros[index][0]["input_ids"])
-    shifted[1] += 1  # only the second row
+    shifted[1] += 1
     with pytest.raises(ValueError, match="differently beside others"):
         _grpo_vision_batch(processor, {}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
 
@@ -4974,9 +4941,9 @@ def test_grpo_video_prompts_score_with_their_clips(monkeypatch, video_prompt):
         steps_per_generation=2, num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3), max_seq_length=64,
         shuffle=False, num_batches=2, processor=_grpo_vision_processor(), model_config={})
     model, shade = _VisionLanguageModel(), {ids: float(n) for n, ids in enumerate(plan._prompt_ids, 1)}
-    seen = []  # reward prompts: a clip is no image, so the later string turn gains no image part
+    seen = []  # A clip is no image, so the later string turn gains no image part.
     plan.bind(model, [lambda prompts, completions, **_: seen.extend(prompts) or [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
-    for batch, lengths, *_ in (plan.materialize(index) for index in range(2)):  # each scored row holds its own clip
+    for batch, lengths, *_ in (plan.materialize(index) for index in range(2)):
         assert batch["pixel_values_videos"].tolist() == [[shade[tuple(r[:s])]] for r, (s, _) in zip(batch["input_ids"].tolist(), lengths.tolist())]
     assert seen and all(m["content"] == [{"type": "text", "text": "go"}] for p in seen for m in p[1:])
     inline = [{"role": "user", "content": [{"image": __import__("PIL.Image").Image.new("RGB", (4, 4))}, *video_prompt("1.mp4")[0]["content"]]}]
@@ -5003,7 +4970,7 @@ def test_grpo_trains_and_evaluates_image_prompts_on_a_vision_language_model(tmp_
     guard = trainer._compile_shape_guard_report
     assert (guard.action, guard.reason) == ("not_applicable", "grpo_vision_eager") and trainer._global_step == 2
     assert all(r.vision_inputs["pixel_values"].shape == (1, 1) for call in calls for r in call["requests"])
-    # Every batch forward carries pixels (the loader's one-row arity probes carry none); 2 train, 2x2 eval generations.
+    # The loader's one-row arity probes carry no pixels, so only two-row forwards are checked.
     assert {missing for rows, missing in model.forwards if rows == 2} == {False} and len(calls) == 6
 
 
@@ -5015,7 +4982,7 @@ def test_grpo_vision_family_drift_scores_a_generation_as_it_trains(monkeypatch, 
     monkeypatch.setattr(generate_module, "generate_batch", lambda model, processor, requests, defaults=None: [
         types.SimpleNamespace(token_ids=[1] * (1 + row * 7 % 40), finish_reason="stop") for row in range(len(requests))])
     monkeypatch.setattr(grpo.GRPOBatchPlan, "_vision_family", lambda self, inputs: (tuple(map(tuple, inputs["pixel_values"].tolist())), True, frozenset()))  # noqa: E501
-    scored = []  # whether each old or reference log-prob forward ran as the compiled step
+    scored = []
     monkeypatch.setattr(grpo, "_scored_as_step", lambda logps, step_compiled: lambda *a: scored.append(step_compiled()) or mx.stop_gradient(logps(*a)))  # noqa: E501
     data = [{"prompt": [{"role": "user", "content": f"q{i}"}], "image": Image.new("RGB", (4 + i, 4))} for i in range(4)]
     plan = grpo.create_grpo_batch_plan(data, None, num_generations=2, batch_size=2, steps_per_generation=4, num_iterations=2, grad_accum=4, sampling=grpo.GRPOSampling(max_tokens=40),  # noqa: E501
@@ -5030,7 +4997,6 @@ def test_grpo_vision_family_drift_scores_a_generation_as_it_trains(monkeypatch, 
         plan._families = tuple(() if index == 3 else family for index, family in enumerate(plan._families))
     assert plan.materialize(0, phase="single")
     assert scored
-    # A generation that left its survey trains eagerly, so all its scoring was eager; otherwise all of it compiled.
     assert set(scored) == {not drifted}
     assert plan.materialize(3, phase="single")
     assert plan.runs_eager(0) is plan.runs_eager(3) is drifted
@@ -5057,7 +5023,7 @@ def test_grpo_vision_compile_plans_stable_families_for_verified_arches(monkeypat
     for arch, admitted in (("florence2", False), ("qwen2_5_vl", True)):
         plan = build(data)
         assert (shapes(plan, arch).action in ("exact", "bucket")) is admitted is (plan._families is not None)
-    assert len(surveys) == 8 and plan.ensure_descriptors() and len(surveys) == 8  # one survey per micro-step, once
+    assert len(surveys) == 8 and plan.ensure_descriptors() and len(surveys) == 8
     eager, compiled = build(same := [{**row, "image": Image.new("RGB", (4 + i % 2, 4))} for i, row in enumerate(data)]), build(same)
     loose, apart = build(alone := [{**row, "image": Image.new("RGB", (4 + 2 * bool(i), 4))} for i, row in enumerate(data)]), build(alone)
     for each in (eager, compiled, plan, loose, apart):
@@ -5068,7 +5034,7 @@ def test_grpo_vision_compile_plans_stable_families_for_verified_arches(monkeypat
     alike = compiled._media_class(0, [same[0]["image"]]) == compiled._media_class(1, [same[1]["image"]])
     compiled._media_signatures = None  # outputs unavailable: raw sizes class apart
     assert alike and compiled._media_class(0, [same[0]["image"]]) != compiled._media_class(1, [same[1]["image"]])
-    for index in (*range(8), *range(8)):  # each visit trains the family surveyed for it, at a width clear of its extents
+    for index in (*range(8), *range(8)):
         width = plan.materialize(index, phase="single")[0]["input_ids"].shape[1]
         assert width in plan.width_rungs(index) and not forbidden & {width, *plan.width_rungs(index)} and plan.pop_family_drift() is None
     plan._families = ((),) * 8
@@ -5138,7 +5104,7 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
     sampling = GRPOSampling(max_tokens=8, temperature=0.9, top_p=0.95)
     base = dict(temperature=0.9, top_p=0.95, top_k=-1, min_p=0.0, repetition_penalty=1.0, stop_token_ids=[5])
     assert vllm_rollout_params(sampling, 5) == base
-    # A notebook's vllm_sampling_params: top_p=1.0 and top_k=-1 are vLLM's defaults, so the config's stay.
+    # top_p=1.0 and top_k=-1 are vLLM's defaults, so the config's values stay.
     user = SamplingParams(temperature=0.1, top_p=1.0, min_p=0.1, seed=3407, max_tokens=99, n=4,
                           stop=["</s>"], include_stop_str_in_output=True)
     assert vllm_rollout_params(sampling, 5, user) == {
@@ -5147,10 +5113,10 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
     # Unsloth's vLLMSamplingParams records what was passed, so an explicit default still overrides.
     user._set_kwargs = dict(top_p=1.0, seed=1, bogus=2)
     assert vllm_rollout_params(sampling, 5, user) == {**base, "top_p": 1.0}
-    # top_p=0 keeps the most likely token, which vLLM spells top_k=1 (it rejects top_p=0).
+    # top_p=0 keeps the most likely token; vLLM rejects it and spells that top_k=1.
     zero = GRPOSampling(max_tokens=8, top_p=0.0, top_k=5)
     assert vllm_rollout_params(zero, 5) == {**base, "temperature": 1.0, "top_p": 1.0, "top_k": 1}
-    assert vllm_rollout_params(zero, 5, user)["top_k"] == 5  # unless vllm_sampling_params sets its own top_p
+    assert vllm_rollout_params(zero, 5, user)["top_k"] == 5
 
 
 def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeypatch):
@@ -5167,8 +5133,7 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
     monkeypatch.setattr(generate_module, "generate_batch", lambda *args, **kwargs: pytest.fail("sampled on MLX"))
     monkeypatch.setattr(vllm_utils, "load_lora", lambda model, load_tensors: events.append(("load", load_tensors)) or request)
     monkeypatch.setattr(vllm_utils, "release_lora", lambda model, used: events.append(("release", used)))
-    # (finish_reason, stop_reason, token_ids), vLLM keeping the stopping token: EOS (2), the length cap, a stop
-    # string, and a custom stop token, which TRL counts as truncated since no EOS ends it.
+    # (finish_reason, stop_reason, token_ids); TRL counts a custom stop token as truncated, not EOS.
     finishes = [("stop", None, [1, 2]), ("length", None, [1, 1, 1]), ("stop", "\n\n", [1, 1]), ("stop", 77, [1, 77])]
 
     class Engine:
@@ -5203,10 +5168,10 @@ def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeyp
 @pytest.mark.parametrize("engine, adapted, use_vllm, outcome", [
     (False, True, True, "this model has none"),
     (True, False, True, "needs plain LoRA training"),
-    (True, True, False, True),  # an engine samples GRPO without use_vllm, as on CUDA
-    (True, False, False, False),  # full fine-tuning, DoRA, QAT, expert LoRA or full modules sample on MLX
+    (True, True, False, True),
+    (True, False, False, False),
     (False, True, False, False),
-    ("copy", True, True, "loaded its own copy"),  # an engine on its own weights samples from another base
+    ("copy", True, True, "loaded its own copy"),
     ("copy", True, False, False),
 ])
 def test_grpo_samples_through_a_vllm_engine_only_with_lora(tmp_path, monkeypatch, engine, adapted, use_vllm, outcome):
@@ -5248,7 +5213,6 @@ def test_grpo_trains_and_evaluates_through_the_vllm_engine(tmp_path, monkeypatch
                              reward_funcs=lambda completions, **_: [0.0] * len(completions),
                              args=_grpo_config(tmp_path, max_steps=2, eval_steps=2, per_device_eval_batch_size=4))
     _run_generation_trainer(trainer, monkeypatch, calls)
-    # Training and evaluation both sample through vLLM; nothing reaches MLX generation.
     assert calls == [] and len(set(plans)) == 2
 
 
@@ -5332,7 +5296,7 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     assert (made["kind"], made["objective"]) == (provenance, "grpo")
     assert len(calls) == len(seen) == 4 and active == [False] * 4
     assert all(state is trainer.state for state, *_ in seen) and [step for _, step, *_ in seen] == [0, 1, 2, 3]
-    assert seen[0][3] == [0, 0, 1, 1]  # the dataset column, unshuffled
+    assert seen[0][3] == [0, 0, 1, 1]
     logged = [entry for entry in trainer.state.log_history if "loss" in entry]
     # Rewards see the count that already includes their own generation, as in TRL.
     assert [entry["num_tokens"] for entry in logged] == [tokens for _, _, tokens, _ in seen] == [
@@ -5341,7 +5305,6 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
                  "completions/mean_length", "completions/clipped_ratio", "clip_ratio/region_mean", "kl",
                  "completion_length"):
         assert name in logged[0], name
-    # A table per log, one row each, as num_completions_to_print asks.
     printed = capsys.readouterr().out
     assert printed.count("Prompt | Completion | length | Advantage") == 4
     assert re.search(r"Step 1\nPrompt \| Completion \| length \| Advantage\n'[^\n]+' \| 'b' \| 1\.00 \| 0\.00\n  Step 2/", printed)
@@ -5371,7 +5334,6 @@ def test_a_grpo_run_resumes_by_generating_afresh_and_refuses_another_objective(t
     fresh, resumed, checkpoint = [], [], tmp_path / "checkpoint-1"
     _run_generation_trainer(build(), monkeypatch, fresh)
     trainer = resume(build(), resumed)
-    # Step 1 ends mid-generation; the resumed run samples again, at a new seed.
     assert len(fresh) == 2 and len(resumed) == 1 and trainer.state.num_input_tokens_seen == 32
     assert resumed[0]["requests"][0].sampling.seed != fresh[0]["requests"][0].sampling.seed
     state_file = checkpoint / "trainer_state.json"
@@ -5398,23 +5360,23 @@ def test_grpo_evaluation_follows_trl_eval_sampler(monkeypatch):
     batches = list(plan)
     assert [len(batch[0]) for batch in batches] == [4, 4, 2] and all(batch[5] is None for batch in batches)
     assert [r.prompt_token_ids for requests in calls for r in requests] == [plan._prompt_ids[i] for i in RepeatSampler(dataset, 2, seed=7)]
-    # Window of one; dapo counts each batch's completion tokens, a stop's eos included.
+    # dapo counts each batch's completion tokens, a stop's eos included.
     assert [batch[2].tolist() for batch in batches] == [[1.0, 10.0], [1.0, 10.0], [1.0, 5.0]]
     assert state.num_input_tokens_seen == (metrics := plan.pop_metrics())["num_tokens"] == 40 and metrics["completions/mean_length"] == 2.5
-    list(plan)  # a second evaluation samples again, from the same seeds, none a training rollout's
+    list(plan)
     assert len(calls) == 6 and calls[3][0].sampling.seed == calls[0][0].sampling.seed != _derived_seed(7, 0, 0, 0)
     assert make_grpo_eval_fn(GRPOObjective(beta=0.0))(TinyModel(), *batches[2][:5])[1].item() == 2  # weighted by rows
     weighted = create_grpo_eval_plan(dataset, DecodingTokenizer(), num_generations=2, batch_size=4, sample_weighting=(True, True),
                                      sampling=GRPOSampling(max_tokens=3), max_seq_length=16, seed=7)
     weighted.bind(TinyModel(), [lambda completions, **_: [float(len(c)) for c in completions]], trainer_state=state)
-    assert all(len(batch) > len(plain) and batch[-1].shape == (len(batch[0]),) for batch, plain in zip(weighted, batches))  # ScaleRL weights, as training
+    assert all(len(batch) > len(plain) and batch[-1].shape == (len(batch[0]),) for batch, plain in zip(weighted, batches))
 
 
 def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, monkeypatch, capsys):
     from unsloth_zoo.mlx import grpo as grpo_module
     from unsloth_zoo.mlx.trainer import MLXGRPOTrainer
 
-    built = []  # a CCE scorer scoring 0: any log-prob taken off the logits instead makes kl nonzero
+    built = []  # A CCE scorer scoring 0: a log-prob taken off the logits instead makes kl nonzero.
     monkeypatch.setattr("unsloth_zoo.mlx.grpo._make_preference_cce_scorer", lambda model, temperature: built.append(temperature) or (lambda model, batch, supervised, indices=None, *, logit_sums, **_: (supervised * 0.0, None)))  # noqa: E501
 
     modes = []
@@ -5443,6 +5405,5 @@ def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, 
     assert {f"eval_{split}_{name}" for split in "ab" for name in names} <= set(evaluated := trainer._last_eval_metrics)
     assert evaluated["eval_a_num_tokens"] == evaluated["eval_b_num_tokens"] == trainer.state.num_input_tokens_seen
     assert [entry["kl"] for entry in trainer.state.log_history if "kl" in entry] == [0.0] * 4 == [evaluated[f"eval_{s}_kl"] for s in "aabb"]
-    # One table per training log and per evaluated split.
     assert "| a_Reward: 1.0000 | b_Reward: 1.0000" in printed and printed.count("Prompt | Completion | <lambda> | Advantage") == 4 + 4
 

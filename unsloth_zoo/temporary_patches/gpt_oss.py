@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import ast
@@ -44,7 +31,7 @@ from .common import (
 )
 from importlib.metadata import version as importlib_version
 from unsloth_zoo.decode_graph_state import in_graph_generate as _in_graph_generate
-from unsloth_zoo.utils import Version, _class_source
+from unsloth_zoo.utils import Version
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param
 try:
@@ -53,8 +40,7 @@ except Exception:
     def _fused_route_or_none(*args, **kwargs):
         return None
 def _checkpoint_routing(module, router_indices, routing_weights):
-    # Imported at call time (like forward_moe_backend): importing gradient_checkpointing with this module would
-    # fix its autocast device before the caller (a test, or a late device setup) has chosen one.
+    # Lazy import: gradient_checkpointing fixes its autocast device on import, maybe before the caller sets it.
     try:
         from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
     except ImportError:
@@ -90,7 +76,7 @@ from .utils import (
 from unsloth_zoo.hf_utils import dtype_from_config
 torch_cuda_device = torch.cuda.device
 
-# Set when patch_GptOssAttention routes training through flex_attention_with_sink, which builds its own BlockMask.
+# Set when patch_GptOssAttention routes training through flex_attention_with_sink.
 _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED = False
 # Eval eager attention: above CHECK_BYTES, query chunks of half the free CUDA memory (CHUNK_BYTES overrides).
 _EAGER_ATTENTION_CHUNK_BYTES = None
@@ -146,8 +132,7 @@ def _gpt_oss_flex_inference(device):
 
 
 def _gpt_oss_mask_device(input_embeds, args, kwargs):
-    """The device masks are built for. transformers 4.x generate passes a CPU torch.empty placeholder as input_embeds
-    (shape only), so a CPU embed defers to the positions, the 2D mask or the cache."""
+    """transformers 4.x generate passes a CPU placeholder input_embeds: defer to positions, mask or cache."""
     if input_embeds.device.type != "cpu":
         return input_embeds.device
     for name in ("cache_position", "position_ids", "attention_mask"):
@@ -171,8 +156,7 @@ _GRAPH_DECODE_DEFAULT = {}
 
 
 def _gpt_oss_default_graph_decode_attention():
-    """auto (flex decoding) on compute capability 8.0+: A100 1.02x at 1k context, 1.23x at 16k vs
-    dense; dense on older GPUs (T4), where flex was slower at batch 4 and 8"""
+    """Flex decoding on compute capability 8.0+; dense on older GPUs, where flex was slower at batch 4 and 8."""
     if not torch.cuda.is_available():
         return "dense"
     device = torch.cuda.current_device()
@@ -187,13 +171,10 @@ def _gpt_oss_default_graph_decode_attention():
 
 
 def _gpt_oss_graph_decode_attention():
-    """UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION (read per call; unset uses default): dense runs sink
-    attention on dense mask; flex keeps flex_decoding on BlockMask refilled by graph; auto is
-    flex with dense fallback"""
+    """dense: sink attention on a dense mask; flex: BlockMask refilled by the graph; auto: flex, else dense."""
     mode = os.environ.get("UNSLOTH_GPT_OSS_GRAPH_DECODE_ATTENTION", "").strip().lower()
     if not mode:
         return _gpt_oss_default_graph_decode_attention()
-    # "auto": flex where the mask publishes a graph contract, the dense mask otherwise (a custom mask function).
     return mode if mode in ("flex", "auto") else "dense"
 
 
@@ -210,7 +191,6 @@ def _gpt_oss_dense_graph_decode(inputs_embeds):
 
 
 def _gpt_oss_graph_dense_attention(hidden_states):
-    """One-token graph step, dense mask: dense mode, or auto when flex has no graph contract."""
     return (
         isinstance(hidden_states, torch.Tensor) and hidden_states.dim() >= 2 and hidden_states.shape[1] == 1
         and _gpt_oss_in_graph_generate() and _gpt_oss_graph_decode_attention() in ("dense", "auto")
@@ -218,7 +198,7 @@ def _gpt_oss_graph_dense_attention(hidden_states):
 
 
 def _gpt_oss_dense_decode_mask_ok(attention_mask, n_heads):
-    """Masks the dense one-token attention reads: None, or [B or 1, 1 or H, 1, L]; anything else stays eager."""
+    """Masks the dense one-token attention reads: None, or [B or 1, 1 or H, 1, L]."""
     return attention_mask is None or (
         isinstance(attention_mask, torch.Tensor) and attention_mask.dim() == 4
         and attention_mask.shape[1] in (1, n_heads) and attention_mask.shape[2] == 1
@@ -226,9 +206,7 @@ def _gpt_oss_dense_decode_mask_ok(attention_mask, n_heads):
 
 
 def _gpt_oss_decode_attention(module, query, key, value, attention_mask, scaling):
-    """One-token sink attention, grouped over the KV heads instead of repeat_kv copies: the rounding points of
-    _eager_attention_rows (logits in the input dtype, fp32 softmax over keys + sink stored back in that dtype,
-    probabilities cast to the value dtype). query [B, H, 1, D], key / value [B, KVH, L, D]; returns [B, 1, H, D]."""
+    """query [B, H, 1, D], key / value [B, KVH, L, D] -> [B, 1, H, D]; rounding matches _eager_attention_rows."""
     bsz, n_heads, q_len, head_dim = query.shape
     kv_heads = key.shape[1]
     groups = n_heads // kv_heads
@@ -243,8 +221,7 @@ def _gpt_oss_decode_attention(module, query, key, value, attention_mask, scaling
     weights = torch.matmul(q, key.transpose(2, 3), out = logits[..., :kv_len])
     weights *= scaling
     if attention_mask is not None:
-        # Mask is [B or 1, 1, 1, L] shared or [B or 1, H, 1, L] per head (kv head = h div groups,
-        # row h % groups); with one KV head a per-head mask still has groups rows
+        # Mask is [B or 1, 1, 1, L] shared or [B or 1, H, 1, L] per head (kv head = h // groups, row h % groups).
         if attention_mask.shape[1] == 1:
             weights += attention_mask.reshape(attention_mask.shape[0], 1, 1, kv_len)
         else:
@@ -262,7 +239,7 @@ _MASK_SCALARS = (bool, int, float, str, type(None))
 
 
 _MISSING = object()
-# Attribute values that are code, not state: modules, classes, builtins and method descriptors.
+# Attribute values that are code, not state.
 _MASK_CODE_TYPES = (
     types.ModuleType, type, types.BuiltinFunctionType, types.BuiltinMethodType, types.MethodDescriptorType,
     types.WrapperDescriptorType, types.MethodWrapperType, torch.dtype, torch.device,
@@ -270,13 +247,13 @@ _MASK_CODE_TYPES = (
 
 
 def _library_namespace(value):
-    """torch / math / builtins (and their classes): their attributes are library code, never mask state."""
+    """torch, math, builtins etc. and their classes: their attributes are library code, never mask state."""
     name = getattr(value, "__name__", "") if isinstance(value, types.ModuleType) else getattr(value, "__module__", "")
     return (name or "").split(".")[0] in ("torch", "math", "operator", "builtins", "functools")
 
 
 def _static_attribute(owner, attr):
-    """owner.attr without running descriptors or __getattr__ (a property could compute anything)."""
+    """Runs no descriptors or __getattr__: a property could compute anything."""
     try:
         return inspect.getattr_static(owner, attr)
     except AttributeError:
@@ -285,8 +262,7 @@ def _static_attribute(owner, attr):
 
 @functools.lru_cache(maxsize = 256)
 def _code_digest(code):
-    """Bytecode, constants and names of a code object (nested ones included): two lambdas on one line that
-    differ only in a literal get different digests."""
+    """Includes constants: two lambdas on one line that differ only in a literal get different digests."""
     h = hashlib.sha1(code.co_code)
     for const in code.co_consts:
         h.update(_code_digest(const).encode() if isinstance(const, types.CodeType) else repr(const).encode())
@@ -295,8 +271,7 @@ def _code_digest(code):
 
 
 def _mask_function_identity(fn, depth = 4):
-    """Flat key naming mask_function code and scalar captures; None if it captures a tensor, dict,
-    object or functools.partial; set on BlockMask so no graph replays for another mask."""
+    """Key of mask_function's code and scalar captures, or None if unkeyable; stops graph replay for another mask."""
     out = []
 
     def walk(f, depth):
@@ -313,7 +288,6 @@ def _mask_function_identity(fn, depth = 4):
                 values.append(None)
         values.extend(getattr(f, "__defaults__", None) or ())
         values.extend((getattr(f, "__kwdefaults__", None) or {}).values())
-        # Globals: scalars by value, functions walked, module/class attrs read; else unkeyable.
         module_globals = getattr(f, "__globals__", None) or {}
         for name in code.co_names:
             if name not in module_globals:
@@ -367,8 +341,7 @@ def _gpt_oss_flex_mask(
     cache_position = None,
     **kwargs,
 ):
-    """Mask for transformers' mask interface as a BlockMask (KV slot j is position kv_offset + j); 0-d tensor offsets
-    keep the compiled build from specialising on decode."""
+    """KV slot j is position kv_offset + j; 0-d tensor offsets keep the compiled build from specialising on decode."""
     from unsloth_zoo.flex_attention.utils import compiled_create_block_mask
     passed = dict(
         batch_size = batch_size, q_length = q_length, kv_length = kv_length, q_offset = q_offset,
@@ -386,9 +359,7 @@ def _gpt_oss_flex_mask(
     q_off, kv_off = _offset(q_offset), _offset(kv_offset)
     padding = None
     if attention_mask is not None and attention_mask.dim() == 2:
-        # One column per KV slot (slot j holds position kv_offset + j): a fixed [B, kv_length] whatever the offset,
-        # so a rolling sliding window (offset + 1 per step) keeps the shape a decode graph keys on. Positions past
-        # the 2D mask (unwritten static slots) stay invisible; a tensor offset is never read on the host.
+        # One column per KV slot, so a rolling sliding window keeps the shape a decode graph keys on.
         from unsloth_zoo.flex_attention.decode import decode_padding
         padding = decode_padding(attention_mask, kv_length, kv_off)
     q_length, kv_length = int(q_length), int(kv_length)
@@ -418,14 +389,13 @@ def _gpt_oss_flex_mask(
     device = torch.device(device)
     block_mask = build(device)
     if block_mask is None:
-        # "auto" graph decode with a mask function the graph cannot key or refill: the dense mask the dense decode
-        # attention reads, built by transformers' eager interface from the same arguments.
+        # "auto" and the graph cannot key or refill the mask function: build the dense mask that dense decode reads.
         from transformers.masking_utils import eager_mask
         args = {k: v for k, v in passed.items() if v is not None}
         if attention_mask is not None and attention_mask.dim() == 2:
             args["attention_mask"] = attention_mask.to(dtype = torch.bool)
         if "cache_position" not in args and "cache_position" in inspect.signature(eager_mask).parameters:
-            # transformers 4.x eager_mask takes positions; a 5.x-style call carries the query offset instead.
+            # transformers 4.x eager_mask takes positions; a 5.x-style call carries the query offset.
             args["cache_position"] = torch.arange(q_length, device = device) + (
                 q_off.to(device) if isinstance(q_off, torch.Tensor) else q_off
             )
@@ -448,7 +418,7 @@ def _gpt_oss_block_mask_on(block_mask, device):
 
 
 def _gpt_oss_layers_span_devices(layers, device):
-    """device_map split: the decode loop calling layer parts directly would run all on the embedding's device."""
+    """With a device_map split, calling layer parts directly would run all on the embedding's device."""
     for layer in (layers[0], layers[-1]):
         param = next(iter(layer.parameters()), None)
         if param is not None and param.device.type != "meta" and param.device != device:
@@ -469,7 +439,7 @@ def _register_gpt_oss_flex_mask():
 
 
 def _top_level_triton_kernels_backend():
-    """The top-level `triton_kernels` (any API generation Zoo adapts), or None. Never vLLM's copy."""
+    """The top-level `triton_kernels`, never vLLM's copy; None if unusable."""
     try:
         import triton_kernels
         from unsloth_zoo.triton_kernels_compat import triton_kernels_backend_for
@@ -486,14 +456,13 @@ _TRITON_KERNELS_AVAILABLE = None
 
 
 def is_triton_kernels_available():
-    """Cached check for triton_kernels availability."""
     global _TRITON_KERNELS_AVAILABLE
     if _TRITON_KERNELS_AVAILABLE is None:
         _TRITON_KERNELS_AVAILABLE = _check_triton_kernels_available()
     return _TRITON_KERNELS_AVAILABLE
 
 
-# Newer triton_kernels returns a layout instance rather than (class, kwargs), so unpacking blindly raises TypeError there.
+# Newer triton_kernels returns a layout instance rather than (class, kwargs).
 def _mxfp4_layout_selection_is_class_contract(selection):
     return (
         isinstance(selection, tuple)
@@ -504,7 +473,6 @@ def _mxfp4_layout_selection_is_class_contract(selection):
 
 
 def _normalize_mxfp4_value_layout(selection):
-    """(layout_arg, ctor_kwargs) for either contract, ready for convert_layout."""
     if _mxfp4_layout_selection_is_class_contract(selection):
         return selection[0], selection[1]
     return selection, {}
@@ -521,11 +489,7 @@ _HOPPER_ONLY_VALUE_ASSERTS = frozenset(
 
 @functools.lru_cache(maxsize = 8)
 def _source_rejects_blackwell_value_swizzle(source):
-    """Does this kernel source refuse any value swizzle other than Hopper's?
-
-    Matched as an AST node, so the same words in a comment or an error string do not
-    count. Absence is not proof Blackwell works, only that there is nothing to fix.
-    """
+    """Matched as an AST node, so the same words in a comment or an error string do not count."""
     try:
         tree = ast.parse(dedent(source))
     except Exception:
@@ -547,7 +511,6 @@ def _source_rejects_blackwell_value_swizzle(source):
 
 
 def _blackwell_value_swizzle_unsupported(root = "triton_kernels"):
-    """Read the matmul kernel this process would actually launch."""
     import importlib
     try:
         importlib.import_module(root)
@@ -584,10 +547,10 @@ _MXFP4_STRIDED_VALUES_WARNED = False
 
 
 def _mxfp4_layout_arguments(layout_module, w):
-    """Returns (layout_arg, ctor_kwargs, strided_arg) for this weight; strided_arg is a class or instance matching the installed convert_layout, reused for scales."""
+    """strided_arg is a class or instance, matching the installed convert_layout; it is reused for scales."""
     StridedLayout = layout_module.StridedLayout
     dataclass_layouts = "major_dim" in getattr(StridedLayout, "__dataclass_fields__", {})
-    # The K axis of the (E, K, N) stack: 3.7+ layouts take it as a negative axis (HopperMXValueLayout asserts it).
+    # K axis of the (E, K, N) stack: 3.7+ layouts take it as a negative axis (HopperMXValueLayout asserts it).
     selection = layout_module.make_default_matmul_mxfp4_w_layout(mx_axis = -2 if dataclass_layouts else 1)
     class_contract = _mxfp4_layout_selection_is_class_contract(selection)
     value_layout, value_layout_opts = _normalize_mxfp4_value_layout(selection)
@@ -614,7 +577,7 @@ def _mxfp4_layout_arguments(layout_module, w):
 
 
 def _force_strided_mxfp4_values(value_layout, layout_module, w):
-    """Whether this weight skips Blackwell value swizzling; UNSLOTH_MXFP4_VALUE_LAYOUT (auto | strided | default) is read per call, so it can be set after import."""
+    """UNSLOTH_MXFP4_VALUE_LAYOUT is read per call, so it can be set after import."""
     override = os.environ.get("UNSLOTH_MXFP4_VALUE_LAYOUT", "auto").strip().lower()
     if override == "default":
         return False
@@ -710,7 +673,6 @@ def _convert_moe_packed_tensors_transposes(convert):
 
 
 def _dequantize_mxfp4_experts(blocks, scales, dtype = torch.bfloat16):
-    """Dense (E, in, out) stack on any transformers version."""
     try:
         import transformers.integrations.mxfp4 as mxfp4_integration
     except Exception:
@@ -755,7 +717,6 @@ def _dequantize_mxfp4_experts(blocks, scales, dtype = torch.bfloat16):
     return _mxfp4_dequantize_experts_torch(blocks, scales, dtype = dtype)
 
 def _mxfp4_hub_kernel_unreachable():
-    """True when transformers loads MXFP4 kernels via the `kernels` hub and it is unusable."""
     try:
         import inspect
         import transformers.integrations.mxfp4 as mxfp4_integration
@@ -775,9 +736,7 @@ pass
 
 
 def topk_to_routing_tensors(router_indices, routing_weights, n_expts_tot):
-    """Mirrors triton_kernels.routing.routing_torch from its sort step on, fed already-softmaxed router weights;
-    routing_weights is dense (n_tokens, n_experts) or aligned with router_indices (n_tokens, top_k); returns
-    expert-major (gate_scal, expt_hist, combine_indx, dispatch_indx)."""
+    """Mirrors triton_kernels.routing.routing_torch from its sort step on; routing_weights are already softmaxed."""
     n_tokens, top_k = router_indices.shape
     expt_indx = router_indices.to(torch.int64)
     if tuple(routing_weights.shape) == (n_tokens, n_expts_tot):
@@ -816,8 +775,7 @@ pass
 
 
 def expt_data_from_hist(hist, n_expts_tot, n_gates, block_ms):
-    """Batched over block_ms and sync-free, mirroring triton_kernels.routing.compute_expt_data_torch; returns
-    (token_offs_raw, {block_m: token_offs_pad}, {block_m: block_pid_map})."""
+    """Sync-free version of triton_kernels.routing.compute_expt_data_torch, batched over block_ms."""
     device = hist.device
     zero = torch.zeros(1, dtype = torch.int32, device = device)
     token_offs_raw = torch.cat((zero, torch.cumsum(hist, 0, dtype = torch.int32)))
@@ -830,7 +788,7 @@ def expt_data_from_hist(hist, n_expts_tot, n_gates, block_ms):
     token_offs_pad = torch.cat((zero.expand(len(block_ms), 1), torch.cumsum(n_tiles, 1, dtype = torch.int32)), 1)
     col = torch.arange(max_n_tiles, dtype = torch.int32, device = device)
     vals = torch.arange(n_expts_tot, dtype = torch.int32, device = device)[:, None] + (col << 16)[None, :]
-    # Tiles past each expert's count land in a spare trailing slot instead of a boolean-mask gather (host sync).
+    # Tiles past each expert's count land in a spare trailing slot: a boolean-mask gather would sync the host.
     idxs = torch.where(
         col[None, None, :] < n_tiles[:, :, None],
         token_offs_pad[:, :-1, None] + col[None, None, :],
@@ -875,11 +833,7 @@ def _mxfp4_router_logits(router, hidden_states):
 
 
 def _mxfp4_experts_routing(module, hidden_states, routing_data, gather_idx, scatter_idx, router_indices, routing_weights):
-    """(hidden_states, routing_data, gather_idx, scatter_idx, leading_shape) from either experts() call form.
-
-    mlp_forward passes triton_kernels routing objects; stock GptOssMLP.forward passes the router's
-    (indices, weights), by keyword on transformers 4.x and positionally on 5.x (unsloth-zoo#385).
-    """
+    """Stock GptOssMLP passes (indices, weights) by keyword on transformers 4.x, positionally on 5.x."""
     if isinstance(routing_data, torch.Tensor):
         router_indices, routing_weights, routing_data, gather_idx = routing_data, gather_idx, None, None
     if routing_data is not None:
@@ -901,7 +855,6 @@ pass
 
 def patch_gpt_oss():
     try:
-        # As in triton_kernels_compat.
         if os.environ.get("UNSLOTH_MXFP4_MATMUL_OGS", "1") == "0":
             raise ImportError("UNSLOTH_MXFP4_MATMUL_OGS=0")
         import triton_kernels
@@ -909,7 +862,6 @@ def patch_gpt_oss():
         HAS_TRITON_KERNELS = True
     except Exception as e:
         HAS_TRITON_KERNELS = False
-        # return raise_error("Please install triton_kernels", e)
     try:
         import transformers.quantizers.quantizer_mxfp4
 
@@ -919,13 +871,12 @@ def patch_gpt_oss():
         return raise_error("transformers.quantizers.quantizer_mxfp4.Mxfp4HfQuantizer", e)
 
     if os.environ.get("UNSLOTH_MXFP4_MATMUL_OGS", "1") == "0":
-        # With the `kernels` package installed, transformers would otherwise fetch the hub triton_kernels
-        # (matmul_ogs) instead of dequantizing to bf16, so the switch must also hide those.
+        # With `kernels` installed, transformers would fetch the hub triton_kernels, not dequantize to bf16.
         transformers.quantizers.quantizer_mxfp4.is_kernels_available = lambda *args, **kwargs: False
         return
 
     if HAS_TRITON_KERNELS and _mxfp4_hub_kernel_unreachable():
-        # Claiming kernels skips the bf16 fallback, then the hub load raises ImportError (vLLM triton_kernels).
+        # Claiming kernels here would skip the bf16 fallback, then the hub load raises ImportError.
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(
                 "Unsloth: triton_kernels is importable but transformers cannot load the MXFP4 "
@@ -933,7 +884,6 @@ def patch_gpt_oss():
             )
         return
     elif HAS_TRITON_KERNELS:
-        # Only override is_kernels_available when triton_kernels IS available
         try:
             def is_kernels_available(): return True
 
@@ -950,8 +900,7 @@ def patch_gpt_oss():
         except Exception as e:
             return raise_error("triton_kernels", e)
     else:
-        # Leave is_kernels_available intact so transformers' validate_environment()
-        # correctly sets dequantize=True, enabling bf16 fallback.
+        # Keep is_kernels_available so transformers' validate_environment() sets dequantize=True (bf16 fallback).
         return
 
     try:
@@ -970,18 +919,8 @@ def patch_gpt_oss():
 
         value_layout, value_layout_opts, strided_argument = _mxfp4_layout_arguments(layout, w)
         w = convert_layout(wrap_torch_tensor(w, dtype=FP4), value_layout, **value_layout_opts)
-        # TODO : add that when we are actually sure that it works on B200
-        # if torch.cuda.get_device_capability()[0] == 10:
-        #     constraints = {
-        #         "is_persistent": True,
-        #         "epilogue_subtile": 1,
-        #     }
-        #     opt_flags.update_opt_flags_constraints(constraints)
-        # # transpose the tensor so that the quantization axis is on dim1
 
-        # TODO: there is still an issue with the scales on hopper
-        # scale_layout, scale_layout_opts = layout.make_default_matmul_mxfp4_w_scale_layout(mx_axis=1, num_warps=8)
-        # w_scale = convert_layout(wrap_torch_tensor(w_scale), scale_layout, **scale_layout_opts)
+        # TODO: the scales still have an issue on Hopper, so they keep the strided layout.
         w_scale = convert_layout(wrap_torch_tensor(w_scale), strided_argument)
         return w, w_scale
     patch_function(transformers.integrations.mxfp4, "swizzle_mxfp4", swizzle_mxfp4, match_level = "relaxed")
@@ -994,7 +933,6 @@ def patch_gpt_oss():
             self.intermediate_size = config.intermediate_size
             self.hidden_size = config.hidden_size
 
-            # MXFP4 quantized format (blocks + scales)
             self.gate_up_proj_blocks = nn.Parameter(
                 torch.zeros(
                     self.num_experts,
@@ -1030,8 +968,6 @@ def patch_gpt_oss():
 
         @property
         def gate_up_proj(self):
-            """gate_up_proj tensor, from blocks/scales or stored directly."""
-            # Already set from checkpoint loading or previous dequantization
             if "_gate_up_proj" in self.__dict__:
                 return self.__dict__["_gate_up_proj"]
 
@@ -1057,12 +993,10 @@ def patch_gpt_oss():
 
         @gate_up_proj.setter
         def gate_up_proj(self, value):
-            """Set gate_up_proj tensor (during checkpoint loading)."""
             self.__dict__["_gate_up_proj"] = value
 
         @property
         def down_proj(self):
-            """down_proj tensor, from blocks/scales or stored directly."""
             if "_down_proj" in self.__dict__:
                 return self.__dict__["_down_proj"]
 
@@ -1078,7 +1012,6 @@ def patch_gpt_oss():
                     f"Mxfp4GptOssExperts.down_proj: No weights loaded."
                 )
 
-            # Still packed (transformers 5 skips load_and_swizzle_mxfp4): decode per call, uncached.
             try:
                 return _dequantize_mxfp4_experts(self.down_proj_blocks, self.down_proj_scales)
             except Exception as e:
@@ -1086,7 +1019,6 @@ def patch_gpt_oss():
 
         @down_proj.setter
         def down_proj(self, value):
-            """Set down_proj tensor (during checkpoint loading)."""
             self.__dict__["_down_proj"] = value
 
         def forward(
@@ -1158,8 +1090,7 @@ def patch_gpt_oss():
 
         patch_function(transformers.integrations.mxfp4, "mlp_forward", mlp_forward)
 
-        # transformers >= 5.22 folded mlp_forward into Mxfp4GptOssMLP.forward, which routes with its hub
-        # triton_kernels copy; those routing objects need not match the backend Unsloth's experts run on.
+        # transformers >= 5.22 routes with its hub triton_kernels copy, which may not match our experts' backend.
         mxfp4_mlp_cls = getattr(transformers.integrations.mxfp4, "Mxfp4GptOssMLP", None)
         if mxfp4_mlp_cls is not None and not hasattr(transformers.integrations.mxfp4, "mlp_forward"):
             stock_mlp_forward = getattr(mxfp4_mlp_cls.forward, "_unsloth_stock_forward", mxfp4_mlp_cls.forward)
@@ -1183,10 +1114,7 @@ def patch_gpt_oss():
         except Exception as e:
             return raise_error("triton_kernels.matmul_ogs", e)
 
-    # Legacy per-parameter TP loader hook. transformers 5.16.0 (upstream PR #47579,
-    # the DTensor tensor parallel rewrite) reduced it to a tombstone that raises when
-    # called, and dropped load_and_swizzle_mxfp4, so the patch below is inert there.
-    # The import itself still succeeds; skipping it is defensive.
+    # transformers 5.16.0 made shard_and_distribute_module a tombstone that raises when called.
     if transformers_version < Version("5.16.0"):
         try:
             from transformers.integrations.tensor_parallel import shard_and_distribute_module
@@ -1219,15 +1147,14 @@ def patch_gpt_oss():
                 scales_attr = f"{proj}_scales"
                 blocks = getattr(module, blocks_attr)
                 scales = getattr(module, scales_attr)
-                # Valid = blocks/scales off meta AND non-zero (all-zeros means init, not checkpoint)
+                # All-zero blocks mean init values, not a loaded checkpoint.
                 blocks_valid = (
                     blocks.device.type != "meta"
                     and scales.device.type != "meta"
                     and blocks.numel() > 0
-                    and blocks.any()  # At least some non-zero values
+                    and blocks.any()
                 )
                 if blocks_valid:
-                    # need it for ep
                     local_experts = blocks.size(0)
                     if proj == "gate_up_proj":
                         blocks = blocks.view(local_experts, module.intermediate_size * 2, -1)
@@ -1236,7 +1163,6 @@ def patch_gpt_oss():
                     # TODO: we need to have the weights on cuda, refactor later
                     if getattr(target_device, "type", target_device) == "cpu":
                         target_device = "cuda"
-                    # TODO: check why we still do move the tensors despite the context manager
                     blocks = blocks.to(target_device)
                     scales = scales.to(target_device)
                     with torch.cuda.device(target_device):
@@ -1254,7 +1180,6 @@ def patch_gpt_oss():
                             [local_experts, module.intermediate_size, module.hidden_size]
                         )
 
-                    # triton_weight_tensor is what needs to be passed in oai kernels. It stores the data, the shapes and any more objects. It is like a subtensor
                     setattr(module, proj, triton_weight_tensor)
                     setattr(
                         module,
@@ -1262,10 +1187,8 @@ def patch_gpt_oss():
                         mxfp4_precision_config(weight_scale),
                     )
 
-                    # delete blocks and scales
                     delattr(module, scales_attr)
                     delattr(module, blocks_attr)
-                    # setattr(module, blocks_attr, torch.nn.Parameter(triton_weight_tensor.storage.data, requires_grad=False))
                     del blocks
 
     pass
@@ -1303,62 +1226,6 @@ pass
 TEMPORARY_PATCHES.append(patch_gpt_oss)
 
 
-class ParameterModule(nn.Linear):
-    """Wraps 3D grouped_mm weights as 2D (Out, In) nn.Linear for PEFT; get_param() gives 3D."""
-
-    def __init__(
-        self, in_features, out_features, shape_3d, permute_to_2d, permute_to_3d
-    ):
-        super().__init__(in_features, out_features, bias=False)
-        self.shape_3d = shape_3d
-        self.permute_to_2d = permute_to_2d
-        self.permute_to_3d = permute_to_3d
-        # Caller must overwrite the randomly initialized weight.
-
-    def extra_repr(self):
-        return f"in_features={self.in_features}, out_features={self.out_features}, shape_3d={self.shape_3d}"
-
-    def get_param(self):
-        """Restore the 3D weight for Unsloth computation."""
-        # 2D (Out, In) -> view to (E, 2I, H) [shape_3d permuted by permute_to_2d] -> permute -> 3D
-        unflattened_shape = [self.shape_3d[i] for i in self.permute_to_2d]
-        return self.weight.view(*unflattened_shape).permute(*self.permute_to_3d).contiguous()
-
-    def set_weight_from_3d(self, weight_3d):
-        """Set the 2D weight from a 3D tensor."""
-        weight_2d = weight_3d.permute(*self.permute_to_2d).reshape(self.out_features, self.in_features)
-        self.weight.data.copy_(weight_2d)
-
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        # Checkpoint 'gate_up_proj' is 3D; load into 'gate_up_proj.weight' (2D)
-        key = prefix[:-1]
-
-        if key in state_dict:
-            val = state_dict[key]
-            val_2d = val.permute(*self.permute_to_2d).reshape(self.out_features, self.in_features)
-            state_dict[prefix + "weight"] = val_2d
-            del state_dict[key]
-
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
-
-
 def patch_gpt_oss_compiler_exports():
     model_name = os.environ.get("UNSLOTH_MODEL_NAME", "").replace("-", "_")
     if "gpt_oss" not in model_name:
@@ -1371,7 +1238,6 @@ def patch_gpt_oss_compiler_exports():
 
     # Export helpers so compiler-generated GPT-OSS modules can resolve symbols.
     m = transformers.models.gpt_oss.modeling_gpt_oss
-    m.ParameterModule = ParameterModule
     m.swiglu_torch_forward = swiglu_torch_forward
     m.dtype_from_config = dtype_from_config
     m.transformers_version = transformers_version
@@ -1380,107 +1246,6 @@ def patch_gpt_oss_compiler_exports():
     m._checkpoint_routing = _checkpoint_routing
     m._bnb4bit_training_out = _bnb4bit_training_out
 TEMPORARY_PATCHES.append(patch_gpt_oss_compiler_exports)
-
-
-class GptOssExperts(nn.Module):
-    """Mirrors transformers GptOssExperts with 3D stacked params for grouped_mm and split LoRA: gate_up_proj
-    (num_experts, hidden_size, 2 * expert_dim), gate_up_proj_bias (num_experts, 2 * expert_dim), down_proj
-    (num_experts, expert_dim, hidden_size), down_proj_bias (num_experts, hidden_size)."""
-
-    def __init__(self, config):
-        super().__init__()
-
-        self.num_experts = config.num_local_experts
-        self.hidden_size = config.hidden_size
-        self.expert_dim = config.intermediate_size
-        self.intermediate_size = config.intermediate_size  # Alias for compatibility
-        self.alpha = 1.702
-        self.limit = getattr(config, "swiglu_limit", 7.0)
-        self.dtype = dtype_from_config(config)
-
-        # gate_up_proj: 3D (E, H, 2I) -> 2D (E*2I, H); permute (0,2,1), reverse (0,2,1)
-        self.gate_up_proj = ParameterModule(
-            in_features=self.hidden_size,
-            out_features=self.num_experts * 2 * self.expert_dim,
-            shape_3d=(self.num_experts, self.hidden_size, 2 * self.expert_dim),
-            permute_to_2d=(0, 2, 1),
-            permute_to_3d=(0, 2, 1),
-        )
-        self.gate_up_proj.set_weight_from_3d(
-            torch.zeros(
-                self.num_experts,
-                self.hidden_size,
-                2 * self.expert_dim,
-                dtype=self.dtype,
-            )
-        )
-
-        self.gate_up_proj_bias = nn.Parameter(torch.zeros(self.num_experts, 2 * self.expert_dim, dtype=self.dtype))
-
-        # down_proj: 3D (E, I, H) -> 2D (H, E*I); permute (2,0,1), reverse (1,2,0)
-        self.down_proj = ParameterModule(
-            in_features=self.num_experts * self.expert_dim,
-            out_features=self.hidden_size,
-            shape_3d=(self.num_experts, self.expert_dim, self.hidden_size),
-            permute_to_2d=(2, 0, 1),
-            permute_to_3d=(1, 2, 0),
-        )
-        self.down_proj.set_weight_from_3d(
-            torch.empty(
-                self.num_experts, self.expert_dim, self.hidden_size, dtype=self.dtype
-            )
-        )
-
-        self.down_proj_bias = nn.Parameter(torch.zeros(self.num_experts, self.hidden_size, dtype=self.dtype))
-
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ):
-        """Converts checkpoint 3D gate_up_proj and down_proj tensors to the 2D .weight format that ParameterModule (an nn.Linear subclass) expects."""
-        gate_up_key = prefix + "gate_up_proj"
-        gate_up_weight_key = prefix + "gate_up_proj.weight"
-        if gate_up_key in state_dict and gate_up_weight_key not in state_dict:
-            val_3d = state_dict.pop(gate_up_key)
-            # 3D (E, H, 2I) -> permute (0,2,1) -> (E, 2I, H) -> reshape (E*2I, H)
-            val_2d = val_3d.permute(0, 2, 1).reshape(self.num_experts * 2 * self.expert_dim, self.hidden_size)
-            state_dict[gate_up_weight_key] = val_2d
-
-        down_key = prefix + "down_proj"
-        down_weight_key = prefix + "down_proj.weight"
-        if down_key in state_dict and down_weight_key not in state_dict:
-            val_3d = state_dict.pop(down_key)
-            # 3D (E, I, H) -> permute (2,0,1) -> (H, E, I) -> reshape (H, E*I)
-            val_2d = val_3d.permute(2, 0, 1).reshape(self.hidden_size, self.num_experts * self.expert_dim)
-            state_dict[down_weight_key] = val_2d
-
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
-
-    def forward(
-        self, hidden_states: torch.Tensor, router_indices=None, routing_weights=None
-    ) -> torch.Tensor:
-        """Forward using grouped_mm or loop fallback with LoRA support."""
-        router_indices, routing_weights = _checkpoint_routing(self, router_indices, routing_weights)
-        if _check_torch_grouped_mm_supported():
-            return forward_native_grouped_mm(self, hidden_states, router_indices, routing_weights)
-        return torch_native_forward(self, hidden_states, router_indices, routing_weights)
-
-
-pass
 
 
 class _RouterLinearParams(nn.Module):
@@ -1500,7 +1265,7 @@ class GptOssTopKRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_local_experts
         self.hidden_dim = config.hidden_size
-        # _RouterLinearParams (not nn.Linear) avoids BnB 4-bit quantization; its keys router.linear.weight/bias match the BnB 4-bit checkpoint format.
+        # Not nn.Linear, so BnB leaves it unquantized (the compiler looks for nn.Linear in this source)
         self.linear = _RouterLinearParams(self.hidden_dim, self.num_experts, dtype=dtype_from_config(config))
 
     # transformers' _init_weights expects .weight and .bias
@@ -1527,7 +1292,7 @@ class GptOssTopKRouter(nn.Module):
         if fused is not None:   # UNSLOTH_MOE_FUSED_ROUTER=1
             router_top_value, router_indices = fused[0].to(router_logits.dtype), fused[1]
         else:
-            router_top_value, router_indices = torch.topk(router_logits, self.top_k, dim=-1)  # (seq_len, top_k)
+            router_top_value, router_indices = torch.topk(router_logits, self.top_k, dim=-1)
             router_top_value = torch.nn.functional.softmax(router_top_value, dim=1, dtype=router_top_value.dtype)
         router_scores = torch.zeros_like(router_logits, dtype=router_logits.dtype).scatter_(1, router_indices, router_top_value)
         if _IS_TRANSFORMERS_V5:
@@ -1538,9 +1303,8 @@ class GptOssTopKRouter(nn.Module):
 pass
 
 
-# BitsAndBytes 4bit compatible classes for loading pre-quantized models
 class GptOssExpertsBnb4bit(nn.Module):
-    """GPT OSS MoE experts as ModuleLists of nn.Linear (gate_up_projs, down_projs) so BitsAndBytes can quantize them."""
+    """GPT OSS MoE experts as ModuleLists of nn.Linear so BitsAndBytes can quantize them."""
 
     # Eval calls above this many (token, expert) rows skip the all-experts dense branch.
     _dense_eval_max_rows = 8192
@@ -1580,13 +1344,11 @@ class GptOssExpertsBnb4bit(nn.Module):
         )
 
     def _grouped_bnb4bit_ready(self):
-        """True if all experts are bnb Linear4bit with populated quant_state (plain or one PEFT
-        LoRA); keep self-contained: compiler copies source into a cache lacking module globals."""
+        """Keep self-contained: the compiler copies this source into a cache lacking module globals."""
         import os
         if os.environ.get("UNSLOTH_GPTOSS_GROUPED", "1") == "0":
             return False
-        # Not gated on UNSLOTH_COMPILE_DISABLE: grouped_qlora_forward is torch.compiler.disable'd
-        # anyway; reuse while ready_signature unchanged, skip while moe_ready_epoch unchanged.
+        # Not gated on UNSLOTH_COMPILE_DISABLE: grouped_qlora_forward is torch.compiler.disable'd anyway.
         from unsloth_zoo.temporary_patches.gpt_oss_grouped_qlora import (
             cached_ready, ready_record, ready_signature,
         )
@@ -1676,9 +1438,7 @@ class GptOssExpertsBnb4bit(nn.Module):
 
     def _forward_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
                                  batch_size, num_tokens, num_experts, top_k):
-        """Grouped equivalent of the per-expert loop: one NF4 dequant and torch._grouped_mm per projection (rebuilt in
-        backward), fp32 index_add combine; fp16 experts (fp32 down per loader rule) use Triton grouped GEMMs; None
-        keeps the loop; stays self-contained for the compiled cache."""
+        """None keeps the per-expert loop; stay self-contained for the compiled cache."""
         from unsloth_zoo.temporary_patches.gpt_oss_grouped_qlora import grouped_qlora_forward
         lora = getattr(self, "_unsloth_grouped_lora", None)
         if hidden_states.dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -1702,7 +1462,7 @@ class GptOssExpertsBnb4bit(nn.Module):
             and num_tokens * num_experts > self._dense_eval_max_rows
             and not torch.compiler.is_compiling()
         )
-        # fp16 experts take the grouped path too; it keeps the loop's fp32 swiglu and fp32 down output (gpt_oss_grouped_qlora.compute_mode decides per call).
+        # fp16 experts take the grouped path too; it keeps the loop's fp32 swiglu and fp32 down output.
         if (
             (self.training or eval_routed)
             and self._grouped_bnb4bit_ready()
@@ -1746,7 +1506,6 @@ class GptOssExpertsBnb4bit(nn.Module):
                 count = counts[expert_idx]
                 if count == 0:
                     continue
-                # Use pre-computed indices (no torch.where needed)
                 token_idx = sorted_tokens[offset:offset + count]
                 current_state = hidden_states[token_idx]
 
@@ -1776,20 +1535,19 @@ pass
 
 
 def patch_gpt_oss_bnb4bit():
-    """Patch transformers to use BnB 4bit compatible expert classes; call before loading BitsAndBytes-saved models (linear-based expert structure)."""
+    """Call before loading BitsAndBytes-saved GPT-OSS models."""
     try:
         import transformers.models.gpt_oss.modeling_gpt_oss
     except Exception as e:
         return raise_error("transformers.models.gpt_oss.modeling_gpt_oss", e)
 
-    # Store original classes for restoration
     if not hasattr(transformers.models.gpt_oss.modeling_gpt_oss, '_original_GptOssExperts'):
         transformers.models.gpt_oss.modeling_gpt_oss._original_GptOssExperts = \
             transformers.models.gpt_oss.modeling_gpt_oss.GptOssExperts
         transformers.models.gpt_oss.modeling_gpt_oss._original_GptOssTopKRouter = \
             transformers.models.gpt_oss.modeling_gpt_oss.GptOssTopKRouter
 
-    # Replace with BnB 4bit versions; preserve original symbol names for compiler-generated modules.
+    # Keep the original symbol names for compiler-generated modules.
     GptOssExpertsBnb4bit.__name__ = "GptOssExperts"
     GptOssExpertsBnb4bit.__qualname__ = "GptOssExperts"
 
@@ -1827,8 +1585,7 @@ class _AnyRouterClass(type):
 
 
 def _record_gpt_oss_router_logits(router_cls):
-    # The stock forward (UNSLOTH_COMPILE_DISABLE) records by isinstance on the router class the BnB swap replaced; the
-    # spec is widened in place only for registries holding it (a path match double-captures PEFT routers).
+    # Stock forward (UNSLOTH_COMPILE_DISABLE) records by isinstance on the router class the BnB swap replaces.
     import transformers.models.gpt_oss.modeling_gpt_oss as modeling
     recorders = getattr(modeling.GptOssPreTrainedModel, "_can_record_outputs", None)
     spec = recorders.get("router_logits") if isinstance(recorders, dict) else None
@@ -1875,7 +1632,6 @@ def _rebind_gpt_oss_compiled_classes():
 
 
 def restore_gpt_oss_original():
-    """Restores the original GPT-OSS classes, undoing the BnB 4bit patch."""
     try:
         import transformers.models.gpt_oss.modeling_gpt_oss
         if hasattr(transformers.models.gpt_oss.modeling_gpt_oss, '_original_GptOssExperts'):
@@ -1895,7 +1651,7 @@ def _normalized_unsloth_model_name() -> str:
 
 
 def _should_use_gpt_oss_bnb4bit() -> bool:
-    """Use BnB-compatible 4-bit experts by default when load_in_4bit is active; UNSLOTH_GPT_OSS_BNB4BIT_DISABLE=1 forces the BF16 path."""
+    """Use BnB 4-bit experts when load_in_4bit is active, unless UNSLOTH_GPT_OSS_BNB4BIT_DISABLE=1."""
     if "gpt_oss" not in _normalized_unsloth_model_name():
         return False
     if "_load_in_4bit_" not in _normalized_unsloth_model_name():
@@ -1916,7 +1672,6 @@ _GPT_OSS_FLAVOR_MARKER    = ".unsloth_gpt_oss_compiled_flavor"
 
 
 def _gpt_oss_cache_locations():
-    """Configured dir, temp fallback if unwritable; no compiler, no distributed coordination."""
     locs = []
     loc = os.environ.get("UNSLOTH_COMPILE_LOCATION", "unsloth_compiled_cache")
     if loc:
@@ -1940,9 +1695,7 @@ def _gpt_oss_cache_locations():
 
 
 def _gpt_oss_cache_location_is_trusted(loc):
-    """Whether this process may write the flavor marker into loc; weaker than compile_cache._is_trusted_directory, since
-    it only writes a flavor string via O_NOFOLLOW beside a compiled module written 0644; trusted means everyone who
-    can create entries here is us or a group we are in with group write."""
+    """True when everyone who can create entries in loc is us or a group we are in."""
     try:
         directory_stat = os.lstat(loc)
     except FileNotFoundError:
@@ -2010,8 +1763,7 @@ pass
 
 
 def _gpt_oss_write_marker(loc, desired_flavor):
-    """Writes the marker without following links out of loc (compiler._write_bytes_durably flags);
-    O_NONBLOCK so a planted FIFO cannot block; S_ISREG rejects FIFOs a reader would swallow."""
+    """O_NOFOLLOW stops links leading out of loc; O_NONBLOCK stops a planted FIFO from blocking."""
     marker_path = os.path.join(loc, _GPT_OSS_FLAVOR_MARKER)
     mode = _gpt_oss_marker_mode(loc)
     no_follow = getattr(os, "O_NOFOLLOW", 0)
@@ -2035,8 +1787,7 @@ pass
 
 
 def _invalidate_gpt_oss_compiled_module(locations = None):
-    """Drops the compiled gpt_oss module (sys.modules, .py, .pyc) to force a rebuild; sweeps all
-    locations unless `locations` is given, so a planted candidate cannot delete a good cache."""
+    """Pass `locations` to drop only stale caches, so a planted candidate cannot delete a good one."""
     try:
         import sys as _sys
         import importlib, importlib.util
@@ -2074,7 +1825,7 @@ def _sync_gpt_oss_compiled_flavor(desired_flavor):
             if not os.path.isfile(module_path):
                 continue
             if not _gpt_oss_cache_location_is_trusted(loc):
-                # A marker here is not ours and the compiler imports the module beside it with no such gate, so do not trust the marker's claim.
+                # A marker here is not ours, so its claim cannot be trusted.
                 stale.append(loc)
                 continue
             on_disk = None
@@ -2089,11 +1840,9 @@ def _sync_gpt_oss_compiled_flavor(desired_flavor):
                 stale.append(loc)
         if stale:
             _invalidate_gpt_oss_compiled_module(stale)
-        # Record this load's flavor; always at the primary location, the temp fallback only if used.
         for idx, loc in enumerate(locations):
             if idx != 0 and not os.path.isdir(loc):
                 continue
-            # Never write into a directory the sharing group does not already trust.
             if not _gpt_oss_cache_location_is_trusted(loc):
                 continue
             try:
@@ -2106,13 +1855,7 @@ def _sync_gpt_oss_compiled_flavor(desired_flavor):
 
 
 def patch_gpt_oss_bnb4bit_auto():
-    """
-    Auto-patch GPT-OSS for BnB 4-bit when load_in_4bit is active.
-    Set UNSLOTH_GPT_OSS_BNB4BIT_DISABLE=1 to opt out.
-    """
-    # Cross-process safety: invalidate a stale on-disk module built for the other flavor (the
-    # in-process flag is unset in a fresh process). Sole cache invalidator: drops the file only
-    # on a real mismatch, so a matching cache is reused. Gated to gpt-oss loads.
+    # A fresh process may find an on-disk module compiled for the other flavor.
     if "gpt_oss" in _normalized_unsloth_model_name():
         _sync_gpt_oss_compiled_flavor("bnb4bit" if _should_use_gpt_oss_bnb4bit() else "stock")
 
@@ -2127,10 +1870,7 @@ def patch_gpt_oss_bnb4bit_auto():
             restore_gpt_oss_original()
             os.environ["UNSLOTH_GPT_OSS_BNB4BIT_PATCHED"] = "0"
         return
-    # patch_gpt_oss_bnb4bit() injects BnB helpers so the compiler resolves all symbols. A stale
-    # stock module is handled by _sync above; a matching bnb module is reused, not recompiled.
     patch_gpt_oss_bnb4bit()
-    # Inference path avoids torch.compile for 4-bit
     try:
         global moe_forward_inference
         moe_forward_inference = torch.compiler.disable(moe_forward_inference)
@@ -2141,23 +1881,22 @@ def patch_gpt_oss_bnb4bit_auto():
 TEMPORARY_PATCHES.append(patch_gpt_oss_bnb4bit_auto)
 
 
-# Combo kernels uses too much VRAM for low memory GPUs
+# Combo kernels use too much VRAM on low memory GPUs.
 from unsloth_zoo.device_type import DEVICE_TYPE
 
-# UNSLOTH_ALLOW_CPU=1 keeps DEVICE_TYPE="cuda" on GPU-less hosts, so guard with is_available() like device_synchronize() does.
+# UNSLOTH_ALLOW_CPU=1 keeps DEVICE_TYPE="cuda" on GPU-less hosts, so is_available() is checked too.
 if DEVICE_TYPE == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
-    # Only total capacity is needed; mem_get_info() can create a device context at import time, leaving otherwise idle processes with persistent device memory.
+    # mem_get_info() can create a context at import, so idle processes would hold device memory.
     device_memory = torch.xpu.get_device_properties(0).total_memory
 elif DEVICE_TYPE in ("cuda", "hip") and torch.cuda.is_available():
-    # cuda_total_memory raises iGPU carve-out to driver total if larger; dGPU/HIP unchanged.
+    # On iGPUs, cuda_total_memory may raise the carve-out size to the driver total.
     from unsloth_zoo.integrated_device import cuda_total_memory
     device_memory = cuda_total_memory(0)
 else:
     device_memory = 0
 use_combo_kernels = False if device_memory/1024/1024/1024 <= 40 else True
 
-# Opt-in via UNSLOTH_COORDINATE_DESCENT_TUNING=1: costs decode compile time on A100/L4 with no gain.
-# 40 is GiB (A100-SXM4-40GB is 39.49); boundary kept, no combo-kernel effect either side.
+# Off by default: it costs decode compile time on A100/L4 with no gain.
 use_coordinate_descent = os.environ.get("UNSLOTH_COORDINATE_DESCENT_TUNING", "0") == "1"
 
 fused_torch_compile_options = get_torch_compile_options(
@@ -2165,7 +1904,7 @@ fused_torch_compile_options = get_torch_compile_options(
     max_autotune = False, # Too slow
     shape_padding = True,
     cudagraphs = True,
-    coordinate_descent_tuning = use_coordinate_descent, # Very slow, and no measured gain
+    coordinate_descent_tuning = use_coordinate_descent,
     combo_kernels = use_combo_kernels,
     memory_planning = True,
     multi_kernel = False, # Fails on torch 2.10 nightly
@@ -2177,7 +1916,7 @@ no_combo_fused_torch_compile_options = get_torch_compile_options(
     max_autotune = False, # Too slow
     shape_padding = True,
     cudagraphs = True,
-    coordinate_descent_tuning = use_coordinate_descent, # Very slow, and no measured gain
+    coordinate_descent_tuning = use_coordinate_descent,
     combo_kernels = False, # Breaks on attention
     memory_planning = True,
     multi_kernel = False, # Fails on torch 2.10 nightly
@@ -2188,7 +1927,6 @@ no_combo_fused_torch_compile_options = get_torch_compile_options(
 
 @_torch_compile(dynamic=None, fullgraph=True, options=fused_torch_compile_options)
 def moe_forward_inference(self, hidden_states):
-    """Torch compile for forward inference path only with CUDAGraphs"""
     router_out = self.router(hidden_states)
     if isinstance(router_out, tuple) and len(router_out) == 3:
         _, router_scores, router_indices = router_out
@@ -2202,28 +1940,16 @@ def moe_forward_inference(self, hidden_states):
     num_experts = routing_weights.shape[1]
     X_rep = hidden_states.unsqueeze(0).expand(num_experts, -1, -1)
 
-    if hasattr(moe, "gate_up_projs"):
-        gate_up_list = [up_l(X_rep[e]) for e, up_l in enumerate(moe.gate_up_projs)]
-        gate_up = torch.stack(gate_up_list, dim=0)
-        dtype = torch.float32 if hidden_states.dtype != torch.bfloat16 else hidden_states.dtype
-        fused = swiglu_torch_forward(gate_up, moe.alpha, moe.limit, dtype=dtype)
+    gate_up_list = [up_l(X_rep[e]) for e, up_l in enumerate(moe.gate_up_projs)]
+    gate_up = torch.stack(gate_up_list, dim=0)
+    dtype = torch.float32 if hidden_states.dtype != torch.bfloat16 else hidden_states.dtype
+    fused = swiglu_torch_forward(gate_up, moe.alpha, moe.limit, dtype=dtype)
 
-        fused = fused.to(dtype)
-        device_type = fused.device.type if isinstance(fused.device.type, str) and fused.device.type != "mps" else "cpu"
-        with torch.autocast(device_type=device_type, enabled=False):
-            out_list = [down_l(fused[e].to(dtype)) for e, down_l in enumerate(moe.down_projs)]
-        outs = torch.stack(out_list, dim=0)
-    else:
-        # 3D parameter style: gate_up_proj (E, H, 2I); bmm (E, N, H) @ (E, H, 2I) -> (E, N, 2I)
-        gate_up = torch.bmm(X_rep, moe.gate_up_proj) + moe.gate_up_proj_bias[..., None, :]
-        dtype = torch.float32 if hidden_states.dtype != torch.bfloat16 else hidden_states.dtype
-        fused = swiglu_torch_forward(gate_up, moe.alpha, moe.limit, dtype=dtype)
-
-        fused = fused.to(dtype)
-        device_type = fused.device.type if isinstance(fused.device.type, str) and fused.device.type != "mps" else "cpu"
-        with torch.autocast(device_type=device_type, enabled=False):
-            # down_proj (E, I, H); bmm (E, N, I) @ (E, I, H) -> (E, N, H)
-            outs = torch.bmm(fused.to(dtype), moe.down_proj) + moe.down_proj_bias[..., None, :]
+    fused = fused.to(dtype)
+    device_type = fused.device.type if isinstance(fused.device.type, str) and fused.device.type != "mps" else "cpu"
+    with torch.autocast(device_type=device_type, enabled=False):
+        out_list = [down_l(fused[e].to(dtype)) for e, down_l in enumerate(moe.down_projs)]
+    outs = torch.stack(out_list, dim=0)
 
     rw = routing_weights.to(dtype).transpose(0, 1).unsqueeze(-1)
     mixed = (outs * rw).sum(dim=0)
@@ -2247,14 +1973,13 @@ def moe_router_forward(self, hidden_states):
 pass
 
 
-# Combo Kernels errors with InductorError: AttributeError: 'NullKernelHandler' object has no attribute 'index_to_str'
+# Combo kernels raise InductorError: 'NullKernelHandler' object has no attribute 'index_to_str'
 @_torch_compile(
     dynamic=None, fullgraph=True, options=no_combo_fused_torch_compile_options
 )
 def _moe_forward_inference_bf16_kernel(
     hidden_states, routing_weights, gate_up_proj, gate_up_proj_bias, down_proj, down_proj_bias, limit, alpha, hidden_size
 ):
-    """Inner compiled kernel for BF16 MoE inference - works with raw tensors only."""
     batch_size = hidden_states.shape[0]
     hidden_states = hidden_states.reshape(-1, hidden_size)
     num_experts = routing_weights.shape[1]
@@ -2280,7 +2005,6 @@ def _moe_forward_inference_bf16_kernel(
 
 
 def _unwrap_peft_experts(module):
-    """Unwrap PEFT ParamWrapper chain to get the actual experts module."""
     while hasattr(module, 'base_layer'):
         module = module.base_layer
     return module
@@ -2291,7 +2015,7 @@ _MXFP4_DECODE_SLOTS = weakref.WeakValueDictionary()
 
 
 class _Mxfp4DecodeSlot:
-    """Shared decode buffer; `lock` spans decode to enqueue, `event` = last reader so other streams wait."""
+    """`lock` spans decode to enqueue; `event` marks the last reader so other streams wait."""
 
     __slots__ = ("stack", "lock", "event", "__weakref__")
 
@@ -2348,13 +2072,13 @@ def _moe_forward_inference_mxfp4_kernel(
     x = hidden_states.reshape(-1, hidden_size)
     num_experts = routing_weights.shape[1]
     top_k = router_indices.shape[1]
-    # Each token's experts ascending, so the fixed-order sum below adds them in the dense path's expert order.
+    # Experts ascending per token, so the fixed-order sum below matches the dense path's expert order.
     flat = router_indices.sort(dim = -1).values.reshape(-1)
     counts = (flat[:, None] == torch.arange(num_experts, device = flat.device)).sum(0, dtype = torch.int32)
     order = torch.argsort(flat, stable = True)
     token = order // top_k
     expert = flat[order]
-    # Biases may be float32 (the dense path promotes too); the GEMMs take the bf16 activations, as autocast would.
+    # Biases may be float32; the GEMMs take the bf16 activations, as autocast would.
     gate_up = mxfp4_grouped_mm_compiled(x[token], gu_blocks, gu_scales, counts, gu_trans) + gate_up_proj_bias[expert]
     gate, up = gate_up[..., ::2], gate_up[..., 1::2]
     gate = gate.clamp(min=None, max=limit)
@@ -2367,7 +2091,7 @@ def _moe_forward_inference_mxfp4_kernel(
     rows = torch.empty(weighted.shape, dtype = torch.float32, device = x.device)
     rows = rows.index_copy_(0, order, weighted.to(torch.float32))
     out = rows.view(x.shape[0], top_k, hidden_size).sum(1)
-    # In the activation dtype, as matmul_ogs returns: float32 biases must not promote the residual stream.
+    # Activation dtype: float32 biases must not promote the residual stream.
     return out.to(hidden_states.dtype).view(batch_size, -1, hidden_size)
 
 
@@ -2384,7 +2108,7 @@ def _mxfp4_static_operands(param, experts_module, proj_type):
         scales = param.mxfp4_scales = scales.to(param.device)
     blocks = param.data
     scales = scales.contiguous()
-    # Fixed addresses: CUDA graph trees then replay one graph per layer instead of copying the stacks in.
+    # With fixed addresses, CUDA graph trees replay one graph per layer without copying the stacks in.
     torch._dynamo.mark_static_address(blocks)
     torch._dynamo.mark_static_address(scales)
     param._unsloth_fused_operands = (blocks, param.mxfp4_scales, scales, transpose_b)
@@ -2399,7 +2123,6 @@ def _mxfp4_fused_decode_enabled(param, dtype):
     return mxfp4_grouped_mm_op is not None and _mxfp4_fused_enabled(param, dtype)
 
 
-# matmul_ogs decode: bf16 activations x the packed MXFP4 stacks, routed rows only, no dequantized copy.
 _OGS_WEIGHTS = {}
 _OGS_FAILED = set()
 
@@ -2411,7 +2134,7 @@ def _ogs_modules():
 
 
 def _ogs_kernels():
-    """UNSLOTH_MXFP4_OGS: 0 never, 1 prefer, auto (default) only where the fused packed decode is off. Read per call."""
+    """UNSLOTH_MXFP4_OGS: 0 never, 1 prefer, auto (default) only where the fused packed decode is off."""
     if os.environ.get("UNSLOTH_MXFP4_OGS", "1") == "0":
         return None
     return _ogs_modules()
@@ -2461,8 +2184,7 @@ def mxfp4_ogs_moe(
     intermediate = dn_blocks.shape[2] * 32
     w_gu, p_gu = _ogs_weight(gu_blocks, gu_scales, hidden)
     w_dn, p_dn = _ogs_weight(dn_blocks, dn_scales, intermediate)
-    # Top-k + softmax over the top-k as the router does; only an exact bf16 tie at k can pick another expert; expt_indx
-    # (the router's own indices) is not used: it mis-builds the expert histogram in vLLM 0.30's copy.
+    # expt_indx is not passed: it mis-builds the expert histogram in vLLM 0.30's copy of triton_kernels.
     routing_data, gather, scatter = backend.routing(router_logits, top_k)
     act = backend.swiglu_activation(alpha, limit)
     inter = backend.gate_up(x, w_gu, gu_bias, routing_data, gather, p_gu, fused_activation = act)
@@ -2503,7 +2225,7 @@ def _mxfp4_ogs_decode(self, hidden_states):
         return None
     if not (gate_up.mxfp4_transposed and down.mxfp4_transposed) or gate_up.device in _OGS_FAILED:
         return None
-    # The fused packed decode is faster at every batch measured, and matmul_ogs caches a second weight copy.
+    # matmul_ogs caches a second weight copy, so auto prefers the fused packed decode.
     if os.environ.get("UNSLOTH_MXFP4_OGS", "auto") != "1" and _mxfp4_fused_decode_enabled(gate_up, hidden_states.dtype):
         return None
     from unsloth_zoo.triton_kernels_compat import matmul_ogs_available
@@ -2528,7 +2250,6 @@ def _mxfp4_ogs_decode(self, hidden_states):
 
 
 def _has_active_expert_lora(experts):
-    """True when a PEFT adapter on the expert parameters would change the output."""
     m = experts
     while hasattr(m, "base_layer"):
         if hasattr(m, "lora_A") and len(m.lora_A) and not getattr(m, "merged", False) \
@@ -2539,7 +2260,6 @@ def _has_active_expert_lora(experts):
 
 
 def _has_packed_bnb4bit_experts(experts):
-    """True when a fused expert weight is a bitsandbytes 4-bit Params4bit (packed, not 3D)."""
     for name in ("gate_up_proj", "down_proj"):
         param = getattr(experts, name, None)
         if hasattr(param, "get_param"):
@@ -2552,28 +2272,26 @@ def _has_packed_bnb4bit_experts(experts):
 
 
 def _byte_packed_not_mxfp4(param):
-    """A byte-backed packed expert stack (block FP8, NVFP4, MXFP8); MXFP4 has its own decode below."""
+    """A byte-backed packed expert stack (block FP8, NVFP4, MXFP8)."""
     return param.dtype == torch.uint8 and is_new_packed_expert_param(param) and not is_mxfp4_expert_param(param)
 
 
 def moe_forward_inference_bf16(self, hidden_states):
-    """Wrapper that extracts weights from ParameterModule before calling the compiled kernel."""
     out = _mxfp4_ogs_decode(self, hidden_states)
     if out is not None:
         return out
     if _has_active_expert_lora(self.experts):
-        # The fused kernel reads the unwrapped base expert weights and would silently drop expert LoRA; the module forward applies it.
+        # The fused kernel reads the unwrapped base expert weights and would silently drop expert LoRA.
         out = self(hidden_states)
         return out[0] if isinstance(out, tuple) else out
     moe = _unwrap_peft_experts(self.experts)
     if _has_packed_bnb4bit_experts(moe):
-        # Fused experts quantized to bnb 4-bit hold packed 2D storage that the bmm kernel cannot read; the module forward dequantizes them.
+        # bnb 4-bit experts hold packed 2D storage the bmm kernel cannot read; the module forward dequantizes.
         out = self(hidden_states)
         return out[0] if isinstance(out, tuple) else out
     router_scores, router_indices = moe_router_forward(self.router, hidden_states)
     routing_weights = router_scores
 
-    # Extract weights (ParameterModule wrapping nn.Linear vs direct 3D tensor) before compiled region
     gate_up_proj = moe.gate_up_proj
     if hasattr(gate_up_proj, "get_param"):
         gate_up_proj = gate_up_proj.get_param()
@@ -2587,7 +2305,7 @@ def moe_forward_inference_bf16(self, hidden_states):
         down_proj = down_proj.weight
 
     if _byte_packed_not_mxfp4(gate_up_proj) or _byte_packed_not_mxfp4(down_proj):
-        # Block FP8 / NVFP4 / MXFP8 stacks hold uint8 codes the bmm kernel cannot read; the module forward dequantizes.
+        # These stacks hold uint8 codes the bmm kernel cannot read; the module forward dequantizes.
         out = self(hidden_states)
         return out[0] if isinstance(out, tuple) else out
 
@@ -2644,36 +2362,9 @@ def moe_forward_inference_bf16(self, hidden_states):
 
 
 
-class GptOssMLP(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.router = GptOssTopKRouter(config)
-        self.experts = GptOssExperts(config)
-
-    def forward(self, hidden_states):
-        bsz, qlen, hd = hidden_states.shape
-        if qlen == 1 and not self.training:
-            return moe_forward_inference(self, hidden_states), None
-        router_out = self.router(hidden_states)
-        if isinstance(router_out, tuple) and len(router_out) == 3:
-            _, router_scores, router_indices = router_out
-        else:
-            router_scores, router_indices = router_out
-        routed_out = self.experts(hidden_states, router_indices=router_indices, routing_weights=router_scores)
-        return routed_out, router_scores
-
-
-pass
-
-
-# ============================================================================
-# GPT OSS MoE LoRA Support using grouped GEMM kernels
-# ============================================================================
-
 from .moe_utils import (
     _check_grouped_gemm_available,
     _TORCH_GROUPED_MM_AVAILABLE,
-    _check_torch_grouped_mm_supported,
     native_moe_grouped_mm,
     _get_moe_lora_weights,
     _apply_lora_grouped_mm,
@@ -2686,10 +2377,7 @@ from .moe_utils import (
 
 
 def patch_gpt_oss_moe_for_lora():
-    """
-    Patch GptOssExperts (3D parameter tensors) forward to use grouped GEMM kernels with LoRA.
-    Only patches forward, not the class itself, so original structure loads weights correctly.
-    """
+    """Patches only forward, not the class, so the original structure loads weights correctly."""
     if "gpt_oss" not in _normalized_unsloth_model_name():
         return
     if _is_gpt_oss_4bit_load() or _should_use_gpt_oss_bnb4bit():
@@ -2703,7 +2391,6 @@ def patch_gpt_oss_moe_for_lora():
     try:
         import transformers.models.gpt_oss.modeling_gpt_oss
 
-        # Get the ORIGINAL class - don't replace it!
         GptOssExpertsClass = transformers.models.gpt_oss.modeling_gpt_oss.GptOssExperts
     except Exception as e:
         if UNSLOTH_ENABLE_LOGGING:
@@ -2718,22 +2405,17 @@ def patch_gpt_oss_moe_for_lora():
     if backend == "grouped_mm":
         forward = forward_native_grouped_mm
     else:
-        # torch_native_forward expects the bnb4bit ModuleList layout; the stock
-        # 3D GptOssExperts needs the generic loop, which handles gpt-oss
-        # activation, biases, and the separated LoRA stash.
+        # torch_native_forward expects the bnb4bit ModuleList layout, not the stock 3D GptOssExperts.
         forward = forward_native_moe_loop
 
     backend_forward = forward
 
     def forward(self, hidden_states, router_indices = None, routing_weights = None):
-        # These backends are also reached from forward_moe_backend, which applies the routing hook itself, so the
-        # hook goes here (once per experts call) and not inside them: a checkpoint replay must use the first
-        # pass's routing.
+        # The routing hook goes here, not inside the backends: forward_moe_backend already applies it itself.
         router_indices, routing_weights = _checkpoint_routing(self, router_indices, routing_weights)
         return backend_forward(self, hidden_states, router_indices, routing_weights)
 
     forward.__wrapped__ = backend_forward
-    # Store original forward and patch - but DON'T replace the class!
     GptOssExpertsClass._original_forward = GptOssExpertsClass.forward
     GptOssExpertsClass.forward = forward
     GptOssExpertsClass._unsloth_lora_patched = True
@@ -2752,10 +2434,6 @@ def patch_gpt_oss_moe_for_lora():
 TEMPORARY_PATCHES.append(patch_gpt_oss_moe_for_lora)
 
 
-# ============================================================================
-# MXFP4 (4-bit) GPT OSS MoE LoRA Support
-# ============================================================================
-
 _MXFP4_LORA_PATH_LOGGED = False
 _OGS_DEFAULT_CHUNK_BYTES = 2 << 30
 
@@ -2768,7 +2446,7 @@ def _ogs_chunk_bytes():
 
 
 def _ogs_dense_chunks(weight, precision_config, dtype):
-    """Yield (first, last, dense (E_c, K, N)) exact decodes per expert chunk; scales group along K, so W^T needs a decode."""
+    """Yield (first, last, dense (E_c, K, N)) per expert chunk; scales group along K, so W^T needs a decode."""
     if isinstance(weight, torch.Tensor):
         yield 0, weight.shape[0], weight.to(dtype)
         return
@@ -2794,7 +2472,7 @@ def _ogs_dense_chunks(weight, precision_config, dtype):
                 scales[first:last].contiguous(), dtype = dtype, transpose = True,
             )
         except torch.cuda.OutOfMemoryError:
-            # mxfp4_dequantize re-raises OOM so the caller shrinks the chunk (a 2 GiB stack does not fit a T4).
+            # mxfp4_dequantize re-raises OOM so the caller shrinks the chunk: a 2 GiB stack does not fit a T4.
             if step == 1:
                 raise
             step = max(1, step // 2)
@@ -2843,7 +2521,7 @@ _OGS_NATIVE_REJECT_WARNED = False
 
 
 def _ogs_native_training_ok(device, backend):
-    """Whether the training forward may launch triton_kernels; else the exact bf16 dequant forward is used."""
+    """Whether triton_kernels may be launched; else the exact bf16 dequant forward is used."""
     from unsloth_zoo import triton_kernels_compat as compat
     if compat.native_mxfp4_matmul_ok(device, backend):
         return True
@@ -2862,12 +2540,10 @@ def _ogs_native_training_ok(device, backend):
 
 
 def _ogs_native_inference_ok(device, backend):
-    """No-grad twin of ``_ogs_native_training_ok``."""
     return _ogs_native_training_ok(device, backend)
 
 
 def _ogs_module_backend(module):
-    """The triton_kernels backend for ``module``, without decoding its weights."""
     from unsloth_zoo.triton_kernels_compat import triton_kernels_backend_for
     try:
         return triton_kernels_backend_for(_triton_kernels_root(module))
@@ -2918,7 +2594,7 @@ def _ogs_dequant_gate_up(x, weight, bias, routing_data, gather_idx, precision_co
 
 
 def _ogs_dequant_down(h, gammas, weight, bias, routing_data, scatter_idx, precision_config, out_dtype = None):
-    """matmul_ogs down on bf16 decodes: ``out[dst // k] += gamma * (h @ W[e] + b[e])``, summed without atomics."""
+    """out[dst // k] += gamma * (h @ W[e] + b[e]) on bf16 decodes, summed without atomics."""
     k = routing_data.n_expts_act
     dst = scatter_idx.dst_indx.long()
     h = h.to(torch.bfloat16)
@@ -2931,7 +2607,7 @@ def _ogs_dequant_down(h, gammas, weight, bias, routing_data, scatter_idx, precis
             lo, hi = offsets[e], offsets[e + 1]
             if hi == lo:
                 continue
-            # As above: fp16 autocast would overflow here before the routing weight scales it down.
+            # fp16 autocast would overflow here before the routing weight scales it down.
             with torch.autocast(device_type = h.device.type, enabled = False):
                 y = _ogs_mm_fp32(h[lo:hi], dense[e - first], None if bias is None else bias[e])
             if gammas is not None:
@@ -3046,7 +2722,7 @@ class _OgsDown(torch.autograd.Function):
                 if need_h:
                     grad_h[lo:hi] = scaled[lo:hi] @ weight.t()
                 if need_gamma:
-                    # Same fp32 epilogue as the forward, so the routing-weight gradient matches it.
+                    # The forward's fp32 epilogue, so the routing-weight gradient matches it.
                     with torch.autocast(device_type = h.device.type, enabled = False):
                         y = _ogs_mm_fp32(h[lo:hi].to(torch.bfloat16), weight, None if bias is None else bias[e])
                     grad_gamma[lo:hi] = (grad_rows[lo:hi].float() * y).sum(-1)
@@ -3106,7 +2782,7 @@ def mxfp4_ogs_experts_forward(
     pre_activation = _OgsGateUp.apply(hidden_states, self.gate_up_proj_bias, self, routing_data, gather_idx)
     if gate_up_lora is not None:
         first, second, scaling, _ = gate_up_lora
-        # The adapter's dtype, not bf16: fp16 adapters on T4 failed grouped_mm's same-dtype check.
+        # The adapter's dtype, not bf16: fp16 adapters fail grouped_mm's same-dtype check.
         permuted = hidden_states[gather_idx.src_indx.long() // k].to(first.dtype)
         pre_activation = pre_activation + _apply_lora_grouped_mm(
             permuted, first, second, _ogs_lora_offsets(routing_data), scaling,
@@ -3128,9 +2804,7 @@ def mxfp4_ogs_experts_forward(
 
 
 def _mxfp4_experts_out_dtype(module, input_dtype, routed_by_unsloth = True):
-    """Float32 for fp16 training on Unsloth-routed calls with Unsloth's attention installed (else
-    input_dtype); stock MLP/attention reject float32; UNSLOTH_GPT_OSS_MXFP4_FP32_RESIDUAL=0
-    disables."""
+    """Float32 for fp16 training on Unsloth-routed calls with Unsloth's attention installed, else input_dtype."""
     if (
         routed_by_unsloth
         and _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED
@@ -3152,7 +2826,6 @@ def forward_mxfp4_gpt_oss_with_lora(
     router_indices = None,
     routing_weights = None,
 ) -> torch.Tensor:
-    """Native MXFP4 GPT OSS experts (matmul_ogs) with optional expert LoRA; exact dequant in backward."""
     if not is_triton_kernels_available():
         raise RuntimeError(
             "triton_kernels is required for native MXFP4 GPT OSS forward pass. "
@@ -3199,12 +2872,7 @@ def forward_mxfp4_gpt_oss_with_lora(
 
 
 def patch_mxfp4_gpt_oss_for_lora():
-    """
-    Patch MXFP4 GPT OSS experts for LoRA training (unsloth/gpt-oss-20b).
-    Requires triton_kernels for native MXFP4 matmul; else use Mxfp4Config(dequantize=True)
-    or the BF16 model 'unsloth/gpt-oss-20b-BF16'.
-    """
-    # ParamWrapper for MoE separated LoRA (v5 only)
+    """Native MXFP4 LoRA needs triton_kernels; else use Mxfp4Config(dequantize=True) or the BF16 model."""
     if _is_transformers_v5():
         patch_param_wrapper_for_moe()
 
@@ -3228,16 +2896,13 @@ def patch_mxfp4_gpt_oss_for_lora():
     if hasattr(Mxfp4GptOssExpertsClass, "_unsloth_mxfp4_lora_patched"):
         return
 
-    # Without triton_kernels, MXFP4 weights cannot be used directly (need dequant or BF16 model)
     if is_triton_kernels_available():
-        # Native MXFP4 + LoRA, keeps weights quantized
         Mxfp4GptOssExpertsClass._original_forward = Mxfp4GptOssExpertsClass.forward
         Mxfp4GptOssExpertsClass.forward = forward_mxfp4_gpt_oss_with_lora
         Mxfp4GptOssExpertsClass._unsloth_mxfp4_lora_patched = True
         if UNSLOTH_ENABLE_LOGGING:
             logger.info("Unsloth: Patched MXFP4 GPT OSS MoE for LoRA training")
     else:
-        # No triton_kernels: don't patch; model errors helpfully if MXFP4 used without dequant
         Mxfp4GptOssExpertsClass._unsloth_mxfp4_lora_patched = True
         if UNSLOTH_ENABLE_LOGGING:
             logger.warning(
@@ -3254,7 +2919,7 @@ TEMPORARY_PATCHES.append(patch_mxfp4_gpt_oss_for_lora)
 
 @torch.compiler.disable
 def _bnb4bit_expert_loop(self, hidden_states, router_indices, routing_weights, batch_size, num_tokens, num_experts, top_k):
-    """Per-expert loop of torch_native_forward, opaque to torch.compile: its bincount().tolist() would break the graph and recompile per routing."""
+    """Opaque to torch.compile: bincount().tolist() would break the graph and recompile per routing."""
     with torch.no_grad():
         flat_experts = router_indices.flatten()
         token_ids = torch.arange(num_tokens, device=hidden_states.device).repeat_interleave(top_k)
@@ -3281,9 +2946,7 @@ def _bnb4bit_expert_loop(self, hidden_states, router_indices, routing_weights, b
 
         gated_output = gated_output.to(torch.float32)
         device_type = gated_output.device.type if isinstance(gated_output.device.type, str) and gated_output.device.type != "mps" else "cpu"
-        # Float32 via _pre_set_compute_dtype (forced-float32 path only, else compute dtype incl.
-        # bfloat16), float32 gated_output Linear4bit restores, autocast off for unquantized
-        # F.linear; adapter matmuls are not fp32 (forced-float32 LoRA casts to float16).
+        # Autocast is off for unquantized F.linear; Linear4bit restores the float32 dtype of gated_output.
         if not self.training:
             # Eval also reaches here with unquantized 16-bit experts (llm_int8_skip_modules).
             w = getattr(getattr(down_proj, "base_layer", down_proj), "weight", None)
@@ -3303,7 +2966,7 @@ def _bnb4bit_expert_loop(self, hidden_states, router_indices, routing_weights, b
 @torch.compiler.disable
 def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
                          batch_size, num_tokens, num_experts, top_k):
-    """Grouped bnb-4bit forward, or None to fall back; one opaque call, a single graph break."""
+    """Returns None to fall back; one opaque call keeps it to a single graph break."""
     if not self._grouped_bnb4bit_ready():
         return None
     try:
@@ -3321,7 +2984,7 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
         if isinstance(exc, control):
             raise
         if isinstance(exc, torch.cuda.OutOfMemoryError):
-            # Adapter-free no-grad passes retry on the loop: it dequantizes one expert at a time, not the whole stack.
+            # Adapter-free no-grad passes retry on the loop, which dequantizes one expert at a time.
             if torch.is_grad_enabled() or getattr(self, "_unsloth_grouped_lora", None) is not None:
                 raise
             del exc
@@ -3345,7 +3008,7 @@ def torch_native_forward(
     routing_weights = None
 ) -> torch.Tensor:
 
-    # The active GptOssExpertsBnb4bit forward (rebound below): the checkpoint replay must use the first pass's routing.
+    # The checkpoint replay must use the first pass's routing.
     router_indices, routing_weights = _checkpoint_routing(self, router_indices, routing_weights)
     batch_size = hidden_states.shape[0]
     hidden_states = hidden_states.reshape(-1, self.hidden_size)
@@ -3353,8 +3016,7 @@ def torch_native_forward(
     num_experts = routing_weights.shape[1]
     top_k = router_indices.shape[1]
 
-    # Grouped bnb-4bit fast path; the class dispatches this module-level function (forward is rebound below), so the
-    # gate must live here too; fp16 experts keep fp32 swiglu and fp32 down output.
+    # The class dispatches this module-level function, so the grouped gate must live here too.
     if (
         self.training
         and hasattr(self, "_grouped_bnb4bit_ready")
@@ -3366,7 +3028,7 @@ def torch_native_forward(
         if grouped is not None:
             return _bnb4bit_training_out(grouped, hidden_states)
 
-    # Dense eval is experts x tokens (unsloth issue 3411); keep in step with the class-body forward, which the compiled cache emits standalone.
+    # Keep in step with the class-body forward, which the compiled cache emits standalone.
     eval_routed = (
         not self.training
         and num_tokens * num_experts > getattr(self, "_dense_eval_max_rows", GptOssExpertsBnb4bit._dense_eval_max_rows)
@@ -3404,8 +3066,7 @@ def torch_native_forward(
         dtype = torch.float32 if hidden_states.dtype != torch.bfloat16 else hidden_states.dtype
         fused = swiglu_torch_forward(gate_up, self.alpha, self.limit, dtype = dtype)
 
-        # Autocast off for the down projection only: the unquantized fallback needs it; forced-float32 quantized layers
-        # get fp32 from _pre_set_compute_dtype, while bfloat16 registers no such rule and the layer stays bfloat16.
+        # Autocast is off for the down projection only: the unquantized fallback needs it.
         device_type = fused.device.type if isinstance(fused.device.type, str) and fused.device.type != "mps" else "cpu"
         with torch.autocast(device_type=device_type, enabled=False):
             out_list = [
@@ -3418,15 +3079,9 @@ def torch_native_forward(
         return mixed.view(batch_size, -1, self.hidden_size).to(hidden_states.dtype)
 pass
 
-# fp16 down proj: fp32 swiglu and gated_output (Linear4bit output dtype), _pre_set_compute_dtype
-# (forced-float32 only), autocast off (unquantized fallback); bfloat16 has no fp32 rule.
 GptOssExpertsBnb4bit.forward = torch_native_forward
 
 def patch_gpt_oss_linearized():
-    """
-    Patch GPT OSS for 4bit loading with grouped_mm support.
-    Only patches GptOssExperts.forward; keeps original classes for proper weight loading.
-    """
     if "gpt_oss" not in _normalized_unsloth_model_name(): return
     if "_load_in_4bit_" not in _normalized_unsloth_model_name(): return
     if _should_use_gpt_oss_bnb4bit(): return
@@ -3476,10 +3131,7 @@ def _gpt_oss_attention_input(attention, hidden_states):
 
 def patch_GptOssAttention():
     if os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0": return
-    # Uncompiled flex_attention backward has a dtype bug in PyTorch
-    # (sdpa_dense_backward: expected Float got BFloat16). The inplace eager
-    # fallback also uses out= matmul which is incompatible with autograd.
-    # Skip the patch and let stock transformers eager attention handle sinks.
+    # Uncompiled flex_attention backward has a dtype bug in PyTorch (expected Float got BFloat16).
     if UNSLOTH_COMPILE_DISABLE: return
     if "gpt_oss" not in _normalized_unsloth_model_name(): return
     try:
@@ -3513,10 +3165,6 @@ def patch_GptOssAttention():
     torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 256)
 
     def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-        """
-        Equivalent to torch.repeat_interleave(x, dim=1, repeats=n_rep): (batch,
-        num_key_value_heads, seqlen, head_dim) -> (batch, num_attention_heads, seqlen, head_dim).
-        """
         batch, num_key_value_heads, slen, head_dim = hidden_states.shape
         if n_rep == 1:
             return hidden_states
@@ -3527,10 +3175,7 @@ def patch_GptOssAttention():
     F_dropout = nn.functional.dropout
     matmul = torch.matmul
     def _align_kv_to_mask(key_states, value_states, attention_mask):
-        # Eager `attn_weights += attention_mask` requires KV length == mask key dim. On some
-        # transformers/torch combos (e.g. transformers 5.x on torch < 2.11) the KV cache returns
-        # more positions than the mask covers (pre-allocated slots), crashing full-attention layers.
-        # Surplus positions are masked out anyway, so trim KV (and mask) to the shorter length.
+        # The KV cache may return more positions than the mask covers, e.g. transformers 5.x on torch < 2.11.
         if attention_mask is None or not hasattr(attention_mask, "shape"):
             return key_states, value_states, attention_mask
         kvlen = key_states.shape[-2]
@@ -3560,13 +3205,8 @@ def patch_GptOssAttention():
             causal_mask = attention_mask[:, :, :, : key_states.shape[-2]]
             attn_weights += causal_mask
 
-        # sinks = module.sinks.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)
-        # combined_logits = torch.cat([attn_weights, sinks], dim=-1)
         combined_logits[:, :, :, -1] = module.sinks.reshape(1, -1, 1)
 
-        # This was not in the original implementation and slightly affect results; it prevents overflow in BF16/FP16
-        # when training with bsz>1 we clamp max values.
-        # combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
         combined_logits[:] = F_softmax(combined_logits, dim=-1, dtype=torch.float32)
         probs = combined_logits
         scores = probs[..., :-1]  # we drop the sink here
@@ -3591,7 +3231,7 @@ def patch_GptOssAttention():
         )
         bsz, n_heads, qlen, _ = query.shape
         kvlen = key_states.shape[-2]
-        # Logits + float32 softmax are ~32 GiB per layer at 4 x 4608 on 120b; softmax is per row, so chunks are exact.
+        # Softmax is per row, so chunking the query rows is exact.
         rows = qlen
         if qlen > 1 and not module.training and not torch.compiler.is_compiling():
             per_row = bsz * n_heads * (kvlen + 1) * (query.element_size() + 4)
@@ -3599,7 +3239,7 @@ def patch_GptOssAttention():
             if getattr(module, "layer_idx", 0) == 0:
                 _EAGER_ATTENTION_FREE[0] = None  # a new forward; sliding layer 0 may skip the query below
             if budget is None and query.is_cuda and per_row * qlen > _EAGER_ATTENTION_CHECK_BYTES:
-                # Chunks cost prefill speed, so split only when one shot would not fit; memory queries take ~0.3 ms, so once per forward.
+                # Chunking costs prefill speed, so split only when one shot would not fit; query memory once per forward.
                 key_id = (query.device, bsz, qlen)
                 if _EAGER_ATTENTION_FREE[0] != key_id:
                     free, _ = torch.cuda.mem_get_info(query.device)
@@ -3622,44 +3262,6 @@ def patch_GptOssAttention():
                     module, query[:, :, start:end], key_states, value_states, mask, scaling, dropout,
                 )
             attn_output = query
-        attn_output = attn_output.transpose(1, 2).contiguous()
-        return attn_output, None
-
-    pass
-
-    def eager_attention_forward(
-        module: nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attention_mask: Optional[torch.Tensor],
-        scaling: float,
-        dropout: float = 0.0,
-        **kwargs,
-    ):
-        key_states = repeat_kv(key, module.num_key_value_groups)
-        value_states = repeat_kv(value, module.num_key_value_groups)
-        key_states, value_states, attention_mask = _align_kv_to_mask(
-            key_states, value_states, attention_mask
-        )
-        attn_weights = matmul(query, key_states.transpose(2, 3))
-        attn_weights *= scaling
-        if attention_mask is not None:
-            causal_mask = attention_mask[:, :, :, : key_states.shape[-2]]
-            attn_weights += causal_mask
-
-        sinks = module.sinks.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)
-        combined_logits = torch.cat([attn_weights, sinks], dim=-1)
-
-        # This was not in the original implementation and slightly affect results; it prevents overflow in BF16/FP16
-        # when training with bsz>1 we clamp max values.
-        # combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
-        combined_logits[:] = F_softmax(combined_logits, dim=-1, dtype=torch.float32)
-        probs = combined_logits
-        scores = probs[..., :-1]  # we drop the sink here
-        attn_weights = F_dropout(scores, p=dropout, training=module.training, inplace=True)
-        attn_weights = attn_weights.to(value_states.dtype)
-        attn_output = matmul(attn_weights, value_states, out = query)
         attn_output = attn_output.transpose(1, 2).contiguous()
         return attn_output, None
 
@@ -3694,11 +3296,7 @@ def patch_GptOssAttention():
     pass
 
     apply_rotary_pos_emb = torch_compile(apply_rotary_pos_emb)
-    if False:  # Version(torch.__version__) >= Version("2.10.0"):
-        eager_attention_forward = torch_compile(eager_attention_forward, dynamic=None, fullgraph=True)
-    else:
-        # Too many recompilation failures on 2.8.0, 2.9.0
-        eager_attention_forward = inplace_eager_attention_forward
+    eager_attention_forward = inplace_eager_attention_forward
 
     def forward_function(
         self,
@@ -3791,7 +3389,7 @@ def patch_GptOssAttention():
                 dropout=0.0 if not self.training else self.attention_dropout,
                 scaling=self.scaling,
                 sliding_window=self.sliding_window,
-                s_aux=self.sinks,  # diff with Llama
+                s_aux=self.sinks,
                 **kwargs,
             )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
@@ -3827,15 +3425,7 @@ def patch_GptOssAttention():
 
     functions.append(forward)
 
-    # Transformers >= 5.0 dropped `cache_position` from GptOssAttention.forward's
-    # signature, so the variants above fail the strict signature match and the
-    # attention patch silently does not apply (leaving stock attention, which
-    # then mismatches the sliding-window mask the model patch builds). Add a
-    # `past_key_values` variant without `cache_position` (it still arrives via
-    # **kwargs) so the patch installs on transformers 5.x too. Only the
-    # `past_key_values` spelling is needed: the singular `past_key_value` naming
-    # predates transformers dropping `cache_position`, so a singular + no
-    # `cache_position` signature does not exist in any transformers release.
+    # Transformers >= 5.0 dropped `cache_position` from the signature; patching needs a strict signature match.
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -3849,8 +3439,7 @@ def patch_GptOssAttention():
 
     functions.append(forward)
     patch_function_past_key_values(transformers.models.gpt_oss.modeling_gpt_oss.GptOssAttention, "forward", functions)
-    # forward_function picks flex_attention_with_sink from self.training alone, so
-    # once it is live, training needs no dense mask from the factories.
+    # Once this forward is live, training needs no dense mask: it picks flex attention from self.training.
     global _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED
     _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED = (
         getattr(transformers.models.gpt_oss.modeling_gpt_oss.GptOssAttention.forward, "__module__", "")
@@ -3886,7 +3475,6 @@ def patch_GptOssModel():
     # Process-wide: never lower zoo's 1024 or a user's larger limit.
     torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 256)
 
-    # Disable mask creations since we don't need them for GPT-OSS
     import transformers.masking_utils
     import transformers.generation.utils
     def _find_config(args, kwargs):
@@ -3898,8 +3486,7 @@ def patch_GptOssModel():
                     break
         return config
 
-    # Records self.training on the config so the mask wrapper can key on the state
-    # that selects the attention backend instead of guessing from requires_grad.
+    # Records self.training, which selects the attention backend; requires_grad does not.
     def _record_training_state(GptOssModel):
         original = getattr(GptOssModel, "forward", None)
         if original is None or getattr(original, _TRAINING_FLAG_ATTR, False):
@@ -3929,24 +3516,18 @@ def patch_GptOssModel():
                         input_embeds = arg
                         break
 
-            # Returning the raw mask is only safe when flex_attention_with_sink takes
-            # over, which it picks on self.training, not on _attn_implementation.
-            # `requires_grad` is not a training signal:
-            # enable_input_require_grads() fires on every LoRA-capable load, so
-            # skipping there hands eager attention no causal mask at all.
+            # requires_grad is not a training signal: enable_input_require_grads() fires on every LoRA-capable load.
             _config = _find_config(args, kwargs)
             _is_flex = getattr(_config, "_attn_implementation", None) == "flex_attention"
             _training = getattr(_config, _TRAINING_FLAG_ATTR, None)
             if _training is None:
-                # Unusual caller, no model forward recorded it: at least exclude
-                # no_grad inference.
+                # No model forward recorded the state: at least exclude no_grad inference.
                 _training = bool(
                     torch.is_grad_enabled()
                     and input_embeds is not None
                     and input_embeds.requires_grad
                 )
-            # Only zoo's patched forward builds its own BlockMask; stock flex takes
-            # causality from whatever this returns, so a flex config is not enough.
+            # Stock flex takes causality from this mask; only zoo's patched forward builds its own BlockMask.
             if _training and _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED:
                 if "attention_mask" in kwargs:
                     return kwargs["attention_mask"]
@@ -4006,19 +3587,10 @@ def patch_GptOssModel():
         transformers.masking_utils.__patched_causal_mask__ = True
     pass
 
-    # transformers 4.x uses `input_embeds` and accepts `cache_position`;
-    # transformers 5.x renamed it to `inputs_embeds` and later dropped
-    # `cache_position` (deprecated then removed by 5.13). Inspect the mask factory
-    # signatures once and pass only the kwargs they actually accept so this patch
-    # works across 4.x and the whole 5.x line.
+    # transformers 5.x renamed `input_embeds` to `inputs_embeds` and later dropped `cache_position`.
     import inspect as _inspect
     def _mask_factory_params(fn, name):
-        # The factory may be wrapped (see misc.py) or torch-compiled, which
-        # collapses inspect.signature() to (*args, **kwargs) and would make the
-        # kwargs filter below drop every mask argument -> create_causal_mask()
-        # called with no args -> "missing required positional arguments". Recover
-        # the true parameter names from the pristine reference misc.py saves, then
-        # __wrapped__, then the object itself, then a version-aware fallback.
+        # A wrapped or compiled factory may show only (*args, **kwargs), and the filter would drop every argument.
         for cand in (
             getattr(transformers.masking_utils, "_unsloth_original_" + name, None),
             getattr(fn, "__wrapped__", None),
@@ -4031,14 +3603,7 @@ def patch_GptOssModel():
                 continue
             if not params <= {"args", "kwargs", "self"}:
                 return params
-        # Introspection failed on every candidate (should not happen: misc.py saves
-        # the pristine factory and torch.compile exposes __wrapped__). Fall back to
-        # the parameter set for the running transformers, choosing the kwargs by
-        # major version so a reached fallback never passes an unexpected keyword to
-        # the real factory: 4.x uses `input_embeds` and accepts `cache_position`,
-        # while 5.x uses `inputs_embeds` and dropped `cache_position` (optional and
-        # defaulting to None on early 5.x, removed entirely by 5.13), so omitting it
-        # on 5.x is safe across the whole line.
+        # Omitting cache_position on 5.x is safe: it is optional on early 5.x and removed by 5.13.
         try:
             _tf_major = int(str(transformers.__version__).split(".", 1)[0])
         except (ValueError, AttributeError, IndexError):
@@ -4052,7 +3617,7 @@ def patch_GptOssModel():
     _cswc_params = _mask_factory_params(create_sliding_window_causal_mask, "create_sliding_window_causal_mask")
     _mask_params = _ccm_params | _cswc_params
 
-    # 5.24 factories take `cache`; the filter below drops past_key_values, building masks with no cache.
+    # transformers 5.24 mask factories take `cache`, not past_key_values.
     _mask_cache_kwarg = "cache" if "cache" in _mask_params else "past_key_values"
 
     def _build_mask_kwargs(config, inputs_embeds, attention_mask, cache_position, past_key_values):
@@ -4085,7 +3650,6 @@ def patch_GptOssModel():
     except:
         mlp_forward = None
 
-    # RMSNorm forward
     def rms_layernorm_forward(self, hidden_states):
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
@@ -4093,7 +3657,7 @@ def patch_GptOssModel():
         variance += self.variance_epsilon
         hidden_states *= torch.rsqrt_(variance)
         hidden_states *= self.weight.to(hidden_states.device).to(torch.float32)
-        return hidden_states.to(input_dtype)  # main diff with Llama
+        return hidden_states.to(input_dtype)
     pass
 
     def inference_forward(
@@ -4109,7 +3673,6 @@ def patch_GptOssModel():
     ):
         residual = hidden_states.clone()
         hidden_states = rms_layernorm_forward(self.input_layernorm, hidden_states)
-        # Self Attention
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
@@ -4122,15 +3685,13 @@ def patch_GptOssModel():
         )
         hidden_states += residual.to(hidden_states.device)
 
-        # Fully Connected
         residual = hidden_states.clone()
         hidden_states = rms_layernorm_forward(self.post_attention_layernorm, hidden_states)
         return hidden_states, residual
     pass
 
     def add_rms_layernorm_forward(norm, hidden_states, residual):
-        """(RMSNorm(hidden_states + residual), hidden_states + residual) in one launch when it can;
-        residual None normalizes hidden_states alone."""
+        """Returns (RMSNorm(hidden_states + residual), the sum); residual None normalizes hidden_states alone."""
         fused = _fused_add_rms_norm(hidden_states, residual, norm.weight, norm.variance_epsilon)
         if fused is not None:
             return fused
@@ -4152,8 +3713,7 @@ def patch_GptOssModel():
         position_embeddings,
         **kwargs,
     ):
-        """inference_forward with the previous layer's residual add folded into the input norm:
-        hidden_states is the previous MLP output (or the embeddings, pending_residual None)."""
+        """hidden_states is the previous MLP output, or the embeddings when pending_residual is None."""
         hidden_states, residual = add_rms_layernorm_forward(self.input_layernorm, hidden_states, pending_residual)
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
@@ -4167,9 +3727,6 @@ def patch_GptOssModel():
         )
         return add_rms_layernorm_forward(self.post_attention_layernorm, hidden_states, residual)
     pass
-    # if has_static_cache and Version(torch.__version__) >= Version("2.10.0"):
-    #     # torch 2.9.0 has excessive compilations
-    #     inference_forward = _torch_compile(inference_forward, dynamic = None, fullgraph = True, options = fused_torch_compile_options)
 
     def forward(
         self,
@@ -4192,17 +3749,14 @@ def patch_GptOssModel():
 
         embeds_from_ids = inputs_embeds is None
         if inputs_embeds is None:
-            # Account for CPU offloaded embed_tokens
             embed_device = self.embed_tokens.weight.device
-            # Never non_blocking into the CPU: the lookup can read the ids before the copy lands
-            # (generate does not sync between steps, so it embedded the previous token).
+            # Never non_blocking into the CPU: the lookup can read the ids before the copy lands.
             if (
                 torch.compiler.is_compiling()
                 and _offloaded_embedding is not None
                 and embed_device != input_ids.device
                 and type(self.embed_tokens) is nn.Embedding
-                # Inference only: the op has no backward, and it would skip embed_tokens' forward
-                # hooks (enable_input_require_grads) that frozen-embedding training relies on.
+                # Inference only: the op has no backward and would skip embed_tokens' forward hooks.
                 and not torch.is_grad_enabled()
             ):
                 inputs_embeds = _offloaded_embedding(input_ids, self.embed_tokens.weight)
@@ -4211,21 +3765,23 @@ def patch_GptOssModel():
                     input_ids.to(embed_device, non_blocking = embed_device.type != "cpu")
                 ).to(input_ids.device)
         if not self.training and embeds_from_ids and inputs_embeds.requires_grad:
-            # detach, not requires_grad_(False): the embeddings are a non-leaf when an input
-            # requires-grad hook or an offloaded copy produced them, and that raises.
+            # detach, not requires_grad_(False), which raises when the embeddings are a non-leaf.
             inputs_embeds = inputs_embeds.detach()
 
         cache_position = kwargs.pop("cache_position", None)
         if cache_position is None:
             past_seen_tokens = (past_key_values.get_seq_length() if past_key_values is not None else 0)
-            cache_position = torch.arange(past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device)
+            if isinstance(past_seen_tokens, torch.Tensor):
+                # arange(tensor) forces a host read, which breaks CUDA graph capture.
+                cache_position = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens.to(inputs_embeds.device)
+            else:
+                cache_position = torch.arange(past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device)
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
-        # Shape hints for the compiled callees; they cannot be traced, so skip them when this
-        # whole forward is being compiled.
+        # Shape hints for the compiled callees; they cannot be traced when this whole forward is compiled.
         if not torch.compiler.is_compiling():
             try:
                 torch._dynamo.mark_static (hidden_states, 0)
@@ -4268,7 +3824,6 @@ def patch_GptOssModel():
                 if _swap_attn_impl:
                     self.config._attn_implementation = _orig_attn_impl
 
-        # is_decoding = is_flex_attention_decoding(self.layers[0].self_attn, hidden_states)
         bsz, qlen, hd = hidden_states.shape
         block_swap = getattr(self.layers, "_unsloth_block_swap", None)
         # Across cards (embedding included) only the swapper's hooks move inputs: take the hooked path.
@@ -4282,14 +3837,12 @@ def patch_GptOssModel():
             not self.training and qlen == 1 and isinstance(attention_mask, dict)
             and not _cross_card and not _needs_grad
         ):
-            # Add hack since residuals need to clone outside of the torch.compile region??
-            # This forces it to free past residuals
+            # Residuals seem to need cloning outside the torch.compile region; marking a new step frees past residuals.
             if not torch.compiler.is_compiling():
                 torch.compiler.cudagraph_mark_step_begin()
-            # Initialize for common return path
             all_hidden_states = None
             all_router_logits = None
-            # Fused: each residual add rides in the next norm's kernel (one launch, not ~11 ops).
+            # Fused: each residual add rides in the next norm's kernel.
             fused_norms = _fused_decode_ok(hidden_states)
             # NF4 routed tables: fully rechecked once per epoch, not at every layer of every step.
             routed_epoch = None if torch.compiler.is_compiling() else routed_decode_epoch(past_key_values)
@@ -4315,8 +3868,14 @@ def patch_GptOssModel():
                     **kwargs,
                 )
                 _actual_experts = _unwrap_peft_experts(decoder_layer.mlp.experts)
-                routed = routed_mlp_forward(decoder_layer.mlp, hidden_states, epoch = routed_epoch)
-                if routed is not None:
+                split = "_unsloth_tp_expert_shard" in decoder_layer.mlp.__dict__
+                routed = None if split else routed_mlp_forward(decoder_layer.mlp, hidden_states, epoch = routed_epoch)
+                if split:
+                    # This rank holds E / ep experts but the kernels below index all E; the block's forward routes across ranks.
+                    hidden_states = decoder_layer.mlp(hidden_states)
+                    if isinstance(hidden_states, tuple):
+                        hidden_states = hidden_states[0]
+                elif routed is not None:
                     hidden_states = routed
                 elif hasattr(_actual_experts, "gate_up_projs"):
                     hidden_states = moe_forward_inference(
@@ -4328,7 +3887,7 @@ def patch_GptOssModel():
                     if mlp_forward is not None:
                         hidden_states, _ = mlp_forward(decoder_layer.mlp, hidden_states)
                     else:
-                        # Newer transformers (5.22.2 and 5.27.1) moved mlp_forward into Mxfp4GptOssMLP.forward
+                        # Newer transformers (5.22.2 and 5.27.1) moved mlp_forward into Mxfp4GptOssMLP.forward.
                         hidden_states, _ = decoder_layer.mlp(hidden_states)
                 else:
                     hidden_states = moe_forward_inference_bf16(decoder_layer.mlp, hidden_states)
@@ -4344,8 +3903,7 @@ def patch_GptOssModel():
             else:
                 hidden_states = rms_layernorm_forward(self.norm, hidden_states)
         else:
-            # Dropping the mask keeps the shared causal BlockMask and avoids an
-            # O(seq_len^2) dense one. Not when a pad precedes a real token: the sink attention must mask it.
+            # Dropping the mask avoids an O(seq_len^2) dense one; a pad before a real token must stay masked.
             if (
                 self.training
                 and _GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED
@@ -4354,7 +3912,6 @@ def patch_GptOssModel():
             ):
                 attention_mask = None
 
-            # Accumulate hidden states if requested
             output_hidden_states = kwargs.get(
                 "output_hidden_states", self.config.output_hidden_states
             )
@@ -4365,9 +3922,7 @@ def patch_GptOssModel():
             router_hooks = []
             if kwargs.get("output_router_logits", getattr(self.config, "output_router_logits", False)):
                 all_router_logits = []
-                # Only this call's thread inside a layer-major window, which runs several micro-batches' model
-                # calls on their own threads at once (block_swap_layer_major reads the sink below). Outside one the
-                # hook stays a plain append (no thread query to trace under torch.compile).
+                # A layer-major window runs several micro-batches' model calls on their own threads: record only this one's.
                 _lm = sys.modules.get("unsloth_zoo.block_swap_layer_major")
                 _in_window = getattr(getattr(_lm, "_TLS", None), "window", None) is not None
                 _recording_thread = threading.get_ident() if _in_window else None
@@ -4419,9 +3974,7 @@ def patch_GptOssModel():
                 "router_logits": all_router_logits,
             })
 
-    # transformers 4.x still names cache_position in the signature, and the relaxed match refuses a
-    # forward one parameter short, which left the stock forward live on 4.57. Same body either way:
-    # it already reads cache_position from kwargs.
+    # transformers 4.x names cache_position in the signature, and the relaxed match refuses a forward without it.
     stock = transformers.models.gpt_oss.modeling_gpt_oss.GptOssModel.forward
     if "cache_position" in inspect.signature(stock).parameters:
         _forward_without_cache_position = forward
@@ -4443,8 +3996,7 @@ def patch_GptOssModel():
             )
         pass
     patch_function(transformers.models.gpt_oss.modeling_gpt_oss.GptOssModel, "forward", forward, match_level = "relaxed")
-    # After the replacement, so the recorder wraps whichever forward ended up live:
-    # zoo's own, or stock when the signature did not match.
+    # After the replacement, so the recorder wraps whichever forward ended up live.
     _record_training_state(transformers.models.gpt_oss.modeling_gpt_oss.GptOssModel)
 pass
 TEMPORARY_PATCHES.append(patch_GptOssModel)
@@ -4464,7 +4016,7 @@ _HARMONY_SYMBOLS = (
     "ReasoningEffort",
 )
 
-# Best-effort eager import; if openai_harmony is installed after this module was imported, _ensure_harmony rebinds the symbols lazily (unsloth issue 3361).
+# If openai_harmony is installed after this import, _ensure_harmony rebinds the symbols lazily.
 try:
     from openai_harmony import (
         Author,
@@ -4533,15 +4085,13 @@ def encode_conversations_with_harmony(
 
     assert reasoning_effort in ("low", "medium", "high")
 
-    # No else: an unmatched value must leave harmony_reasoning unbound exactly as
-    # `match` did, which is what happens under -O when the assert above is stripped.
+    # No else: under -O the assert is stripped and an unmatched value must leave harmony_reasoning unbound.
     if   reasoning_effort == "low":    harmony_reasoning = ReasoningEffort.LOW
     elif reasoning_effort == "medium": harmony_reasoning = ReasoningEffort.MEDIUM
     elif reasoning_effort == "high":   harmony_reasoning = ReasoningEffort.HIGH
 
     convos = []
 
-    # Create system message
     import datetime
 
     today = datetime.datetime.today().strftime("%Y-%m-%d")
@@ -4555,7 +4105,6 @@ def encode_conversations_with_harmony(
     )
     convos.append(system)
 
-    # Developer message and tool calling
     dev = DeveloperContent.new()
     if developer_instructions is not None: dev = dev.with_instructions(developer_instructions)
     if tool_calls is not None:
@@ -4577,10 +4126,7 @@ def encode_conversations_with_harmony(
         if message["role"] == "user":
             convos.append(Message.from_role_and_content(Role.USER, message["content"]))
         elif message["role"] == "assistant":
-            # An assistant turn can independently carry reasoning, a tool call, and/or a
-            # final answer. Treat the parts separately so none silently suppresses another.
-            # Guard on truthiness (not key membership) so a nullable "thinking" column
-            # materialized as None or "" does not get passed into Harmony, which rejects it.
+            # Truthiness, not key membership: Harmony rejects a "thinking" column that is None or "".
             if message.get("thinking"):
                 x = Message.from_role_and_content(Role.ASSISTANT, message["thinking"])
                 x = x.with_channel("analysis")
@@ -4590,8 +4136,7 @@ def encode_conversations_with_harmony(
                 x = x.with_channel("commentary").with_recipient(f"functions.{message['tool_calls'][0]['name']}").with_content_type("json")
                 convos.append(x)
             elif message.get("content"):
-                # A tool-call turn does not also emit a final answer (the answer comes
-                # after the tool result), so tool_calls and content stay mutually exclusive.
+                # A tool-call turn does not also emit a final answer: the answer comes after the tool result.
                 x = Message.from_role_and_content(Role.ASSISTANT, message["content"])
                 x = x.with_channel("final")
                 convos.append(x)
@@ -4602,7 +4147,6 @@ def encode_conversations_with_harmony(
             convos.append(x)
     pass
 
-    # Create Harmony conversations
     convos = Conversation.from_messages(convos)
     if add_generation_prompt:
         harmony_input_ids = harmony_encoding.render_conversation_for_completion(convos, Role.ASSISTANT)
@@ -4611,236 +4155,6 @@ def encode_conversations_with_harmony(
     harmony_decoded_text = harmony_encoding.decode(harmony_input_ids)
     return harmony_decoded_text, harmony_input_ids
 pass
-
-
-# Fix for transformers PR 40474: AutoConfig error 'GptOssConfig' object has no attribute 'max_position_embeddings' made model loading fail.
-try:
-    from transformers.configuration_utils import layer_type_validation
-
-    try:
-        from transformers.configuration_utils import PreTrainedConfig
-
-        PretrainedConfig = PreTrainedConfig
-    except:
-        from transformers.configuration_utils import PretrainedConfig
-
-    from transformers.modeling_rope_utils import rope_config_validation
-
-    class Old_GptOssConfig(PretrainedConfig):
-        r"""
-        This will yield a configuration to that of the BERT
-        [google-bert/bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) architecture.
-
-        """
-
-        model_type = "gpt_oss"
-        base_model_pp_plan = {
-            "embed_tokens": (["input_ids"], ["inputs_embeds"]),
-            "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
-            "norm": (["hidden_states"], ["hidden_states"]),
-        }
-        base_model_tp_plan = {
-            "layers.*.self_attn.q_proj": "colwise",
-            "layers.*.self_attn.k_proj": "colwise",
-            "layers.*.self_attn.v_proj": "colwise",
-            "layers.*.self_attn.o_proj": "rowwise",
-            "layers.*.self_attn.sinks": "local_rowwise",
-            "layers.*.mlp.experts": "gather",
-            "layers.*.mlp.router": "ep_router",
-            "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-            "layers.*.mlp.experts.gate_up_proj_bias": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj_bias": "grouped_gemm",
-        }
-
-        def __init__(
-            self,
-            num_hidden_layers: int = 36,
-            num_local_experts: int = 128,
-            vocab_size: int = 201088,
-            hidden_size: int = 2880,
-            intermediate_size: int = 2880,
-            head_dim: int = 64,
-            num_attention_heads: int = 64,
-            num_key_value_heads: int = 8,
-            sliding_window: int = 128,
-            rope_theta: float = 150000.0,
-            tie_word_embeddings=False,
-            hidden_act: str = "silu",
-            initializer_range: float = 0.02,
-            max_position_embeddings=131072,
-            rms_norm_eps: float = 1e-5,
-            rope_scaling={"rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0, "truncate": False},
-            attention_dropout: float = 0.0,
-            num_experts_per_tok=4,
-            router_aux_loss_coef: float = 0.9,
-            output_router_logits=False,
-            use_cache=True,
-            layer_types=None,
-            **kwargs,
-        ):
-            self.vocab_size = vocab_size
-            self.hidden_size = hidden_size
-            self.intermediate_size = intermediate_size
-            self.num_hidden_layers = num_hidden_layers
-            self.num_attention_heads = num_attention_heads
-            self.num_local_experts = num_local_experts
-            self.sliding_window = sliding_window
-            self.num_experts_per_tok = num_experts_per_tok
-            # for backward compatibility
-            if num_key_value_heads is None:
-                num_key_value_heads = num_attention_heads
-
-            self.num_key_value_heads = num_key_value_heads
-            self.hidden_act = hidden_act
-            self.initializer_range = initializer_range
-            self.rms_norm_eps = rms_norm_eps
-            self.rope_theta = rope_theta
-            self.rope_scaling = rope_scaling
-            self.attention_dropout = attention_dropout
-            self.head_dim = head_dim if head_dim is not None else self.hidden_size // self.num_attention_heads
-            self.layer_types = layer_types
-            if self.layer_types is None:
-                self.layer_types = ["sliding_attention" if bool((i + 1) % 2) else "full_attention" for i in range(self.num_hidden_layers)]
-            layer_type_validation(self.layer_types)
-
-            # Validates rotary position embedding parameters; for BC, copies a 'type' field in rope_scaling to 'rope_type'.
-            if self.rope_scaling is not None and "type" in self.rope_scaling:
-                self.rope_scaling["rope_type"] = self.rope_scaling["type"]
-            rope_config_validation(self)
-
-            self.attention_bias = True
-            self.max_position_embeddings = max_position_embeddings
-            self.router_aux_loss_coef = router_aux_loss_coef
-            self.output_router_logits = output_router_logits
-            self.use_cache = use_cache
-            super().__init__(
-                tie_word_embeddings=tie_word_embeddings,
-                **kwargs,
-            )
-
-    class GptOssConfig(PretrainedConfig):
-        r"""
-        This will yield a configuration to that of the BERT
-        [google-bert/bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) architecture.
-
-        """
-
-        model_type = "gpt_oss"
-        base_model_pp_plan = {
-            "embed_tokens": (["input_ids"], ["inputs_embeds"]),
-            "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
-            "norm": (["hidden_states"], ["hidden_states"]),
-        }
-        base_model_tp_plan = {
-            "layers.*.self_attn.q_proj": "colwise",
-            "layers.*.self_attn.k_proj": "colwise",
-            "layers.*.self_attn.v_proj": "colwise",
-            "layers.*.self_attn.o_proj": "rowwise",
-            "layers.*.self_attn.sinks": "local_rowwise",
-            "layers.*.mlp.experts": "gather",
-            "layers.*.mlp.router": "ep_router",
-            "layers.*.mlp.experts.gate_up_proj": "grouped_gemm",
-            "layers.*.mlp.experts.gate_up_proj_bias": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj": "grouped_gemm",
-            "layers.*.mlp.experts.down_proj_bias": "grouped_gemm",
-        }
-
-        def __init__(
-            self,
-            num_hidden_layers: int = 36,
-            num_local_experts: int = 128,
-            vocab_size: int = 201088,
-            hidden_size: int = 2880,
-            intermediate_size: int = 2880,
-            head_dim: int = 64,
-            num_attention_heads: int = 64,
-            num_key_value_heads: int = 8,
-            sliding_window: int = 128,
-            rope_theta: float = 150000.0,
-            tie_word_embeddings=False,
-            hidden_act: str = "silu",
-            initializer_range: float = 0.02,
-            max_position_embeddings=131072,
-            rms_norm_eps: float = 1e-5,
-            rope_scaling={"rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0, "truncate": False},
-            attention_dropout: float = 0.0,
-            num_experts_per_tok=4,
-            router_aux_loss_coef: float = 0.9,
-            output_router_logits=False,
-            use_cache=True,
-            layer_types=None,
-            **kwargs,
-        ):
-            self.vocab_size = vocab_size
-            self.hidden_size = hidden_size
-            self.intermediate_size = intermediate_size
-            self.num_hidden_layers = num_hidden_layers
-            self.num_attention_heads = num_attention_heads
-            self.num_local_experts = num_local_experts
-            self.sliding_window = sliding_window
-            self.num_experts_per_tok = num_experts_per_tok
-            # for backward compatibility
-            if num_key_value_heads is None:
-                num_key_value_heads = num_attention_heads
-
-            self.num_key_value_heads = num_key_value_heads
-            self.hidden_act = hidden_act
-            self.initializer_range = initializer_range
-            self.rms_norm_eps = rms_norm_eps
-            self.rope_theta = rope_theta
-            self.rope_scaling = rope_scaling
-            self.attention_dropout = attention_dropout
-            self.head_dim = head_dim if head_dim is not None else self.hidden_size // self.num_attention_heads
-            self.layer_types = layer_types
-            if self.layer_types is None:
-                self.layer_types = [
-                    "sliding_attention" if bool((i + 1) % 2) else "full_attention" for i in range(self.num_hidden_layers)
-                ]
-            layer_type_validation(self.layer_types)
-            self.attention_bias = True
-            self.max_position_embeddings = max_position_embeddings
-            self.router_aux_loss_coef = router_aux_loss_coef
-            self.output_router_logits = output_router_logits
-            self.use_cache = use_cache
-
-            # Validates rotary position embedding parameters; for BC, copies a 'type' field in rope_scaling to 'rope_type'.
-            if self.rope_scaling is not None and "type" in self.rope_scaling:
-                self.rope_scaling["rope_type"] = self.rope_scaling["type"]
-            rope_config_validation(self)
-
-            self.attention_bias = True
-            self.max_position_embeddings = max_position_embeddings
-            self.router_aux_loss_coef = router_aux_loss_coef
-            self.output_router_logits = output_router_logits
-            self.use_cache = use_cache
-            super().__init__(
-                tie_word_embeddings=tie_word_embeddings,
-                **kwargs,
-            )
-
-    def patch_gpt_oss_config():
-        try:
-            import transformers.models.gpt_oss.configuration_gpt_oss
-
-            transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig
-        except Exception as e:
-            return raise_error("transformers.models.gpt_oss.configuration_gpt_oss", e)
-
-        try:
-            current_class = dedent(_class_source(transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig))
-            new_class = dedent(_class_source(Old_GptOssConfig))
-            new_class = new_class.replace("Old_GptOssConfig", "GptOssConfig")
-            if new_class == current_class:
-                logger.info("Unsloth: Updating GPT OSS Config to fix missing `max_position_embeddings`")
-                patch_function(transformers.models.gpt_oss.configuration_gpt_oss, "GptOssConfig", GptOssConfig)
-        except Exception as e:
-            return raise_error("transformers.models.gpt_oss.configuration_gpt_oss", e)
-
-    pass
-    TEMPORARY_PATCHES.append(patch_gpt_oss_config)
-except Exception as e:
-    raise_error("transformers.models.gpt_oss.configuration_gpt_oss.GptOssConfig", e)
 
 
 def patch_gpt_oss_init_weights_modulelist_fix():
@@ -4873,9 +4187,7 @@ def patch_gpt_oss_init_weights_modulelist_fix():
                     init.zeros_(down.bias)
             return
         if isinstance(module, GptOssTopKRouter):
-            # Router weight/bias live under .weight (stock) or .linear (Unsloth BnB-4bit).
-            # Resolve whichever exists so stock _init_weights' module.weight access can't
-            # raise "GptOssTopKRouter object has no attribute 'weight'" (#3119).
+            # Unsloth BnB-4bit keeps these under .linear; stock raises "GptOssTopKRouter object has no attribute 'weight'".
             std = self.config.initializer_range
             weight = getattr(module, "weight", None)
             if weight is None:
@@ -4896,16 +4208,8 @@ pass
 TEMPORARY_PATCHES.append(patch_gpt_oss_init_weights_modulelist_fix)
 
 
-# ============================================================================
-# Patch GptOssForCausalLM.forward for GRPO training
-# When UNSLOTH_RETURN_HIDDEN_STATES=1, return hidden_states instead of logits
-# ============================================================================
 def patch_gpt_oss_for_grpo(phase="post_compile"):
-    """
-    Patch GptOssForCausalLM.forward for GRPO: when UNSLOTH_RETURN_HIDDEN_STATES=1, return
-    hidden_states instead of logits (fixes the GRPO matmul dimension mismatch).
-    Runs post-compile so the compiler can pattern-match cross-entropy and fuse loss (avoids OOM).
-    """
+    """Runs post-compile so the compiler can pattern-match cross-entropy and fuse the loss (avoids OOM)."""
     if phase != "post_compile":
         return
 
@@ -4943,8 +4247,7 @@ def patch_gpt_oss_for_grpo(phase="post_compile"):
         ):
             # This Unsloth Zoo code section is licensed under AGPL3
 
-            # Generation passes a per-type mask mapping load_balancing_loss_func cannot read, and no labels.
-            # transformers 4.x sizes a 2D cached-decode mask against new-token router logits (RuntimeError).
+            # load_balancing_loss_func cannot read a mask mapping, nor a 2D cached-decode mask on transformers 4.x.
             tokens = input_ids if input_ids is not None else inputs_embeds
             cached_decode = (
                 isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2
@@ -4956,7 +4259,6 @@ def patch_gpt_oss_for_grpo(phase="post_compile"):
             RETURN_HIDDEN_STATES = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1"
 
             if not RETURN_HIDDEN_STATES:
-                # Normal forward pass
                 return _original_causal_lm_forward(
                     self,
                     input_ids=input_ids,
@@ -4973,7 +4275,6 @@ def patch_gpt_oss_for_grpo(phase="post_compile"):
                     **kwargs,
                 )
 
-            # RETURN_HIDDEN_STATES mode - return hidden_states instead of logits
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -4989,12 +4290,11 @@ def patch_gpt_oss_for_grpo(phase="post_compile"):
 
             hidden_states = outputs.last_hidden_state
 
-            # Apply slice_indices to hidden_states (same indexing as for logits)
             if logits_to_keep != 0:
                 slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
                 hidden_states = hidden_states[:, slice_indices, :]
 
-            # Return hidden_states as "logits" for GRPO to use
+            # GRPO reads the hidden states from "logits".
             return process_return(MoeCausalLMOutputWithPast, dict(
                 loss=None,
                 aux_loss=getattr(outputs, 'aux_loss', None),
@@ -5005,8 +4305,7 @@ def patch_gpt_oss_for_grpo(phase="post_compile"):
                 router_logits=getattr(outputs, 'router_logits', None),
             ))
 
-        # Preserve __qualname__ so _unsloth_get_batch_samples can detect
-        # this is a CausalLM forward and compute num_items_in_batch properly.
+        # _unsloth_get_batch_samples detects a CausalLM forward by __qualname__ to compute num_items_in_batch.
         _patched_causal_lm_forward.__qualname__ = _original_causal_lm_forward.__qualname__
         _old_cache_name = _renamed_cache_param(_original_causal_lm_forward, _patched_causal_lm_forward)
         if _old_cache_name is not None:
