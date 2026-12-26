@@ -3884,6 +3884,65 @@ def test_exact_inkling2_message_controller_single_row_layouts(monkeypatch):
                 break
 
 
+def test_exact_inkling2_message_controller_single_row_down_walk(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    seen = []
+    launch = decode._mc_t1_launch
+    monkeypatch.setattr(decode, "_mc_t1_launch", lambda *a: seen.append(1) or launch(*a))
+    monkeypatch.setattr(decode, "_MC_T1_VERIFIED", {})
+    # The down walk over K = 2 * hidden: 640 is four staged steps plus one single step; 516 straddles x and
+    # the message inside one 4-row block and leaves a partial step. At 640 the message repeats x against negated
+    # large weights, so each down output is only its rounding error, which depends on the summation order. 514
+    # ends on a two-row lane block and reads the down weights through a padded leading stride of 20.
+    for hidden in (320, 258, 257):
+        cfg = SimpleNamespace(loop_config = SimpleNamespace(gate_rank = 16), hidden_size = hidden, rms_norm_eps = 1e-6)
+        mc = ink.MessageController(cfg).eval()
+        ks = mx.random.split(mx.random.key(hidden), 5)
+        down = mx.random.normal((2, hidden, 16), key = ks[0]) * 0.2
+        x, m = (mx.random.normal((1, 1, hidden), key = k) * 2.0 for k in ks[3:])
+        if hidden == 320:
+            down, m = mx.stack([down[0], -down[0]]) * 1e4, x
+        mc.down_weight = down.astype(mx.bfloat16).transpose(2, 0, 1).reshape(16, -1)
+        if hidden == 257:
+            mc.down_weight = mx.pad(mx.contiguous(mc.down_weight.T), ((0, 0), (0, 4)))[:, :16].T
+        mc.forget_weight, mc.gain_weight = ((mx.random.normal((hidden, 16), key = k) * 0.2).astype(mx.bfloat16) for k in ks[1:3])
+        mx.eval(mc.parameters(), x, m)
+        assert memoryview(mc.down_weight.T).strides == ((40 if hidden == 257 else 32), 2)
+        ref = ink.MessageController.__call__(mc, x, m)
+        with decode.exact_inkling2_message_controller(mc):
+            mx.eval(mc(x, m))
+            seen.clear()
+            _equal(mc(x, m), ref)
+        assert seen == [1]
+    assert len(decode._MC_T1_VERIFIED) == 3 and all(decode._MC_T1_VERIFIED.values())
+
+
+def test_exact_inkling2_message_controller_first_use_check_sees_summation_order(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+    native = ink.MessageController.__call__
+
+    def regrouped(ctrls, xs, msgs, offset, slots, norm_weights, norm_eps, out_dtype, *_):
+        # Stock's controller with the down projection summed as x half + message half: only the order differs.
+        c, x, m = ctrls[0], xs[0], msgs[..., offset, :]
+        half = x.shape[-1]
+        dw = c.down_weight.astype(mx.float32)
+        xn, mn = (mx.fast.rms_norm(v, None, c.eps).astype(c.down_weight.dtype).astype(mx.float32) for v in (x, m))
+        h = (xn @ dw[:, :half].T + mn @ dw[:, half:].T).astype(c.down_weight.dtype).astype(mx.float32)
+        out = (1 - mx.tanh(h @ c.forget_weight.T)) * x + mx.tanh(h @ c.gain_weight.T) * m
+        return [mx.fast.rms_norm(out, norm_weights[0], norm_eps).astype(out_dtype)]
+
+    ks = mx.random.split(mx.random.key(5), 5)
+    stub = decode._MCStub(*((mx.random.normal(s, key = k) * 0.2).astype(mx.bfloat16)
+                            for s, k in zip(((16, 512), (256, 16), (256, 16)), ks)), 1e-6)
+    x, m = (mx.random.normal((1, 1, 256), key = k) for k in ks[3:])
+    nw = mx.ones((256,), mx.bfloat16)
+    _equal(regrouped((stub,), (x,), m[..., None, :], 0, 1, (nw,), 1e-6, mx.bfloat16)[0],
+           mx.fast.rms_norm(native(stub, x, m), nw, 1e-6).astype(mx.bfloat16))
+    monkeypatch.setattr(decode, "_MC_T1_VERIFIED", {})
+    monkeypatch.setattr(decode, "_mc_t1_launch", regrouped)
+    assert not decode._mc_t1_verified(native, 256, 16, mx.bfloat16, mx.bfloat16, mx.bfloat16, 1e-6, 1e-6)
+
+
 def test_exact_inkling2_message_controller_reuses_graph_with_updated_weight(monkeypatch):
     ink, _, model = _inkling2_mc_model()
     mc = model.layers[2].controllers["attn"]
