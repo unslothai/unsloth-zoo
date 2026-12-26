@@ -3233,6 +3233,8 @@ def _compute_dtype(hidden, weight):
 
 def _dense_head(weight):
     """Dequantize a TorchAO head weight; activation quantization stays in the module forward."""
+    if type(weight).__name__ == "PackedHeadWeight":
+        return weight.dense()
     base_cls = getattr(sys.modules.get("torchao.utils"), "TorchAOBaseTensor", None)
     if base_cls is not None and isinstance(weight, base_cls):
         return weight.dequantize()
@@ -3514,6 +3516,19 @@ def fused_linear_logprobs(
     return_score_entropy = False,
 ):
     """log_softmax(hidden @ W.T)[targets]; score_ids [..., K], -1 pads; tail = log(1 - sum of distinct ids' p)."""
+    if type(weight).__name__ == "PackedHeadWeight" and bias is None and mask is None and score_ids is None and not (
+        return_mean_logits or return_log_sum_sq_probs or return_is_top1
+        or (return_entropy and entropy_requires_grad is not False and torch.is_grad_enabled())
+    ):
+        from unsloth_zoo.fused_losses import packed_head
+        if packed_head._LOGPROBS:
+            out = packed_head.packed_head_logprobs(
+                weight, hidden.reshape(-1, hidden.shape[-1]).to(weight.device), targets.reshape(-1).to(weight.device),
+                _compute_dtype(hidden, weight), temperature, logit_scale_multiply, logit_scale_divide,
+                logit_softcapping, return_entropy,
+            )
+            place = lambda x: x.reshape(targets.shape).to(hidden.device)  # noqa: E731
+            return tuple(map(place, out)) if return_entropy else place(out)
     weight = _dense_head(weight)
     device = weight.device
     lead = targets.shape
