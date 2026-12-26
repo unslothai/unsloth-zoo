@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""trl's entropy metric must not break SFT on EmptyLogits stand-in; detect the object, not the
-message, since __getattr__ varies the error; UNSLOTH_RETURN_LOGITS=1 gives up the memory saving."""
 
 import inspect
 import sys
@@ -28,8 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
-# ---- the real sentinel, reproduced (unsloth_zoo must not import unsloth) ----
-
 def _raise_logits_error(*a, **k):
     raise NotImplementedError("Unsloth: Logits are empty from 2024.11 onwards.")
 
@@ -39,7 +21,6 @@ def _return_none(*a, **k):
 
 
 class EmptyLogits:
-    """Byte-for-byte the shape of unsloth/models/_utils.py's EmptyLogits."""
 
     def raise_getattr_error(self, attr):
         return _return_none if attr == "to" else _raise_logits_error
@@ -50,10 +31,7 @@ class EmptyLogits:
 
 @pytest.fixture(autouse = True)
 def _pin_the_accelerate_device(monkeypatch):
-    """PartialState is process-global: earlier cuda makes the scalar meet CPU tensors; pin CPU.
-    A private shared dict, not a "device" key in the real one: a PartialState() built while "device"
-    alone is set counts as initialized and adds keys (accelerate 1.16: fork_launched), and a real
-    dict left non-empty makes every later Accelerator() fail with no `distributed_type`."""
+    """PartialState is process-global; a dirty real dict breaks a later Accelerator()."""
     state = pytest.importorskip("accelerate.state")
     monkeypatch.setattr(state.PartialState, "_shared_state", {"device": torch.device("cpu")})
 
@@ -64,11 +42,11 @@ def patched():
     import trl.trainer.sft_trainer as sft
     from unsloth_zoo.temporary_patches.misc import patch_trl_entropy_from_logits
 
-    # entropy_from_logits is trl 0.20.0+; pyproject allows >= 0.18.2, so skip there, not error.
+    # entropy_from_logits needs trl 0.20.0+; pyproject allows >= 0.18.2.
     original = getattr(trl_utils, "entropy_from_logits", None)
     if original is None:
         pytest.skip("this trl predates entropy_from_logits (added in 0.20.0)")
-    # Unwrap __wrapped__ or the control calls the TEMPORARY_PATCHES wrapper and finds no bug.
+    # Unwrap __wrapped__, or the control calls the patched wrapper and finds no bug.
     while getattr(original, "_unsloth_patched", False) and \
             getattr(original, "__wrapped__", None) is not None:
         original = original.__wrapped__
@@ -84,7 +62,6 @@ def test_the_unsloth_sentinel_no_longer_raises(patched):
 
 
 def test_the_unpatched_call_really_does_raise(patched):
-    """Guards that the unpatched call really raises, so the test above cannot pass against a bug that no longer exists."""
     _, _, original = patched
     with pytest.raises(Exception):
         original(EmptyLogits())
@@ -97,7 +74,6 @@ def test_other_unusable_logits_degrade_too(patched, logits):
 
 
 def test_the_result_broadcasts_the_way_the_caller_uses_it(patched):
-    """Caller uses sum(entropy * attention_mask) / sum(mask) and mean(entropy); both must work."""
     trl_utils, _, _ = patched
     e = trl_utils.entropy_from_logits(EmptyLogits())
     mask = torch.ones(2, 5)
@@ -107,8 +83,7 @@ def test_the_result_broadcasts_the_way_the_caller_uses_it(patched):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "no accelerator to land on")
 def test_the_fallback_lands_on_the_accelerate_device(patched, monkeypatch):
-    """trl passes the scalar to accelerator.gather_for_metrics, which NCCL rejects on CPU; the
-    padding-free mean() path has no device mask, so the scalar must be on the accelerate device."""
+    """NCCL rejects a CPU scalar in gather_for_metrics."""
     trl_utils, _, _ = patched
     state = pytest.importorskip("accelerate.state")
     monkeypatch.setitem(state.PartialState._shared_state, "device", torch.device("cuda", 0))
@@ -121,7 +96,6 @@ def test_the_fallback_lands_on_the_accelerate_device(patched, monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "no accelerator to land on")
 def test_a_cpu_sentinel_tensor_does_not_drag_the_scalar_to_cpu(patched, monkeypatch):
-    """Scalar follows the accelerate device, not EMPTY_LOGITS (CPU-built); NCCL rejects CPU."""
     trl_utils, _, _ = patched
     state = pytest.importorskip("accelerate.state")
     monkeypatch.setitem(state.PartialState._shared_state, "device", torch.device("cuda", 0))
@@ -143,7 +117,6 @@ def test_the_fallback_follows_the_logits_device(patched):
 
 
 def test_the_fallback_stays_on_cpu_for_a_cpu_run(patched, monkeypatch):
-    """A CPU-only run must not get a device it never allocates on, so the device is read from accelerate, not guessed from torch.cuda."""
     trl_utils, _, _ = patched
     state = pytest.importorskip("accelerate.state")
     monkeypatch.setitem(state.PartialState._shared_state, "device", torch.device("cpu"))
@@ -151,25 +124,22 @@ def test_the_fallback_stays_on_cpu_for_a_cpu_run(patched, monkeypatch):
 
 
 def test_real_logits_are_untouched(patched):
-    """The patch must leave real logits untouched; otherwise a working metric becomes zero for every non-Unsloth user of trl."""
     trl_utils, _, original = patched
     logits = torch.randn(2, 5, 11)
     assert torch.allclose(trl_utils.entropy_from_logits(logits), original(logits))
 
 
 def test_a_genuine_error_still_raises(patched):
-    """A bug inside entropy_from_logits must not be swallowed on every step."""
     trl_utils, _, _ = patched
     with pytest.raises(Exception):
         trl_utils.entropy_from_logits("not logits at all")
 
 
 def test_it_patches_the_module_the_caller_actually_reads(patched):
-    """sft_trainer.py binds entropy_from_logits at import time, so patching only trl.trainer.utils is a no-op for the one caller that matters."""
     trl_utils, sft, _ = patched
     assert getattr(trl_utils.entropy_from_logits, "_unsloth_patched", False)
     if not hasattr(sft, "entropy_from_logits"):
-        # trl 1.15 takes the entropy from its fused LM head and no longer imports the helper.
+        # trl 1.15 uses its fused LM head and no longer imports the helper.
         assert "entropy_from_logits" not in inspect.getsource(sft.SFTTrainer.compute_loss)
         pytest.skip("this trl's SFTTrainer does not call entropy_from_logits")
     assert getattr(sft.entropy_from_logits, "_unsloth_patched", False)
@@ -194,7 +164,6 @@ def _src():
 
 
 def test_detection_is_on_the_object_not_the_message():
-    """Detection must key on the object, not the message: a message match as the primary discriminator passes on one trl and fails on another."""
     src = _src()
     i = src.index("def patch_trl_entropy_from_logits")
     body = src[i:src.index('TEMPORARY_PATCHES.append(patch_trl_entropy_from_logits)', i)]
@@ -211,7 +180,6 @@ def test_the_backstop_stays_narrow():
 
 
 def test_the_logger_is_imported():
-    """The warning is not inside a bare except Exception: pass, so a missing logger raises NameError on the first step, not a silent no-op."""
     import unsloth_zoo.temporary_patches.misc as misc
     assert hasattr(misc, "logger")
     assert hasattr(misc, "functools")

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Trainer.floating_point_ops with a list-valued main input (Nemotron-3-Nano-Omni pixel_values). CPU only."""
 
 from collections import UserDict
 
@@ -78,7 +63,6 @@ def _text_trainer():
 
 
 def test_flops_walk_the_model_once_per_train_call(trainer, monkeypatch):
-    # floating_point_ops runs every step; num_parameters walks every module and parameter.
     text = _text_trainer()
     n_params = text.model.num_parameters(exclude_embeddings = True)
     calls = []
@@ -98,7 +82,7 @@ def test_flops_walk_the_model_once_per_train_call(trainer, monkeypatch):
 
 
 def test_a_model_with_its_own_flop_count_is_never_cached(trainer):
-    # transformers 4.x delegates to model.floating_point_ops, which may be nonlinear in the token count.
+    # transformers 4.x delegates to model.floating_point_ops, which may be nonlinear in tokens.
     class QuadraticFlops(LlamaForCausalLM):
         def floating_point_ops(self, input_dict, exclude_embeddings = True):
             return 6 * input_dict["input_ids"].numel() ** 2
@@ -112,8 +96,7 @@ def test_a_model_with_its_own_flop_count_is_never_cached(trainer):
 
 
 def test_delegation_is_read_from_the_class_not_trainer_source(monkeypatch):
-    # A reworded or unreadable Trainer.floating_point_ops must not change the decision: on transformers 4.x a model's
-    # own flop count is still used, on 5.x the stock count still works.
+    # A reworded or unreadable Trainer.floating_point_ops must not change the decision.
     import inspect
     from unsloth_zoo.temporary_patches import misc
     from transformers.modeling_utils import ModuleUtilsMixin

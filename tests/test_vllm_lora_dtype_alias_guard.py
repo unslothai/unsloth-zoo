@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Adapter dtype must not equal the vLLM hot-load (model) dtype or it aliases training weights,
-which scale in place when lora_alpha != r; keep the fp32 upcast; never drop it to save memory."""
+"""Adapter dtype equal to vLLM's model dtype aliases training weights; never drop the fp32 upcast."""
 import pytest
 import torch
 import torch.nn as nn
@@ -41,7 +27,6 @@ class _LoRALinear(nn.Module):
 
 
 class _TinyLoRA(nn.Module):
-    """The upcast keys on '.lora_A.' (leading dot), so flat lora_A.weight would not be upcast."""
 
     def __init__(self, dtype, d_in = 16, d_out = 12, r = 4):
         super().__init__()
@@ -52,7 +37,6 @@ class _TinyLoRA(nn.Module):
             param.requires_grad_(".lora_A." in name or ".lora_B." in name)
         self.config = _Cfg(dtype)
 
-    # prepare_model_for_training registers a require-grad hook on the input embedding
     def get_input_embeddings(self):
         return self.embed_tokens
 
@@ -65,7 +49,7 @@ def _lora_dtypes(model):
 
 
 def _vllm_lora_dtype_for(model_dtype):
-    """vLLM resolves lora_dtype None or auto to model_config.dtype (vllm/config/lora.py); unsloth never passes lora_dtype, so this is always the model dtype."""
+    """vLLM resolves lora_dtype None or auto to the model dtype; unsloth never passes it."""
     return model_dtype
 
 
@@ -74,7 +58,6 @@ def _vllm_lora_dtype_for(model_dtype):
 def test_adapter_dtype_never_matches_the_vllm_hot_load_dtype(
     model_dtype, float32_mixed_precision,
 ):
-    """The invariant: if this fails, load_lora ships aliases of the live training weights and GRPO corrupts silently whenever lora_alpha != r."""
     model = _TinyLoRA(model_dtype)
     prepare_model_for_training(
         model,
@@ -95,7 +78,6 @@ def test_adapter_dtype_never_matches_the_vllm_hot_load_dtype(
 
 @pytest.mark.parametrize("model_dtype", [torch.bfloat16, torch.float16])
 def test_adapter_is_upcast_to_float32(model_dtype):
-    """Upcast alone: float32_mixed_precision=False, since True makes the adapter fp32 anyway."""
     model = _TinyLoRA(model_dtype)
     prepare_model_for_training(
         model, use_gradient_checkpointing = False, float32_mixed_precision = False,
@@ -108,14 +90,12 @@ def test_adapter_is_upcast_to_float32(model_dtype):
 
 
 def test_frozen_base_weights_are_not_upcast():
-    """The upcast must stay scoped to trainable params: upcasting the frozen base would blow up memory and is not what protects against aliasing."""
     model = _TinyLoRA(torch.bfloat16)
     prepare_model_for_training(model, use_gradient_checkpointing = False)
     assert model.q_proj.base_layer.weight.dtype == torch.bfloat16
 
 
 def test_aliasing_is_what_the_dtype_gap_prevents():
-    """Why the dtype gap matters: torch .to() returns the same object on a dtype match and a fresh one otherwise; asserted so the docs cannot quietly go stale."""
     training_weight = torch.randn(8, 4, dtype = torch.float32)
 
     same = training_weight.to(device = None, dtype = torch.float32)

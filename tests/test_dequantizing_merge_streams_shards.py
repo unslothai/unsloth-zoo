@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Dequantizing merges write each tensor to disk as soon as it is ready: same bytes as save_file, no decoded shard in RAM."""
 
@@ -189,3 +176,46 @@ def test_gpt_oss_experts_are_forecast(tmp_path, monkeypatch):
     header = json.loads(_bytes(tmp_path / "model.safetensors")[8:].split(b"}}")[0] + b"}}")
     assert header[name]["shape"] == [2, 128, 8]
     assert os.listdir(tmp_path) == ["model.safetensors"]
+
+
+def _decoder(folder):
+    return su._fp8_shard_decoder(
+        str(folder), "model.safetensors", defaultdict(lambda: None), torch.bfloat16, "LlamaForCausalLM",
+    )
+
+
+def test_a_merge_reads_and_writes_the_decoded_shard(tmp_path):
+    ref = _fp8_folder(tmp_path / "m")
+    names = sorted(ref)
+    with _decoder(tmp_path / "m") as shard:
+        assert sorted(shard.keys()) == names and shard.header_metadata["__metadata__"] == META
+        assert all(torch.equal(shard.get_tensor(name), ref[name]) for name in names)
+        file = su._MergedShardReader(shard, shard)
+        for _ in range(2):
+            merged = file.get_tensor(names[1]) + 1
+            assert su._write_tensor_direct_torch(
+                shard, shard.header_metadata, shard.length_of_header, names[1], merged, torch.bfloat16, required = True)
+    ref[names[1]] = ref[names[1]] + 1 + 1
+    save_file(ref, tmp_path / "ref", metadata = META)
+    assert _bytes(tmp_path / "m" / "model.safetensors") == _bytes(tmp_path / "ref")
+
+
+def test_a_failed_expert_merge_leaves_the_base_and_nothing_else(tmp_path, monkeypatch):
+    _fp8_folder(tmp_path / "m")
+    before = _bytes(tmp_path / "m" / "model.safetensors")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("no room on the card")
+
+    monkeypatch.setattr(su, "_get_bias_overrides", lambda *args, **kwargs: {})
+    monkeypatch.setattr(su, "_convert_lora_keys_to_safetensor_format", lambda *args, **kwargs: {})
+    decoder = _decoder(tmp_path / "m")
+    monkeypatch.setattr(su, "_MergedShardReader", fail)
+    with pytest.raises(RuntimeError, match = "no room on the card"):
+        su._merge_and_overwrite_lora(
+            str(tmp_path / "m"), "model.safetensors", defaultdict(lambda: None), torch.bfloat16, "LlamaForCausalLM",
+            decoder = decoder,
+        )
+    assert os.listdir(tmp_path / "m") == ["model.safetensors"]
+    assert _bytes(tmp_path / "m" / "model.safetensors") == before
+    assert not su._SHARDS_BEING_WRITTEN

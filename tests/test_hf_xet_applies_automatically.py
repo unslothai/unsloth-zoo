@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Import tunes hf_xet for spawned workers; it reads env once, so late sets are no-ops."""
 
 from __future__ import annotations
 
@@ -29,7 +14,7 @@ import pytest
 
 ZOO_ROOT = str(Path(__file__).resolve().parents[1])
 
-# Built, never inherited: this machine exports HF_XET_HIGH_PERFORMANCE=1, which would make these tests pass for free.
+# Built, not inherited: an exported HF_XET_HIGH_PERFORMANCE=1 would pass these tests for free.
 _BASE_ENV = {
     k: v for k, v in os.environ.items()
     if not k.startswith(("HF_XET_", "HF_HUB_", "UNSLOTH_"))
@@ -55,7 +40,6 @@ def _run(tmp_path: Path, body: str, extra_env: "dict[str, str] | None" = None) -
 
 @pytest.mark.timeout(1200)
 def test_importing_unsloth_zoo_tunes_this_process_and_its_workers(tmp_path):
-    """No flag or call is needed: the download a user starts next, and the one a spawned worker starts (where downloads happen), are both tuned."""
     result = _run(tmp_path, """
         import json, multiprocessing, os, sys
 
@@ -94,14 +78,12 @@ def test_importing_unsloth_zoo_tunes_this_process_and_its_workers(tmp_path):
 
 @pytest.mark.timeout(1200)
 def test_a_user_who_asked_for_high_performance_still_has_it_after_import(tmp_path):
-    """End-to-end form of the setdefault rule: a user's high-performance setting must survive import, as overriding it cut a 192-core host's download throughput."""
     result = _run(tmp_path, """
         import json, os
         import unsloth_zoo  # noqa: F401
         print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("HF_XET_")}))
     """, extra_env = {"HF_XET_HIGH_PERFORMANCE": "1"})
     assert result["HF_XET_HIGH_PERFORMANCE"] == "1"
-    # ...and the sizing that flag voids is stood down rather than left to fight it.
     from unsloth_zoo.hf_xet_tuning import _CAPS_VOIDED_BY_HIGH_PERFORMANCE
 
     for key in _CAPS_VOIDED_BY_HIGH_PERFORMANCE:
@@ -110,10 +92,8 @@ def test_a_user_who_asked_for_high_performance_still_has_it_after_import(tmp_pat
 
 @pytest.mark.timeout(1200)
 def test_a_fresh_vm_with_an_empty_xet_log_dir_does_not_import_into_high_performance(tmp_path):
-    """The 2026.6.7 regression in __init__ set HF_XET_HIGH_PERFORMANCE=1 when no 429 was logged (every fresh VM) and
-    OOM-killed a Colab standard download; only importing catches it; the empty xet log dir is created explicitly."""
     xet_cache = tmp_path / "xet"
-    (xet_cache / "logs").mkdir(parents = True)   # exists, and holds no 429 -- the fresh-VM case
+    (xet_cache / "logs").mkdir(parents = True)
     result = _run(tmp_path, """
         import json, os
         import unsloth_zoo  # noqa: F401  -- the import IS the thing under test
@@ -124,7 +104,6 @@ def test_a_fresh_vm_with_an_empty_xet_log_dir_does_not_import_into_high_performa
         }))
     """, {"HF_XET_CACHE": str(xet_cache), "HF_HOME": str(tmp_path / "hf")})
 
-    # _is_true strips and lowercases; a raw check lets 'True' or ' on ' bring back the bug.
     from unsloth_zoo.hf_xet_tuning import _is_true
 
     assert not _is_true(result["hp"]), (
@@ -132,5 +111,4 @@ def test_a_fresh_vm_with_an_empty_xet_log_dir_does_not_import_into_high_performa
         "applies its 64GB preset AFTER reading the environment and discards every cap below"
     )
     assert not _is_true(result["hp_alias"])
-    # The caps only mean anything while the preset is off, so assert they arrived at all.
     assert result["limit"] and int(result["limit"]) <= 64_000_000_000

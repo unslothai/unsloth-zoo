@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Grouped QLoRA for NF4 experts: bnb-exact Triton dequant per projection, LoRA via grouped GEMMs, unrouted experts get
-zero LoRA grads; fp16: moe_grouped_fp16 with fp32 down (fp16 overflows), fp32 accumulate; unsupported setups keep the
-loop; UNSLOTH_MOE_STACKED_LORA=0 keeps PEFT per-expert LoRA."""
+"""Grouped QLoRA for NF4 experts: bnb-exact Triton dequant per projection, LoRA via grouped GEMMs."""
 
 __all__ = [
     "nf4_dequant_expert_stack",
@@ -34,11 +19,10 @@ from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 from . import moe_ready_epoch as _ready_epoch
-# Model-agnostic expert-LoRA helpers, shared with the ModuleList grouped MoE path.
 from .moe_grouped_modulelist import (
     _STACK_NAME, _lora_operands, _lora_stacks, _projs_lora, _stack_projs_lora, _stackable_lora,
 )
-# Read as module attributes in the hot forward (no per-call import machinery; monkeypatches reach them).
+# Read as module attributes so monkeypatches reach them.
 from . import moe_utils as _moe_utils
 _GPT_OSS = None   # gpt_oss imports this module lazily: resolved on first use
 
@@ -52,7 +36,7 @@ def _gpt_oss():
 
 
 def _base_layer_params(proj):
-    """Frozen base's _parameters (PEFT base_layer, else proj); direct access avoids nn.Module.__getattr__ overhead on per-expert calls."""
+    """Direct _parameters access avoids nn.Module.__getattr__ overhead on per-expert calls."""
     return proj._modules.get("base_layer", proj)._parameters
 
 try:
@@ -65,7 +49,6 @@ except Exception:  # pragma: no cover - no Triton / libdevice, no stacked dequan
 _DISABLED_REASON = None
 CALLS = {"forward": 0, "forward_lora": 0, "stacked_dequant": 0, "bnb_fallback_dequant": 0,
          "forward_fp16": 0, "forward_fp16_lora": 0, "declined": 0}
-# Last reason the grouped forward handed a layer back to the per-expert loop.
 LAST_DECLINE = {"reason": None}
 
 
@@ -130,8 +113,7 @@ def stacked_dequant_available(device) -> bool:
 
 @torch.compiler.disable
 def nf4_dequant_expert_stack(tb, dtype, out = None):
-    """All experts of one projection as [E, N, K] in dtype, bit-identical to stacking
-    bitsandbytes.functional.dequantize_4bit (quant state dtype must equal dtype); None if unsupported."""
+    """All experts as [E, N, K], bit-identical to bitsandbytes dequantize_4bit; None if unsupported."""
     w_ptrs = tb["w"]
     device = w_ptrs.device
     if not stacked_dequant_available(device):
@@ -141,7 +123,7 @@ def nf4_dequant_expert_stack(tb, dtype, out = None):
     blocksize = int(tb["blocksize"])
     if (N * K) % 2 != 0 or blocksize % 2 != 0 or tb["lut"].numel() != 16:
         return None
-    # Traces can't see the raw Triton launch and would record an unwritten torch.empty: use bitsandbytes.
+    # Traces can't see the raw Triton launch and would record an unwritten torch.empty.
     if _moe_utils._raw_triton_launch_traced():
         return None
     if out is None:
@@ -169,8 +151,7 @@ def nf4_dequant_expert_stack(tb, dtype, out = None):
 
 
 class _StackProvider:
-    """weight_provider for moe_utils._base_grouped_mm: () -> [E, K, N] view, .transposed() -> [E, N, K]; refresh
-    re-reads the pointer table each call, since backward recompute can follow an FSDP2 re-gather at another address."""
+    """refresh re-reads the pointer table each call: FSDP2 may re-gather at another address before backward recompute."""
 
     __slots__ = ("tb", "dtype", "fallback", "refresh")
 
@@ -203,7 +184,7 @@ def expert_lora_state(experts):
 
 
 def _proj_signature(proj, out):
-    # Read through __dict__ / _modules / _parameters: __getattr__ / __torch_function__ dominate otherwise.
+    # Read through __dict__ / _modules / _parameters: __getattr__ and __torch_function__ are slow here.
     d = proj.__dict__
     mods = d["_modules"]
     base = mods.get("base_layer", proj)
@@ -221,7 +202,7 @@ def _proj_signature(proj, out):
                 tuple(proj._forward_pre_hooks))
         for m in mods["lora_dropout"]._modules.values():
             out += (m, m.training, m.__dict__.get("p"))
-        # Readiness reads the adapter weights' dtype and rank from a stack or per-expert weight; `.data =` and `.to()` keep the Parameter's identity.
+        # `.data =` and `.to()` keep the Parameter's identity, so key its shape, dtype and device too.
         for lm in (*mods["lora_A"]._modules.values(), *mods["lora_B"]._modules.values()):
             mp = lm._parameters
             lw = mp.get("weight", mp.get(_STACK_NAME))
@@ -260,7 +241,6 @@ def _quant_key(weight):
 
 
 def _base_params(experts):
-    """The `__dict__` of every expert's base projection (moe_ready_epoch.Lean reads them)."""
     return [
         p._modules.get("base_layer", p).__dict__
         for projs in (experts._modules["gate_up_projs"], experts._modules["down_projs"])
@@ -285,7 +265,7 @@ def _spot_signature(experts):
 
 @torch.compiler.disable
 def cached_ready(experts):
-    """Last full _grouped_bnb4bit_ready (verdict, lora) while moe_ready_epoch vouches for the experts (no expert-state change, end experts unchanged); else None."""
+    """Last full readiness (verdict, lora) while moe_ready_epoch vouches for the experts, else None."""
     if not _ready_epoch.enabled():
         experts.__dict__.pop(_ready_epoch.VALID, None)
         return None
@@ -351,11 +331,9 @@ except Exception:
 
 
 def _bnb_fallback_stack(projs, dtype):
-    """Concat-and-dequant through bitsandbytes (the pre-existing grouped path)."""
     import bitsandbytes as bnb
     from bitsandbytes.functional import QuantState
-    # Keyed on every expert's quant tensors (storage and version). Under a trace or with fake tensors there is no
-    # storage to key on, and a cached fake absmax would leak into eager: no cache.
+    # No cache under a trace or with fake tensors: a cached fake absmax would leak into eager.
     key = _fallback_key(projs)
     cached = getattr(projs, "_unsloth_grouped_cat_qs", None) if key is not None else None
     cache = cached[1] if cached is not None and cached[0] == key else None
@@ -399,8 +377,7 @@ def _table_spot(experts):
 
 
 def _tables(experts, dtype):
-    """Pointer tables for both projections, or None for the bnb fallback; while readiness vouches at the current
-    moe_ready_epoch stamp, the O(E) storage key and snapshot check are skipped for a spot key over end experts."""
+    """Pointer tables for both projections, or None for the bnb fallback."""
     gen = _ready_epoch.current_gen(experts) if _ready_epoch.enabled() else None
     spot = None
     if gen is not None:
@@ -441,9 +418,8 @@ def _tables(experts, dtype):
 
 
 def _fsdp2_table_refresh(experts, dtype):
-    """(gate_up, down) refresh callables for FSDP2 all-gathered experts, else (None, None); backward recompute must
-    re-read the pointer table, not the forward one, since FSDP2 may re-gather at another address."""
-    # Checks any expert of either projection, since FSDP2 can wrap only a subset and one stale table gives wrong input gradients.
+    """Backward recompute must re-read the pointer table, since FSDP2 may re-gather at another address."""
+    # Check every expert: FSDP2 can wrap only a subset, and one stale table gives wrong input gradients.
     if not any(
         getattr(getattr(proj, "base_layer", proj).weight, _ready_epoch.FSDP2_GATHERED, False)
         for projs in (experts.gate_up_projs, experts.down_projs)
@@ -458,7 +434,7 @@ def _fsdp2_table_refresh(experts, dtype):
 
 
 def _proj_dtypes(projs):
-    """{(compute_dtype, _pre_set_compute_dtype, quant_state.dtype)} over the experts of one projection."""
+    """{(compute_dtype, _pre_set_compute_dtype, quant_state.dtype)} over one projection's experts."""
     out = set()
     for proj in projs:
         base = proj._modules.get("base_layer", proj)
@@ -470,13 +446,11 @@ def _proj_dtypes(projs):
 
 
 def _is16(kind, dtype):
-    # Linear4bit computing in `dtype` with no conflicting override.
     return kind[0] is dtype and kind[1] in (None, dtype) and kind[2] is dtype
 
 
 def compute_mode(experts, input_dtype):
-    """('bf16', None) or ('fp16', down_fp32) when a grouped path matches the loop's dtypes, else (None, reason); read
-    per call per projection, so one dtype edit sends the layer to the loop."""
+    """('bf16', None) or ('fp16', down_fp32) when a grouped path matches the loop's dtypes, else (None, reason)."""
     gu, dn = _proj_dtypes(experts.gate_up_projs), _proj_dtypes(experts.down_projs)
     if len(gu) != 1 or len(dn) != 1:
         return None, "experts of one projection compute in different dtypes"
@@ -510,8 +484,7 @@ def _decline(reason):
 @torch.compiler.disable
 def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weights,
                           batch_size, num_tokens, num_experts, top_k, lora = None):
-    """Grouped training forward of GptOssExpertsBnb4bit, with or without per-expert LoRA; returns fp32 [batch, seq,
-    hidden] or None when no grouped path matches the dtypes (caller keeps the loop)."""
+    """Returns fp32 [batch, seq, hidden], or None when no grouped path applies (caller keeps the loop)."""
     mode, why = compute_mode(experts, hidden_states.dtype)
     if mode == "fp16":
         return _grouped_qlora_forward_fp16(
@@ -556,17 +529,13 @@ def grouped_qlora_forward(experts, hidden_states, router_indices, routing_weight
     xg = hidden_states[sorted_tokens]
     gu_lora = lora["gate_up"] if lora is not None else None
     dn_lora = lora["down"] if lora is not None else None
-    # LoRA folded into the base GEMM (moe_lora_fold): base + s (x @ A) @ B accumulates in fp32 and rounds once. The
-    # separated sum rounds the base to bf16 first, which drops most of a LoRA delta below half a bf16 ulp (early in
-    # training) and costs two more launches; the fold returns None where it does not apply (separated path then).
+    # The fold rounds once; a separate sum rounds the base to bf16 first and loses small LoRA deltas.
     gate_up = _folded(xg, offsets, gu_projs, gu_lora, gu_w, recompute, dtype)
     if gate_up is not None:
         gu_lora = None
     else:
         gate_up = mu._base_grouped_mm(xg, offsets, gu_w, recompute)
-    # Fused epilogues (gpt_oss_fused_glue): the same roundings in one pass each, else the eager chain below.
-    # The kernel adds the bias unrounded: equal to eager's bias.to(acc_dtype) only for a bf16 bias or fp32 accumulate
-    # (checked before _fused_glue, whose first call runs the self-check).
+    # The kernel adds the bias unrounded: equal to eager only for a bf16 bias or fp32 accumulate.
     glue = None
     if gu_bias.dtype is torch.bfloat16 or acc_dtype is torch.float32:
         glue = _fused_glue(gate_up, acc_dtype, experts)
@@ -606,9 +575,7 @@ FOLD_STATS = {"folded": 0, "declined": 0}
 
 
 def _folded(x, offsets, projs, lora, weight_provider, recompute, dtype):
-    """x @ W + scaling * (x @ A) @ B for one projection via moe_lora_fold, or None (no LoRA, a non-float, zero or
-    extreme scaling, UNSLOTH_MOE_LORA_FOLD=0, a trace, or a GEMM the Triton grouped policy keeps on the per-expert
-    loop)."""
+    """x @ W + scaling * (x @ A) @ B for one projection in one fold, or None when the fold does not apply."""
     if lora is None:
         return None
     from . import moe_lora_fold as lf
@@ -623,14 +590,13 @@ def _folded(x, offsets, projs, lora, weight_provider, recompute, dtype):
 
 
 def _lora_unscaled(x, offsets, projs, lora, dtype):
-    """_lora_delta before its `* scaling`, which the fused epilogues apply (and round) themselves."""
+    """(x @ A) @ B without scaling, which the caller or the fused epilogues apply and round."""
     gmm = _moe_utils._grouped_mm_with_backward_fix
     A, B = _lora_operands(projs, lora[0], dtype, x)
     return gmm(gmm(x, A, offsets), B, offsets)
 
 
 def _fused_glue(t, acc_dtype, experts):
-    """gpt_oss_fused_glue when its kernels apply here (bf16 GEMM output, CUDA, self-check passed), else None."""
     if t.dtype is not torch.bfloat16 or os.environ.get("UNSLOTH_GPTOSS_FUSED_GLUE", "1") == "0":
         return None
     if acc_dtype not in (torch.bfloat16, torch.float32) or getattr(experts, "limit", None) is None:
@@ -643,10 +609,7 @@ def _fused_glue(t, acc_dtype, experts):
 
 
 def _combine(y, routing_weights, sorted_tokens, expert_ids, sorted_idx, num_tokens, top_k):
-    """fp32 sum over each token's top_k of y * routing weight, in a fixed order (an index_add_ over repeated tokens
-    is atomic, so not reproducible); moe_triton_kernels.weighted_unpermute does it in one pass (same bits for y and
-    dY, the routing-weight grad differs only by fp32 summation order), else the eager product + inverse permutation.
-    UNSLOTH_GPTOSS_FUSED_COMBINE=0 (or UNSLOTH_GPTOSS_FUSED_GLUE=0) keeps the eager one."""
+    """fp32 sum over each token's top_k in a fixed order: an atomic index_add_ would not be reproducible."""
     w = routing_weights[sorted_tokens, expert_ids].to(torch.float32)
     if (
         os.environ.get("UNSLOTH_GPTOSS_FUSED_GLUE", "1") != "0"
@@ -664,8 +627,7 @@ def _combine(y, routing_weights, sorted_tokens, expert_ids, sorted_idx, num_toke
 
 
 class _Fp16StackProvider:
-    """Frozen NF4 experts of one projection as fp16 [hi - lo, N, K] stacks from the pointer table (an fp32 quant state
-    rounds once to fp16) or bitsandbytes; windows() splits them to fit free memory."""
+    """Frozen NF4 experts of one projection as dense [hi - lo, N, K] stacks, windowed to fit free memory."""
 
     __slots__ = ("tb", "projs", "N", "K", "num_experts", "dtype", "chunk", "pin", "refresh")
 
@@ -677,8 +639,7 @@ class _Fp16StackProvider:
         self.dtype = dtype
         device = qs.absmax.device
         from unsloth_zoo.temporary_patches.moe_grouped_fp16 import use_cublas
-        # Per-expert cuBLAS GEMMs gain nothing from a whole stack, so keep its transient small (a T4 running 20B sits at
-        # ~95% of its memory with a 1 GiB gate_up stack).
+        # Per-expert cuBLAS GEMMs gain nothing from a whole stack, so keep its transient small.
         cap = int(os.environ.get("UNSLOTH_GPTOSS_FP16_CUBLAS_STACK_MB", "256")) << 20 if use_cublas(device) else None
         self.chunk = _expert_window(self.num_experts, self.N * self.K * dtype.itemsize, device, cap)
         # Pin (skip the backward rebuild) only when asked to and the whole stack fits.
@@ -689,7 +650,7 @@ class _Fp16StackProvider:
         return [(lo, min(lo + c, E)) for lo in range(0, E, c)]
 
     def __call__(self, lo, hi):
-        # FSDP2 all-gathered experts (refresh set): the table of the current all-gather, as _StackProvider.
+        # refresh is set for FSDP2 all-gathered experts: use the table of the current all-gather.
         tb = self.tb if self.refresh is None else self.refresh()
         # fp16 from an fp16 or fp32 quant state (one rounding); fp32 only from an fp32 one (exact).
         ok = (torch.float16, torch.float32) if self.dtype is torch.float16 else (torch.float32,)
@@ -710,8 +671,7 @@ class _Fp16StackProvider:
 
 
 def _expert_window(E, bytes_per_expert, device, cap_bytes = None):
-    """Experts per dequant window: all, unless the stack exceeds half the free memory (T4: a 20B gate_up stack is 1 GiB)
-    or cap_bytes; UNSLOTH_GPTOSS_FP16_EXPERT_WINDOW pins it."""
+    """Experts per dequant window: all, unless the stack exceeds half the free memory or cap_bytes."""
     pinned = os.environ.get("UNSLOTH_GPTOSS_FP16_EXPERT_WINDOW")
     if pinned:
         return max(1, min(E, int(pinned)))
@@ -730,16 +690,14 @@ def _expert_window(E, bytes_per_expert, device, cap_bytes = None):
 def _stack_lora(projs, name, which, dtype):
     # [E, out, in] in `dtype`; autograd routes each slice's grad to its expert's parameter.
     stacks = _lora_stacks(projs, name)
-    if stacks is not None:   # stacked LoRA: the stack itself, no per-call torch.stack
+    if stacks is not None:
         return stacks[which == "lora_B"].to(dtype)
     mods = [getattr(p, which)[name].weight for p in projs]
     return torch.stack(mods).to(dtype)
 
 
 def _lora_add_fp16(result, x, counts, projs, lora):
-    """result + scaling * (x.half() @ A.half().T) @ B.T as in compiler.COMPILED_LORA_FORWARD_forced_float32; the second
-    GEMM, scaling and add stay fp32 and round once, so an unscaled product past the fp16 range cannot become inf
-    before scaling."""
+    """The second GEMM, scaling and add stay fp32, so an unscaled product past the fp16 range cannot become inf."""
     from unsloth_zoo.temporary_patches.moe_grouped_fp16 import grouped_linear
     name, scaling, _ = lora
     res_dtype = result.dtype
@@ -751,7 +709,7 @@ def _lora_add_fp16(result, x, counts, projs, lora):
 
 
 def down_operand_dtype(device):
-    """Operand dtype of the fp32 down GEMM from UNSLOTH_GPTOSS_FP16_DOWN_OPERAND (fp16 | fp32 | auto); auto picks per backend via moe_grouped_fp16.DOWN_OPERAND_AUTO."""
+    """Operand dtype of the fp32 down GEMM; auto picks per backend via moe_grouped_fp16.DOWN_OPERAND_AUTO."""
     from unsloth_zoo.temporary_patches.moe_grouped_fp16 import DOWN_OPERAND_AUTO, use_cublas
     mode = os.environ.get("UNSLOTH_GPTOSS_FP16_DOWN_OPERAND", "auto")
     if mode not in ("fp16", "fp32"):
@@ -761,8 +719,7 @@ def down_operand_dtype(device):
 
 def _grouped_qlora_forward_fp16(experts, hidden_states, router_indices, routing_weights,
                                 batch_size, num_tokens, num_experts, top_k, lora, down_fp32):
-    """Matches the per-expert loop's fp16 dtypes: gate_up fp16 (cast back to input dtype), swiglu fp32, down fp16
-    operands with fp32 output and fp32 bias when the loader kept down in fp32, else fp16 output."""
+    """Matches the per-expert loop's dtypes: fp16 gate_up, fp32 swiglu, down output fp32 if kept in fp32, else fp16."""
     from unsloth_zoo.temporary_patches.moe_grouped_fp16 import (
         Groups, fp16_grouped_available, grouped_frozen_linear, unavailable_reason,
     )
@@ -779,8 +736,7 @@ def _grouped_qlora_forward_fp16(experts, hidden_states, router_indices, routing_
     dn_out_dtype = torch.float32 if down_fp32 else f16
     x_mode = os.environ.get("UNSLOTH_GPTOSS_FP16_X_MODE", "cast")
     dy_mode = os.environ.get("UNSLOTH_GPTOSS_FP16_DY_MODE", "scale")
-    # fp32 down (loader rule): fp32 operands reproduce the loop's fp32 GEMM (IEEE, no TF32, no narrowing of x or dY);
-    # fp16 operands with fp32 output are the speed option.
+    # With down kept in fp32, fp32 operands reproduce the loop's fp32 GEMM; fp16 operands are the speed option.
     dn_operand = down_operand_dtype(device) if down_fp32 else f16
     CALLS["forward_fp16"] += 1
     if lora is not None:
@@ -791,8 +747,7 @@ def _grouped_qlora_forward_fp16(experts, hidden_states, router_indices, routing_
         sorted_idx = flat_experts.argsort(stable = True)
         sorted_tokens = token_ids[sorted_idx]
         expert_ids = flat_experts[sorted_idx]
-        # Triton backend keeps counts on device; cuBLAS backend (below sm80) does one host read per layer, shared by its
-        # forward and backward GEMMs (the loop also reads once).
+        # The Triton backend keeps counts on device; the cuBLAS backend does one host read per layer.
         counts = Groups(count_tokens_per_expert(flat_experts, num_experts, torch.int32))
 
     recompute = _moe_recompute_default()
@@ -805,7 +760,7 @@ def _grouped_qlora_forward_fp16(experts, hidden_states, router_indices, routing_
     dn_w = _Fp16StackProvider(state["down"] if state is not None else None, dn_projs, recompute, dn_operand, dn_refresh)
 
     xs = hidden_states[sorted_tokens]
-    # Linear4bit: x.to(compute dtype), bias in the epilogue, output back in the input's dtype.
+    # As Linear4bit: x cast to the compute dtype, output cast back to the input's dtype.
     gate_up = grouped_frozen_linear(xs.to(f16), counts, gu_w, bias = gu_bias, out_dtype = f16).to(acc_dtype)
     if lora is not None and lora["gate_up"] is not None:
         gate_up = _lora_add_fp16(gate_up, xs, counts, gu_projs, lora["gate_up"])
@@ -822,9 +777,7 @@ def _grouped_qlora_forward_fp16(experts, hidden_states, router_indices, routing_
 
 
 def _grouped_training_applies(experts):
-    """True when experts train on a grouped path (_grouped_bnb4bit_ready with bf16 via torch._grouped_mm or fp16 via
-    moe_grouped_fp16); a stack would give unrouted experts zero grads that weight decay or momentum still move, so
-    only these stack."""
+    """True on a grouped path; else stacking gives unrouted experts zero grads that weight decay or momentum move."""
     ready = getattr(experts, "_grouped_bnb4bit_ready", None)
     if ready is None or not ready():
         return False
@@ -844,9 +797,7 @@ def _grouped_training_applies(experts):
 
 
 def stack_expert_lora(model, verbose = True):
-    """Stacks expert LoRA into one Parameter per projection on grouped paths, returning the count; loader entry point
-    (auto_enable_grouped_moe) that must run before optimizer or DDP holds params; idempotent;
-    UNSLOTH_MOE_STACKED_LORA=0 disables."""
+    """Stacks grouped-path expert LoRA into one Parameter per projection; run before optimizer or DDP holds params."""
     if os.environ.get("UNSLOTH_MOE_STACKED_LORA", "1") == "0":
         return 0
     n = 0

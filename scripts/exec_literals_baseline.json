@@ -135,6 +135,13 @@
     {
       "file": "unsloth_zoo/compiler.py",
       "sink": "exec",
+      "digest": "371115ad0aeb5403",
+      "count": 1,
+      "reason": "Runs the source of the installed transformers Trainer._inner_training_loop, read with inspect and edited by fixed rules, in a copy of this module's names."
+    },
+    {
+      "file": "unsloth_zoo/compiler.py",
+      "sink": "exec",
       "digest": "477178a6b990eb09",
       "count": 1,
       "reason": "The compiler's own generated module source and dotted module paths. `model_location` is built from `model_type`, which is validated against `[a-z0-9_]+` before it reaches here."
@@ -170,13 +177,6 @@
     {
       "file": "unsloth_zoo/compiler.py",
       "sink": "exec",
-      "digest": "bf2e8c51f0f6c2ed",
-      "count": 1,
-      "reason": "The compiler's own generated module source and dotted module paths. `model_location` is built from `model_type`, which is validated against `[a-z0-9_]+` before it reaches here."
-    },
-    {
-      "file": "unsloth_zoo/compiler.py",
-      "sink": "exec",
       "digest": "cd6fe2ffccdb5bc7",
       "count": 1,
       "reason": "Executes the compiled form of the digest-verified bytes into a fresh module namespace. The value is the source this function was handed and compared, never a re-read of the file, which is what closes the verify-then-reopen window."
@@ -192,13 +192,6 @@
       "file": "unsloth_zoo/compiler.py",
       "sink": "exec",
       "digest": "d9650e96220991c3",
-      "count": 1,
-      "reason": "The compiler's own generated module source and dotted module paths. `model_location` is built from `model_type`, which is validated against `[a-z0-9_]+` before it reaches here."
-    },
-    {
-      "file": "unsloth_zoo/compiler.py",
-      "sink": "exec",
-      "digest": "ffa18102ffbe15dd",
       "count": 1,
       "reason": "The compiler's own generated module source and dotted module paths. `model_location` is built from `model_type`, which is validated against `[a-z0-9_]+` before it reaches here."
     },

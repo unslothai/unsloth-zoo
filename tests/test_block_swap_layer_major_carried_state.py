@@ -2,13 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Layer-major gradient accumulation on decoder layers that carry more than the hidden states (CPU, float64): a
-tensor returned beside the hidden states and passed to the next layer (DeepSeek-V4.1's hyper-connection mix) and
-tensors written into a per-call state object that later layers read (its compressed KV). Losses and every trainable
-gradient equal standard accumulation bitwise, the window runs (no fallback), and what stays outside the protocol
-(state written under a reentrant checkpoint, state holding a tensor from outside the window, a loss on a carried
-tensor) still aborts."""
-
 import functools
 import importlib.util
 import os
@@ -28,7 +21,6 @@ torch.set_num_threads(min(4, torch.get_num_threads()))
 
 
 class _State:
-    """A per-call state object like DeepSeek-V4.1's group state: not a mapping, read through items / update."""
     __slots__ = ("_d",)
 
     def __init__(self, items = None):
@@ -88,7 +80,7 @@ class _Toy(torch.nn.Module):
         loss = torch.nn.functional.cross_entropy(self.head(h * carry.mean(-1, keepdim = True)).flatten(0, 1),
                                                  ids.flatten())
         if self.carry_loss:
-            loss = loss + carries[1].square().mean()   # carried into layer 2 as well
+            loss = loss + carries[1].square().mean()
         return loss
 
 
@@ -125,7 +117,6 @@ def _run(model, layers, step, batches):
 def _assert_engaged_and_equal(base, base_grads, losses, why, model, layers, n):
     assert why is None, why
     stats = lm.layer_major_stats()
-    # The window ran: every layer once per micro-batch, each recomputed, nothing rolled back.
     assert (stats["windows"], stats["aborts"]) == (1, 0), stats
     assert stats["layer_calls"] == stats["recomputes"] == len(layers) * n, stats
     assert all(torch.equal(a, b) for a, b in zip(base, losses))
@@ -141,13 +132,11 @@ def test_carried_tensor_and_state_bitwise_equal_to_standard():
     step = lambda ids: _step(model, ids, len(batches))
     out = _run(model, model.layers, step, batches)
     _assert_engaged_and_equal(*out, model, model.layers, len(batches))
-    # Both carried paths reach the trained weights: the source layers' state projection and the mix of every layer.
     assert all(model.layers[i].kv.weight.grad.abs().sum() > 0 for i in (0, 2))
     assert all(layer.mix.weight.grad.abs().sum() > 0 for layer in model.layers[:-1])
 
 
 def test_router_recorder_on_a_stateful_layer():
-    """A per-call state object beside a router-logits recorder (an MoE layer under output_router_logits)."""
     model = _toy()
     batches = _batches()
 
@@ -184,8 +173,7 @@ def test_state_written_under_a_reentrant_checkpoint_aborts():
         layer.__class__ = Layer
         layer.gradient_checkpointing = True
         layer._gradient_checkpointing_func = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant = True)
-    # (No standard baseline: the reentrant recompute rewrites the state in the backward, which standard training
-    # itself cannot backpropagate.)
+    # No standard baseline: standard training cannot backpropagate state rewritten by a reentrant recompute.
     lm.layer_major_stats(reset = True)
     fns = [functools.partial(_step, model, ids, 3) for ids in _batches()]
     _, why = lm.run_layer_major(model.layers, fns, model = model)
@@ -218,8 +206,6 @@ def _dsv41():
 
 @pytest.mark.parametrize("gc", ["non_reentrant", "reentrant", "none"])
 def test_deepseek_v41_layer_major_matches_standard(gc):
-    """DeepSeek-V4.1 passes pre_mix (the previous FFN's hyper-connection mix) from layer to layer and shares the
-    compressed KV of its source layers through the group state: both carry gradients."""
     peft = pytest.importorskip("peft")
     impl = _dsv41()
     if impl is None:

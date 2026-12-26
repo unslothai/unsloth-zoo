@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""LoRA training on a frozen 4-bit / packed GGUF base unpacks every weight twice per step (forward and input gradient).
-While Trainer.train runs and RAM is free, each layer keeps the weight it unpacked instead, from its third forward on: the
-steps before show how much RAM is free at their peak. Rollout packs (dense_decode.py) and these weights together take at
-most _KEPT_RAM_SHARE of the free RAM, and these weights leave _RESERVE free at the peak."""
+"""Keeps unpacked frozen 4-bit / GGUF weights between training steps while RAM is free."""
 
 import functools
 import os
@@ -28,18 +12,20 @@ import weakref
 import torch
 import torch.nn.functional as F
 
-from .dense_decode import _COMPUTE_DTYPES, _TRAINING_BYTES, _autocast_dtype, _decode, _is_current, _kept_room, _key, _kind, _packed
+from .dense_decode import (
+    _COMPUTE_DTYPES, _TRAINING, _TRAINING_BYTES, _autocast_dtype, _decode, _is_current, _kept_room, _key, _kind, _packed,
+    release_answer_weights, release_kept_packs,
+)
 
 __all__ = ["kept_training_weights", "ENGAGED"]
 
 ENGAGED = [0]
 
-_RESERVE = 3 << 30  # an 8 GB laptop keeps few weights or none
-_WATCHED_FORWARDS = 2  # of one layer: a second forward of the same step (checkpoint recompute, rejected answers) counts
+_WATCHED_FORWARDS = 2  # per layer; a second forward of the same step (checkpoint recompute) counts
 
 
 def _wanted(kind):
-    """bitsandbytes unpacks nf4 so fast on Linux that keeping it gains 0 to 6% of a step: not worth 2 to 4 bytes per weight."""
+    """bitsandbytes unpacks nf4 so fast on Linux that keeping the weight is not worth the RAM."""
     setting = os.environ.get("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "").strip().lower()
     if setting in ("0", "false", "no", "off"):
         return False
@@ -47,31 +33,37 @@ def _wanted(kind):
 
 
 class _Room:
-    """Bytes the layers may still keep; None while a thread watches the free RAM of the first steps."""
+    """Bytes the layers may still keep; None while the free RAM of the first steps is watched."""
 
-    def __init__(self):
+    def __init__(self, every = 0.05):
         self.left, self.low, self.seen, self.thread, self.stop = None, float("inf"), {}, None, threading.Event()
+        self.every = every  # seconds between two readings
         self.step = float("nan")  # counted if there is a trainer; nan equals no step
 
     def _watch(self):
         from .runtime import available_ram
         while True:
             self.low = min(self.low, available_ram() or 0)
-            if self.stop.wait(0.05):
+            if self.stop.wait(self.every):
                 return
+
+    def watch(self):
+        self.thread = threading.Thread(target = self._watch, daemon = True)
+        self.thread.start()
 
     def decided(self, module):
         if self.left is not None:
             return True
         self.seen[module] = self.seen.get(module, 0) + 1
         if self.thread is None:
-            self.thread = threading.Thread(target = self._watch, daemon = True)
-            self.thread.start()
+            from .runtime import _trim_reused_heap
+            _trim_reused_heap()  # the rollout's freed copies would count as used in the readings
+            self.watch()
         if self.seen[module] <= _WATCHED_FORWARDS:
             return False
         self.close()
-        from .runtime import _local_world_size
-        self.left = max(0, min(_kept_room(), (self.low - _RESERVE) / _local_world_size()))
+        from .runtime import _local_world_size, training_ram_reserve
+        self.left = max(0, min(_kept_room(), (self.low - training_ram_reserve()) / _local_world_size()))
         return True
 
     def close(self):
@@ -133,7 +125,6 @@ def _kept_forward(module, kind, own, room):
 
 
 class kept_training_weights:
-    """Wraps the forwards of the frozen 4-bit / packed GGUF layers of ``model``; leaving frees the weights."""
 
     def __init__(self, model, trainer = None):
         self.model, self.trainer, self._patched, self._room = model, trainer, [], _Room()
@@ -145,27 +136,53 @@ class kept_training_weights:
             return
         self._room.step = 0
 
+        from .runtime import allow_heap_trim, kept_beside_steps, ram_is_short
+
         @functools.wraps(original)
         def training_step(*args, **kwargs):
             self._room.step += 1
-            return original(*args, **kwargs)
+            allow_heap_trim()
+            if ram_is_short():
+                self._give_back()
+                release_kept_packs(self.model)
+            kept_beside_steps.start_step()
+            try:
+                return original(*args, **kwargs)
+            finally:
+                kept_beside_steps.end_step()
         self.trainer.training_step = training_step
 
+    def _give_back(self):
+        """Between two steps only: a checkpoint recompute must find the weights its forward used."""
+        self._room.close()
+        self._room.left = 0
+        for module in self._patched:
+            kept = getattr(module.__dict__.get("forward"), "_unsloth_kept_weight", None)
+            if kept is not None and kept[2] is not None:
+                _drop(kept)
+
     def __enter__(self):
+        release_answer_weights()
+        _TRAINING[0] += 1
         if isinstance(self.model, torch.nn.Module):
             for module in self.model.modules():
                 kind = _kind(module)
                 if kind is not None and "forward" not in module.__dict__ and _wanted(kind):
                     module.forward = _kept_forward(module, kind, module.forward, self._room)
                     self._patched.append(module)
-        if not self._patched:
+        else:
             self.trainer = None
+        from .runtime import kept_beside_steps
+        kept_beside_steps.reset(training = True)
         if self.trainer is not None:
             self._count_steps()
         return self
 
     def __exit__(self, *exc):
+        _TRAINING[0] -= 1
         self._room.close()
+        from .runtime import kept_beside_steps
+        kept_beside_steps.reset()
         if self.trainer is not None:
             if self._own is None:
                 vars(self.trainer).pop("training_step", None)

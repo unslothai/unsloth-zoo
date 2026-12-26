@@ -1,6 +1,4 @@
-"""Regression tests for forward_native_moe_loop LoRA: gate_up_proj/down_proj transpose-on-mismatch checks and
-once-per-forward dtype pre-cast (PR 618); PEFT-agnostic hand-built LoRA vs naive reference on canonical Qwen3-MoE and
-transposed Qwen3-VL-MoE storage."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import pytest
 import torch
@@ -11,7 +9,6 @@ from unsloth_zoo.temporary_patches.moe_utils import forward_native_moe_loop
 
 
 def _build_experts(num_experts, hidden, intermediate, transposed_storage):
-    """Minimal `experts` module exposing what `forward_native_moe_loop` reads."""
     experts = nn.Module()
     experts.num_experts = num_experts
     if transposed_storage:
@@ -23,7 +20,7 @@ def _build_experts(num_experts, hidden, intermediate, transposed_storage):
             torch.randn(num_experts, intermediate, hidden, dtype=torch.float32)
         )
     else:
-        # Qwen3-MoE / Qwen3.5 / Qwen3-Next standard F.linear layout: (E, out, in)
+        # Standard F.linear layout: (E, out, in).
         experts.gate_up_proj = nn.Parameter(
             torch.randn(num_experts, 2 * intermediate, hidden, dtype=torch.float32)
         )
@@ -35,17 +32,14 @@ def _build_experts(num_experts, hidden, intermediate, transposed_storage):
 
 
 def _build_lora_for(experts, rank, scaling):
-    """Build (first_weight, second_weight, scaling) tuples in the layout _make_qwen_moe_lora_extractor returns: first=(E, in, R), second=(E, R, out)."""
+    """Returns (first, second, scaling) tuples with first=(E, in, R) and second=(E, R, out)."""
     E = experts.num_experts
     if experts.gate_up_proj.shape[1] == 2 * (experts.down_proj.shape[1] if experts.down_proj.shape[1] != experts.gate_up_proj.shape[2] else experts.down_proj.shape[2]):
         pass
-    # Derive in/out from the actual base shape to stay layout-agnostic
     if experts.gate_up_proj.shape[1] > experts.gate_up_proj.shape[2]:
-        # standard (E, 2*I, H)
         gate_up_in = experts.gate_up_proj.shape[2]
         gate_up_out = experts.gate_up_proj.shape[1]
     else:
-        # transposed (E, H, 2*I)
         gate_up_in = experts.gate_up_proj.shape[1]
         gate_up_out = experts.gate_up_proj.shape[2]
     gate_up = (
@@ -55,11 +49,9 @@ def _build_lora_for(experts, rank, scaling):
     )
 
     if experts.down_proj.shape[1] > experts.down_proj.shape[2]:
-        # standard (E, H, I)
         down_in = experts.down_proj.shape[2]
         down_out = experts.down_proj.shape[1]
     else:
-        # transposed (E, I, H)
         down_in = experts.down_proj.shape[1]
         down_out = experts.down_proj.shape[2]
     down = (
@@ -71,7 +63,6 @@ def _build_lora_for(experts, rank, scaling):
 
 
 def _naive_forward(experts, hidden_states, top_k_index, top_k_weights, gate_up_lora, down_lora):
-    """Reference implementation mirroring forward_native_moe_loop without its under-test transpose and pre-cast logic; used as ground truth."""
     E = experts.num_experts
     out = torch.zeros_like(hidden_states)
     expert_mask = F.one_hot(top_k_index, num_classes=E).permute(2, 1, 0)
@@ -137,7 +128,6 @@ def test_forward_native_moe_loop_with_lora_matches_naive(transposed_storage):
 @pytest.mark.parametrize("transposed_storage", [False, True],
                          ids=["canonical_storage", "transposed_storage"])
 def test_forward_native_moe_loop_no_lora_matches_naive(transposed_storage):
-    """Same without LoRA; confirms the down_proj transpose-on-mismatch check (gemini HIGH review) does not break the LoRA-disabled path."""
     torch.manual_seed(1)
     num_experts = 3
     hidden = 16
@@ -158,15 +148,14 @@ def test_forward_native_moe_loop_no_lora_matches_naive(transposed_storage):
 
 
 def test_forward_native_moe_loop_square_dim_uses_grouped_mm_flag():
-    """At square dims (intermediate == hidden) the shape check cannot tell weight orientation, so the _unsloth_grouped_mm_format flag must win."""
+    """At square dims the shape cannot tell orientation, so _unsloth_grouped_mm_format must win."""
     torch.manual_seed(13)
     num_experts = 3
-    dim = 16  # hidden == intermediate, so 2*intermediate == 2*hidden
+    dim = 16
     rank = 2
     num_tokens = 5
     top_k = 2
 
-    # intermediate = dim makes down_proj (E, dim, dim) square; gate_up stays easy.
     intermediate = dim
     hidden = dim
 
@@ -187,7 +176,7 @@ def test_forward_native_moe_loop_square_dim_uses_grouped_mm_flag():
 
     out = forward_native_moe_loop(experts, hidden_states, top_k_index, top_k_weights)
 
-    # Reference manually transposes both weights regardless of shape.
+    # The reference transposes both weights regardless of shape.
     ref = torch.zeros_like(hidden_states)
     expert_mask = F.one_hot(top_k_index, num_classes=num_experts).permute(2, 1, 0)
     expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
@@ -208,7 +197,6 @@ def test_forward_native_moe_loop_square_dim_uses_grouped_mm_flag():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16],
                          ids=["fp32", "bf16", "fp16"])
 def test_forward_native_moe_loop_lora_dtype_precast_no_loop_alloc(dtype):
-    """LoRA factors are cast to hidden_states.dtype once before the per-expert loop; output must stay correct across dtypes."""
     torch.manual_seed(2)
     num_experts = 3
     hidden = 16

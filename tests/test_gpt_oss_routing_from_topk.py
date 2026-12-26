@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""topk_to_routing_tensors must order picks exactly as triton_kernels.routing.routing_torch (CPU, no triton)."""
 
 import pytest
 import torch
@@ -38,7 +23,7 @@ def _routing_torch_reference(logits, top_k):
 
 
 def _hf_router(logits, top_k, dense):
-    # GptOssTopKRouter: transformers 4.x scatters to dense scores, 5.x returns them top-k aligned
+    # GptOssTopKRouter returns dense scores on transformers 4.x, top-k aligned ones on 5.x.
     top_val, idx = torch.topk(logits, top_k, dim=-1)
     top_val = torch.softmax(top_val, dim=1, dtype=top_val.dtype)
     if dense:
@@ -85,7 +70,6 @@ def test_experts_routing_call_forms(monkeypatch, positional):
     assert flat.shape == (6, 16) and (rd, gi, si) == ("rd", "gi", "si") and tuple(leading) == (2, 3)
     assert seen["shapes"] == ((6, 4), (6, 4))
 
-    # mlp_forward's triton routing objects pass straight through
     out = gpt_oss._mxfp4_experts_routing(None, hidden, "rd", "gi", "si", None, None)
     assert out == (hidden, "rd", "gi", "si", None)
 

@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A redirect hop's body must never be read: requests' `response.next` precompute would otherwise pull every
-hop body into memory, outside UNSLOTH_MAX_MEDIA_DOWNLOAD_MB."""
-
 from __future__ import annotations
 
 import http.server
@@ -56,7 +53,7 @@ def test_redirect_hop_body_is_not_consumed(server, monkeypatch):
     monkeypatch.setenv(vision_utils.UNSLOTH_ALLOW_PRIVATE_URL_FETCH_VAR, "1")
     monkeypatch.setenv(vision_utils.UNSLOTH_MAX_MEDIA_DOWNLOAD_MB_VAR, "1")
     assert vision_utils.fetch_remote_media_bytes(f"http://{host}/hop").getvalue() == b"ok"
-    # Only what fits the socket buffers may leave the server; the old path drained all of it.
+    # Only what fits the socket buffers may leave the server.
     assert sent["hop_mb"] < HOP_MB // 2, sent
 
 

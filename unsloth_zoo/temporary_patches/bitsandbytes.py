@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 import threading
@@ -42,14 +29,12 @@ from textwrap import dedent
 import re
 
 
-# Transformers releases that drop bnb quant_state sidecars of composite checkpoints; .dev0 bounds keep prereleases in
-# their own line; compare with packaging.version.Version, since unsloth_zoo.utils.Version reads 5.6.0.dev0 as 5.6.0.1.
+# unsloth_zoo.utils.Version misreads .dev0, so compare these with packaging.version.Version.
 _QUANT_STATE_BROKEN_TRANSFORMERS = ("5.4.0.dev0", "5.6.0.dev0")
 
 
 def _transformers_drops_prequantized_quant_state():
-    """Holds for transformers 5.4.0 (PR 44300) until 5.6.0 (PR 45567), which drops bnb quant_state
-    sidecars; necessary, not sufficient: text submodel mapping must strip composite prefix."""
+    """transformers 5.4.0 (PR 44300) until 5.6.0 (PR 45567) drops bnb quant_state sidecars."""
     installed = _installed_transformers_version()
     if installed == "unknown": return False
     try:
@@ -62,7 +47,7 @@ def _transformers_drops_prequantized_quant_state():
 
 
 def _installed_transformers_version():
-    """Transformers version or 'unknown'; imported __version__ for source/frozen; won't import."""
+    """Falls back to sys.modules and never imports transformers."""
     try:
         from importlib.metadata import version as _version
         return _version("transformers")
@@ -76,9 +61,7 @@ def _installed_transformers_version():
 
 
 def _composite_renaming_repair_installed():
-    """Repair live? A mark from conversion_mapping_rescope.py or unsloth fix_transformers_composite_prefix_renaming
-    counts anywhere in the chain; also follow WRAPPER_INNER_ATTR, since a rescope-surviving wrapper cannot publish
-    __wrapped__; if live, absent sidecars mean re-quantizing is the answer."""
+    """A rescope-surviving wrapper cannot publish __wrapped__, so WRAPPER_INNER_ATTR is followed too."""
     try:
         from transformers import conversion_mapping
     except Exception:
@@ -96,10 +79,9 @@ def _composite_renaming_repair_installed():
 
 
 def _packed_weight_without_quant_state_error(module):
-    """Message for a Linear4bit whose packed weight arrived with no quant_state."""
     transformers_version = _installed_transformers_version()
     shape = tuple(module.weight.shape)
-    # No cause here: this inspects the module, not the checkpoint, and a genuinely stateless checkpoint reaches this same line; the branches below qualify it.
+    # No cause is named here: a genuinely stateless checkpoint also reaches this line.
     head = (
         f"Unsloth: a bitsandbytes Linear4bit holds what looks like its PACKED 4-bit "
         f"weight (shape {shape}, dtype {module.weight.dtype}, out_features "
@@ -107,7 +89,7 @@ def _packed_weight_without_quant_state_error(module):
         f"cannot be dequantized. Its quantization metadata is missing."
     )
     if _transformers_drops_prequantized_quant_state() and _composite_renaming_repair_installed():
-        # Inside the window, but the repair is live so the renaming never fired; the transformers version is not what went wrong here.
+        # The repair is live, so the transformers version is not the cause.
         return (
             f"{head}\nInstalled transformers=={transformers_version}, which is inside the "
             f"window that discards quant_state sidecars -- but Unsloth's runtime repair for "
@@ -139,8 +121,7 @@ def _packed_weight_without_quant_state_error(module):
     )
 
 
-# Inference 4-bit matmuls call lib.cgemm_4bit_* with bitsandbytes' _gemm_4bit_kernel_impl arguments; first call
-# per layout is checked bitwise vs bitsandbytes.matmul_4bit. UNSLOTH_BNB_4BIT_DIRECT=0 disables.
+# Direct lib.cgemm_4bit_* calls: the first per layout is checked bitwise against bitsandbytes.matmul_4bit.
 BNB_4BIT_DIRECT_CALLS = {"direct": 0}
 _BNB_DIRECT = {"on": os.environ.get("UNSLOTH_BNB_4BIT_DIRECT", "1") != "0" and torch.version.hip is None,
                "ops": None, "checked": {}, "fn": {}}
@@ -234,7 +215,7 @@ _is_wrapped = getattr(getattr(torch._C, "_functorch", None), "is_functorch_wrapp
 
 
 def _plain_eager(x):
-    # Raw pointers need real storage: no tracing, tensor subclass, vmap / functorch wrapper, dispatch mode or neg view.
+    # Raw pointers need real storage: no tracing, subclass, functorch wrapper, dispatch mode or neg view.
     if torch.compiler.is_compiling() or torch.jit.is_tracing() or type(x) is not torch.Tensor or x.is_neg():
         return False
     if _is_wrapped is not None and _is_wrapped(x):
@@ -243,7 +224,7 @@ def _plain_eager(x):
 
 
 def _bnb_4bit_direct(self, x, quant_state):
-    """bitsandbytes.matmul_4bit(x, weight, bias, quant_state) for inference, or None (the caller runs it)."""
+    """Inference-only bitsandbytes.matmul_4bit; None means the caller must run it."""
     if not _BNB_DIRECT["on"] or not _plain_eager(x):
         return None
     weight = self.weight
@@ -327,7 +308,6 @@ def _bnb_4bit_direct(self, x, quant_state):
 
 
 def patch_bitsandbytes_linear4bit_forward():
-    # Fixes torch.compile complaining about multiple things
     try:
         import bitsandbytes
         bitsandbytes.nn.modules.Linear4bit
@@ -336,13 +316,7 @@ def patch_bitsandbytes_linear4bit_forward():
     except Exception as e:
         return raise_error("bitsandbytes.Linear4bit", e)
 
-    # Fix Params4bit.__torch_function__ infinite recursion under torch.compile.
-    # bnb >= 0.46's Params4bit.__torch_function__ delegates to super() (except
-    # chunk/split), which re-dispatches back to it since Params4bit is still in
-    # the types tuple. Eager mode blocks this via _disabled_torch_function_impl,
-    # but torch.compile's AOT autograd runtime does not (seen on T4 with torch
-    # 2.8.0 + bnb 0.49.2). Removing it falls back to Parameter/Tensor C-level
-    # dispatch that cannot recurse; bnb only added chunk/split handling anyway.
+    # Params4bit.__torch_function__ recurses infinitely under torch.compile (torch 2.8.0, bnb 0.49.2).
     if hasattr(Params4bit, "__torch_function__") and \
        "__torch_function__" in Params4bit.__dict__:
         delattr(Params4bit, "__torch_function__")
@@ -353,25 +327,11 @@ def patch_bitsandbytes_linear4bit_forward():
         if self.weight.shape[-1] == 1:
             fix_4bit_weight_quant_state_from_module(self)
 
-        # Some layers may not be quantized (no quant_state) - fall back to regular matmul
         quant_state = getattr(self.weight, "quant_state", None)
         if quant_state is None:
             bias = None if self.bias is None else self.bias
             weight = self.weight
-            # A packed 4-bit buffer is
-            # (out_features * in_features // (2 * quant_storage.itemsize), 1) -- [N, 1] for
-            # every quant_storage (bitsandbytes _ops.py quantize_4bit). F.linear on one only
-            # ever produces "mat1 and mat2 shapes cannot be multiplied", which reads like a
-            # corrupt checkpoint (unsloth #9867, #10010, #10017, #10276). The recovery above
-            # cannot help: it copies module.quant_state, which is itself None here.
-            #
-            # The only legitimately unquantized [N, 1] weight is a one-input layer, where N is
-            # out_features, so ask that rather than comparing row counts: a bare
-            # shape[0] != out_features also excused packed blobs at
-            # in_features == 2 * quant_storage.itemsize (2 uint8, 4 fp16/bf16, 8 fp32).
-            # The float clause covers in_features == out_features == 1, which packs to (1, 1).
-            # Dtype NARROWS the exemption and must not gate the raise: an uint8-gated raise
-            # would disarm the guard for float-quant_storage checkpoints.
+            # A packed 4-bit weight is [N, 1]; only a float one-input layer is legitimately [N, 1] unquantized.
             in_features  = getattr(self, "in_features",  None)
             out_features = getattr(self, "out_features", None)
             if (
@@ -390,11 +350,7 @@ def patch_bitsandbytes_linear4bit_forward():
                 bias = bias.to(x.dtype)
             return torch.nn.functional.linear(x, weight, bias)
 
-        # weights are cast automatically as Int8Params, but the bias has to be cast manually
-
-        # ** Errors out in torch.compile so remove it
-        # if self.bias is not None and self.bias.dtype != x.dtype:
-        #     self.bias.data = self.bias.data.to(x.dtype)
+        # Casting self.bias.data in place here errors out in torch.compile.
 
         if not self.compute_type_is_set:
             self.set_compute_type(x)
@@ -409,8 +365,7 @@ def patch_bitsandbytes_linear4bit_forward():
             x = x.to(self.compute_dtype)
 
         bias = None if self.bias is None else self.bias.to(self.compute_dtype)
-        # ** Errors out in torch.compile
-        # weight = self.weight.t() if self.weight.dim() == 2 else self.weight
+        # A conditional transpose on weight.dim() errors out in torch.compile.
 
         weight = self.weight.data.t()
 
@@ -429,7 +384,7 @@ _entered_checkpoint_hooks = threading.local()
 
 
 def _track_checkpoint_hooks():
-    """torch < 2.8 has no hook getter: record which checkpoint saved-tensor hooks each thread has entered."""
+    """torch < 2.8 has no getter for the saved-tensor hooks, so track them per thread."""
     try:
         import torch.utils.checkpoint as checkpoint_module
     except Exception:
@@ -480,7 +435,7 @@ _MATMUL4BIT_SAVED_B = object()
 
 
 def patch_bitsandbytes_matmul4bit_checkpoint_weight():
-    """Inside checkpoint, save the weight with save_for_backward: ctx attrs are never recomputed, so block swap/FSDP leaves dX stale."""
+    """ctx attributes are never recomputed in checkpoint, so block swap or FSDP would leave dX stale."""
     try:
         from bitsandbytes.autograd import _functions as bnb_functions
         MatMul4Bit = bnb_functions.MatMul4Bit

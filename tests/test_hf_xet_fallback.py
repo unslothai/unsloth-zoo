@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests for hf_xet_fallback: CPU-only, no network, no real subprocess; skips torch and GPU init."""
 
 from __future__ import annotations
 
@@ -42,7 +27,6 @@ from unsloth_zoo_downloads import hf_xet_fallback as xf
 _REAL_DEFAULT_PREPARE = xf._default_prepare_for_http
 
 
-# Watchdog: fires only on a constant-size .incomplete, sparse-aware byte total.
 REPO = "ztest/xet-watchdog"
 
 
@@ -53,7 +37,7 @@ def hf_cache(tmp_path, monkeypatch):
 
 
 def _supervised_child(monkeypatch, *partials: str) -> int:
-    """Child that owns exactly the given partials, with a certainly-alive pid (os.getpid()); a made-up pid can belong to a live process and skew the watchdog on CI."""
+    """os.getpid() is surely alive; a made-up pid may be a live process and skew the watchdog."""
     monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda _pid: set(partials))
     return os.getpid()
 
@@ -76,14 +60,13 @@ def _wait(predicate, timeout: float = 2.0, step: float = 0.02) -> bool:
 def _watch_while_growing(
     grown: Path, **watchdog_kwargs
 ) -> "tuple[list[str], float, float, list[int]]":
-    """Grows a file every 0.05 s past its stall timeout; the longest write gap tells a starved
-    grower or real stall from one still writing (issue 1349)."""
+    """The longest write gap tells a starved grower from a real stall (issue 1349)."""
     grow_stop = threading.Event()
     writes: list[float] = []
 
     sizes: list[int] = []
 
-    # Append+flush like downloads, not O_TRUNC: st_blocks tracked allocation and CI 1367 falsely fired.
+    # Append like downloads, not O_TRUNC, which made the watchdog falsely fire on CI (1367).
     def _grow():
         with open(grown, "ab") as out:
             while not grow_stop.wait(0.05):
@@ -96,7 +79,6 @@ def _watch_while_growing(
     grower = threading.Thread(target = _grow, daemon = True)
     grower.start()
 
-    # 1.5 s against a 0.05 s grower leaves a thirty-fold margin.
     stall_timeout = 1.5
     calls: list[str] = []
     started = time.monotonic()
@@ -111,13 +93,12 @@ def _watch_while_growing(
         time.sleep(stall_timeout + 0.5)
     finally:
         stop.set()
-        # Join the watchdog before the stop timestamp: a callback can land after the signal.
+        # Join before the stop timestamp: a callback can land after the signal.
         watchdog[0].join(timeout = 10)
         stopped = time.monotonic()
         grow_stop.set()
         grower.join(timeout = 5)
     assert not watchdog[0].is_alive(), "the watchdog thread did not stop"
-    # Gap runs up to the watchdog stop, so a grower starved after its last write still shows as a gap.
     marks = [started] + [w for w in writes if w < stopped] + [stopped]
     gap = max(b - a for a, b in zip(marks, marks[1:]))
     return calls, gap, stall_timeout, sizes
@@ -125,7 +106,7 @@ def _watch_while_growing(
 
 def test_constant_incomplete_fires_stall(hf_cache):
     blobs = _blobs_dir(hf_cache)
-    (blobs / "deadbeef.incomplete").write_bytes(b"\0" * 1024)  # never grows
+    (blobs / "deadbeef.incomplete").write_bytes(b"\0" * 1024)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -157,7 +138,7 @@ def test_growing_incomplete_never_stalls(hf_cache):
 
 def test_no_incomplete_never_stalls(hf_cache):
     blobs = _blobs_dir(hf_cache)
-    (blobs / "finalized_blob").write_bytes(b"\0" * 4096)  # no .incomplete
+    (blobs / "finalized_blob").write_bytes(b"\0" * 4096)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -171,15 +152,14 @@ def test_no_incomplete_never_stalls(hf_cache):
 
 
 def test_transient_unmeasurable_tick_is_progress(hf_cache, monkeypatch):
-    """An unmeasurable tick (state -> None) counts as progress, but a later frozen state still stalls."""
     seq = {"n": 0}
-    frozen = (2048, True)  # constant size + active .incomplete
-    # A real active partial, not only a mocked total: the watchdog phases clocks on active partial bytes.
+    frozen = (2048, True)
+    # The watchdog phases clocks on active partial bytes, so a real partial is needed.
     (_blobs_dir(hf_cache) / "frozen.incomplete").write_bytes(b"\0" * 2048)
 
     def fake_state(*args, **kwargs):
         seq["n"] += 1
-        return None if seq["n"] <= 8 else frozen  # first ~8 ticks unmeasurable, then frozen
+        return None if seq["n"] <= 8 else frozen
 
     monkeypatch.setattr(xf, "get_hf_download_state", fake_state)
 
@@ -188,7 +168,7 @@ def test_transient_unmeasurable_tick_is_progress(hf_cache, monkeypatch):
         repo_ids = [REPO], on_stall = calls.append, interval = 0.05, stall_timeout = 0.3,
     )
     try:
-        time.sleep(0.3)  # within the unmeasurable window
+        time.sleep(0.3)
         assert calls == [], "watchdog fired during a transient-unmeasurable window"
         assert _wait(lambda: len(calls) >= 1, timeout = 3.0), "stall never fired after state recovered"
     finally:
@@ -205,16 +185,15 @@ def test_stall_fires_at_most_once(hf_cache):
     )
     try:
         assert _wait(lambda: len(calls) >= 1, timeout = 3.0)
-        time.sleep(0.6)  # keep ticking; must not fire again
+        time.sleep(0.6)
         assert len(calls) == 1, f"on_stall fired {len(calls)} times, expected exactly 1"
     finally:
         stop.set()
 
 
 def test_file_watchdog_scopes_to_child_partial(hf_cache):
-    """A single-file download follows only its own child's partials, so a growing baseline sibling does not mask its stalled child."""
     blobs = _blobs_dir(hf_cache)
-    sibling = blobs / "sibling.incomplete"   # in flight -> in baseline
+    sibling = blobs / "sibling.incomplete"
     sibling.write_bytes(b"\0" * 1024)
     baseline = {"sibling.incomplete"}
 
@@ -224,7 +203,7 @@ def test_file_watchdog_scopes_to_child_partial(hf_cache):
         size = 1024
         while not grow_stop.wait(0.05):
             size += 4096
-            sibling.write_bytes(b"\0" * size)   # healthy sibling progresses
+            sibling.write_bytes(b"\0" * size)
 
     grower = threading.Thread(target = _grow, daemon = True)
     grower.start()
@@ -246,13 +225,12 @@ def test_file_watchdog_scopes_to_child_partial(hf_cache):
 
 
 def test_repo_wide_watchdog_is_masked_by_sibling(hf_cache):
-    """Contrast for file-scoping: the default repo-wide measure sums every blob, so a growing sibling resets the timer."""
+    """The repo-wide measure sums every blob, so a growing sibling resets the timer."""
     blobs = _blobs_dir(hf_cache)
     sibling = blobs / "sibling.incomplete"
     sibling.write_bytes(b"\0" * 1024)
-    (blobs / "child.incomplete").write_bytes(b"\0" * 2048)   # constant
+    (blobs / "child.incomplete").write_bytes(b"\0" * 2048)
 
-    # default: repo-wide (watch_new_partials_only = False)
     calls, gap, stall_timeout, sizes = _watch_while_growing(sibling)
     assert gap < stall_timeout, (
         f"the sibling went {gap:.2f}s without growing, so this run never tested the claim"
@@ -264,9 +242,8 @@ def test_repo_wide_watchdog_is_masked_by_sibling(hf_cache):
 
 
 def test_file_watchdog_ignores_baseline_only_partials(hf_cache):
-    """When the only partial is a baseline sibling's, the file watchdog owns nothing and must not fire."""
     blobs = _blobs_dir(hf_cache)
-    (blobs / "sibling.incomplete").write_bytes(b"\0" * 4096)   # constant baseline sibling
+    (blobs / "sibling.incomplete").write_bytes(b"\0" * 4096)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -281,7 +258,6 @@ def test_file_watchdog_ignores_baseline_only_partials(hf_cache):
 
 
 def _spawn_holding_open(path: Path) -> "subprocess.Popen":
-    """Child process that opens *path* and holds it open without writing (a hung download); prints 'ok' when open."""
     code = (
         "import sys, time\n"
         "f = open(sys.argv[1], 'r+b')\n"
@@ -291,18 +267,17 @@ def _spawn_holding_open(path: Path) -> "subprocess.Popen":
     proc = subprocess.Popen(
         [sys.executable, "-c", code, str(path)], stdout = subprocess.PIPE
     )
-    assert proc.stdout.read(2) == b"ok"   # wait until the child holds the file open
+    assert proc.stdout.read(2) == b"ok"
     return proc
 
 
 def test_file_watchdog_detects_resumed_baseline_partial(hf_cache):
-    """A resumed download reuses a baseline .incomplete; pid-scoping (not name exclusion) still detects the hang."""
     blobs = _blobs_dir(hf_cache)
     partial = blobs / "resumed.incomplete"
-    partial.write_bytes(b"\0" * 4096)        # leftover from a prior interrupted download
-    baseline = {"resumed.incomplete"}        # present before the resuming child starts
+    partial.write_bytes(b"\0" * 4096)
+    baseline = {"resumed.incomplete"}
 
-    child = _spawn_holding_open(partial)      # hung resume: holds it open, never grows it
+    child = _spawn_holding_open(partial)
     try:
         calls: list[str] = []
         stop = xf.start_watchdog(
@@ -322,16 +297,15 @@ def test_file_watchdog_detects_resumed_baseline_partial(hf_cache):
 
 
 def test_file_watchdog_resumed_partial_fires_without_pid_ownership(hf_cache, monkeypatch):
-    """When ownership is unknowable (no psutil/proc -> None), the repo-wide fallback still stalls a frozen resumed baseline partial."""
     blobs = _blobs_dir(hf_cache)
-    (blobs / "resumed.incomplete").write_bytes(b"\0" * 4096)   # leftover resume, constant (hung)
-    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda pid: None)  # no psutil / no /proc
+    (blobs / "resumed.incomplete").write_bytes(b"\0" * 4096)
+    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda pid: None)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
         repo_ids = [REPO], on_stall = calls.append, interval = 0.05, stall_timeout = 0.3,
         watch_new_partials_only = True, baseline_incomplete_blobs = {"resumed.incomplete"},
-        child_pid = 4242,   # non-None, but open-file inspection -> None -> repo-wide fallback
+        child_pid = 4242,   # Non-None, but inspection gives None: repo-wide fallback.
     )
     try:
         assert _wait(lambda: len(calls) >= 1, timeout = 3.0), (
@@ -342,10 +316,9 @@ def test_file_watchdog_resumed_partial_fires_without_pid_ownership(hf_cache, mon
 
 
 def test_file_watchdog_pid_scope_ignores_unowned_sibling(hf_cache):
-    """With pid scoping, a growing sibling the child does not hold open is ignored; the child's own constant partial still stalls."""
     blobs = _blobs_dir(hf_cache)
     owned_partial = blobs / "owned.incomplete"
-    owned_partial.write_bytes(b"\0" * 2048)   # child holds this open, constant (hung)
+    owned_partial.write_bytes(b"\0" * 2048)
     sibling = blobs / "sibling.incomplete"
     sibling.write_bytes(b"\0" * 1024)
 
@@ -355,7 +328,7 @@ def test_file_watchdog_pid_scope_ignores_unowned_sibling(hf_cache):
         size = 1024
         while not grow_stop.wait(0.05):
             size += 4096
-            sibling.write_bytes(b"\0" * size)   # unrelated sibling progressing
+            sibling.write_bytes(b"\0" * size)
 
     grower = threading.Thread(target = _grow, daemon = True)
     grower.start()
@@ -381,10 +354,10 @@ def test_file_watchdog_pid_scope_ignores_unowned_sibling(hf_cache):
 
 
 def test_file_watchdog_empty_open_set_ignores_sibling(hf_cache, monkeypatch):
-    """An EMPTY child open-set means the child owns no partial yet (connect/metadata phase), so a stalled sibling must not fire."""
+    """An empty open set means the child owns no partial yet, so a stalled sibling must not fire."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "sibling.incomplete").write_bytes(b"\0" * 4096)
-    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda pid: set())  # child owns none
+    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda pid: set())
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -418,7 +391,7 @@ def test_get_state_sparse_aware(hf_cache):
     blobs = _blobs_dir(hf_cache)
     sparse = blobs / "sparse.incomplete"
     with open(sparse, "wb") as f:
-        f.truncate(64 * 1024 * 1024)  # large apparent size, few allocated blocks
+        f.truncate(64 * 1024 * 1024)
     st = sparse.stat()
     if getattr(st, "st_blocks", 0) == 0:
         pytest.skip("filesystem does not report st_blocks; sparse accounting unavailable")
@@ -428,10 +401,9 @@ def test_get_state_sparse_aware(hf_cache):
 
 
 def test_blob_bytes_present_zero_blocks_is_zero(tmp_path):
-    """A fully-sparse .incomplete (st_size > 0, 0 allocated blocks) counts as 0 bytes present, not full size."""
     p = tmp_path / "sparse.incomplete"
     with open(p, "wb") as f:
-        f.truncate(8 * 1024 * 1024)  # apparent 8 MiB, nothing actually written
+        f.truncate(8 * 1024 * 1024)
     st = p.stat()
     if getattr(st, "st_blocks", None) is None:
         pytest.skip("st_blocks not reported on this platform")
@@ -441,7 +413,6 @@ def test_blob_bytes_present_zero_blocks_is_zero(tmp_path):
 
 
 def test_custom_cache_dir_is_watched_and_cleaned(tmp_path, monkeypatch):
-    """A stall under a caller-supplied cache_dir (not HF_HUB_CACHE) is seen by the probe, watchdog, and HTTP-prep purge."""
     default_cache = tmp_path / "default"
     custom_cache = tmp_path / "custom"
     default_cache.mkdir()
@@ -467,7 +438,7 @@ def test_custom_cache_dir_is_watched_and_cleaned(tmp_path, monkeypatch):
     finally:
         stop.set()
 
-    # Real HTTP-prep purge (the autouse fixture stubs it); partial aged past grace so it reads stalled.
+    # The autouse fixture stubs the purge; age the partial past grace so it reads stalled.
     old = time.time() - 600
     os.utime(partial, (old, old))
     _REAL_DEFAULT_PREPARE("model", REPO, cache_dir = str(custom_cache))
@@ -475,13 +446,13 @@ def test_custom_cache_dir_is_watched_and_cleaned(tmp_path, monkeypatch):
 
 
 def test_prepare_for_http_clears_broken_snapshot_symlink(tmp_path):
-    """A broken snapshot symlink reads as incomplete, so HTTP prep must clear it too or the retry re-trips the watchdog."""
+    """A broken snapshot symlink reads as incomplete, so HTTP prep must clear it."""
     repo = "ztest/broken-symlink"
     repo_dir = tmp_path / f"models--{repo.replace('/', '--')}"
     snap = repo_dir / "snapshots" / "abc123"
     snap.mkdir(parents = True)
     link = snap / "model.safetensors"
-    link.symlink_to(repo_dir / "blobs" / "missing-blob")  # dangling
+    link.symlink_to(repo_dir / "blobs" / "missing-blob")
     assert link.is_symlink() and not link.exists()
 
     assert xf.get_hf_download_state([repo], cache_dir = str(tmp_path)) == (0, True)
@@ -493,7 +464,6 @@ def test_prepare_for_http_clears_broken_snapshot_symlink(tmp_path):
 
 
 def test_prepare_for_http_spares_concurrent_sibling_active_symlink(tmp_path):
-    """HTTP prep spares a sibling's dangling link while its .incomplete partner is being written, but clears our own stale link."""
     repo = "ztest/concurrent"
     repo_dir = tmp_path / f"models--{repo.replace('/', '--')}"
     blobs = repo_dir / "blobs"
@@ -501,13 +471,11 @@ def test_prepare_for_http_spares_concurrent_sibling_active_symlink(tmp_path):
     blobs.mkdir(parents = True)
     snap.mkdir(parents = True)
 
-    # Sibling mid-download: dangling link to a blob with an active .incomplete partner.
     active_partner = blobs / "activehash.incomplete"
     active_partner.write_bytes(b"active")
     sibling_link = snap / "active.safetensors"
     sibling_link.symlink_to(blobs / "activehash")
 
-    # Our own stale interrupted link: target blob has no .incomplete partner.
     stale_link = snap / "stale.safetensors"
     stale_link.symlink_to(blobs / "stalehash")
 
@@ -518,7 +486,6 @@ def test_prepare_for_http_spares_concurrent_sibling_active_symlink(tmp_path):
 
 
 def test_snapshot_dir_has_broken_symlinks_unit(tmp_path):
-    """The new per-snapshot primitive flags a dangling link and is clean otherwise."""
     snap = tmp_path / "snapshots" / "sha"
     snap.mkdir(parents = True)
     good = snap / "config.json"
@@ -529,27 +496,25 @@ def test_snapshot_dir_has_broken_symlinks_unit(tmp_path):
 
 
 def test_broken_older_snapshot_detected_when_newer_is_clean(tmp_path):
-    """The detector inspects every snapshot: an older broken revision reads incomplete even when a newer one is clean."""
     repo = "ztest/two-snaps"
     repo_dir = tmp_path / f"models--{repo.replace('/', '--')}"
     old = repo_dir / "snapshots" / "oldsha"
     new = repo_dir / "snapshots" / "newsha"
     old.mkdir(parents = True)
     new.mkdir(parents = True)
-    (old / "model.safetensors").symlink_to(repo_dir / "blobs" / "missing")  # broken older
-    (new / "config.json").write_text("{}")                                 # clean newer
+    (old / "model.safetensors").symlink_to(repo_dir / "blobs" / "missing")
+    (new / "config.json").write_text("{}")
     # Make the clean snapshot newest by mtime so a latest-only check would pass.
     os.utime(new, (time.time() + 10, time.time() + 10))
     assert xf.get_hf_download_state([repo], cache_dir = str(tmp_path)) == (0, True)
 
 
 def test_snapshot_fast_path_rejects_broken_requested_revision(tmp_path, monkeypatch):
-    """The fast path validates the EXACT returned dir, so a broken requested revision defers to the killable child."""
     snap = tmp_path / "snapshots" / "oldsha"
     snap.mkdir(parents = True)
-    (snap / "model.safetensors").symlink_to(tmp_path / "blobs" / "missing")  # dangling
+    (snap / "model.safetensors").symlink_to(tmp_path / "blobs" / "missing")
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: str(snap))
-    # Repo-wide scan sees nothing (empty cache root); only the per-revision check can catch it.
+    # The cache root is empty, so only the per-revision check can catch it.
     monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(tmp_path / "empty-cache"))
     fake = _install(monkeypatch, [("ok", "/cache/snap-fresh")])
     out = xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
@@ -558,7 +523,6 @@ def test_snapshot_fast_path_rejects_broken_requested_revision(tmp_path, monkeypa
 
 
 def test_prepare_for_http_clears_broken_symlink_in_older_snapshot(tmp_path):
-    """HTTP prep clears dangling links across all snapshots, not just the newest."""
     repo = "ztest/old-broken"
     repo_dir = tmp_path / f"models--{repo.replace('/', '--')}"
     old = repo_dir / "snapshots" / "oldsha"
@@ -566,9 +530,9 @@ def test_prepare_for_http_clears_broken_symlink_in_older_snapshot(tmp_path):
     old.mkdir(parents = True)
     new.mkdir(parents = True)
     link = old / "model.safetensors"
-    link.symlink_to(repo_dir / "blobs" / "missing")  # dangling, older snapshot
+    link.symlink_to(repo_dir / "blobs" / "missing")
     (new / "config.json").write_text("{}")
-    os.utime(new, (time.time() + 10, time.time() + 10))  # newer snapshot is clean
+    os.utime(new, (time.time() + 10, time.time() + 10))
 
     assert xf.get_hf_download_state([repo], cache_dir = str(tmp_path)) == (0, True)
     _REAL_DEFAULT_PREPARE("model", repo, cache_dir = str(tmp_path))
@@ -577,7 +541,6 @@ def test_prepare_for_http_clears_broken_symlink_in_older_snapshot(tmp_path):
 
 
 def test_prepare_for_http_preserves_case_colliding_repo(tmp_path):
-    """On a case-sensitive FS, HTTP prep for Org/Repo purges only its exact-case dir, never a case-colliding org/repo."""
     upper = tmp_path / "models--Org--Repo" / "blobs"
     lower = tmp_path / "models--org--repo" / "blobs"
     upper.mkdir(parents = True)
@@ -600,7 +563,6 @@ def test_prepare_for_http_preserves_case_colliding_repo(tmp_path):
 
 
 def test_repo_type_none_resolves_model_cache(hf_cache):
-    """repo_type=None (HF default model) resolves the models--<id> dir, not a bogus Nones--<id> dir."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "x.incomplete").write_bytes(b"abc")
 
@@ -611,7 +573,6 @@ def test_repo_type_none_resolves_model_cache(hf_cache):
 
 
 def test_state_ignores_case_colliding_repo_partial(tmp_path, monkeypatch):
-    """The read/watchdog path attributes a partial only to an exact-case repo dir."""
     monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(tmp_path))
     exact = tmp_path / "models--Org--Repo" / "blobs"
     other = tmp_path / "models--org--repo" / "blobs"
@@ -619,24 +580,22 @@ def test_state_ignores_case_colliding_repo_partial(tmp_path, monkeypatch):
     other.mkdir(parents = True)
     if exact.parent.resolve() == other.parent.resolve():
         pytest.skip("case-insensitive filesystem; cannot collide cache dirs")
-    (other / "stale.incomplete").write_bytes(b"x")  # only the lowercase repo
+    (other / "stale.incomplete").write_bytes(b"x")
 
     assert xf.get_hf_download_state(["Org/Repo"]) == (0, False)
 
 
 def test_single_folded_match_rejected_on_case_sensitive_fs(tmp_path, monkeypatch):
-    """On a case-sensitive FS a folded-but-not-exact dir is a different repo, so its partial is not attributed here."""
     monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(tmp_path))
     lower = tmp_path / "models--org--repo" / "blobs"
     lower.mkdir(parents = True)
     if (tmp_path / "models--Org--Repo").exists():
         pytest.skip("case-insensitive filesystem; the folded dir is the same entry")
-    (lower / "stale.incomplete").write_bytes(b"x")  # only the lowercase repo exists
+    (lower / "stale.incomplete").write_bytes(b"x")
     assert xf.get_hf_download_state(["Org/Repo"]) == (0, False)
 
 
 def test_cache_dir_is_expanded(tmp_path, monkeypatch):
-    """A cache_dir with ~ is expanded (as HF does on write), else the probe scans the literal '~/...' path."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows home var
     blobs = tmp_path / "hfcache" / f"models--{REPO.replace('/', '--')}" / "blobs"
@@ -648,7 +607,6 @@ def test_cache_dir_is_expanded(tmp_path, monkeypatch):
 
 
 def test_status_callback_failure_does_not_kill_watchdog(hf_cache):
-    """A raising on_heartbeat must not stop the watchdog from detecting a stall and firing on_stall."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "x.incomplete").write_bytes(b"\0" * 1024)  # constant size -> stalls
 
@@ -668,32 +626,28 @@ def test_status_callback_failure_does_not_kill_watchdog(hf_cache):
         stop.set()
 
 
-# Transport policy: _run_download_attempt is faked (no spawn); cancel, errors, Xet-to-HTTP fallback.
 DL_REPO, FILE = "ztest/xet-dl", "model-Q4_K_XL.gguf"
 
 
 @pytest.fixture(autouse = True)
 def _no_real_cache_hit(monkeypatch):
-    """Default: cache probe and snapshot fast path miss, so tests exercise the download seam."""
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda *a, **k: None)
 
     def _snap_miss(*a, **k):
         raise FileNotFoundError("not fully cached")
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", _snap_miss)
-    # Neutralize the generic cache purge; tests that care record it.
     monkeypatch.setattr(xf, "_default_prepare_for_http", lambda *a, **k: None)
     monkeypatch.delenv("UNSLOTH_DISABLE_XET", raising = False)
     monkeypatch.delenv("UNSLOTH_STABLE_DOWNLOADS", raising = False)
     monkeypatch.delenv("HF_HUB_DISABLE_XET", raising = False)
     monkeypatch.delenv("UNSLOTH_XET_ATTEMPTS", raising = False)
     monkeypatch.delenv("UNSLOTH_HTTP_ATTEMPTS", raising = False)
-    # Tests assert the ladder, not the wait. Set through the knob, which also pins that 0 is honoured.
+    # Set the backoff through the env knob, which also pins that 0 is honoured.
     monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0")
 
 
 class _FakeAttempt:
-    """Records download-seam calls and returns scripted results (matches _run_download_attempt's signature)."""
 
     def __init__(self, results):
         self._results = list(results)
@@ -723,13 +677,14 @@ class _FakeAttempt:
                 cache_dir = params.get("cache_dir"),
                 subfolder = params.get("subfolder"),
                 force_download = params.get("force_download"),
+                restarts_partials = bool(params.get("_restart_partials")),
                 disable_xet = disable_xet,
                 repo_type = repo_type,
             )
         )
         result = self._results[len(self.calls) - 1]
         if self.owned_incomplete is not None and result[0] == "stall":
-            # Fidelity: the real attempt publishes its child's open basenames only on a stall.
+            # The real attempt publishes its child's open basenames only on a stall.
             params["_owned_incomplete_blobs"] = set(self.owned_incomplete)
         return result
 
@@ -762,7 +717,6 @@ def test_cancel_before_start_raises_no_attempt(monkeypatch):
 
 
 def test_cancel_honored_even_when_file_cached(monkeypatch, tmp_path):
-    """A pre-set cancel_event raises even when the file is already cached (the warm-cache short-circuit honors cancel first)."""
     cached = tmp_path / "cached.gguf"
     cached.write_bytes(b"\0" * 8)
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda *a, **k: str(cached))
@@ -775,7 +729,6 @@ def test_cancel_honored_even_when_file_cached(monkeypatch, tmp_path):
 
 
 def test_snapshot_cancel_honored_even_when_cached(monkeypatch, tmp_path):
-    """The snapshot wrapper honors a pre-set cancel before its warm-cache short-circuit."""
     snap = tmp_path / "snap"
     snap.mkdir()
     (snap / "model.safetensors").write_bytes(b"x")
@@ -790,7 +743,6 @@ def test_snapshot_cancel_honored_even_when_cached(monkeypatch, tmp_path):
 
 def test_nonstall_error_propagates_without_fallback(monkeypatch):
     fake = _install(monkeypatch, [("error", "RepositoryNotFoundError: 404 not found")])
-    # Deterministic Hub error re-raised with its original type, rebuilt from the child's "<Name>: " prefix.
     expected_cls = xf._resolve_exception_class("RepositoryNotFoundError")
     assert expected_cls is not None and expected_cls is not RuntimeError
     with pytest.raises(expected_cls, match = "RepositoryNotFoundError"):
@@ -800,7 +752,6 @@ def test_nonstall_error_propagates_without_fallback(monkeypatch):
 
 
 def test_crashed_child_retries_over_http(monkeypatch):
-    """A silent process-level crash (child exits without a result) retries over HTTP; a clean second result is accepted."""
     fake = _install(monkeypatch, [("crashed", "exited without a result"), ("ok", "/cache/x")])
     out = xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
     assert out == "/cache/x"
@@ -808,7 +759,6 @@ def test_crashed_child_retries_over_http(monkeypatch):
 
 
 def test_crashed_child_on_every_rung_raises_transport_error(monkeypatch):
-    """Crashes on Xet and every HTTP child raise DownloadTransportError once the budget is spent, not a bare RuntimeError that reads as "carry on without the guard"."""
     fake = _install(
         monkeypatch, [("crashed", "boom"), ("crashed", "boom"), ("crashed", "boom")]
     )
@@ -818,7 +768,6 @@ def test_crashed_child_on_every_rung_raises_transport_error(monkeypatch):
 
 
 def test_retryable_xet_error_retries_over_http(monkeypatch):
-    """A transient Xet failure (CAS timeout / 5xx) retries over HTTP; a clean HTTP result is accepted."""
     fake = _install(monkeypatch, [("retryable_error", "CasClientError: request timed out"), ("ok", "/cache/x")])
     out = xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
     assert out == "/cache/x"
@@ -826,7 +775,6 @@ def test_retryable_xet_error_retries_over_http(monkeypatch):
 
 
 def test_retryable_error_on_every_rung_raises_transport_error(monkeypatch):
-    """A transient error on Xet and on every HTTP child surfaces after the budget rather than looping."""
     err = ("retryable_error", "HfHubHTTPError: Server error '503 Service Unavailable' for url ...")
     fake = _install(monkeypatch, [err, err, err])
     with pytest.raises(xf.DownloadTransportError, match = "503"):
@@ -835,8 +783,6 @@ def test_retryable_error_on_every_rung_raises_transport_error(monkeypatch):
 
 
 def test_transport_error_is_a_stall_error_and_a_runtime_error(monkeypatch):
-    """Downstream guards catch DownloadStallError; a transport error that is not one lets a retryable CDN fault fall
-    through to the unguarded in-process load (the issue 1122 hang); still a RuntimeError."""
     assert issubclass(xf.DownloadTransportError, xf.DownloadStallError)
     err = ("retryable_error", "HfHubHTTPError: Server error '503 Service Unavailable' for url ...")
     _install(monkeypatch, [err, err, err])
@@ -847,7 +793,6 @@ def test_transport_error_is_a_stall_error_and_a_runtime_error(monkeypatch):
 
 
 def test_is_retryable_download_error_classification():
-    """Transient transport failures (hf_xet/CAS, timeout, reset, 5xx/429) are retryable; deterministic Hub/OS errors are not, on either rung."""
     def f(exc, on_xet = True):
         return xf._is_retryable_download_error(exc, on_xet = on_xet)
 
@@ -868,9 +813,8 @@ def test_is_retryable_download_error_classification():
     class _Status408(Exception):
         status_code = 408
 
-    assert f(_Status408("Request Timeout")) is True  # 408 is transient
+    assert f(_Status408("Request Timeout")) is True
 
-    # Deterministic Hub errors -> not retryable (class name or 4xx status).
     class _Status416(Exception):
         status_code = 416
 
@@ -885,7 +829,6 @@ def test_is_retryable_download_error_classification():
 
     assert f(_Resp404("not found")) is False
     assert f(OSError(errno.ENOSPC, "No space left on device")) is False
-    # Deterministic on BOTH rungs: the rung default must not widen the named/status/errno rules.
     for on_xet in (True, False):
         assert f(_Status416("Range Not Satisfiable"), on_xet) is False, on_xet
         assert f(RepositoryNotFoundError("404 Client Error"), on_xet) is False, on_xet
@@ -898,7 +841,6 @@ def test_is_retryable_download_error_classification():
         assert f(RuntimeError("Task error: IO Error: Disk quota exceeded (os error 122)"), on_xet) is False, on_xet
         assert f(RuntimeError("IO Error: Disc quota exceeded (os error 69)"), on_xet) is False, on_xet
         assert f(RuntimeError("IO Error: There is not enough space on the disk. (os error 112)"), on_xet) is False, on_xet
-        # A local filesystem failure is not transport-attributable: the other transport writes there too.
         assert f(PermissionError("cache dir is read-only"), on_xet) is False, on_xet
 
     # Unknown errors use the rung default: CAS RuntimeError read as deterministic skipped HTTP (1122).
@@ -906,7 +848,7 @@ def test_is_retryable_download_error_classification():
         "Task error: File reconstruction error: CAS Client Error: Format error: "
         "I/O error: error decoding response body"
     )
-    # Must reach the rung default, not a hint: wording is xet-core's, so a hint misses the next chain.
+    # Must reach the rung default, not a hint: the wording is xet-core's and may change.
     text = f"{type(cas).__name__}: {cas}".lower()
     assert not any(h in text for h in xf._TRANSIENT_ERROR_HINTS), "must not be hint-matched"
     assert f(cas, True) is True
@@ -916,7 +858,6 @@ def test_is_retryable_download_error_classification():
 
 
 def test_local_entry_not_found_transient_is_retryable():
-    """Transient LocalEntryNotFoundError is retryable; a genuine offline miss stays deterministic on Xet."""
     def f(exc):
         return xf._is_retryable_download_error(exc, on_xet = True)
 
@@ -950,7 +891,6 @@ def test_immediate_success_uses_xet_only(monkeypatch):
 
 
 def test_stall_then_xet_retry_then_http_fallback_succeeds(monkeypatch):
-    """The full ladder: a data-phase stall buys one more Xet child, then HTTP."""
     prepared = []
     monkeypatch.setattr(xf, "_default_prepare_for_http", lambda repo_type, repo_id, cache_dir = None, **k: prepared.append((repo_type, repo_id)))
     fake = _install(monkeypatch, [("stall", None), ("stall", None), ("ok", "/cache/model.gguf")])
@@ -962,7 +902,6 @@ def test_stall_then_xet_retry_then_http_fallback_succeeds(monkeypatch):
 
 
 def test_recovered_xet_retry_never_reaches_http(monkeypatch):
-    """A retry that succeeds ends the ladder: no HTTP attempt, no HTTP cache prep."""
     monkeypatch.setattr(
         xf, "_default_prepare_for_http", lambda *a, **k: pytest.fail("HTTP prep ran")
     )
@@ -973,7 +912,7 @@ def test_recovered_xet_retry_never_reaches_http(monkeypatch):
 
 
 def test_xet_retry_purges_the_dead_child_partial(monkeypatch):
-    """hf_xet rebuilds from offset zero, so the killed child's partial must be purged or the watchdog reads a frozen byte count and trips a false stall."""
+    """hf_xet rebuilds from offset zero, so a dead child's partial would trip a false stall."""
     purged = []
     monkeypatch.setattr(
         xf, "_purge_owned_partials_for_xet_retry",
@@ -988,7 +927,7 @@ def test_xet_retry_purges_the_dead_child_partial(monkeypatch):
 
 
 def test_injected_prepare_for_http_not_used_between_xet_attempts(monkeypatch):
-    """The injected marker-aware prepare hook runs only at the transport change; between Xet attempts it would stamp an "http" marker over a partial Xet owns."""
+    """Between Xet attempts the hook would stamp an "http" marker over a partial Xet owns."""
     monkeypatch.setattr(
         xf, "_default_prepare_for_http", lambda *a, **k: pytest.fail("generic prepare ran")
     )
@@ -1002,7 +941,6 @@ def test_injected_prepare_for_http_not_used_between_xet_attempts(monkeypatch):
 
 
 def test_pre_byte_stall_skips_the_xet_retry(monkeypatch):
-    """A "did not start" verdict can be slow metadata as easily as broken Xet, and a retry buys a second connect window, so go straight to HTTP."""
     verdict = "Download did not start (xet transport) -- no data after 90s"
     fake = _install(monkeypatch, [("stall", verdict), ("ok", "/cache/model.gguf")])
     out = xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
@@ -1037,7 +975,6 @@ def test_attempts_knob_rejects_junk_and_clamps(monkeypatch):
 
 
 def test_http_rung_retries_a_transient_error(monkeypatch):
-    """CDN 5xx fails both rungs; HTTP gets its own retries (unslothai/unsloth-zoo issue 1122)."""
     fake = _install(
         monkeypatch,
         [("retryable_error", "503 Service Unavailable"),
@@ -1057,11 +994,39 @@ def test_http_rung_retries_a_crash(monkeypatch):
 
 
 def test_http_stall_still_raises_on_the_first_verdict(monkeypatch):
-    """The HTTP retry budget is for faults, not hangs: the patient HTTP stall threshold has already waited out what a retry would wait for again."""
     fake = _install(monkeypatch, [("retryable_error", "503"), ("stall", None)])
     with pytest.raises(xf.DownloadStallError):
         xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
     assert [c.disable_xet for c in fake.calls] == [False, True]
+
+
+SILENT = "Download did not start (https transport) -- no data after 90s"
+
+
+def test_a_silent_hub_gets_a_second_http_process_only_without_a_xet_one(monkeypatch):
+    """A download that began on Xet has had its second process by the time HTTP is silent too."""
+    monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0")
+    fake = _install(monkeypatch, [("stall", SILENT.replace("https", "xet")), ("stall", SILENT)])
+    with pytest.raises(xf.DownloadStallError):
+        xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
+    assert [c.disable_xet for c in fake.calls] == [False, True]
+
+    monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
+    fake = _install(monkeypatch, [("stall", SILENT), ("ok", "/cache/x")])
+    assert xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None) == "/cache/x"
+    assert [c.disable_xet for c in fake.calls] == [True, True]
+
+
+@pytest.mark.parametrize("verdict, attempts", [
+    ("Download appears stalled (https transport) -- no progress for 180s", "2"), (SILENT, "1"),
+])
+def test_a_frozen_http_transfer_and_a_budget_of_one_are_not_tried_again(monkeypatch, verdict, attempts):
+    monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
+    monkeypatch.setenv("UNSLOTH_HTTP_ATTEMPTS", attempts)
+    fake = _install(monkeypatch, [("stall", verdict)])
+    with pytest.raises(xf.DownloadStallError):
+        xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
+    assert len(fake.calls) == 1
 
 
 def test_http_attempts_knob_of_one_restores_the_single_http_rung(monkeypatch):
@@ -1096,7 +1061,7 @@ def test_http_attempts_knob_rejects_junk_and_clamps(monkeypatch):
 
 
 def test_http_retry_prepares_the_cache_exactly_once(monkeypatch):
-    """Purge once at transport change; per child, sparing the fresh partial forces a restart."""
+    """Purging per child, sparing the fresh partial, would force a restart."""
     prepared = []
     monkeypatch.setattr(
         xf, "_default_prepare_for_http",
@@ -1113,7 +1078,6 @@ def test_http_retry_prepares_the_cache_exactly_once(monkeypatch):
 
 
 def test_cancel_in_the_http_failure_window_reports_cancelled(monkeypatch):
-    """A cancel landing while the HTTP rung is failing ends the ladder as a cancel, not a transport error, and starts no further child."""
     cancel = threading.Event()
     fake = _install(
         monkeypatch, [("retryable_error", "503"), ("retryable_error", "503"), ("ok", "/cache/x")]
@@ -1133,7 +1097,6 @@ def test_cancel_in_the_http_failure_window_reports_cancelled(monkeypatch):
 
 
 def test_wait_before_http_retry_is_interruptible(monkeypatch):
-    """A cancel during the retry backoff raises rather than spending another child on an abandoned download; without a cancel event the wait is a plain sleep."""
     monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "30")
     cancel = threading.Event()
     cancel.set()
@@ -1141,13 +1104,11 @@ def test_wait_before_http_retry_is_interruptible(monkeypatch):
     with pytest.raises(RuntimeError, match = "Cancelled"):
         xf._wait_before_http_retry(cancel)
     assert time.monotonic() - started < 5.0, "must not sit out the whole backoff"
-    # No cancel event: the wait is honoured, so keep it short here.
     monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0.01")
     xf._wait_before_http_retry(None)
 
 
 def test_transient_xet_error_is_charged_only_when_http_rescues_it(monkeypatch):
-    """Only an HTTP rescue proves Xet broke; both-rung CDN faults must not demote Xet for 24h."""
     outcomes = []
     monkeypatch.setattr(xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append(ok))
     err = ("retryable_error", "503 Service Unavailable")
@@ -1190,7 +1151,6 @@ def test_offline_mode_is_deterministic_on_both_rungs(monkeypatch):
 
 
 def test_deterministic_http_error_does_not_charge_a_held_transport_fault(monkeypatch):
-    """Deterministic HTTP failure (disk full) after a held Xet fault is not charged to Xet."""
     outcomes = []
     monkeypatch.setattr(xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append(ok))
     _install(
@@ -1204,7 +1164,6 @@ def test_deterministic_http_error_does_not_charge_a_held_transport_fault(monkeyp
 
 
 def test_a_stall_is_still_charged_when_a_later_error_ends_the_ladder(monkeypatch):
-    """A stall stands on its own as evidence, so a deterministic error afterwards still reports it; this is the invariant the test above must not break."""
     outcomes = []
     monkeypatch.setattr(xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append(ok))
     _install(
@@ -1217,10 +1176,9 @@ def test_a_stall_is_still_charged_when_a_later_error_ends_the_ladder(monkeypatch
 
 
 def test_http_retry_resumes_instead_of_forcing_a_second_clean_redownload(monkeypatch):
-    """Unclearable unsafe partial forces a clean re-download on the first HTTP child only; then resume."""
     monkeypatch.setattr(xf, "_default_prepare_for_http", lambda *a, **k: None)
     monkeypatch.setattr(xf, "has_active_incomplete_blobs", lambda *a, **k: True)
-    # Present at the transition and GONE once the forced child ran: that is what makes a resume safe.
+    # The partial is present at the transition and gone after the forced child, so resume is safe.
     seen = {"n": 0}
 
     def _unsafe(*a, **k):
@@ -1239,7 +1197,7 @@ def test_http_retry_resumes_instead_of_forcing_a_second_clean_redownload(monkeyp
 
 
 def test_http_retry_keeps_forcing_while_the_unsafe_partial_survives(monkeypatch):
-    """Keep forcing until the partial is gone; hub unlinks .incomplete after HEAD, so resuming corrupts."""
+    """hub unlinks .incomplete after HEAD, so resuming with the unsafe partial present corrupts."""
     monkeypatch.setattr(xf, "_default_prepare_for_http", lambda *a, **k: None)
     monkeypatch.setattr(xf, "has_active_incomplete_blobs", lambda *a, **k: True)
     monkeypatch.setattr(
@@ -1256,7 +1214,6 @@ def test_http_retry_keeps_forcing_while_the_unsafe_partial_survives(monkeypatch)
 
 
 def test_http_retry_keeps_a_caller_requested_force_download(monkeypatch):
-    """Handing force_download back means handing back what the CALLER asked for, not False."""
     monkeypatch.setattr(xf, "_default_prepare_for_http", lambda *a, **k: None)
     monkeypatch.setattr(xf, "has_active_incomplete_blobs", lambda *a, **k: True)
     fake = _install(
@@ -1269,7 +1226,6 @@ def test_http_retry_keeps_a_caller_requested_force_download(monkeypatch):
 
 
 def test_http_retry_backoff_honours_zero(monkeypatch):
-    """0 is a real value (CI and harnesses set it); _env_seconds would read it as junk and silently restore the default, so this knob does not use it."""
     monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "0")
     assert xf._http_retry_backoff() == 0.0
     monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "1.5")
@@ -1286,7 +1242,7 @@ def test_http_retry_backoff_honours_zero(monkeypatch):
 
 
 def test_recovered_stall_is_not_charged_to_the_machine(monkeypatch):
-    """Health takes one outcome per download; two separately recorded stalls would let a single download hit the two-consecutive-failure demotion alone."""
+    """Two recorded stalls would let one download hit the two-consecutive-failure demotion."""
     outcomes = []
     monkeypatch.setattr(xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append(ok))
     _install(monkeypatch, [("stall", None), ("ok", "/cache/x")])
@@ -1303,7 +1259,6 @@ def test_exhausted_xet_records_exactly_one_failure(monkeypatch):
 
 
 def test_deferred_stall_is_reported_when_a_later_attempt_errors(monkeypatch):
-    """A deterministic error on the retry ends the ladder without an HTTP rung, but the earlier stall is still real evidence and must not be silently forgiven."""
     outcomes = []
     monkeypatch.setattr(xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append(ok))
     _install(
@@ -1316,7 +1271,6 @@ def test_deferred_stall_is_reported_when_a_later_attempt_errors(monkeypatch):
 
 
 def test_cancel_between_xet_attempts_spawns_nothing(monkeypatch):
-    """A cancel landing in the stall window must not buy one more child, nor charge the machine."""
     outcomes = []
     monkeypatch.setattr(xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append(ok))
     cancel = threading.Event()
@@ -1330,7 +1284,6 @@ def test_cancel_between_xet_attempts_spawns_nothing(monkeypatch):
         return result
 
     monkeypatch.setattr(xf, "_run_download_attempt", _cancel_after_first)
-    # Cancellation wins over the stall verdict: no second child on either rung, and no purge.
     with pytest.raises(RuntimeError, match = "Cancelled"):
         xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None, cancel_event = cancel)
     assert [c.disable_xet for c in fake.calls] == [False]
@@ -1352,7 +1305,6 @@ def test_cancelled_midattempt_raises_no_fallback(monkeypatch):
 
 
 def test_per_file_independent_fallback(monkeypatch):
-    """A stalled shard runs its own ladder; a sibling shard that succeeds starts fresh on Xet."""
     fake = _install(
         monkeypatch, [("ok", "/a"), ("stall", None), ("stall", None), ("ok", "/b")]
     )
@@ -1362,7 +1314,6 @@ def test_per_file_independent_fallback(monkeypatch):
 
 
 def test_unsloth_disable_xet_forces_http_first(monkeypatch):
-    """UNSLOTH_DISABLE_XET=1 skips Xet: the first (and only) attempt is HTTP."""
     monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
     fake = _install(monkeypatch, [("ok", "/http/model.gguf")])
     out = xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
@@ -1371,7 +1322,6 @@ def test_unsloth_disable_xet_forces_http_first(monkeypatch):
 
 
 def test_unsloth_disable_xet_stall_raises_no_retry(monkeypatch):
-    """With the knob set, a stall on the (already HTTP) attempt does not retry."""
     monkeypatch.setenv("UNSLOTH_DISABLE_XET", "1")
     fake = _install(monkeypatch, [("stall", None)])
     with pytest.raises(xf.DownloadStallError):
@@ -1380,14 +1330,12 @@ def test_unsloth_disable_xet_stall_raises_no_retry(monkeypatch):
 
 
 def test_file_path_accepts_cache_dir(monkeypatch):
-    """The single-file wrapper accepts cache_dir and threads it through."""
     fake = _install(monkeypatch, [("ok", "/cache/model.gguf")])
     out = xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None, cache_dir = "/custom/cache")
     assert out == "/cache/model.gguf"
     assert fake.calls[0].cache_dir == "/custom/cache"
 
 
-# Spawn env: the child inherits HF_HUB_DISABLE_XET before huggingface_hub reads it at import.
 class _FakeProc:
     def __init__(self, recorder):
         self._rec = recorder
@@ -1399,7 +1347,7 @@ class _FakeProc:
         self._rec["hf_transfer"] = os.environ.get("HF_HUB_ENABLE_HF_TRANSFER")
         self._rec["skip_gpu_init"] = os.environ.get("UNSLOTH_ZOO_DISABLE_GPU_INIT")
         self._rec["main_file"] = getattr(sys.modules.get("__main__"), "__file__", None)
-        # Child inherits HF_XET_* env: hf_xet reads them at import, so only the spawn window can set them.
+        # hf_xet reads HF_XET_* at import, so only the spawn window can set them.
         self._rec["xet"] = {k: v for k, v in os.environ.items() if k.startswith("HF_XET_")}
 
     def is_alive(self):
@@ -1461,12 +1409,10 @@ def test_xet_attempt_does_not_force_disable_before_spawn(monkeypatch):
         repo_type = "model", disable_xet = False, cancel_event = None,
         stall_timeout = 0.2, interval = 0.05, grace_period = 0.2, on_status = None,
     )
-    # On the Xet-first attempt, do not force-disable Xet for the child.
     assert rec["disable_xet"] is None
 
 
 def _spawn_xet_env(monkeypatch) -> dict:
-    """Run one Xet-first attempt against a fake spawn and return the child's HF_XET_* env."""
     rec: dict = {}
     monkeypatch.setattr(xf, "_CTX", _FakeCtx(rec, {"ok": True, "path": "/cache/x"}))
     xf._run_download_attempt(
@@ -1478,7 +1424,6 @@ def _spawn_xet_env(monkeypatch) -> dict:
 
 
 def test_child_keeps_a_user_set_high_performance_flag(monkeypatch):
-    """The download child must honor a user's high-performance flag too; forcing it back to 0 and re-adding the caps cost a 192-core host throughput."""
     from unsloth_zoo.hf_xet_tuning import _CAPS_VOIDED_BY_HIGH_PERFORMANCE
 
     for var in ("HF_XET_HP", "UNSLOTH_XET_FORCE_CAPS", "UNSLOTH_XET_ALLOW_HIGH_PERFORMANCE"):
@@ -1491,12 +1436,10 @@ def test_child_keeps_a_user_set_high_performance_flag(monkeypatch):
     assert child["HF_XET_HIGH_PERFORMANCE"] == "1"
     for key in _CAPS_VOIDED_BY_HIGH_PERFORMANCE:
         assert key not in child, key
-    # The settings the preset does not touch are still tuned for the child.
     assert child["HF_XET_CLIENT_RETRY_MAX_ATTEMPTS"] == "2"
 
 
 def test_child_is_capped_when_nothing_asked_otherwise(monkeypatch):
-    """With no flag set, the child gets the caps and the high-performance preset that would void them is turned off."""
     for var in ("HF_XET_HIGH_PERFORMANCE", "HF_XET_HP", "UNSLOTH_XET_FORCE_CAPS"):
         monkeypatch.delenv(var, raising = False)
     monkeypatch.delenv("HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT", raising = False)
@@ -1508,7 +1451,6 @@ def test_child_is_capped_when_nothing_asked_otherwise(monkeypatch):
 
 
 def test_force_caps_still_beats_the_flag_for_the_child(monkeypatch):
-    """UNSLOTH_XET_FORCE_CAPS still beats the flag: the caps reach the child, which only means anything once the preset is off."""
     monkeypatch.delenv("HF_XET_HP", raising = False)
     monkeypatch.setenv("HF_XET_HIGH_PERFORMANCE", "1")
     monkeypatch.setenv("UNSLOTH_XET_FORCE_CAPS", "1")
@@ -1519,8 +1461,7 @@ def test_force_caps_still_beats_the_flag_for_the_child(monkeypatch):
 
 
 def test_the_child_is_sized_for_the_cache_dir_it_was_given(monkeypatch, tmp_path):
-    """Size the child from the cache_dir it writes to (hub uses HF_HUB_CACHE only when cache_dir is None), not the
-    global cache, which misjudges the target volume's space."""
+    """hub writes to cache_dir when given, so disk space must be judged on that volume."""
     import collections
     import shutil
 
@@ -1560,10 +1501,8 @@ def test_the_child_is_sized_for_the_cache_dir_it_was_given(monkeypatch, tmp_path
         )
         return rec["xet"]
 
-    # Full target volume, roomy default cache: the clamp still bites.
     child = _child(tight / "hub", roomy / "hub")
     assert int(child["HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT"]) == 1 * GB
-    # Roomy target volume, full default cache: the download is not throttled for it.
     child = _child(roomy / "hub", tight / "hub")
     assert int(child["HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT"]) == 64 * GB
 
@@ -1582,7 +1521,6 @@ class _EmptyQueue:
 
 
 def test_run_attempt_no_result_is_crashed(monkeypatch):
-    """A child that exits without enqueuing a result maps to 'crashed' (HTTP may recover), not a deterministic 'error'."""
     rec: dict = {}
 
     class _Ctx:
@@ -1602,7 +1540,6 @@ def test_run_attempt_no_result_is_crashed(monkeypatch):
 
 
 def test_child_skips_gpu_init_env_set_before_spawn_and_restored(monkeypatch):
-    """The child inherits UNSLOTH_ZOO_DISABLE_GPU_INIT=1 at spawn (skips heavy torch init); the parent env is restored after."""
     monkeypatch.delenv("UNSLOTH_ZOO_DISABLE_GPU_INIT", raising = False)
     rec: dict = {}
     monkeypatch.setattr(xf, "_CTX", _FakeCtx(rec, {"ok": True, "path": "/cache/x"}))
@@ -1612,12 +1549,11 @@ def test_child_skips_gpu_init_env_set_before_spawn_and_restored(monkeypatch):
         repo_type = "model", disable_xet = False, cancel_event = None,
         stall_timeout = 0.2, interval = 0.05, grace_period = 0.2, on_status = None,
     )
-    assert rec["skip_gpu_init"] == "1"  # set in the parent before proc.start()
-    assert "UNSLOTH_ZOO_DISABLE_GPU_INIT" not in os.environ  # restored after
+    assert rec["skip_gpu_init"] == "1"
+    assert "UNSLOTH_ZOO_DISABLE_GPU_INIT" not in os.environ
 
 
 def test_spawn_repoints_main_file_and_restores(monkeypatch):
-    """The parent repoints __main__.__file__ to this module at spawn (so an unguarded caller is not re-executed) and restores it."""
     main_mod = sys.modules["__main__"]
     monkeypatch.setattr(main_mod, "__file__", "/fake/user_script.py", raising = False)
     rec: dict = {}
@@ -1628,18 +1564,16 @@ def test_spawn_repoints_main_file_and_restores(monkeypatch):
         repo_type = "model", disable_xet = False, cancel_event = None,
         stall_timeout = 0.2, interval = 0.05, grace_period = 0.2, on_status = None,
     )
-    assert rec["main_file"] == xf.__file__       # child imports the helper, not the script
-    assert main_mod.__file__ == "/fake/user_script.py"  # restored in the parent
+    assert rec["main_file"] == xf.__file__
+    assert main_mod.__file__ == "/fake/user_script.py"
 
 
 def test_scrub_secrets_handles_boolean_token():
-    """token=True must not crash the child error scrubber."""
     out = xf._default_scrub_secrets("auth failed for hf_abcdefghij", hf_token = True)
     assert "hf_abcdefghij" not in out and "***" in out
 
 
 def test_scrub_redacts_presigned_url():
-    """The scrubber redacts a presigned S3/CAS URL's credential query string, leaving non-signed URLs intact."""
     url = (
         "https://cas-bridge.xethub.hf.co/xet-bridge-us/abc/def"
         "?X-Amz-Signature=deadbeefcafe&X-Amz-Credential=AKIAEXAMPLE123"
@@ -1653,22 +1587,20 @@ def test_scrub_redacts_presigned_url():
 
 
 def test_scrub_redaction_preserves_surrounding_delimiters():
-    """Query redaction stops at the closing delimiter of an embedded signed URL (does not swallow the ``"}``)."""
     embedded = (
         '{"error": "403", "url": '
         '"https://cas-bridge.xethub.hf.co/x/y?X-Amz-Signature=deadbeef&X-Amz-Expires=3600"}'
     )
     out = xf._default_scrub_secrets(embedded)
-    assert "deadbeef" not in out                       # signed query redacted
+    assert "deadbeef" not in out
     assert "cas-bridge.xethub.hf.co/x/y?***" in out
-    assert out.endswith('"}')                           # closing delimiters preserved
+    assert out.endswith('"}')
     wrapped = "(https://s3.amazonaws.com/b/k?X-Amz-Signature=abc123) tail"
     out2 = xf._default_scrub_secrets(wrapped)
     assert "abc123" not in out2 and "?***)" in out2 and out2.endswith(") tail")
 
 
 def test_local_files_only_file_resolves_in_process(monkeypatch):
-    """local_files_only resolves the file from cache in-process and never spawns a network child."""
     seen = {}
 
     def _dl(*a, **k):
@@ -1699,14 +1631,13 @@ def test_local_files_only_snapshot_resolves_in_process(monkeypatch):
 
 
 def test_file_probe_uses_expanded_cache_dir(monkeypatch, tmp_path):
-    """The single-file probe uses the expanded cache_dir, else a finalized file under ~/hf-cache is missed."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Windows home var
     seen = {}
 
     def _probe(repo_id, filename, *, repo_type, revision, cache_dir):
         seen["cache_dir"] = cache_dir
-        return None  # not cached -> falls through to the faked seam
+        return None
 
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", _probe)
     fake = _install(monkeypatch, [("ok", "/cache/x")])
@@ -1716,7 +1647,6 @@ def test_file_probe_uses_expanded_cache_dir(monkeypatch, tmp_path):
 
 
 def test_pathlib_cache_dir_is_expanded(monkeypatch, tmp_path):
-    """A pathlib.Path cache_dir with ~ is normalized too, else the child writes under '~/...' and the stall is undetected."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     fake = _install(monkeypatch, [("ok", "/cache/snap")])
@@ -1727,12 +1657,11 @@ def test_pathlib_cache_dir_is_expanded(monkeypatch, tmp_path):
 
 
 def test_subfolder_forwarded_to_file_download(monkeypatch):
-    """subfolder is forwarded into the download params and the probe uses the combined '<subfolder>/<filename>' path."""
     probed = {}
 
     def _probe(repo_id, filename, *, repo_type, revision, cache_dir):
         probed["filename"] = filename
-        return None  # not cached -> falls through to the faked attempt
+        return None
 
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", _probe)
     fake = _install(monkeypatch, [("ok", "/cache/x")])
@@ -1740,36 +1669,33 @@ def test_subfolder_forwarded_to_file_download(monkeypatch):
         DL_REPO, FILE, None, subfolder = "checkpoint-10"
     )
     assert out == "/cache/x"
-    assert probed["filename"] == f"checkpoint-10/{FILE}"  # probe uses combined path
-    assert fake.calls[0].subfolder == "checkpoint-10"  # forwarded to the child
+    assert probed["filename"] == f"checkpoint-10/{FILE}"
+    assert fake.calls[0].subfolder == "checkpoint-10"
 
 
 def test_file_download_defaults_token_to_none(monkeypatch):
-    """The single-file helper accepts no token (parity with hf_hub_download)."""
     fake = _install(monkeypatch, [("ok", "/cache/x")])
-    out = xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE)  # no token arg
+    out = xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE)
     assert out == "/cache/x" and len(fake.calls) == 1
 
 
 def test_unrelated_partial_does_not_block_clean_cached_snapshot(hf_cache, monkeypatch):
-    """A clean requested snapshot short-circuits in-process even with a stale unrelated .incomplete: the fast path validates only the returned dir."""
     blobs = _blobs_dir(hf_cache, DL_REPO)
     repo_dir = blobs.parent
     snap = repo_dir / "snapshots" / "goodsha"
     snap.mkdir(parents = True)
     good = blobs / "good"
     good.write_bytes(b"weights")
-    (snap / "model.safetensors").symlink_to(good)        # resolves -> snapshot clean
-    (blobs / "other.incomplete").write_bytes(b"abc")     # unrelated stale partial
+    (snap / "model.safetensors").symlink_to(good)
+    (blobs / "other.incomplete").write_bytes(b"abc")
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: str(snap))
-    fake = _install(monkeypatch, [])                     # must NOT spawn a child
+    fake = _install(monkeypatch, [])
     out = xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
     assert out == str(snap), "clean cached snapshot rejected by an unrelated partial"
     assert fake.calls == [], "spawned a download despite a clean requested snapshot"
 
 
 def test_retry_status_failure_does_not_abort_fallback(monkeypatch):
-    """A raising on_status during either retry must not abort the ladder."""
     fake = _install(monkeypatch, [("stall", None), ("stall", None), ("ok", "/cache/x")])
 
     def boom(_message):
@@ -1780,26 +1706,24 @@ def test_retry_status_failure_does_not_abort_fallback(monkeypatch):
     assert [c.disable_xet for c in fake.calls] == [False, False, True]
 
 
-def test_unclearable_partial_forces_clean_redownload(hf_cache, monkeypatch):
-    """When prep cannot clear an unsafe partial, the HTTP attempt forces a clean re-download rather than resume over it."""
-    # The autouse fixture makes _default_prepare_for_http a no-op (partial left in place).
+def test_unclearable_partial_restarts_only_its_file(hf_cache, monkeypatch):
+    # The autouse fixture no-ops _default_prepare_for_http, so the partial stays.
     (_blobs_dir(hf_cache, DL_REPO) / "x.incomplete").write_bytes(b"abc")
     fake = _install(monkeypatch, [("stall", None), ("stall", None), ("ok", "/cache/x")])
     out = xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
     assert out == "/cache/x"
-    # Neither Xet attempt is forced: Xet rewrites from zero, and forcing discards finalized blobs.
-    assert [c.force_download for c in fake.calls] == [False, False, True]
+    # Xet rewrites from zero, and a repo-wide force discards finalized blobs, so none is forced.
+    assert [c.restarts_partials for c in fake.calls] == [False, False, True]
+    assert [c.force_download for c in fake.calls] == [False, False, False]
 
 
-# Snapshot variant: in-process fast path on a warm cache, else watched download.
 def test_snapshot_fast_path_no_child(hf_cache, monkeypatch):
-    """A fully cached repo (weights present) resolves in-process via local_files_only, no child attempt."""
     blobs = _blobs_dir(hf_cache, DL_REPO)
     snap = blobs.parent / "snapshots" / "sha"
     snap.mkdir(parents = True)
     weight = blobs / "w"
     weight.write_bytes(b"\0" * 16)
-    (snap / "model.safetensors").symlink_to(weight)   # weight present -> complete
+    (snap / "model.safetensors").symlink_to(weight)
     (snap / "config.json").write_text("{}")
     seen = {}
 
@@ -1808,7 +1732,7 @@ def test_snapshot_fast_path_no_child(hf_cache, monkeypatch):
         return str(snap)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", _snap)
-    fake = _install(monkeypatch, [])  # must not be called
+    fake = _install(monkeypatch, [])
     out = xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
     assert out == str(snap)
     assert seen["local_files_only"] is True
@@ -1816,11 +1740,10 @@ def test_snapshot_fast_path_no_child(hf_cache, monkeypatch):
 
 
 def test_snapshot_dir_is_complete_unit(tmp_path):
-    """Weight presence drives completeness: config-only is incomplete, a resolvable weight is complete."""
     snap = tmp_path / "snap"
     snap.mkdir()
     (snap / "config.json").write_text("{}")
-    assert hcs.snapshot_dir_is_complete(snap) is False  # no weights
+    assert hcs.snapshot_dir_is_complete(snap) is False
     blob = tmp_path / "blob"
     blob.write_bytes(b"weights")
     (snap / "model.safetensors").symlink_to(blob)
@@ -1828,7 +1751,6 @@ def test_snapshot_dir_is_complete_unit(tmp_path):
 
 
 def test_snapshot_dir_is_complete_broken_symlink(tmp_path):
-    """A dangling weight symlink reads as incomplete."""
     snap = tmp_path / "snap"
     snap.mkdir()
     (snap / "model.safetensors").symlink_to(tmp_path / "missing")
@@ -1836,7 +1758,6 @@ def test_snapshot_dir_is_complete_broken_symlink(tmp_path):
 
 
 def test_snapshot_dir_is_complete_missing_shard(tmp_path):
-    """A shard index whose shards are not all on disk reads as incomplete until they are."""
     snap = tmp_path / "snap"
     snap.mkdir()
     blob = tmp_path / "blob"
@@ -1852,23 +1773,22 @@ def test_snapshot_dir_is_complete_missing_shard(tmp_path):
             }
         )
     )
-    assert hcs.snapshot_dir_is_complete(snap) is False  # shard 2 missing
+    assert hcs.snapshot_dir_is_complete(snap) is False
     (snap / "model-00002-of-00002.safetensors").symlink_to(blob)
     assert hcs.snapshot_dir_is_complete(snap) is True
 
 
 def test_snapshot_dir_is_complete_missing_shard_without_index(tmp_path):
-    """A multi-shard pull is incomplete until the index sidecar is present, even with every shard on disk (transformers needs the index to load)."""
     snap = tmp_path / "snap"
     snap.mkdir()
     blob = tmp_path / "blob"
     blob.write_bytes(b"x")
     (snap / "model-00001-of-00003.safetensors").symlink_to(blob)
-    assert hcs.snapshot_dir_is_complete(snap) is False  # shards 2 and 3 missing
+    assert hcs.snapshot_dir_is_complete(snap) is False
     (snap / "model-00002-of-00003.safetensors").symlink_to(blob)
-    assert hcs.snapshot_dir_is_complete(snap) is False  # shard 3 still missing
+    assert hcs.snapshot_dir_is_complete(snap) is False
     (snap / "model-00003-of-00003.safetensors").symlink_to(blob)
-    assert hcs.snapshot_dir_is_complete(snap) is False  # all shards present, no index
+    assert hcs.snapshot_dir_is_complete(snap) is False
     (snap / "model.safetensors.index.json").write_text(
         json.dumps(
             {
@@ -1880,11 +1800,10 @@ def test_snapshot_dir_is_complete_missing_shard_without_index(tmp_path):
             }
         )
     )
-    assert hcs.snapshot_dir_is_complete(snap) is True   # index present -> loadable
+    assert hcs.snapshot_dir_is_complete(snap) is True
 
 
 def test_snapshot_dir_is_complete_ignores_trainer_artifacts(tmp_path):
-    """Trainer/optimizer state files (.bin/.pt/.pth) are not loadable weights, so a cache holding only those reads incomplete."""
     snap = tmp_path / "snap"
     snap.mkdir()
     blob = tmp_path / "blob"
@@ -1895,18 +1814,17 @@ def test_snapshot_dir_is_complete_ignores_trainer_artifacts(tmp_path):
     ):
         (snap / junk).symlink_to(blob)
     (snap / "config.json").write_text("{}")
-    assert hcs.snapshot_dir_is_complete(snap) is False  # only trainer state, no weights
+    assert hcs.snapshot_dir_is_complete(snap) is False
     (snap / "model.safetensors").symlink_to(blob)
-    assert hcs.snapshot_dir_is_complete(snap) is True   # real weight present
+    assert hcs.snapshot_dir_is_complete(snap) is True
 
 
 def test_snapshot_dir_is_complete_checkpoint_index_does_not_gate_root(tmp_path):
-    """A per-checkpoint shard index with missing shards does not fail an unpatterned root warm (the root weights are what loads)."""
     snap = tmp_path / "snap"
     (snap / "checkpoint-7").mkdir(parents = True)
     blob = tmp_path / "blob"
     blob.write_bytes(b"x")
-    (snap / "model.safetensors").symlink_to(blob)                    # complete root weight
+    (snap / "model.safetensors").symlink_to(blob)
     (snap / "checkpoint-7" / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "checkpoint-7" / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors",
@@ -1916,13 +1834,12 @@ def test_snapshot_dir_is_complete_checkpoint_index_does_not_gate_root(tmp_path):
 
 
 def test_fast_path_rejects_config_only_snapshot(hf_cache, monkeypatch):
-    """The fast path rejects a config-only snapshot HF's local_files_only may return, deferring to the killable child."""
     blobs = _blobs_dir(hf_cache, DL_REPO)
     snap = blobs.parent / "snapshots" / "sha"
     snap.mkdir(parents = True)
     cfg_blob = blobs / "cfg"
     cfg_blob.write_text("{}")
-    (snap / "config.json").symlink_to(cfg_blob)   # only config, no weights
+    (snap / "config.json").symlink_to(cfg_blob)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: str(snap))
     fake = _install(monkeypatch, [("ok", "/cache/snap-fresh")])
     out = xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
@@ -1930,13 +1847,12 @@ def test_fast_path_rejects_config_only_snapshot(hf_cache, monkeypatch):
 
 
 def test_fast_path_requires_each_named_weight(hf_cache, monkeypatch):
-    """The pre-download short-circuit rejects a cache holding only one of several explicitly named weights (base+adapter, only base cached)."""
     blobs = _blobs_dir(hf_cache, DL_REPO)
     snap = blobs.parent / "snapshots" / "sha"
     snap.mkdir(parents = True)
     base_blob = blobs / "w"
     base_blob.write_bytes(b"x")
-    (snap / "model.safetensors").symlink_to(base_blob)   # base only; adapter missing
+    (snap / "model.safetensors").symlink_to(base_blob)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: str(snap))
     fake = _install(monkeypatch, [("ok", "/cache/snap-fresh")])
     out = xf.snapshot_download_with_xet_fallback(
@@ -1947,10 +1863,9 @@ def test_fast_path_requires_each_named_weight(hf_cache, monkeypatch):
 
 
 def test_child_broken_snapshot_retries_over_http(monkeypatch, tmp_path):
-    """A broken child snapshot (dangling symlinks) is rejected on Xet and retried over HTTP; a clean second result is accepted."""
     broken = tmp_path / "broken"
     broken.mkdir()
-    (broken / "model.safetensors").symlink_to(tmp_path / "missing")   # dangling
+    (broken / "model.safetensors").symlink_to(tmp_path / "missing")
     clean = tmp_path / "clean"
     clean.mkdir()
     blob = tmp_path / "b"
@@ -1963,7 +1878,6 @@ def test_child_broken_snapshot_retries_over_http(monkeypatch, tmp_path):
 
 
 def test_child_broken_snapshot_after_http_raises(monkeypatch, tmp_path):
-    """If even the HTTP attempt returns a broken snapshot, fail loudly rather than hand missing files to the load."""
     broken = tmp_path / "broken"
     broken.mkdir()
     (broken / "model.safetensors").symlink_to(tmp_path / "missing")
@@ -1974,10 +1888,9 @@ def test_child_broken_snapshot_after_http_raises(monkeypatch, tmp_path):
 
 
 def test_child_weight_incomplete_snapshot_retries_over_http(monkeypatch, tmp_path):
-    """A weight-less child result (stale config-only snapshot) is rejected on Xet and retried; a complete second result is accepted."""
     cfg_only = tmp_path / "cfg"
     cfg_only.mkdir()
-    (cfg_only / "config.json").write_text("{}")   # no weights
+    (cfg_only / "config.json").write_text("{}")
     complete = tmp_path / "complete"
     complete.mkdir()
     blob = tmp_path / "b"
@@ -1990,10 +1903,9 @@ def test_child_weight_incomplete_snapshot_retries_over_http(monkeypatch, tmp_pat
 
 
 def test_patterned_snapshot_without_weights_is_accepted(monkeypatch, tmp_path):
-    """A patterned download that returns only the requested (weightless) files is accepted as-is, not retried for lacking weights."""
     cfg_only = tmp_path / "cfg"
     cfg_only.mkdir()
-    (cfg_only / "config.json").write_text("{}")   # exactly what was requested
+    (cfg_only / "config.json").write_text("{}")
     fake = _install(monkeypatch, [("ok", str(cfg_only))])
     out = xf.snapshot_download_with_xet_fallback(
         DL_REPO, token = None, allow_patterns = ["config.json"]
@@ -2002,7 +1914,6 @@ def test_patterned_snapshot_without_weights_is_accepted(monkeypatch, tmp_path):
 
 
 def test_dataset_snapshot_without_weights_is_accepted(monkeypatch, tmp_path):
-    """A dataset snapshot has no weights by nature; its child result is accepted, not retried as 'incomplete'."""
     files = tmp_path / "ds"
     files.mkdir()
     (files / "data.json").write_text("[]")
@@ -2012,7 +1923,6 @@ def test_dataset_snapshot_without_weights_is_accepted(monkeypatch, tmp_path):
 
 
 def test_model_snapshot_with_weights_excluded_is_accepted(monkeypatch, tmp_path):
-    """A model repo whose ignore_patterns drop every weight format yields a weightless snapshot that is accepted, not retried."""
     cfg_only = tmp_path / "cfg"
     cfg_only.mkdir()
     (cfg_only / "config.json").write_text("{}")
@@ -2029,7 +1939,6 @@ def test_model_snapshot_with_weights_excluded_is_accepted(monkeypatch, tmp_path)
 
 
 def test_request_can_include_weights_unit():
-    """Default prefetch ignores (onnx/h5/msgpack/gguf) still count as weight-including; excluding every weight format does not."""
     assert hcs.request_can_include_weights(None, None) is True
     assert hcs.request_can_include_weights(None, ["*.onnx", "*.h5", "*.msgpack", "*.gguf"]) is True
     assert hcs.request_can_include_weights(["config.json"], None) is False
@@ -2040,7 +1949,6 @@ def test_request_can_include_weights_unit():
 
 
 def test_request_can_include_weights_index_json_only():
-    """A request matching only shard *index* sidecars reads weightless (the index is JSON, not weights); a real weight pattern does not."""
     assert hcs.request_can_include_weights(["*.json"], None) is False
     assert hcs.request_can_include_weights(["*.index.json"], None) is False
     assert hcs.request_can_include_weights(
@@ -2050,7 +1958,6 @@ def test_request_can_include_weights_index_json_only():
 
 
 def test_request_can_include_weights_path_qualified():
-    """Path-qualified allow_patterns resolve inside their directory, so a subfolder/checkpoint/shard weight request is not misread as weightless."""
     assert hcs.request_can_include_weights(["checkpoint-10/*"], None) is True
     assert hcs.request_can_include_weights(["checkpoint-10/*.safetensors"], None) is True
     assert hcs.request_can_include_weights(["models/*.bin"], None) is True
@@ -2067,7 +1974,6 @@ def test_request_can_include_weights_path_qualified():
 
 
 def test_request_can_include_weights_path_qualified_custom_globs():
-    """A path-qualified custom weight glob (checkpoint-10/lora_*.safetensors) reads weight-including via a concretized self-probe."""
     assert hcs.request_can_include_weights(["checkpoint-10/lora_*.safetensors"], None) is True
     assert hcs.request_can_include_weights(["checkpoint-*/lora_*.bin"], None) is True
     assert hcs.request_can_include_weights(["models/custom_*.pt"], None) is True
@@ -2076,12 +1982,10 @@ def test_request_can_include_weights_path_qualified_custom_globs():
 
 
 def test_request_can_include_weights_empty_allow_list(tmp_path):
-    """allow_patterns=[] selects nothing (weightless, distinct from None); ignore_patterns=[] ignores nothing (weight-including)."""
     assert hcs.request_can_include_weights([], None) is False
     assert hcs.request_can_include_weights(None, None) is True
     assert hcs.request_can_include_weights(None, []) is True
     assert hcs.request_can_include_weights([], []) is False
-    # snapshot_dir_is_complete agrees: allow=[] is a select-nothing request, so an unrelated weight is not complete for it.
     snap = tmp_path / "snap"
     snap.mkdir()
     blob = tmp_path / "blob"
@@ -2092,11 +1996,10 @@ def test_request_can_include_weights_empty_allow_list(tmp_path):
 
 
 def test_request_can_include_weights_string_form():
-    """A bare-string allow/ignore pattern is treated as one pattern, not iterated char by char."""
     assert hcs.request_can_include_weights("checkpoint-10/*", None) is True
     assert hcs.request_can_include_weights("*.safetensors", None) is True
     assert hcs.request_can_include_weights("config.json", None) is False
-    assert hcs.request_can_include_weights(None, "*.safetensors") is True   # ignore as str
+    assert hcs.request_can_include_weights(None, "*.safetensors") is True
     assert hcs.request_can_include_weights(
         "config.json", ["*.safetensors", "*.bin", "*.pt", "*.pth", "*.gguf",
                         "*.h5", "*.msgpack", "*.ckpt", "*.onnx", "*.pdparams"]
@@ -2104,13 +2007,11 @@ def test_request_can_include_weights_string_form():
 
 
 def test_prepare_for_http_spares_active_sibling_partial(hf_cache):
-    """The HTTP-prep purge removes only stale (old-mtime) partials, so a concurrent sibling's active .incomplete keeps writing."""
     blobs = _blobs_dir(hf_cache, DL_REPO)
     stale = blobs / "stalled.incomplete"
     stale.write_bytes(b"\0" * 16)
     active = blobs / "sibling.incomplete"
     active.write_bytes(b"\0" * 16)
-    # Age the stalled partial past the grace; leave the sibling current.
     old = time.time() - 600
     os.utime(stale, (old, old))
     _REAL_DEFAULT_PREPARE("model", DL_REPO, cache_dir = str(hf_cache))
@@ -2132,7 +2033,6 @@ def test_snapshot_stall_then_http(monkeypatch):
 
 
 def test_force_download_skips_fast_path_and_threads(monkeypatch):
-    """force_download=True bypasses the warm-cache short-circuit and threads force_download into the download params."""
     def _snap(*a, **k):
         pytest.fail("force_download must not take the local_files_only fast path")
 
@@ -2144,7 +2044,6 @@ def test_force_download_skips_fast_path_and_threads(monkeypatch):
 
 
 def test_force_download_file_skips_cache_probe(monkeypatch, tmp_path):
-    """The single-file path also skips the cached-blob short-circuit and threads force_download through."""
     cached = tmp_path / "cached.gguf"
     cached.write_bytes(b"\0" * 8)
     monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda *a, **k: str(cached))
@@ -2185,7 +2084,7 @@ def test_default_leaves_xet_enabled():
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
-        env = {"PATH": _safe_path()},  # no HF_HUB_DISABLE_XET
+        env = {"PATH": _safe_path()},
         capture_output = True,
         text = True,
     )
@@ -2195,9 +2094,7 @@ def test_default_leaves_xet_enabled():
     )
 
 
-# Exported Xet knobs + child-leak safety + malformed-index resilience.
 def test_xet_availability_and_disable_helpers(monkeypatch):
-    """child_should_disable_xet reads the per-worker flag; xet_force_disabled honors every env knob; is_hf_xet_available probes importability."""
     assert xf.child_should_disable_xet({"disable_xet": True}) is True
     assert xf.child_should_disable_xet({"disable_xet": False}) is False
     assert xf.child_should_disable_xet({}) is False
@@ -2218,11 +2115,10 @@ def test_xet_availability_and_disable_helpers(monkeypatch):
         raise ImportError("boom")
 
     monkeypatch.setattr(xf.importlib.util, "find_spec", _raise)
-    assert xf.is_hf_xet_available() is False  # a probe exception -> unavailable
+    assert xf.is_hf_xet_available() is False
 
 
 def test_run_attempt_terminates_child_if_watchdog_start_raises(monkeypatch):
-    """If start_watchdog raises after the child spawned, the child is still reaped (no leak) and the error propagates."""
     rec = {"terminated": False}
 
     class _AliveProc:
@@ -2268,29 +2164,24 @@ def test_run_attempt_terminates_child_if_watchdog_start_raises(monkeypatch):
             repo_type = "model", disable_xet = False, cancel_event = None,
             stall_timeout = 0.2, interval = 0.05, grace_period = 0.05, on_status = None,
         )
-    assert rec["terminated"] is True  # child reaped despite the watchdog-start failure
+    assert rec["terminated"] is True
 
 
-# Codex review round: scoped completeness, weightless named files, type preservation.
 def test_requested_named_files_present_exact_request(tmp_path):
-    """An EXACT-named weightless request requires its named file on disk; a glob list or no allow_patterns is best-effort."""
     snap = tmp_path / "snap"
     snap.mkdir()
     (snap / "config.json").write_text("{}")
     assert hcs.requested_named_files_present(snap, allow_patterns = ["tokenizer.json"]) is False
     (snap / "tokenizer.json").write_text("{}")
     assert hcs.requested_named_files_present(snap, allow_patterns = ["tokenizer.json"]) is True
-    # A glob list is best-effort: a missing optional file does not fail it.
     assert hcs.requested_named_files_present(snap, allow_patterns = ["tokenizer*", "vocab.txt"]) is True
     assert hcs.requested_named_files_present(snap) is True
-    # An ignore-filtered name is not requested, so its absence does not fail.
     assert hcs.requested_named_files_present(
         snap, allow_patterns = ["tokenizer.json", "absent.json"], ignore_patterns = ["absent.json"]
     ) is True
 
 
 def test_deterministic_oserror_type_preserved(monkeypatch):
-    """A deterministic disk-full OSError is re-raised as OSError across the spawn boundary, not flattened to RuntimeError."""
     fake = _install(monkeypatch, [("error", "OSError: [Errno 28] No space left on device")])
     with pytest.raises(OSError, match = "No space left"):
         xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
@@ -2298,7 +2189,6 @@ def test_deterministic_oserror_type_preserved(monkeypatch):
 
 
 def test_unknown_error_falls_back_to_runtimeerror(monkeypatch):
-    """An unrecognized error class name surfaces as RuntimeError without a fallback; only known Hub/OS types are reconstructed."""
     fake = _install(monkeypatch, [("error", "SomeWeirdError: kaboom")])
     with pytest.raises(RuntimeError, match = "kaboom"):
         xf.hf_hub_download_with_xet_fallback(DL_REPO, FILE, None)
@@ -2306,7 +2196,6 @@ def test_unknown_error_falls_back_to_runtimeerror(monkeypatch):
 
 
 def test_resolve_exception_class_maps_known_names():
-    """The map resolves known deterministic Hub error names + OSError, and returns None for an unknown name."""
     assert xf._resolve_exception_class("OSError") is OSError
     cls = xf._resolve_exception_class("RepositoryNotFoundError")
     assert cls is not None and issubclass(cls, BaseException)
@@ -2314,9 +2203,8 @@ def test_resolve_exception_class_maps_known_names():
 
 
 def test_error_type_preserved_when_constructor_needs_kwarg(monkeypatch):
-    """A Hub error whose constructor rejects a lone positional string is still re-raised with its type via an __init__-bypassing reconstruction."""
     class PickyHubError(Exception):
-        def __init__(self, message, *, response):  # response required + keyword-only
+        def __init__(self, message, *, response):
             super().__init__(message)
             self.response = response
 
@@ -2331,7 +2219,6 @@ def test_error_type_preserved_when_constructor_needs_kwarg(monkeypatch):
 
 
 def test_instantiate_preserving_type_paths():
-    """Layered reconstruction: a normal constructor is used when it accepts a string, else the __new__ bypass; both carry the message."""
     class Plain(Exception):
         pass
 
@@ -2345,7 +2232,6 @@ def test_instantiate_preserving_type_paths():
         assert "the message" in str(exc)
 
 
-# Codex round: dir/ wildcard, logical-weight grouping post-download, errno preservation.
 def test_parse_errno():
     assert xf._parse_errno("OSError: [Errno 28] No space left on device") == 28
     assert xf._parse_errno("OSError: [Errno 122] Disk quota exceeded") == 122
@@ -2353,7 +2239,6 @@ def test_parse_errno():
 
 
 def test_oserror_errno_preserved(monkeypatch):
-    """A disk-full child OSError keeps its errno (ENOSPC) across the spawn boundary, not errno=None."""
     import errno as _errno
 
     fake = _install(monkeypatch, [("error", "OSError: [Errno 28] No space left on device")])
@@ -2364,7 +2249,6 @@ def test_oserror_errno_preserved(monkeypatch):
 
 
 def test_oserror_subclass_errno_preserved(monkeypatch):
-    """An OSError subclass (PermissionError) keeps both its type and errno across the spawn boundary; the message is not double-prefixed."""
     import errno as _errno
 
     fake = _install(monkeypatch, [("error", "PermissionError: [Errno 13] Permission denied")])
@@ -2376,14 +2260,13 @@ def test_oserror_subclass_errno_preserved(monkeypatch):
 
 
 def test_raise_child_error_errno_only_for_builtin_oserror():
-    """errno is preserved only for a BUILTIN OSError type; a non-builtin OSError subclass (e.g. HfHubHTTPError) with a bracketed [Errno N] gets no spurious errno."""
+    """Only builtin OSError types get errno; subclasses like HfHubHTTPError must not."""
     with pytest.raises(FileNotFoundError) as excinfo:
         xf._raise_child_error("FileNotFoundError: [Errno 2] No such file or directory")
     assert excinfo.value.errno == 2
 
-    # Non-builtin OSError subclass whose message merely contains a bracketed [Errno N].
     class _FakeHubHTTPError(OSError):
-        def __init__(self, message):  # single-arg, like hf_hub's error types
+        def __init__(self, message):
             super().__init__(message)
 
     orig = xf._resolve_exception_class
@@ -2398,9 +2281,7 @@ def test_raise_child_error_errno_only_for_builtin_oserror():
         xf._resolve_exception_class = orig
 
 
-# Spawn-safety regressions: failed-spawn queue cleanup + disable-Xet env-race lock.
 def test_failed_spawn_closes_result_queue(monkeypatch):
-    """R2-2: if proc.start() raises, the result_queue's pipe fds (allocated before the spawn) are closed, not leaked."""
     closed = {"cancel_join": False, "close": False}
 
     class _FakeQueue:
@@ -2444,12 +2325,11 @@ def test_failed_spawn_closes_result_queue(monkeypatch):
 
 
 def test_disable_xet_read_under_spawn_lock(monkeypatch):
-    """R2-1: xet_force_disabled() is read while holding _SPAWN_ENV_LOCK, so a concurrent spawn's transient HF_HUB_DISABLE_XET=1 is not observed."""
     seen = {}
     real = xf.xet_force_disabled
 
     def _spy():
-        # A non-reentrant Lock's non-blocking acquire fails iff the read is inside `with _SPAWN_ENV_LOCK:`.
+        # A non-blocking acquire of this non-reentrant lock fails only if the read is under it.
         got = xf._SPAWN_ENV_LOCK.acquire(blocking = False)
         if got:
             xf._SPAWN_ENV_LOCK.release()
@@ -2476,9 +2356,7 @@ def test_disable_xet_read_under_spawn_lock(monkeypatch):
     assert seen.get("held") is True
 
 
-# Conservative fast-path gate + pre/post-download acceptance split. The gate fast-paths ONLY the
-# unambiguous canonical model cache, deferring everything else to the watched child. Pre-download
-# (skip the child?) and post-download (accept the result?) are asymmetric: strict pre, lenient post.
+# The cache-skip check before download is strict; accepting a downloaded result is lenient.
 def _mk_snapshot(tmp_path, name):
     blob = tmp_path / "_blob"
     if not blob.exists():
@@ -2489,7 +2367,6 @@ def _mk_snapshot(tmp_path, name):
 
 
 def test_gate_fast_paths_canonical_single_file(tmp_path):
-    """A complete, unpatterned single-file model cache is fast-path eligible."""
     snap, blob = _mk_snapshot(tmp_path, "single")
     (snap / "model.safetensors").symlink_to(blob)
     (snap / "config.json").write_text("{}")
@@ -2497,17 +2374,16 @@ def test_gate_fast_paths_canonical_single_file(tmp_path):
 
 
 def test_gate_fast_paths_canonical_sharded_with_index(tmp_path):
-    """A complete sharded model with its index is fast-path eligible; without the index or with a listed shard missing, it is not."""
     snap, blob = _mk_snapshot(tmp_path, "shard")
     (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model-00002-of-00002.safetensors").symlink_to(blob)
-    assert hcs.snapshot_dir_is_complete(snap) is False          # numbered shards, no index
+    assert hcs.snapshot_dir_is_complete(snap) is False
     (snap / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors",
                                    "b": "model-00002-of-00002.safetensors"}}))
     assert hcs.snapshot_dir_is_complete(snap) is True
     snap2, _ = _mk_snapshot(tmp_path, "shard2")
-    (snap2 / "model-00001-of-00002.safetensors").symlink_to(blob)  # shard 2 absent
+    (snap2 / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap2 / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors",
                                    "b": "model-00002-of-00002.safetensors"}}))
@@ -2515,7 +2391,6 @@ def test_gate_fast_paths_canonical_sharded_with_index(tmp_path):
 
 
 def test_shard_index_with_non_string_value_is_incomplete(tmp_path):
-    """A shard index mapping a tensor to a non-string value (null) is incomplete: fail closed and defer to the child."""
     snap, blob = _mk_snapshot(tmp_path, "badindex")
     (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text(
@@ -2525,13 +2400,12 @@ def test_shard_index_with_non_string_value_is_incomplete(tmp_path):
 
 
 def test_gate_defers_incomplete_preferred_index_masked_by_complete_bin(tmp_path):
-    """An incomplete safetensors index (probed before the bin) is not masked by a complete bin; the gate defers unless safetensors is ignored."""
     snap, blob = _mk_snapshot(tmp_path, "prefidx")
-    (snap / "model-00001-of-00002.safetensors").symlink_to(blob)  # ST shard 2 absent -> incomplete index
+    (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors",
                                    "b": "model-00002-of-00002.safetensors"}}))
-    (snap / "pytorch_model.bin").symlink_to(blob)  # complete bin co-resident
+    (snap / "pytorch_model.bin").symlink_to(blob)
     assert hcs.snapshot_dir_is_complete(snap) is False  # load prefers the incomplete safetensors
     assert hcs.snapshot_dir_is_complete(snap, ignore_patterns = ["*.safetensors"]) is True
     (snap / "model-00002-of-00002.safetensors").symlink_to(blob)
@@ -2539,7 +2413,6 @@ def test_gate_defers_incomplete_preferred_index_masked_by_complete_bin(tmp_path)
 
 
 def test_gate_rejects_sharded_adapter_only_root_cache(tmp_path):
-    """A complete sharded adapter at root is not a canonical base model, so an adapter-only cache defers to the child."""
     assert hcs._is_canonical_weight_shard_index("adapter_model.safetensors.index.json") is False
     assert hcs._is_canonical_weight_shard_index("model.safetensors.index.json") is True
     assert hcs._is_canonical_weight_shard_index("pytorch_model.bin.index.json") is True
@@ -2562,7 +2435,6 @@ def test_gate_rejects_config_only(tmp_path):
 
 
 def test_gate_rejects_diffusers_marker(tmp_path):
-    """A diffusers pipeline (root model_index.json) is never fast-pathed, even with a root-level weight present."""
     snap, blob = _mk_snapshot(tmp_path, "diff")
     (snap / "model_index.json").write_text("{}")
     (snap / "model.safetensors").symlink_to(blob)
@@ -2570,7 +2442,6 @@ def test_gate_rejects_diffusers_marker(tmp_path):
 
 
 def test_gate_rejects_any_allow_pattern(tmp_path):
-    """Any allow_patterns makes the request non-trivial, so no fast-path."""
     snap, blob = _mk_snapshot(tmp_path, "pat")
     (snap / "model.safetensors").symlink_to(blob)
     assert hcs.snapshot_dir_is_complete(snap, allow_patterns = ["*.safetensors"]) is False
@@ -2578,12 +2449,11 @@ def test_gate_rejects_any_allow_pattern(tmp_path):
 
 
 def test_gate_eligible_under_ignore_patterns(tmp_path):
-    """allow=None with any ignore patterns stays eligible: ignores that drop other formats cannot make an incomplete cache read complete."""
     snap, blob = _mk_snapshot(tmp_path, "ign")
     (snap / "model.safetensors").symlink_to(blob)
     assert hcs.snapshot_dir_is_complete(snap, ignore_patterns = ["*/*.safetensors", "*/*.bin"]) is True
     assert hcs.snapshot_dir_is_complete(snap, ignore_patterns = ["*.onnx"]) is True
-    # The real unsloth bare-from_pretrained ignore list; the warm root model.safetensors must still fast-path.
+    # The real unsloth bare from_pretrained ignore list.
     unsloth_ignore = [
         "*.onnx", "*.h5", "*.msgpack", "*.tflite", "*.mlmodel", "*.gguf", "*.pt", "*.pth",
         "*.ckpt", "optimizer.*", "scheduler.*", "rng_state*", "trainer_state.json",
@@ -2601,22 +2471,21 @@ def test_gate_rejects_broken_symlink(tmp_path):
 
 def test_request_can_include_weights_trim_semantics():
     r = hcs.request_can_include_weights
-    assert r(None, None) is True                              # bare unpatterned
-    assert r(None, ["*/*.safetensors", "*/*.bin"]) is True    # subdir ignore (common bare)
-    assert r(["*.safetensors"], None) is True                 # weight glob
-    assert r(["model.fp16.safetensors"], None) is True        # variant exact weight
-    assert r(["unet/*"], None) is True                        # subfolder weight glob
-    assert r(["model.gguf"], None) is True                    # gguf is a weight
-    assert r(["config.json", "tokenizer.json", "*.py"], None) is False  # tokenizer-only
-    assert r(["adapter_model*", "adapter_config.json"], None) is True   # adapter
-    assert r([], None) is False                               # empty allow selects nothing
+    assert r(None, None) is True
+    assert r(None, ["*/*.safetensors", "*/*.bin"]) is True
+    assert r(["*.safetensors"], None) is True
+    assert r(["model.fp16.safetensors"], None) is True
+    assert r(["unet/*"], None) is True
+    assert r(["model.gguf"], None) is True
+    assert r(["config.json", "tokenizer.json", "*.py"], None) is False
+    assert r(["adapter_model*", "adapter_config.json"], None) is True
+    assert r([], None) is False
 
 
 def test_request_can_include_weights_partial_ignore_strip_is_weight_bearing():
-    """An ignore-only request is weightless only when it strips EVERY weight format; a partial strip stays weight-bearing."""
     r = hcs.request_can_include_weights
-    assert r(None, ["model.safetensors", "pytorch_model.bin"]) is True  # variant / other-format survives
-    assert r(None, ["*.safetensors", "*.bin"]) is True                  # .pt / .gguf / .pth / ... survive
+    assert r(None, ["model.safetensors", "pytorch_model.bin"]) is True
+    assert r(None, ["*.safetensors", "*.bin"]) is True
     all_formats = ["*.safetensors", "*.bin", "*.pt", "*.pth", "*.gguf", "*.ckpt",
                    "*.onnx", "*.msgpack", "*.h5", "*.pdparams"]
     assert r(None, all_formats) is False
@@ -2630,7 +2499,6 @@ def test_pre_download_skips_complete_model(tmp_path):
 
 
 def test_pre_download_defers_variant_on_canonical_cache(tmp_path):
-    """A variant load reads model.<variant>.safetensors, so a canonical-only cache does not fast-path a variant request (but does with no variant)."""
     snap, blob = _mk_snapshot(tmp_path, "var")
     (snap / "model.safetensors").symlink_to(blob)
     assert xf._cache_can_skip_download(
@@ -2641,21 +2509,18 @@ def test_pre_download_defers_variant_on_canonical_cache(tmp_path):
 
 
 def test_pre_download_defers_bin_only_when_safetensors_preferred(tmp_path):
-    """A default load probes model.safetensors before the bin, so the strict pre-gate defers a bin-only cache; the lenient post path accepts a finished bin-only download."""
+    """The strict pre-download check defers a bin-only cache; post-download accepts it."""
     snap, blob = _mk_snapshot(tmp_path, "binonly")
     (snap / "config.json").write_text("{}")
     (snap / "pytorch_model.bin").symlink_to(blob)
-    # PRE: safetensors preferred (not ignored) + bin-only -> defer.
     assert xf._cache_can_skip_download(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
-    # PRE: safetensors ignored -> the bin cache fast-paths.
     assert xf._cache_can_skip_download(
         snap, repo_type = "model", allow_patterns = None,
         ignore_patterns = ["*.safetensors", "*.safetensors.index.json"]) is True
     (snap / "model.safetensors").symlink_to(blob)
     assert xf._cache_can_skip_download(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    # POST is lenient: a finished bin-only download is accepted.
     snap2, blob2 = _mk_snapshot(tmp_path, "binonly_post")
     (snap2 / "config.json").write_text("{}")
     (snap2 / "pytorch_model.bin").symlink_to(blob2)
@@ -2672,7 +2537,6 @@ def test_pre_download_defers_bin_only_when_safetensors_preferred(tmp_path):
 
 
 def test_pre_download_does_not_skip_diffusers_but_post_accepts(tmp_path):
-    """Pre/post asymmetry: a diffusers warm is not fast-pathed, but the same complete result is accepted post-download."""
     snap, blob = _mk_snapshot(tmp_path, "diff")
     (snap / "model_index.json").write_text("{}")
     comp = snap / "unet"
@@ -2685,14 +2549,9 @@ def test_pre_download_does_not_skip_diffusers_but_post_accepts(tmp_path):
 
 
 def test_post_accepts_nonstandard_sharded_safetensors_names(tmp_path):
-    """Regression for issue #889: unsloth/Qwen3.5-4B shards its safetensors with a NON-standard name that
-    keeps the format suffix in the middle (model.safetensors-00001-of-00002.safetensors), referenced that
-    way by model.safetensors.index.json. transformers enumerates the weight through the index, so the
-    post-download gate must accept it rather than raise a spurious DownloadStallError. Shard completeness
-    is still enforced: a missing shard is rejected, and the standard sharded layout is unaffected."""
+    """Issue #889: shard names like model.safetensors-00001-of-00002.safetensors must pass via the index."""
     shards = ["model.safetensors-00001-of-00002.safetensors",
               "model.safetensors-00002-of-00002.safetensors"]
-    # Complete cache with the non-standard shard names -> accepted (the #889 fix).
     snap, blob = _mk_snapshot(tmp_path, "qwen35_nonstd")
     (snap / "config.json").write_text("{}")
     for s in shards:
@@ -2702,7 +2561,6 @@ def test_post_accepts_nonstandard_sharded_safetensors_names(tmp_path):
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
 
-    # Same layout but one shard missing -> still rejected (Invariant B validates via the index).
     snap2, blob2 = _mk_snapshot(tmp_path, "qwen35_nonstd_missing")
     (snap2 / "config.json").write_text("{}")
     (snap2 / shards[0]).symlink_to(blob2)
@@ -2723,26 +2581,21 @@ def test_post_accepts_nonstandard_sharded_safetensors_names(tmp_path):
 
 
 def test_pre_download_defers_sentence_transformers_missing_subfolder_weight(tmp_path):
-    """A sentence-transformers model reads a weight-bearing subfolder module (2_Dense) the canonical root
-    gate does not check, so a partial cache holding the root weight but missing the 2_Dense weight must
-    defer to the child (else the ST load fetches it over un-killable Xet). A weightless module (Pooling)
-    needs no weight, and a complete ST cache still fast-paths."""
     def _modules(*mods):
         return json.dumps([
             {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
             *mods,
         ])
 
-    # Partial: root weight present, 2_Dense declared but its weight missing -> defer.
     snap, blob = _mk_snapshot(tmp_path, "st_partial")
     (snap / "model.safetensors").symlink_to(blob)
     (snap / "modules.json").write_text(_modules(
         {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
         {"idx": 2, "name": "2", "path": "2_Dense", "type": "sentence_transformers.models.Dense"}))
     (snap / "1_Pooling").mkdir()
-    (snap / "1_Pooling" / "config.json").write_text("{}")  # pooling: config only, no weight
+    (snap / "1_Pooling" / "config.json").write_text("{}")
     (snap / "2_Dense").mkdir()
-    (snap / "2_Dense" / "config.json").write_text("{}")    # dense config present, WEIGHT MISSING
+    (snap / "2_Dense" / "config.json").write_text("{}")
     assert xf._cache_can_skip_download(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
 
@@ -2750,7 +2603,6 @@ def test_pre_download_defers_sentence_transformers_missing_subfolder_weight(tmp_
     assert xf._cache_can_skip_download(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
 
-    # Pooling-only ST (no weight-bearing subfolder module) -> fast-path on the root weight alone.
     snap2, blob2 = _mk_snapshot(tmp_path, "st_pooling_only")
     (snap2 / "model.safetensors").symlink_to(blob2)
     (snap2 / "modules.json").write_text(_modules(
@@ -2760,8 +2612,7 @@ def test_pre_download_defers_sentence_transformers_missing_subfolder_weight(tmp_
     assert xf._cache_can_skip_download(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
 
-    # A bin-only Dense subfolder DEFERS under the default safetensors-preferred gate (the load could fetch
-    # 2_Dense/model.safetensors over Xet), but fast-paths when safetensors is ignored (bin is the read format).
+    # The default load could fetch 2_Dense/model.safetensors over Xet, so bin-only defers.
     snap3, blob3 = _mk_snapshot(tmp_path, "st_dense_bin")
     (snap3 / "model.safetensors").symlink_to(blob3)
     (snap3 / "pytorch_model.bin").symlink_to(blob3)
@@ -2777,9 +2628,6 @@ def test_pre_download_defers_sentence_transformers_missing_subfolder_weight(tmp_
 
 
 def test_post_download_rejects_sentence_transformers_missing_known_subfolder_weight(tmp_path):
-    """POST mirrors the ST subfolder guard but leniently: a KNOWN weight-bearing module (2_Dense) missing
-    its weight is rejected so it retries over HTTP, while an UNKNOWN / custom module type with no weight
-    must NOT false-reject a finished download."""
     def _modules(*mods):
         return json.dumps([
             {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
@@ -2791,26 +2639,25 @@ def test_post_download_rejects_sentence_transformers_missing_known_subfolder_wei
     (snap / "modules.json").write_text(_modules(
         {"idx": 1, "name": "1", "path": "2_Dense", "type": "sentence_transformers.models.Dense"}))
     (snap / "2_Dense").mkdir()
-    (snap / "2_Dense" / "config.json").write_text("{}")  # config only, weight missing
+    (snap / "2_Dense" / "config.json").write_text("{}")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
     (snap / "2_Dense" / "model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
 
-    # An UNKNOWN module type (genuinely weightless custom module) with no weight must NOT be rejected POST.
+    # Post-download must not reject an unknown module type that has no weight.
     snap2, blob2 = _mk_snapshot(tmp_path, "st_post_unknown_weightless")
     (snap2 / "model.safetensors").symlink_to(blob2)
     (snap2 / "modules.json").write_text(_modules(
         {"idx": 1, "name": "1", "path": "3_Custom", "type": "my_pkg.CustomWeightless"}))
     (snap2 / "3_Custom").mkdir()
-    (snap2 / "3_Custom" / "config.json").write_text("{}")  # no weight, unknown type
+    (snap2 / "3_Custom" / "config.json").write_text("{}")
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
 
 
 def test_post_download_rejects_config_only_model(tmp_path):
-    """A model warm returning no weight (stale config-only snapshot) is rejected post-download and retried."""
     snap, _ = _mk_snapshot(tmp_path, "cfg")
     (snap / "config.json").write_text("{}")
     assert xf._download_result_usable(
@@ -2818,7 +2665,6 @@ def test_post_download_rejects_config_only_model(tmp_path):
 
 
 def test_post_download_rejects_ignored_only_format(tmp_path):
-    """A safetensors load (ignore=['*.bin']) whose result kept only the ignored .bin is rejected (the weight check applies the ignore filter)."""
     snap, blob = _mk_snapshot(tmp_path, "ignfmt")
     (snap / "pytorch_model.bin").symlink_to(blob)
     assert xf._download_result_usable(
@@ -2829,7 +2675,6 @@ def test_post_download_rejects_ignored_only_format(tmp_path):
 
 
 def test_post_download_rejects_canonical_only_for_variant(tmp_path):
-    """A variant load whose result kept only the canonical (non-variant) weight is rejected; a present variant weight is accepted."""
     snap, blob = _mk_snapshot(tmp_path, "varpost")
     (snap / "model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
@@ -2851,10 +2696,7 @@ def test_post_download_rejects_canonical_only_for_variant(tmp_path):
 
 
 def test_post_accepts_nonstandard_sharded_variant_names(tmp_path):
-    """Variant analog of #889: a variant sharded with NON-standard shard names the variant-weight regex
-    misses (the format suffix kept in the middle) is enumerated through model.safetensors.index.fp16.json,
-    so the post-download gate must accept it rather than raise a spurious DownloadStallError. Shard
-    completeness is still enforced via the index: a missing shard is rejected."""
+    """Variant analog of #889: non-standard shard names are found only through the variant index."""
     shards = ["model.fp16.safetensors-00001-of-00002.safetensors",
               "model.fp16.safetensors-00002-of-00002.safetensors"]
     snap, blob = _mk_snapshot(tmp_path, "varnonstd")
@@ -2867,7 +2709,6 @@ def test_post_accepts_nonstandard_sharded_variant_names(tmp_path):
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is True
 
-    # Same layout but one shard missing -> still rejected (Invariant B validates via the index).
     snap2, blob2 = _mk_snapshot(tmp_path, "varnonstd_missing")
     (snap2 / "config.json").write_text("{}")
     (snap2 / shards[0]).symlink_to(blob2)
@@ -2877,7 +2718,6 @@ def test_post_accepts_nonstandard_sharded_variant_names(tmp_path):
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is False
 
-    # The variant index does not rescue when its format is ignored (load reads .bin only).
     snap3, blob3 = _mk_snapshot(tmp_path, "varnonstd_ignored")
     (snap3 / "config.json").write_text("{}")
     for s in shards:
@@ -2890,11 +2730,10 @@ def test_post_accepts_nonstandard_sharded_variant_names(tmp_path):
 
 
 def test_post_download_rejects_patterned_canonical_only_for_variant(tmp_path):
-    """The variant check applies to the patterned branch too: a subfolder variant request kept only the canonical weight is rejected."""
     snap, blob = _mk_snapshot(tmp_path, "subvar")
     sub = snap / "weights"
     sub.mkdir()
-    (sub / "model.safetensors").symlink_to(blob)  # canonical only, no variant
+    (sub / "model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["weights/*"], ignore_patterns = None,
         variant = "fp16") is False
@@ -2913,16 +2752,14 @@ def test_post_download_rejects_patterned_canonical_only_for_variant(tmp_path):
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = ["weights/*"], ignore_patterns = None,
         variant = "fp16") is True
-    # A lone variant shard with no index is an incomplete set -> rejected.
     snap2b, blob2b = _mk_snapshot(tmp_path, "subvarshard_lone")
     (snap2b / "weights").mkdir()
     (snap2b / "weights" / "model.fp16-00001-of-00002.safetensors").symlink_to(blob2b)
     assert xf._download_result_usable(
         snap2b, repo_type = "model", allow_patterns = ["weights/*"], ignore_patterns = None,
         variant = "fp16") is False
-    # An out-of-scope variant weight does not satisfy an in-scope variant request.
     snap3, blob3 = _mk_snapshot(tmp_path, "subvaroos")
-    (snap3 / "model.fp16.safetensors").symlink_to(blob3)  # at root, but request scopes to weights/
+    (snap3 / "model.fp16.safetensors").symlink_to(blob3)
     (snap3 / "weights").mkdir()
     (snap3 / "weights" / "model.safetensors").symlink_to(blob3)
     assert xf._download_result_usable(
@@ -2931,7 +2768,6 @@ def test_post_download_rejects_patterned_canonical_only_for_variant(tmp_path):
 
 
 def test_post_download_rejects_variant_only_diffusers_for_plain_load(tmp_path):
-    """A plain diffusers warm (variant=None) whose result kept only variant component weights is rejected; complete plain / both-format pipelines are accepted."""
     def _mi(**comps):
         data = {"_class_name": "StableDiffusionPipeline", "_diffusers_version": "0.21.0"}
         data.update(comps)
@@ -2956,14 +2792,12 @@ def test_post_download_rejects_variant_only_diffusers_for_plain_load(tmp_path):
         (snap2 / comp / "diffusion_pytorch_model.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None, variant = None) is True
-    # a pipeline shipping both plain + fp16 in a component is accepted for a plain load.
     (snap2 / "unet" / "diffusion_pytorch_model.fp16.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None, variant = None) is True
 
 
 def test_post_download_rejects_incomplete_sharded_glob(tmp_path):
-    """A globbed weight request (allow=['*.safetensors']) with a shard index missing a shard is rejected (globs get the same shard-completeness check)."""
     snap, blob = _mk_snapshot(tmp_path, "shardglob")
     (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text(
@@ -2977,14 +2811,12 @@ def test_post_download_rejects_incomplete_sharded_glob(tmp_path):
 
 
 def test_post_download_accepts_patterned_with_coresident_partial_canonical_shards(tmp_path):
-    """A complete patterned download is accepted even with an unrelated partial canonical base shard set co-resident at root."""
     def _partial_base_shards(snap, blob):
-        (snap / "model-00001-of-00002.safetensors").symlink_to(blob)             # shard 1 present
-        (snap / "model-00002-of-00002.safetensors").symlink_to(snap / "MISSING")  # dangling shard 2
+        (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
+        (snap / "model-00002-of-00002.safetensors").symlink_to(snap / "MISSING")
         (snap / "model.safetensors.index.json").write_text(json.dumps(
             {"weight_map": {"a": "model-00001-of-00002.safetensors",
                             "b": "model-00002-of-00002.safetensors"}}))
-    # Adapter request completes; co-resident partial base shards must not reject it.
     snap, blob = _mk_snapshot(tmp_path, "adapter_coresident")
     (snap / "adapter_model.safetensors").symlink_to(blob)
     (snap / "adapter_config.json").write_text("{}")
@@ -2993,7 +2825,6 @@ def test_post_download_accepts_patterned_with_coresident_partial_canonical_shard
         snap, repo_type = "model",
         allow_patterns = ["adapter_model.safetensors", "adapter_config.json", "*.json"],
         ignore_patterns = None) is True
-    # gguf request completes; same co-resident partial base shards.
     snap2, blob2 = _mk_snapshot(tmp_path, "gguf_coresident")
     (snap2 / "model.Q4_K_M.gguf").symlink_to(blob2)
     (snap2 / "config.json").write_text("{}")
@@ -3002,7 +2833,6 @@ def test_post_download_accepts_patterned_with_coresident_partial_canonical_shard
         snap2, repo_type = "model",
         allow_patterns = ["model.Q4_K_M.gguf", "config.json", "*.json"],
         ignore_patterns = None) is True
-    # A globbed weight request that DOES select canonical root shards still gets the gate.
     snap3, blob3 = _mk_snapshot(tmp_path, "glob_still_gated")
     _partial_base_shards(snap3, blob3)
     assert xf._download_result_usable(
@@ -3010,14 +2840,13 @@ def test_post_download_accepts_patterned_with_coresident_partial_canonical_shard
 
 
 def test_post_download_rejects_incomplete_ignored_format_shards(tmp_path):
-    """A load ignoring safetensors (reads .bin) with a complete ST set but incomplete .bin set is rejected (the shard gate applies the ignore filter)."""
     snap, blob = _mk_snapshot(tmp_path, "ignored_format_shards")
     (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model-00002-of-00002.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "model-00001-of-00002.safetensors",
                         "b": "model-00002-of-00002.safetensors"}}))
-    (snap / "pytorch_model-00001-of-00002.bin").symlink_to(blob)  # bin shard 1 only, no index/shard 2
+    (snap / "pytorch_model-00001-of-00002.bin").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None,
         ignore_patterns = ["*.safetensors"]) is False
@@ -3026,16 +2855,14 @@ def test_post_download_rejects_incomplete_ignored_format_shards(tmp_path):
 
 
 def test_post_download_rejects_incomplete_variant_shards(tmp_path):
-    """A variant load with a variant shard index missing a listed shard is rejected; a complete set and a single-file variant are accepted."""
     snap, blob = _mk_snapshot(tmp_path, "variant_incomplete")
-    (snap / "model.fp16-00001-of-00002.safetensors").symlink_to(blob)  # shard 1; shard 2 absent
+    (snap / "model.fp16-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.fp16.json").write_text(json.dumps(
         {"weight_map": {"a": "model.fp16-00001-of-00002.safetensors",
                         "b": "model.fp16-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is False
-    # A lone variant shard with no index is also incomplete.
     snap_noidx, blob_ni = _mk_snapshot(tmp_path, "variant_no_index")
     (snap_noidx / "model.fp16-00001-of-00002.safetensors").symlink_to(blob_ni)
     assert xf._download_result_usable(
@@ -3053,7 +2880,7 @@ def test_post_download_rejects_incomplete_variant_shards(tmp_path):
 
 
 def test_post_download_accepts_exact_named_shard_subset(tmp_path):
-    """An exact-named shard request is accepted once that file is present (the whole-checkpoint gate applies only to globbed warms); an absent named shard is rejected."""
+    """The whole-checkpoint shard gate applies only to globbed requests, not exact-named files."""
     snap, blob = _mk_snapshot(tmp_path, "exact_shard_present")
     (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
@@ -3067,7 +2894,6 @@ def test_post_download_accepts_exact_named_shard_subset(tmp_path):
 
 
 def test_post_download_accepts_from_tf_flax_weights(tmp_path):
-    """A from_tf/from_flax load (both PyTorch formats ignored) reading tf_model.h5 / flax_model.msgpack is accepted when complete."""
     ig = ["*.safetensors", "*.safetensors.index.json", "*.bin", "*.bin.index.json"]
     for wt in ("tf_model.h5", "flax_model.msgpack"):
         snap, blob = _mk_snapshot(tmp_path, f"tf_{wt}")
@@ -3079,7 +2905,6 @@ def test_post_download_accepts_from_tf_flax_weights(tmp_path):
     (snap / "config.json").write_text("{}")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = ig) is False
-    # A normal load (PyTorch format not ignored): a stray leftover h5 does not count, so an h5-only repo is rejected.
     snap, blob = _mk_snapshot(tmp_path, "stray_h5")
     (snap / "tf_model.h5").symlink_to(blob)
     assert xf._download_result_usable(
@@ -3087,7 +2912,6 @@ def test_post_download_accepts_from_tf_flax_weights(tmp_path):
 
 
 def test_post_download_checks_sharded_tf_flax_completeness(tmp_path):
-    """Sharded TF/Flax weights: a complete set (index + all shards) is accepted, an incomplete one (missing shard or lone shard, no index) rejected."""
     ig = ["*.safetensors", "*.safetensors.index.json", "*.bin", "*.bin.index.json"]
     for base, ext in (("tf_model", "h5"), ("flax_model", "msgpack")):
         idx = json.dumps({"weight_map": {"a": f"{base}-00001-of-00002.{ext}",
@@ -3110,8 +2934,6 @@ def test_post_download_checks_sharded_tf_flax_completeness(tmp_path):
 
 
 def test_post_download_checks_explicit_checkpoint_shard_completeness(tmp_path):
-    """An explicit checkpoint load (allow=['checkpoint-N/*']) reads its weights, so a lone shard there with no index is rejected; a complete set / untargeted leftover is fine."""
-    # Lone checkpoint shard, no index, explicitly requested -> rejected.
     snap, blob = _mk_snapshot(tmp_path, "ckpt_lone")
     (snap / "checkpoint-7").mkdir()
     (snap / "checkpoint-7" / "model-00001-of-00002.safetensors").symlink_to(blob)
@@ -3126,7 +2948,6 @@ def test_post_download_checks_explicit_checkpoint_shard_completeness(tmp_path):
                         "b": "model-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = ["checkpoint-7/*"], ignore_patterns = None) is True
-    # A leftover checkpoint the request does not target (subfolder=unet) must not reject a complete in-scope download.
     snap3, blob3 = _mk_snapshot(tmp_path, "ckpt_leftover")
     (snap3 / "unet").mkdir()
     (snap3 / "unet" / "diffusion_pytorch_model.safetensors").symlink_to(blob3)
@@ -3134,8 +2955,7 @@ def test_post_download_checks_explicit_checkpoint_shard_completeness(tmp_path):
     (snap3 / "checkpoint-7" / "model-00001-of-00002.safetensors").symlink_to(blob3)  # lone, but not read
     assert xf._download_result_usable(
         snap3, repo_type = "model", allow_patterns = ["unet/*"], ignore_patterns = None) is True
-    # A nested checkpoint the request targets (allow=['foo/checkpoint-7/*']) still rejects its lone
-    # shard: the scope check matches a checkpoint dir at any leading segment.
+    # The checkpoint scope check matches a checkpoint dir at any leading path segment.
     snap4, blob4 = _mk_snapshot(tmp_path, "ckpt_nested")
     (snap4 / "foo" / "checkpoint-7").mkdir(parents = True)
     (snap4 / "foo" / "checkpoint-7" / "model-00001-of-00002.safetensors").symlink_to(blob4)
@@ -3145,7 +2965,6 @@ def test_post_download_checks_explicit_checkpoint_shard_completeness(tmp_path):
 
 
 def test_post_download_accepts_exact_named_variant_shard_subset(tmp_path):
-    """An exact variant shard request is accepted once present (index/sibling absent); the exact-name escape applies to the variant branch too."""
     snap, blob = _mk_snapshot(tmp_path, "exact_var_shard")
     (snap / "model.fp16-00001-of-00002.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
@@ -3161,9 +2980,8 @@ def test_post_download_accepts_exact_named_variant_shard_subset(tmp_path):
 
 
 def test_post_download_rejects_patterned_incomplete_variant_shards(tmp_path):
-    """A globbed variant request with a lone root variant shard (no index) is rejected too; a complete in-scope set is accepted."""
     snap, blob = _mk_snapshot(tmp_path, "pat_var_incomplete")
-    (snap / "model.fp16-00001-of-00002.safetensors").symlink_to(blob)  # lone shard, no index
+    (snap / "model.fp16-00001-of-00002.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["*.safetensors"], ignore_patterns = None,
         variant = "fp16") is False
@@ -3177,7 +2995,6 @@ def test_post_download_rejects_patterned_incomplete_variant_shards(tmp_path):
 
 
 def test_post_download_applies_ignore_to_diffusers_components(tmp_path):
-    """A diffusers warm ignoring a format is not satisfied by a component weight in that ignored format (only unet/*.bin under ignore=['*.bin'] is rejected)."""
     snap, blob = _mk_snapshot(tmp_path, "diff_ignore")
     (snap / "model_index.json").write_text("{}")
     (snap / "unet").mkdir()
@@ -3190,12 +3007,11 @@ def test_post_download_applies_ignore_to_diffusers_components(tmp_path):
 
 
 def test_post_download_rejects_index_only_sharded_masked_by_bin(tmp_path):
-    """A safetensors index with none of its shards (index-only), co-resident with a complete bin, is rejected (the index is probed before the bin)."""
     snap, blob = _mk_snapshot(tmp_path, "index_only")
     (snap / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "model-00001-of-00002.safetensors",
                         "b": "model-00002-of-00002.safetensors"}}))
-    (snap / "pytorch_model.bin").symlink_to(blob)  # complete bin, no ST shards at all
+    (snap / "pytorch_model.bin").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
     assert xf._download_result_usable(
@@ -3203,38 +3019,34 @@ def test_post_download_rejects_index_only_sharded_masked_by_bin(tmp_path):
 
 
 def test_post_download_patterned_shard_check_honors_ignore(tmp_path):
-    """A patterned request ignoring safetensors selects the complete .bin; a co-resident incomplete ST set does not reject it (the check applies the ignore filter)."""
     snap, blob = _mk_snapshot(tmp_path, "pat_ignore")
-    (snap / "model-00001-of-00002.safetensors").symlink_to(blob)  # incomplete ST (shard 2 absent)
+    (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "model-00001-of-00002.safetensors",
                         "b": "model-00002-of-00002.safetensors"}}))
-    (snap / "pytorch_model.bin").symlink_to(blob)  # complete bin, the selected format
+    (snap / "pytorch_model.bin").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["*"], ignore_patterns = ["*.safetensors"]) is True
 
 
 def test_post_download_variant_root_shard_check_scoped_to_selection(tmp_path):
-    """A subfolder variant request with a complete selected weight is accepted even with a stale out-of-scope root variant shard co-resident."""
     snap, blob = _mk_snapshot(tmp_path, "var_scope")
     (snap / "unet").mkdir()
-    (snap / "unet" / "model.fp16.safetensors").symlink_to(blob)  # complete in-scope variant
-    (snap / "model.fp16-00001-of-00002.safetensors").symlink_to(blob)  # stale ROOT variant shard, oos
+    (snap / "unet" / "model.fp16.safetensors").symlink_to(blob)
+    (snap / "model.fp16-00001-of-00002.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["unet/*"], ignore_patterns = None,
         variant = "fp16") is True
-    # A GLOBBED root variant request DOES get the root variant-shard check.
     snap2, blob2 = _mk_snapshot(tmp_path, "var_scope_glob")
-    (snap2 / "model.fp16-00001-of-00002.safetensors").symlink_to(blob2)  # lone root variant shard
+    (snap2 / "model.fp16-00001-of-00002.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = ["*.safetensors"], ignore_patterns = None,
         variant = "fp16") is False
 
 
 def test_post_download_root_variant_weight_honors_ignore(tmp_path):
-    """A variant load ignoring .bin is not satisfied by a variant .bin (only model.fp16.bin under ignore=['*.bin'] is rejected)."""
     snap, blob = _mk_snapshot(tmp_path, "var_ignore")
-    (snap / "model.fp16.bin").symlink_to(blob)  # only the ignored-format variant
+    (snap / "model.fp16.bin").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = ["*.bin"],
         variant = "fp16") is False
@@ -3245,26 +3057,23 @@ def test_post_download_root_variant_weight_honors_ignore(tmp_path):
 
 
 def test_post_download_variant_shard_check_honors_ignore(tmp_path):
-    """A variant load ignoring .bin judges the variant shard set for the read format only: a complete ST variant beside a stale ignored .bin shard is accepted."""
     snap, blob = _mk_snapshot(tmp_path, "var_shard_ignore")
-    (snap / "model.fp16.safetensors").symlink_to(blob)                 # complete, the read format
-    (snap / "model.fp16-00001-of-00002.bin").symlink_to(blob)         # stale ignored .bin shard, no index
+    (snap / "model.fp16.safetensors").symlink_to(blob)
+    (snap / "model.fp16-00001-of-00002.bin").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = ["*.bin"],
         variant = "fp16") is True
-    # Without the ignore, the complete safetensors variant is preferred and read.
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
-        variant = "fp16") is True  # the complete safetensors variant is preferred and read
+        variant = "fp16") is True
 
 
 def test_post_download_rejects_variant_index_only_masked_by_bin(tmp_path):
-    """The variant analog of index-only: a variant ST index with none of its shards, beside a complete variant bin, is rejected."""
     snap, blob = _mk_snapshot(tmp_path, "var_index_only")
     (snap / "model.safetensors.index.fp16.json").write_text(json.dumps(
         {"weight_map": {"a": "model.fp16-00001-of-00002.safetensors",
                         "b": "model.fp16-00002-of-00002.safetensors"}}))
-    (snap / "pytorch_model.fp16.bin").symlink_to(blob)  # complete bin, no ST variant shards at all
+    (snap / "pytorch_model.fp16.bin").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is False
@@ -3274,10 +3083,9 @@ def test_post_download_rejects_variant_index_only_masked_by_bin(tmp_path):
 
 
 def test_post_download_rejects_incomplete_sharded_adapter(tmp_path):
-    """A PEFT adapter load whose partial has a sharded adapter index missing a shard is rejected (the selected-index check covers the non-model adapter index)."""
     snap, blob = _mk_snapshot(tmp_path, "adapter_incomplete")
     (snap / "adapter_config.json").write_text("{}")
-    (snap / "adapter_model-00001-of-00002.safetensors").symlink_to(blob)  # shard 1; shard 2 absent
+    (snap / "adapter_model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "adapter_model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "adapter_model-00001-of-00002.safetensors",
                         "b": "adapter_model-00002-of-00002.safetensors"}}))
@@ -3290,7 +3098,6 @@ def test_post_download_rejects_incomplete_sharded_adapter(tmp_path):
 
 
 def test_post_download_rejects_incomplete_component_subfolder_shards(tmp_path):
-    """A subfolder request (allow=['unet/*']) whose component has a shard index missing a shard is rejected (the selected-index check covers component subfolders)."""
     snap, blob = _mk_snapshot(tmp_path, "component_incomplete")
     (snap / "unet").mkdir()
     (snap / "unet" / "diffusion_pytorch_model-00001-of-00002.safetensors").symlink_to(blob)
@@ -3305,7 +3112,6 @@ def test_post_download_rejects_incomplete_component_subfolder_shards(tmp_path):
 
 
 def test_post_download_rejects_gguf_only_default_load(tmp_path):
-    """A default warm reads safetensors/bin, not GGUF, so a snapshot holding only a .gguf is rejected."""
     snap, blob = _mk_snapshot(tmp_path, "gguf_only")
     (snap / "model.Q4_K_M.gguf").symlink_to(blob)
     (snap / "config.json").write_text("{}")
@@ -3317,7 +3123,6 @@ def test_post_download_rejects_gguf_only_default_load(tmp_path):
 
 
 def test_post_download_rejects_adapter_variant_for_default_variant_load(tmp_path):
-    """A variant warm reads the root model variant, not an adapter variant, so an adapter-variant-only snapshot is rejected; the base variant present is accepted."""
     snap, blob = _mk_snapshot(tmp_path, "adapter_variant_only")
     (snap / "adapter_model.fp16.safetensors").symlink_to(blob)
     (snap / "adapter_config.json").write_text("{}")
@@ -3332,7 +3137,6 @@ def test_post_download_rejects_adapter_variant_for_default_variant_load(tmp_path
 
 
 def test_post_download_accepts_complete_diffusers_variant(tmp_path):
-    """A diffusers variant warm's weights are component-scoped, so a complete diffusers variant download is accepted; a non-variant-only pipeline does not satisfy a variant load."""
     snap, blob = _mk_snapshot(tmp_path, "diffusers_variant")
     (snap / "model_index.json").write_text("{}")
     (snap / "unet").mkdir()
@@ -3344,14 +3148,13 @@ def test_post_download_accepts_complete_diffusers_variant(tmp_path):
     snap2, blob2 = _mk_snapshot(tmp_path, "diffusers_variant_missing")
     (snap2 / "model_index.json").write_text("{}")
     (snap2 / "unet").mkdir()
-    (snap2 / "unet" / "diffusion_pytorch_model.safetensors").symlink_to(blob2)  # non-variant only
+    (snap2 / "unet" / "diffusion_pytorch_model.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is False
 
 
 def test_post_download_rejects_incomplete_diffusers_component_shards_unpatterned(tmp_path):
-    """An unpatterned diffusers warm rejects a component shard index listing an absent shard; plain and variant indexes are covered, a complete set accepted."""
     snap, blob = _mk_snapshot(tmp_path, "diffusers_comp_incomplete")
     (snap / "model_index.json").write_text("{}")
     (snap / "unet").mkdir()
@@ -3365,7 +3168,6 @@ def test_post_download_rejects_incomplete_diffusers_component_shards_unpatterned
     (snap / "unet" / "diffusion_pytorch_model-00002-of-00002.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    # Same for a variant component index (variant='fp16', unpatterned).
     snapv, blobv = _mk_snapshot(tmp_path, "diffusers_comp_variant_incomplete")
     (snapv / "model_index.json").write_text("{}")
     (snapv / "unet").mkdir()
@@ -3383,16 +3185,11 @@ def test_post_download_rejects_incomplete_diffusers_component_shards_unpatterned
 
 
 def test_post_accepts_nonstandard_sharded_diffusers_component_names(tmp_path):
-    """Diffusers analog of issue #889: a pipeline COMPONENT (unet/) sharded with the NON-standard name that
-    keeps the format suffix in the middle (diffusion_pytorch_model.safetensors-00001-of-00002.safetensors),
-    enumerated via unet/diffusion_pytorch_model.safetensors.index.json, must be accepted rather than raise a
-    spurious DownloadStallError. The presence check reads the component index like the root does; shard
-    completeness stays the component-shard check's job, and an ignored format is not rescued."""
+    """Issue #889: diffusers shard names may keep the format suffix mid-name, listed by the component index."""
     shards = ["diffusion_pytorch_model.safetensors-00001-of-00002.safetensors",
               "diffusion_pytorch_model.safetensors-00002-of-00002.safetensors"]
 
     def _pipe(name, present, index_name = "diffusion_pytorch_model.safetensors.index.json", weight_map = None):
-        # a pipeline declaring a model-style unet (sharded, under test) + a single-file vae.
         snap, blob = _mk_snapshot(tmp_path, name)
         (snap / "model_index.json").write_text(json.dumps(
             {"_class_name": "StableDiffusionPipeline",
@@ -3408,19 +3205,15 @@ def test_post_accepts_nonstandard_sharded_diffusers_component_names(tmp_path):
         (snap / "vae" / "diffusion_pytorch_model.safetensors").symlink_to(blob)
         return snap
 
-    # Complete non-standard unet shards -> accepted (the fix).
     assert xf._download_result_usable(
         _pipe("diff_nonstd", shards), repo_type = "model", allow_patterns = None,
         ignore_patterns = None) is True
-    # One shard missing -> still rejected (the component-shard check validates via the index).
     assert xf._download_result_usable(
         _pipe("diff_nonstd_missing", shards[:1]), repo_type = "model", allow_patterns = None,
         ignore_patterns = None) is False
-    # The index does not rescue when its format is ignored (the load reads .bin only, which is absent).
     assert xf._download_result_usable(
         _pipe("diff_nonstd_ignored", shards), repo_type = "model", allow_patterns = None,
         ignore_patterns = ["*.safetensors"]) is False
-    # Variant component enumerated via a variant index (diffusion_pytorch_model.safetensors.index.fp16.json).
     vshards = ["diffusion_pytorch_model.fp16.safetensors-00001-of-00002.safetensors",
                "diffusion_pytorch_model.fp16.safetensors-00002-of-00002.safetensors"]
     assert xf._download_result_usable(
@@ -3430,10 +3223,6 @@ def test_post_accepts_nonstandard_sharded_diffusers_component_names(tmp_path):
 
 
 def test_diffusers_component_index_review_hardening(tmp_path):
-    """Hardening of the component-index presence path: (a) a component-scoped ignore matches the component's
-    OWN base (not model.*), so ignoring unet/ weights leaves the component unproven; (b) a stale malformed
-    index sidecar is not accepted as a component index; (c) a variant load accepts a canonical FALLBACK
-    index only when its shards are complete (the variant completeness pass does not validate it)."""
     nonstd = ["diffusion_pytorch_model.safetensors-00001-of-00002.safetensors",
               "diffusion_pytorch_model.safetensors-00002-of-00002.safetensors"]
 
@@ -3455,15 +3244,12 @@ def test_diffusers_component_index_review_hardening(tmp_path):
         (snap / "vae" / vae_name).symlink_to(blob)
         return snap
 
-    # (a) a component-scoped ignore of the unet weights matches the real base -> unet has no read weight.
     assert xf._download_result_usable(
         _pipe("hard_ignore", nonstd), repo_type = "model", allow_patterns = None,
         ignore_patterns = ["unet/diffusion_pytorch_model*"]) is False
-    # (b) a malformed index sidecar is not a component index, so it cannot prove the unet weight.
     assert xf._download_result_usable(
         _pipe("hard_sidecar", nonstd, unet_index = "diffusion_pytorch_model.safetensors.index.fp16.extra.json"),
         repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
-    # (c) a variant load rejects an incomplete canonical fallback, accepts a complete one.
     assert xf._download_result_usable(
         _pipe("hard_var_missing", nonstd[:1], vae_name = "diffusion_pytorch_model.fp16.safetensors"),
         repo_type = "model", allow_patterns = None, ignore_patterns = None, variant = "fp16") is False
@@ -3473,16 +3259,16 @@ def test_diffusers_component_index_review_hardening(tmp_path):
 
 
 def test_post_download_single_safetensors_beats_stale_index(tmp_path):
-    """A complete single model.safetensors (probed before the index) beside a stale incomplete index is usable; a stale index with no single weight is breakage."""
+    """A single model.safetensors is probed before the index, so a stale index is harmless."""
     snap, blob = _mk_snapshot(tmp_path, "single_beats_index")
     (snap / "config.json").write_text("{}")
     (snap / "model.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "model-00001-of-00002.safetensors",
-                        "b": "model-00002-of-00002.safetensors"}}))  # shards absent
+                        "b": "model-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    assert hcs.snapshot_dir_is_complete(snap) is True  # the PRE gate agrees
+    assert hcs.snapshot_dir_is_complete(snap) is True
     snap2, _ = _mk_snapshot(tmp_path, "stale_index_only")
     (snap2 / "config.json").write_text("{}")
     (snap2 / "model.safetensors.index.json").write_text(json.dumps(
@@ -3493,7 +3279,6 @@ def test_post_download_single_safetensors_beats_stale_index(tmp_path):
 
 
 def test_post_download_rejects_noncanonical_root_weight_for_default_load(tmp_path):
-    """A default load probes only canonical names, so a cache holding only a non-canonical root weight (consolidated.safetensors) is rejected; the canonical weight present is accepted."""
     snap, blob = _mk_snapshot(tmp_path, "noncanonical")
     (snap / "config.json").write_text("{}")
     (snap / "consolidated.safetensors").symlink_to(blob)
@@ -3505,7 +3290,6 @@ def test_post_download_rejects_noncanonical_root_weight_for_default_load(tmp_pat
 
 
 def test_diffusers_component_check_scoped_to_declared_components(tmp_path):
-    """The component shard check is scoped to declared components: a stale undeclared subtree does not reject a complete pipeline; an incomplete declared component still does."""
     snap, blob = _mk_snapshot(tmp_path, "declared_scope")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "StableDiffusionPipeline",
@@ -3514,14 +3298,13 @@ def test_diffusers_component_check_scoped_to_declared_components(tmp_path):
         (snap / comp).mkdir()
         (snap / comp / "config.json").write_text("{}")
         (snap / comp / "diffusion_pytorch_model.safetensors").symlink_to(blob)
-    (snap / "controlnet").mkdir()  # UNDECLARED leftover
+    (snap / "controlnet").mkdir()
     (snap / "controlnet" / "diffusion_pytorch_model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "diffusion_pytorch_model-00001-of-00002.safetensors",
                         "b": "diffusion_pytorch_model-00002-of-00002.safetensors"}}))
     (snap / "controlnet" / "diffusion_pytorch_model-00001-of-00002.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    # An incomplete declared component (unet index missing a shard) is still caught.
     snap2, blob2 = _mk_snapshot(tmp_path, "declared_incomplete")
     (snap2 / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "UNet2DConditionModel"]}))
@@ -3535,7 +3318,6 @@ def test_diffusers_component_check_scoped_to_declared_components(tmp_path):
 
 
 def test_post_download_variant_presence_requires_canonical_name(tmp_path):
-    """The variant presence check counts only a canonical variant name; a non-canonical sidecar or dot-infix shard does not satisfy the request."""
     snap, blob = _mk_snapshot(tmp_path, "var_noncanonical")
     (snap / "config.json").write_text("{}")
     (snap / "consolidated.fp16.safetensors").symlink_to(blob)
@@ -3555,7 +3337,6 @@ def test_post_download_variant_presence_requires_canonical_name(tmp_path):
 
 
 def test_post_download_rejects_selected_shard_without_index(tmp_path):
-    """A selected non-root numbered shard with no index is an incomplete set the load cannot enumerate, so it is rejected; a complete indexed set is accepted."""
     snap, blob = _mk_snapshot(tmp_path, "adapter_lone_shard")
     (snap / "config.json").write_text("{}")
     (snap / "adapter_config.json").write_text("{}")
@@ -3570,7 +3351,6 @@ def test_post_download_rejects_selected_shard_without_index(tmp_path):
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["adapter_model*", "adapter_config.json"],
         ignore_patterns = None) is True
-    # A component subfolder lone shard (allow=['unet/*']) is likewise rejected.
     snap2, blob2 = _mk_snapshot(tmp_path, "unet_lone_shard")
     (snap2 / "unet").mkdir()
     (snap2 / "unet" / "config.json").write_text("{}")
@@ -3580,11 +3360,10 @@ def test_post_download_rejects_selected_shard_without_index(tmp_path):
 
 
 def test_post_download_diffusers_presence_scoped_to_declared(tmp_path):
-    """A diffusers warm counts a component weight only for a declared component, so an undeclared-leftover-only cache is rejected; declared components present are accepted."""
     snap, blob = _mk_snapshot(tmp_path, "diffusers_undeclared_only")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "U"], "vae": ["diffusers", "V"]}))
-    (snap / "controlnet").mkdir()  # UNDECLARED
+    (snap / "controlnet").mkdir()
     (snap / "controlnet" / "diffusion_pytorch_model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
@@ -3596,11 +3375,10 @@ def test_post_download_diffusers_presence_scoped_to_declared(tmp_path):
 
 
 def test_post_download_diffusers_variant_presence_scoped_to_declared(tmp_path):
-    """Variant twin of the declared-scope check: a diffusers variant warm counts a component variant weight only for a declared component."""
     snap, blob = _mk_snapshot(tmp_path, "diffusers_variant_undeclared_only")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "U"], "vae": ["diffusers", "V"]}))
-    (snap / "controlnet").mkdir()  # UNDECLARED
+    (snap / "controlnet").mkdir()
     (snap / "controlnet" / "diffusion_pytorch_model.fp16.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
@@ -3614,10 +3392,7 @@ def test_post_download_diffusers_variant_presence_scoped_to_declared(tmp_path):
 
 
 def test_post_download_rejects_diffusers_missing_declared_component(tmp_path):
-    """A declared weight-bearing component absent (or holding only its config) is retried over HTTP, not
-    accepted -- else the in-process pipeline load fetches the missing component over un-killable Xet. A
-    ``[null, null]`` (disabled) component and weightless components (scheduler / tokenizer) are not
-    required."""
+    """Accepting a missing component lets the pipeline load fetch it over un-killable Xet."""
     def _mi():
         return json.dumps({
             "_class_name": "StableDiffusionPipeline",
@@ -3641,10 +3416,9 @@ def test_post_download_rejects_diffusers_missing_declared_component(tmp_path):
     def _weightless(root, name):
         d = root / name
         d.mkdir()
-        # scheduler_config.json / tokenizer_config.json -- NOT a plain config.json, so no weight required
+        # A *_config.json sidecar, not a plain config.json, so no weight is required.
         (d / f"{name}_config.json").write_text("{}")
 
-    # unet present, vae ABSENT (text_encoder present) -> reject.
     snap, blob = _mk_snapshot(tmp_path, "diff_missing_vae")
     (snap / "model_index.json").write_text(_mi())
     _model_comp(snap, "unet", blob)
@@ -3654,18 +3428,16 @@ def test_post_download_rejects_diffusers_missing_declared_component(tmp_path):
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
 
-    # vae present with config ONLY (weight missing) -> reject.
     snap2, blob2 = _mk_snapshot(tmp_path, "diff_vae_config_only")
     (snap2 / "model_index.json").write_text(_mi())
     _model_comp(snap2, "unet", blob2)
     _model_comp(snap2, "text_encoder", blob2)
-    _model_comp(snap2, "vae", blob2, weight = False)  # config, no weight
+    _model_comp(snap2, "vae", blob2, weight = False)
     _weightless(snap2, "scheduler")
     _weightless(snap2, "tokenizer")
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
 
-    # Every weight-bearing component complete; safety_checker [null,null] absent -> accept (no false-reject).
     snap3, blob3 = _mk_snapshot(tmp_path, "diff_complete")
     (snap3 / "model_index.json").write_text(_mi())
     for c in ("unet", "vae", "text_encoder"):
@@ -3675,7 +3447,6 @@ def test_post_download_rejects_diffusers_missing_declared_component(tmp_path):
     assert xf._download_result_usable(
         snap3, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
 
-    # Variant: vae absent -> reject; a mixed pipeline (unet fp16, vae/text_encoder canonical fallback) -> accept.
     snap4, blob4 = _mk_snapshot(tmp_path, "diff_variant_missing_vae")
     (snap4 / "model_index.json").write_text(_mi())
     _model_comp(snap4, "unet", blob4, variant = "fp16")
@@ -3688,8 +3459,8 @@ def test_post_download_rejects_diffusers_missing_declared_component(tmp_path):
     snap5, blob5 = _mk_snapshot(tmp_path, "diff_variant_mixed")
     (snap5 / "model_index.json").write_text(_mi())
     _model_comp(snap5, "unet", blob5, variant = "fp16")
-    _model_comp(snap5, "vae", blob5)            # canonical fallback for this component
-    _model_comp(snap5, "text_encoder", blob5)   # canonical fallback
+    _model_comp(snap5, "vae", blob5)
+    _model_comp(snap5, "text_encoder", blob5)
     _weightless(snap5, "scheduler")
     _weightless(snap5, "tokenizer")
     assert xf._download_result_usable(
@@ -3698,10 +3469,6 @@ def test_post_download_rejects_diffusers_missing_declared_component(tmp_path):
 
 
 def test_post_download_rejects_diffusers_component_dir_without_weight_or_config(tmp_path):
-    """A declared active component dir that is non-empty but holds NEITHER a config.json NOR a readable
-    weight NOR a weightless sidecar (only a stray file or a nested checkpoint) is an incomplete model
-    component -> retried over HTTP, not accepted. A weightless component (its *_config.json sidecar) still
-    passes without a weight."""
     def _mi():
         return json.dumps({
             "_class_name": "StableDiffusionPipeline",
@@ -3722,7 +3489,6 @@ def test_post_download_rejects_diffusers_component_dir_without_weight_or_config(
             wl.mkdir()
             (wl / f"{n}_config.json").write_text("{}")
 
-    # vae dir holds only a nested training-checkpoint weight (no top-level config / weight) -> reject.
     snap, blob = _mk_snapshot(tmp_path, "diff_comp_nested_ckpt")
     _base(snap, "unet", blob)
     ckpt = snap / "vae" / "checkpoint-500"
@@ -3731,7 +3497,6 @@ def test_post_download_rejects_diffusers_component_dir_without_weight_or_config(
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
 
-    # vae dir holds only a stray non-weight file -> reject.
     snap2, blob2 = _mk_snapshot(tmp_path, "diff_comp_stray")
     _base(snap2, "unet", blob2)
     (snap2 / "vae").mkdir()
@@ -3739,7 +3504,6 @@ def test_post_download_rejects_diffusers_component_dir_without_weight_or_config(
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
 
-    # Complete: vae holds config + weight -> accept (weightless scheduler/tokenizer need no weight).
     snap3, blob3 = _mk_snapshot(tmp_path, "diff_comp_complete")
     _base(snap3, "unet", blob3)
     (snap3 / "vae").mkdir()
@@ -3750,16 +3514,13 @@ def test_post_download_rejects_diffusers_component_dir_without_weight_or_config(
 
 
 def test_post_download_rejects_diffusers_component_with_only_sidecar_weight(tmp_path):
-    """A declared component whose only weight is a non-canonical sidecar (unet/adapter_model.safetensors)
-    is NOT a warm component: the pipeline still loads unet/diffusion_pytorch_model.* and would fetch it
-    over Xet. Only the canonical component weight names count."""
     snap, blob = _mk_snapshot(tmp_path, "comp_sidecar_only")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "UNet2DConditionModel"]}))
     unet = snap / "unet"
     unet.mkdir()
     (unet / "config.json").write_text("{}")
-    (unet / "adapter_model.safetensors").symlink_to(blob)  # sidecar, not the base weight
+    (unet / "adapter_model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
     (unet / "diffusion_pytorch_model.safetensors").symlink_to(blob)
@@ -3768,9 +3529,6 @@ def test_post_download_rejects_diffusers_component_with_only_sidecar_weight(tmp_
 
 
 def test_post_download_diffusers_component_weight_must_be_at_component_root(tmp_path):
-    """A component weight counts only at the component ROOT (unet/diffusion_pytorch_model.safetensors); a
-    stale NESTED file (unet/old/diffusion_pytorch_model.safetensors) must not mask a missing top-level
-    weight, else the pipeline load fetches the real component weight over Xet."""
     snap, blob = _mk_snapshot(tmp_path, "comp_nested_only")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "UNet2DConditionModel"]}))
@@ -3778,7 +3536,7 @@ def test_post_download_diffusers_component_weight_must_be_at_component_root(tmp_
     unet.mkdir()
     (unet / "config.json").write_text("{}")
     (unet / "old").mkdir()
-    (unet / "old" / "diffusion_pytorch_model.safetensors").symlink_to(blob)  # nested, not read
+    (unet / "old" / "diffusion_pytorch_model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
     (unet / "diffusion_pytorch_model.safetensors").symlink_to(blob)
@@ -3787,19 +3545,16 @@ def test_post_download_diffusers_component_weight_must_be_at_component_root(tmp_
 
 
 def test_post_download_disabled_diffusers_component_shard_index_not_rejected(tmp_path):
-    """A [null, null] disabled component (safety_checker) that the pipeline does not load must not
-    force-fail a complete pipeline: a stale incomplete shard index under it is ignored by the shard check."""
     snap, blob = _mk_snapshot(tmp_path, "disabled_comp_stale_index")
     (snap / "model_index.json").write_text(json.dumps({
         "_class_name": "StableDiffusionPipeline",
         "unet": ["diffusers", "UNet2DConditionModel"],
-        "safety_checker": [None, None],  # disabled -> not loaded
+        "safety_checker": [None, None],
     }))
     unet = snap / "unet"
     unet.mkdir()
     (unet / "config.json").write_text("{}")
     (unet / "diffusion_pytorch_model.safetensors").symlink_to(blob)
-    # safety_checker holds a stale incomplete shard index (shards absent), but it is disabled.
     sc = snap / "safety_checker"
     sc.mkdir()
     (sc / "model.safetensors.index.json").write_text(json.dumps(
@@ -3810,16 +3565,14 @@ def test_post_download_disabled_diffusers_component_shard_index_not_rejected(tmp
 
 
 def test_post_download_subfolder_single_weight_beats_stale_index(tmp_path):
-    """In a selected subfolder, a single canonical weight is read before a same-format shard index
-    (transformers precedence), so a stale co-resident index must not false-reject the warm; a shard index
-    with no single is still required complete."""
+    """transformers reads a single canonical weight before a same-format shard index."""
     snap, blob = _mk_snapshot(tmp_path, "subdir_single_beats_index")
     enc = snap / "encoder"
     enc.mkdir()
     (enc / "model.safetensors").symlink_to(blob)
     (enc / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "model-00001-of-00002.safetensors",
-                        "b": "model-00002-of-00002.safetensors"}}))  # shards absent (stale)
+                        "b": "model-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["encoder/*"], ignore_patterns = None) is True
     snap2, blob2 = _mk_snapshot(tmp_path, "subdir_index_only")
@@ -3828,19 +3581,18 @@ def test_post_download_subfolder_single_weight_beats_stale_index(tmp_path):
     (enc2 / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "model-00001-of-00002.safetensors",
                         "b": "model-00002-of-00002.safetensors"}}))
-    (enc2 / "model-00001-of-00002.safetensors").symlink_to(blob2)  # one shard, second absent
+    (enc2 / "model-00001-of-00002.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = ["encoder/*"], ignore_patterns = None) is False
 
 
 def test_post_download_single_variant_beats_stale_variant_index(tmp_path):
-    """Variant twin of single-beats-index: a complete single variant weight beside a stale variant index is usable (ST and bin); a stale index with no single weight is breakage."""
     snap, blob = _mk_snapshot(tmp_path, "single_variant_beats_index")
     (snap / "config.json").write_text("{}")
     (snap / "model.fp16.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.fp16.json").write_text(json.dumps(
         {"weight_map": {"a": "model.fp16-00001-of-00002.safetensors",
-                        "b": "model.fp16-00002-of-00002.safetensors"}}))  # shards absent
+                        "b": "model.fp16-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is True
@@ -3852,7 +3604,6 @@ def test_post_download_single_variant_beats_stale_variant_index(tmp_path):
     assert xf._download_result_usable(
         snapb, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is True
-    # A stale variant index with no single variant weight -> incomplete.
     snap2, _ = _mk_snapshot(tmp_path, "stale_variant_index_only")
     (snap2 / "config.json").write_text("{}")
     (snap2 / "model.safetensors.index.fp16.json").write_text(json.dumps(
@@ -3864,17 +3615,13 @@ def test_post_download_single_variant_beats_stale_variant_index(tmp_path):
 
 
 def test_post_download_variant_component_sidecar_is_not_warm(tmp_path):
-    """A variant diffusers load must count only CANONICAL component variant weights: a variant-named
-    SIDECAR (unet/adapter_model.fp16.safetensors) is not the weight the pipeline reads
-    (unet/diffusion_pytorch_model.fp16.*), so a component holding only the sidecar is retried over Xet,
-    not accepted. Mirrors the plain-branch canonical-basename filter."""
     snap, blob = _mk_snapshot(tmp_path, "variant_comp_sidecar_only")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "UNet2DConditionModel"]}))
     unet = snap / "unet"
     unet.mkdir()
     (unet / "config.json").write_text("{}")
-    (unet / "adapter_model.fp16.safetensors").symlink_to(blob)  # variant sidecar, not the base weight
+    (unet / "adapter_model.fp16.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is False
@@ -3885,9 +3632,6 @@ def test_post_download_variant_component_sidecar_is_not_warm(tmp_path):
 
 
 def test_post_download_diffusers_component_single_beats_stale_index(tmp_path):
-    """A diffusers pipeline component reads a single canonical weight before a same-format shard index in
-    its own subfolder, so a stale co-resident index must not false-reject a complete component; a component
-    holding only a stale index (no single) is still incomplete."""
     snap, blob = _mk_snapshot(tmp_path, "diff_comp_single_beats_index")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "UNet2DConditionModel"]}))
@@ -3897,7 +3641,7 @@ def test_post_download_diffusers_component_single_beats_stale_index(tmp_path):
     (unet / "diffusion_pytorch_model.safetensors").symlink_to(blob)
     (unet / "diffusion_pytorch_model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "diffusion_pytorch_model-00001-of-00002.safetensors",
-                        "b": "diffusion_pytorch_model-00002-of-00002.safetensors"}}))  # shards absent
+                        "b": "diffusion_pytorch_model-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
     snap2, blob2 = _mk_snapshot(tmp_path, "diff_comp_index_only")
@@ -3909,21 +3653,19 @@ def test_post_download_diffusers_component_single_beats_stale_index(tmp_path):
     (unet2 / "diffusion_pytorch_model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "diffusion_pytorch_model-00001-of-00002.safetensors",
                         "b": "diffusion_pytorch_model-00002-of-00002.safetensors"}}))
-    (unet2 / "diffusion_pytorch_model-00001-of-00002.safetensors").symlink_to(blob2)  # 1 shard, 2nd absent
+    (unet2 / "diffusion_pytorch_model-00001-of-00002.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
 
 
 def test_post_download_adapter_single_beats_stale_index(tmp_path):
-    """A PEFT adapter load (allow=['adapter_model*', 'adapter_config.json']) reads a single
-    adapter_model.safetensors before a shard index, so a stale co-resident adapter_model.safetensors.index.json
-    must not false-reject the warm; a sharded adapter missing a shard is still incomplete."""
+    """PEFT reads a single adapter_model.safetensors before a shard index."""
     snap, blob = _mk_snapshot(tmp_path, "adapter_single_beats_index")
     (snap / "adapter_config.json").write_text("{}")
     (snap / "adapter_model.safetensors").symlink_to(blob)
     (snap / "adapter_model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "adapter_model-00001-of-00002.safetensors",
-                        "b": "adapter_model-00002-of-00002.safetensors"}}))  # shards absent (stale)
+                        "b": "adapter_model-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["adapter_model*", "adapter_config.json"],
         ignore_patterns = None) is True
@@ -3932,17 +3674,13 @@ def test_post_download_adapter_single_beats_stale_index(tmp_path):
     (snap2 / "adapter_model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "adapter_model-00001-of-00002.safetensors",
                         "b": "adapter_model-00002-of-00002.safetensors"}}))
-    (snap2 / "adapter_model-00001-of-00002.safetensors").symlink_to(blob2)  # 1 shard, 2nd absent
+    (snap2 / "adapter_model-00001-of-00002.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = ["adapter_model*", "adapter_config.json"],
         ignore_patterns = None) is False
 
 
 def test_post_download_model_component_stray_sidecar_rejected(tmp_path):
-    """A declared MODEL component (unet) holding only a stray weightless sidecar (a lone
-    tokenizer_config.json), no config.json and no weight, is an incomplete component -> rejected: its
-    declared class (UNet2DConditionModel) is weight-bearing, so a stray sidecar cannot pass it as
-    weightless. A genuinely weightless component (PNDMScheduler) needs no weight."""
     snap, blob = _mk_snapshot(tmp_path, "model_comp_stray_sidecar")
     (snap / "model_index.json").write_text(json.dumps({
         "_class_name": "StableDiffusionPipeline",
@@ -3950,14 +3688,13 @@ def test_post_download_model_component_stray_sidecar_rejected(tmp_path):
         "vae": ["diffusers", "AutoencoderKL"],
         "scheduler": ["diffusers", "PNDMScheduler"],
     }))
-    # vae complete (satisfies the floor); scheduler weightless; unet holds ONLY a stray sidecar.
     vae = snap / "vae"; vae.mkdir()
     (vae / "config.json").write_text("{}")
     (vae / "diffusion_pytorch_model.safetensors").symlink_to(blob)
     sched = snap / "scheduler"; sched.mkdir()
     (sched / "scheduler_config.json").write_text("{}")
     unet = snap / "unet"; unet.mkdir()
-    (unet / "tokenizer_config.json").write_text("{}")  # stray weightless-shaped sidecar, no weight/config
+    (unet / "tokenizer_config.json").write_text("{}")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
     (unet / "config.json").write_text("{}")
@@ -3967,10 +3704,7 @@ def test_post_download_model_component_stray_sidecar_rejected(tmp_path):
 
 
 def test_http_prep_empty_owned_set_scopes_to_nothing(tmp_path):
-    """An EMPTY owned-set scopes the purge to nothing (own nothing -> delete nothing). A stall that fires
-    before the child opens any partial must therefore pass ownership=None (unscoped), not the empty set, or
-    an aged pre-existing stale blob/link is stranded for the retry to inherit. Documents the semantic the
-    stall path relies on when it normalises an empty ownership set to None."""
+    """An empty owned-set purges nothing, so the stall path must pass None when ownership is empty."""
     repo = "ztest/empty-owned"
     repo_dir = tmp_path / f"models--{repo.replace('/', '--')}"
     blobs = repo_dir / "blobs"
@@ -3988,14 +3722,12 @@ def test_http_prep_empty_owned_set_scopes_to_nothing(tmp_path):
         (snap / "stale.safetensors").symlink_to(blobs / "stalehash")
         return stale_blob
 
-    # Empty owned-set: scope to nothing -> the aged stale blob/link SURVIVE (why the empty set is unsafe).
     stale_blob = _seed()
     _REAL_DEFAULT_PREPARE("model", repo, cache_dir = str(tmp_path), active_grace = 180,
                           owned_incomplete_blobs = set())
     assert stale_blob.exists(), "empty owned-set must scope to nothing (delete nothing)"
     assert (snap / "stale.safetensors").is_symlink()
 
-    # None (what the stall path sends when ownership is empty): the mtime guard clears the aged stale state.
     stale_blob = _seed()
     _REAL_DEFAULT_PREPARE("model", repo, cache_dir = str(tmp_path), active_grace = 180,
                           owned_incomplete_blobs = None)
@@ -4004,8 +3736,6 @@ def test_http_prep_empty_owned_set_scopes_to_nothing(tmp_path):
 
 
 def test_post_download_diffusers_skips_root_model_shard_checks(tmp_path):
-    """A diffusers pipeline reads component subfolders, so a stale root model shard index (canonical or variant) is accepted; component completeness is still enforced."""
-    # Plain: stale root model.safetensors.index.json alongside complete components.
     snap, blob = _mk_snapshot(tmp_path, "diffusers_stale_root_index_plain")
     (snap / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "U"], "vae": ["diffusers", "V"]}))
@@ -4014,10 +3744,9 @@ def test_post_download_diffusers_skips_root_model_shard_checks(tmp_path):
         (snap / comp / "diffusion_pytorch_model.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": "model-00001-of-00002.safetensors",
-                        "b": "model-00002-of-00002.safetensors"}}))  # shards absent (stale)
+                        "b": "model-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    # Variant: stale root model.safetensors.index.fp16.json alongside complete variant components.
     snapv, blobv = _mk_snapshot(tmp_path, "diffusers_stale_root_index_variant")
     (snapv / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "U"], "vae": ["diffusers", "V"]}))
@@ -4030,7 +3759,6 @@ def test_post_download_diffusers_skips_root_model_shard_checks(tmp_path):
     assert xf._download_result_usable(
         snapv, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is True
-    # An incomplete declared component is still rejected.
     (snapv / "unet" / "diffusion_pytorch_model.fp16.safetensors").unlink()
     (snapv / "unet" / "diffusion_pytorch_model.fp16-00001-of-00002.safetensors").symlink_to(blobv)
     (snapv / "unet" / "diffusion_pytorch_model.safetensors.index.fp16.json").write_text(json.dumps(
@@ -4042,14 +3770,12 @@ def test_post_download_diffusers_skips_root_model_shard_checks(tmp_path):
 
 
 def test_post_download_out_of_scope_malformed_index_not_rejected(tmp_path):
-    """A malformed shard index the request does not select is not read, so it does not reject a complete in-scope download; an in-scope malformed index is breakage."""
     snap, blob = _mk_snapshot(tmp_path, "malformed_out_of_scope")
     (snap / "config.json").write_text("{}")
     (snap / "model.safetensors").symlink_to(blob)
-    (snap / "adapter_model.safetensors.index.json").write_text("{ not valid json")  # malformed, unselected
+    (snap / "adapter_model.safetensors.index.json").write_text("{ not valid json")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["model*"], ignore_patterns = None) is True
-    # An in-scope malformed index (adapter warm selects adapter_model*) is still rejected.
     snap2, blob2 = _mk_snapshot(tmp_path, "malformed_in_scope")
     (snap2 / "config.json").write_text("{}")
     (snap2 / "adapter_config.json").write_text("{}")
@@ -4061,17 +3787,14 @@ def test_post_download_out_of_scope_malformed_index_not_rejected(tmp_path):
 
 
 def test_selected_readable_weight_complete_entry_point(tmp_path):
-    """The acceptance helper enforces (A) a readable weight present, (B) its shard set complete: exercise present+complete, absent, and incomplete-shard cases."""
     snap, blob = _mk_snapshot(tmp_path, "srwc_ok")
     (snap / "model.safetensors").symlink_to(blob)
     assert xf._selected_readable_weight_complete(
         snap, allow_patterns = None, ignore_patterns = None, variant = None) is True
-    # Invariant A fails: only an ignored-format weight present -> False.
     snap2, blob2 = _mk_snapshot(tmp_path, "srwc_ignored")
     (snap2 / "pytorch_model.bin").symlink_to(blob2)
     assert xf._selected_readable_weight_complete(
         snap2, allow_patterns = None, ignore_patterns = ["*.bin"], variant = None) is False
-    # Invariant B fails: readable weight present but its shard set incomplete -> False.
     snap3, blob3 = _mk_snapshot(tmp_path, "srwc_incomplete")
     (snap3 / "model-00001-of-00002.safetensors").symlink_to(blob3)
     (snap3 / "model.safetensors.index.json").write_text(json.dumps(
@@ -4089,7 +3812,6 @@ def test_post_download_accepts_dataset_without_weight(tmp_path):
 
 
 def test_post_download_accepts_either_format_single_present(tmp_path):
-    """An either-format named request against a safetensors-only repo is accepted (not retried for the .bin the repo does not publish)."""
     snap, blob = _mk_snapshot(tmp_path, "either")
     (snap / "model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
@@ -4098,7 +3820,6 @@ def test_post_download_accepts_either_format_single_present(tmp_path):
 
 
 def test_pre_download_skips_intact_tokenizer_only(tmp_path):
-    """A tokenizer-only (weightless) warm short-circuits offline: an intact requested subset is enough, no weight required."""
     snap, _ = _mk_snapshot(tmp_path, "tok")
     (snap / "tokenizer.json").write_text("{}")
     (snap / "config.json").write_text("{}")
@@ -4108,7 +3829,6 @@ def test_pre_download_skips_intact_tokenizer_only(tmp_path):
 
 
 def test_pre_download_partial_ignore_does_not_skip_config_only(tmp_path):
-    """An ignore-only request stripping only some weight formats on a config-only cache must not skip the child (a surviving weight format would hang over Xet)."""
     snap, _ = _mk_snapshot(tmp_path, "cfgign")
     (snap / "config.json").write_text("{}")
     assert xf._cache_can_skip_download(
@@ -4116,14 +3836,11 @@ def test_pre_download_partial_ignore_does_not_skip_config_only(tmp_path):
         ignore_patterns = ["*.safetensors", "*.bin"]) is False
 
 
-# Review-round regression guards (10-reviewer findings)
 def test_gate_rejects_malformed_shard_index(tmp_path):
-    """A truncated / non-dict / empty weight-shard index does not read as complete (_weight_shard_index_complete is fail-closed)."""
     snap, blob = _mk_snapshot(tmp_path, "malidx")
     (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
     (snap / "model.safetensors.index.json").write_text("{not valid json")
     assert hcs.snapshot_dir_is_complete(snap) is False
-    # Empty weight_map proves nothing.
     snap2, blob2 = _mk_snapshot(tmp_path, "emptyidx")
     (snap2 / "model-00001-of-00002.safetensors").symlink_to(blob2)
     (snap2 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
@@ -4134,21 +3851,18 @@ def test_gate_rejects_malformed_shard_index(tmp_path):
 
 
 def test_shard_index_rejects_unsafe_path_refs(tmp_path):
-    """An attacker-influenced shard value (absolute, drive-letter, UNC, parent-escaping) is rejected so ``base / shard`` cannot probe outside the snapshot."""
-    # Unit: the helper flags every escape variant and keeps legit relative names.
+    """Shard values are attacker-influenced, so ``base / shard`` must not probe outside the snapshot."""
     for bad in ["/etc/passwd", r"C:\evil.safetensors", "C:evil.safetensors", r"\\srv\share\x",
                 "../../x.safetensors", r"..\x.safetensors", "a/../../b"]:
         assert hcs._is_unsafe_shard_ref(bad) is True, bad
     for ok in ["model-00001-of-00002.safetensors", "unet/diffusion_pytorch_model.safetensors",
                "model.fp16.safetensors"]:
         assert hcs._is_unsafe_shard_ref(ok) is False, ok
-    # A crafted index listing a drive-letter shard is not "complete".
     snap, blob = _mk_snapshot(tmp_path, "unsafe_shard_idx")
     (snap / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"a": r"C:\Windows\System32\x.safetensors",
                         "b": "model-00002-of-00002.safetensors"}}))
     assert hcs._weight_shard_index_complete(snap / "model.safetensors.index.json") is False
-    # The enumerator returns None (defer) rather than a path escaping the snapshot.
     assert hcs._index_shard_rel_paths(snap / "model.safetensors.index.json", "") is None
     snap2, blob2 = _mk_snapshot(tmp_path, "safe_shard_idx")
     (snap2 / "model-00001-of-00002.safetensors").symlink_to(blob2)
@@ -4162,8 +3876,6 @@ def test_shard_index_rejects_unsafe_path_refs(tmp_path):
 
 
 def test_malformed_index_scope_honors_ignored_format(tmp_path):
-    """A malformed index is judged by the weight the load reads, so a malformed index for an ignored format is skipped; a malformed index of the read format is breakage."""
-    # Patterned subfolder warm reading safetensors: a co-resident malformed bin index is ignored.
     snap, blob = _mk_snapshot(tmp_path, "malformed_ignored_bin_idx")
     (snap / "unet").mkdir()
     (snap / "unet" / "config.json").write_text("{}")
@@ -4171,14 +3883,12 @@ def test_malformed_index_scope_honors_ignored_format(tmp_path):
     (snap / "unet" / "diffusion_pytorch_model.bin.index.json").write_text("{ truncated")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["unet/*"], ignore_patterns = ["*.bin"]) is True
-    # The malformed index of the READ format (safetensors, not ignored) is still breakage.
     snap2, _ = _mk_snapshot(tmp_path, "malformed_read_st_idx")
     (snap2 / "unet").mkdir()
     (snap2 / "unet" / "config.json").write_text("{}")
     (snap2 / "unet" / "diffusion_pytorch_model.safetensors.index.json").write_text("{ truncated")
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = ["unet/*"], ignore_patterns = None) is False
-    # Diffusers: a malformed component bin index under ignore=['*.bin'] does not reject a complete ST pipeline.
     snap3, blob3 = _mk_snapshot(tmp_path, "malformed_diffusers_bin_idx")
     (snap3 / "model_index.json").write_text(json.dumps(
         {"_class_name": "P", "unet": ["diffusers", "U"], "vae": ["diffusers", "V"]}))
@@ -4191,14 +3901,12 @@ def test_malformed_index_scope_honors_ignored_format(tmp_path):
 
 
 def test_gate_ignored_canonical_weight_does_not_prove_complete(tmp_path):
-    """A canonical weight whose format the request ignores does not prove completeness (a bin-only cache under ignore=['*.bin'] defers to the child)."""
     snap, blob = _mk_snapshot(tmp_path, "ignbin")
     (snap / "config.json").write_text("{}")
     (snap / "pytorch_model.bin").symlink_to(blob)
     assert hcs.snapshot_dir_is_complete(snap, ignore_patterns = ["*.bin"]) is False
-    # Without the ignore, the present .bin is what a default load reads -> complete.
     assert hcs.snapshot_dir_is_complete(snap) is True
-    # A .bin shard index is also discarded when *.bin is ignored (the format probe catches its .json sidecar).
+    # The format probe catches the .bin index's .json sidecar.
     snap2, blob2 = _mk_snapshot(tmp_path, "ignbinshard")
     (snap2 / "pytorch_model-00001-of-00001.bin").symlink_to(blob2)
     (snap2 / "pytorch_model.bin.index.json").write_text(
@@ -4212,13 +3920,11 @@ def test_gate_ignored_canonical_weight_does_not_prove_complete(tmp_path):
 
 
 def test_post_download_accepts_weightless_patterned_result(tmp_path):
-    """A genuinely weightless patterned result (allow=['tokenizer*']) is accepted post-download; the no-weight rejection stays for an unpatterned model warm."""
     snap, _ = _mk_snapshot(tmp_path, "tokglob")
     (snap / "tokenizer.json").write_text("{}")
     (snap / "tokenizer_config.json").write_text("{}")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["tokenizer*"], ignore_patterns = None) is True
-    # An unpatterned model warm with no weight is still rejected (stale config-only snapshot).
     cfg, _ = _mk_snapshot(tmp_path, "cfgonly")
     (cfg / "config.json").write_text("{}")
     assert xf._download_result_usable(
@@ -4226,7 +3932,7 @@ def test_post_download_accepts_weightless_patterned_result(tmp_path):
 
 
 def test_gate_rejects_variant_only_shard_index(tmp_path):
-    """A variant-only shard index does not satisfy the canonical allow=None fast path (snapshot_dir_is_complete is variant-blind); a canonical index does."""
+    """snapshot_dir_is_complete is variant-blind."""
     snap, blob = _mk_snapshot(tmp_path, "variant")
     (snap / "config.json").write_text("{}")
     (snap / "model-00001-of-00001.fp16.safetensors").symlink_to(blob)
@@ -4240,8 +3946,7 @@ def test_gate_rejects_variant_only_shard_index(tmp_path):
 
 
 def test_generic_hub_http_error_type_preserved_but_status_drives_retry():
-    """A bare HfHubHTTPError keeps its type across the spawn boundary while retry stays status-driven: a 5xx retries, a 4xx does not."""
-    assert "HfHubHTTPError" not in xf._DETERMINISTIC_ERROR_NAMES   # status-driven, not name-driven
+    assert "HfHubHTTPError" not in xf._DETERMINISTIC_ERROR_NAMES
     cls = xf._resolve_exception_class("HfHubHTTPError")
     assert cls is not None and issubclass(cls, BaseException)
 
@@ -4249,14 +3954,13 @@ def test_generic_hub_http_error_type_preserved_but_status_drives_retry():
         def __init__(self, code): self.status_code = code
     e503 = xf._instantiate_preserving_type(cls, "HfHubHTTPError: 503 service unavailable")
     e503.response = _Resp(503)
-    assert xf._is_retryable_download_error(e503, on_xet = True) is True    # 5xx still retryable
+    assert xf._is_retryable_download_error(e503, on_xet = True) is True
     e403 = xf._instantiate_preserving_type(cls, "HfHubHTTPError: 403 forbidden")
     e403.response = _Resp(403)
-    assert xf._is_retryable_download_error(e403, on_xet = True) is False   # 4xx wins over the rung
+    assert xf._is_retryable_download_error(e403, on_xet = True) is False
 
 
 def test_hfvalidationerror_type_preserved_across_spawn():
-    """A malformed repo id fails identically over either transport, so HFValidationError is deterministic and its type is reconstructed across the spawn boundary."""
     assert "HFValidationError" in xf._DETERMINISTIC_ERROR_NAMES
     cls = xf._resolve_exception_class("HFValidationError")
     assert cls is not None and issubclass(cls, BaseException)
@@ -4266,20 +3970,16 @@ def test_hfvalidationerror_type_preserved_across_spawn():
 
 
 def test_oserror_subclass_type_preserved_across_spawn():
-    """A builtin OSError subclass keeps its type across the spawn boundary; a non-OSError builtin is not spuriously resolved."""
     for name in ("PermissionError", "FileNotFoundError", "IsADirectoryError", "NotADirectoryError"):
         cls = xf._resolve_exception_class(name)
         assert cls is not None and issubclass(cls, OSError) and cls.__name__ == name
-    # A deterministic PermissionError is reconstructed as a real PermissionError and not retried.
     perm = xf._instantiate_preserving_type(xf._resolve_exception_class("PermissionError"), "denied")
     assert isinstance(perm, PermissionError)
     assert xf._is_retryable_download_error(perm, on_xet = True) is False
-    # An unrelated builtin (not OSError, not a Hub error name) is not resolved.
     assert xf._resolve_exception_class("ValueError") is None
 
 
 def test_weight_pattern_selector_handles_globs(tmp_path):
-    """The selector reads tokenizer/config/json globs as weightless but standard weight names and ?/[] globs as weight-bearing."""
     weightless = ["tokenizer*", "*.json", "config.json", "tokenizer.model", "*.txt"]
     weighty = [
         "model.safetensors", "*.safetensors", "model.?afetensors", "model.[sp]afetensors",
@@ -4292,7 +3992,6 @@ def test_weight_pattern_selector_handles_globs(tmp_path):
 
 
 def test_post_download_rejects_config_only_for_explicit_weight_pattern(tmp_path):
-    """An explicit weight request returning only config.json is a stale config-only snapshot: reject and retry."""
     snap, _ = _mk_snapshot(tmp_path, "patcfg")
     (snap / "config.json").write_text("{}")
     assert xf._download_result_usable(
@@ -4303,7 +4002,6 @@ def test_post_download_rejects_config_only_for_explicit_weight_pattern(tmp_path)
 
 
 def test_post_download_rejects_incomplete_canonical_root_shards(tmp_path):
-    """An interrupted canonical sharded warm (loose shard, no index) is rejected; a complete set is accepted; a variant-only layout does not satisfy a default load."""
     snap, blob = _mk_snapshot(tmp_path, "incshard")
     (snap / "config.json").write_text("{}")
     (snap / "model-00001-of-00002.safetensors").symlink_to(blob)
@@ -4315,7 +4013,6 @@ def test_post_download_rejects_incomplete_canonical_root_shards(tmp_path):
                                    "b": "model-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    # A variant-named shard is not a canonical weight a default load reads, so a variant-only cache is rejected.
     vsnap, vblob = _mk_snapshot(tmp_path, "vshard")
     (vsnap / "config.json").write_text("{}")
     (vsnap / "model-00001-of-00001.fp16.safetensors").symlink_to(vblob)
@@ -4324,7 +4021,6 @@ def test_post_download_rejects_incomplete_canonical_root_shards(tmp_path):
 
 
 def test_local_token_not_found_error_type_preserved():
-    """A missing required token fails identically over either transport, so LocalTokenNotFoundError is deterministic and type-preserved."""
     assert "LocalTokenNotFoundError" in xf._DETERMINISTIC_ERROR_NAMES
     cls = xf._resolve_exception_class("LocalTokenNotFoundError")
     assert cls is not None and issubclass(cls, BaseException)
@@ -4334,7 +4030,6 @@ def test_local_token_not_found_error_type_preserved():
 
 
 def test_metadata_directory_pattern_is_weightless(tmp_path):
-    """A trailing-slash metadata dir pattern (allow=['tokenizer/']) reads weightless; component/checkpoint dir patterns stay weight-bearing."""
     assert hcs.request_can_include_weights(["tokenizer/"], None) is False
     assert hcs.request_can_include_weights(["processor/"], None) is False
     assert hcs.request_can_include_weights(["unet/"], None) is True
@@ -4347,7 +4042,6 @@ def test_metadata_directory_pattern_is_weightless(tmp_path):
 
 
 def test_metadata_directory_glob_is_weightless(tmp_path):
-    """A metadata-dir glob (allow=['tokenizer/*']) reads weightless like its trailing-slash form; a component/checkpoint dir glob stays weight-bearing."""
     assert hcs.request_can_include_weights(["tokenizer/*"], None) is False
     assert hcs.request_can_include_weights(["tokenizer/*.json"], None) is False
     assert hcs.request_can_include_weights(["processor/*"], None) is False
@@ -4361,16 +4055,13 @@ def test_metadata_directory_glob_is_weightless(tmp_path):
 
 
 def test_allow_star_with_all_weights_ignored_is_weightless(tmp_path):
-    """An allow the ignore filter strips of every weight reads weightless (root allow=['*'] and subdir allow=['unet/*']); surviving weight suffixes stay weight-bearing."""
     all_weight_ignores = [
         "*.safetensors", "*.bin", "*.pt", "*.pth", "*.gguf",
         "*.ckpt", "*.onnx", "*.msgpack", "*.h5", "*.pdparams",
     ]
     assert hcs.request_can_include_weights(["*"], all_weight_ignores) is False
     assert hcs.request_can_include_weights(["*"], None) is True
-    # A subdir allow that ignores every weight suffix is weightless too...
     assert hcs.request_can_include_weights(["unet/*"], all_weight_ignores) is False
-    # ...but one whose weight suffixes survive stays weight-bearing.
     assert hcs.request_can_include_weights(["unet/*"], ["*.bin"]) is True
     assert hcs.request_can_include_weights(["*.safetensors"], ["*.bin"]) is True
     snap, _ = _mk_snapshot(tmp_path, "cfgonly")
@@ -4381,7 +4072,6 @@ def test_allow_star_with_all_weights_ignored_is_weightless(tmp_path):
 
 
 def test_post_download_rejects_checkpoint_only_root_model(tmp_path):
-    """A snapshot whose only weight is under checkpoint-7/ is rejected for an unpatterned root warm, but accepted when explicitly scoped."""
     snap, blob = _mk_snapshot(tmp_path, "ckonly")
     (snap / "config.json").write_text("{}")
     (snap / "checkpoint-7").mkdir()
@@ -4390,14 +4080,13 @@ def test_post_download_rejects_checkpoint_only_root_model(tmp_path):
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["checkpoint-7/*"], ignore_patterns = None) is True
-    # A diffusers pipeline's subfolder weights still count (model_index.json gates that).
+    # model_index.json is what lets diffusers subfolder weights count.
     dsnap, dblob = _mk_snapshot(tmp_path, "diff")
     (dsnap / "model_index.json").write_text("{}")
     (dsnap / "unet").mkdir()
     (dsnap / "unet" / "diffusion_pytorch_model.safetensors").symlink_to(dblob)
     assert xf._download_result_usable(
         dsnap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    # A diffusers snapshot whose only weight is under checkpoint-N/ (not a pipeline component) is rejected.
     dck, dckb = _mk_snapshot(tmp_path, "diff_ckpt")
     (dck / "model_index.json").write_text("{}")
     (dck / "checkpoint-7").mkdir()
@@ -4407,14 +4096,12 @@ def test_post_download_rejects_checkpoint_only_root_model(tmp_path):
 
 
 def test_post_download_rejects_adapter_only_for_default_load(tmp_path):
-    """A default warm reads the base weight, not an adapter, so an adapter-only snapshot is rejected; an adapter-scoped request still accepts it."""
     snap, blob = _mk_snapshot(tmp_path, "adapter_only_default")
     (snap / "adapter_model.safetensors").symlink_to(blob)
     (snap / "adapter_config.json").write_text("{}")
     (snap / "config.json").write_text("{}")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
-    # An adapter load (patterned) reads the adapter and accepts it.
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = ["adapter_model*", "adapter_config.json"],
         ignore_patterns = None) is True
@@ -4424,34 +4111,30 @@ def test_post_download_rejects_adapter_only_for_default_load(tmp_path):
 
 
 def test_post_download_variant_root_check_ignores_adapter_index(tmp_path):
-    """A variant load reads the root model variant, so a complete model.fp16 beside a stale adapter variant index is accepted; an incomplete root variant index is still rejected."""
     snap, blob = _mk_snapshot(tmp_path, "var_adapter_idx")
-    (snap / "model.fp16.safetensors").symlink_to(blob)  # complete root model variant (the read weight)
+    (snap / "model.fp16.safetensors").symlink_to(blob)
     (snap / "adapter_model.safetensors.index.fp16.json").write_text(json.dumps(
         {"weight_map": {"a": "adapter_model.fp16-00001-of-00002.safetensors",
-                        "b": "adapter_model.fp16-00002-of-00002.safetensors"}}))  # stale, shards absent
+                        "b": "adapter_model.fp16-00002-of-00002.safetensors"}}))
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is True
-    # An incomplete root model variant index is still caught.
     snap2, blob2 = _mk_snapshot(tmp_path, "var_root_idx_incomplete")
     (snap2 / "model.safetensors.index.fp16.json").write_text(json.dumps(
         {"weight_map": {"a": "model.fp16-00001-of-00002.safetensors",
                         "b": "model.fp16-00002-of-00002.safetensors"}}))
-    (snap2 / "model.fp16-00001-of-00002.safetensors").symlink_to(blob2)  # shard 2 absent
+    (snap2 / "model.fp16-00001-of-00002.safetensors").symlink_to(blob2)
     assert xf._download_result_usable(
         snap2, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is False
 
 
 def test_post_download_rejects_variant_only_root_for_default_load(tmp_path):
-    """A default (no-variant) load reads the canonical name, not a variant name, so a variant-only snapshot is rejected; canonical names still pass."""
     snap, blob = _mk_snapshot(tmp_path, "var_only")
-    (snap / "model.fp16.safetensors").symlink_to(blob)          # variant-named only
+    (snap / "model.fp16.safetensors").symlink_to(blob)
     (snap / "config.json").write_text("{}")
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is False
-    # A sharded variant name is likewise not a default weight.
     snap_sh, blob_sh = _mk_snapshot(tmp_path, "var_only_sharded")
     (snap_sh / "model.fp16-00001-of-00002.safetensors").symlink_to(blob_sh)
     (snap_sh / "config.json").write_text("{}")
@@ -4460,7 +4143,6 @@ def test_post_download_rejects_variant_only_root_for_default_load(tmp_path):
     (snap / "model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model", allow_patterns = None, ignore_patterns = None) is True
-    # A variant load DOES read the variant weight.
     assert xf._download_result_usable(
         snap_sh, repo_type = "model", allow_patterns = None, ignore_patterns = None,
         variant = "fp16") is False  # sharded variant with no index is still incomplete
@@ -4473,9 +4155,8 @@ def test_post_download_rejects_variant_only_root_for_default_load(tmp_path):
 
 
 def test_post_download_variant_either_format_exact_alternatives(tmp_path):
-    """An exact request listing both variant formats is an alternative (like the canonical either-format pair): a safetensors-variant-only repo is complete; distinct/base+adapter still requires each."""
     snap, blob = _mk_snapshot(tmp_path, "var_either")
-    (snap / "model.fp16.safetensors").symlink_to(blob)  # only the safetensors variant present
+    (snap / "model.fp16.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
         snap, repo_type = "model",
         allow_patterns = ["model.fp16.safetensors", "pytorch_model.fp16.bin"],
@@ -4485,7 +4166,6 @@ def test_post_download_variant_either_format_exact_alternatives(tmp_path):
     assert xf._download_result_usable(
         snap_c, repo_type = "model",
         allow_patterns = ["model.safetensors", "pytorch_model.bin"], ignore_patterns = None) is True
-    # Base and adapter are distinct groups: adapter present, base absent -> rejected.
     snap_d, blob_d = _mk_snapshot(tmp_path, "base_and_adapter")
     (snap_d / "adapter_model.safetensors").symlink_to(blob_d)
     assert xf._download_result_usable(
@@ -4495,7 +4175,6 @@ def test_post_download_variant_either_format_exact_alternatives(tmp_path):
 
 
 def test_post_download_validates_weightless_named_subset(tmp_path):
-    """An exact weightless request missing its named file is rejected and retried; a glob allow list stays lenient."""
     snap, _ = _mk_snapshot(tmp_path, "noname")
     (snap / "config.json").write_text("{}")
     assert xf._download_result_usable(
@@ -4510,7 +4189,6 @@ def test_post_download_validates_weightless_named_subset(tmp_path):
 
 
 def test_post_download_rejects_missing_exact_weight_request(tmp_path):
-    """An exact weight request whose file is missing is rejected even with a different weight present; the either-format pair stays satisfied by one."""
     base, blob = _mk_snapshot(tmp_path, "baseonly")
     (base / "model.safetensors").symlink_to(blob)
     assert xf._download_result_usable(
@@ -4529,7 +4207,6 @@ def test_post_download_rejects_missing_exact_weight_request(tmp_path):
 
 
 def test_dataset_unpatterned_or_glob_partial_does_not_skip_child(tmp_path):
-    """A dataset/space snapshot whose completeness cannot be proven locally (allow=None or a glob) defers to the child; an intact exact-named subset short-circuits."""
     snap, _ = _mk_snapshot(tmp_path, "dspart")
     (snap / "README.md").write_text("partial")
     assert xf._cache_can_skip_download(
@@ -4541,7 +4218,6 @@ def test_dataset_unpatterned_or_glob_partial_does_not_skip_child(tmp_path):
 
 
 def test_http_prep_scopes_blob_cleanup_to_owned_partials(tmp_path):
-    """HTTP prep purges only the child's own partials: with ownership known a sibling's aged partial/link is spared; with ownership None the mtime guard purges both."""
     repo = "ztest/concurrent-blobs"
     repo_dir = tmp_path / f"models--{repo.replace('/', '--')}"
     blobs = repo_dir / "blobs"
@@ -4572,19 +4248,13 @@ def test_http_prep_scopes_blob_cleanup_to_owned_partials(tmp_path):
     assert not (snap / "our.safetensors").is_symlink()
     assert (snap / "sib.safetensors").is_symlink(), "sibling's dangling link must be spared"
 
-    # No ownership info -> coarse mtime guard purges both aged partials.
     owned, sibling = _seed()
     _REAL_DEFAULT_PREPARE(
         "model", repo, cache_dir = str(tmp_path), active_grace = 180, owned_incomplete_blobs = None)
     assert not owned.exists() and not sibling.exists()
 
 
-# Tiered stall detection: a hang BEFORE the first byte used to be invisible.
-
 def test_connect_phase_hang_is_detected(hf_cache):
-    """A child stuck in DNS / TLS / metadata never creates a .incomplete. The watchdog used to reset
-    its clock whenever no partial existed, so this state (a Xet download "hanging at 0%") could not
-    be detected at all; connect_timeout governs it now."""
     calls: list[str] = []
     stop = xf.start_watchdog(
         repo_ids = [REPO], on_stall = calls.append,
@@ -4601,11 +4271,8 @@ def test_connect_phase_hang_is_detected(hf_cache):
 
 
 def test_connect_grace_is_longer_than_the_stall_trip():
-    """Metadata round trips on a congested link are legitimately slow; only the ACTIVE phase gets
-    the aggressive 30s trip."""
     assert xf.DEFAULT_CONNECT_TIMEOUT > xf.DEFAULT_STALL_TIMEOUT
     assert xf.DEFAULT_STALL_TIMEOUT == 30.0
-    # HTTP is the fallback of last resort: killing it has nowhere left to go.
     assert xf.DEFAULT_HTTP_STALL_TIMEOUT > xf.DEFAULT_STALL_TIMEOUT
 
 
@@ -4614,8 +4281,6 @@ def test_connect_grace_is_longer_than_the_stall_trip():
     [(False, xf.DEFAULT_STALL_TIMEOUT), (True, xf.DEFAULT_HTTP_STALL_TIMEOUT)],
 )
 def test_default_stall_timeout_is_transport_aware(hf_cache, monkeypatch, xet_disabled, expected):
-    """No explicit timeout: aggressive on Xet (a stall there has somewhere to fall back to), patient
-    on HTTP (it does not)."""
     defaults: dict[str, float] = {}
 
     def _record(name, default):
@@ -4638,14 +4303,11 @@ def test_stall_timeout_env_override(monkeypatch):
 
 @pytest.mark.parametrize("bad", ["abc", "-1", "0", ""])
 def test_stall_timeout_env_ignores_junk(monkeypatch, bad):
-    """A typo in an env var must not disable stall detection or crash a model load."""
     monkeypatch.setenv("UNSLOTH_XET_STALL_TIMEOUT", bad)
     assert xf._env_seconds("UNSLOTH_XET_STALL_TIMEOUT", 30.0) == 30.0
 
 
 def test_post_download_init_is_not_a_stall(hf_cache):
-    """Once a partial has appeared and then gone, the transfer is done: model init and lock waits
-    that follow must never be read as a stall."""
     blobs = _blobs_dir(hf_cache)
     part = blobs / "finishing.incomplete"
     part.write_bytes(b"\0" * 1024)
@@ -4656,11 +4318,9 @@ def test_post_download_init_is_not_a_stall(hf_cache):
         interval = 0.05, stall_timeout = 5.0, connect_timeout = 5.0,
     )
     try:
-        # Hold the partial long enough that the watchdog thread certainly measured it once: a 0.15s
-        # hold passed on an idle box but not under a loaded suite, where the thread could first run
-        # AFTER the unlink, and a watchdog that never saw a partial cannot tell finished from never started.
+        # Long hold so a loaded suite's watchdog thread still sees the partial before the unlink.
         time.sleep(0.6)
-        part.unlink()                      # download completed
+        part.unlink()
         (blobs / "finishing").write_bytes(b"\0" * 1024)
         time.sleep(1.0)                    # inside both budgets: finishing up is not a hang
         assert calls == [], "watchdog fired during post-download initialisation"
@@ -4669,9 +4329,6 @@ def test_post_download_init_is_not_a_stall(hf_cache):
 
 
 def test_lock_wait_behind_a_live_peer_is_not_a_stall(hf_cache):
-    """Two callers of the same uncached file serialise on the hub's per-file lock. The waiter owns no
-    .incomplete, so in watch_new_partials_only mode it looks like a child stuck before the first byte
-    and the connect clock killed it; repo-wide growth tells the two apart."""
     blobs = _blobs_dir(hf_cache)
     peer = blobs / "held-by-the-other-writer.incomplete"
     peer.write_bytes(b"\0" * 1024)
@@ -4685,7 +4342,6 @@ def test_lock_wait_behind_a_live_peer_is_not_a_stall(hf_cache):
         child_pid = None,
     )
     try:
-        # The lock holder keeps downloading well past connect_timeout; we own nothing the whole time.
         for _ in range(20):
             peer.write_bytes(peer.read_bytes() + b"\0" * 4096)
             time.sleep(0.05)
@@ -4695,7 +4351,6 @@ def test_lock_wait_behind_a_live_peer_is_not_a_stall(hf_cache):
 
 
 def test_connect_timeout_still_trips_when_nothing_is_moving(hf_cache):
-    """The peer-progress escape hatch must not disarm genuine pre-first-byte hangs."""
     _blobs_dir(hf_cache)
 
     calls: list[str] = []
@@ -4715,9 +4370,6 @@ def test_connect_timeout_still_trips_when_nothing_is_moving(hf_cache):
 
 
 def test_empty_partial_gets_the_connect_deadline_not_the_stall_one(hf_cache):
-    """An .incomplete created before the first byte must not consume the 30s data budget: hub/hf_xet
-    can open the destination before CAS setup finishes, so phasing on the file's existence handed a
-    healthy-but-slow connect the short deadline. Bytes mark the transition."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "opened-but-empty.incomplete").write_bytes(b"")
 
@@ -4727,14 +4379,13 @@ def test_empty_partial_gets_the_connect_deadline_not_the_stall_one(hf_cache):
         interval = 0.05, stall_timeout = 0.3, connect_timeout = 30.0,
     )
     try:
-        time.sleep(1.0)  # way past stall_timeout, nowhere near connect_timeout
+        time.sleep(1.0)
         assert calls == [], f"empty partial was charged the data deadline: {calls}"
     finally:
         stop.set()
 
 
 def test_a_partial_that_stops_growing_still_trips(hf_cache):
-    """Once bytes have flowed, the short data deadline applies again."""
     blobs = _blobs_dir(hf_cache)
     part = blobs / "growing-then-frozen.incomplete"
     part.write_bytes(b"\0" * 4096)
@@ -4745,7 +4396,7 @@ def test_a_partial_that_stops_growing_still_trips(hf_cache):
         interval = 0.05, stall_timeout = 0.4, connect_timeout = 30.0,
     )
     try:
-        part.write_bytes(b"\0" * 8192)     # a byte of progress, then nothing
+        part.write_bytes(b"\0" * 8192)
         assert _wait(lambda: bool(calls), timeout = 3.0), "frozen partial never tripped"
         assert "no progress" in calls[0]
     finally:
@@ -4753,14 +4404,11 @@ def test_a_partial_that_stops_growing_still_trips(hf_cache):
 
 
 def test_owned_partial_is_purged_even_when_freshly_killed(hf_cache):
-    """The child we just killed leaves a ~30s-old partial and the sibling grace is 180s. Sparing it
-    made has_active_incomplete_blobs() force force_download, re-downloading every complete shard over
-    the slower transport. Uses the real prepare (the autouse fixture stubs it out)."""
     blobs = _blobs_dir(hf_cache)
     mine = blobs / "killed-child.incomplete"
     theirs = blobs / "live-sibling.incomplete"
     for f in (mine, theirs):
-        f.write_bytes(b"\0" * 1024)       # both are brand new, well inside the grace
+        f.write_bytes(b"\0" * 1024)
 
     _REAL_DEFAULT_PREPARE(
         "model", REPO, cache_dir = str(hf_cache),
@@ -4773,10 +4421,7 @@ def test_owned_partial_is_purged_even_when_freshly_killed(hf_cache):
 
 
 def test_cached_blobs_do_not_consume_the_connect_budget(hf_cache):
-    """A snapshot whose config/tokenizer are already cached is still in its connect phase. Repo-wide
-    bytes include blobs completed before this download began, so phasing on that total latched the
-    data deadline and charged a healthy CAS setup the 30s budget instead of 90s -- i.e. every resume,
-    and every snapshot where a small file landed first."""
+    """Repo-wide bytes include already completed blobs, which must not start the data deadline."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "already-complete-config").write_bytes(b"\0" * 65536)  # no .incomplete suffix
     (blobs / "opened-but-empty.incomplete").write_bytes(b"")
@@ -4787,17 +4432,14 @@ def test_cached_blobs_do_not_consume_the_connect_budget(hf_cache):
         interval = 0.05, stall_timeout = 0.3, connect_timeout = 30.0,
     )
     try:
-        time.sleep(1.0)  # far past stall_timeout, nowhere near connect_timeout
+        time.sleep(1.0)
         assert calls == [], f"a cached blob was read as progress on the current file: {calls}"
     finally:
         stop.set()
 
 
 def test_a_child_buffering_from_the_network_is_not_a_stall(hf_cache, monkeypatch):
-    """xet-core writes strictly sequentially, so a thin link shows a flat partial for minutes:
-    measured at a 20 Mbit/s proxy, 431 MB arrived while the .incomplete stayed at 0.5 MB for 171
-    consecutive seconds. RSS is the sensor because /proc io rchar counts VFS reads and reqwest reads
-    sockets with recv(2), so rchar is frozen on a healthy download."""
+    """RSS is the sensor: rchar stays flat because reqwest reads sockets with recv(2)."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "buffering.incomplete").write_bytes(b"\0" * 4096)
 
@@ -4816,18 +4458,17 @@ def test_a_child_buffering_from_the_network_is_not_a_stall(hf_cache, monkeypatch
         child_pid = _supervised_child(monkeypatch, "buffering.incomplete"),
     )
     try:
-        time.sleep(1.2)  # 4x the stall deadline
+        time.sleep(1.2)
         assert calls == [], f"watchdog killed a child that was still receiving data: {calls}"
     finally:
         stop.set()
 
 
 def test_a_child_that_stops_receiving_still_trips(hf_cache, monkeypatch):
-    """The grace must not disarm a real hang: flat RSS and flat disk is a stall."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "hung.incomplete").write_bytes(b"\0" * 4096)
 
-    monkeypatch.setattr(xf, "_child_rss", lambda _pid: 100 * 1024 * 1024)  # pinned
+    monkeypatch.setattr(xf, "_child_rss", lambda _pid: 100 * 1024 * 1024)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -4843,7 +4484,6 @@ def test_a_child_that_stops_receiving_still_trips(hf_cache, monkeypatch):
 
 
 def test_the_buffering_grace_is_skipped_when_rss_is_unreadable(hf_cache, monkeypatch):
-    """No psutil and no /proc (native Windows): fall back to the disk-only verdict."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "hung.incomplete").write_bytes(b"\0" * 4096)
 
@@ -4862,16 +4502,12 @@ def test_the_buffering_grace_is_skipped_when_rss_is_unreadable(hf_cache, monkeyp
 
 
 def test_snapshot_lock_waiter_is_not_killed_while_a_peer_owns_the_partial(hf_cache, monkeypatch):
-    """In snapshot mode the phase signal is repo-wide, so a lock waiter inherits the PEER's bytes and
-    lands in the data branch where its own disk and RSS are flat by definition. It was killed at
-    stall_timeout and charged a Xet failure, hitting the demotion threshold on a multi-rank launch's
-    first run."""
     blobs = _blobs_dir(hf_cache)
     peer = blobs / "owned-by-the-writer.incomplete"
     peer.write_bytes(b"\0" * (8 * 1024 * 1024))   # peer is buffering: present, fresh, not growing
 
-    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda _pid: set())  # we own nothing
-    monkeypatch.setattr(xf, "_child_rss", lambda _pid: 100 * 1024 * 1024)        # flat, we idle
+    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda _pid: set())
+    monkeypatch.setattr(xf, "_child_rss", lambda _pid: 100 * 1024 * 1024)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -4880,14 +4516,13 @@ def test_snapshot_lock_waiter_is_not_killed_while_a_peer_owns_the_partial(hf_cac
         child_pid = 4242,
     )
     try:
-        time.sleep(1.2)  # 4x the stall deadline
+        time.sleep(1.2)
         assert calls == [], f"a snapshot cache-lock waiter was killed as stalled: {calls}"
     finally:
         stop.set()
 
 
 def test_snapshot_child_that_owns_a_frozen_partial_still_trips(hf_cache, monkeypatch):
-    """The waiter escape hatch must not disarm a child that genuinely owns the stuck partial."""
     blobs = _blobs_dir(hf_cache)
     mine = blobs / "owned-by-me.incomplete"
     mine.write_bytes(b"\0" * (8 * 1024 * 1024))
@@ -4909,10 +4544,6 @@ def test_snapshot_child_that_owns_a_frozen_partial_still_trips(hf_cache, monkeyp
 
 
 def test_a_hang_between_snapshot_files_is_detected(hf_cache):
-    """A snapshot does metadata and the cache lock BEFORE creating the next .incomplete, so "bytes
-    flowed and no partial is open" is a normal mid-download state, not only the finished one.
-    Resetting the clock there made a child hung between files invisible to both clocks forever once
-    any byte had been seen, so the connect clock only ever protected the FIRST file."""
     blobs = _blobs_dir(hf_cache)
     part = blobs / "first-file.incomplete"
     part.write_bytes(b"\0" * 1024)
@@ -4925,10 +4556,9 @@ def test_a_hang_between_snapshot_files_is_detected(hf_cache):
         watch_connect = True,
     )
     try:
-        time.sleep(0.3)                                  # healthy progress on file 1
+        time.sleep(0.3)
         part.unlink()
-        (blobs / "first-file").write_bytes(b"\0" * 1024)  # file 1 completed
-        # ...and now the child hangs in metadata for file 2, never opening a partial.
+        (blobs / "first-file").write_bytes(b"\0" * 1024)
         assert _wait(lambda: bool(calls), timeout = 4.0), "a hang between files was never detected"
         assert "did not resume" in calls[0], calls
     finally:
@@ -4936,13 +4566,10 @@ def test_a_hang_between_snapshot_files_is_detected(hf_cache):
 
 
 def test_single_file_lock_waiter_survives_a_buffering_peer(hf_cache):
-    """The peer's disk stays FLAT while it buffers, so growth alone cannot prove it is alive: a
-    healthy Xet transfer writes strictly sequentially and the .incomplete sat unchanged for 171s at
-    20 Mbit/s. Requiring continuous growth killed the waiter at connect_timeout while the lock holder
-    downloaded normally."""
+    """A buffering peer's partial stays flat, so disk growth alone cannot prove it is alive."""
     blobs = _blobs_dir(hf_cache)
     peer = blobs / "held-by-a-buffering-peer.incomplete"
-    peer.write_bytes(b"\0" * 4096)          # present and fresh, and it never grows
+    peer.write_bytes(b"\0" * 4096)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -4953,14 +4580,13 @@ def test_single_file_lock_waiter_survives_a_buffering_peer(hf_cache):
         child_pid = None,
     )
     try:
-        time.sleep(1.2)  # 4x the connect deadline, with zero disk growth anywhere
+        time.sleep(1.2)
         assert calls == [], f"a waiter was killed while its peer was buffering: {calls}"
     finally:
         stop.set()
 
 
 def test_a_stale_peer_partial_does_not_mask_a_real_hang(hf_cache):
-    """The liveness signal is mtime-bounded, so an abandoned leftover cannot disarm the clock."""
     import os as _os
 
     blobs = _blobs_dir(hf_cache)
@@ -4987,14 +4613,12 @@ def test_a_stale_peer_partial_does_not_mask_a_real_hang(hf_cache):
 
 
 def test_a_second_buffering_episode_after_a_drain_is_not_a_stall(hf_cache, monkeypatch):
-    """xet's reconstruction buffer is a process-wide budget reused across files, so episode N+1
-    refills BELOW episode N's peak. A lifetime high-water baseline made that fill invisible and
-    killed a child receiving at wire rate, on any multi-shard snapshot."""
+    """xet's buffer is reused across files, so a lifetime RSS peak baseline would hide later fills."""
     blobs = _blobs_dir(hf_cache)
     part = blobs / "shard.incomplete"
     part.write_bytes(b"\0" * 4096)
 
-    rss = {"v": 400 * 1024 * 1024}          # episode 1 already peaked high
+    rss = {"v": 400 * 1024 * 1024}
     monkeypatch.setattr(xf, "_child_rss", lambda _pid: rss["v"])
 
     calls: list[str] = []
@@ -5005,10 +4629,9 @@ def test_a_second_buffering_episode_after_a_drain_is_not_a_stall(hf_cache, monke
     )
     try:
         time.sleep(0.15)
-        part.write_bytes(b"\0" * 8192)      # the block landed: disk moves, buffer drains
+        part.write_bytes(b"\0" * 8192)
         rss["v"] = 90 * 1024 * 1024
         time.sleep(0.15)
-        # Episode 2 now fills at wire rate, but stays far below episode 1's 400MB peak.
         for _ in range(20):
             rss["v"] += 12 * 1024 * 1024
             time.sleep(0.05)
@@ -5018,9 +4641,7 @@ def test_a_second_buffering_episode_after_a_drain_is_not_a_stall(hf_cache, monke
 
 
 def test_a_thin_link_buffering_slowly_is_not_a_stall(hf_cache, monkeypatch):
-    """Pins the decision NOT to compare consecutive samples: requiring the epsilon between polls
-    demands a sustained ~6.7 Mbit/s floor at production constants, so a slower link would false-trip
-    on its first buffering episode."""
+    """Do not compare consecutive RSS samples: slow links would false-trip on their first buffering episode."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "slow.incomplete").write_bytes(b"\0" * 4096)
 
@@ -5046,9 +4667,6 @@ def test_a_thin_link_buffering_slowly_is_not_a_stall(hf_cache, monkeypatch):
 
 
 def test_a_later_snapshot_file_gets_the_connect_deadline_too(hf_cache):
-    """The phase latch left files 2..N unprotected: once file 1 had bytes `seen_bytes` stayed true,
-    so file 2's empty .incomplete was charged the 30s data deadline with elapsed still running from
-    file 1's last write."""
     blobs = _blobs_dir(hf_cache)
     first = blobs / "file-one.incomplete"
     first.write_bytes(b"\0" * 4096)
@@ -5060,19 +4678,15 @@ def test_a_later_snapshot_file_gets_the_connect_deadline_too(hf_cache):
     )
     try:
         time.sleep(0.15)
-        first.rename(blobs / "file-one")                  # file 1 completed
-        (blobs / "file-two.incomplete").write_bytes(b"")  # file 2 opens, still in CAS setup
-        time.sleep(1.0)                                   # 3x the data deadline
+        first.rename(blobs / "file-one")
+        (blobs / "file-two.incomplete").write_bytes(b"")
+        time.sleep(1.0)
         assert calls == [], f"file 2 was charged the data deadline: {calls}"
     finally:
         stop.set()
 
 
 def test_a_slow_peers_partial_stays_live_past_the_http_stall_window(hf_cache, monkeypatch):
-    """The peer liveness window used to be max(connect_timeout, 180s), only 9s above the measured
-    171s of flat disk at 20 Mbit/s, so any slower link expired the peer mid-transfer and killed the
-    waiter -- reaching the demotion threshold on a multi-rank launch's first run. The window is the
-    suppression ceiling now."""
     import os as _os
 
     blobs = _blobs_dir(hf_cache)
@@ -5081,7 +4695,7 @@ def test_a_slow_peers_partial_stays_live_past_the_http_stall_window(hf_cache, mo
     old = time.time() - 200.0                 # past the old 180s window, inside the 1h ceiling
     _os.utime(peer, (old, old))
 
-    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda _pid: set())   # we own nothing
+    monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda _pid: set())
     monkeypatch.setattr(xf, "_child_rss", lambda _pid: 100 * 1024 * 1024)
 
     calls: list[str] = []
@@ -5092,16 +4706,13 @@ def test_a_slow_peers_partial_stays_live_past_the_http_stall_window(hf_cache, mo
         child_pid = os.getpid(), watch_connect = True,
     )
     try:
-        time.sleep(1.5)      # 5x the connect budget
+        time.sleep(1.5)
         assert calls == [], f"a healthy peer on a slow link was treated as dead: {calls}"
     finally:
         stop.set()
 
 
 def test_a_peer_hold_after_bytes_is_bounded_by_the_ceiling(hf_cache, monkeypatch):
-    """Widening the peer window to an hour means the mtime no longer bounds a stale leftover, so the
-    ceiling has to. The post-byte branches suppress while seen_bytes is true, exactly when the
-    pre-byte branch clears its bookkeeping, so they need a bound of their own."""
     import os as _os
     import threading as _threading
 
@@ -5113,8 +4724,7 @@ def test_a_peer_hold_after_bytes_is_bounded_by_the_ceiling(hf_cache, monkeypatch
     peer = blobs / "peer-owned.incomplete"
     peer.write_bytes(b"\0" * (16 * 1024 * 1024))
 
-    # Keep the peer's mtime permanently fresh so only the hold ceiling under test can end the
-    # suppression, else this passes for the wrong reason.
+    # Keep the peer's mtime fresh so only the hold ceiling can end the suppression.
     done = _threading.Event()
 
     def _keep_fresh():
@@ -5144,15 +4754,10 @@ def test_a_peer_hold_after_bytes_is_bounded_by_the_ceiling(hf_cache, monkeypatch
 
 
 def test_a_link_below_the_rss_epsilon_rate_is_not_a_stall(hf_cache, monkeypatch):
-    """4 MiB over the 30s deadline is a 1.12 Mbit/s floor, and xet writes only at head-of-line term
-    boundaries, so under that rate the disk is flat AND the RSS gain is below the epsilon at once,
-    killing a healthy tethered-mobile or rural-DSL transfer mid-flight. Growth above the noise floor
-    but below the epsilon means receiving-but-slow and earns the patient deadline."""
     blobs = _blobs_dir(hf_cache)
-    (blobs / "shard.incomplete").write_bytes(b"\0" * 4096)   # opened, then flat for the whole run
+    (blobs / "shard.incomplete").write_bytes(b"\0" * 4096)
 
-    # 400 KiB per 0.05s tick against a 0.4s deadline: over the 256 KiB noise floor, under the 4 MiB
-    # epsilon -- the regime that used to trip.
+    # 400 KiB per tick is over the 256 KiB noise floor and under the 4 MiB epsilon.
     rss = {"v": 100 * 1024 * 1024}
     monkeypatch.setattr(xf, "_child_rss", lambda _pid: rss["v"])
     monkeypatch.setattr(xf, "DEFAULT_HTTP_STALL_TIMEOUT", 30.0)
@@ -5164,7 +4769,7 @@ def test_a_link_below_the_rss_epsilon_rate_is_not_a_stall(hf_cache, monkeypatch)
         child_pid = _supervised_child(monkeypatch, "shard.incomplete"),
     )
     try:
-        for _ in range(30):                      # ~1.5s, nearly 4x the short deadline
+        for _ in range(30):
             rss["v"] += 400 * 1024
             time.sleep(0.05)
         assert calls == [], f"a slow but healthy link was killed: {calls}"
@@ -5173,13 +4778,10 @@ def test_a_link_below_the_rss_epsilon_rate_is_not_a_stall(hf_cache, monkeypatch)
 
 
 def test_a_frozen_child_still_trips_on_the_short_deadline(hf_cache, monkeypatch):
-    """The patient deadline is for a child demonstrably receiving. Flat RSS plus flat disk means both
-    sensors say nothing is arriving, and must still fall back fast, else the slow-link fix would turn
-    every 30s stall into a 180s one."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "shard.incomplete").write_bytes(b"\0" * 4096)
 
-    monkeypatch.setattr(xf, "_child_rss", lambda _pid: 100 * 1024 * 1024)   # frozen
+    monkeypatch.setattr(xf, "_child_rss", lambda _pid: 100 * 1024 * 1024)
     monkeypatch.setattr(xf, "DEFAULT_HTTP_STALL_TIMEOUT", 30.0)
 
     calls: list[str] = []
@@ -5196,12 +4798,8 @@ def test_a_frozen_child_still_trips_on_the_short_deadline(hf_cache, monkeypatch)
 
 
 def test_a_whole_load_caller_is_not_charged_the_connect_clock(hf_cache):
-    """Callers wrapping start_watchdog around the ENTIRE load_model see "no partial and a frozen byte
-    count" as the normal case: the repo is cached and the time goes into quantising to 4-bit. Both
-    connect trips would fire on a download that already succeeded. Only the stall clock, which needs
-    a demonstrably open partial, applies to them."""
     blobs = _blobs_dir(hf_cache)
-    (blobs / "cached-weights").write_bytes(b"\0" * 4096)   # fully cached, nothing in flight
+    (blobs / "cached-weights").write_bytes(b"\0" * 4096)
 
     calls: list[str] = []
     stop = xf.start_watchdog(
@@ -5210,15 +4808,13 @@ def test_a_whole_load_caller_is_not_charged_the_connect_clock(hf_cache):
         child_pid = None,        # no supervised downloader -> nothing to kill, nothing to time
     )
     try:
-        time.sleep(1.5)          # 5x the connect budget
+        time.sleep(1.5)
         assert calls == [], f"a cached whole-model load was reported as a stall: {calls}"
     finally:
         stop.set()
 
 
 def test_an_exited_child_is_finalising_not_hung(hf_cache):
-    """An exited downloader cannot be wedged and its exit code is what the ladder acts on; tripping
-    would kill a dead process group and charge the machine a Xet failure it did not earn."""
     blobs = _blobs_dir(hf_cache)
     (blobs / "done").write_bytes(b"\0" * 4096)
 
@@ -5239,7 +4835,6 @@ def test_an_exited_child_is_finalising_not_hung(hf_cache):
 
 
 def test_peer_liveness_cannot_suppress_the_clock_forever(hf_cache, monkeypatch):
-    """Unrelated same-repo downloads can reset the connect clock; PEER_SUPPRESSION_CEILING bounds that."""
     monkeypatch.setattr(xf, "PEER_SUPPRESSION_CEILING", 0.5)
     blobs = _blobs_dir(hf_cache)
     monkeypatch.setattr(xf, "_child_open_incomplete_blobs", lambda _pid: set())
@@ -5250,12 +4845,11 @@ def test_peer_liveness_cannot_suppress_the_clock_forever(hf_cache, monkeypatch):
         repo_ids = [REPO], on_stall = calls.append,
         interval = 0.05, stall_timeout = 5.0, connect_timeout = 0.3,
         watch_new_partials_only = True,
-        # A LIVE pid: an exited child is finalising, not hung, so the connect clock skips it.
+        # A live pid, because the connect clock skips an exited child.
         child_pid = os.getpid(),
         watch_connect = True,
     )
     try:
-        # A never-ending series of unrelated blobs, each one "live" for a moment.
         for i in range(40):
             peer = blobs / f"unrelated-{i}.incomplete"
             peer.write_bytes(b"\0" * (1024 * (i + 1)))
@@ -5269,7 +4863,6 @@ def test_peer_liveness_cannot_suppress_the_clock_forever(hf_cache, monkeypatch):
 
 
 def test_a_seeded_parent_still_hands_the_child_its_own_disks_numbers(monkeypatch, tmp_path):
-    """Import-time buffer sizing is for the global cache; drop seeded values first or setdefault keeps it."""
     import collections
     import os
     import shutil
@@ -5297,7 +4890,7 @@ def test_a_seeded_parent_still_hands_the_child_its_own_disks_numbers(monkeypatch
     for var in ("HF_XET_HIGH_PERFORMANCE", "HF_XET_HP", "UNSLOTH_XET_FORCE_CAPS"):
         monkeypatch.delenv(var, raising = False)
 
-    # Exactly what import leaves behind: the roomy default cache's numbers, recorded as ours.
+    # This is what import leaves behind: the default cache's numbers, recorded as ours.
     key = "HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT"
     monkeypatch.setenv("HF_HUB_CACHE", str(roomy / "hub"))
     monkeypatch.setenv(key, str(64 * GB))
@@ -5312,7 +4905,7 @@ def test_a_seeded_parent_still_hands_the_child_its_own_disks_numbers(monkeypatch
         stall_timeout = 0.2, interval = 0.05, grace_period = 0.2, on_status = None,
     )
     assert int(rec["xet"][key]) == 1 * GB
-    assert os.environ[key] == str(64 * GB)  # the parent's own environment is untouched
+    assert os.environ[key] == str(64 * GB)
 
 
 def test_a_fixed_alias_set_after_import_reaches_the_spawned_child(monkeypatch):
@@ -5338,11 +4931,10 @@ def test_a_fixed_alias_set_after_import_reaches_the_spawned_child(monkeypatch):
     )
     assert not set(tuning._AC_DOWNLOAD_KEYS) & set(rec["xet"])
     assert rec["xet"]["HF_XET_FIXED_DOWNLOAD_CONCURRENCY"] == "128"
-    assert {k: os.environ[k] for k in tuning._AC_DOWNLOAD_KEYS} == seeded  # parent restored
+    assert {k: os.environ[k] for k in tuning._AC_DOWNLOAD_KEYS} == seeded
 
 
 def test_a_concurrent_spawns_overlay_is_not_read_as_the_users_own_settings(monkeypatch, tmp_path):
-    """Read env under the spawn lock, or the child's HF_XET_* overlay is taken for user settings."""
     import collections
     import shutil
     import threading
@@ -5376,7 +4968,7 @@ def test_a_concurrent_spawns_overlay_is_not_read_as_the_users_own_settings(monke
     done = threading.Event()
 
     def _other_spawn():
-        # Exactly what the spawn window does: another child's numbers, briefly, in our environment.
+        # Mimics the spawn window: another child's value is briefly in our environment.
         with xf._SPAWN_ENV_LOCK:
             os.environ[key] = str(7 * GB)
             holding.set()
@@ -5405,12 +4997,9 @@ def test_a_concurrent_spawns_overlay_is_not_read_as_the_users_own_settings(monke
     assert int(rec["xet"][key]) == 1 * GB, "the child was sized from the peer's overlay"
 
 
-# Guard-integrity regressions: every value and every exit that could escape DownloadStallError.
-
 
 def test_http_retry_backoff_rejects_non_finite_and_clamps(monkeypatch):
-    """nan/inf pass a value<0 check but break time.sleep and Event.wait; huge values exceed Windows PY_TIMEOUT_MAX; an
-    escaping error is swallowed as a normal load, which DownloadTransportError exists to prevent."""
+    """nan/inf pass a value<0 check but break time.sleep and Event.wait."""
     for raw in ("nan", "NaN", "inf", "-inf", "Infinity", "1e999"):
         monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", raw)
         assert xf._http_retry_backoff() == xf.DEFAULT_HTTP_RETRY_BACKOFF, raw
@@ -5419,7 +5008,6 @@ def test_http_retry_backoff_rejects_non_finite_and_clamps(monkeypatch):
         assert xf._http_retry_backoff() == expected, raw
     monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", "999999999")
     assert xf._http_retry_backoff() == xf._MAX_HTTP_RETRY_BACKOFF
-    # Whatever the knob says, the value must be usable by both wait primitives.
     for raw in ("nan", "inf", "999999999"):
         monkeypatch.setenv("UNSLOTH_HTTP_RETRY_BACKOFF", raw)
         delay = xf._http_retry_backoff()
@@ -5427,7 +5015,7 @@ def test_http_retry_backoff_rejects_non_finite_and_clamps(monkeypatch):
 
 
 def test_env_seconds_rejects_non_finite(monkeypatch):
-    """nan makes every deadline comparison False, so the watchdog never fires; inf raises OverflowError."""
+    """nan makes every deadline comparison False; inf raises OverflowError."""
     for raw in ("nan", "inf", "-inf"):
         monkeypatch.setenv("UNSLOTH_XET_STALL_TIMEOUT", raw)
         assert xf._env_seconds("UNSLOTH_XET_STALL_TIMEOUT", 30.0) == 30.0, raw
@@ -5436,7 +5024,6 @@ def test_env_seconds_rejects_non_finite(monkeypatch):
 
 
 def test_a_proven_stall_outranks_a_later_unproven_fault(monkeypatch):
-    """A later unproven fault must not overwrite a proven stall, or the both-rungs-failed exit drops it."""
     outcomes = []
     monkeypatch.setattr(
         xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append((ok, reason))
@@ -5480,7 +5067,6 @@ def test_a_proven_stall_survives_a_crash_on_the_second_xet_child(monkeypatch):
     ],
 )
 def test_cancel_wins_over_every_failure_verdict(monkeypatch, verdict, payload):
-    """Cancel must win over every failure verdict; per-branch checks let a stall or hard error mask it."""
     outcomes = []
     monkeypatch.setattr(xf, "_record_xet_outcome", lambda ok, reason = "": outcomes.append(ok))
     cancel = threading.Event()
@@ -5500,7 +5086,6 @@ def test_cancel_wins_over_every_failure_verdict(monkeypatch, verdict, payload):
 
 
 def test_cancel_skips_the_destructive_pre_http_purge(monkeypatch):
-    """The purge deletes .incomplete blobs. It must not run for a caller who has already given up."""
     purges = []
     monkeypatch.setattr(xf, "_default_prepare_for_http", lambda *a, **k: purges.append(1))
     cancel = threading.Event()
@@ -5519,7 +5104,6 @@ def test_cancel_skips_the_destructive_pre_http_purge(monkeypatch):
 
 
 def test_unknown_terminal_error_after_a_transport_fault_stays_guard_class(monkeypatch):
-    """Unrecognized error after a transport fault must stay DownloadStallError, not RuntimeError (1122)."""
     _install(monkeypatch, [
         ("retryable_error", "RuntimeError: CAS Client Error"),
         ("error", "SomeBrandNewHubError: unrecognized"),
@@ -5529,7 +5113,6 @@ def test_unknown_terminal_error_after_a_transport_fault_stays_guard_class(monkey
 
 
 def test_a_known_deterministic_error_still_preserves_its_type(monkeypatch):
-    """The narrow form above must not swallow errors the caller relies on catching by type."""
     from huggingface_hub.errors import RepositoryNotFoundError
 
     _install(monkeypatch, [
@@ -5541,7 +5124,7 @@ def test_a_known_deterministic_error_still_preserves_its_type(monkeypatch):
 
 
 def test_local_oserror_under_the_xet_cache_dir_is_deterministic():
-    """Builtin OSErrors are judged by class: str(OSError) embeds the path, which contains 'xet'."""
+    """str(OSError) embeds the path, which contains 'xet', so OSErrors are judged by class."""
     denied = PermissionError(
         13, "Permission denied", "/home/u/.cache/huggingface/xet/chunk-cache/ab/cd"
     )
@@ -5551,7 +5134,6 @@ def test_local_oserror_under_the_xet_cache_dir_is_deterministic():
     readonly = OSError(30, "Read-only file system", "/home/u/.cache/huggingface/xet/staging")
     assert xf._is_retryable_download_error(readonly, on_xet = True) is False
 
-    # The network subclasses stay retryable, now by type rather than by wording.
     for exc in (
         ConnectionResetError(104, "Connection reset by peer"),
         TimeoutError(110, "Connection timed out"),
@@ -5560,20 +5142,17 @@ def test_local_oserror_under_the_xet_cache_dir_is_deterministic():
         assert xf._is_retryable_download_error(exc, on_xet = True) is True, exc
         assert xf._is_retryable_download_error(exc, on_xet = False) is True, exc
 
-    # Disk full stays deterministic on both rungs.
     full = OSError(errno.ENOSPC, "No space left on device", "/home/u/.cache/huggingface/hub/blob")
     assert xf._is_retryable_download_error(full, on_xet = True) is False
     assert xf._is_retryable_download_error(full, on_xet = False) is False
 
 
 def test_control_flow_exceptions_are_never_transport_faults():
-    """Interpreter shutdown must never count as a transport fault, or the rung retries it and purges."""
     for exc in (KeyboardInterrupt(), SystemExit(1), GeneratorExit()):
         assert xf._is_retryable_download_error(exc, on_xet = True) is False, exc
         assert xf._is_retryable_download_error(exc, on_xet = False) is False, exc
 
 def _stall_then_fault_then(monkeypatch, final):
-    """Proven stall is charged whichever door ends the ladder; later unproven faults must not displace it."""
     outcomes = []
     monkeypatch.setenv("UNSLOTH_XET_ATTEMPTS", "2")
     monkeypatch.setenv("UNSLOTH_HTTP_ATTEMPTS", "1")
@@ -5586,7 +5165,6 @@ def _stall_then_fault_then(monkeypatch, final):
 
 
 def test_a_proven_stall_is_charged_when_http_also_returns_an_incomplete_snapshot(monkeypatch):
-    """Terminal HTTP incomplete snapshot must not swallow a proven stall, or Xet demotion never triggers."""
     monkeypatch.setattr(xf, "_snapshot_payload_incomplete", lambda p, **k: p == "INCOMPLETE")
     outcomes = _stall_then_fault_then(monkeypatch, ("ok", "INCOMPLETE"))
     with pytest.raises(xf.DownloadStallError):
@@ -5595,7 +5173,6 @@ def test_a_proven_stall_is_charged_when_http_also_returns_an_incomplete_snapshot
 
 
 def test_a_proven_stall_is_charged_when_http_stalls_too(monkeypatch):
-    """The same for the other terminal door: an HTTP stall raising directly."""
     outcomes = _stall_then_fault_then(monkeypatch, ("stall", "no progress for 30s after 1 GB"))
     with pytest.raises(xf.DownloadStallError):
         xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
@@ -5603,7 +5180,6 @@ def test_a_proven_stall_is_charged_when_http_stalls_too(monkeypatch):
 
 
 def test_an_unproven_failure_is_still_dropped_on_those_same_doors(monkeypatch):
-    """With no stall, a fault on both rungs is a degraded CDN, not a bad Xet path: unproven, not charged."""
     outcomes = []
     monkeypatch.setenv("UNSLOTH_XET_ATTEMPTS", "2")
     monkeypatch.setenv("UNSLOTH_HTTP_ATTEMPTS", "1")
@@ -5617,13 +5193,11 @@ def test_an_unproven_failure_is_still_dropped_on_those_same_doors(monkeypatch):
     assert outcomes == [], "a fault both rungs met is not evidence against this machine's Xet"
 
 def test_a_partial_the_purge_could_not_scope_still_holds_the_latch(monkeypatch, tmp_path):
-    """Unsafe set must stay unscoped; scoping by owned blobs drops the surviving partials a child resumes."""
     blobs = tmp_path / xf.repo_cache_dir_name("model", DL_REPO) / "blobs"
     blobs.mkdir(parents = True)
-    # Left by an earlier crashed run: not owned by this download's child, so the purge spares it.
+    # This partial is not owned by this download's child, so the purge spares it.
     stale = blobs / f"deadbeef{xf.INCOMPLETE_SUFFIX}"
     with open(stale, "wb") as fh:
-        # Sparse: full length with a hole, exactly what a killed parallel-chunk writer leaves.
         fh.truncate(64 * 1024 * 1024)
         fh.seek(64 * 1024 * 1024 - 4)
         fh.write(b"tail")
@@ -5648,7 +5222,6 @@ def test_a_partial_the_purge_could_not_scope_still_holds_the_latch(monkeypatch, 
 
 
 def _sparse(path, size = 64 * 1024 * 1024):
-    """A full-length file with a hole: what a killed parallel-chunk writer leaves behind."""
     with open(path, "wb") as fh:
         fh.truncate(size)
         fh.seek(size - 4)
@@ -5657,7 +5230,7 @@ def _sparse(path, size = 64 * 1024 * 1024):
 
 
 def _repo_cache(tmp_path, monkeypatch, repo_id = "o/r"):
-    """Real directory tree, not a stub, so the scan's own single-listing repo-dir selection really runs."""
+    """A real directory tree, so the scan's own repo-dir selection runs."""
     blobs = tmp_path / xf.repo_cache_dir_name("model", repo_id) / "blobs"
     blobs.mkdir(parents = True)
     monkeypatch.setattr(xf, "hf_cache_root", lambda *a, **k: tmp_path)
@@ -5665,7 +5238,6 @@ def _repo_cache(tmp_path, monkeypatch, repo_id = "o/r"):
 
 
 def test_an_unreadable_cache_root_reports_unknown_not_empty(tmp_path, monkeypatch):
-    """Unreadable cache root must count as unknown, not empty, since hf_cache_root swallows OSError."""
     _repo_cache(tmp_path, monkeypatch)
     assert xf._incomplete_partial_names("model", "o/r", str(tmp_path)) == set()
 
@@ -5683,9 +5255,7 @@ def test_an_unreadable_cache_root_reports_unknown_not_empty(tmp_path, monkeypatc
 
 
 def test_a_surviving_partial_holds_the_latch_however_whole_it_looks(tmp_path, monkeypatch):
-    """A present partial holds the guard however whole it looks; HTTP verifies size, not content."""
     blobs = _repo_cache(tmp_path, monkeypatch, DL_REPO)
-    # Fully allocated, no holes, indistinguishable from a good prefix by any allocation test.
     whole = blobs / f"aaaa{xf.INCOMPLETE_SUFFIX}"
     whole.write_bytes(b"x" * 4096)
     assert xf._incomplete_partial_names("model", DL_REPO, str(tmp_path)) == {whole.name}
@@ -5711,7 +5281,7 @@ def test_a_surviving_partial_holds_the_latch_however_whole_it_looks(tmp_path, mo
 
 
 def test_the_repo_dir_scan_fails_closed_when_the_root_flaps(tmp_path, monkeypatch):
-    """Root listed once; any error reports unknown, since a re-listing could flap and release the guard."""
+    """The root is listed only once, since a re-listing could flap and release the guard."""
     blobs = _repo_cache(tmp_path, monkeypatch)
     (blobs / f"aaaa{xf.INCOMPLETE_SUFFIX}").write_bytes(b"x")
     assert xf._incomplete_partial_names("model", "o/r", str(tmp_path)) is not None
@@ -5743,7 +5313,6 @@ def test_the_repo_dir_scan_fails_closed_when_the_root_flaps(tmp_path, monkeypatc
 
 
 def test_a_partial_appearing_after_a_release_re_arms_the_guard(tmp_path, monkeypatch):
-    """Guard must re-arm: a partial reappearing after a release holds it again, or it is resumed unforced."""
     blobs = _repo_cache(tmp_path, monkeypatch, DL_REPO)
     partial = blobs / f"aaaa{xf.INCOMPLETE_SUFFIX}"
     partial.write_bytes(b"x" * 16)
@@ -5756,7 +5325,7 @@ def test_a_partial_appearing_after_a_release_re_arms_the_guard(tmp_path, monkeyp
     real = xf._incomplete_partial_names
 
     def _staged(*a, **k):
-        # Staged on HTTP children, not the probe; gone by the second, a sibling recreates it.
+        # Staged on HTTP children, not the probe: gone by the first, recreated by the third.
         http_children = len([c for c in fake.calls if c.disable_xet])
         if http_children == 1 and partial.exists():
             partial.unlink()
@@ -5780,20 +5349,17 @@ def test_a_partial_appearing_after_a_release_re_arms_the_guard(tmp_path, monkeyp
 
 
 def test_hub_short_download_error_spends_the_http_retry_budget():
-    """A bare EnvironmentError for a short download must spend the HTTP retry budget, not fail at once."""
     msg = (
         "Consistency check failed: file should be of size 100 but has size 40 (model.safetensors).\n"
         "This is usually due to network issues while downloading the file. "
         "Please retry with `force_download=True`."
     )
     assert xf._is_retryable_download_error(EnvironmentError(msg), on_xet = False) is True
-    # A genuinely local OSError under the Xet cache stays terminal, which is the rule this sits in.
     local = PermissionError(13, "Permission denied", "/home/u/.cache/huggingface/xet/chunks")
     assert xf._is_retryable_download_error(local, on_xet = True) is False
 
 
 def _held_then_http(monkeypatch, first, http_first):
-    """Xet fails with *first*, HTTP then fails with *http_first*, and a later HTTP retry succeeds."""
     outcomes = []
     monkeypatch.setenv("UNSLOTH_XET_ATTEMPTS", "1")
     monkeypatch.setenv("UNSLOTH_HTTP_ATTEMPTS", "2")
@@ -5806,7 +5372,6 @@ def _held_then_http(monkeypatch, first, http_first):
 
 
 def test_an_http_crash_clears_an_unproven_xet_reason(monkeypatch):
-    """An HTTP crash must clear an unproven Xet reason, so a later retry cannot charge Xet for it."""
     outcomes = _held_then_http(
         monkeypatch, ("retryable_error", "503"), ("crashed", "exited (code=-9) without a result")
     )
@@ -5815,7 +5380,6 @@ def test_an_http_crash_clears_an_unproven_xet_reason(monkeypatch):
 
 
 def test_an_http_crash_after_a_xet_crash_also_clears(monkeypatch):
-    """Same for a crash on both rungs."""
     outcomes = _held_then_http(
         monkeypatch, ("crashed", "exited (code=-9) without a result"),
         ("crashed", "exited (code=-9) without a result"),
@@ -5825,7 +5389,6 @@ def test_an_http_crash_after_a_xet_crash_also_clears(monkeypatch):
 
 
 def test_an_http_crash_does_not_clear_a_proven_stall(monkeypatch):
-    """A watchdog-proven stall is not unproven, so a later HTTP crash must not discard it."""
     outcomes = _held_then_http(
         monkeypatch, ("stall", "no progress for 30s after 1.2 GB"),
         ("crashed", "exited (code=-9) without a result"),
@@ -5835,7 +5398,6 @@ def test_an_http_crash_does_not_clear_a_proven_stall(monkeypatch):
 
 
 def test_a_lone_xet_fault_rescued_by_http_is_still_charged(monkeypatch):
-    """An HTTP success after a lone Xet fault proves only Xet broke, so the tracker is still charged."""
     outcomes = _held_then_http(
         monkeypatch, ("retryable_error", "503"), ("ok", "/cache/x")
     )
@@ -5865,14 +5427,14 @@ def _unknown_on_http(monkeypatch, *, health_demote = False, user_disable = False
 
 
 def test_a_health_demotion_to_http_keeps_unknown_errors_inside_the_guard(monkeypatch):
-    """Health demotion leaves Xet enabled for the caller's fallback, so unknown errors must stay wrapped."""
+    """Health demotion leaves Xet enabled for the caller's fallback, so unknown errors stay wrapped."""
     _unknown_on_http(monkeypatch, health_demote = True)
     with pytest.raises(xf.DownloadStallError):
         xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
 
 
 def test_an_explicit_user_disable_still_surfaces_unknown_errors_unchanged(monkeypatch):
-    """Inherited user-level disable keeps the in-process fallback Xet-free, so it must not be wrapped."""
+    """A user-level disable keeps the in-process fallback Xet-free, so errors are not wrapped."""
     _unknown_on_http(monkeypatch, user_disable = True)
     with pytest.raises(RuntimeError) as exc:
         xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
@@ -5880,15 +5442,13 @@ def test_an_explicit_user_disable_still_surfaces_unknown_errors_unchanged(monkey
 
 
 def test_falling_back_from_xet_still_keeps_unknown_errors_inside_the_guard(monkeypatch):
-    """Unchanged by the rescoping."""
     _unknown_on_http(monkeypatch)
     with pytest.raises(xf.DownloadStallError):
         xf.snapshot_download_with_xet_fallback(DL_REPO, token = None)
 
 
 def test_remote_entry_not_found_keeps_its_type_across_spawn():
-    """huggingface_hub 1.x raises RemoteEntryNotFoundError (an EntryNotFoundError) for a remote 404. Re-raised from the
-    child it must still match ``except EntryNotFoundError``, which callers use to move on to the next filename."""
+    """huggingface_hub 1.x raises this for a remote 404; callers catch EntryNotFoundError."""
     errors = pytest.importorskip("huggingface_hub.errors")
     if not hasattr(errors, "RemoteEntryNotFoundError"):
         pytest.skip(reason = "huggingface_hub < 1.0 has no RemoteEntryNotFoundError; a remote 404 raises EntryNotFoundError")
@@ -5903,7 +5463,6 @@ def test_remote_entry_not_found_keeps_its_type_across_spawn():
 
 
 def test_every_hub_not_found_error_keeps_its_type_across_spawn():
-    """Each Hub 'not found' error the installed huggingface_hub defines resolves back to its own class."""
     errors = pytest.importorskip("huggingface_hub.errors")
     names = [
         n for n in ("RepositoryNotFoundError", "RevisionNotFoundError", "EntryNotFoundError",

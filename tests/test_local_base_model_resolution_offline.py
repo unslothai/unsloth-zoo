@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Path-shaped names skip the Hub; local copies win; HfFileSystem.ls errors vary by version."""
 
 import json
 import os
@@ -36,7 +21,6 @@ except ImportError:      # huggingface_hub < 1.0 has no hf:// URI parser
 
 
 def _make_local_model(directory, quantization_config = None):
-    """`check_local_model_exists` keys off a `.safetensors` file; `check_model_quantization_status` keys off config.json."""
     os.makedirs(directory, exist_ok = True)
     open(os.path.join(directory, "model.safetensors"), "wb").close()
     config = {"model_type": "llama"}
@@ -48,7 +32,6 @@ def _make_local_model(directory, quantization_config = None):
 
 
 def _forbid_hub(monkeypatch):
-    """Fails loudly if anything touches the Hub, pinning that local resolution is network free rather than merely tolerant of Hub failures."""
     def no_network(self, path, detail = True, **kwargs):
         raise AssertionError(
             f"HfFileSystem.ls({path!r}) was called; a local base model must "
@@ -90,7 +73,6 @@ _NOT_REPO_IDS = [
 
 @pytest.mark.parametrize("model_name", _NOT_REPO_IDS)
 def test_local_path_is_absent_not_unreachable(monkeypatch, model_name):
-    """Local path names must classify as absent, not as an unreachable Hub, which raised a fatal RuntimeError."""
     _forbid_hub(monkeypatch)
     assert saving_utils.check_hf_model_exists(model_name) is False
 
@@ -98,7 +80,7 @@ def test_local_path_is_absent_not_unreachable(monkeypatch, model_name):
 @pytest.mark.parametrize("model_name", _NOT_REPO_IDS)
 @pytest.mark.parametrize("typed_uris", [False, True])
 def test_a_path_stays_a_path_on_either_huggingface_hub(monkeypatch, model_name, typed_uris):
-    """Both parser answers for models/ (one hub version per job); a version gate broke 1.25.1."""
+    """Covers both parser answers for models/; a version gate broke 1.25.1."""
     monkeypatch.setattr(
         saving_utils, "_hub_addresses_typed_model_uris", lambda: typed_uris,
     )
@@ -107,7 +89,7 @@ def test_a_path_stays_a_path_on_either_huggingface_hub(monkeypatch, model_name, 
 
 
 def test_valid_repo_id_is_still_probed(monkeypatch):
-    """gpt2-style single ids must stay probed: hub 0.x lists them; pyproject allows >= 0.34."""
+    """gpt2-style ids must stay probed: hub 0.x lists them; pyproject allows >= 0.34."""
     seen = []
     def fake_ls(self, path, detail = True, **kwargs):
         seen.append(path)
@@ -115,7 +97,7 @@ def test_valid_repo_id_is_still_probed(monkeypatch):
     monkeypatch.setattr(saving_utils.HfFileSystem, "ls", fake_ls, raising = True)
 
     assert saving_utils.check_hf_model_exists("unsloth/Llama-3.2-1B-Instruct") is True
-    # A two-segment relative directory looks like a repo id, so it must still be probed rather than assumed local.
+    # A two-segment relative directory looks like a repo id, so it must still be probed.
     assert saving_utils.check_hf_model_exists("outputs/mymodel") is True
     assert saving_utils.check_hf_model_exists("gpt2") is True
     assert saving_utils.check_hf_model_exists("bert-base-uncased") is True
@@ -139,7 +121,6 @@ _SINGLE_SEGMENT_REJECTIONS = [
 
 @pytest.mark.parametrize("error", _SINGLE_SEGMENT_REJECTIONS)
 def test_single_segment_name_the_hub_will_not_list_is_absent(monkeypatch, error):
-    """base is still probed since it could be a canonical id; both refusals mean not a listable repo id, never that the Hub is unreachable."""
     _hub_raises(monkeypatch, error)
     assert saving_utils.check_hf_model_exists("base") is False
 
@@ -163,20 +144,18 @@ if HfUriError is not None:
 
 @pytest.mark.parametrize("error", _INVALID_REPO_ID_ERRORS)
 def test_invalid_repo_id_errors_are_classified_absent(monkeypatch, error):
-    """Backstop for a repo-id-shaped string the installed release rejects as malformed; that is about the argument, never connectivity."""
     _hub_raises(monkeypatch, error)
     assert saving_utils.check_hf_model_exists("unsloth/Llama-3.2-1B-Instruct") is False
 
 
 def test_a_plain_ValueError_from_the_transport_is_not_swallowed(monkeypatch):
-    """A bare ValueError counts as absent only for names with no /: a transport failure can also surface as ValueError, which would reopen the silent no-op."""
+    """A transport ValueError counts as absent only for names with no /."""
     _hub_raises(monkeypatch, ValueError("malformed chunked response from proxy"))
     with pytest.raises(RuntimeError):
         saving_utils.check_hf_model_exists("unsloth/Llama-3.2-1B-Instruct")
 
 
 def test_transport_error_on_a_valid_repo_id_still_raises(monkeypatch):
-    """Widening the absent set must not let the silent no-op back in."""
     _hub_raises(monkeypatch, _OFFLINE)
     with pytest.raises(RuntimeError):
         saving_utils.check_hf_model_exists("unsloth/Llama-3.2-1B-Instruct")
@@ -184,7 +163,6 @@ def test_transport_error_on_a_valid_repo_id_still_raises(monkeypatch):
 
 @pytest.mark.parametrize("shape", ["relative", "dot-slash", "absolute"])
 def test_local_base_model_resolves_without_network(monkeypatch, tmp_path, shape):
-    """The three shapes a user actually passes for a local base model."""
     monkeypatch.chdir(tmp_path)
     _make_local_model("base")
     model_name = {
@@ -220,7 +198,7 @@ def test_absolute_local_path_resolves_under_hf_hub_offline(monkeypatch, tmp_path
 
 
 def test_repo_id_shaped_local_dir_resolves_when_hub_is_unreachable(monkeypatch, tmp_path):
-    """outputs/mymodel is both a valid repo id and an ordinary local directory, so no string test spares it the Hub; only resolving local first does."""
+    """A repo-id-shaped local dir must resolve locally first, sparing the Hub."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"))
     _hub_raises(monkeypatch, _OFFLINE)
@@ -236,7 +214,6 @@ def test_repo_id_shaped_local_dir_resolves_when_hub_is_unreachable(monkeypatch, 
 
 
 def test_local_mxfp4_also_outranks_the_hub_without_network(monkeypatch, tmp_path):
-    """Priority 2 outranks every Hub answer just as priority 1 does."""
     monkeypatch.chdir(tmp_path)
     _make_local_model("base", quantization_config = {"quant_method": "mxfp4"})
     _forbid_hub(monkeypatch)
@@ -258,8 +235,7 @@ _UNREACHABLE = [
 
 @pytest.mark.parametrize("error", _UNREACHABLE)
 def test_unreachable_hub_with_no_local_copy_still_raises(monkeypatch, tmp_path, error):
-    """Nothing on disk can answer, so silence here is what exported nothing."""
-    monkeypatch.chdir(tmp_path)     # genuinely empty: no local candidate at all
+    monkeypatch.chdir(tmp_path)
     _hub_raises(monkeypatch, error)
 
     with pytest.raises(RuntimeError) as excinfo:
@@ -268,19 +244,17 @@ def test_unreachable_hub_with_no_local_copy_still_raises(monkeypatch, tmp_path, 
 
 
 def test_unreachable_hub_does_not_fall_through_to_nothing_found(monkeypatch, tmp_path):
-    """An unreachable Hub must not return (None, ...) here, since the caller turned that into a no-op export plus a warning."""
     monkeypatch.chdir(tmp_path)
     _hub_raises(monkeypatch, _OFFLINE)
 
     try:
         result = saving_utils.determine_base_model_source("unsloth/Llama-3.2-1B-Instruct")
     except RuntimeError:
-        return  # correct
+        return
     pytest.fail(f"unreachable Hub reported as 'nothing found': {result!r}")
 
 
 def test_absent_repo_with_no_local_copy_still_reports_nothing_found(monkeypatch, tmp_path):
-    """A genuinely missing repo with no local copy still reports nothing found, so the caller can raise its own message naming the model."""
     monkeypatch.chdir(tmp_path)
     _hub_raises(monkeypatch, RepositoryNotFoundError("404", response = _response(404)))
 
@@ -292,7 +266,6 @@ def test_absent_repo_with_no_local_copy_still_reports_nothing_found(monkeypatch,
 def test_unreachable_hub_does_not_fall_back_to_a_priority_5_local_copy(
     monkeypatch, tmp_path,
 ):
-    """Hub failure must raise, never a local bnb-4bit copy: merged_16bit would silently no-op."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("unsloth", "mymodel"), quantization_config = {
         "load_in_4bit": True, "bnb_4bit_quant_type": "nf4",
@@ -307,7 +280,6 @@ def test_unreachable_hub_does_not_fall_back_to_a_priority_5_local_copy(
 def test_a_non_repo_id_local_quantized_copy_still_resolves_at_priority_5(
     monkeypatch, tmp_path,
 ):
-    """Local paths are never probed, so priority 5 needs no Hub call and `forced_merged_4bit` works offline; only repo-id names can be blocked by an unreachable Hub."""
     monkeypatch.chdir(tmp_path)
     _make_local_model("base", quantization_config = {
         "load_in_4bit": True, "bnb_4bit_quant_type": "nf4",
@@ -324,7 +296,6 @@ def test_a_non_repo_id_local_quantized_copy_still_resolves_at_priority_5(
 
 
 def test_reachable_hub_still_outranks_a_quantized_local_copy(monkeypatch, tmp_path):
-    """The priority order is unchanged: the fallback fires only when the Hub failed."""
     monkeypatch.chdir(tmp_path)
     _make_local_model("mymodel", quantization_config = {
         "load_in_4bit": True, "bnb_4bit_quant_type": "nf4",
@@ -332,7 +303,6 @@ def test_reachable_hub_still_outranks_a_quantized_local_copy(monkeypatch, tmp_pa
     monkeypatch.setattr(saving_utils.HfFileSystem, "ls",
         lambda self, path, detail = True, **kw: [{"name": f"{path}/model.safetensors"}],
         raising = True)
-    # Unquantized on the Hub -> priority 3 beats the local nf4 copy at priority 5.
     monkeypatch.setattr(saving_utils, "check_model_quantization_status",
         lambda name, token = None:
             (False, None) if str(name) == "unsloth/mymodel" else (True, "nf4"))

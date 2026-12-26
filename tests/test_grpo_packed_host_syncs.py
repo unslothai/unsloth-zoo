@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""GRPO packed logp: host-sized index selects what the masks did, one D2H read per batch."""
 
 import inspect
 
@@ -36,9 +21,9 @@ def _batch(g, rows, prompt, completion):
     ids = torch.randint(1, 50, (rows, prompt + completion), generator = g)
     for r in range(rows):
         lp = int(torch.randint(0, prompt, (1,), generator = g))
-        ids[r, :lp] = PAD  # left pad in the prompt
+        ids[r, :lp] = PAD
         cl = int(torch.randint(0, completion + 1, (1,), generator = g))
-        ids[r, prompt + cl :] = PAD  # right pad in the completion
+        ids[r, prompt + cl :] = PAD
         if r % 5 == 3:
             ids[r, prompt + cl // 2] = PAD  # a pad token inside the completion (pad == eos models)
     return ids
@@ -108,7 +93,6 @@ def test_packed_index_build_matches_boolean_masks():
         for a, b in zip(o[1:], n[2:]):
             assert a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b)
         if o[4].numel():
-            # same gradient into the hidden states (index backward, unique rows)
             w = torch.randn(o[4].shape, generator = g)
             go, = torch.autograd.grad((o[4] * w).sum(), hidden)
             gn, = torch.autograd.grad((n[5] * w).sum(), hidden)
@@ -159,7 +143,6 @@ def test_packed_index_build_no_sync_cuda():
 
 
 def test_packed_block_has_no_boolean_mask_reads():
-    # One .tolist(), no mask-indexed reads or bare nonzero().
     src = inspect.getsource(rr.grpo_accumulated_loss)
     start = src.index("_pack_keep = input_ids != _pack_pad_id")
     end = src.index("_pack_in_packed = True")

@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Blocking flashinfer import must be reversible (process-wide); clearing VLLM_ATTENTION_BACKEND or
-VLLM_USE_FLASHINFER_SAMPLER does not steer vLLM on cu128 without nvcc or ninja (sm_100 default picks FlashInfer;
-trtllm-gen JIT dies); sys.modules None makes find_spec report absent so FLASH_ATTN wins."""
+"""On cu128 without nvcc or ninja, only a None module, not env vars, steers vLLM off FlashInfer."""
 
 from __future__ import annotations
 
@@ -80,7 +65,6 @@ def test_unblock_leaves_a_package_that_was_never_imported_absent(monkeypatch):
 
 
 def test_unblock_restores_a_pre_existing_none_entry(monkeypatch):
-    """A pre-existing None entry in sys.modules is someone else's block, not an absent package, so unblock must restore it rather than delete it."""
     monkeypatch.setitem(sys.modules, "flashinfer", None)
     monkeypatch.setattr(vllm_utils, "_UNSLOTH_BLOCKED_FLASHINFER_MODULES", {})
 
@@ -107,7 +91,6 @@ def test_repeated_blocks_keep_the_original_modules(fake_flashinfer):
 
 
 def test_a_blocked_flashinfer_is_invisible_to_the_probe_vllm_uses(fake_flashinfer):
-    """vLLM's `has_flashinfer()` is a find_spec call, so blocking the import is what actually stops it selecting the FlashInfer backend."""
     assert importlib.util.find_spec("flashinfer") is not None
     vllm_utils._block_flashinfer_import()
     assert importlib.util.find_spec("flashinfer") is None
@@ -115,7 +98,6 @@ def test_a_blocked_flashinfer_is_invisible_to_the_probe_vllm_uses(fake_flashinfe
 
 
 def _flashinfer_chain():
-    """load_vllm's FlashInfer branch chain is checked as AST, since which statements sit inside the find_spec guard matters more than substrings."""
     import ast
     import inspect
     import textwrap
@@ -132,7 +114,6 @@ def _flashinfer_chain():
 
 
 def _clears_forced_selection(body):
-    """True when this statement list writes VLLM_USE_FLASHINFER_SAMPLER=0 itself, not nested."""
     import ast
 
     for stmt in body:
@@ -161,13 +142,11 @@ def test_load_vllm_lifts_the_block_when_the_opt_out_is_cleared():
 
 
 def test_the_unblock_is_conditional_on_the_opt_out_being_clear():
-    """Unblocking unconditionally would undo the opt-out on every subsequent call."""
     import ast
     import inspect
     import textwrap
 
     def _tests_the_opt_out_is_clear(test):
-        """Recognises `not _no_flashinfer` as the opt-out test, alone or inside an `and`."""
         if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
             return any(_tests_the_opt_out_is_clear(v) for v in test.values)
         return (
@@ -192,7 +171,7 @@ def test_the_unblock_is_conditional_on_the_opt_out_being_clear():
 
 
 def test_a_preset_opt_out_still_blocks_flashinfer():
-    """A pre-set opt-out must still block: an installed FlashInfer is selected by vLLM anyway."""
+    """A pre-set opt-out must still block: vLLM selects an installed FlashInfer anyway."""
     import inspect
 
     source = inspect.getsource(vllm_utils.load_vllm)
@@ -202,15 +181,13 @@ def test_a_preset_opt_out_still_blocks_flashinfer():
     assert probe != -1, "the toolchain probe branch is gone"
     assert optout < probe, "the opt-out must be handled before the toolchain probe"
 
-    # the opt-out branch must actually block, not merely skip our tuning
     branch = source[optout:probe]
     assert "_block_flashinfer_import()" in branch, branch
     assert 'os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"' in branch, branch
 
 
 def test_only_the_import_blocker_is_guarded_on_flashinfer_being_installed():
-    """Forced env vars clear without FlashInfer; inherited VLLM_USE_FLASHINFER_SAMPLER=1 raises at
-    import."""
+    """Inherited VLLM_USE_FLASHINFER_SAMPLER=1 raises at import without FlashInfer."""
     import ast
 
     node = _flashinfer_chain()
@@ -239,7 +216,6 @@ def test_only_the_import_blocker_is_guarded_on_flashinfer_being_installed():
 
 
 def test_the_default_path_clears_a_forced_selection_too():
-    """No opt-out, not ROCm, FlashInfer absent: the same unguarded vLLM import waits there."""
     import ast
 
     node = _flashinfer_chain()
@@ -250,7 +226,6 @@ def test_the_default_path_clears_a_forced_selection_too():
 
 
 def test_rocm_is_reached_before_any_blocking():
-    """AMD/HIP takes its own path where FlashInfer never applies, so the HIP branch must stay first in the chain and must not fall into the blocker."""
     import ast
 
     node = _flashinfer_chain()
@@ -262,7 +237,6 @@ def test_rocm_is_reached_before_any_blocking():
 
 
 def test_a_working_toolchain_is_not_blocked():
-    """The probe branch blocks only when nvcc, ninja or libcuda.so is missing; blocking in the else would disable FlashInfer on every healthy host."""
     import ast
 
     node = _flashinfer_chain()
@@ -284,7 +258,7 @@ def test_a_working_toolchain_is_not_blocked():
 
 
 def test_the_block_is_not_hoisted_above_the_model_support_check():
-    """`vllm_supports_flashinfer` only rules out this model while the sampler still needs the package, so that branch clears env vars and never hides the import."""
+    """The sampler still needs the package here, so clear env vars but never hide the import."""
     import ast
 
     node = _flashinfer_chain()
@@ -300,14 +274,12 @@ def test_the_block_is_not_hoisted_above_the_model_support_check():
 
 
 def test_patch_vllm_graph_capture_returns_early_without_vllm(monkeypatch):
-    """Fake the vllm global and the import block, or the test passes for the wrong reason."""
     monkeypatch.delattr(vllm_utils, "vllm", raising = False)
     monkeypatch.setitem(sys.modules, "vllm", None)
     assert vllm_utils.patch_vllm_graph_capture() is None
 
 
 def test_load_vllm_raises_an_actionable_import_error_without_vllm(monkeypatch):
-    """Without vLLM, `vllm_version` is an unbound module global, so load_vllm raises an actionable ImportError rather than NameError (user-visible)."""
     monkeypatch.delattr(vllm_utils, "vllm_version", raising = False)
     with pytest.raises(ImportError, match = "vLLM is required"):
         vllm_utils.load_vllm(config = object())

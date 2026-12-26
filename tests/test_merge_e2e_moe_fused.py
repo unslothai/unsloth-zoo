@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fused 3D MoE orientation detected from distinct dims (issue 779); gpt_oss on 4.57.6 and 5.x."""
 
 from __future__ import annotations
 
@@ -42,7 +27,7 @@ FUSED = [
     pytest.param("lfm2_moe", marks=_gated_mark("lfm2_moe")),
 ]
 
-# Tiny-config and orchestration errors skip only gated 5.x families; gpt_oss must never hit them.
+# Only gated 5.x families may skip on these errors; gpt_oss must never.
 _TOLERATED = ("validate_layer_type", "does not match # of saved modules",
               "could not be instantiated", "is not supported",
               "not found among base keys")
@@ -58,7 +43,6 @@ def _skip_or_raise(family, exc):
 
 @pytest.mark.parametrize("family", FUSED)
 def test_fused_moe_full(family, tmp_path):
-    """Every fused expert tensor matches the per-expert reference, and the merge does not fall back."""
     if not H.family_available(family):
         pytest.skip(f"{family} unavailable")
     H.set_offline_cpu_env()
@@ -89,7 +73,6 @@ def test_fused_moe_full(family, tmp_path):
 
 @pytest.mark.parametrize("family", FUSED)
 def test_fused_moe_attention_only_keeps_experts_byte_identical(family, tmp_path):
-    """No LoRA on fused experts: those tensors stay byte-identical, not rewritten, cast or transposed."""
     if not H.family_available(family):
         pytest.skip(f"{family} unavailable")
     H.set_offline_cpu_env()

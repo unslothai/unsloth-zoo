@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Unsloth expert LoRA on Llama-4 / Qwen3-VL-MoE must load in vanilla PEFT, give the model Unsloth
-trained, and reload under Unsloth; moe_lora_factor_swap is needed (else lora_A/B size mismatch)."""
 
 import json
 import os
@@ -264,15 +248,14 @@ def _peft_at_least_0_20():
 @pytest.mark.parametrize("b_layout", ["rank_major", "grouped_by_expert"])
 @pytest.mark.parametrize("family", ["llama4", "qwen3_vl_moe"])
 def test_unsloth_expert_lora_loads_in_vanilla_peft(tmp_path, family, b_layout):
-    # Legacy grouped_by_expert must never load silently wrong; a factor swap alone is not enough (4.x / PEFT 0.18 swap nothing).
+    # A factor swap alone is not enough for legacy grouped_by_expert (4.x / PEFT 0.18 swap nothing).
     work = str(tmp_path)
     _run(VANILLA_SAVE, family, work, zoo = False)
     trained = _run(UNSLOTH_TRAIN, family, work, zoo = True, UNSLOTH_MOE_LORA_B_LAYOUT = b_layout)
     assert trained["reload_max_abs"] <= 1e-4, trained
     keys = ["hotswap_max_abs", "merged_max_abs", "load_adapter_max_abs", "load_adapter_bin_max_abs"]
     if _peft_at_least_0_20():
-        # PEFT < 0.20 gets both of these wrong for expert ParamWrappers without Unsloth too: a PeftModel checkpoint
-        # into inject_adapter_in_model loads off by up to ~1 in the logits, and a compiled lower-rank hotswap raises.
+        # PEFT < 0.20 fails injected loads and compiled hotswap of expert ParamWrappers, even without Unsloth.
         keys += ["injected_max_abs", "compiled_rank_hotswap_max_abs"]
     else:
         assert trained["compiled_rank_hotswap_max_abs"] is None, trained
@@ -381,13 +364,12 @@ def test_qwen3_vl_moe_swaps_factors_only_when_transformers_stores_another_layout
     import transformers
 
     if int(transformers.__version__.split(".")[0]) < 5 and layout == "transformers":
-        swapped = False  # transformers 4.x itself builds the hidden-first layout
+        swapped = False
     got = _run(QWEN3_VL_NATIVE_LAYOUT.replace("sys.argv[1]", repr(layout)), "qwen3_vl_moe", str(tmp_path), zoo = True)
     assert got == {"swapped": swapped}, got
 
 
 def test_load_adapter_wrapper_loads_once_and_raises_real_errors(monkeypatch):
-    # A real load error must propagate once, not be retried.
     from unsloth_zoo.temporary_patches import moe_lora_factor_swap as swap
 
     calls = []
@@ -429,7 +411,6 @@ def test_load_adapter_keeps_the_file_path_when_nothing_converts(monkeypatch):
 
 
 def test_load_adapter_under_disk_offload_passes_a_converted_file(monkeypatch, tmp_path):
-    # Under disk offload the converted factors go to a scratch safetensors file that disk offload can index.
     import torch
     from safetensors.torch import load_file
     from unsloth_zoo.temporary_patches import moe_lora_factor_swap as swap
@@ -450,7 +431,7 @@ def test_load_adapter_under_disk_offload_passes_a_converted_file(monkeypatch, tm
 @pytest.mark.parametrize("file_kind", ["3d", "2d"])
 @pytest.mark.parametrize("family", ["llama4", "qwen3_vl_moe"])
 def test_legacy_adapter_loads_as_trained_on_every_path_with_the_switch_unset(tmp_path, family, file_kind):
-    # The config marker, not the env switch, drives the repack on every load path, for 3D and older 2D files.
+    # The config marker, not the env switch, drives the repack on every load path.
     work = str(tmp_path)
     _run(VANILLA_SAVE, family, work, zoo = False)
     trained = _run(LEGACY_TRAIN, family, work, zoo = True, UNSLOTH_MOE_LORA_B_LAYOUT = "grouped_by_expert")

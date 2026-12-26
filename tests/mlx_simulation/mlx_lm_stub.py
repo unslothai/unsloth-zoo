@@ -1,30 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# mlx_lm stub — load, utils, tuner.lora, tuner.utils, sample_utils, stream_generate
-"""
-mlx_lm — sample/load/tuner facade.
-
-PR-A imports a fixed list of symbols from mlx_lm; PR-B's inference
-path uses sample_utils and stream_generate.  See plan §8.10 for the
-catalog.
-
-Phase 1 ships skeleton stubs (no-op or NotImplementedError on call).
-Phase 5 wires real implementations under mlx_helpers/.
-"""
 
 from __future__ import annotations
 
@@ -35,10 +11,6 @@ import torch
 
 
 def load(repo_path, *args, **kwargs):
-    """Load a model + tokenizer pair.
-
-    Phase 1 raises with a clear message; Phase 5 wires HF transformers.
-    """
     from .mlx_helpers.mlx_lm_compat import load as real_load
     return real_load(repo_path, *args, **kwargs)
 
@@ -48,7 +20,6 @@ def stream_generate(model, tokenizer, prompt, *args, **kwargs):
     yield from real_sg(model, tokenizer, prompt, *args, **kwargs)
 
 
-# Submodules — populate after inject_into_sys_modules
 def _pkg(name):
     m = types.ModuleType(name)
     m.__path__ = []
@@ -78,7 +49,7 @@ def _utils_load_tokenizer(model_path, *args, **kwargs):
 
 
 def _utils_quantize_model(model, *args, **kwargs):
-    """Phase 1 stub — return model unchanged.  Phase 5 implements affine quant."""
+    """Stub: returns the model unchanged, with no quantization."""
     return model
 
 
@@ -110,7 +81,6 @@ utils_module.save_config = _utils_save_config
 utils_module.create_model_card = _utils_create_model_card
 
 
-# --- mlx_lm.tuner.lora.LoRALinear --------------------------------------
 tuner_module = _pkg("mlx_lm.tuner")
 tuner_lora_module = _pkg("mlx_lm.tuner.lora")
 tuner_utils_module = _pkg("mlx_lm.tuner.utils")
@@ -124,12 +94,7 @@ def _placeholder_lora_linear(*args, **kwargs):
 
 
 class LoRALinear:
-    """Placeholder until mlx_helpers.lora_linear is wired in Phase 5.
-
-    isinstance(x, LoRALinear) returns True only for instances of this
-    exact class.  Phase 5 makes the helper subclass this so existing
-    callsites work.
-    """
+    """isinstance(x, LoRALinear) is True only for this exact class, not for the wrapped real helper."""
 
     def __init__(self, *args, **kwargs):
         from .mlx_helpers.lora_linear import LoRALinear as _Real
@@ -159,7 +124,6 @@ tuner_utils_module.linear_to_lora_layers = _placeholder_linear_to_lora
 tuner_utils_module.load_adapters = _placeholder_load_adapters
 
 
-# --- mlx_lm.tuner.datasets ---------------------------------------------
 class TextDataset:
     def __init__(self, tokenizer, dataset, max_seq_length=2048, *args, **kwargs):
         self.tokenizer = tokenizer
@@ -178,8 +142,7 @@ class TextDataset:
 
 
 class CacheDataset:
-    """mlx-lm's CacheDataset returns ``data.process(data[idx])``, cached. Wrapped datasets
-    without ``process`` (this module's TextDataset tokenizes in ``__getitem__``) pass through."""
+    """Wrapped datasets without `process` pass through, as TextDataset tokenizes in `__getitem__`."""
 
     def __init__(self, dataset, *args, **kwargs):
         self.dataset = dataset
@@ -203,9 +166,7 @@ tuner_datasets_module.TextDataset = TextDataset
 tuner_datasets_module.CacheDataset = CacheDataset
 
 
-# --- mlx_lm.tuner.trainer ----------------------------------------------
 def _iterate_batches(dataset, batch_size, max_seq_length, train=True, *args, **kwargs):
-    """Yield (batch, lengths) pairs.  Simple pad-to-max-in-batch."""
     indices = list(range(len(dataset)))
     if train:
         import random
@@ -213,7 +174,6 @@ def _iterate_batches(dataset, batch_size, max_seq_length, train=True, *args, **k
     for start in range(0, len(indices), batch_size):
         batch_indices = indices[start:start + batch_size]
         batch_pairs = [dataset[i] for i in batch_indices]
-        # Each item is (input_ids, labels) — pad to max length in batch
         if not batch_pairs:
             continue
         first = batch_pairs[0]
@@ -234,7 +194,6 @@ sample_utils_module = _pkg("mlx_lm.sample_utils")
 
 
 def _make_sampler(temp=1.0, top_p=1.0, top_k=0, min_p=0.0, min_tokens_to_keep=1, **kw):
-    """Build a callable that takes logits and returns a sampled token id."""
     def sampler(logits):
         if temp == 0:
             return torch.argmax(logits, dim=-1)
@@ -258,7 +217,6 @@ def _make_sampler(temp=1.0, top_p=1.0, top_k=0, min_p=0.0, min_tokens_to_keep=1,
 
 
 def _make_logits_processors(*args, **kwargs):
-    """Repetition penalty etc.  For Phase 1: empty list (no-op processors)."""
     return []
 
 

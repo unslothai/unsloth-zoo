@@ -1,24 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Opt-in `kernels-community/sonic-moe` backend (UNSLOTH_MOE_BACKEND=sonic_moe) for the MoE expert GEMMs.
-
-Import-safe with no CUDA / kernels / cutlass / sonic-moe. dH and rank-r LoRA GEMMs stay on
-torch._grouped_mm (sonic is slower there). Autotuning is off: some sm100 configs are
-nondeterministically wrong (see `_pinned_config`).
-"""
 import os
 import weakref
 import sys
@@ -64,8 +45,7 @@ def reset_sonic_moe_state():
 
 
 def _apply_cutlass_dsl_shim():
-    """Re-alias cutlass.cute classes moved out of cute.core in 4.6.x. Classes only: aliasing
-    functions breaks isinstance(x, cute.core.<name>)."""
+    """Re-alias cutlass.cute classes moved out of cute.core in 4.6.x; aliasing functions would break isinstance."""
     import inspect
     import cutlass.cute as _cute
 
@@ -79,8 +59,7 @@ def _apply_cutlass_dsl_shim():
 
 
 def _install_sonic_module_path(module):
-    """Put the kernel's synthetic module name on PYTHONPATH, else autotune worker subprocesses
-    fail to import it and every config silently fails."""
+    """Autotune worker subprocesses import the kernel module through PYTHONPATH."""
     try:
         name = module.__name__.rsplit(".", 1)[-1]
         build_dir = os.path.dirname(os.path.abspath(module.__file__))
@@ -262,9 +241,7 @@ _PINNED_CONFIG = {}
 
 
 def _pinned_config(module, device):
-    """Kernel default config with the CLC scheduler off on sm100. Do not autotune: configs with
-    tile_m=128 and cluster_m=2 return different bytes per call, and the CLC scheduler sometimes
-    leaves tiles unwritten. 256x256 cluster 2x1 static was bitwise reproducible everywhere."""
+    """Do not autotune: some configs return different bytes per call, and the CLC scheduler can leave tiles unwritten."""
     cap = torch.cuda.get_device_capability(device)[0]
     cfg = _PINNED_CONFIG.get(cap)
     if cfg is None:
@@ -342,8 +319,7 @@ def _pinned_ops():
 
 
 def _sonic_gemm(module, A, B, cu_seqlens_m, concat_b=False):
-    """grouped A @ B[e] on sonic, pinned config. concat calls never autotune: the Autotuner's
-    key ignores concat_layout, so it would reuse the plain layout's winner."""
+    """Never autotune concat calls: the Autotuner's key ignores concat_layout."""
     tune = (not concat_b) and _env_flag("UNSLOTH_MOE_SONIC_GEMM_TUNED", "0")
     compiling = torch.compiler.is_compiling()
     if not tune:
@@ -405,8 +381,7 @@ def _drop_interleaved(key, ref):
 
 @torch.compiler.disable
 def _interleaved_gate_up(weight):
-    """Cached interleaved copy of chunked gate_up, or None over budget. Eager only: Dynamo
-    drops the cache insert. Keyed by storage, not id(): the provider returns fresh views."""
+    """Eager only: Dynamo drops the cache insert."""
     key = (weight.data_ptr(), tuple(weight.shape), tuple(weight.stride()), weight.dtype)
     stamp = (weight.data_ptr(), weight._version, tuple(weight.shape), weight.dtype)
     # data_ptr is reused after free: weakref ties the entry to the owner.
@@ -444,8 +419,7 @@ def _interleave_columns(tensor):
     return torch.stack((gate, up), dim=-1).reshape(*tensor.shape[:-1], two_i)
 
 
-# concat_layout=("B",) interleaves B's non-stride-1 dim with no copy, so gate_up must be the K-major view
-# W.transpose(-2, -1); preact comes back interleaved, which reads as rel err sqrt(2) but is not a bug.
+# concat_layout=("B",) needs gate_up as the K-major view; preact comes back interleaved.
 
 _CONCAT_SUPPORTED = None
 

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""check_hf_model_exists must not treat an unreachable Hub (429, 5xx, DNS, timeout, HF_HUB_OFFLINE) as absent; only a
-FileNotFoundError after the repo/revision check means absent."""
 
 import warnings
 
@@ -33,7 +17,6 @@ from unsloth_zoo import saving_utils
 
 
 def _response(status_code):
-    """A real requests.Response, which is what HfHubHTTPError introspects."""
     response = requests.Response()
     response.status_code = status_code
     response.reason = "test"
@@ -42,15 +25,12 @@ def _response(status_code):
 
 
 def _patch_ls(monkeypatch, side_effect):
-    """No test in this file touches the network."""
     def fake_ls(self, path, detail = True, **kwargs):
         if isinstance(side_effect, BaseException):
             raise side_effect
         return side_effect
     monkeypatch.setattr(saving_utils.HfFileSystem, "ls", fake_ls, raising = True)
 
-
-# Unreachable Hub must raise, never answer False.
 
 _TRANSPORT_ERRORS = [
     pytest.param(
@@ -85,24 +65,21 @@ def test_transport_failure_raises_instead_of_reporting_absent(monkeypatch, error
 
 
 def test_transport_failure_does_not_return_false(monkeypatch):
-    """`return False` here is the single step that makes the whole export no-op."""
     _patch_ls(monkeypatch, HfHubHTTPError("429", response = _response(429)))
 
     result = None
     try:
         result = saving_utils.check_hf_model_exists("unsloth/Llama-3.2-1B-Instruct")
     except RuntimeError:
-        return  # correct behaviour
+        return
     pytest.fail(
         f"check_hf_model_exists swallowed a 429 and returned {result!r}; "
         f"the caller would then export nothing and warn only."
     )
 
 
-# A genuinely absent or inaccessible repo must still answer False.
-
 _ABSENT_ERRORS = [
-    # ls raises a plain FileNotFoundError for a missing repo because fsspec converts RepositoryNotFoundError into it.
+    # ls raises a plain FileNotFoundError for a missing repo, as fsspec converts the error.
     pytest.param(
         FileNotFoundError("unslothai/nope (repository not found)"), id = "fsspec-file-not-found",
     ),
@@ -128,10 +105,8 @@ def test_absent_repo_still_returns_false(monkeypatch, error):
         assert saving_utils.check_hf_model_exists("unslothai/definitely-not-a-real-repo") is False
 
 
-# A gated repo answers False like an absent one, but it is not absent, and that difference is the only actionable thing the user has.
-
 def _ls_gated_the_way_fsspec_delivers_it(monkeypatch):
-    """Via HfFileSystem.ls a gated repo surfaces as FileNotFoundError chained from RepositoryNotFoundError (in __cause__), so except GatedRepoError never fires."""
+    """HfFileSystem.ls raises FileNotFoundError for a gated repo, so except GatedRepoError never fires."""
     def fake_ls(self, path, detail = True, **kwargs):
         try:
             raise GatedRepoError("403 gated repo", response = _response(403))
@@ -141,7 +116,7 @@ def _ls_gated_the_way_fsspec_delivers_it(monkeypatch):
 
 
 def test_gated_repo_says_it_is_gated_rather_than_absent(monkeypatch):
-    """Answer stays False so a local copy wins, but the warning must say gated: the repo exists, and calling it missing sends users hunting a typo."""
+    """A gated repo answers False so a local copy wins, but the warning must say gated."""
     _ls_gated_the_way_fsspec_delivers_it(monkeypatch)
 
     with pytest.warns(UserWarning) as caught:
@@ -154,7 +129,6 @@ def test_gated_repo_says_it_is_gated_rather_than_absent(monkeypatch):
 
 
 def test_gated_detection_survives_the_fsspec_conversion(monkeypatch):
-    """Guards a refactor back to except GatedRepoError: fsspec converts the type, so it never reaches that handler."""
     assert issubclass(GatedRepoError, RepositoryNotFoundError)
     wrapped = None
     try:
@@ -172,7 +146,6 @@ def test_gated_detection_survives_the_fsspec_conversion(monkeypatch):
 
 
 def test_a_plain_absent_repo_does_not_warn_about_gating(monkeypatch):
-    """The complement: nothing about a 404 should mention accepting terms."""
     _patch_ls(monkeypatch, RepositoryNotFoundError("404", response = _response(404)))
     with warnings.catch_warnings(record = True) as caught:
         warnings.simplefilter("always")
@@ -198,7 +171,6 @@ def test_repo_without_safetensors_returns_false(monkeypatch):
 
 
 def test_no_warning_is_used_to_report_an_unreachable_hub(monkeypatch):
-    """A warning does not stop the caller believing the export happened."""
     _patch_ls(monkeypatch, HfHubHTTPError("429", response = _response(429)))
 
     with warnings.catch_warnings(record = True) as caught:
@@ -209,10 +181,7 @@ def test_no_warning_is_used_to_report_an_unreachable_hub(monkeypatch):
     assert not [w for w in caught if "not found" in str(w.message)]
 
 
-# The downstream consequence: no silent no-op merge.
-
 def test_determine_base_model_source_propagates_the_transport_error(monkeypatch):
-    """The path that produced `(None, ...)` and hence the silent no-op export."""
     _patch_ls(monkeypatch, HfHubHTTPError("429", response = _response(429)))
     monkeypatch.setattr(saving_utils, "check_local_model_exists", lambda *a, **k: None)
 
@@ -221,7 +190,6 @@ def test_determine_base_model_source_propagates_the_transport_error(monkeypatch)
 
 
 def test_determine_base_model_source_still_reports_nothing_found(monkeypatch):
-    """A truly absent repo with no local copy keeps the old (None, ...) answer."""
     _patch_ls(monkeypatch, FileNotFoundError("unslothai/nope (repository not found)"))
     monkeypatch.setattr(saving_utils, "check_local_model_exists", lambda *a, **k: None)
 

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Less Python time per torch.compile graph, with the same graphs and kernels. UNSLOTH_FASTER_TRACING=0 turns it off."""
+"""Less Python time per torch.compile graph, same graphs and kernels. UNSLOTH_FASTER_TRACING=0 turns it off."""
 
 __all__ = ["patch_faster_tracing", "raise_sympy_cache"]
 
@@ -35,8 +22,7 @@ def _enabled():
 
 
 def raise_sympy_cache():
-    """1000 results per function are too few for one decoder layer. sympy reads SYMPY_CACHE_SIZE only at import, which
-    torch._dynamo has done by now, so swap the caches in place. Returns how many were changed."""
+    """sympy reads SYMPY_CACHE_SIZE only at import, which torch._dynamo has done, so swap the caches in place."""
     if "SYMPY_CACHE_SIZE" in os.environ or "SYMPY_USE_CACHE" in os.environ:
         return 0
     import functools
@@ -91,7 +77,7 @@ def _compile_ended(*args):
 
 
 def fewer_collections_while_compiling():
-    """The collector walks the growing graph again and again. Not gc.disable(): other threads still get collected."""
+    """Raises the GC threshold during compiles; not gc.disable(), so other threads still get collected."""
     from torch._dynamo import callback, config
 
     if hasattr(config, "gc_gen2_threshold_during_compile"):
@@ -105,8 +91,7 @@ def fewer_collections_while_compiling():
 
 
 def plain_stack_texts():
-    """Python 3.13 parses the statement of every traced line for the ^^^^ marks of Dynamo's stack texts. Without column
-    numbers it does not; the text then has the first line of a statement, as on Python 3.12."""
+    """Python 3.13 parses every traced statement for ^^^^ marks; leaving out column numbers avoids it."""
     if not (3, 13) <= sys.version_info[:2] <= _LAST_TESTED_PYTHON:
         return False
     import inspect
@@ -158,7 +143,7 @@ def _nonlocals_only(func):
 
 
 def _generated_block(lines, func):
-    """inspect.getblock without tokenizing. None where "it ends at the first unindented line" might not hold."""
+    """inspect.getblock without tokenizing; None where the block might not end at the first unindented line."""
     import dis
 
     start = 0
@@ -198,7 +183,7 @@ def _source_lines(func):
 
 
 def plain_kernel_inspection():
-    """Skip the tokenizing and disassembling Triton does per kernel: same answers, so the same cache keys."""
+    """Skips Triton's per-kernel tokenizing and disassembling; same answers, so the same cache keys."""
     import inspect
     import re
     import types
@@ -225,7 +210,6 @@ def plain_kernel_inspection():
 
 
 def patch_faster_tracing():
-    """Idempotent; a step that this torch does not offer is left out."""
     if not _enabled():
         return False
     for step in (raise_sympy_cache, fewer_collections_while_compiling, plain_stack_texts, plain_kernel_inspection):

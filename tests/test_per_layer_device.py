@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""verify_and_set_device needs a usable device; CPU/meta index None is rejected (ref 3538)."""
 
 from __future__ import annotations
 
@@ -27,7 +12,7 @@ from unsloth_zoo.patching_utils import verify_and_set_device
 
 
 def _an_accelerator_index_is_constructible() -> bool:
-    """torch 2.10.0+cpu raises on torch.device(2), not cuda:3; CUDA_VISIBLE_DEVICES can't repro"""
+    """On torch 2.10.0+cpu, torch.device(2) raises but cuda:3 does not."""
     try:
         torch.device(0)
     except RuntimeError:
@@ -53,7 +38,7 @@ class _FakeLayer:
 
 
 def _move_to_device_accepts(target_device) -> bool:
-    """move_to_device's type contract, copied so this does not need `unsloth` installed."""
+    """Copy of move_to_device's type contract, so `unsloth` need not be installed."""
     return isinstance(target_device, (int, str, torch.device))
 
 
@@ -84,7 +69,7 @@ def test_both_attributes_are_usable(case):
 
 @pytest.mark.parametrize("device_string", ["cuda:0", "cuda:2", "xpu:1"])
 def test_indexed_accelerators_keep_the_integer_index(device_string):
-    """Still an int: readers subscript a per-device tuple of layernorm buffers with it."""
+    """Readers subscript per-device layernorm buffer tuples with it."""
     layer = _FakeLayer(device_string)
     verify_and_set_device(layer)
 
@@ -144,7 +129,6 @@ def test_a_meta_layer_publishes_nothing_rather_than_meta():
 
 
 def test_a_meta_layer_publishes_the_accelerate_execution_device():
-    """AlignDevicesHook sends the layer's inputs there, so that is where they belong."""
     layer = _FakeLayer("meta")
     layer._hf_hook = SimpleNamespace(execution_device = "cpu")
     verify_and_set_device(layer)
@@ -155,7 +139,6 @@ def test_a_meta_layer_publishes_the_accelerate_execution_device():
 
 @_needs_an_accelerator_index
 def test_an_integer_execution_device_is_accepted_where_one_can_be_named():
-    """accelerate types execution_device as int | str | torch.device | None, so a bare index is a real shape to accept, not only a spelling of the string form."""
     layer = _FakeLayer("meta")
     layer._hf_hook = SimpleNamespace(execution_device = 2)
     verify_and_set_device(layer)
@@ -169,7 +152,6 @@ def test_an_integer_execution_device_is_accepted_where_one_can_be_named():
     reason = "this build can name an accelerator index, so the refusal below cannot happen",
 )
 def test_an_integer_execution_device_publishes_nothing_without_an_accelerator():
-    """torch.device(2) raises with no accelerator, so nothing is published; CI runs this path."""
     layer = _FakeLayer("meta")
     layer._hf_hook = SimpleNamespace(execution_device = 2)
     verify_and_set_device(layer)
@@ -180,7 +162,6 @@ def test_an_integer_execution_device_publishes_nothing_without_an_accelerator():
 
 @pytest.mark.parametrize("execution_device", [None, "meta", "not-a-device", object()])
 def test_a_hook_that_cannot_name_a_device_publishes_nothing(execution_device):
-    """execution_device is optional and is itself "meta" mid-build."""
     layer = _FakeLayer("meta")
     layer._hf_hook = SimpleNamespace(execution_device = execution_device)
     verify_and_set_device(layer)
@@ -208,8 +189,7 @@ def test_the_non_meta_placements_are_untouched():
 
 
 def test_a_chained_hook_is_unwrapped_to_the_alignment_device():
-    """append=True stores SequentialHook(old, new), which defines no execution_device, so the outer hook answered None and readers fell back to device 0."""
-    # Uses cuda:1, not bare 1, which fails on CPU-only builds, so it does not skip on CI.
+    # Bare 1 fails on CPU-only builds.
     outer = SimpleNamespace(
         hooks = (
             SimpleNamespace(),
@@ -225,7 +205,6 @@ def test_a_chained_hook_is_unwrapped_to_the_alignment_device():
 
 
 def test_a_nested_chain_is_followed_and_the_outermost_real_device_wins():
-    """The first hook naming a REAL device wins; a meta one does not end the search."""
     layer = _FakeLayer("meta")
     layer._hf_hook = SimpleNamespace(
         hooks = (

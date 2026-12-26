@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Collator swap must keep padding-free batches: dropping Unsloth's torch_call wrapper (adds
-packed_seq_lengths) broke it while args.padding_free stayed True; uses the real TRL collator."""
 
 import inspect
 import re
@@ -45,7 +29,6 @@ SHORT_ROW = [USER_ID, 13, ASSISTANT_ID, 22]
 
 
 class _Encoding(dict):
-    """Mapping for `datasets.map` that also answers `.input_ids`."""
     @property
     def input_ids(self):
         return self["input_ids"]
@@ -94,8 +77,7 @@ def _rows():
     return Dataset.from_dict({"input_ids": [list(LONG_ROW), list(SHORT_ROW)]})
 
 
-# Across trl>=0.18.2,!=0.19.0,<=1.13.0 the signature moves: padding_free arrives in 0.19.1 and completion_only_loss is
-# gone by 1.13.0, so build from the signature.
+# The TRL collator signature varies across supported versions, so build from it.
 _TRL_FIELDS = set(inspect.signature(TRLLanguageModeling.__init__).parameters)
 _PADDING_FREE_SUPPORTED = "padding_free" in _TRL_FIELDS
 
@@ -115,7 +97,6 @@ def _trl_collator(padding_free = True, cls = None):
 
 
 def _wrap_like_unsloth(collator):
-    """What `enable_padding_free_metadata` installs, lost with the instance."""
     original = collator.torch_call
 
     def torch_call_with_lengths(examples):
@@ -161,7 +142,6 @@ def test_unsloths_sequence_length_wrapper_survives_the_masking_pass():
 
 @needs_padding_free
 def test_the_preserved_collator_keeps_the_response_only_labels():
-    """TRL reads the masking pass's `labels` instead of rebuilding from `input_ids`."""
     out = train_on_responses_only(StubTrainer(_trl_collator(), _rows()),
                                   INSTRUCTION_PART, RESPONSE_PART)
     batch = _collate(out)
@@ -173,7 +153,6 @@ def test_the_preserved_collator_keeps_the_response_only_labels():
     assert all(i == l for i, l in zip(ids, labels) if l != -100)
 
 
-# Negative controls: each fails under a specific widening of the guard.
 def test_a_collator_that_merely_carries_padding_free_is_still_replaced():
     class NotATrlCollator:
         padding_free = True
@@ -185,7 +164,6 @@ def test_a_collator_that_merely_carries_padding_free_is_still_replaced():
 
 
 def test_the_transformers_language_modeling_collator_is_not_exempted():
-    """Same class name, different project: the module prefix separates them."""
     collator = HFLanguageModeling(tokenizer = StubTokenizer(), mlm = False)
     collator.padding_free = True
     out = train_on_responses_only(StubTrainer(collator, _rows()),
@@ -195,7 +173,6 @@ def test_the_transformers_language_modeling_collator_is_not_exempted():
 
 @needs_padding_free
 def test_a_trl_collator_with_padding_free_off_is_still_replaced():
-    """The exemption is about the mode, not the class."""
     out = train_on_responses_only(StubTrainer(_trl_collator(padding_free = False), _rows()),
                                   INSTRUCTION_PART, RESPONSE_PART)
     assert isinstance(out.data_collator, DataCollatorForSeq2Seq)
@@ -212,7 +189,6 @@ def test_an_ordinary_subclass_is_exempted_through_its_ancestor():
     assert out.data_collator is collator
 
 
-# Tests the predicate directly so a shim can import it instead of re-deriving the MRO walk, and without needing a trainer.
 @needs_padding_free
 def test_the_predicate_accepts_only_trls_padding_free_collator():
     class NotATrlCollator:

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# torch 2.10's dynamic create_block_mask graph gave block counts of 2 for one-block lengths (gpt-oss
-# illegal memory access); compiled_create_block_mask must match the eager builder there.
+# torch 2.10's dynamic create_block_mask miscounted blocks for one-block lengths.
 from __future__ import annotations
 
 import importlib.util
@@ -59,7 +45,6 @@ def test_one_block_lengths_build_eagerly(monkeypatch):
     assert not utils._compile_block_mask(None, None, 1, 4096)
     assert utils._compile_block_mask(4, 64, BS + 1, BS + 1)
     assert utils._compile_block_mask(64, 64, 1, 1 << 20)
-    # The cap counts the block-padded mask (8 x 64 x 128 x 32768).
     assert utils._compile_block_mask(8, 64, 1, 32768)
 
 
@@ -94,7 +79,6 @@ def test_compiled_block_mask_matches_eager_after_going_dynamic():
 
 
 def test_fixed_torch_keeps_the_compiled_builder(monkeypatch):
-    """torch 2.13+ does not miscompile one-block lengths: no dense O(M x N) mask there."""
     utils = _utils()
     monkeypatch.setattr(utils, "_ONE_BLOCK_MISCOMPILE", False, raising = False)
     BS = utils.FLEX_ATTENTION_BLOCK_SIZE
@@ -104,7 +88,6 @@ def test_fixed_torch_keeps_the_compiled_builder(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "flex attention block masks need CUDA")
 def test_block_mask_inside_an_outer_compile_matches_eager():
-    """A compiled caller must not trace the one-block build into its own (miscompiled) graph."""
     utils = _utils()
     from torch.nn.attention.flex_attention import create_block_mask as eager_create_block_mask
     torch._dynamo.reset()
@@ -116,7 +99,7 @@ def test_block_mask_inside_an_outer_compile_matches_eager():
         m = utils.compiled_create_block_mask(causal, 4, 64, x.shape[0], x.shape[0], device = "cuda")
         return tuple(getattr(m, name) for name in NAMES)
 
-    compiled = torch.compile(outer)  # automatic dynamic: the second length recompiles dynamic
+    compiled = torch.compile(outer)
     try:
         for L in LONG_THEN_SHORT:
             got = compiled(torch.empty(L, device = "cuda"))

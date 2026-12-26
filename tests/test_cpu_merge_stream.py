@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU merged save streamed from the live model: same checkpoint as merge_and_unload()."""
 
 import json
 import os
@@ -34,7 +19,7 @@ def _tiny_model():
     from transformers import AutoModelForCausalLM
     try:
         return AutoModelForCausalLM.from_pretrained(_TINY, dtype = torch.float32, attn_implementation = "sdpa")
-    except Exception as error:  # offline without the tiny model cached
+    except Exception as error:
         pytest.skip(f"{_TINY} unavailable: {error}")
 
 
@@ -107,7 +92,6 @@ def test_streamed_merge_refuses_what_it_cannot_reproduce(tmp_path):
 
 
 def test_streamed_merge_tied_embeddings_match(tmp_path):
-    """Tied lm_head / embed_tokens: one name on disk, as save_pretrained writes it."""
     import transformers
     from unsloth_zoo.cpu import loader
     config = transformers.LlamaConfig(hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
@@ -192,7 +176,6 @@ def test_streamed_merge_still_streams_plain_lora():
 
 
 def test_streamed_merge_reexport_removes_obsolete_shards(tmp_path):
-    """Re-export leaves only the new weights, like save_pretrained; unrelated files stay."""
     import json
     from unsloth_zoo.cpu import loader
     model = _lora_model(_TINY, torch.float32)
@@ -224,12 +207,12 @@ def test_streamed_merge_reexport_removes_obsolete_shards(tmp_path):
     assert loader._stream_merged_save(model, str(out), "merged_16bit", 4000) is True
     fewer = expected_shards()
     assert 1 < len(fewer) < len(many)
-    assert weights() == sorted(fewer + ["model.safetensors.index.json"])  # no shard of the earlier export is left
+    assert weights() == sorted(fewer + ["model.safetensors.index.json"])
     assert loader._stream_merged_save(model, str(out), "merged_16bit", None) is True
-    assert weights() == ["model.safetensors"]  # single file: the stale index and shards are gone
+    assert weights() == ["model.safetensors"]
     single = tensors()
     assert loader._stream_merged_save(model, str(out), "merged_16bit", 1000) is True
-    assert weights() == sorted(expected_shards() + ["model.safetensors.index.json"])  # and the other way round
+    assert weights() == sorted(expected_shards() + ["model.safetensors.index.json"])
     sharded = tensors()
     assert set(sharded) == set(single) and all(torch.equal(sharded[k], single[k]) for k in single)
     assert all((out / name).read_text() == "keep" for name in unrelated)
@@ -257,7 +240,6 @@ def _lora_llama(dtype = torch.float32, vocab = 256, hidden = 64, mixed = False):
 @pytest.mark.parametrize("case", ["single", "sharded", "mixed_dtype"])
 @pytest.mark.parametrize("save_method", ["merged_16bit", "merged_float32"])
 def test_streamed_merge_files_are_byte_identical(tmp_path, case, save_method):
-    """Not only the tensors: every file (safetensors layout, shard grouping, index) matches save_pretrained's."""
     from unsloth_zoo.cpu import loader
     model = _lora_llama(torch.bfloat16 if case == "mixed_dtype" else torch.float32,
                         vocab = 4096 if case == "sharded" else 256, hidden = 128 if case == "sharded" else 64,
@@ -274,7 +256,7 @@ def test_streamed_merge_files_are_byte_identical(tmp_path, case, save_method):
 
 
 def test_streamed_merge_default_shard_size_follows_save_pretrained(tmp_path):
-    """No max_shard_size: shard as this transformers' save_pretrained would (5GB on 4.x, 50GB on 5.x)."""
+    """Without max_shard_size, shard as save_pretrained does (5GB on 4.x, 50GB on 5.x)."""
     import transformers
     from unsloth_zoo.cpu import loader
 
@@ -317,7 +299,7 @@ print("OK")
 
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_streamed_merge_into_the_directory_the_model_was_loaded_from(tmp_path, dtype):
-    """In-place overwrite of mmapped weights destroyed the source (SIGBUS); write aside, move."""
+    """Overwriting mmapped source weights in place causes SIGBUS, so write aside, then move."""
     script = tmp_path / "run.py"
     script.write_text(with_prelude(_SOURCE_DIR_SCRIPT))
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]) + os.pathsep + os.environ.get("PYTHONPATH", "")}
@@ -327,7 +309,6 @@ def test_streamed_merge_into_the_directory_the_model_was_loaded_from(tmp_path, d
 
 
 def test_streamed_merge_interrupted_keeps_the_previous_export(tmp_path):
-    """An export that fails part way leaves the previous export loadable and no partial or temporary file."""
     from unsloth_zoo.cpu import loader
     model = _lora_llama(vocab = 4096, hidden = 128)
     out = tmp_path / "out"
@@ -399,7 +380,7 @@ def test_save_merged_refuses_unknown_method(tmp_path):
 @pytest.mark.parametrize("mode", ["auto", "nearest"])
 @pytest.mark.parametrize("stream", [True, False])
 def test_a_light_lora_survives_the_16bit_save(tmp_path, monkeypatch, stream, mode):
-    """An update below half a bfloat16 step was rounded away (57% of it was left at 0.1% of the weight)."""
+    """An update below half a bfloat16 step must not be rounded away."""
     from peft.tuners.lora import LoraLayer
     from safetensors.torch import load_file
     from unsloth_zoo.cpu import loader
@@ -433,7 +414,7 @@ def test_a_light_lora_survives_the_16bit_save(tmp_path, monkeypatch, stream, mod
 
 
 def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
-    """`grid`: float32 files whose merged weights the converter's cast to bfloat16 leaves alone."""
+    """With `grid`, a bias with a LoRA is not rounded and stays float32, like other 1-D tensors."""
     from safetensors.torch import load_file
     from unsloth_zoo.cpu import loader
 
@@ -443,8 +424,31 @@ def test_a_bf16_gguf_gets_the_rounded_merge(tmp_path):
     plain, staged = (load_file(tmp_path / d / "model.safetensors") for d in ("16bit", "gguf"))
     assert set(plain) == set(staged)
     for name, tensor in staged.items():
-        assert tensor.dtype == torch.float32 and torch.equal(tensor.to(torch.bfloat16), plain[name]), name
-        assert torch.equal(tensor, plain[name].float()), name
+        assert tensor.dtype == torch.bfloat16 and torch.equal(tensor, plain[name]), name
+
+
+@pytest.mark.parametrize("base", ["bf16", "bf16 values in float32", "float32"])
+def test_16bit_staging_holds_the_values_of_a_float32_one(tmp_path, monkeypatch, base):
+    from safetensors.torch import load_file
+    from unsloth_zoo.cpu import loader
+
+    model = _lora_llama(torch.float32 if base == "float32" else torch.bfloat16, vocab = 512, hidden = 256)
+    model = model.float() if base != "bf16" else model  # a CPU without bf16 holds a 16-bit checkpoint like this
+    loader._save_merged(model, str(tmp_path / "small"), "merged_float32", grid = torch.bfloat16)
+    stream = loader._stream_merged_save
+    monkeypatch.setattr(loader, "_stream_merged_save", lambda *args, **kwargs: False)
+    loader._save_merged(model, str(tmp_path / "copy"), "merged_float32", grid = torch.bfloat16)
+    small, copy = (load_file(tmp_path / d / "model.safetensors") for d in ("small", "copy"))
+    assert set(small) == set(copy) and all(t.dtype == torch.float32 for t in copy.values())
+    assert all(torch.equal(small[name].float(), copy[name]) for name in copy)
+    lora = [n for n in small if n.endswith(("q_proj.weight", "v_proj.weight", "down_proj.weight"))]
+    assert lora and all(small[n].dtype == torch.bfloat16 for n in lora)
+    # A float32 model's other tensors are not on the grid: a 1-D one would lose bits in the GGUF.
+    others = [t.dtype for n, t in small.items() if n not in lora and not n.endswith("norm.weight")]  # norms are ones
+    assert others and set(others) == {torch.float32 if base == "float32" else torch.bfloat16}
+    monkeypatch.setattr(loader, "_stream_merged_save", stream)
+    loader._save_merged(model, str(tmp_path / "f16"), "merged_float32")
+    assert all(t.dtype == torch.float32 for t in load_file(tmp_path / "f16" / "model.safetensors").values())
 
 
 def _light_lora(kind):
@@ -531,7 +535,6 @@ def test_a_light_embedding_lora_survives_the_block_writer():
 
 @pytest.fixture
 def hub(monkeypatch, tmp_path):
-    """transformers' upload, stopped before the Hub: the files of each push land in tmp_path / <n>."""
     import shutil
     from types import SimpleNamespace
     from transformers.utils import hub as hf_hub
@@ -622,14 +625,14 @@ def test_a_refused_merge_leaves_no_repo_on_the_hub(hub, monkeypatch):
 
 @pytest.mark.parametrize("export", ["save", "push", "push of a model with its own save", "gguf"])
 def test_every_merged_export_frees_the_rollout_packs_first(monkeypatch, tmp_path, export):
-    """They stay after train(), so that a second train() need not pack again, but not beside an export."""
+    """Rollout packs outlive train() to avoid repacking, but must be freed before an export."""
     from unsloth_zoo.cpu import dense_decode, fp16_decode, loader, onednn_decode
     model = _lora_llama(torch.bfloat16)
     base = model.get_base_model()
     layer = base.model.layers[0].mlp.down_proj.get_base_layer()
     kinds = dense_decode._KEPT, fp16_decode._PACKS, onednn_decode._PACKS
     for packs in kinds:
-        packs[layer] = (None, None, object())
+        packs[layer] = (None, torch.bfloat16, object())
     loader.save_pretrained_merged(model, str(tmp_path / "lora"), save_method = "lora")
     assert all(layer in packs for packs in kinds)
 

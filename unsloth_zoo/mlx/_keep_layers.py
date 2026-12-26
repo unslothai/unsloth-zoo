@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 import warnings
@@ -75,13 +62,21 @@ class _Peak:
     """MLX has one peak counter: restart() clears it per step, `before` keeps earlier peaks for mx.get_peak_memory."""
 
     def __init__(self):
-        self.before = 0
+        self.before = self.marked = 0
 
     def restart(self):
         self.before = max(self.before, _get_peak_memory())
+        self.marked = max(self.marked, _get_peak_memory())
         _reset_peak_memory()
         if mx.get_peak_memory is not self.get:
             mx.get_peak_memory, mx.reset_peak_memory = self.get, self.reset
+
+    def mark(self):
+        self.restart()
+        self.marked = 0
+
+    def since_mark(self):
+        return max(self.marked, _get_peak_memory())
 
     def get(self):
         return max(self.before, _get_peak_memory())
@@ -121,8 +116,7 @@ def computes_in_fp32(layer):
 
 
 class KeepLayers:
-    """Layers to keep per batch shape under the peak `active + rest + kept * layer`: `layer` is what a kept layer holds
-    until its backward, `rest` what a fully checkpointed step adds. Without sizes, `layer <= rest`."""
+    """Layers to keep per batch shape; peak = active + rest (a fully checkpointed step's memory) + kept * layer."""
 
     def __init__(self, num_layers, setting="auto", budget=None, heads=None, sizes=None, trained=0):
         self.sizes, self.trained = sizes, trained

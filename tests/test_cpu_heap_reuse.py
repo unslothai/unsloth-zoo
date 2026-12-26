@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU training on Linux glibc: large buffers freed in one step are reused by the next, not faulted in again."""
 
 import json
 import os
@@ -32,11 +17,7 @@ _MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESH
 _glibc_linux = pytest.mark.skipif(not sys.platform.startswith("linux") or platform.libc_ver()[0] != "glibc",
                                   reason = "glibc mallopt is Linux glibc only")
 
-# A training step's large buffers in miniature: allocate, write and free 64 MB six times, then check where a 3 GiB block
-# comes from. MODE picks the scope: "fit" = process-wide fit_cpu_allocator(), "train" = inside a Trainer.train
-# patched by install_cpu_training_defaults, "after" = after that train() returned, "installed" = defaults installed
-# but no train() yet. Prints [fitted state, page faults of each round after the first, pages per buffer, GiB the
-# heap grew for the 3 GiB block, GiB still kept after freeing it].
+# Prints [fitted, eligible, faults per later round, pages per buffer, GiB grown, GiB kept after free].
 _PROBE = """
 import json, os, resource, sys, ctypes, torch
 from unsloth_zoo.cpu import runtime
@@ -86,13 +67,17 @@ print(json.dumps([list(state or ()), eligible[1], out[0], 64 * 2**20 // resource
 """
 
 
-def _probe(extra, mode = "train"):
+def _run(code, extra, *args):
     env = {k: v for k, v in os.environ.items() if k not in _MALLOC_ENV}
     env.update(extra)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(_ROOT), env.get("PYTHONPATH")]))
-    out = subprocess.run([sys.executable, "-c", _PROBE, mode], env = env, capture_output = True, text = True, timeout = 600)
+    out = subprocess.run([sys.executable, "-c", code, *args], env = env, capture_output = True, text = True, timeout = 600)
     assert out.returncode == 0, out.stderr[-3000:]
     return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def _probe(extra, mode = "train"):
+    return _run(_PROBE, extra, mode)
 
 
 @_glibc_linux
@@ -102,21 +87,16 @@ def test_freed_buffers_are_reused_without_page_faults(mode):
     assert eligible == "glibc heap reuse", eligible
     if mode == "fit":
         assert fitted == [True, "glibc heap reuse"], fitted
-    # Without reuse every round faults in the whole buffer again (~16K pages); with it only a few stray pages.
-    # Median, not max: on a multi-node host automatic NUMA balancing unmaps sampled pages, and its hinting faults
-    # count as minor faults, so one round can see a burst that has nothing to do with the allocator.
+    # Median, not max: NUMA balancing hinting faults count as minor faults and can burst.
     assert sorted(faults)[len(faults) // 2] < pages // 8, (faults, pages)
-    # A 3 GiB block came from the heap (not mmap: the break moved by more than 2 GiB) and freeing it did not trim.
+    # grew > 2: the 3 GiB block came from the heap, not mmap, and freeing it did not trim.
     assert grew > 2 and kept >= grew, (grew, kept)
 
 
 @_glibc_linux
 @pytest.mark.parametrize("mode", ["installed", "after"])
 def test_glibc_defaults_outside_train(mode):
-    # Installing the CPU defaults (import unsloth on a CPU host) and a finished train() both leave glibc's own
-    # behaviour for the rest of the process: a 3 GiB block is mmapped, so the heap does not grow and nothing freed
-    # stays resident. Before reuse was scoped, a long-lived process (a pytest worker, a notebook that trains then
-    # exports) kept every later peak in a heap that never shrank.
+    # Outside train() glibc's behaviour must hold, or a long-lived process's heap never shrinks.
     fitted, eligible, faults, pages, grew, kept = _probe({}, mode)
     assert eligible == "glibc heap reuse", eligible
     assert grew < 1, (mode, grew, kept)
@@ -134,13 +114,10 @@ def test_kill_switch_and_user_tuning_keep_glibc_defaults(extra, reason, mode):
     assert eligible == reason, eligible
     if mode == "fit":
         assert fitted == [False, reason], fitted
-    # glibc's own behaviour: a 3 GiB block is far above its mmap threshold (at most 32 MB), so it is mmapped and the
-    # heap does not grow. (Page faults are no signal here: some kernels back large mmaps with huge pages.)
+    # Page faults are no signal here: some kernels back large mmaps with huge pages.
     assert grew < 1, (grew, kept)
 
 
-# RSS after a scope: a 1 GiB working set touched in many 8 MB buffers inside cpu_heap_reuse() (heap memory, with
-# a small live allocation above each buffer, as a training step leaves), freed, then the scope ends.
 _RSS_PROBE = """
 import json, ctypes
 from unsloth_zoo.cpu import runtime
@@ -178,14 +155,13 @@ def test_scope_end_returns_freed_heap_to_the_os():
     state, base, peak, inside, after, depth = json.loads(out.stdout.strip().splitlines()[-1])
     assert state == [True, "glibc heap reuse"], state
     assert depth == 0
-    # Inside the scope the freed 1 GiB stays resident for reuse; the scope end hands it back (malloc_trim), even
-    # though small live blocks sit between the freed buffers so the heap top cannot simply be trimmed.
+    # The scope end must malloc_trim: small live blocks between freed buffers stop a top trim.
     assert peak - base > 900, (base, peak)
     assert inside - base > 900, (base, inside)
     assert after - base < 100, (base, peak, inside, after)
 
 
-# Each 8 MB buffer is followed by a live 1 MB pin: sized so it is carved from the heap top, not a free small chunk.
+# The 1 MB pin is sized to be carved from the heap top, not a free small chunk.
 _FREED_AFTER_PROBE = """
 import ctypes, gc, json, time
 from unsloth_zoo.cpu.trainer import _patch_cpu_heap_reuse
@@ -227,7 +203,6 @@ print(json.dumps([base, after_train, rss()]))
 """
 
 
-# Loads after a scope reuse the free chunks it grew (glibc serves them before mmap); the gc callback returns them.
 _LATER_ALLOC_PROBE = """
 import ctypes, gc, json, time
 from unsloth_zoo.cpu import runtime
@@ -340,7 +315,7 @@ print(json.dumps([engaged, runtime._gc_trim in gc.callbacks]), flush = True)
 
 @_glibc_linux
 def test_process_ends_after_a_heap_reuse_scope():
-    # The last gc at shutdown started the timer: Python 3.10 / 3.11 then never ended, 3.12+ refuses the thread.
+    # A gc at shutdown starting the timer hung Python 3.10 / 3.11; 3.12+ refuses the thread.
     assert _run_probe(_EXIT_PROBE, {}, timeout = 120) == [True, True]
 
 
@@ -374,8 +349,6 @@ def test_trim_waits_for_open_scopes_and_skips_permanent_reuse(monkeypatch):
 
 
 def test_eligibility_is_published_only_when_complete(monkeypatch):
-    # Two threads entering their first scope at once: the second waits for the first's probe instead of reading
-    # a provisional "not eligible" and running its training outside the reference count.
     import threading
     import time
     from unsloth_zoo.cpu import runtime
@@ -424,21 +397,17 @@ def test_scopes_nest_and_settings_change_only_at_the_outermost(monkeypatch):
     assert calls == [("mallopt", runtime._M_TRIM_THRESHOLD, -1), ("mallopt", runtime._M_MMAP_MAX, 0),
                      ("mallopt", runtime._M_MMAP_MAX, 65536), ("mallopt", runtime._M_TRIM_THRESHOLD, 128 * 1024),
                      ("trim", 0)]
-    # An exception in the block still restores glibc's defaults.
     calls.clear()
     with pytest.raises(RuntimeError):
         with runtime.cpu_heap_reuse():
             raise RuntimeError("step failed")
     assert calls[-1] == ("trim", 0) and runtime._HEAP_REUSE_DEPTH == 0
-    # After a process-wide fit_cpu_allocator() a scope changes nothing (no restore that would undo it).
     calls.clear()
     assert runtime.fit_cpu_allocator() == (True, "glibc heap reuse")
     calls.clear()
     with runtime.cpu_heap_reuse() as state:
         pass
     assert state == (True, "glibc heap reuse") and calls == []
-    # fit_cpu_allocator() while a scope is open (another thread, or the training code itself): the scope's end
-    # sees the permanent opt-in and does not restore glibc's defaults under it.
     monkeypatch.setattr(runtime, "_ALLOCATOR_FITTED", None)
     calls.clear()
     with runtime.cpu_heap_reuse():
@@ -460,16 +429,13 @@ def test_other_platforms_and_preloaded_allocators_are_left_alone(monkeypatch):
         for k, v in env.items():
             monkeypatch.setenv(k, v)
         assert runtime.fit_cpu_allocator() == (False, reason)
-        # Idempotent: the first answer is kept.
         assert runtime.fit_cpu_allocator() == (False, reason)
         with runtime.cpu_heap_reuse() as state:
             assert state == (False, reason)
 
 
 def test_test_workers_keep_glibc_defaults():
-    """tests/conftest.py keeps heap reuse off in the test process: a worker runs every test in one process, and
-    with trimming and mmap off it keeps every freed size resident (11.9 GB against 3.5 GB over this suite). The
-    tests above engage it in their own subprocesses, which strip the variable."""
+    """A test worker runs all tests in one process, so heap reuse would hoard RAM."""
     from unsloth_zoo.cpu import runtime
     value = os.environ.get("UNSLOTH_CPU_HEAP_REUSE")
     assert value is not None, "tests/conftest.py must default UNSLOTH_CPU_HEAP_REUSE=0"
@@ -477,3 +443,42 @@ def test_test_workers_keep_glibc_defaults():
         pytest.skip(f"UNSLOTH_CPU_HEAP_REUSE={value} set explicitly for this run")
     fitted = runtime._ALLOCATOR_FITTED
     assert not (fitted and fitted[0]), f"glibc heap reuse engaged in the test process: {fitted}"
+
+
+# Resident MB: before, with freed blocks, freed, reading wanting nothing, wish that does not fit.
+_ROOM_PROBE = """
+import json, os, torch
+from unsloth_zoo.cpu import runtime
+def resident():
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE") >> 20
+with runtime.cpu_heap_reuse() as (engaged, _):
+    out = [resident()]
+    blocks = [torch.ones(8 << 20, dtype = torch.uint8) for _ in range(32)]
+    end = torch.ones(1 << 20, dtype = torch.uint8)
+    out.append(resident())
+    del blocks
+    out.append(resident())
+    limit = out[1] + 16
+    room = lambda: limit - resident()
+    rooms = [runtime.room_for(0, room)]
+    out.append(resident())
+    rooms.append(runtime.room_for(128, room))
+    out.append(resident())
+    blocks = [torch.ones(8 << 20, dtype = torch.uint8) for _ in range(32)]
+    del blocks
+    rooms.append(runtime.room_for(128, room))
+    runtime.allow_heap_trim()
+    rooms.append(runtime.room_for(128, room))
+print(json.dumps([engaged, out, rooms]))
+"""
+
+
+@_glibc_linux
+def test_the_heap_a_training_run_reuses_counts_as_free_room():
+    engaged, (before, full, freed, left, trimmed), rooms = _run(_ROOM_PROBE, {})
+    assert engaged and full - before > 240
+    assert freed > full - 20 and left > full - 20
+    assert trimmed < full - 240
+    assert rooms[0] < 40 and rooms[1] > 250
+    assert rooms[2] < 40 and rooms[3] > 250  # one trim per rollout or training step

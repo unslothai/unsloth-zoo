@@ -1,6 +1,5 @@
-"""Real MLX LoRA training smoke on Apple Silicon for PR 684 with a tiny 4-bit model (~80MB): checks losses,
-gradient-driven progress and adapter saving across grad-clip paths, decoupled weight decay, batching, CCE and
-baseline losses."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Real MLX LoRA training smoke tests on Apple Silicon with a tiny 4-bit model."""
 
 import contextlib
 import contextvars
@@ -253,7 +252,7 @@ def test_qwen3_vl_vision_attention_trains_on_fp32_fused_attention(monkeypatch, d
                 mlx_utils.release_mlx_training_patches()
         return _f64(grad)
 
-    def explicit(q, k, v, *, scale, mask=None, **kwargs):   # the formula this patch used for every chunk
+    def explicit(q, k, v, *, scale, mask=None, **kwargs):
         return _explicit_fp32_softmax(q, k, v, scale, mask)
 
     monkeypatch.delenv("UNSLOTH_MLX_FP32_TRAIN_ATTENTION", raising=False)
@@ -268,13 +267,13 @@ def test_qwen3_vl_vision_attention_trains_on_fp32_fused_attention(monkeypatch, d
     assert _rel(new, ref) <= 1.1 * _rel(old, ref)
     monkeypatch.setenv("UNSLOTH_MLX_FP32_TRAIN_ATTENTION", "0")
     killed = dx(dt, training=True)
-    assert seen == [mx.float32] * 3   # the kill switch keeps every chunk on the explicit path
+    assert seen == [mx.float32] * 3
     assert _rel(killed, ref) <= 1.1 * _rel(old, ref)
 
 
 @metal_only
 def test_qwen3_vl_vision_forward_does_not_depend_on_freeze_state(monkeypatch):
-    # A separately loaded reference is frozen while the policy tower trains; equal weights must score equally.
+    # A separately loaded reference is frozen while the policy trains; equal weights must score equally.
     from mlx.utils import tree_flatten
     from mlx_vlm.models.qwen3_vl.config import VisionConfig
     from mlx_vlm.models.qwen3_vl.vision import VisionModel
@@ -304,7 +303,7 @@ def test_qwen3_vl_vision_forward_does_not_depend_on_freeze_state(monkeypatch):
         mx.eval(out)
     finally:
         mlx_utils.release_mlx_training_patches()
-    # Same kernels, not just equal outputs: stock and fp32-input forwards can round alike on one GPU and not another.
+    # Check kernel dtypes too: stock and fp32-input forwards can round alike on one GPU, not another.
     assert seen[0] == seen[1] == [mx.float32] * 2
     assert mx.array_equal(out[0], out[1]).item()
 
@@ -463,7 +462,7 @@ def test_training_attention_visits_only_the_window(monkeypatch, window, T, windo
 
 @metal_only
 def test_a_checkpointed_layer_hands_its_shared_dict_writes_to_later_layers():
-    # Mistral Large 4's layers pass K/V on through a dict the first owner writes and later layers read.
+    # Mistral Large 4 layers pass K/V through a dict the first owner writes and later layers read.
     class Layer(nn.Module):
         def __init__(self, idx):
             super().__init__()
@@ -472,7 +471,7 @@ def test_a_checkpointed_layer_hands_its_shared_dict_writes_to_later_layers():
         def __call__(self, x, shared, scale):
             if self.idx == 0:
                 shared[0] = (self.proj(x),)
-            # The layer also hands on top-k indices, an output with no gradient.
+            # The top-k indices are an output with no gradient.
             topk = mx.stop_gradient(mx.argpartition(-x, 2, axis=-1)[..., :2])
             return x + scale * self.proj(x) * shared[0][0], topk
 
@@ -550,7 +549,7 @@ def test_a_checkpointed_layer_repeats_its_dropout_masks_in_the_backward(compiled
 @pytest.mark.parametrize("appends", ["input", "output"])
 @pytest.mark.parametrize("keyword", [False, True])
 def test_a_checkpointed_layer_hands_its_list_appends_to_later_layers(appends, keyword):
-    # Inkling 2's layers append to `blocks`, the residual history every later layer mixes.
+    # Inkling 2 layers append to `blocks`, the residual history every later layer mixes.
     class Layer(nn.Module):
         def __init__(self):
             super().__init__()
@@ -558,7 +557,7 @@ def test_a_checkpointed_layer_hands_its_list_appends_to_later_layers(appends, ke
 
         def __call__(self, x, blocks):
             if blocks:
-                blocks[-1] = blocks[-1] * 0.5  # replaced in place, not appended
+                blocks[-1] = blocks[-1] * 0.5
             blocks.append(mx.stop_gradient(x * 2))  # a write with no gradient must not shift the others' cotangents
             if appends == "input":
                 blocks.append(x)
@@ -652,7 +651,7 @@ def _wide_attention_inputs(T, S, dtype=None):
 
 
 def _unfused_attention(q, k, v, *, scale, mask=None):
-    # mlx's own fallback math, with causal aligned to the lower right; kept device-independent (no TF32, no NAX).
+    # mlx's fallback math, causal aligned lower right; device-independent (no TF32, no NAX).
     T, S = q.shape[-2], k.shape[-2]
     k, v = (mx.repeat(t, q.shape[1] // t.shape[1], axis=1) for t in (k, v))
     scores = (q * scale) @ k.swapaxes(-1, -2)
@@ -710,7 +709,7 @@ def test_query_chunked_attention_bounds_training_memory():
 
     if nax.nax_available():
         pytest.skip("NAX trains head dim 512 fused; the unfused baseline does not exist here")
-    # Short sequences are dominated by the O(T) terms both paths share; at 8k the T^2 scores dominate.
+    # Long sequences are needed so the T^2 scores dominate the O(T) terms.
     q, k, v = _wide_attention_inputs(8192, 8192, mx.bfloat16)
     mx.eval(q, k, v)
 
@@ -729,7 +728,7 @@ def test_query_chunked_attention_bounds_training_memory():
         chunked, got = run()
     finally:
         mlx_utils.release_mlx_training_patches()
-    assert chunked < 0.65 * unfused, (chunked, unfused)   # measured 0.56 on M3 Max; unchunked is 1.0
+    assert chunked < 0.65 * unfused, (chunked, unfused)
     for a, b in zip(got, ref):
         a, b = a.astype(mx.float32), b.astype(mx.float32)
         assert (mx.linalg.norm(a - b) / mx.linalg.norm(b)).item() < 1e-2
@@ -740,7 +739,7 @@ def test_training_attention_keeps_the_fused_mask_outside_a_training_context():
     seen = []
     sdpa = mlx_utils._wrap_training_sdpa(lambda q, k, v, *, scale, mask=None, **kwargs: seen.append(mask))
     q = mx.zeros((1, 1, 4, 8))
-    sdpa(q, q, q, scale=1.0, mask="causal")   # e.g. a paused evaluation while another run holds the patch
+    sdpa(q, q, q, scale=1.0, mask="causal")
     token = mlx_utils._MLX_TRAINING_ACTIVE_DEPTH.set(1)
     try:
         sdpa(q, q, q, scale=1.0, mask="causal")
@@ -805,7 +804,7 @@ def test_training_route_takes_large_frozen_projections(monkeypatch, case, shape,
     layer = base if case == "eval_reference" else LoRALinear.from_base(base, r = 8)
     layer.train(case not in ("eval_policy", "eval_reference"))
     mlx_utils.acquire_mlx_training_patches()
-    try:   # inference contracts on the native call hold while the route is installed
+    try:
         assert inference._resolved_bindings(inference._DENSE_QMM_CONTRACT) is not None
         y = contextvars.Context().run(layer, x) if case == "other_context" else layer(x)
     finally:
@@ -832,7 +831,7 @@ def test_training_route_keeps_a_rebound_quantized_linear_call(monkeypatch):
 @metal_only
 @pytest.mark.parametrize("bits", [4, 8])
 def test_output_and_input_gradient_are_no_further_from_fp32_than_stock(bits):
-    matmul.probe_dense_train_qmm()   # the GEMM operand is stock's tile, bit for bit
+    matmul.probe_dense_train_qmm()
     w, scales, biases = mx.quantize((mx.random.normal((1536, 1024), key = mx.random.key(bits)) * 0.02).astype(
         mx.bfloat16), group_size = 64, bits = bits)
     x, r = (mx.random.normal((640, n), key = mx.random.key(k)).astype(mx.bfloat16) for k, n in ((1, 1024), (2, 1536)))
@@ -852,7 +851,7 @@ def _causal(T, S):
 
 
 def _attention_f64(q, k, v, do, scale, causal):
-    """float64 attention and its analytic backward from the rounded inputs; kv heads serve their query group."""
+    """float64 attention and analytic backward from rounded inputs; kv heads serve their query group."""
     import numpy as np
     G = q.shape[1] // k.shape[1]
     k, v = np.repeat(k, G, axis=1), np.repeat(v, G, axis=1)
@@ -913,7 +912,7 @@ def _attention_inputs(dtype, T, S, dim, heads, peak, seed):
 def test_fp32_training_attention_matches_explicit_softmax_against_float64(dtype, dim, mask, peak):
     from unsloth_zoo.mlx import attention
 
-    # Under TF32, NAX GEMMs truncate fp32 operands to fp16's 10 mantissa bits, twice the error of explicit's rounding.
+    # Under TF32, NAX GEMMs truncate fp32 operands to 10 mantissa bits, doubling explicit's error.
     bound = 1.5 if dtype == "float16" and attention._stock_runs_nax() and attention._tf32_enabled() else 1.1
     scale = dim ** -0.5
     q, k, v, do = _attention_inputs(dtype, 160, 160, dim, 4, peak, dim)
@@ -928,7 +927,7 @@ def test_fp32_training_attention_matches_explicit_softmax_against_float64(dtype,
 @metal_only
 @pytest.mark.parametrize("prefix", [0, 40])
 def test_fp32_training_attention_matches_float64_past_the_first_vjp_tile(prefix):
-    # mlx's blocked VJP tiles queries and keys by 1024; a key prefix moves the causal diagonal off the tile corners.
+    # mlx's blocked VJP tiles by 1024; a key prefix moves the causal diagonal off tile corners.
     T, S, scale, mask = 2100, 2100 + prefix, 0.125, "causal"
     q, k, v, do = _attention_inputs("bfloat16", T, S, 64, 2, 4.0, prefix)
     ref = _attention_f64(*map(_f64, (q, k, v, do)), scale, mask == "causal")
@@ -946,9 +945,7 @@ def test_fp32_training_attention_matches_float64_past_the_first_vjp_tile(prefix)
 @pytest.mark.parametrize("dim", [64, 128])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
 def test_fp32_training_attention_forward_is_bitwise_stock(monkeypatch, dtype, dim, peak):
-    # Stored references are scored at whatever width they were packed to, so the route may differ from the policy's;
-    # only the backward may change across the 2047-query floor. Without TF32 a NAX GPU runs fp32 attention on other
-    # kernels, which round differently, so the route is off there.
+    # References pack to any width, so only the backward may change across the 2047-query floor.
     from unsloth_zoo.mlx import attention
 
     monkeypatch.delenv("UNSLOTH_MLX_FP32_TRAIN_ATTENTION", raising=False)
@@ -1160,7 +1157,7 @@ def test_gelu_approx_keeps_shapes_when_first_traced_inside_a_gradient(dtype):
     geglu = mx.compile(lambda gate, x: nn.gelu_approx(gate) * x, shapeless=True)
     for ndim, f in ((5, nn.gelu_approx), (3, lambda x: geglu(x, x))):
         big, small = mx.ones((4,) + (2,) * (ndim - 1), dt), mx.ones((2,) * ndim, dt)
-        # A constant input: no tracer. The float16 branch keeps mlx's clipped body and with it this failure.
+        # A constant input has no tracer; float16 keeps mlx's clipped body and so this failure.
         mx.grad(lambda w: (w * f(big).astype(mx.float32)).sum())(mx.array(1.0))
         assert f(small).shape == small.shape
 
@@ -1250,7 +1247,6 @@ def _assert_history(trainer, min_steps):
 
 
 def _callback_batch():
-    """Build a tiny labeled MLX batch for callback lifecycle tests."""
     tokens = mx.array([[0, 1, 2, 3]], dtype=mx.int32)
     return tokens, mx.array([[0, 4]], dtype=mx.int32), tokens
 
@@ -1264,7 +1260,6 @@ def _callback_trainer(
     save_steps=0,
     with_eval=False,
 ):
-    """Create a minimal MLXTrainer with prebuilt batches for callback tests."""
     import mlx.nn as nn
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
@@ -1600,7 +1595,6 @@ def test_mlx_trainer_import_keeps_torch_unloaded():
 
 @metal_only
 def test_lora_sft_cce_default_clip(tmp_path):
-    """Default config: CCE loss, leaf-norm clip default, decoupled decay."""
     trainer = _train(tmp_path, use_cce=True)
     hist = _assert_history(trainer, min_steps=8)
     assert hist[-1] < hist[0], f"loss did not improve: {hist}"
@@ -1610,7 +1604,6 @@ def test_lora_sft_cce_default_clip(tmp_path):
 
 @metal_only
 def test_lora_sft_baseline_loss_value_clip(tmp_path):
-    """Baseline (non-CCE) loss with explicit elementwise grad clip."""
     trainer = _train(
         tmp_path,
         use_cce=False,
@@ -1770,7 +1763,7 @@ def test_dft_cce_loss_matches_trl_and_leaves_nll_alone(quantized):
     assert abs(nll[0].item() - got[0].item()) > 1e-3
     for expected, actual in ((want_grad, got_grad), (dense_grad, nll_grad)):
         for (name, a), (_, b) in zip(tree_flatten(expected), tree_flatten(actual)):
-            # dft gradients are ~p = 1/V of nll's, so an absolute tolerance must scale with them.
+            # dft gradients are ~1/V of nll's, so the absolute tolerance must scale with them.
             scale = mx.abs(a).max().item()
             assert scale > 0 and mx.allclose(a, b, atol=1e-3 * scale, rtol=1e-3).item(), name
 
@@ -1823,8 +1816,7 @@ def test_cce_rotates_hidden_states_into_a_hadamard_packed_head(monkeypatch, pack
 @pytest.mark.parametrize("vlm", [False, True])
 @pytest.mark.parametrize("own_knob", [False, True])
 def test_cce_reads_the_logit_softcap_from_the_text_config(monkeypatch, vlm, own_knob):
-    # Inkling 2 keeps final_logit_softcapping only on its text config; Gemma 4 turns its cap off by setting the knob
-    # on the model to None while its config keeps one.
+    # Inkling 2 caps only in text config; Gemma 4 disables via a None model knob despite config.
     from types import SimpleNamespace
 
     mx.random.seed(0)
@@ -1939,7 +1931,7 @@ def test_frozen_dense_cce_preserves_gradients_with_lower_peak(monkeypatch, compi
     assert mx.all(actual[1][::5] == 0).item()
     assert mx.any(actual[1][1:] > 0).item() and mx.any(actual[1][1:] < 0).item()
     del expected, actual, precomputed, exact, left, right
-    # Head-only peaks cover the release; precomputing saves memory only across a compiled model step.
+    # Head-only peaks cover the release; precompute saves memory only across a compiled model step.
     peaks = []
     for fn in functions[:2]:
         gc.collect()
@@ -2058,7 +2050,7 @@ def test_layer_ordered_update_frees_gradients_during_backward():
     for (name, left), (_, right) in zip(*results):
         assert mx.array_equal(left, right).item(), name
     layer_grads = 16 * 2048 * 2048 * 2
-    # Limit 192 MiB. Measured on M1: 272 saved, rarely 256 (likely one layer freed late); only half the layers in order: 104.
+    # The 1.5-layer margin fails if only half the layers are freed in order.
     assert peaks[1] <= peaks[0] - 1.5 * layer_grads
 
 
@@ -2374,12 +2366,12 @@ def test_uncheckpointed_compiled_step_traces_with_recompute(tmp_path, monkeypatc
     recompute = tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33)
     plain_setting, plain_losses = run("off", False, False)
     kept_setting, kept_losses = run("kept", False, False, env="0")
-    # Either side alone checkpoints the layers: the loader's patch outlives a trainer flag of False.
+    # Either side alone checkpoints: the loader's patch outlives a trainer flag of False.
     checkpointed = {sides: run("gc%d%d" % sides, *sides)[0] for sides in ((True, True), (True, False), (False, True))}
     assert plain_setting == {int(recompute)}
     assert kept_setting == {0} and all(setting == {0} for setting in checkpointed.values()), checkpointed
     assert plain_losses == kept_losses
-    # ml-explore/mlx#5186: the pass raises on this model in mlx 0.33.0, and the step compiles again without it.
+    # ml-explore/mlx#5186: the pass raises here on mlx 0.33.0, and the step recompiles without it.
     retried_setting, retried_losses = run("retried", False, False, keeps_activation=True)
     if mx.__version__ == "0.33.0":
         assert retried_setting == {0, 1}
@@ -2416,7 +2408,7 @@ def _fp32_writeback_model(seed=77, dtype=None):
             self._config = {"model_type": "tiny"}
 
         def __call__(self, input_ids):
-            # As mlx-vlm's Gemma 3n AltUp.correct() does with correction_coefs.
+            # Mimics mlx-vlm's Gemma 3n AltUp.correct() with correction_coefs.
             self.mix.weight = self.mix.weight.astype(mx.float32)
             h = self.embed(input_ids)
             return self.proj(self.mix(h.astype(mx.float32)).astype(h.dtype))
@@ -2443,7 +2435,7 @@ def test_norm_clip_keeps_a_leaf_the_forward_stores_in_fp32(tmp_path, monkeypatch
 
     monkeypatch.setattr(MLXTrainer, "_apply_manual_weight_decay", promoting_decay)
     before = np.asarray(_fp32_writeback_model(dtype=mx.bfloat16).mix.weight.astype(mx.float32).tolist())
-    # One width, so a compiled run reuses its step once the weight (step 2) and its Adam state (step 3) have widened.
+    # One width lets compiled runs reuse the step after weight and Adam state widen.
     batches = FiniteTextBatchPlan(
         [_FiniteTextRow(input_ids=(1, 2, 3, 4, 5))], [(0,)] * max_steps, max_seq_length=8, pad_id=0,
     )
@@ -2476,8 +2468,7 @@ def test_evaluation_failure_propagates_without_eager_retry(tmp_path, monkeypatch
 
         @functools.wraps(fn)
         def wrapper(*fa, **fk):
-            # Arm after the compiled step returns so the next mx.eval is the unified post-call boundary; moving that
-            # eval into the fallback try would retry eagerly and fail this test.
+            # Arm after the step returns; an eval inside the fallback try would retry eagerly and fail.
             result = compiled(*fa, **fk)
             state["step_ran"] = True
             state["armed"] = True
@@ -2496,8 +2487,7 @@ def test_evaluation_failure_propagates_without_eager_retry(tmp_path, monkeypatch
 
 @metal_only
 def test_lora_plus_ratio_scales_the_lora_b_step(tmp_path):
-    """The LoRA+ ratio must scale lora_b's realized step: the old gradient pre-scale was an AdamW no-op, and lora_b
-    starts at zero so its final L2 norm is its total movement, same mechanism as embedding LR."""
+    """lora_b starts at zero, so its final L2 norm is its total movement."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
@@ -2521,8 +2511,7 @@ def test_lora_plus_ratio_scales_the_lora_b_step(tmp_path):
 @metal_only
 @pytest.mark.parametrize("nested", [True, False])
 def test_lora_plus_scales_layer_wrapped_lora_b_weight(tmp_path, nested):
-    """mlx-lm may wrap LoRA halves in nn.Linear children, so keys read ...lora_b.weight; the scoped rescale must handle
-    nested (proj.lora_b.weight) and root (lora_b.weight) layouts."""
+    """mlx-lm may wrap LoRA halves in nn.Linear, giving lora_b.weight keys, nested or at root."""
     key = "proj.lora_b.weight" if nested else "lora_b.weight"
 
     def _b_weight_norm(ratio):
@@ -2531,9 +2520,9 @@ def test_lora_plus_scales_layer_wrapped_lora_b_weight(tmp_path, nested):
                 super().__init__()
                 s.embed = nn.Embedding(32, 4)
                 host = nn.Module() if nested else s
-                host.lora_a = mx.random.normal((4, 8)) * 0.2   # frozen, non-zero
-                host.lora_b = nn.Linear(8, 32, bias=False)     # -> lora_b.weight
-                host.lora_b.weight = mx.zeros((32, 8))          # zero-init B
+                host.lora_a = mx.random.normal((4, 8)) * 0.2
+                host.lora_b = nn.Linear(8, 32, bias=False)
+                host.lora_b.weight = mx.zeros((32, 8))
                 if nested:
                     s.proj = host
                 s._config = {"model_type": "tiny"}
@@ -2573,8 +2562,7 @@ def test_lora_plus_scales_layer_wrapped_lora_b_weight(tmp_path, nested):
     )
 
 
-# Warm-starting from a saved adapter: reloading a LoRA/DoRA adapter via FastMLXModel.from_pretrained must freeze the
-# base and keep adapter parameters trainable, plus any non-adapter tensors the checkpoint recorded as trainable.
+# Reloading a LoRA/DoRA adapter freezes the base, keeping adapters and saved trainables trainable.
 
 
 def _trainable_names(model):
@@ -2587,10 +2575,9 @@ def _adapter_keys(model):
 
 
 def _tiny_base(path):
-    """Write a tiny unquantized HF Llama + tokenizer to ``path``."""
     import torch
     from transformers import LlamaConfig, LlamaForCausalLM, AutoTokenizer
-    # vocab_size matches hf-internal-testing/llama-tokenizer so token ids stay in range; Metal indexing is unchecked.
+    # vocab_size matches the llama tokenizer so ids stay in range; Metal indexing is unchecked.
     cfg = LlamaConfig(
         hidden_size=64, intermediate_size=128, num_hidden_layers=2,
         num_attention_heads=4, num_key_value_heads=2, vocab_size=32000,
@@ -2604,7 +2591,6 @@ def _tiny_base(path):
 
 
 def _save_lora_adapter(base_path, adapter_path):
-    """Attach LoRA to the tiny base and save an adapter directory."""
     from unsloth_zoo.mlx.utils import save_lora_adapters
     model, _ = FastMLXModel.from_pretrained(
         str(base_path), load_in_4bit=False, max_seq_length=64,
@@ -2617,7 +2603,6 @@ def _save_lora_adapter(base_path, adapter_path):
 
 
 def _save_dora_adapter(base_path, adapter_path):
-    """Build a DoRA adapter with mlx-lm and save it in reloadable form."""
     from mlx_lm.tuner.utils import linear_to_lora_layers
     model, _ = FastMLXModel.from_pretrained(
         str(base_path), load_in_4bit=False, max_seq_length=64,
@@ -2649,7 +2634,6 @@ def test_adapter_reload_freezes_base(tmp_path):
     )
     adapter_keys = _adapter_keys(model)
     assert any(n.endswith("lora_a") for n in adapter_keys)
-    # The regression: the whole base used to come back trainable.
     assert _trainable_names(model) == adapter_keys
 
 
@@ -2661,7 +2645,7 @@ def test_warm_start_trains_only_adapter(tmp_path):
     model, tok = FastMLXModel.from_pretrained(
         str(adapter), load_in_4bit=False, max_seq_length=64,
     )
-    # A base weight must stay untouched while an adapter tensor must change, else a no-op training run would pass.
+    # Check base unchanged and adapter changed, else a no-op training run would pass.
     probe_key = "model.layers.0.mlp.down_proj.weight"
     lora_key = next(n for n in _trainable_names(model) if n.endswith("lora_b"))
     params_before = dict(tree_flatten(model.parameters()))
@@ -2697,7 +2681,7 @@ def test_dora_reload_keeps_magnitude_trainable(tmp_path):
                     if type(m).__name__.startswith("DoRA")]
     assert len(dora_modules) > 0
     assert len([n for n in trainable if n.endswith(".m")]) == len(dora_modules)
-    # Exactly the adapter tensors, so no base weight leaks in; no base parameter named `m` exists in this fixture, so that case is left to follow-up.
+    # No base parameter named `m` exists in this fixture, so that leak case is untested.
     assert trainable == _adapter_keys(model)
 
 
@@ -2710,7 +2694,6 @@ def test_full_finetuning_reload_keeps_base_trainable(tmp_path):
         str(adapter), load_in_4bit=False, max_seq_length=64,
         full_finetuning=True,
     )
-    # full_finetuning is an explicit full-training request, so no freeze.
     assert _trainable_names(model) > _adapter_keys(model)
 
 
@@ -2723,7 +2706,7 @@ def test_resume_from_adapter_dir_names_warm_start(tmp_path, prefetch):
     model, tok = FastMLXModel.from_pretrained(
         str(adapter), load_in_4bit=False, max_seq_length=64,
     )
-    # Single-process prefetch reads resume state early; that read must not raise a raw FileNotFoundError for trainer_state.json before the completeness check.
+    # Prefetch reads resume state early; it must not raise a raw FileNotFoundError first.
     extra = (
         dict(streaming=True, streaming_prefetch_batches=2) if prefetch else {}
     )
@@ -2736,7 +2719,7 @@ def test_resume_from_adapter_dir_names_warm_start(tmp_path, prefetch):
         model=model, tokenizer=tok,
         train_dataset=[{"text": f"row {i}"} for i in range(6)], args=cfg,
     )
-    # With no optimizer_state.safetensors, resume must fail and name the from_pretrained warm-start rather than silently restarting.
+    # Resume without optimizer state must fail and name from_pretrained, not silently restart.
     with pytest.raises(RuntimeError, match="from_pretrained"):
         trainer.train(resume_from_checkpoint=str(adapter))
 
@@ -2771,7 +2754,6 @@ def test_reload_keeps_saved_non_adapter_trainables(tmp_path):
         str(adapter), load_in_4bit=False, max_seq_length=64,
     )
     trainable = _trainable_names(reloaded)
-    # The base freeze must not silently drop the saved auxiliary trainables.
     assert aux <= trainable, sorted(aux - trainable)
     assert _adapter_keys(reloaded) <= trainable
     assert trainable == _adapter_keys(reloaded) | aux
@@ -2779,7 +2761,7 @@ def test_reload_keeps_saved_non_adapter_trainables(tmp_path):
 
 
 def _record_cce_rows(monkeypatch, flags=None):
-    """Kernel rows per call; ``flags`` also gets whether that kernel builds the hidden gradient in its forward."""
+    """`flags` records whether each kernel builds the hidden gradient in its forward."""
     rows, original = [], mlx_utils._get_runtime_cce
 
     def factory(**kwargs):
@@ -2843,7 +2825,7 @@ def test_preference_cce_scores_hidden_states_like_the_logits(monkeypatch, head, 
     for index in range(2):
         batch = plan[index]
         compact = plan.prepare_cce_batch(index, batch)
-        # bfloat16 logits lose the logit sums to rounding, so there the uncompacted kernel is the reference.
+        # bfloat16 logits lose the logit sums to rounding, so the uncompacted kernel is the reference.
         eager_rows = len(kernel_rows)
         expected = nn.value_and_grad(model, dense if dtype == "float32" else loss)(model, *batch)
         mx.eval(expected)
@@ -2860,11 +2842,10 @@ def test_preference_cce_scores_hidden_states_like_the_logits(monkeypatch, head, 
         for want, got in zip(expected[0], actual[0]):
             atol = 1e-4
             if dtype == "float32" and want.ndim:
-                # rewards/margins subtracts rewards/rejected from rewards/chosen, so it keeps a few float32 ulps of
-                # those sums, which kernel and logits round differently.
+                # rewards/margins subtracts two reward sums, keeping a few float32 ulps of their rounding.
                 atol += 4 * mx.finfo(mx.float32).eps * mx.abs(want[:2]).max().item()
             assert mx.allclose(want, got, atol=atol, rtol=1e-5).item()
-        # A bfloat16 run accumulates chunks in a different order; the softcap derivative amplifies that.
+        # bfloat16 accumulates chunks in a different order; the softcap derivative amplifies that.
         rtol = 2e-4 if dtype == "float32" else 2e-2 if head == "softcap" else 5e-3
         for (_, want), (_, got) in zip(tree_flatten(expected[1]), tree_flatten(actual[1])):
             assert mx.allclose(want, got, atol=2e-5, rtol=rtol).item()
@@ -2936,7 +2917,6 @@ def test_preference_cce_declares_a_frozen_head(monkeypatch, frozen):
     monkeypatch.setattr(utils, "_get_runtime_cce", lambda **kw: seen.append(kw) or build(**kw))
     assert p._make_preference_cce_scorer(model) is not None
     assert {kw["weight_is_frozen"] for kw in seen} == {frozen}
-    # A trainable head has no forward-built hidden gradient to select.
     assert sum(kw.get("precompute_hidden_gradient", False) for kw in seen) == frozen
 
 
@@ -2972,11 +2952,11 @@ def test_kto_cce_scores_hidden_states_like_the_logits(monkeypatch, head, loss_ty
     calls.clear()
     run = mx.compile(lambda *b: grad(model, *b), inputs=model.state, outputs=model.state)
     mx.eval(actual := run(*compact))
-    # The KL rows and the reference score through the kernel, not the logits, each on its compacted rows.
+    # KL rows and reference score through the kernel, not logits, each on compacted rows.
     assert "model" not in calls and adapter.scale == 2.0
     assert compact[0].shape == (4 * (1 + objective.with_kl), 97)
     assert kernel_rows == [256, 256 * (1 + objective.with_kl)] + [256] * objective.with_kl
-    # The policy pass, then the reference and KL passes, which take no gradient.
+    # The reference and KL passes after the policy pass take no gradient.
     assert flags == [True, False, False][:2 + objective.with_kl]
     for want, got in zip(expected[0], actual[0]):
         assert mx.allclose(want, got, atol=1e-4, rtol=1e-5).item()
@@ -2992,7 +2972,6 @@ def test_kto_cce_scores_hidden_states_like_the_logits(monkeypatch, head, loss_ty
     assert evaluate._unsloth_cce_compaction and evaluate._unsloth_cce_kind == "kto"
     dense_eval = p.make_preference_eval_fn(objective, reference_policy=reference)(model, *plan[0])
     assert all(mx.allclose(w, g, atol=1e-4, rtol=1e-5).item() for w, g in zip(dense_eval, evaluate(model, *compact)))
-    # Both run while the model trains.
     assert flags and not any(flags)
 
 
@@ -3033,8 +3012,7 @@ def test_a_reference_model_scores_through_its_own_cce_kernel(kind):
     assert "model" not in calls and abs(want - got).max() < 2e-3 and want.any()
 
 
-# Gemma 4's 24-token window bites on both sides of the prompt; its layers 2 and 3 read layers 0 and 1's K/V.
-# The repo whose config and processor each family's preference test shrinks; the sizes are _SHRUNK_VLM_STACKS below.
+# Gemma 4's 24-token window bites both sides of the prompt; layers 2, 3 read layers 0, 1's K/V.
 _SHRUNK_VLM_REPOS = {
     "qwen3_5": "mlx-community/Qwen3.5-0.8B-4bit",
     "gemma4": "mlx-community/gemma-4-e2b-it-4bit",
@@ -3075,7 +3053,7 @@ def test_preference_shared_prompt_matches_each_row_alone(tmp_path, monkeypatch, 
         pytest.skip("Qwen3.5's split term is capped at a fixed 3e-4 of each value, not measured on this device")
     if family in _SHRUNK_VLM_REPOS:
         model, processor = _shrunk_vlm(tmp_path / "tiny", family, train_tower=tower in ("trained", "held"))
-        # Each tower other than "frozen" trips exactly one rule against sharing its run, "trained" both.
+        # Each tower except "frozen" trips exactly one rule against sharing its run, "trained" both.
         if tower == "unfrozen":
             model.vision_tower.unfreeze(keys=["weight"])
         elif tower == "held":
@@ -3123,8 +3101,7 @@ def test_preference_shared_prompt_matches_each_row_alone(tmp_path, monkeypatch, 
         mlx_utils.remove_gradient_checkpointing(model)
     passes = 1 + (kind == "dpo")
     assert shared == [False] * passes + [True] * passes + [False] * passes
-    # Within each element's fp32 noise, measured per row (this mode, compiled, pairs reversed): an eager per-row run
-    # repeats bit for bit, so compiling it is the regrouping that sizes its noise. Qwen3.5 adds a capped split term.
+    # Bounds are each element's fp32 noise across per-row runs; Qwen3.5 adds a capped split term.
     mx.eval(at_split := grad(model, *plans[1].prepare_cce_batch(0, plans[1][0])), nearby := grad(model, *plans[2].prepare_cce_batch(0, plans[2][0])))  # noqa: E501
     mx.eval(reordered := grad(model, *plans[3].prepare_cce_batch(0, plans[3][0])))
     laid = []
@@ -3142,10 +3119,10 @@ def test_preference_shared_prompt_matches_each_row_alone(tmp_path, monkeypatch, 
     for (name, want), (_, got), (_, a), (_, b), (_, c), (_, r), (_, g) in zip(*map(tree_flatten, (alone, together, at_split, nearby, moved, reordered, regrouped))):  # noqa: E501
         noise = mx.maximum(mx.maximum(mx.abs(c - want), mx.abs(r - want)), mx.abs(g - want))
         bound = 1e-5 + 1e-5 * mx.abs(want) + 16 * noise + noise.max()
-        if family == "qwen3_5":  # the GDN backward sums the rows' prompt cotangents first, which no per-row path does
+        if family == "qwen3_5":  # The GDN backward sums rows' prompt cotangents first, which no per-row path does.
             bound = bound + 4 * mx.minimum(mx.abs(a - b), 3e-4 * mx.abs(want))
         if name == "0.2" and family == "qwen3_5" and kind != "dpo":
-            # ORPO/CPO log logit means over padding too; only the per-row path masks padding out of the GDN scan.
+            # ORPO/CPO logit means include padding; only the per-row path masks it out of the GDN scan.
             padded = [p.PREFERENCE_EVAL_METRICS[kind].index(metric) for metric in ("logits/chosen", "logits/rejected")]
             bound = mx.where(mx.array([index in padded for index in range(want.size)]), mx.inf, bound)
         assert mx.abs(want).max().item() > 0 and (mx.abs(got - want) <= bound).all().item(), name
@@ -3154,8 +3131,7 @@ def test_preference_shared_prompt_matches_each_row_alone(tmp_path, monkeypatch, 
 @metal_only
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 def test_grpo_skipped_micro_step_opens_a_window_as_a_zero_gradient(tmp_path, monkeypatch, compiled):
-    """Skipped zero-advantage micro-steps, opening a window that live ones close and filling the next, update the model
-    as their real, exactly zero, gradients do."""
+    """Skipped micro-steps must update the model exactly as their real zero gradients do."""
     import types
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer, Qwen3Config, Qwen3ForCausalLM
@@ -3190,11 +3166,14 @@ def test_grpo_skipped_micro_step_opens_a_window_as_a_zero_gradient(tmp_path, mon
     assert all(mx.array_equal(value, trained[1][key]).item() for key, value in skipped[1].items())
 
 
-# Every get_peft_model here pins random_state: an omitted one draws a new adapter per call in a process (#3872),
-# and these tests compare runs within one process.
+def _tower_class(model):
+    """Until its weights are read the vision tower has another class, dropped at the first run."""
+    loaded = type(model.vision_tower)
+    return getattr(loaded, "_unsloth_reads_when_called", loaded)
+
+
+# Pin random_state in get_peft_model: omitted, each call draws a new adapter (#3872).
 def _kept_old_logps_match_scored(monkeypatch, train, rtol=0.0, atol=0.0):
-    """train() with every old log-prob scored by a forward of its own, then with first passes' kept: the same old
-    log-probs wherever the second has them, bitwise, and the same losses and model within tolerance. Which deferred."""
     import numpy as np
     from unsloth_zoo.mlx import grpo
     olds, runs, materialize = [], [], grpo.GRPOBatchPlan.materialize
@@ -3272,10 +3251,10 @@ def test_grpo_cce_scores_like_the_logits(monkeypatch, head):
     assert flags == [head == "quantized"] * (head != "softcap")
     plan = SimpleNamespace(with_reference=False, score_temperature=0.7, _prefix=False)
     g.GRPOBatchPlan.bind(plan, model, [], trainer_state=None, scorer=cce._unsloth_grpo_scorer)
-    # Old-policy and evaluation scores, taken while the model trains, keep the loss-only kernel.
+    # Old-policy and eval scores, taken while training, keep the loss-only kernel.
     mx.eval(plan._logps(model, tokens, batch[1]), g.make_grpo_eval_fn(objective, scorer=cce._unsloth_grpo_scorer)(model, *batch))
     assert not any(flags[1:])
-    # Equal to the step's log-probs bit for bit, so a first iteration's ratio is exactly 1.
+    # Must equal the step's log-probs bitwise so a first iteration's ratio is exactly 1.
     step = g.grpo_logps(0.7, cce._unsloth_grpo_scorer, differentiated=True)(model, tokens, batch[1])
     assert mx.array_equal(step, plan._logps(model, tokens, batch[1])).item()
 
@@ -3283,17 +3262,15 @@ def test_grpo_cce_scores_like_the_logits(monkeypatch, head):
 @metal_only
 @pytest.mark.parametrize("tower,beta,prefix,scored_runs,kept_runs", [
     ("frozen", 0.0, False, 1, 1), ("frozen", 0.04, False, 1, 1), ("frozen", 0.0, True, 1, 1),
-    # Per generation: two old scorings (none when kept) and two reference ones, each after a rollout forward, and four steps.
+    # Per generation: two old scorings (none if kept), two reference ones, their rollouts, four steps.
     ("trained", 0.0, False, 8, 4), ("frozen-lora", 0.04, False, 12, 8),
 ])
 def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, tower, beta, prefix, scored_runs, kept_runs):  # noqa: E501
-    """Old log-probs of an image batch the rollout already ran equal the step's own, frozen tower or trained: Gemma 4's
-    vision attention is an mx.compile helper that traced inputs bypass, so the scorer and the step must trace the same
-    arrays, the trainable parameters. A tower every pass runs alike runs once per generation, here padding its output."""
+    """Gemma 4's compiled vision helper is bypassed by traced inputs: scorer and step must trace alike."""
     import shutil, types, PIL.Image, mlx_vlm.utils, mlx_vlm.models.gemma4 as gemma4
     from huggingface_hub import snapshot_download
     from unsloth_zoo.mlx import generate as generate_module, grpo, trainer as mlx_trainer
-    try:  # a tiny random Gemma 4 from the real config and processor; the weights are never fetched
+    try:  # A tiny random Gemma 4 from the real config and processor; weights are never fetched.
         source = snapshot_download("mlx-community/gemma-4-e2b-it-4bit", allow_patterns=["*.json", "*.jinja"], local_files_only=True)
     except Exception:
         pytest.skip("mlx-community/gemma-4-e2b-it-4bit's processor files are not cached")
@@ -3315,9 +3292,9 @@ def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, t
         score = scored(logps, step_compiled)
 
         def run(model, batch, lengths, indices, prefix):
-            mx.eval(grpo.completion_logps(model, batch, 1.0))  # the rollout's forward of this batch, without gradients
+            mx.eval(grpo.completion_logps(model, batch, 1.0))
             plain = lambda inputs: inputs and {k: v for k, v in inputs.items() if k != "cached_image_features"}  # noqa: E731
-            own.append(1)  # the batch's and its prefix's own tower runs, uncounted, against the shared features
+            own.append(1)  # `own` leaves these comparison tower runs uncounted.
             gaps.append(mx.abs(logps(model, batch, lengths, indices, prefix) - logps(model, plain(batch), lengths, indices, plain(prefix))).max().item())  # noqa: E501
             own.clear()
             return score(model, batch, lengths, indices, prefix)
@@ -3333,8 +3310,9 @@ def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, t
     def train():
         model, processor = FastMLXModel.from_pretrained(str(checkpoint), load_in_4bit=False, max_seq_length=1024)
         if not runs:  # the tower as loading leaves it
-            run_tower = type(model.vision_tower).__call__
-            monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: not own and calls.append("tower") or (
+            tower_class = _tower_class(model)
+            run_tower = tower_class.__call__
+            monkeypatch.setattr(tower_class, "__call__", lambda *args, **kw: not own and calls.append("tower") or (
                 mx.concatenate([out := run_tower(*args, **kw), mx.zeros_like(out)], axis=-2)))
         model = FastMLXModel.get_peft_model(model, random_state=3407, r=4, lora_alpha=8, max_seq_length=1024, finetune_vision_layers=tower != "frozen")
         if tower == "frozen-lora":
@@ -3359,14 +3337,13 @@ def test_grpo_first_pass_ratio_is_one_for_image_prompts(tmp_path, monkeypatch, t
 @metal_only
 @pytest.mark.parametrize("refused", [False, True])
 def test_compiled_vision_grpo_first_pass_ratio_is_one(tmp_path, monkeypatch, recwarn, refused):
-    """Old log-probs score an image batch as the compiled step does: with a clip range of 1e-7, any other ratio clips. The
-    frozen tower runs once per generation, ahead of every trace, which read its features as an input."""
+    """The frozen tower runs once per generation, ahead of every trace."""
     import random, shutil, types, PIL.Image, mlx_vlm.utils, mlx_vlm.models.qwen3_5 as qwen3_5
     from huggingface_hub import snapshot_download
     from unsloth_zoo.mlx import generate as generate_module, trainer as mlx_trainer
     if refused:
         monkeypatch.setattr("unsloth_zoo.mlx.grpo._PREFIX_VLM_MODEL_TYPES", ())
-    try:  # a tiny random Qwen3.5 from the real config and processor; the weights are never fetched
+    try:  # Tiny random Qwen3.5 from the real config and processor; weights are never fetched.
         source = snapshot_download("mlx-community/Qwen3.5-0.8B-4bit", allow_patterns=["*.json", "*.jinja"], local_files_only=True)
     except Exception:
         pytest.skip("mlx-community/Qwen3.5-0.8B-4bit's processor files are not cached")
@@ -3388,8 +3365,9 @@ def test_compiled_vision_grpo_first_pass_ratio_is_one(tmp_path, monkeypatch, rec
     def train():
         model, processor = FastMLXModel.from_pretrained(str(checkpoint), load_in_4bit=False, max_seq_length=1024)
         if not trainers:  # the tower as loading leaves it
-            run_tower = type(model.vision_tower).__call__
-            monkeypatch.setattr(type(model.vision_tower), "__call__", lambda *args, **kw: calls.append(1) or run_tower(*args, **kw))
+            tower_class = _tower_class(model)
+            run_tower = tower_class.__call__
+            monkeypatch.setattr(tower_class, "__call__", lambda *args, **kw: calls.append(1) or run_tower(*args, **kw))
         trainers.append(mlx_trainer.MLXGRPOTrainer(FastMLXModel.get_peft_model(model, random_state=3407, r=8, lora_alpha=8, lora_dropout=0, max_seq_length=1024), processor, data, processor=processor, args=mlx_trainer.MLXGRPOConfig(  # noqa: E501
             output_dir=str(tmp_path / "out"), max_steps=2, per_device_train_batch_size=4, gradient_accumulation_steps=2, num_generations=4, num_iterations=2, max_completion_length=8, max_seq_length=1024, loss_type="dapo",  # noqa: E501
             beta=0.0, logging_steps=1, seed=3, compile=True, gradient_checkpointing=False, epsilon=1e-7, epsilon_high=1e-7, prefix_grouper=refused),  # noqa: E501
@@ -3398,17 +3376,14 @@ def test_compiled_vision_grpo_first_pass_ratio_is_one(tmp_path, monkeypatch, rec
         assert trainers[-1].train()["compile_scope"] == "full_step"
         assert len(calls) == 1, len(calls)
         return trainers[-1]
-    # Two runs scored alike already differ by ~1e-6 here, compiled.
+    # Compiled, two runs scored alike already differ by ~1e-6.
     assert _kept_old_logps_match_scored(monkeypatch, train, rtol=1e-4, atol=1e-6) == [True, True, False, False]
-    # A refused model keeps compiled vision steps under prefix_grouper.
     assert any("prefix_grouper is off, since model_type" in str(w.message) for w in recwarn) == refused
-    # Each run's first pass, whose old log-probs a compiled forward scored or the compiled step kept.
     assert [[entry["clip_ratio/region_mean"] for entry in trainer.state.log_history if "clip_ratio/region_mean" in entry][0] for trainer in trainers] == [0.0, 0.0]  # noqa: E501
 
 
 @metal_only
 def test_compiled_grpo_scorer_draws_fresh_noise_in_step_with_eager():
-    """Noise in a compiled old or reference forward, such as dropout, is drawn anew and advances the stream as eager."""
     from unsloth_zoo.mlx import grpo
     model, batch = nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.5)), mx.ones((2, 8))
     compiled, eager = (grpo._scored_as_step(lambda model, batch, *_: model(batch), lambda c=c: c) for c in (1, 0))
@@ -3425,7 +3400,6 @@ def test_compiled_grpo_scorer_draws_fresh_noise_in_step_with_eager():
 
 @metal_only
 def test_compiled_grpo_scorer_falls_back_to_eager_when_compile_fails(monkeypatch):
-    """A scoring trace that fails, inside a batch fetch, scores eagerly from the same random state instead of aborting."""
     from unsloth_zoo.mlx import grpo
     model, batch = nn.Sequential(nn.Linear(8, 8), nn.Dropout(0.5)), mx.ones((2, 8))
     eager = grpo._scored_as_step(lambda model, batch, *_: model(batch), lambda: False)
@@ -3452,7 +3426,7 @@ def test_compiled_vision_grpo_steps_match_eager(tmp_path, monkeypatch, beta, lor
     import shutil, types, numpy as np, PIL.Image, mlx_vlm.utils, mlx_vlm.models.qwen2_5_vl as qwen2_5_vl
     from huggingface_hub import snapshot_download
     from unsloth_zoo.mlx import generate as generate_module, grpo, trainer as mlx_trainer
-    try:  # a tiny random Qwen2.5-VL from the real config and processor; the weights are never fetched
+    try:  # Tiny random Qwen2.5-VL from the real config and processor; weights are never fetched.
         source = snapshot_download("Qwen/Qwen2.5-VL-3B-Instruct", allow_patterns=["*.json", "*.txt"], local_files_only=True)
     except Exception:
         pytest.skip("Qwen/Qwen2.5-VL-3B-Instruct's processor files are not cached")
@@ -3465,7 +3439,7 @@ def test_compiled_vision_grpo_steps_match_eager(tmp_path, monkeypatch, beta, lor
     monkeypatch.setattr(generate_module, "generate_batch", lambda model, processor, requests, defaults=None: [
         types.SimpleNamespace(token_ids=[100 + row % 7] * (2 + row % 5), finish_reason="stop") for row in range(len(requests))])
     data = [{"prompt": [{"role": "user", "content": f"Describe picture {i}."}], "image": PIL.Image.new("RGB", (56, 56 + 28 * (i % 2)), (40 * i, 90, 160))} for i in range(4)]  # noqa: E501
-    gaps, scored_as_step = [], grpo._scored_as_step  # each compiled old or reference forward against the eager one
+    gaps, scored_as_step = [], grpo._scored_as_step
     def checked(logps, step_compiled):
         traced, eager = scored_as_step(logps, step_compiled), scored_as_step(logps, lambda: False)
         def score(model, *args):
@@ -3485,11 +3459,11 @@ def test_compiled_vision_grpo_steps_match_eager(tmp_path, monkeypatch, beta, lor
         return trainer, trainer.train()
     monkeypatch.setenv("UNSLOTH_GRPO_SCORE_OLD_LOGPS", str(int(score_old)))
     (eager, _), (compiled, result) = train(False), train(True)
-    # With a KL term, step 3 scores generation 2's reference two updates on; old log-probs are scored only when asked.
+    # With a KL term, step 3 scores generation 2's reference two updates on.
     assert len(gaps) == ((8 if score_old else 4) if beta else 0) and max(gaps, default=0) <= 1e-5
     assert result["compile_enabled"] and result["compile_scope"] == "full_step" and compiled._compile_shape_guard_report.action in ("exact", "bucket")  # noqa: E501
     eager_generations = [entry["frac_generations_eager"] for entry in compiled.state.log_history if "frac_generations_eager" in entry]  # noqa: E501
-    # One generation trains eagerly and one compiled; a KL term keeps zero-advantage rows, so every generation compiles.
+    # A KL term keeps zero-advantage rows, so every generation compiles.
     assert {0.0, 1.0} <= set(eager_generations) if not beta else set(eager_generations) == {0.0}
     assert eager._compile_shape_guard_report.reason == "grpo_vision_eager" and min(eager._grad_norm_history) > 0
     assert np.allclose(eager._train_loss_history, compiled._train_loss_history, atol=1e-5) and np.allclose(eager._grad_norm_history, compiled._grad_norm_history, rtol=1e-3)  # noqa: E501
@@ -3498,7 +3472,6 @@ def test_compiled_vision_grpo_steps_match_eager(tmp_path, monkeypatch, beta, lor
 @metal_only
 @pytest.mark.parametrize("family,checkpointed,compiled", [("llama", False, True), ("llama", True, False), ("qwen2", True, True), ("qwen3", False, False)])  # noqa: E501
 def test_grpo_shared_prefix_matches_each_row_alone(monkeypatch, family, checkpointed, compiled):
-    # Catches missing or shifted prompt K/V, a prefix past the last prompt token, lost prompt or checkpoint gradients.
     import importlib
     from types import SimpleNamespace
     import numpy as np
@@ -3555,7 +3528,6 @@ def test_grpo_shared_prefix_matches_each_row_alone(monkeypatch, family, checkpoi
 
 
 def _undo_gated_delta_patches_after(monkeypatch):
-    """Restore the attributes the trainer's gated-delta patches rebind on every loaded mlx-lm / mlx-vlm model module."""
     import importlib, sys
     importlib.import_module("mlx_lm.models.gated_delta")
     for key, module in list(sys.modules.items()):
@@ -3577,8 +3549,6 @@ _SHRUNK_VLM_STACKS = {
 @metal_only
 @pytest.mark.parametrize("repo,image,checkpointed", [("mlx-community/Qwen3.5-0.8B-4bit", False, True), ("mlx-community/Qwen3.5-0.8B-4bit", True, False), ("mlx-community/gemma-4-e2b-it-4bit", False, False), ("mlx-community/gemma-4-e2b-it-4bit", True, True)])  # noqa: E501
 def test_vision_grpo_shared_prefix_matches_each_row_alone(monkeypatch, tmp_path, repo, image, checkpointed):
-    # Catches rows missing their prompt's conv window or recurrent state, MRoPE read off the cache, windows or shared
-    # K/V misread across the prompt boundary, and image or prompt gradients that never reach the adapters.
     import importlib, shutil, numpy as np, PIL.Image, mlx_vlm.utils
     from types import SimpleNamespace
     from huggingface_hub import snapshot_download
@@ -3654,7 +3624,7 @@ def test_vision_grpo_shared_prefix_matches_each_row_alone(monkeypatch, tmp_path,
     assert abs(total.item() - alone[0][0].item()) < 1e-4
     for index, value in enumerate(alone[0][1]):
         assert mx.allclose(values[index, :value.shape[0]], value, atol=1e-5).item() and not values[index, value.shape[0]:].any().item()  # noqa: E501
-    # Relative to the largest entry (fp32 noise); worst seen 1.0e-4, and 3.2e-4 from the gated-delta kernel vs ops VJPs.
+    # Bound is relative to the largest entry (fp32 noise); gated-delta kernel vs ops VJPs differ more.
     moved, bound = {}, 5e-4 if model_has_gated_delta_layers(model) else 3e-4
     for (name, want), (_, got) in zip(tree_flatten(alone[1]), tree_flatten(grads)):
         assert mx.abs(got - want).max().item() <= bound * mx.abs(want).max().item() + 1e-5, name
@@ -3782,7 +3752,7 @@ def test_preference_eval_compacts_unequal_batches(monkeypatch, quantized, refere
     candidate = p.make_preference_eval_fn(objective, reference_policy=policy, model=model)
     assert not baseline._unsloth_cce_compaction and candidate._unsloth_cce_compaction
     if dtype == "bfloat16":
-        # bfloat16 logits lose the logit sums to rounding, so there the uncompacted kernel is the reference.
+        # bfloat16 loses the logit sums to rounding, so the uncompacted kernel is the reference.
         baseline = p.make_preference_eval_fn(objective, reference_policy=policy, model=model)
         baseline._unsloth_cce_compaction = False
     calls = []
@@ -3836,7 +3806,6 @@ def test_vlm_cce_compaction_preserves_aligned_rows(monkeypatch, quantized):
     assert actual[0][0].item() == pytest.approx(expected[0][0].item(), abs=2e-5)
     for (_, want), (_, got) in zip(tree_flatten(expected[1]), tree_flatten(actual[1])):
         assert mx.allclose(want, got, atol=2e-5, rtol=2e-4).item()
-    # dft reduction on the runtime vision CCE path.
     hidden, target, n = forward(model, batch)
     token = nn.losses.cross_entropy(model.lm_head(hidden).astype(mx.float32), mx.maximum(target, 0), reduction="none") * (target != -100)
     dft = mlx_utils.make_vlm_cce_loss_fn(model, loss_type="dft")(model, batch)[0]
@@ -3882,9 +3851,7 @@ def test_vlm_evaluation_compacts_sparse_batches(monkeypatch, quantized):
     from unsloth_zoo.mlx.trainer import MLXTrainer
     from unsloth_zoo.mlx.cce import runtime_cce
 
-    # The 256-row capacity is admitted only when it shares vocab chunks with the half capacity; the limit derives from
-    # _get_memory_budget() (0.1% of the recommended working set); pin _CHUNK_BUDGET so runner memory cannot change the
-    # result.
+    # Pin _CHUNK_BUDGET: 256-row admission depends on _get_memory_budget(), which varies by runner.
     monkeypatch.setattr(runtime_cce, "_CHUNK_BUDGET", 128 * 1024 * 1024)
 
     mx.random.seed(412)
@@ -3937,7 +3904,7 @@ def test_vlm_evaluation_compacts_sparse_batches(monkeypatch, quantized):
 
     expected, dense_rows = totals(dense_fn)
     actual, compact_rows = totals(loss_fn)
-    # The plan admits half the tokens, or 256 once a quantized head raises the small-capacity limit; either way evaluation must not project all of them.
+    # A quantized head raises the small-capacity limit, so the plan admits 256 rows.
     assert dense_rows == [2048] * 2
     assert compact_rows == [256 if quantized else 1024] * 2
     assert len(steps) == 4 and actual[1].item() == expected[1].item()
@@ -3947,9 +3914,6 @@ def test_vlm_evaluation_compacts_sparse_batches(monkeypatch, quantized):
 @metal_only
 @pytest.mark.parametrize("max_steps,grad_accum,max_grad_norm", [(4, 1, 0.0), (2, 2, 1.0)])
 def test_vlm_planned_vs_unplanned_training_parity(monkeypatch, tmp_path, max_steps, grad_accum, max_grad_norm):
-    """Real-runtime contract for planned VLM training: with a qualified compile decision it installs a width plan and
-    runs only planned widths, with losses and token counts matching the unplanned eager run exactly (padded tails are
-    inert); every compiled width is an admitted endpoint. Global-norm clipping with accumulation compiles too."""
     import os as _os
     import sys as _sys
     import types
@@ -3963,7 +3927,7 @@ def test_vlm_planned_vs_unplanned_training_parity(monkeypatch, tmp_path, max_ste
     from test_mlx_batching_and_decay import _WidthOnlyProcessor as _Proc
 
     class TinyVLM(nn.Module):
-        # Keep the genuine train()/state members: the compiled step threads model.state, so overriding it would leak traced parameters out.
+        # Keep real train()/state: the compiled step threads model.state, else traced parameters leak.
         def __init__(self):
             super().__init__()
             self.embed = nn.Embedding(260, 8)
@@ -4106,8 +4070,7 @@ def test_vlm_planned_vs_unplanned_training_parity(monkeypatch, tmp_path, max_ste
 
 @metal_only
 def test_preference_generate_during_eval_samples_through_the_real_engine(tmp_path):
-    """A referenced DPO run samples held-out prompts and keeps training; only a real model reaches the backend
-    capability probe and streaming detokenizer, so the wiring runs unmocked."""
+    """Only a real model reaches the backend capability probe and streaming detokenizer, so nothing is mocked."""
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
     from unsloth_zoo.mlx.utils import iter_mlx_lora_modules
 
@@ -4162,8 +4125,7 @@ def test_preference_generate_during_eval_samples_through_the_real_engine(tmp_pat
 
 @metal_only
 def test_neftune_noise_is_gated_out_of_the_preference_eval_forward(tmp_path):
-    """Evaluation must score the model, not a noised copy of it: the gate is the embedding's training flag, which only a
-    real mlx.nn.Module tree propagates, so a broken gate moves eval silently."""
+    """The NEFTune gate is the embedding's training flag, which only a real mlx.nn.Module tree propagates."""
     import mlx.core as mx
     from unsloth_zoo.mlx.trainer import MLXORPOConfig, MLXORPOTrainer
 
@@ -4194,7 +4156,7 @@ def test_neftune_noise_is_gated_out_of_the_preference_eval_forward(tmp_path):
         embed = trainer._neftune_emb
         assert embed is not None, "NEFTune never attached to the embedding"
         noisy, base = type(embed), trainer._neftune_base_cls
-        # Probe eagerly, before any transform traces the forward; without it the run cannot tell a working gate from an embedding that never noises.
+        # Probe eagerly before any trace; else a working gate looks like an embedding that never noises.
         probe, was_training = mx.array([[1, 2, 3]]), embed.training
         embed.train(True)
         noised.append(
@@ -4233,8 +4195,7 @@ def test_neftune_noise_is_gated_out_of_the_preference_eval_forward(tmp_path):
 
 @metal_only
 def test_every_text_loss_accepts_a_wrapped_model_output():
-    """Text-only VLM loads take the text losses, but mlx-vlm wraps outputs in LanguageModelOutput where mlx_lm returns
-    the array; every loss feeding cross-entropy must accept both."""
+    """mlx-vlm wraps outputs in LanguageModelOutput where mlx_lm returns the array; losses must accept both."""
     import mlx.core as mx
 
     from unsloth_zoo.mlx.preference import (
@@ -4261,7 +4222,7 @@ def test_every_text_loss_accepts_a_wrapped_model_output():
     orpo = make_orpo_loss_fn(resolve_preference_objective("orpo", beta=0.1))
     dpo = make_dpo_loss_fn(resolve_preference_objective(
         "dpo", beta=0.1, reference_free=True))
-    # Chosen and rejected rows differ, so an unwrap that reordered the batch axis would reverse the preference signal instead of comparing equal.
+    # Rows differ so an unwrap that reorders the batch axis reverses the preference signal.
     rejected_ids = mx.array([[1, 5, 6, 7]], dtype=mx.int32)
     pair = mx.concatenate([ids, rejected_ids], axis=0)
     pair_lengths = mx.concatenate([lengths, lengths], axis=0)
@@ -4285,7 +4246,6 @@ def test_every_text_loss_accepts_a_wrapped_model_output():
         from_wrapped = call(models[1])[0]
         assert mx.allclose(from_bare, from_wrapped), name
 
-    # The comparisons above only pin the two forms to each other; this pins the supervised one to a value computed outside the loss.
     expected = nn.losses.cross_entropy(logits, ids[:, 1:]).mean()
     assert mx.allclose(baseline(wrapped, ids, lengths)[0], expected)
 
@@ -4316,8 +4276,7 @@ def test_cce_loss_precomputes_the_hidden_gradient_only_in_training(monkeypatch):
 @metal_only
 @pytest.mark.parametrize("softcap", (0.0, 20.0), ids=("no-softcap", "softcap"))
 def test_post_head_multiplier_reaches_the_fused_cce_loss(softcap):
-    """A post-head logit scale must be reproduced by fused CCE, which rebuilds logits itself; without it CCE softcaps
-    oversized logits, so the loss looks plausible but gradients saturate tanh; the softcap case is tested too."""
+    """Fused CCE rebuilds logits itself, so it must reproduce the post-head logit scale."""
     from unsloth_zoo.mlx.utils import _get_text_model, make_cce_loss_fn
 
     model, tokenizer = FastMLXModel.from_pretrained(MODEL, max_seq_length=256)
@@ -4356,7 +4315,6 @@ def test_post_head_multiplier_reaches_the_fused_cce_loss(softcap):
 @metal_only
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"], ids=["bf16", "fp16"])
 def test_the_logit_sum_holds_the_widest_vocabulary_in_float16(dtype):
-    """float16 stops at 65504, far below the 1e9 a wide row of logits sums to."""
     from unsloth_zoo.mlx.preference import _row_logit_sum
 
     wide = mx.full((1, 2, 262144), 4000.0, dtype=getattr(mx, dtype))
@@ -4435,17 +4393,13 @@ print(json.dumps({"unshared": peak(unshared), "shared": peak(shared)}))
 
 @metal_only
 def test_checkpointed_kv_shared_layers_hold_what_unshared_layers_hold():
-    """Borrowed K/V cotangents are consumed by the source layer's backward; left to that consumer, each borrower keeps T
-    x T attention cotangents alive; peaks use a fresh interpreter as Metal's peak-minus-active reads low after other
-    tests, so each side takes the max of repeats."""
+    """Peaks use fresh interpreters: Metal's peak-minus-active reads low after other tests."""
     import subprocess
     import sys
     from mlx_vlm.models.gemma4.config import TextConfig
     from mlx_vlm.models.gemma4.language import DecoderLayer, Gemma4TextModel
 
-    # Always four interpreters: readings only err low and low stretches do not cross processes, so the max over more
-    # sits nearer exact; two were not enough (about 18% under exact); a fixed count, not repeat-until-bound, avoids
-    # giving an under-read peak chances to hide a real regression.
+    # Fixed four interpreters, max taken: readings only err low; repeat-until-bound could hide a regression.
     readings = {"shared": [], "unshared": []}
     per_run = []
     for _ in range(4):
@@ -4465,12 +4419,11 @@ def test_checkpointed_kv_shared_layers_hold_what_unshared_layers_hold():
         return max(kept)
 
     shared_peak, unshared_peak = ceiling("shared"), ceiling("unshared")
-    # mlx 0.32.5 cuts the unshared peak more than the shared: tied reads 1.20-1.28 by chip; untied read 1.68 on 0.32.4.
+    # mlx 0.32.5 cuts the unshared peak more than the shared, hence the loose 1.3 bound.
     assert shared_peak < 1.3 * unshared_peak, (
         f"shared {shared_peak} >= 1.3 x unshared {unshared_peak}; per interpreter: {json.dumps(per_run)}"
     )
 
-    # Checkpointing must not change what the shared model computes.
     seq_len = 512
     ids = mx.random.randint(0, 64, (1, seq_len))
     mx.random.seed(0)
@@ -4515,7 +4468,7 @@ def test_checkpointing_keeps_cacheless_kv_shared_gradients():
 
     original_call = Gemma3Model.__call__
     _fix_gemma4_kv_sharing(SimpleNamespace(language_model=SimpleNamespace(model=backbone)))
-    # Seven early returns in the shim leave the class unpatched, taking the plain checkpoint branch; without this assert the test would pass vacuously.
+    # The shim has early returns that leave the class unpatched, making this test pass vacuously.
     assert "_kv_sharing_patched" in Gemma3Model.__dict__, "the shim did not install"
     try:
         reference = loss_and_grad(backbone)[1]
@@ -4526,9 +4479,7 @@ def test_checkpointing_keeps_cacheless_kv_shared_gradients():
             mlx_utils._unpatch_layer_class_gc(Gemma3nDecoderLayer)
     finally:
         Gemma3Model.__call__ = original_call
-        # Delete only a flag this test set: del on an absent attribute raises AttributeError from the finally and buries
-        # the real failure; hasattr would consume a flag inherited from an earlier patch, disarming the idempotence
-        # guard for later runs.
+        # Delete only a flag this test set: an inherited one guards idempotence, and absent ones raise.
         if "_kv_sharing_patched" in Gemma3Model.__dict__:
             del Gemma3Model._kv_sharing_patched
     for (name, got), (_, want) in zip(tree_flatten(grads), tree_flatten(reference)):
@@ -4677,8 +4628,7 @@ def test_encoder_decoder_cce_matches_full_forward_and_gradients(conditioning, re
 @pytest.mark.parametrize("B", [32, 1])
 @pytest.mark.parametrize("site", ["vlm_baseline", "preference", "grpo"])
 def test_sliced_vlm_logits_differentiate_like_contiguous_ones(site, B, head, monkeypatch):
-    """mlx before 0.32.5 raced in the fused cross-entropy VJP on non-row-contiguous logits (ml-explore/mlx#4686):
-    looped to catch it. A vocabulary-sliced head (Inkling's unpadded_vocab_size) is strided even at one row."""
+    """mlx < 0.32.5 raced in the CCE VJP on non-row-contiguous logits (ml-explore/mlx#4686), so loop."""
     from unsloth_zoo.mlx import grpo, preference
     L, V = 129 if B > 1 else 4097, 8192  # as many rows at B=1 as at B=32: a short VJP finishes before the race window
     W = V - 64 if head == "vocab_sliced" else V
@@ -4928,7 +4878,6 @@ def test_xing4_0_checkpointed_layers_compile(monkeypatch, request):
         assert mx.allclose(a, b, atol=1e-5, rtol=1e-3).item(), name
 
 
-# Padding-free SFT matches padded logits, losses and gradients (fp32, tiny text and vision models) and keeps rows apart.
 _PF_COMMON = dict(  # from_dict keeps each family's own fields
     hidden_size=64, num_hidden_layers=2, intermediate_size=96, num_attention_heads=4, num_key_value_heads=2,
     head_dim=16, rms_norm_eps=1e-5, vocab_size=97, tie_word_embeddings=False, rope_theta=1e4,
@@ -5012,7 +4961,7 @@ def test_cce_compaction_indexes_the_flat_stream():
     model = _pf_model("llama")
     padded, flat = _pf_batches([159, 90, 80, 70, 60, 50, 40, 30], labeled=True)
     loss_fn = mlx_utils.make_cce_loss_fn(model)
-    assert len(flat) == 5 and loss_fn._unsloth_cce_backend == "runtime-cce"  # flat CCE indices present
+    assert len(flat) == 5 and loss_fn._unsloth_cce_backend == "runtime-cce"
     with _pf_training(model):
         (ref_loss, ref_n), (loss, n) = (loss_fn(model, *padded),
                                         mlx_utils.make_padding_free_loss_fn(loss_fn)(model, *flat))
@@ -5040,7 +4989,7 @@ def _pf_text_plan(lengths, schedule=None):
 
 
 def _pf_configure(trainer, model, batches, enabled, loss, teacher=None, world_size=1, vlm=False, main=True, neftune=0.0):
-    # The stub trainer's rank state, as _ensure_distributed caches it, so a rank check in the code under test sees it.
+    # Stub rank state as _ensure_distributed caches it, so rank checks see it.
     trainer._distributed_initialized, trainer._distributed_world = True, None
     trainer._distributed_rank, trainer._distributed_world_size = (0 if main else 1), world_size
     trainer._distributed_is_main_process = main
@@ -5138,7 +5087,6 @@ def test_padding_free_messages_do_not_hide_each_other(capsys):
     with warnings.catch_warnings(record=True) as caught:
         warnings.resetwarnings()
         first, second = object.__new__(MLXTrainer), object.__new__(MLXTrainer)
-        # note then refusal on one trainer, refusal then note on another
         _pf_configure(first, model, plan, True, loss)
         _pf_configure(first, model, plan, True, loss, teacher="t")
         _pf_configure(second, model, plan, True, loss, teacher="t")
@@ -5151,7 +5099,7 @@ def test_padding_free_messages_do_not_hide_each_other(capsys):
 def test_padding_free_refusal_raises_on_every_run_and_rank_under_the_error_filter():
     trainer, model, loss = object.__new__(MLXTrainer), _pf_model("phi3"), lambda *args: args
     with warnings.catch_warnings():
-        # Only UserWarning is errored; a SWIG DeprecationWarning in a lazy import crashes at exit.
+        # Error only UserWarning; a SWIG DeprecationWarning in a lazy import crashes at exit.
         warnings.simplefilter("error", UserWarning)
         for _ in range(2):  # a refusal raised as an error was not delivered, so the next run raises again
             with pytest.raises(UserWarning, match="has no effect"):
@@ -5169,7 +5117,7 @@ def test_padding_free_hint_reads_a_bounded_sample(monkeypatch):
     assert importlib.import_module("unsloth_zoo.mlx.trainer")._padding_free_sample_packs(plan) and 1 < len(seen) <= 64
 
 
-# Built from main's _vision_decoder and _TEXT/_VISION test helpers: editing those changes this test's coverage.
+# Uses _vision_decoder and _TEXT/_VISION from other tests: editing them changes this coverage.
 def _pf_vlm(family, bidirectional=None):
     if family == "qwen3_5":
         from test_mlx_decision_metal import _vision_decoder
@@ -5189,7 +5137,7 @@ def _pf_vlm(family, bidirectional=None):
 
 
 def _pf_vlm_batch(family, case):
-    # Rows 0 and 2 hold a 4-token image; "compact" needs a 512-token flat stream, "wide" fewer tokens than its width.
+    # "compact" needs a 512-token flat stream; "wide" has fewer tokens than its width.
     rng, qwen = np.random.default_rng(0), family == "qwen3_5"
     tails, width, capacity, start = {"compact": ((290, 200, 140), 320, 704, 140), "base": ((10, 7, 8), 24, 64, 6),
                                      "wide": ((10, 7, 8), 96, mlx_utils._padding_free_capacity(41, 3, 96), 6)}[case]
@@ -5243,7 +5191,7 @@ def test_muse_glimmer_compile_patches_merge_images_and_pooled_videos_as_mlx_vlm_
     model = glimmer.Model(config)
     patch_dim = 3 * config.vision_config.patch_temporal * 2 * 2
     image, video = mx.random.normal((16, patch_dim)), mx.random.normal((128, patch_dim))
-    # A 4x4 image grid merges 2x2 into 4 tokens; each of two 8x8 video groups pools 2x2, then merges, into 4.
+    # 4x4 image grid merges 2x2 into 4 tokens; each 8x8 video group pools then merges into 4.
     ids = mx.array([[1, 5, 5, 5, 5, 2] + [6] * 8 + [3]])
     kwargs = dict(pixel_values_videos=video, image_grid_thw=mx.array([[1, 4, 4]]), video_grid_thw=mx.array([[2, 8, 8]]))
     stock = model.get_input_embeddings(ids, image, **kwargs).inputs_embeds
@@ -5260,14 +5208,13 @@ def test_muse_glimmer_compile_patches_merge_images_and_pooled_videos_as_mlx_vlm_
         ).inputs_embeds)(ids, image, video)
 
     assert mx.allclose(traced(), stock, atol=1e-5).item()
-    # Two 64-patch groups past the cap encode one at a time, eagerly and under a trace.
     monkeypatch.setattr(mc, "_MUSE_GLIMMER_VISION_MAX_PATCHES", 64)
     encoded, encode = [], vision.VisionModel._encode
     monkeypatch.setattr(vision.VisionModel, "_encode", lambda self, pixels, *a: encoded.append(pixels.shape[0]) or encode(self, pixels, *a))
     assert mx.allclose(model.get_input_embeddings(ids, image, **kwargs).inputs_embeds, stock, atol=1e-5).item()
     assert mx.allclose(traced(), stock, atol=1e-5).item()
     assert encoded == [16, 64, 64] * 2
-    # One medium alone; a lone video may arrive as pixel_values.
+    # A lone video may arrive as pixel_values.
     image_only = model.get_input_embeddings(ids[:, :6], image, image_grid_thw=kwargs["image_grid_thw"]).inputs_embeds
     video_only = model.get_input_embeddings(ids[:, 6:], video, video_grid_thw=kwargs["video_grid_thw"]).inputs_embeds
     assert mx.allclose(mx.concatenate([image_only, video_only], axis=1), stock, atol=1e-5).item()

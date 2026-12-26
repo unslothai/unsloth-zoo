@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The CPU chunked cross entropy stays traceable: masked-row skipping must not break torch.compile."""
 
 import pytest
 import torch
@@ -28,7 +13,7 @@ def _inputs(n, masked, seed = 0, batch = 2):
     weight = (torch.randn(13, 8) * 0.3).requires_grad_()
     labels = torch.randint(0, 13, (batch, n))
     if masked:
-        labels[:, : n // 2] = -100      # prompt tokens
+        labels[:, : n // 2] = -100
         labels[-1, -1] = -100
     return hidden, weight, labels
 
@@ -124,7 +109,7 @@ def test_ignored_fp16_row_cannot_overflow_compiled_loss(backend):
         reason = _cpu_compile_unavailable()
         if reason is not None:
             pytest.skip(f"Inductor cannot build CPU kernels here: {reason}")
-    # Row 0 is ignored but its fp16 logits (2.4e5) overflow: traced code keeps the row, so it must be zeroed first.
+    # Ignored row 0 overflows in fp16; traced code keeps that row, so it must be zeroed first.
     def run(fn):
         hidden = torch.tensor([[60000.0, 60000.0], [0.1, 0.2]], dtype = torch.float16, requires_grad = True)
         weight = torch.tensor([[2.0, 2.0], [1.0, 2.0], [2.0, 1.0]], dtype = torch.float16, requires_grad = True)
@@ -183,7 +168,7 @@ def test_chunked_ce_fullgraph_with_tensor_or_omitted_count(count):
 
 @pytest.mark.parametrize("compiled", [False, True])
 def test_fully_ignored_batch_edge_cases_with_tensor_divisors(compiled):
-    # Omitted count: NaN loss like mean CE, zero gradient. Zero tensor count: loss 0, zero gradient.
+    # Omitted count gives NaN loss like mean CE; a zero tensor count gives loss 0.
     wrap = (lambda f: torch.compile(f, fullgraph = True, backend = "aot_eager")) if compiled else (lambda f: f)
     torch._dynamo.reset()
     labels = torch.full((1, 5), -100)
@@ -201,7 +186,7 @@ def test_fully_ignored_batch_edge_cases_with_tensor_divisors(compiled):
 
 
 def test_fully_ignored_fp16_overflow_stays_finite_in_eager():
-    # Eager skips compaction when no label is valid (a masked accumulation micro-batch), so the chunk loop sees the row.
+    # Eager skips compaction when no label is valid, so the chunk loop sees the overflowing row.
     hidden = torch.tensor([[60000.0, 60000.0], [0.1, 0.2]], dtype = torch.float16, requires_grad = True)
     weight = torch.tensor([[2.0, 2.0], [1.0, 2.0], [2.0, 1.0]], dtype = torch.float16)
     labels = torch.tensor([-100, -100])
@@ -226,7 +211,6 @@ def test_compiled_ce_bounds_runtime_logits(monkeypatch, explicit_chunk):
 
     def compiler(gm, inputs):
         def execute(*args):
-            # Profile only the runtime callable, including opaque custom-op internals.
             with torch.profiler.profile(activities = [torch.profiler.ProfilerActivity.CPU],
                                         record_shapes = True) as prof:
                 result = gm(*args)
@@ -256,7 +240,7 @@ def test_compiled_ce_bounds_runtime_logits(monkeypatch, explicit_chunk):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("train_weight", [False, True])
 def test_compiled_ce_keeps_cpu_autocast(backend, dtype, train_weight):
-    # Without the caller's autocast restored, a 16-bit hidden state meets the fp32 head weight (dtype mismatch).
+    # Without the caller's autocast, a 16-bit hidden state mismatches the fp32 head weight.
     from unsloth_zoo.cpu.ops import chunked_linear_cross_entropy
     torch._dynamo.reset()
     torch.manual_seed(0)

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""CPU frozen bf16 storage on AVX2-only x86 without native bf16 (EPYC 7763): a train-mode generate (GRPO rollout) of
-at least 8 rows and 32 new tokens decodes through an fp32 copy of the frozen projections, then stores them in bf16
-again, bit for bit; narrower or shorter rollouts and every other x86 class keep decoding through the bf16 weights."""
 
 import platform
 
@@ -25,7 +9,6 @@ import torch
 
 @pytest.fixture
 def avx2_host(monkeypatch):
-    """Runs as on an AVX2-only x86 host without native bf16 (not Apple Silicon)."""
     from unsloth_zoo.cpu import loader, runtime
     monkeypatch.setenv("UNSLOTH_CPU_FP16_DECODE", "0")
     monkeypatch.setenv("UNSLOTH_CPU_ONEDNN_DECODE", "0")
@@ -46,7 +29,7 @@ def test_avx2_gate_by_rollout_shape(avx2_host, rows, new_tokens, expected):
 @pytest.mark.parametrize("machine, flags, bf16, expected", [
     ("x86_64", {"avx2"}, False, True),
     ("AMD64", {"avx2"}, False, True),
-    ("x86_64", {"avx2", "avx512f"}, False, False),  # AVX-512 Linux x86 already stores fp32 (fp32 decode was faster)
+    ("x86_64", {"avx2", "avx512f"}, False, False),  # AVX-512 Linux x86 already stores fp32
     ("x86_64", {"avx2"}, True, False),  # native bf16: no bf16-stored frozen weights by default
     ("x86_64", set(), False, False),  # unknown flags
     ("aarch64", {"avx2"}, False, False),
@@ -109,8 +92,8 @@ def test_wide_rollout_decodes_in_fp32_and_restores_bf16(avx2_host):
     seen, tokens, after = _decode_dtypes(model, ids, max_new_tokens = 32)
     assert seen == {torch.float32} and after == {torch.bfloat16}
     state = model.state_dict()
-    assert all(torch.equal(state[k], v) for k, v in original.items())  # lossless round trip
-    model._unsloth_cpu_frozen_bf16 = "forced"  # same rollout through the bf16-stored projections
+    assert all(torch.equal(state[k], v) for k, v in original.items())
+    model._unsloth_cpu_frozen_bf16 = "forced"
     seen_bf16, tokens_bf16, _ = _decode_dtypes(model, ids, max_new_tokens = 32)
     assert seen_bf16 == {torch.bfloat16} and torch.equal(tokens, tokens_bf16)
 
@@ -133,7 +116,6 @@ def test_wide_rollout_stays_bf16_on_avx512(avx2_host, monkeypatch):
 
 
 def test_wide_rollout_keeps_a_trainable_stored_projection_and_its_optimizer_state(avx2_host):
-    """modules_to_save / an unfrozen projection: its bf16 weight and AdamW state survive the fp32 rollout copy."""
     from unsloth_zoo.cpu.ops import Bf16StoredLinear
     model = _tiny_bf16_llama()
     trainable = model.model.layers[0].mlp.down_proj
@@ -147,7 +129,7 @@ def test_wide_rollout_keeps_a_trainable_stored_projection_and_its_optimizer_stat
         model(input_ids = ids, labels = ids).loss.backward()
         optimizer.step()
 
-    step()  # bf16 optimizer state exists before the first wide rollout
+    step()
     frozen = model.model.layers[1].mlp.down_proj
     seen = []
     handle = frozen.register_forward_pre_hook(lambda mod, args: seen.append(mod.weight.dtype))
@@ -155,18 +137,19 @@ def test_wide_rollout_keeps_a_trainable_stored_projection_and_its_optimizer_stat
         model.generate(input_ids = ids, do_sample = False, pad_token_id = 0, max_new_tokens = 32)
     finally:
         handle.remove()
-    assert torch.float32 in seen  # the frozen projections still decode through the fp32 copy
+    assert torch.float32 in seen
     assert frozen.weight.dtype == torch.bfloat16
     assert trainable.weight.dtype == torch.bfloat16
-    step()  # bf16 moments against a bf16 parameter and gradient
+    step()
     assert trainable.weight.dtype == torch.bfloat16
 
 
 def test_fp32_rollout_copy_counts_every_local_training_process(avx2_host, monkeypatch):
-    """Each rank on the host makes its own copy from the same free RAM."""
     from unsloth_zoo.cpu.ops import Bf16StoredLinear
     model = _tiny_bf16_llama()
     extra = 2 * sum(m.weight.numel() for m in model.modules() if isinstance(m, Bf16StoredLinear))
+    from unsloth_zoo.cpu import runtime
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     monkeypatch.setattr(avx2_host, "available_ram", lambda: int(extra / avx2_host._FP32_ROLLOUT_RAM_SHARE) * 2)
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     assert avx2_host._fp32_rollout_fits(model, 8, 64) is True

@@ -7521,6 +7521,15 @@ def _vlm_size_factor(processor):
     return None
 
 
+def _vlm_clip_frames(processor):
+    """Frames per clip the processor takes at inference (Gemma 4: 32); None reads clips at 2 frames per second."""
+    video_processor = getattr(processor, "video_processor", None)
+    if video_processor is None:
+        return None
+    from unsloth_zoo.vision_utils import _fixed_frame_count
+    return _fixed_frame_count(video_processor)
+
+
 def _extract_vlm_media(
     item,
     messages,
@@ -7528,9 +7537,12 @@ def _extract_vlm_media(
     *,
     suppress_process_errors=False,
     size_factor=None,
+    clip_frames=None,
 ):
     """Returns (images, videos, video_kwargs); videos are decoded frame arrays, never paths."""
     factor_kwargs = {} if size_factor is None else {"size_factor": size_factor}
+    if clip_frames:
+        factor_kwargs["clip_frames"] = clip_frames
     images = []
     videos = []
     video_kwargs = {}
@@ -7660,6 +7672,7 @@ def _extract_vlm_media(
                 frames, fps = fetch_video(
                     _video_element_dict(video), return_video_sample_fps=True,
                     **({"image_factor": size_factor} if size_factor is not None else {}),
+                    **({"clip_frames": clip_frames} if clip_frames else {}),
                 )
                 decoded.append(frames)
                 sampled_fps.append(fps)
@@ -7691,7 +7704,9 @@ def _extract_vlm_images(
     return images
 
 
-def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size, size_factor=None):
+def _extract_vlm_pc_media(
+    item, prompt_messages, completion_messages, image_size, size_factor=None, clip_frames=None,
+):
     """Extract VLM PC media with CUDA's embedded-then-top-level preference."""
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
@@ -7703,6 +7718,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
             }
         images, videos, video_kwargs = _extract_vlm_media(
             item, messages, image_size, suppress_process_errors=True, size_factor=size_factor,
+            clip_frames=clip_frames,
         )
         if images or videos:
             return images, videos, video_kwargs
@@ -7730,7 +7746,7 @@ def _extract_vlm_pc_media(item, prompt_messages, completion_messages, image_size
     clips = item.get("videos") if item.get("videos") is not None else item.get("video")
     if clips is not None:
         _, videos, video_kwargs = _extract_vlm_media(
-            {"videos": clips}, [], image_size, size_factor=size_factor,
+            {"videos": clips}, [], image_size, size_factor=size_factor, clip_frames=clip_frames,
         )
     return _resize_vlm_images(images, image_size), videos, video_kwargs
 
@@ -10030,7 +10046,7 @@ def _collate_vlm_prompt_completion_batch(
             prompt_completion_text = _render_vlm_messages(processor, combined)
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor),
+                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
             prompt_text = _common_text_prefix(
                 prompt_text, prompt_completion_text,
@@ -10039,7 +10055,7 @@ def _collate_vlm_prompt_completion_batch(
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor),
+                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
             completion_text = str(completion)
 
@@ -10296,6 +10312,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             )
         images, videos, video_kwargs = _extract_vlm_media(
             item, messages, image_size, size_factor=_vlm_size_factor(processor),
+            clip_frames=_vlm_clip_frames(processor),
         )
         audio = _extract_vlm_audio(item, messages, processor)
         if raw is not item or isinstance(item, list):
@@ -17049,6 +17066,13 @@ def _rewrite_mlx_vlm_tensor_for_gguf(name, tensor, sanitize_steps, norm_offset=1
     if not _has_vlm_gguf_rewrite_candidate(name, tensor):
         return name, tensor, False
 
+    if len(getattr(tensor, "shape", ())) == 2 and tensor.nbytes > _SAVED_AT_ONCE:
+        # Probe with a few rows: a whole table can exceed Metal's largest buffer.
+        rows = mx.random.normal((8, tensor.shape[1]), key=mx.random.key(0)).astype(tensor.dtype)
+        new_name, _, changed = _rewrite_mlx_vlm_tensor_for_gguf(name, rows, sanitize_steps, norm_offset)
+        if changed:
+            return new_name, tensor, True
+
     for candidate_name in _vlm_gguf_name_candidates(name):
         for candidate_tensor in _vlm_gguf_tensor_candidates(
             name, tensor, norm_offset
@@ -17390,11 +17414,18 @@ def _prepare_mlx_gguf_export_directory(
 
     rewritten = 0
     name_map = {}
-    for file in sorted(path.glob("*.safetensors")):
-        tensors = mx.load(str(file))
-        updated = {}
+    files = sorted(path.glob("*.safetensors"))
+    # Left for the MoE pass, which finds them by the model's own names.
+    held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
+    for file in files:
+        tensors, unread = mx.load(str(file)), mx.load(str(file))
+        updated, copied = {}, []
         file_rewritten = 0
-        for name, tensor in tensors.items():
+        for name in list(tensors):
+            tensor = tensors.pop(name)
+            if name in held or _NGRAM_PARTS in name:
+                updated[name] = tensor
+                continue
             original_tensor = tensor
             # An empty measurement is ambiguous: an already-converted MLX source shifts nothing at load yet still holds shifted norms.
             offset = 1.0 if not norm_offsets else norm_offsets.get(name, 0.0)
@@ -17421,14 +17452,17 @@ def _prepare_mlx_gguf_export_directory(
                 for candidate in _vlm_gguf_layout_candidates(name, original_tensor)
             ):
                 relaid_out.add(new_name)
+            if tensor is original_tensor:
+                tensor = unread[name]  # the comparisons above read the other one
+                copied.append(name)
             updated[new_name] = tensor
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
-            # mx.load() arrays may be file-backed; saving over the source can truncate them before they materialize, so write beside and replace.
-            mx.eval(*updated.values())
             tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-            mx.save_safetensors(str(tmp_file), updated, metadata={"format": "mlx"})
+            unread.clear()
+            copies = _copied_tensors(file, copied)
+            _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
             os.replace(tmp_file, file)
             rewritten += file_rewritten
 
@@ -17497,13 +17531,21 @@ def _mlx_stacked_expert_tensor_names(model, tensor_names):
 
 @contextlib.contextmanager
 def _mlx_module_state_restored(modules):
-    """Restores each mlx module's dict entries (parameters and children) and plain attributes on exit; state inside
-    plain objects it merely references is not reached."""
+    """Restores each mlx module's dict entries (also inside plain lists and dicts) and plain attributes on exit; state
+    inside plain objects it merely references is not reached."""
     state = [(module, dict(module) if isinstance(module, dict) else None,
               dict(vars(module))) for module in modules]
+    pending, held = [value for _, items, _ in state for value in (items or {}).values()], []
+    while pending:
+        if isinstance(value := pending.pop(), list) or type(value) is dict:  # a Module is a dict too
+            held.append((value, value.copy()))
+            pending += value.values() if type(value) is dict else value
     try:
         yield
     finally:
+        for value, items in held:
+            value.clear()
+            (value.update if type(value) is dict else value.extend)(items)
         for module, items, attributes in state:
             if items is not None:
                 # Through `dict`: `Module.update` reads a nested parameter tree.
@@ -17590,6 +17632,8 @@ def _mlx_moe_expert_names(name, num_experts, group, leaf_alias, parent=("", ""))
 
 
 _GGUF_TEXT_TOWER_NAMESPACE = "language_model.model"
+_GGUF_TEXT_TOWER_ON_THE_HUB = (f"{_GGUF_TEXT_TOWER_NAMESPACE}.", "model.language_model.")
+_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB = ".ngram_embedding.shards.", ".ngram_embedding.shard_"
 
 
 def _mlx_moe_dropped_the_gguf_namespace_in_the_tower(name, renamed):
@@ -18783,6 +18827,13 @@ def _mlx_staged_tensor_stubs(files):
     return staged
 
 
+def _mlx_experts_to_split(model, files):
+    staged = _mlx_staged_tensor_stubs(files)
+    stacked = _mlx_stacked_expert_tensor_names(model, staged)
+    return _build_mlx_moe_expert_unstack_plan(
+        model, stacked, staged, [_GGUF_TEXT_TOWER_ON_THE_HUB]) if stacked else None
+
+
 def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
                                source_layouts=()):
     staged = _mlx_staged_tensor_stubs(files)
@@ -18791,6 +18842,8 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     parents = _mlx_moe_parent_substitutions(
         _build_mlx_moe_rename_plan(model, staged, None, exclude=stacked)[0]
     )
+    # The pass before named everything else the Hub's way, so no rename marks where experts go.
+    parents = [*parents, *({_GGUF_TEXT_TOWER_ON_THE_HUB} - set(parents))]
     # Architectures llama.cpp already maps stacked (Llama 4) have no names to recover.
     split = (
         _build_mlx_moe_expert_unstack_plan(model, stacked, staged, parents)
@@ -18804,6 +18857,10 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     renames, offsets, layouts = _build_mlx_moe_rename_plan(
         model, staged, split, exclude=consumed
     )
+    for name in staged:
+        if _NGRAM_PARTS in name:
+            renames[name] = renames.get(name, name).replace(_NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB).replace(
+                *_GGUF_TEXT_TOWER_ON_THE_HUB)
     # Splitting plus relocating needs the relocation proved first.
     late = _build_mlx_moe_renamed_merge_plan(model, staged, renames)
     # A part enters its merge as the checkpoint holds it, so drop its own rename.
@@ -18906,12 +18963,13 @@ def _prepare_moe_gguf_export_directory(
                 for expert, expert_name in enumerate(expert_names):
                     updated[expert_name] = tensor[expert]
             name_map[name] = expert_names
-        # mx.load() arrays may be file-backed: write beside the source and replace.
-        mx.eval(*updated.values())
         tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-        mx.save_safetensors(str(tmp_file), updated, metadata={"format": "mlx"})
+        held = {id(value): name for name, value in tensors.items()}
+        kept = {name: held[id(value)] for name, value in updated.items() if id(value) in held}
+        copies = _copied_tensors(file, kept.values())
+        tensors.clear()
+        _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
         os.replace(tmp_file, file)
-        del updated, tensors
 
     index_path = path / "model.safetensors.index.json"
     if name_map and index_path.exists():
@@ -18924,6 +18982,17 @@ def _prepare_moe_gguf_export_directory(
         index_data["weight_map"] = dict(sorted(weight_map.items()))
         with open(index_path, "w") as f:
             json.dump(index_data, f, indent=4)
+
+    # Some repos hold fewer parts per table than their config says, and the converter counts them.
+    parts = len({name.partition(_NGRAM_PARTS_ON_THE_HUB)[2] for names in name_map.values() for name in names
+                 if _NGRAM_PARTS_ON_THE_HUB in name})
+    config_path = path / "config.json"
+    if parts and config_path.exists():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        text = config.get("text_config") or config
+        if text.get("split_ngram_parts") not in (None, parts):
+            text["split_ngram_parts"] = parts
+            config_path.write_text(json.dumps(config, indent=4), encoding="utf-8")
 
     return len(name_map)
 
@@ -19444,29 +19513,13 @@ def _quantize_merged_model_for_save(model):
 _ABSENT = object()
 
 
-def _snapshot_mlx_model_state(model):
-    """Hold references to the live model's modules, parameters and config for undoing a save-time cast and quantize;
-    holding them keeps originals alive beside the copies, raising peak save memory."""
-    return (model.leaf_modules(), model.parameters(),
-            getattr(model, "_config", _ABSENT))
-
-
-def _restore_mlx_model_state(model, snapshot):
-    """Undo the save-time cast and quantize, else a merged_4bit save leaves a 4-bit model for later merged_16bit exports
-    and training; the deliberate LoRA fuse stays."""
-    leaf_modules, parameters, config = snapshot
-    model.update_modules(leaf_modules)
-    model.update(parameters)
-    if config is _ABSENT:
-        # Quantizing sets `_config` unconditionally, so a model that had none must lose it again or saves write 4-bit
-        # metadata over full-precision weights; use delattr since mlx Modules subclass dict.
-        try:
-            delattr(model, "_config")
-        except AttributeError:
-            pass
-    else:
-        model._config = config
-    mx.clear_cache()
+def live_state(model):
+    """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
+    in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    if not unread or any(isinstance(value, mx.array) for value in model.values()):
+        return model.state
+    return {name: child for name, child in model.state.items() if name not in unread}
 
 
 def refuse_released_vision(model, action, *, whole_model=True) -> None:
@@ -19477,25 +19530,135 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
             f"Unsloth: this model's {what} were released for text-only use; "
             f"{action} needs the model loaded without drop_vision_weights."
         )
+    if whole_model and getattr(model, "_unsloth_batch_rows", None) is not None:
+        model._unsloth_batch_rows.put_back()
+    if whole_model and (getattr(model, "_unsloth_unread_modules", ()) or getattr(model, "_unsloth_unread_tables", ())):
+        from .loader import read_unread_weights
+        tables = getattr(model, "_unsloth_unread_tables", ())
+        read_unread_weights(model)
+        if tables:
+            model._unsloth_tables_read_to_save = tables
+
+
+_SAVED_AT_ONCE = 128 << 20  # bytes
+
+
+def _write_safetensors(path, tensors, blocks=None):
+    """Empties `tensors`, evaluating a few at a time. `blocks`: name to a function that yields its rows or bytes in pieces."""
+    names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
+             mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64", mx.complex64: "C64"}
+    header, end, batch, blocks = {"__metadata__": {"format": "mlx"}}, 0, [], blocks or {}
+    for name, value in tensors.items():
+        header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
+    text = json.dumps(header).encode()
+    text += b" " * (-len(text) % 8)
+
+    def write(value):
+        if value.size:
+            # Not flat: a dimension is an int32, and one tensor can be over 2 GB.
+            stream.write(np.asarray(mx.contiguous(value if value.ndim else value.reshape(1)).view(mx.uint8)))
+
+    def flush():
+        mx.eval(batch)
+        for value in batch:
+            write(value)
+        batch.clear()
+
+    with open(path, "wb") as stream:
+        stream.write(len(text).to_bytes(8, "little") + text)
+        for name in list(tensors):
+            value = tensors.pop(name)
+            if name in blocks:
+                flush()
+                del value
+                for part in blocks[name]():
+                    stream.write(part) if isinstance(part, (bytes, bytearray, memoryview)) else write(part)
+                continue
+            batch.append(value)
+            if sum(held.nbytes for held in batch) >= _SAVED_AT_ONCE:
+                del value
+                flush()
+        flush()
+        if stream.tell() != 8 + len(text) + end:
+            raise RuntimeError(f"Unsloth: {path} was not written completely.")
+
+
+def _quantized_rows(module):
+    def rows():
+        weight, scales, biases = (module.get(name) for name in ("weight", "scales", "biases"))
+        step = max(1, _SAVED_AT_ONCE // (2 * module.dims))
+        for start in range(0, weight.shape[0], step):
+            part = mx.dequantize(weight[start:start + step], scales[start:start + step],
+                                 None if biases is None else biases[start:start + step], module.group_size, module.bits, module.mode)
+            mx.eval(part)
+            yield part
+    return rows
+
+
+def _copied_tensors(path, names):
+    with open(path, "rb") as stream:
+        start = int.from_bytes(stream.read(8), "little")
+        header = json.loads(stream.read(start))
+
+    def copy(entry):
+        def parts():
+            begin, end = entry["data_offsets"]
+            with open(path, "rb") as stream:
+                stream.seek(8 + start + begin)
+                while begin < end:
+                    part = stream.read(min(end - begin, 16 << 20))
+                    if not part:
+                        raise RuntimeError(f"Unsloth: {path} ended early.")
+                    begin += len(part)
+                    yield part
+        return parts
+    return {name: copy(header[name]) for name in names}
+
+
+def _save_model_files(path, model, blocks=None):
+    """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
+    from mlx_lm.utils import get_total_parameters, make_shards
+
+    path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
+    size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
+    model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
+    shards, weight_map = make_shards(weights), {}
+    weights.clear()
+    for index, shard in enumerate(shards):
+        file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
+        weight_map.update(dict.fromkeys(shard, file))
+        _write_safetensors(path / file, shard, blocks)
+    index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
-    (push_to_hub_merged's default, which must keep precision)."""
-    from mlx_lm.utils import save_model, create_model_card, dequantize_model
-    from mlx.utils import tree_unflatten
-
+    (push_to_hub_merged's default, which must keep precision). The caller's model keeps its adapters and quantization."""
     refuse_released_vision(model, "saving")
     if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
+    model.eval()
+    try:
+        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+    finally:
+        if getattr(model, "_unsloth_tables_read_to_save", ()):
+            from .batch_rows import forget_ngram_tables
+            forget_ngram_tables(model, path)
+        mx.clear_cache()
+
+
+def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
+    from mlx_lm.utils import create_model_card, dequantize_model
+    from mlx.utils import tree_unflatten
+
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    restore_after_save = None
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
-    model.eval()
     packed_only = _packed_only_modules(model)
     fused_linears = [
         (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
@@ -19505,9 +19668,13 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
+    blocks = {}
     if dequantize:
         unpacked = _unpack_hadamard_modules(model)
         _dense_quantized_modules_mlx_lm_skips(model)
+        blocks = {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
+                  if type(module) is nn.QuantizedEmbedding and 2 * module.num_embeddings * module.dims > _SAVED_AT_ONCE
+                  and module.scales.dtype in (mx.float16, mx.bfloat16)}
         model = dequantize_model(model)
         # Rewrite what is saved: it may resolve from `model.config` or `model.args`.
         cfg = _get_model_config(model)
@@ -19529,39 +19696,15 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             if isinstance(cfg, dict):
                 model._config = _strip_mlx_quantization_metadata(cfg)
         else:
-            # Quantizing rewrites the caller's live model; snapshot it before the try and restore it even when the quantize itself fails.
-            restore_after_save = _snapshot_mlx_model_state(model)
-
-    # `model` is rebound below; this is what the caller still holds.
-    caller_model = model
-    # Float32 masters of float16 full modules save at the checkpoint's float16.
-    full_module_params = [
-        (m, m.parameters()) for _, m in model.named_modules()
-        if getattr(m, "_unsloth_full_module_dtype", None) is not None
-    ]
-    for m, params in full_module_params:
-        m.update(mlx.utils.tree_map(
-            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
-            params,
-        ))
-
-    try:
-        if restore_after_save is not None:
             model = _quantize_merged_model_for_save(model)
 
-        de_lora_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    for _, m in model.named_modules():
+        if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
+            m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-        # Save sharded safetensors + index.json
-        save_model(path, de_lora_model, donate_model=False)
-
-        # Save config.json
-        config = _get_model_config(model)
-    finally:
-        if restore_after_save is not None:
-            _restore_mlx_model_state(caller_model, restore_after_save)
-            restore_after_save = None
-        for m, params in full_module_params:
-            m.update(params)
+    _save_model_files(path, model, blocks)
+    config = _get_model_config(model)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)

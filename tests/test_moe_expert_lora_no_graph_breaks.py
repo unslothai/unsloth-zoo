@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Expert LoRA trains with no graph breaks on experts-interface families outside the own-gate route: GLM-4.7-Flash
-(default gate), NemotronH (non-gated), Ernie 4.5 (cast router), Jamba (decoder layer mapping)."""
 
 import json
 import os
@@ -120,7 +104,7 @@ def test_expert_lora_trains_without_graph_breaks(tmp_path, model_type):
     env = dict(os.environ)
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = os.pathsep.join([repo_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
-    # Compiling is what is under test; an inherited UNSLOTH_COMPILE_DISABLE=1 makes "no graph breaks" vacuous.
+    # An inherited UNSLOTH_COMPILE_DISABLE=1 would make "no graph breaks" vacuous.
     env.pop("UNSLOTH_COMPILE_DISABLE", None)
     proc = subprocess.run([sys.executable, str(script), model_type, str(tmp_path), json.dumps(_CONFIGS[model_type])],
                           capture_output = True, text = True, timeout = 1200, env = env)
@@ -128,7 +112,7 @@ def test_expert_lora_trains_without_graph_breaks(tmp_path, model_type):
     assert line is not None, proc.stdout[-3000:] + proc.stderr[-3000:]
     r = json.loads(line[len("RESULT "):])
     if r["experts"] == 0:
-        # transformers 4.57 keeps per-expert ModuleLists here: the step ran, nothing stacked to check.
+        # transformers 4.57 keeps per-expert ModuleLists here, so there is nothing stacked to check.
         pytest.skip(reason = f"{model_type} has no stacked experts in this transformers")
     assert r["grads"] and all(g > 0 for g in r["grads"]), r["grads"]
     assert max(r["rel"]) < 0.02, r["rel"]
