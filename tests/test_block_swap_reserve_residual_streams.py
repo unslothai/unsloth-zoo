@@ -24,7 +24,7 @@ def _cfg(model_type, **kw):
         (_cfg("nemochonk", num_residual_streams = 1), 1),
         (_cfg("new_family", hc_mult = 2, hc_sinkhorn_iters = 20), 2),
         (_cfg("llama"), 1),
-        (_cfg("other", hc_count = 4), 1),            # a lone count without hyper-connection fields
+        (_cfg("other", hc_count = 4), 1),            # lone count, no hyper-connection fields
         (_cfg("qwen4_moe_text", hc_count = True), 1),
     ],
 )
@@ -46,11 +46,11 @@ def test_reserve_activations_scale_with_streams():
 
 @pytest.mark.parametrize("seq_len, batch, measured", [(2048, 1, 0.76), (4096, 1, 1.47), (4096, 2, 2.92)])
 def test_nemochonk_reserve_covers_a_measured_step(seq_len, batch, measured):
-    """LoRA on 16-bit NemoChonk layers of real width, RTX 3090, every layer recomputed: GiB above the weights."""
+    """GiB above weights: LoRA, real-width 16-bit NemoChonk layers, RTX 3090, all layers recomputed."""
     config = types.SimpleNamespace(
         model_type = "nemochonk", hidden_size = 3072, intermediate_size = 12288, vocab_size = 262144,
         num_attention_heads = 16, head_dim = 256, n_routed_experts = 512, num_residual_streams = 3)
     for estimate in (training_step_bytes, estimate_training_reserve_bytes):
         assert estimate(config, seq_len, batch, flash_attention = True) >= measured * 2**30
-    # A batch is refused below this share of the step estimate, so one that fits must stay above it.
+    # Batches under this share of the step estimate are refused, so fitting ones must exceed it.
     assert _STEP_SURELY_TAKES * training_step_bytes(config, seq_len, batch, flash_attention = True) < measured * 2**30

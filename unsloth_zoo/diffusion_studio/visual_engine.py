@@ -38,8 +38,9 @@ class DecodeFailed(RuntimeError):
     """The visual server could not run the model (`ERR gen`), in practice GPU out of memory."""
 
 
-# Runs in the new process, then becomes the server: a preexec_fn makes Popen fork with every library's fork
-# hooks, which can crash or hang the child of a process with many threads. exec keeps SIG_IGN, which Python sets.
+# Runs in the new process, then becomes the server: a preexec_fn makes Popen run every library's
+# fork hooks, which can crash or hang a many-threaded process's child. exec keeps SIG_IGN, which
+# Python sets.
 _DIE_WITH_PARENT = """
 import os, signal, sys
 try:
@@ -131,10 +132,10 @@ def _resolve_ngl(ngl = None, base_env = None):
 
 
 def _first_visible_gpu(mask):
-    """A mask that hides every GPU is kept, so a hidden GPU is never used."""
+    """A mask hiding every GPU is kept, so a hidden GPU is never used."""
     if mask is None:
         return "0"
-    # CUDA stops at the first invalid entry, so a leading empty entry (",2") hides every GPU.
+    # CUDA stops at the first invalid entry, so a leading empty one (",2") hides every GPU.
     first = mask.split(",")[0].strip()
     if first in ("", "-1"):
         return mask
@@ -218,7 +219,7 @@ class VisualServer:
             self._spawn()
             self.restart_limit = max(RESTART_LIMIT_S, 3 * (time.monotonic() - started))
         except BaseException:
-            # close() never runs when __init__ fails, so remove the request dir here or it leaks on every retry.
+            # close() never runs if __init__ fails: remove the request dir here or every retry leaks it.
             if self._req_dir is not None:
                 shutil.rmtree(self._req_dir, ignore_errors = True)
                 self._req_dir = None
@@ -233,7 +234,7 @@ class VisualServer:
 
     def _spawn(self, limit=None):
         self.mid_reply = False
-        # PR_SET_PDEATHSIG fires when the spawning thread ends, so never spawn from a request's own thread.
+        # PR_SET_PDEATHSIG fires when the spawning thread ends, so never spawn from a request thread.
         self._launcher.submit(self._launch).result()
         # Only stdout is UTF-8: the server fopen()s the stdin request path, which is ANSI on Windows.
         self.p.stdout = io.TextIOWrapper(self.p.stdout.detach(), encoding="utf-8")
@@ -277,7 +278,7 @@ class VisualServer:
         if self.decoded:
             self.decoded = False
         else:
-            # The server may open more than it was asked for, so count down from the smaller of the two.
+            # The server may open more than asked, so count down from the smaller.
             current = min((n for n in (self.maxtok, int(self.env["MAXTOK"])) if n > 0), default=8192)
             smaller = min(current // 2, 8192) // CANVAS * CANVAS
             if smaller < MIN_MAXTOK:
@@ -373,7 +374,7 @@ def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on
         except (DecodeFailed, VisualServerCrashed) as exc:
             if isinstance(exc, DecodeFailed):
                 failed = exc
-            # A crash while retrying a failed decode is the same shortage of memory.
+            # A crash while retrying a failed decode is the same memory shortage.
             if failed is not None and not progressed["committed"]:
                 if deadline is None:
                     deadline = time.monotonic() + server.restart_limit
@@ -439,7 +440,7 @@ def _generate_visual_once(server, messages, seed, max_blocks, on_frame, on_commi
             if on_frame is not None:
                 on_frame(block, step, total, json.loads(parts[4]))
         elif line[:1] == "C":
-            parts = line.split(" ", 2)            # C <block> <json-string> (cumulative answer text)
+            parts = line.split(" ", 2)            # C <block> <json-string>: cumulative answer
             if len(parts) < 3:
                 continue
             full_text = json.loads(parts[2])
