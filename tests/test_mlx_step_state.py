@@ -104,14 +104,18 @@ def test_a_steady_state_is_traced_once_for_each_shape():
 
 
 def test_the_model_is_freed_with_the_step():
-    model = _Remembers(False)
-    state = [model.state]
-    run = compile_step(lambda x: model(x), model, inputs = state, outputs = state)
-    mx.eval(run(mx.array([1.0])))
-    freed = weakref.ref(model)
+    def build():
+        model = _Remembers(False)
+        state = [model.state]
+        run = compile_step(lambda x: model(x), model, inputs = state, outputs = state)
+        mx.eval(run(mx.array([1.0])))
+        return run, weakref.ref(model)
+
     gc.disable()
     try:
-        del model, state, run
-        assert freed() is None
+        run, model = build()
+        assert model() is not None
+        del run
+        assert model() is None
     finally:
         gc.enable()
