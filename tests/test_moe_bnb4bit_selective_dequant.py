@@ -64,6 +64,18 @@ def test_subset_dequant_matches_full_stack(nested, monkeypatch):
         monkeypatch.setattr(mu, "_SELECTIVE_GATHER_MIN", 32)
 
 
+@pytest.mark.parametrize("width", [128, 36])
+def test_native_loop_fused_4bit_experts(width):
+    # Width 36 shares quantization blocks across experts.
+    torch.manual_seed(0)
+    for out in (2 * width, width):
+        param = _quantized((E, width, out), nested = True)
+        full = bnb.functional.dequantize_4bit(param.data, param.quant_state)
+        for expert in (0, 5, E - 1):
+            weight = mu._loop_expert_weight(param, expert, torch.bfloat16)
+            torch.testing.assert_close(weight, full[expert], rtol = 0, atol = 0)
+
+
 def _run(experts, hidden, top_k_index, top_k_weights, lora, monkeypatch):
     stash = {
         name: (first.detach().clone().requires_grad_(), second.detach().clone().requires_grad_(), 2.0)
