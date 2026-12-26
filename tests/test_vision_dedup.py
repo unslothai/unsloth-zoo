@@ -140,7 +140,9 @@ def test_dedup_parity_and_engagement(key, vision_lora, monkeypatch):
           f"grad max|d|/max|g| = {g_diff:.3e}, bitwise = {bitwise}")
     torch.testing.assert_close(lp_head, lp_base, rtol = 1e-5, atol = 1e-5)
     for n in g_base:
-        torch.testing.assert_close(g_head[n], g_base[n], rtol = 1e-4, atol = 1e-5, msg = lambda m: f"{n}: {m}")
+        # Summing the copies before or after the vision layers rounds small entries of a large gradient differently.
+        atol = 2e-5 * max(1.0, g_base[n].abs().max().item())
+        torch.testing.assert_close(g_head[n], g_base[n], rtol = 1e-4, atol = atol, msg = lambda m: f"{n}: {m}")
 
 
 @pytest.mark.parametrize("key", list(MODELS))
