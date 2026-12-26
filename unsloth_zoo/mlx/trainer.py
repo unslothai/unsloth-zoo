@@ -1910,8 +1910,7 @@ class MLXDPOConfig(MLXTrainingConfig):
 
 @dataclass(init=False)
 class MLXKTOConfig(MLXTrainingConfig):
-    """Mix the rows once with seed, like TRL 1.20 (KL pairs use neighbors). dataset_order: sequential keeps the dataset's
-    order, torch_randperm also reorders whole batches."""
+    """Rows are mixed once with seed, as in TRL 1.20; "sequential" keeps their order, torch_randperm also mixes batches."""
 
     beta: float = field(default=0.1, kw_only=True)
     loss_type: str = "kto"
