@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MoE checkpoints stored in bitsandbytes 4-bit (the -bnb-4bit repos) on the CPU: gpt-oss with one Linear per expert,
-Qwen3-MoE with one tensor per expert, and stored stacks. Each loads, trains, generates and saves, with its experts in
-4-bit in RAM."""
 
 import json
 import os
@@ -32,7 +15,7 @@ from safetensors.torch import load_file, save_file
 
 from unsloth_zoo.cpu import FastCPUModel
 
-# conftest imports unsloth with its GPU patches, which `import unsloth` on a CPU leaves out: they load 4-bit experts too.
+# conftest imports unsloth with GPU patches, which also load 4-bit experts; a CPU import leaves them out.
 _PLAIN = os.environ.get("UNSLOTH_TEST_PLAIN_CPU_PROCESS") == "1"
 _plain = pytest.mark.skipif(not _PLAIN, reason = "runs in the process that test_in_a_plain_cpu_process starts")
 
@@ -102,8 +85,6 @@ def _config(layout):
 
 
 def _write(layout, folder):
-    """A checkpoint in the layout of unsloth/gpt-oss-20b-unsloth-bnb-4bit (gpt_oss), unsloth/Qwen3-30B-A3B-bnb-4bit
-    (per_expert) or unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit (stack), and beside it a 16-bit model with the decoded weights."""
     torch.manual_seed(0)
     config = _config(layout)
     model = transformers.AutoModelForCausalLM.from_config(config).to(torch.bfloat16).eval()
@@ -156,7 +137,7 @@ def _write(layout, folder):
     save_file({k: v.float() for k, v in source.items()}, dense + "/model.safetensors", metadata = {"format": "pt"})
     with open(dense + "/config.json") as f:
         fields = json.load(f)
-    # The dtype it is stored in: a CPU without bfloat16 matmuls would round a bfloat16 checkpoint's frozen weights.
+    # A CPU without bfloat16 matmuls would round a bfloat16 checkpoint's frozen weights.
     fields.update({k: "float32" for k in ("dtype", "torch_dtype") if k in fields})
     with open(dense + "/config.json", "w") as f:
         json.dump(fields, f)
@@ -343,7 +324,6 @@ def test_a_bf16_gguf_export_takes_experts_of_which_some_hold_only_bf16_values(tm
 
 @_plain
 def test_decodes_straight_to_the_dtype_of_the_model(checkpoint, monkeypatch):
-    """The checkpoints here decode to float32, as an older one might; the cast after every decode takes about 20 times as long as the decode."""
     from unsloth_zoo.cpu import loader
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)  # else a CPU without it computes in float32
     loaded = FastCPUModel.from_pretrained(checkpoint[0], max_seq_length = 32, dtype = torch.bfloat16, load_in_4bit = True)
@@ -371,7 +351,7 @@ def test_merged_save_reloads_in_16bit(checkpoint, layout, tmp_path, monkeypatch)
     want = _logits(model)
     model.save_pretrained_merged(str(tmp_path / "merged"), _Tokenizer(), dtype = torch.float32)
     saved = load_file(str(tmp_path / "merged" / "model.safetensors"))
-    if layout != "stack":  # the stored names: a stack stays one
+    if layout != "stack":
         assert {k: tuple(v.shape) for k, v in saved.items()} == \
             {k: tuple(v.shape) for k, v in load_file(dense + "/model.safetensors").items()}
     assert not any(v.dtype == torch.uint8 for v in saved.values())
@@ -398,8 +378,7 @@ def test_a_merged_gpt_oss_kept_in_4bit_is_saved_dense(tmp_path, monkeypatch):
 
 @_plain
 def test_dense_4bit_checkpoint_merges(tmp_path, monkeypatch):
-    """No experts at all: transformers 5 keeps bitsandbytes' load operation as a conversion to reverse at the save, and it
-    has no reverse, so the merged save of every -bnb-4bit repo was refused."""
+    """transformers 5 cannot reverse bitsandbytes' load conversion at save, which refused merged saves."""
     monkeypatch.setenv("UNSLOTH_QLORA_MERGE_BASE", "dequant")
     config = transformers.LlamaConfig(**_COMMON, intermediate_size = 64)
     torch.manual_seed(0)

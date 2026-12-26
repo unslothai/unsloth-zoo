@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
-"""Auto-installer for the fused lm_head + cross_entropy forward.
-
-Tier 1 swaps the forward via a hand-registered structural-hash allowlist
-(empty by default; populate with `register_canonical`). Tier 2 falls back to
-`ast_rewriter`, which rewrites the canonical HF triplet in-place; misses go to
-`_UNMATCHED` with the LOSS_MAPPING sweep as backstop.
-
-On by default; set `UNSLOTH_FUSED_FORWARD=0` to disable. Requires transformers
->= 4.56, where every `*ForCausalLM` settled on the
-`outputs.last_hidden_state` + `self.loss_function(logits, labels, vocab_size,
-**kwargs)` shape we match against.
-"""
+"""Installs the fused lm_head + cross_entropy forward on ForCausalLM classes; UNSLOTH_FUSED_FORWARD=0 disables."""
 
 from __future__ import annotations
 
@@ -69,7 +53,7 @@ _UNMATCHED: dict[str, str] = {}            # qualname -> reason
 _FAILED: dict[str, str] = {}               # qualname -> error
 _CANONICAL_FORWARDS: dict[str, Any] = {}   # forward_hash -> replacement forward fn
 
-_INSTALL_DONE = False  # set once install_modeling_import_hook has run
+_INSTALL_DONE = False
 
 
 def _fuses_model(module) -> bool:
@@ -78,18 +62,16 @@ def _fuses_model(module) -> bool:
 
 
 def is_enabled() -> bool:
-    # On by default; opt out via UNSLOTH_FUSED_FORWARD=0.
     return os.environ.get("UNSLOTH_FUSED_FORWARD", "1") != "0"
 
 
 def register_canonical(forward_hash: str, replacement_forward) -> None:
-    """Register a hand-written canonical forward for a structural hash; later installs fingerprinting to forward_hash use it, skipping the AST rewrite."""
+    """Use this forward for classes whose forward has this structural hash, skipping the AST rewrite."""
     with _REGISTRY_LOCK:
         _CANONICAL_FORWARDS[forward_hash] = replacement_forward
 
 
 def audit() -> dict[str, Any]:
-    """Snapshot of what's been patched / left alone / errored. JSON-safe."""
     with _REGISTRY_LOCK:
         return {
             "enabled": is_enabled(),
@@ -123,7 +105,7 @@ def _transformers_version_ok() -> bool:
 
 
 def _unresolved_globals(code, ns) -> set:
-    """Globals that code loads (recursively) and that resolve in neither ns nor builtins; only LOAD_GLOBAL counts, so locals and attributes are never flagged."""
+    """Globals that code loads, nested code included, that resolve in neither ns nor builtins."""
     _builtin_names = set(dir(builtins))
     missing, seen, stack = set(), set(), [code]
     while stack:
@@ -179,7 +161,7 @@ _LINEAR_HEAD_ATTRS = {
 
 
 def _is_eligible_class(cls) -> bool:
-    # Accept only ForCausalLM classes: ForConditionalGeneration uses aligned labels, but the fused kernel hardcodes a causal shift.
+    # ForConditionalGeneration uses aligned labels, but the fused kernel hardcodes a causal shift.
     name = getattr(cls, "__name__", "")
     if not name.endswith("ForCausalLM"):
         return False
@@ -218,7 +200,6 @@ def _can_fuse_loss(loss_function):
 
 
 def install_for_class(cls) -> bool:
-    """Try to install the fused forward on `cls`. Returns True on success."""
     if not is_enabled():
         return False
     if not _transformers_version_ok():
@@ -233,7 +214,6 @@ def install_for_class(cls) -> bool:
     forward = cls.forward
     fhash = _structural_hash(forward)
 
-    # Tier 1: hash-allowlisted function override.
     if fhash is not None:
         replacement = _CANONICAL_FORWARDS.get(fhash)
         if replacement is not None:
@@ -252,7 +232,6 @@ def install_for_class(cls) -> bool:
                 }
             return True
 
-    # Tier 2: AST triplet rewrite.
     try:
         src = textwrap.dedent(inspect.getsource(forward))
     except (OSError, TypeError) as exc:
@@ -279,8 +258,7 @@ def install_for_class(cls) -> bool:
         with _REGISTRY_LOCK:
             _UNMATCHED[qn] = "unscaled-extra-loss-term"
         return False
-    # Composite heads (e.g. BigBird's BigBirdOnlyMLMHead via self.cls) lack
-    # .weight/.bias and would crash inside the adapter.
+    # Composite heads (e.g. BigBirdOnlyMLMHead) lack .weight/.bias and would crash inside the adapter.
     if cap is not None and (
         cap.head_attr not in _LINEAR_HEAD_ATTRS or not _head_built_as_linear(cls, cap.head_attr)
     ):
@@ -288,10 +266,7 @@ def install_for_class(cls) -> bool:
             _UNMATCHED[qn] = f"non-linear-head: {cap.head_attr}"
         return False
 
-    # inspect.getsource above unwraps decorators, so globals must come from the
-    # unwrapped function too; the wrapper's __globals__ (transformers.utils.generic)
-    # lack modeling helpers like load_balancing_loss_func. Overlaying the wrapper
-    # globals keeps this a strict superset of the previous namespace.
+    # getsource unwraps decorators, and the wrapper's __globals__ lack the modeling helpers.
     _base_forward = inspect.unwrap(forward)
     ns = dict(getattr(_base_forward, "__globals__", {}) or {})
     if _base_forward is not forward:
@@ -313,8 +288,7 @@ def install_for_class(cls) -> bool:
         ns.setdefault("can_return_tuple", can_return_tuple)
     except Exception:
         pass
-    # Backfill modeling_outputs symbols; rewritten forwards reference
-    # CausalLMOutputWithPast & friends in the return line.
+    # Rewritten forwards may reference output classes such as CausalLMOutputWithPast.
     try:
         import transformers.modeling_outputs as _mo
         for _name in dir(_mo):
@@ -323,8 +297,7 @@ def install_for_class(cls) -> bool:
             ns.setdefault(_name, getattr(_mo, _name))
     except Exception:
         pass
-    # Register rewritten source with linecache so inspect.getsource and
-    # tracebacks see the installed body.
+    # Lets inspect.getsource and tracebacks see the rewritten body.
     synthetic_path = f"<unsloth-fused:{qn}>"
     linecache.cache[synthetic_path] = (
         len(new_src), None,
@@ -355,8 +328,7 @@ def install_for_class(cls) -> bool:
     except Exception:
         pass
 
-    # Never swap in a body referencing names we cannot resolve; skip with a
-    # warning instead of crashing mid-training.
+    # Skip a body with unresolvable names: it would crash mid-training.
     _missing = _unresolved_globals(new_forward.__code__, ns)
     if _missing:
         with _REGISTRY_LOCK:
@@ -382,7 +354,6 @@ def install_for_class(cls) -> bool:
 
 
 def install_for_module(module) -> int:
-    """Scan a transformers `modeling_*` module and install where eligible; returns the number of classes newly patched."""
     if not is_enabled():
         return 0
     if not _transformers_version_ok():
@@ -411,11 +382,10 @@ def install_for_module(module) -> int:
 
 
 class _ModelingLoader(importlib.abc.Loader):
-    """Wraps an inner loader, runs `install_for_module` after exec_module."""
     def __init__(self, inner):
         self._inner = inner
 
-    # Define get_source and get_code explicitly rather than via __getattr__: hasattr and mock.patch.object look these up on the type, which skips __getattr__.
+    # Explicit, not __getattr__: hasattr and mock.patch.object look these up on the type.
     def get_source(self, name):
         return self._inner.get_source(name)
 
@@ -445,7 +415,6 @@ class _ModelingLoader(importlib.abc.Loader):
 
 
 class _ModelingFinder(importlib.abc.MetaPathFinder):
-    """Intercepts `transformers.models.<X>.modeling_<X>` imports."""
     PREFIX = "transformers.models."
 
     def find_spec(self, fullname, path, target=None):
@@ -468,8 +437,7 @@ class _ModelingFinder(importlib.abc.MetaPathFinder):
 
 
 def install_modeling_import_hook() -> bool:
-    """Register the meta-path finder and scan already-imported modeling modules; True if installed or already present,
-    False if skipped (feature disabled, transformers missing or too old)."""
+    """Hook modeling imports and scan loaded modules; False if disabled or transformers is missing or too old."""
     global _INSTALL_DONE
     if _INSTALL_DONE:
         return True
@@ -484,7 +452,6 @@ def install_modeling_import_hook() -> bool:
         return False
     if not any(isinstance(f, _ModelingFinder) for f in sys.meta_path):
         sys.meta_path.insert(0, _ModelingFinder())
-    # Catch modules already imported before zoo loaded.
     for name in list(sys.modules):
         if name.startswith("transformers.models.") and ".modeling_" in name:
             mod = sys.modules.get(name)

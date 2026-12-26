@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO vLLM IS correction: the colocated engine returns log_softmax(logits / T) from before min_p / top_k / top_p,
-so the trainer scores the full vocabulary instead of rebuilding the kept set. Exercised on stand-ins with the
-call structure of vLLM's V1 sampler (vllm/v1/sample/sampler.py, 0.11-0.33) and V2 sampler
-(vllm/v1/worker/gpu/sample/sampler.py, 0.20-0.34+)."""
+"""The engine returns log_softmax(logits / T) from before min_p/top_k/top_p; stand-ins mimic vLLM samplers."""
 
 import ast
 import functools
@@ -116,7 +100,7 @@ def _fake_v2(monkeypatch):
             self.sampling_states.apply_temperature(processed)
             self.sampling_states.apply_min_p(processed)
             sampled = processed.argmax(-1)
-            # The module global is looked up at call time, as in vLLM.
+            # vLLM looks up the module global at call time.
             return sampler.compute_topk_scores(processed, sampled)
 
     sampler.Sampler = Sampler
@@ -255,7 +239,6 @@ class MinPLogitsProcessor:
 
 
 def _fake_v1_metadata_driven(monkeypatch):
-    # V1 Sampler.sample: temperature, argmax-invariant processors, then top_k (the stand-in's only filter).
     class Sampler:
         def __init__(self, mode):
             self.logprobs_mode = mode
@@ -305,7 +288,7 @@ def test_v1_unfiltered_steps_skip_the_capture_with_identical_logprobs(monkeypatc
     ns = _load()
     state = ns["UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS"]
     logits = _logits()
-    # The capture path's answer for the same unfiltered step (an unrecognised metadata layout forces it).
+    # An unrecognised metadata layout forces the capture path.
     forced = _v1_md()
     forced.logitsprocs = SimpleNamespace(argmax_invariant = [SimpleNamespace(apply = lambda x: x)])
     ns["set_vllm_untruncated_logprobs"](True)
@@ -389,5 +372,5 @@ def test_v2_filtered_batches_keep_the_capture(monkeypatch, case):
     sampler(_logits(), SimpleNamespace(idx_mapping_np = np.arange(4)))
     state = ns["UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS"]
     assert state.get("unfiltered", 0) == 0
-    # The stand-in's min_p only runs for min_p (top_k / top_p are not modelled): the capture still swapped in.
+    # The stand-in does not model top_k or top_p, so the capture stays swapped in.
     assert state["calls"] == 1

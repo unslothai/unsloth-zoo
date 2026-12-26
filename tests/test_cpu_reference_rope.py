@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""DPO/KTO/GRPO/RLOO implicit reference must keep the policy's load-time RoPE: TRL reloads the checkpoint config."""
-
 import types
 
 import pytest
@@ -77,8 +75,7 @@ def _model(seed, case = "llama_linear", scaled = True):
                 mm_tokens_per_image = 4,
             )
         except KeyError as error:
-            # transformers 5.2 through 5.8 read original_max_position_embeddings from the top level
-            # of a per-layer-type yarn block, so plain transformers cannot build this config at all.
+            # transformers 5.2 - 5.8 cannot build per-layer yarn without a top-level original_max_position_embeddings.
             if "original_max_position_embeddings" not in str(error):
                 raise
             pytest.skip(f"transformers {transformers.__version__} cannot build a Gemma 3 VLM config with per-layer yarn")
@@ -114,7 +111,7 @@ def _assert_same_rope(reference, policy):
     assert _fields(reference) == _fields(policy)
     ids = torch.randint(5, 64, (1, 96), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
-        # Separately built models may round apart in the last bits; the frequencies above are compared exactly.
+        # Separately built models may round apart in the last bits.
         torch.testing.assert_close(reference(input_ids = ids).logits, policy(input_ids = ids).logits, rtol = 0, atol = 1e-4)
 
 

@@ -1,30 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Vendored gather_attn on CPU, no GPU needed:
-
-- paired (latent + RoPE) inputs with fewer than 16 heads, and bare inputs with fewer than 16 heads, run on the
-  shared-KV schedule (no zero-padded heads from the caller) and match an fp64 oracle;
-- deterministic backward for paired inputs (it raised before) matches the oracle and repeats bit for bit;
-- batch * heads above the CUDA grid Y / Z limit (65535) is split into slabs, so no launch exceeds it;
-- every launched kernel's int64 specialization has no 32-bit product feeding a pointer offset (TTIR check),
-  and the int64 specialization matches the oracle when forced on small inputs.
-
-Numerics run the real Triton kernels under TRITON_INTERPRET=1 in a subprocess (_attn_gym_interpret_worker.py),
-as on SM100; the TTIR check compiles each kernel for sm100 without a device (_ttir_address_width.py)."""
+"""Numerics run under TRITON_INTERPRET=1 in a subprocess; the TTIR check compiles for sm100 with no device."""
 
 import json
 import os
@@ -37,9 +14,7 @@ import torch
 import unsloth_zoo  # noqa: F401
 
 triton = pytest.importorskip("triton")
-# Version, not hasattr: unsloth_zoo's Triton stub (MLX / no-GPU hosts, reports 3.0.0) answers any attribute.
-# The Triton 3.5 / 3.6 interpreters cannot run these kernels (compiled on a B200 they run there too), so only
-# the interpreted numerics skip there; the compile-only and dispatch checks still run.
+# Check the version, not hasattr: unsloth_zoo's Triton stub (reports 3.0.0) answers any attribute.
 TRITON_VERSION = tuple(int(x) for x in triton.__version__.split(".")[:2])
 if TRITON_VERSION < (3, 5):
     pytest.skip("these vendored gather_attn checks need Triton >= 3.5", allow_module_level = True)
@@ -71,7 +46,6 @@ def _interpret(case):
 
 def _assert_matches_oracle(report):
     for name, error in report["errors"].items():
-        # Within bf16 rounding: no worse than twice the bf16 eager reference's own error, or 2%.
         bound = max(2 * report["stock_errors"][name], 2e-2)
         assert error <= bound, (name, error, bound, report)
 
@@ -81,7 +55,7 @@ GENERIC = {"_gather_attn_fwd", "_gather_attn_fwd_tma", "_gather_attn_bwd_dq"}
 
 
 @pytest.mark.parametrize("heads, head_dim, rope, window", [
-    (12, 64, 32, 8),     # 96 heads over 8 ranks
+    (12, 64, 32, 8),
     (4, 128, 64, 0),
     (1, 512, 64, 8),
 ])
@@ -107,7 +81,6 @@ def test_paired_rope_deterministic_backward(heads, head_dim, rope, window):
     report = _interpret(dict(heads = heads, head_dim = head_dim, rope = rope, window = window, deterministic = True))
     _assert_matches_oracle(report)
     assert report["bitwise_repeat"], report
-    # Output-owned sparse gradients, never the atomic kernel.
     assert "_gather_attn_bwd_dsparse_kv" in report["kernels"], report["kernels"]
     assert "_gather_attn_bwd_dsparse_kv_shared_atomic" not in report["kernels"], report["kernels"]
 
@@ -120,7 +93,6 @@ def test_forced_int64_specialization_matches_oracle(heads, rope, deterministic):
 
 
 def test_ttir_checker_flags_narrow_products():
-    """The check must be able to fail: each of these kernels forms a 32-bit offset that can wrap."""
     import triton.language as tl
 
     @triton.jit
@@ -171,7 +143,6 @@ def test_int64_specializations_have_no_narrow_products():
         for case in compile_cases.CASES:
             compile_cases.run_case(*case)
     kernels = {name: ttirs for name, ttirs in compiled.items() if name != "__grids__"}
-    # Every launch path of the vendored forward and backward was compiled.
     assert set(kernels) >= {
         "_gather_attn_fwd", "_gather_attn_fwd_shared", "_gather_attn_fwd_tma",
         "_gather_attn_bwd_dq", "_gather_attn_bwd_dq_shared", "_gather_attn_bwd_dlocal_kv",
@@ -187,9 +158,9 @@ def test_int64_specializations_have_no_narrow_products():
 
 
 @pytest.mark.parametrize("heads, head_dim, dtype", [
-    (16, 64, torch.float32),    # generic schedule: grid Y = batch * heads
-    (8, 512, torch.bfloat16),   # shared schedule at width 512: deterministic backward puts batch * heads on grid Y
-    (1, 64, torch.bfloat16),    # shared schedule, batch itself past the limit without slabs
+    (16, 64, torch.float32),
+    (8, 512, torch.bfloat16),   # Shared schedule at D=512: deterministic backward puts batch * heads on grid Y.
+    (1, 64, torch.bfloat16),
 ])
 def test_grid_yz_split(heads, head_dim, dtype, monkeypatch):
     batch = 65535 // heads + 2
@@ -206,7 +177,7 @@ def test_grid_yz_split(heads, head_dim, dtype, monkeypatch):
         out.float().sum().backward()
     grids = compiled["__grids__"]
     forward_launches = [name for name, _ in grids if name.startswith("_gather_attn_fwd")]
-    assert len(forward_launches) == 2, forward_launches   # two slabs
+    assert len(forward_launches) == 2, forward_launches
     too_big = [(name, grid) for name, grid in grids if grid[1] > 65535 or grid[2] > 65535]
     assert not too_big, too_big[:4]
     assert out.shape == (batch, heads, seq, head_dim)
@@ -224,7 +195,6 @@ def test_more_heads_than_grid_limit_is_rejected():
 
 
 def test_zoo_gather_call_passes_heads_unpadded(monkeypatch):
-    """unsloth_zoo.sparse_attention hands fewer than 16 heads to gather_attn as they are."""
     from unsloth_zoo import sparse_attention as sa
 
     seen = []
@@ -243,8 +213,7 @@ def test_zoo_gather_call_passes_heads_unpadded(monkeypatch):
 
 
 def test_deterministic_mode_pins_the_first_config(monkeypatch):
-    """Timing can pick a different tile config per process, which changes the accumulation order; deterministic
-    algorithms pin the first config that launches and keep it apart from timing-picked winners."""
+    """Deterministic algorithms pin the first tile config, since timing picks can change accumulation order."""
     import triton.testing
     from unsloth_zoo._vendored.attn_gym._backends.triton import tune
 
@@ -263,11 +232,11 @@ def test_deterministic_mode_pins_the_first_config(monkeypatch):
     with compile_cases.preserved_determinism():
         torch.use_deterministic_algorithms(True)
         tuner[(1,)](x = 0)
-        assert launched == [16]   # untimed: first config, one launch
+        assert launched == [16]
         torch.use_deterministic_algorithms(False)
         launched.clear()
         tuner[(1,)](x = 0)
-        assert launched[-1] == 32   # timed winner, its own cache entry
+        assert launched[-1] == 32
 
 
 def test_zoo_gather_call_zero_heads(monkeypatch):
@@ -282,8 +251,7 @@ def test_zoo_gather_call_zero_heads(monkeypatch):
 
 
 def test_wide_selection_avoids_atomic_grid_z(monkeypatch):
-    """Head tiles x selection tiles on the atomic sparse-KV grid Z can pass 65535 for very wide top-k; those
-    selections take the output-owned kernels (grid Z = head tiles)."""
+    """Head tiles x selection tiles can pass 65535 on atomic grid Z for very wide top-k."""
     heads, head_dim, seq, topk = 1, 64, 2, 16 * 65536
     g = torch.Generator().manual_seed(0)
     query = torch.randn(1, heads, seq, head_dim, generator = g).bfloat16().requires_grad_()
@@ -303,13 +271,12 @@ def test_wide_selection_avoids_atomic_grid_z(monkeypatch):
 
 
 def test_head_chunks_compile_few_specializations(monkeypatch):
-    """Past the partials budget the deterministic paired backward runs _gather_attn_bwd_dsparse_kv in head
-    chunks; H is a constexpr there, so the chunk is a power of two and sequence lengths share kernels."""
+    """H is a constexpr in the chunked kernel, so head chunks are powers of two to share compiles."""
     from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton import backward
 
     heads, head_dim, rope = 16, 64, 32
 
-    def row_bytes(seq):   # FP32 partials, batch 1
+    def row_bytes(seq):
         return seq * (head_dim + rope) * 4
 
     monkeypatch.setattr(backward, "_PARTIALS_BUDGET", 64 * 1024)
@@ -331,7 +298,7 @@ def test_head_chunks_compile_few_specializations(monkeypatch):
             )
     launches = [grid for name, grid in compiled["__grids__"] if name == "_gather_attn_bwd_dsparse_kv"]
     head_counts = {grid[1] for grid in launches}   # grid (sparse rows, batch * H), batch 1
-    assert min(head_counts) < heads, head_counts   # the chunked path ran
+    assert min(head_counts) < heads, head_counts
     assert head_counts <= {1, 2, 4, 8, 16}, sorted(head_counts)
     for seq, h, _ in launches:
         assert h == heads or h * row_bytes(seq) <= backward._PARTIALS_BUDGET, (seq, h)
@@ -350,14 +317,12 @@ def test_head_chunk_is_a_power_of_two_within_budget():
             assert chunk == heads or (chunk & (chunk - 1) == 0 and chunk * row_bytes <= budget), (heads, seq, chunk)
             seen.update({chunk, heads % chunk} - {0})
         assert len(seen) <= 2 * heads.bit_length(), (heads, sorted(seen))
-        if heads == 96:   # the remainder of a 64-head chunk is 32, still a power of two
+        if heads == 96:
             assert seen <= {1, 2, 4, 8, 16, 32, 64, 96}, sorted(seen)
 
 
 @pytest.mark.parametrize("layout", ["single_head", "zero_width_rope", "expanded_kv"])
 def test_shared_forward_without_grad_is_not_split(layout, monkeypatch):
-    """Forward-only shared-KV calls put only the batch on grid Y, so batch * heads past 65535 runs in one launch
-    (no slab outputs to concatenate), also for zero-width RoPE and stride-zero KV expanded across heads."""
     import types
 
     heads, head_dim, seq, topk = 8, 64, 2, 16
@@ -380,8 +345,6 @@ def test_shared_forward_without_grad_is_not_split(layout, monkeypatch):
 
 
 def test_bare_shared_training_without_window_is_not_split(monkeypatch):
-    """Bare shared-KV inputs without a window (latent width != 512) keep the batch alone on grid Y in forward and
-    backward, so batch * heads past 65535 needs no slabs."""
     heads, head_dim, seq, topk = 8, 64, 2, 16
     batch = 65535 // heads + 2
     g = torch.Generator().manual_seed(0)
@@ -400,7 +363,7 @@ def test_bare_shared_training_without_window_is_not_split(monkeypatch):
 
 @pytest.mark.parametrize("major, heads, expected", [(10, 4, True), (11, 1, True), (12, 4, False), (12, 16, True)])
 def test_small_head_shared_schedule_capabilities(major, heads, expected, monkeypatch):
-    """Fewer than 16 heads take the shared schedule only on 10.x / 11.x (SM12x shared memory fits no D=512 config)."""
+    """SM12x shared memory fits no D=512 config."""
     from unsloth_zoo._vendored.attn_gym.sparse.gather_attn.impl.triton.primitives import can_use_shared_kv_schedule
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (major, 0))

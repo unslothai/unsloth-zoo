@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Chunked linear preference loss against a float64 full-logits oracle."""
 
 import pytest
 import torch
@@ -125,11 +110,11 @@ def test_float32_and_half_heads_promote_to_float32():
 
 
 def test_out_of_memory_does_not_disable_float32_gemm(monkeypatch):
-    # A transient OOM in the float32-output GEMM must surface, not silently switch every later call in the process to half-precision logits.
+    # A transient OOM in the float32-output GEMM must surface, not switch the process to half logits.
     import unsloth_zoo.fused_losses.preference_loss as module
 
     monkeypatch.setattr(module, "_MM_OUT_DTYPE_OK", {})
-    # ROCm torch skips the float32-output GEMM on purpose; the OOM path under test is the CUDA one.
+    # ROCm torch skips the float32-output GEMM, so fake a CUDA build to reach the OOM path.
     monkeypatch.setattr(module.torch.version, "hip", None)
     monkeypatch.setattr(module.torch, "__version__", str(module.torch.__version__).split("+")[0] + ("+rocm7.13.0" if None else "+cu130"))
 
@@ -173,19 +158,16 @@ def _head_grad_error(dtype, n_rows, chunk_size, vocab = 512, hidden = 64, bias =
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_trainable_head_grad_does_not_degrade_with_many_chunks(dtype):
-    # 512 one-row chunks must not round the head gradient 512 times: error stays within 25% of a single chunk's (a
-    # head-dtype accumulator measured 7.5x worse for bf16, 7.8x for fp16).
+    # Many one-row chunks must not round the head gradient once per chunk.
     one = _head_grad_error(dtype, 512, 512)
     many = _head_grad_error(dtype, 512, 1)
     assert many["weight"] <= 1.25 * one["weight"]
     assert many["hidden"] <= 1.25 * one["hidden"]
-    # Stated bounds against the float64 oracle.
     assert many["weight"] < (5e-3 if dtype == torch.bfloat16 else 6e-4)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_trainable_head_grad_over_vocab_slices(monkeypatch, dtype):
-    # Force several vocab slices (with a bias and softcapping) and compare against one slice.
     import unsloth_zoo.fused_losses.preference_loss as module
     whole = _head_grad_error(dtype, 96, 7, vocab = 200, hidden = 32, bias = True, softcap = 30.0)
     monkeypatch.setattr(module, "_target_chunk_bytes", lambda: 200 * 32 * 4 // 5)
@@ -196,7 +178,6 @@ def test_trainable_head_grad_over_vocab_slices(monkeypatch, dtype):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_trainable_head_grad_has_no_head_sized_float32_temporaries(monkeypatch, dtype):
-    # Trainable half head: sliced backward avoids head-sized fp32 copies (GiBs of peak memory).
     from torch.utils._python_dispatch import TorchDispatchMode
     import unsloth_zoo.fused_losses.preference_loss as module
 

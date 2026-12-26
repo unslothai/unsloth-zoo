@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Per-family native MTP/NextN head data; every llama.cpp-drafted family shares eh_proj(cat[enorm(embed(x)), hnorm(h)])
--> target's decoder block(s) -> head norm -> lm_head; canonical names
-heads.{i}.{eh_proj,enorm,hnorm,shared_head_norm} and heads.{i}.block.{j}.<layer names>."""
+"""Every llama.cpp-drafted family feeds eh_proj(cat[enorm(embed(x)), hnorm(h)]) to its decoder block(s)."""
 
 __all__ = [
     "MTPFamily",
@@ -182,8 +167,7 @@ class MTPFamily:
         heads = max(1, self.num_heads(config))
         head_config = copy.deepcopy(config)
         total = n + heads * len(self.blocks)
-        # Per-layer lists (layer_types, indexer_types, swiglu limits, ...) must cover the MTP layers: transformers
-        # truncates them to num_hidden_layers, so raw config.json values past it win, then the family's, then a default.
+        # transformers truncates per-layer lists to num_hidden_layers, but they must cover the MTP layers.
         raw = _raw_config_lists(config)
         for attr, values in list(vars(head_config).items()):
             if not isinstance(values, (list, tuple)) or len(values) != n or not values:

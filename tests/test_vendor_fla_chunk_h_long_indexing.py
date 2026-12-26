@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Vendored fla chunk_h (simple_gla / GLA state kernels) must index sequence starts past 2**31 elements."""
-
 import os
 import pathlib
 import subprocess
@@ -56,7 +54,7 @@ def _free_gib():
         return 0.0
 
 
-# Two dense sequences, H 8, K 128, V 16: the second starts at T * H * K elements.
+# Two dense sequences: the second starts at T * H * K elements.
 _SUBPROCESS = textwrap.dedent(
     """
     import os, sys

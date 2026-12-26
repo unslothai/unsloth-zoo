@@ -1,5 +1,4 @@
-"""CPU checks for DeepSeek-V4.1 fast_inference: every vLLM tensor is handed to training as a view under its native
-name, and anything that cannot be a view is refused."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import os
 import sys

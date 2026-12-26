@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Checkpoint recompute must retrace the first block-compiled bnb 4-bit graph; recording the backend
-key while tracing made Dynamo guard on it, so the first backward raised CheckpointError."""
+"""Recording the backend key while tracing made Dynamo guard on it, breaking checkpoint recompute."""
 
 import os
 import subprocess
@@ -45,7 +31,6 @@ def test_backend_log_key_not_recorded_while_tracing():
         compiled = torch.compile(step, backend = "eager", fullgraph = True)
         compiled(torch.ones(2))
         assert key not in mb._LOGGED_BACKENDS
-        # Eager calls still log once.
         step(torch.ones(2))
         assert key in mb._LOGGED_BACKENDS
     finally:

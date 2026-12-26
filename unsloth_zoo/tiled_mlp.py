@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
 from unsloth_zoo.memory_budget import (  # noqa: F401  (re-exported for remote-code saves and external imports)
@@ -22,7 +9,7 @@ from unsloth_zoo.memory_budget import (  # noqa: F401  (re-exported for remote-c
 )
 from unsloth_zoo.tiling_registry import install as _install, install_module as _install_module, parse_mode
 
-# Released Unsloth imports these at module level (its DDP patch wraps TiledMLP).
+# Released Unsloth imports these at module level.
 from unsloth_zoo._legacy_tiled_mlp import (  # noqa: F401
     TiledMLP,
     _mxfp4_instance_forward,
@@ -44,7 +31,7 @@ def patch_tiled_mlp(model, patch_options_str = "arctic", padded_length = 128):
 
 
 def patch_mlp(mlp_module, target_arctic = True, target_gb = None, padded_length = 128):
-    """Old spelling: tile this one module (the caller vouches that it is token-local)."""
+    """The module must be token-local."""
     if target_arctic:
         mode = "arctic"
     elif target_gb is not None:

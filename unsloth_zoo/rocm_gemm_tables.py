@@ -1,32 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""RX 9070 / R9700 (gfx1201): keep hipBLASLt off its matmul kernels that now and then return wrong numbers.
-
-Some of hipBLASLt's bf16 / fp16 kernels for these chips return a few wrong values, up to 1e35 times too large. On an R9700
-that hit 1 of 150 to 250 loss computations with ROCm 7.13. rocBLAS hands its products to the same kernels. Some kernels were
-right in every test, and so was every kernel of ROCm 7.14.1, 10.2 and a build of 10.3: from ROCm 7.14 on nothing is changed.
-Which kernel runs for which size is a table in a file, so hipBLASLt gets a folder of our own: links to the installed files,
-and copies of those tables in which the entries of the bad kernels name a good one: the fastest where we have timed it, else
-that of the nearest size. The installed files stay as they are.
-The RX 9060 (gfx1200) uses kernels of the same names, but none of 72,000 products was wrong there, so it is left alone.
-
-UNSLOTH_ROCM_SAFE_BLAS: ``1`` (default) our tables, or rocBLAS' own kernels (about 5 times slower) where a changed table
-does not pass its check; ``all`` the same, on the RX 9060 too; ``rocblas`` always rocBLAS'; ``0`` off.
-HIPBLASLT_TENSILE_LIBPATH or ROCBLAS_USE_HIPBLASLT set by the user win."""
+"""RX 9070 / R9700 (gfx1201): keep hipBLASLt off its matmul kernels that now and then return wrong numbers."""
 
 import contextlib
 import glob
@@ -52,9 +27,7 @@ _HIPBLASLT_WANTED = {"TORCH_BLAS_PREFER_HIPBLASLT": _TRUE, "TORCH_BLAS_PREFER_CU
                      "UNSLOTH_ROCM_PREFER_ROCBLAS": ("0", "off", "false", "no")}
 RIGHT_SINCE = (7, 14)  # HIP of the first ROCm without a wrong product in our tests (ROCm 10.2 has HIP 7.17)
 VERSION = 1  # of the rewriting below: part of the folder's name
-# The fastest good kernel for the larger matmuls of a training step, timed on an R9700 with ROCm 7.13:
-# (transposes, tile and settings in the kernel's name, its (columns, rows, inner size)). Other versions have the same kernels
-# under other numbers.
+# Fastest good kernels on an R9700, ROCm 7.13: (transposes, tile_settings, [(columns, rows, inner size)])
 PREFERRED = (
     ("Ailk_Bljk", "MT128x128x16_LDSB0_ASEM16_CLR1_DTVA1_DTVB1_EPS0_GRVWA8_LBSPPA0_LBSPPB0_LPA0_LPB0_MIWT4_NLCA4_NLCB1_ONLL0_PGR1_PLR0_SIA3_SS0_SUM0_SVW8_TLDS1_ULSGRO0_VWA1_VWB4_WG32",
      ((1024, 512, 1024), (1024, 1475, 1024), (1024, 2048, 1024), (2048, 512, 2048), (3072, 512, 1024),
@@ -93,7 +66,7 @@ PREFERRED = (
       (3072, 512, 1024), (3072, 1475, 1024), (3072, 1483, 3072), (3072, 2048, 1024), (4096, 2048, 4096),
       (4096, 2048, 12288), (6144, 2048, 2048), (8192, 1483, 3072), (12288, 512, 4096), (12288, 2048, 4096),
       (151936, 449, 1024), (151936, 512, 1024),)),
-    # The same sizes for ROCm 7.0 to 7.11, which lack some of these: the fastest that they have.
+    # Fallbacks for ROCm 7.0 to 7.11, which lack some of the kernels above.
     ("Ailk_Bljk", "MT64x64x32_LDSB0_ASEM32_CLR0_DTVA0_DTVB1_EPS0_GRVWA8_LBSPPA1024_LBSPPB0_LPA16_LPB0_MIWT2_NLCA1_NLCB2_ONLL1_PGR2_PLR1_SIA3_SS0_SUM1_SVW8_TLDS1_ULSGRO0_VWA1_VWB1_WG32",
      ((2048, 512, 2048),)),
     ("Ailk_Bljk", "MT64x64x32_LDSB0_ASEM32_CLR1_DTVA0_DTVB1_EPS0_GRVWA8_LBSPPA1024_LBSPPB0_LPA16_LPB0_MIWT2_NLCA1_NLCB2_ONLL1_PGR1_PLR1_SIA3_SS0_SUM1_SVW8_TLDS1_ULSGRO0_VWA1_VWB1_WG32",
@@ -166,8 +139,7 @@ def _is(name, families):
 
 
 def _read_table(data):
-    """({number of a kernel: its name}, [(sizes, number, start and end of the number, start of the sizes)]).
-    ValueError where the file does not look as we know it: nothing is guessed."""
+    """({number: kernel name}, [(sizes, number, start and end of the number, start of the sizes)])"""
     names, numbers = list(_NAME.finditer(data)), list(_NUMBER.finditer(data))
     kernels, k = {}, 0
     for number in numbers:  # a kernel's name comes before its number; ROCm 10.2 has a second one for its source
@@ -188,7 +160,6 @@ def _read_table(data):
 
 
 def entries_left(data):
-    """The sizes for which a table still names a bad kernel."""
     if not _names_bad(data):
         return []
     kernels, entries = _read_table(data)
@@ -196,9 +167,7 @@ def entries_left(data):
 
 
 def _preferred(kernels, uses):
-    """PREFERRED with this file's numbers: [((columns, rows, inner size), number)]. uses: {number of a good kernel: its
-    entries}. A kernel counts as the one meant if the tile is the same and at most 3 of its settings differ; a few were
-    renamed over the versions. The first line of PREFERRED with a kernel this file has decides for a size."""
+    """A kernel matches with the same tile and at most 3 differing settings; per size the first PREFERRED match wins."""
     out, settings = {}, {number: set(kernels[number].split("_")) for number in uses}
     for transposes, wanted, sizes in PREFERRED:
         tile, *wanted = wanted.split("_")
@@ -211,12 +180,10 @@ def _preferred(kernels, uses):
 
 
 def _most_used(numbers):
-    """The most frequent one; of several, the one that comes first."""
     return max(numbers, key = lambda n: (numbers.count(n), -numbers.index(n)))
 
 
 def patched_table(data):
-    """data (a TensileLibrary_*.dat file) without the bad kernels in its size table; data itself if it names none."""
     import numpy as np
 
     if not _names_bad(data):
@@ -228,7 +195,7 @@ def patched_table(data):
         return data
     new = bytearray(data)
     if not good:
-        # A list of single exact sizes, asked before the general table. A size of 0 never comes, so that one answers.
+        # A list of exact sizes, asked before the general table: a size of 0 never comes, so that one answers.
         if data.count(_EXACT) != 1 or _NEAREST in data:
             raise ValueError("no replacement in the size table")
         for e in bad:
@@ -264,9 +231,8 @@ def patched_table(data):
 
 
 def library_folder(torch_module):
-    """The folder with hipBLASLt's kernel files of this torch, or None."""
     roots = []
-    try:  # the library this process has loaded
+    try:
         with open("/proc/self/maps", encoding = "utf-8", errors = "replace") as f:
             roots += [os.path.dirname(line.split(None, 5)[5].strip()) for line in f if "libhipblaslt.so" in line]
     except OSError:
@@ -300,7 +266,7 @@ def _read(path):
 
 
 def _files(folder):
-    """{name: path} of every file. ROCm 10 has a subfolder per chip, but reads one flat folder where LIBPATH is set."""
+    """ROCm 10 has a subfolder per chip, but reads one flat folder where LIBPATH is set."""
     found = {}
     for at, _, names in os.walk(folder):
         for name in names:
@@ -318,8 +284,7 @@ def _link(source, target):
 
 
 def _proven(old, new):
-    """Is new the table file old, with nothing changed but which good kernel answers a size that had a bad one? This is
-    read from the new bytes, so that tables of a ROCm version we have never seen are safe or not used at all."""
+    """Checks the new bytes, so that tables of an unknown ROCm version are safe or not used at all."""
     kernels, entries = _read_table(old)
     try:
         kernels_now, entries_now = _read_table(new)
@@ -342,12 +307,11 @@ def _proven(old, new):
 
 
 def build_folder(source, archs, root = None):
-    """Our folder for the kernel files in source, built once per version of them; None if they name no bad kernel.
-    ValueError: tables we do not understand."""
+    """None if the tables name no bad kernel; ValueError for tables we do not understand."""
     root, archs = root or _cache_root(), sorted(archs)
     files = _files(source)
     tag = hashlib.sha256(repr((VERSION, os.path.realpath(source), BAD, GOOD, PREFERRED, NEIGHBOURS)).encode())
-    for f, path in files.items():  # the tables by content, the other files by size and date
+    for f, path in files.items():
         if _wanted(f, archs):
             with open(path, "rb") as h:
                 tag.update(f.encode() + b"\0" + hashlib.sha256(h.read()).digest())
@@ -383,7 +347,7 @@ def build_folder(source, archs, root = None):
                 continue
             with open(target, "wb") as h:
                 h.write(zlib.compress(new[f]) if f.endswith(".zlib") else new[f])
-            if not _proven(tables[f], _read(target)):  # what hipBLASLt will read
+            if not _proven(tables[f], _read(target)):
                 raise ValueError(f"the changed copy of {f} did not pass its check")
         try:
             os.rename(work, folder)
@@ -396,7 +360,7 @@ def build_folder(source, archs, root = None):
 
 
 def _say(text):
-    """print, which must not stop an import: a path in text may not fit the encoding of a redirected output."""
+    """Must not stop an import: a path in text may not fit the encoding of a redirected output."""
     with contextlib.suppress(Exception):
         try:
             print(text)
@@ -405,7 +369,6 @@ def _say(text):
 
 
 def _version(torch_module):
-    """((major, minor) of this torch's HIP, name of its ROCm). ((0, 0), "ROCm") if it does not say."""
     version = getattr(torch_module, "version", None)
     found = re.match(r"(\d+)\.(\d+)", str(getattr(version, "hip", None) or ""))
     name = str(getattr(version, "rocm", None) or "")
@@ -419,8 +382,7 @@ def _ours(path, root = None):
 
 
 def without_our_tables(environ, root = None):
-    """environ for a program that may bring its own hipBLASLt (llama.cpp, another Python): our tables belong to the
-    version of this torch only. A folder set by the user stays."""
+    """For programs that may bring their own hipBLASLt: our tables belong to the version of this torch only."""
     environ = dict(environ)
     if environ.get(LIBPATH) and _ours(environ[LIBPATH], root):
         del environ[LIBPATH]
@@ -428,10 +390,10 @@ def without_our_tables(environ, root = None):
 
 
 def put_back(environ = None):
-    """Set our setting again after settle has taken it out, until the next settle. True if it was out."""
+    """Set our setting again after settle has taken it out, until the next settle."""
     environ = os.environ if environ is None else environ
     ours = STATE.get("setting")
-    if ours is None or ours[0] in environ:  # not such a card, or not read by a product here yet
+    if ours is None or ours[0] in environ:
         return False
     environ[ours[0]] = ours[1]
     return True
@@ -439,7 +401,7 @@ def put_back(environ = None):
 
 @contextlib.contextmanager
 def for_children(environ = None):
-    """Our setting while worker processes start that use this torch but do not import unsloth (vLLM's engine)."""
+    """Our setting while workers start that use this torch but do not import unsloth (vLLM's engine)."""
     environ = os.environ if environ is None else environ
     out = put_back(environ)
     try:
@@ -450,7 +412,6 @@ def for_children(environ = None):
 
 
 def _products_may_have_run(torch_module):
-    """Has this process had a tensor on the card before unsloth was imported?"""
     try:
         cuda = torch_module.cuda
         return bool(cuda.is_initialized()) and any(cuda.max_memory_allocated(i) for i in range(cuda.device_count()))
@@ -459,7 +420,7 @@ def _products_may_have_run(torch_module):
 
 
 def _runs_bad_kernel(torch_module):
-    """Name the kernel of one product whose size had a bad kernel in every version we know. None: no name to be had."""
+    """Runs one product whose size had a bad kernel in every version we know; None if no name is found."""
     from torch.profiler import ProfilerActivity, profile
 
     a, b = (torch_module.ones(*size, device = "cuda", dtype = torch_module.bfloat16) for size in ((1024, 64), (64, 1024)))
@@ -471,9 +432,7 @@ def _runs_bad_kernel(torch_module):
 
 
 def protect(torch_module, archs, environ = None, root = None, say = _say):
-    """At import: choose what keeps this process off the bad kernels and set it, without starting the card. archs: the
-    chips of the visible cards. Returns "tables", "rocblas", "user", "off", "not needed", "unprotected", or None (no such
-    card)."""
+    """Runs at import and must not start the card; archs are the chips of the visible cards."""
     environ = os.environ if environ is None else environ
     asked = environ.get(ENV, "").strip().lower() in ("all", "rocblas")
     archs = (ARCHES | SAME_KERNELS if asked else ARCHES).intersection(archs)
@@ -485,14 +444,12 @@ def protect(torch_module, archs, environ = None, root = None, say = _say):
 
 
 def _ours_in(environ):
-    """(the variable we have set, its value), or None."""
     name = {"tables": LIBPATH, "rocblas": USE_HIPBLASLT}.get(STATE.get("how"))
     return (name, environ[name]) if name is not None and name in environ else None
 
 
 def check_late(torch_module, environ = None, say = _say):
-    """At import, once PyTorch prefers rocBLAS: both libraries read their setting once, at the first product of the
-    process. If one may have run before, look which kernel runs now, and say what to do if it is a bad one."""
+    """Call once PyTorch prefers rocBLAS: both libraries read their setting once, at the process's first product."""
     environ = os.environ if environ is None else environ
     ours = _ours_in(environ)
     if ours is None or not _products_may_have_run(torch_module):
@@ -509,9 +466,7 @@ def check_late(torch_module, environ = None, say = _say):
 
 
 def settle(torch_module, model, environ = None):
-    """Once a model is on a card: run one small product there, which reads our setting, and take that out of the
-    environment. Programs started from here may bring another version of ROCm; a Python process that imports unsloth sets
-    it for itself. True if done."""
+    """A small GPU matmul makes ROCm read our setting, then we unset it: child programs may bring another ROCm."""
     environ = os.environ if environ is None else environ
     ours = _ours_in(environ)
     if ours is None:
@@ -520,7 +475,7 @@ def settle(torch_module, model, environ = None):
         device = next(p.device for p in model.parameters() if p.device.type == "cuda")
         x = torch_module.ones(8, 8, device = device, dtype = torch_module.bfloat16)
         (x @ x).sum().item()
-    except Exception:  # no card used yet, or a full one: then the setting stays, and the first product that works reads it
+    except Exception:  # The setting stays, and the first product that works reads it.
         return False
     del environ[ours[0]]
     return True
@@ -546,7 +501,7 @@ def _protect(torch_module, archs, environ, root, say):
             if folder is None:
                 return "not needed"
             environ[LIBPATH] = folder
-            if environ.get("LOCAL_RANK", "0") == "0" and multiprocessing.parent_process() is None:  # once per run
+            if environ.get("LOCAL_RANK", "0") == "0" and multiprocessing.parent_process() is None:
                 say(f"Unsloth: some matmul kernels of {rocm} can return wrong numbers on this Radeon. Unsloth uses others, "
                     f"which can make training steps a few percent slower. PyTorch with ROCm 7.14 or newer does not need "
                     f"this. {ENV}=0 turns it off.")

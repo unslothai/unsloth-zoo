@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Per-layer embedding tables read from the checkpoint while a model trains, one batch's rows at a time."""
 
@@ -33,13 +20,13 @@ from ._keep_layers import _PEAK
 
 _MIN_TABLE_BYTES = 256 << 20
 _COMPARED_BYTES = 64 << 20
-_HELD_ROWS = 8192  # 41 MB for Gemma 4 E2B in 4-bit
+_HELD_ROWS = 8192
 _HELD_NGRAMS = 1 << 17  # 9 MB for Qwen4-35B-A3B in 4-bit: 16 rows a token
 _NO_ROW = np.iinfo(np.int64).max
 _STEP_SHARE = 0.9  # of the trainer's memory limit, for the weights, their gradients and the optimizer: the rest is for activations
 _PROBED_ROWS = 1024  # 64 tokens of Qwen4
 _SWAPPED_SHARE = 0.2  # of the tables' size, in one step
-_READ_SHARE, _READ_SECONDS = 0.1, 1.0  # a disk that takes more of the training time, and at least this long, is too slow
+_READ_SHARE, _READ_SECONDS = 0.1, 1.0  # a disk above this share of training time, and at least this long, is too slow
 
 
 def _has_metal():
@@ -47,8 +34,7 @@ def _has_metal():
 
 
 class BatchRowEmbedding(nn.Module):
-    """A frozen embedding whose table stays in the checkpoint. Ids it can see it looks up there; a compiled step, whose
-    ids are traced, finds them among the rows `read` took in before the call. Ids it did not read give NaN."""
+    """Compiled steps trace ids, so `read` must take in their rows before the call; ids not read give NaN."""
 
     def __init__(self, disk, ids):
         super().__init__()
@@ -59,8 +45,7 @@ class BatchRowEmbedding(nn.Module):
         self.read(mx.zeros((1,), mx.int32))
 
     def read(self, *batch):
-        """Take in the rows of every id in `batch`. Rows of earlier batches stay while there is room, so that a run reads
-        the common words of its data from disk once."""
+        """Take in the rows of every id in `batch`; rows of earlier batches stay while there is room."""
         wanted = [np.asarray(value).reshape(-1) for _, value in tree_flatten(batch)
                   if isinstance(value, mx.array) and mx.issubdtype(value.dtype, mx.integer)]
         wanted = np.unique(np.concatenate([np.zeros(1, np.int64), *wanted]).astype(np.int64))
@@ -189,7 +174,6 @@ def _as_stored(table, module):
 
 
 def reads_batch_rows(model, step):
-    """`step`, a compiled function of a batch, with the batch's rows read first while a table is on disk."""
     tables = getattr(model, "_unsloth_batch_rows", None)
     if tables is None:
         return step
@@ -203,8 +187,7 @@ def reads_batch_rows(model, step):
 
 
 class BatchRowTables:
-    """The per-layer tables of a training run. They stay in memory until a step has needed more than the Mac has left,
-    then in the checkpoint; and come back for good when that disk is slow, or for the time of a whole-model save."""
+    """Per-layer tables of a training run, moved to the checkpoint when memory runs short."""
 
     def __init__(self, model, sites, limit, report, forced):
         self.model, self.sites, self.limit, self.report, self.forced = model, sites, limit, report, forced
@@ -221,8 +204,7 @@ class BatchRowTables:
     def _fits(self):
         from ._memory import _swapped_bytes
 
-        # Neither free memory nor compression tells: macOS fills memory with files, and compresses for some steps while a
-        # run settles that then fits. Only a run that is too large keeps writing to swap, step after step.
+        # Free memory and compression do not tell: only a run that is too large keeps writing to swap.
         swapped, before = _swapped_bytes(), self.swapped
         self.swapped = swapped
         self.short = self.short + 1 if before is not None and swapped - before > _SWAPPED_SHARE * self.size else 0
@@ -446,9 +428,8 @@ def _raise_if_changed(files):
 
 @contextlib.contextmanager
 def tables_on_disk(model, report=print, generates=False):
-    """Let a training run read its per-layer embedding tables from the checkpoint when they do not fit. A run that
-    `generates` its batches does so only on request: each token waits for its row, 23% of a GRPO step on an M5 Max.
-    N-gram tables that the load left unread are read now if they fit, and stay on disk otherwise."""
+    """A run that `generates` its batches reads from disk only on request: each token waits for its row. N-gram tables
+    that the load left unread are read now if they fit, and stay on disk otherwise."""
     from .offload import ple_sites
 
     setting = _setting()

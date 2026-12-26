@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4Exp: grouped-GEMM MoE; QSA fast path (UNSLOTH_QWEN4_EXP_FAST_QSA=0 disables); sparse
-attention (UNSLOTH_QWEN4_EXP_SPARSE_ATTN=0 disables); UNSLOTH_QWEN4_EXP_VECTORISED_QSA=0 keeps
-the per-query loop; ~102 GB PLE table streamed unless UNSLOTH_FROZEN_TABLE=gpu"""
+"""Qwen4Exp: grouped-GEMM MoE, QSA fast paths, PLE table streamed unless UNSLOTH_FROZEN_TABLE=gpu."""
 
 __all__ = ["patch_qwen4_exp", "patch_qwen4_exp_frozen_table"]
 
@@ -80,8 +65,7 @@ def qwen4_exp_qsa_indexer_forward(self, hidden_states, position_embeddings, atte
 
 @torch.compiler.disable
 def _qwen4_exp_vectorised_indexer_mask(indexer, hidden_states, position_embeddings, attention_mask):
-    """transformers' indexer mask (no cache) without its per-query host-sync loop, or None to run the loop.
-    Ties are resolved the reference's way unless UNSLOTH_QWEN4_EXP_EXACT_TIES=0, so tokens match the loop."""
+    """transformers' indexer mask (no cache) without its per-query host-sync loop, or None to run the loop."""
     if not _vectorised_qsa_enabled():
         return None
     if (
@@ -141,7 +125,7 @@ def _sparse_attn_enabled():
 
 
 def _qwen4_exp_sparse_attention(module, hidden_states, position_embeddings, attention_mask, past_key_values, kwargs):
-    """transformers' Qwen4ExpTextAttention.forward (5.22 / 5.23) on the selected tokens only, or None to run it."""
+    """Qwen4ExpTextAttention.forward (transformers 5.22 / 5.23) on the selected tokens only, or None to run it."""
     indexer = module.indexer
     # The configured default counts too (transformers resolves output_attentions from the config).
     output_attentions = kwargs.get("output_attentions")
@@ -157,7 +141,7 @@ def _qwen4_exp_sparse_attention(module, hidden_states, position_embeddings, atte
         return None
     if module.training and module.attention_dropout:
         return None
-    # Only prefill into an empty cache is sparse. Probed after the shape checks: a StaticCache answers with a tensor.
+    # Only prefill into an empty cache is sparse; checked after the shapes because a StaticCache returns a tensor.
     if past_key_values is not None:
         try:
             if past_key_values.get_seq_length(module.layer_idx) != 0:
@@ -166,8 +150,7 @@ def _qwen4_exp_sparse_attention(module, hidden_states, position_embeddings, atte
             return None
     import sys
     from unsloth_zoo.sparse_attention import qsa_select_tokens, sparse_gqa_attn, sparse_gqa_fast_path
-    # No kernel for QSA on this device (T4 / sm75: no flex, Triton without tensor cores): transformers' own path.
-    # Probes have the real [b, h, s, d] shapes (the flex membership-table budget is b * s * s) without allocating.
+    # Without a QSA kernel on this device, transformers' path runs; probes carry real shapes without allocating.
     batch = hidden_states.shape[0]
     point = hidden_states.new_empty(())
     probe_q = point.expand(batch, module.config.num_attention_heads, seq, module.head_dim)
@@ -179,7 +162,7 @@ def _qwen4_exp_sparse_attention(module, hidden_states, position_embeddings, atte
         from transformers.models.qwen4_exp import modeling_qwen4_exp
         rope = modeling_qwen4_exp.apply_rotary_pos_emb
     position_embeddings = tuple(position_embeddings)
-    # Traced: run attention eagerly with the selection (same break count); the traced path lacks flex and is 16x slower.
+    # When traced, select and attend eagerly: the traced path lacks flex.
     fused = torch.compiler.is_compiling() and past_key_values is None
     if not fused:
         with torch.no_grad():
@@ -197,8 +180,7 @@ def _qwen4_exp_sparse_attention(module, hidden_states, position_embeddings, atte
     key_states = module.k_norm(module.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
     value_states = module.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
     query_states, key_states = rope(query_states, key_states, cos, sin)
-    # fp32 RoPE tables promote Q / K (4-bit / fp16 projections): back to the projection dtype, which the kernels
-    # take (the compiler's reference rewrite instead upcasts V; the attention math is the same up to rounding).
+    # fp32 RoPE tables promote half-precision Q / K: cast back to the projection dtype the kernels take.
     if query_states.dtype != value_states.dtype:
         query_states = query_states.to(value_states.dtype)
         key_states = key_states.to(value_states.dtype)
@@ -218,7 +200,7 @@ def _qwen4_exp_sparse_attention(module, hidden_states, position_embeddings, atte
 
 @torch.compiler.disable
 def _select_and_attend(indexer, hidden_states, position_embeddings, attention_mask, rope, query, key, value, scaling):
-    """QSA selection + sparse attention outside any trace (eager dispatch); None when the mask is not interval-shaped."""
+    """Runs outside any trace; None when the mask is not interval-shaped."""
     from unsloth_zoo.sparse_attention import qsa_select_tokens, sparse_gqa_attn
     with torch.no_grad():
         selected = qsa_select_tokens(indexer, hidden_states, position_embeddings, attention_mask, rope)
@@ -231,7 +213,7 @@ def _cached_decode_enabled():
     return os.environ.get("UNSLOTH_QWEN4_EXP_CACHED_DECODE", "1") != "0"
 
 
-# Measured break-even (L4, Qwen3.8 dims: 0.86x at 8K, 1.20x at 32K); shorter contexts keep the reference.
+# Approximate break-even context in tokens, measured on an L4; shorter contexts keep the reference.
 _CACHED_DECODE_MIN_CONTEXT = 24576
 
 
@@ -249,7 +231,7 @@ QWEN4_EXP_CACHED_DECODE_MISMATCH = {}
 
 
 def _qsa_pooled_blocks(n_tokens, start, ratio):
-    """Complete blocks within the first `n_tokens` slots; pool only these (the SGLang #46125 trap)."""
+    """Complete blocks within the first `n_tokens` slots; pool only these."""
     return torch.div(n_tokens - start, ratio, rounding_mode = "floor").clamp_min(0)
 
 
@@ -257,7 +239,6 @@ _ARANGE = {}
 
 
 def _arange(n, device):
-    """Cached torch.arange(n): no kernel launch per call."""
     have = _ARANGE.get(device)
     if have is None or have.shape[0] < n:
         have = _ARANGE[device] = torch.arange(max(n, 2 * (0 if have is None else have.shape[0]), 4096), device = device)
@@ -266,9 +247,7 @@ def _arange(n, device):
 
 @torch.no_grad()
 def _qsa_cached_select(indexer, layer, hidden_states, full_cos, full_sin, attention_mask, rope, rope_dtype):
-    """Returns [b, q, budget + ratio - 1] slots without host sync; masks must show each query its
-    visible slots (blocks pool over them); other masks: None before cache writes on host, else
-    counted in QWEN4_EXP_CACHED_DECODE_MISMATCH and intersected so no hidden key is read."""
+    """Caller's mask must show each query its visible slots; a mismatch gives None on CPU, else is intersected."""
     import math
     batch, q_len = hidden_states.shape[:2]
     raw_cache = layer.indexer_keys
@@ -279,7 +258,7 @@ def _qsa_cached_select(indexer, layer, hidden_states, full_cos, full_sin, attent
 
     visible = attention_mask[:, 0] if attention_mask.dtype == torch.bool else attention_mask[:, 0] == 0
     state = getattr(layer, "_unsloth_qsa_decode", None)
-    # Any cache edit (crop, beam reorder, reset, offload) swaps the raw key tensor: rebuild from the raw keys.
+    # Any cache edit (crop, reorder, reset, offload) swaps the raw key tensor: rebuild.
     rebuild = state is None or state["raw"]() is not raw_cache or state["filled"] != filled
     # From the last query row: a real token, never a pad.
     last = visible[:, -1]
@@ -300,7 +279,7 @@ def _qsa_cached_select(indexer, layer, hidden_states, full_cos, full_sin, attent
     index_q = rope(index_q, cos = cos, sin = sin, unsqueeze_dim = 2)
     raw_keys = layer.update_indexer(token_k.reshape(batch, q_len, -1, dim).squeeze(2))
 
-    # order[:, i] = the i-th visible slot of the last row (entries past `count` are unused); seen = its slot set.
+    # order[:, i] = i-th visible slot of the last row (unused past `count`); seen = its slot set.
     if rebuild:
         blocks = None
         order = torch.where(last, slots, total + slots).sort(dim = -1).values.clamp_max(total - 1)
@@ -334,7 +313,7 @@ def _qsa_cached_select(indexer, layer, hidden_states, full_cos, full_sin, attent
     last_index = order.shape[1] - 2
 
     def slot_at(index):
-        """Slot of the given visible indices ([b, ...]), clamped into range (unused entries are masked later)."""
+        """Slot of each visible index, clamped into range; unused entries are masked later."""
         flat = index.reshape(batch, -1).clamp(0, last_index)
         return order.gather(1, flat).view(index.shape).clamp_max(total - 1)
 
@@ -360,7 +339,7 @@ def _qsa_cached_select(indexer, layer, hidden_states, full_cos, full_sin, attent
     layer._unsloth_qsa_decode = {"raw": weakref.ref(raw_keys), "filled": total, "order": order, "seen": seen_buffer,
                                  "count": count, "blocks": blocks}
 
-    # Score the complete blocks of each query row, as the reference: sum over index heads of relu(q . k) / sqrt(d).
+    # Reference block score: sum over index heads of relu(q . k) / sqrt(d).
     row_blocks = torch.div(row_count, ratio, rounding_mode = "floor")                          # [b, q]
     scores = torch.matmul(index_q.float(), blocks[:, None, :spare].transpose(-1, -2))         # [b, q, h, C]
     scores = torch.relu(scores).sum(dim = 2) / math.sqrt(dim)
@@ -424,7 +403,6 @@ def _qwen4_exp_cached_decode(module, hidden_states, position_embeddings, attenti
     full_cos, full_sin = position_embeddings
     if full_cos.dim() != 3 or full_cos.shape[-2] != total:
         return None
-    # Half activations take half RoPE tables, as qwen4_exp_attention_forward does.
     rope_dtype = None
     if hidden_states.dtype in (torch.float16, torch.bfloat16) and full_cos.dtype != hidden_states.dtype:
         rope_dtype = hidden_states.dtype
@@ -497,7 +475,7 @@ def qwen4_exp_attention_forward(self, hidden_states, position_embeddings, attent
             return out
     if not torch.compiler.is_compiling():
         QWEN4_EXP_SPARSE_STATS["reference"] += 1
-    # fp32 RoPE tables promote Q/K, not V, on half projections; compiler skips this; cast here.
+    # fp32 RoPE tables promote Q/K but not V on half-precision projections: cast them here.
     if (
         hidden_states.dtype in (torch.float16, torch.bfloat16)
         and isinstance(position_embeddings, (tuple, list))
@@ -509,7 +487,7 @@ def qwen4_exp_attention_forward(self, hidden_states, position_embeddings, attent
 
 
 def _attention_forward_mirrored(function):
-    """The sparse path re-implements q/k/v/gate/o_proj from transformers 5.22 / 5.23: patch only that code."""
+    """The sparse path re-implements transformers 5.22 / 5.23 q/k/v/gate/o_proj: patch only that code."""
     import inspect
     try:
         source = inspect.getsource(function)
@@ -525,8 +503,7 @@ _reference_qwen4_moe_ple_forward = None
 
 
 def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values, conv_mask=None, **kwargs):
-    # transformers >= 5.25 passes decoder kwargs (output_router_logits, ...); older versions pass none.
-    # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy import.
+    # transformers >= 5.25 passes kwargs. Compiler copies this source: use only torch, self, args, lazy import.
     from unsloth_zoo.temporary_patches.qwen4_exp import _reference_ple_forward, _reference_qwen4_moe_ple_forward
     if type(self).__name__.startswith("Qwen4Moe"):
         _reference_ple_forward = _reference_qwen4_moe_ple_forward
@@ -546,10 +523,7 @@ def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values,
 
 
 def _without_unset_kernel_funcs(forward):
-    """transformers >= 5.26 wraps the PLE layer in kernels' `use_kernelized_func`: its forward reads the instance's
-    `_kernel_funcs`, which only the decorated class's __init__ sets. Unsloth's compiler strips that decorator from its
-    copy of the class, so those instances have none: call the forward it wraps for them (stock functions, as an
-    undecorated class would run)."""
+    """transformers >= 5.26 reads `_kernel_funcs`, which classes copied by Unsloth's compiler lack."""
     import functools
     inner = getattr(forward, "__wrapped__", None)
     code = getattr(forward, "__code__", None)
@@ -567,7 +541,7 @@ def _without_unset_kernel_funcs(forward):
 
 
 def _is_transformers_indexer_forward(function):
-    """By code file: the compiled copy keeps transformers' ``__module__``; read through 5.24's ``deprecate_kwarg`` wrapper."""
+    """Matches by code file because the compiled copy keeps transformers' `__module__`."""
     import inspect
     try:
         function = inspect.unwrap(function)
@@ -579,7 +553,6 @@ def _is_transformers_indexer_forward(function):
 
 
 def _reference_returns_float_mask(function):
-    """True when the reference turns its boolean selection into an additive mask for a float input mask."""
     import inspect
     try:
         source = inspect.getsource(function)
@@ -597,7 +570,7 @@ def _make_fast_indexer_forward(original_forward):
     return qwen4_exp_qsa_indexer_forward
 
 
-# The FP8 checkpoint (Qwen3.8-Flash-Next-FP8) adds the table's per-tensor weight_scale, read by the store.
+# The FP8 checkpoint adds the table's per-tensor weight_scale, read by the store.
 _NGRAM_UNEXPECTED = r"ple_embedding\.ngram_embedding\.((shard_\d+\.)?weight|weight_scale)"
 
 
@@ -637,7 +610,7 @@ def dilated_depthwise_conv1d(x, weight, bias, dilation):
 
 
 class UnslothDilatedDepthwiseConv1d(torch.nn.Conv1d):
-    """Inductor's conv backward pins the sequence length (a recompile per length); traced, use multiply-adds."""
+    """Inductor's conv backward pins the sequence length, so compiled calls use multiply-adds."""
 
     def forward(self, input):
         if (
@@ -677,8 +650,7 @@ def patch_qwen4_exp_ple_dynamic_conv(modeling=None, prefix="Qwen4Exp"):
 
 
 class _NgramIds:
-    """input_ids (CPU) -> the n-gram table rows they look up, as TextNGramEmbedding.forward hashes them. Used to read rows
-    ahead; ``packed_seq_lengths`` are the documents of one packed row, each hashed as if it stood alone."""
+    """Must hash input_ids exactly as TextNGramEmbedding.forward does; packed documents hash as if alone."""
 
     @classmethod
     def of(cls, module):
@@ -723,9 +695,7 @@ class _NgramIds:
 
 
 def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
-    """Build the PLE n-gram table as a parameter-free UnslothFrozenTableEmbedding, so the load never reads
-    (or concatenates on CPU) the 128 ``ngram_embedding.shard_*`` tensors; they are bound from the checkpoint
-    files right after the load. UNSLOTH_FROZEN_TABLE=gpu (or auto on a small table) keeps the upstream path."""
+    """Parameter-free n-gram table bound after load; UNSLOTH_FROZEN_TABLE=gpu (or auto if small) keeps upstream's."""
     if modeling is None:
         import transformers.models.qwen4_exp.modeling_qwen4_exp as modeling
     from unsloth_zoo.frozen_table_store import (
@@ -761,7 +731,7 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
         __init__.__wrapped__ = original_init
         ngram_cls.__init__ = __init__
 
-    # The shard keys now match no parameter: transformers files them as unexpected without reading them.
+    # The shard keys match no parameter: transformers files them as unexpected without reading them.
     from transformers.modeling_utils import PreTrainedModel
     for obj in vars(modeling).values():
         if isinstance(obj, type) and issubclass(obj, PreTrainedModel) and (
@@ -774,7 +744,7 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
 
 
 def patch_qwen4_exp():
-    # qwen4_moe and dense qwen4 copy qwen4_exp's top-k QSA attention under their own names, not as subclasses.
+    # qwen4_moe and dense qwen4 copy qwen4_exp's QSA attention under their own names, not as subclasses.
     for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe"), (_qwen4_modeling, "Qwen4")):
         try:
             modeling = load()
@@ -801,7 +771,7 @@ def _qwen4_modeling():
 def _patch_qwen4_family(modeling, prefix):
     table_mode = os.environ.get("UNSLOTH_FROZEN_TABLE", "auto").strip().lower()
     table_error = None
-    try:  # "gpu" builds the ordinary embedding too, but an fp8 checkpoint's weight_scale has to be applied to it
+    try:  # "gpu" mode also needs this patch: an fp8 checkpoint's weight_scale has to be applied.
         patch_qwen4_exp_frozen_table(modeling, prefix)
     except Exception as e:
         table_error = e
@@ -809,8 +779,7 @@ def _patch_qwen4_family(modeling, prefix):
     try:
         _patch_qwen4_exp_rest(modeling, prefix)
     finally:
-        # Without the patch the 102 GB table is concatenated in host RAM: an explicit disk / ram request must not
-        # silently become that. Raised after the other Qwen4Exp patches are in.
+        # An explicit disk / ram request must not silently concatenate the huge table in host RAM.
         if table_error is not None and table_mode in ("disk", "ram"):
             raise RuntimeError(
                 f"Unsloth: UNSLOTH_FROZEN_TABLE={table_mode} but the {prefix} n-gram table patch failed: {table_error}"
@@ -818,13 +787,11 @@ def _patch_qwen4_family(modeling, prefix):
 
 
 def _indexer_selects_topk(modeling):
-    """transformers >= 5.26: the QSA indexer returns top-k block indices for `build_attention_mask_from_topk`, over a
-    compressed-key cache, not the selection mask the fast indexer and sparse attention paths re-implement."""
+    """transformers >= 5.26: the QSA indexer returns top-k block indices, not a selection mask."""
     return hasattr(modeling, "select_compression_indices")
 
 
-# Within budget, unpadded, unpacked and uncached, the indexer selects exactly the causal prefix, so SDPA may take
-# is_causal instead of the dense [b, 1, s, s] mask, which rules out flash/cuDNN (2048 tokens: 6.1 vs 0.77 ms per layer).
+# Within budget, unpadded, unpacked and uncached, the indexer selects exactly the causal prefix.
 _QSA_DENSE_KWARG = "unsloth_qsa_dense_causal"
 QWEN4_QSA_DENSE_STATS = {"dense": 0, "masked": 0, "sdpa_unmasked": 0}
 _QSA_DENSE_BACKENDS = {}
@@ -842,7 +809,7 @@ def _sdpa_flags():
 
 
 def _qsa_dense_backend_ok(config, device, dtype, dropout = 0.0):
-    """True if a fused SDPA kernel takes an unmasked causal call at this layout; probe errors (e.g. OOM) are not cached."""
+    """True if a fused SDPA kernel takes an unmasked causal call here; probe errors (e.g. OOM) are not cached."""
     if device.type != "cuda" or getattr(torch.version, "hip", None) or dtype not in (torch.float16, torch.bfloat16):
         return False
     try:
@@ -923,7 +890,6 @@ def _tracing(tensor):
 
 
 def _qsa_dense_causal(config, tokens, attention_mask, cache, use_cache, kwargs, model = None):
-    """True when the stock indexer selects exactly the causal prefix, so SDPA may take is_causal for this call."""
     mode = _qsa_dense_causal_mode()
     if mode == "0" or getattr(config, "_attn_implementation", None) != "sdpa":
         return False
@@ -1005,7 +971,7 @@ def _make_qsa_dense_sdpa(original):
 
 
 def patch_qwen4_qsa_dense_sdpa():
-    """Wrap the "sdpa" entry where it resolves (local override, else global), once, underneath any later Unsloth router."""
+    """Wraps "sdpa" where it resolves (local override, else global), beneath any later Unsloth router."""
     try:
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
     except Exception:
@@ -1035,7 +1001,7 @@ def _sdpa_unwraps_to_dense(function):
 
 
 def patch_qwen4_qsa_dense_causal(modeling, prefix):
-    """Install the text-model flag and SDPA hook on a top-k QSA family; False if either is missing (flag alone is a no-op)."""
+    """False if the text-model flag or the SDPA hook is missing; the flag alone is a no-op."""
     text_cls = getattr(modeling, f"{prefix}TextModel", None)
     if text_cls is None or getattr(modeling, f"{prefix}TextQSAIndexer", None) is None or not _indexer_selects_topk(modeling):
         return False
@@ -1046,9 +1012,7 @@ def patch_qwen4_qsa_dense_causal(modeling, prefix):
     return True
 
 
-# transformers >= 5.26 top-k QSA: stock holds fp32 indexer scores [b, s, heads, s / ratio] plus a dense [b, 1, s, s]
-# mask per layer. Score in query blocks, attend over the selected keys where sparse_gqa_attn has a kernel.
-# Kill switches UNSLOTH_QWEN4_QSA_CHUNKED=0 / UNSLOTH_QWEN4_QSA_TOPK_SPARSE=0.
+# Stock top-k QSA (transformers >= 5.26) holds fp32 scores and a dense mask per layer; we score in query blocks.
 _TOPK_SCORE_BYTES = 256 << 20
 _TOPK_REFERENCE = {}
 _TOPK_MODELING = {}
@@ -1063,7 +1027,7 @@ def _topk_reference(module, kind):
 
 
 def _topk_modeling(module):
-    """Modeling module, recorded at patch time: torch 2.15 gives a compiled forward its decorator's `__module__`."""
+    """Modeling module recorded at patch time: torch 2.15 gives a compiled forward its decorator's `__module__`."""
     for cls in type(module).__mro__:
         if cls.__name__ in _TOPK_MODELING:
             return _TOPK_MODELING[cls.__name__]
@@ -1094,7 +1058,7 @@ def _qsa_topk_rows(batch, seq, heads, groups):
 @torch.compiler.disable
 @torch.no_grad()
 def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, rows, select_topk_indices):
-    """Full-length cummax for packed sequence starts; Dynamo-disabled: row-block tracing recompiles per new length."""
+    """Dynamo-disabled: tracing the row blocks recompiles for every new length."""
     import math
     attention_mask = torch.atleast_2d(attention_mask)
     seq = q.shape[1]
@@ -1137,10 +1101,7 @@ QWEN4_QSA_INDEXER_COMPILE_STATS = {"compiled": 0, "eager": 0}
 
 
 def _topk_compiled_indexer(module, reference):
-    """Stock indexer forward compiled with the options of the family's Unsloth compiled module, if one exists.
-
-    The compiler emits the patched forward uncompiled, so calls handed back to the stock forward ran eagerly.
-    UNSLOTH_QWEN4_QSA_COMPILED_INDEXER=0 or UNSLOTH_COMPILE_DISABLE disables."""
+    """Compiles the stock indexer forward with the options of the family's Unsloth compiled module, if one exists."""
     # An outer compile already traces the stock forward.
     if torch.compiler.is_compiling():
         return reference
@@ -1225,8 +1186,7 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
 
 
 def _free_device_bytes(device):
-    """Bytes this process can still allocate on `device` (free on the card plus cached blocks, capped by
-    torch.cuda.set_per_process_memory_fraction), or None."""
+    """Free on the card plus cached blocks, capped by the per-process memory fraction; None if unknown."""
     try:
         free, total = torch.cuda.mem_get_info(device)
         allocated = int(torch.cuda.memory_allocated(device))
@@ -1263,11 +1223,9 @@ _STRICT_RECOMPUTE_DETECTED = False
 
 
 def _detect_strict_recompute():
-    """Run at patch time: whether _in_strict_recompute recognises this torch's non-reentrant recompute.
-    Never from a forward: its own checkpoint would save into an enclosing checkpoint's hooks. Undetected = always
-    replay."""
+    """Run at patch time, never in a forward: its checkpoint would save into an enclosing checkpoint's hooks."""
     global _STRICT_RECOMPUTE_DETECTED
-    # torch's own: Unsloth's reentrant shims ignore use_reentrant=False, reading as undetected on later passes.
+    # Use torch's own checkpoint: Unsloth's reentrant shims ignore use_reentrant=False.
     from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
     checkpoint = _torch_checkpoint()
     seen = []
@@ -1290,9 +1248,7 @@ def _detect_strict_recompute():
 
 
 def _checkpoint_frame_decision(module, device, need):
-    """Inside torch's non-reentrant checkpoint: the forward stores its answers on that checkpoint's own frame, in
-    call order per module, and the recompute replays them. Layers share one rotary tensor, so an anchor key alone
-    lets a later layer's forward overwrite an earlier layer's answer before its backward. None outside one."""
+    """Stored per checkpoint frame: layers share one rotary tensor, so an anchor key alone would collide."""
     try:
         from unsloth_zoo.gradient_checkpointing import _torch_checkpoint_frame
         found = _torch_checkpoint_frame()
@@ -1317,12 +1273,7 @@ def _checkpoint_frame_decision(module, device, need):
 
 @torch.compiler.disable
 def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
-    """Asks the card in forward. A non-reentrant checkpoint recompute reuses that forward's answer: switching
-    dense <-> sparse there saves different tensors and breaks the backward. A reentrant recompute (torch's
-    use_reentrant=True, Unsloth's checkpointers) rebuilds the graph, so a dense answer may still fall back to
-    sparse. `anchor` (the rotary cos, kept alive by the checkpoint until backward) tells apart same-shape
-    forwards awaiting one backward.
-    Disabled for Dynamo: traced inside the try block it skips the whole attention frame."""
+    """A non-reentrant recompute must reuse the forward's answer: switching paths breaks the backward."""
     replayed = _checkpoint_frame_decision(module, device, need)
     if replayed is not None:
         return replayed
@@ -1346,10 +1297,7 @@ def _dense_exceeds_free_bytes(module, device, batch, seq, need, anchor=None):
 
 
 def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None, anchor=None):
-    """Dense QSA attention without a fused kernel for this head dim (T4 / sm75: SDPA's math path) holds
-    [batch, heads, seq, seq] fp32 scores (16 GiB at 16K tokens on Qwen4-35B-A3B). Measured T4 peak, torch 2.14:
-    3x the scores (masked scores, _safe_softmax output and mask), 3.5x under grad. True when that cannot fit the
-    card: the chunked torch sparse path is then the only one that runs (slower, O(seq * budget) memory)."""
+    """True if SDPA's math path cannot fit the card: it peaks at about 3x its fp32 scores, 3.5x under grad."""
     if not hidden_states.is_cuda:
         return False
     scores = batch * heads * seq * seq * 4
@@ -1358,8 +1306,7 @@ def _dense_scores_exceed_card(hidden_states, batch, heads, seq, module=None, anc
 
 
 def _qsa_topk_sparse_ok(module, hidden_states, input_shape, kwargs, position_embeddings=None):
-    """"auto" where sparse_gqa_attn has a kernel. Without one: stock dense SDPA (faster than the torch fallback),
-    unless its scores cannot fit the card, then "torch"."""
+    """Without a sparse kernel, stock dense SDPA is faster than the torch fallback, so use it when it fits."""
     if (not _qsa_topk_sparse_enabled() or kwargs.get("output_attentions")
             or getattr(module.config, "output_attentions", False)):
         return None
@@ -1445,7 +1392,7 @@ def _qsa_document_block_mask(documents):
     partial_count, partial_index = _pack(any_visible & ~full, n)
     full_count, full_index = _pack(full & any_visible, n)
 
-    # Fast mask needs hole-free documents (checked below) and non-decreasing ids (running max = previous document).
+    # The fast mask needs hole-free documents and non-decreasing ids.
     positions = torch.arange(n * block, device = documents.device).expand(b, -1)
     previous = torch.cat([ids.new_full((b, 1), -2), ids.cummax(dim = 1)[0][:, :-1]], dim = 1)
     starts = torch.where((ids != previous) & (ids >= 0), positions, 0).cummax(dim = 1)[0]
@@ -1468,8 +1415,7 @@ def _qsa_document_block_mask(documents):
 
 
 def _mark_block_mask_dynamic(block_mask):
-    # Block counts and the mask_mod's per-token tables change with the batch length: unmarked, the compiled flex
-    # recompiled again the first time the number of 128-token blocks changed.
+    # Block counts and mask tables change with the batch length: unmarked, the compiled flex recompiles.
     for name in ("kv_num_blocks", "full_kv_num_blocks", "q_num_blocks", "full_q_num_blocks"):
         tensor = getattr(block_mask, name, None)
         if isinstance(tensor, torch.Tensor) and tensor.dim() >= 1:
@@ -1554,8 +1500,7 @@ def _doc_dense_attention(query, key, value, documents, scaling):
 
 @torch.compiler.disable
 def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, carry = ()):
-    # `carry`: the caller's tensors live across this graph break. Its resume restarts from them, and an output of
-    # a graph without AOTAutograd's dynamic-dim propagation (older torch) would compile its token length static.
+    # Unmarked, `carry` tensors crossing this graph break may compile their token length static on older torch.
     for tensor in carry:
         torch._dynamo.maybe_mark_dynamic(tensor, 1)
     seq = query.shape[2]
@@ -1597,8 +1542,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     # Dense-causal rows skip this check: calling it graph-breaks once per layer.
     use_doc_flex = (cache is None and kwargs.get("unsloth_qsa_dense_causal") is not True
                     and _qsa_doc_flex_ok(self, hidden_states, attention_mask, kwargs))
-    # Read sizes after the break: ints carried into a graph-break resume compile static, so the second
-    # batch length recompiled every layer's resume.
+    # Read sizes after the break: ints carried into a graph-break resume compile static and recompile.
     input_shape = hidden_states.shape[:-1]
     if use_doc_flex:
         hidden_shape = (*input_shape, -1, self.head_dim)
@@ -1613,7 +1557,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
         if query_states.dtype != value_states.dtype:
             query_states = query_states.to(value_states.dtype)
             key_states = key_states.to(value_states.dtype)
-        # Only `self`, `gate` and a dtype cross the attend's graph break (carried tensors get their token dim marked).
+        # Only `self`, `gate` and a dtype cross the attend's graph break, which marks `gate`'s token dim.
         out_dtype = value_states.dtype
         attn_output = _qsa_doc_flex_attend(self, query_states, key_states, value_states, attention_mask, self.scaling,
                                            (gate,))
@@ -1660,14 +1604,13 @@ def _topk_forward_matches(function, markers):
         source = inspect.getsource(inspect.unwrap(function))
     except (OSError, TypeError, ValueError):
         return False
-    # A tuple marker matches when any one of its spellings is present.
     return all(any(x in source for x in m) if isinstance(m, tuple) else m in source for m in markers)
 
 
 _TOPK_INDEXER_MARKERS = (
     # 5.27 appends `, **kwargs` to both calls; the helpers do not read it.
     "prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail",
-    # transformers after 5.27.1 writes the same product as an einsum.
+    # transformers after 5.27.1 writes this product as an einsum.
     (
         "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
         'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())',

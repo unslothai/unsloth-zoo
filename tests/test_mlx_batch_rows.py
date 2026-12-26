@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Per-layer embedding tables read from the checkpoint while a model trains: same rows, no table in memory, put back after."""
 
 import contextlib
 import gc
@@ -73,7 +58,7 @@ def model(request, tmp_path, monkeypatch):
 
 
 def _compiled(model, batches):
-    """What a compiled call of the table in memory gives: on some CPUs MLX rounds a 4-bit row differently there."""
+    """On some CPUs MLX rounds a 4-bit row differently when compiled."""
     step = mx.compile(lambda ids: model(ids), inputs = [model.state])
     rows = [step(ids) for ids in batches]
     mx.eval(rows)
@@ -149,7 +134,7 @@ GB = 10 ** 9
 
 @pytest.fixture
 def auto(model, monkeypatch):
-    """A run that decides by itself: `mac.peak` is what a step needed, `mac.swap` what macOS wrote to swap during it."""
+    """`mac.peak`: what a step needed; `mac.swap`: what macOS wrote to swap during it."""
     from types import SimpleNamespace
     from unsloth_zoo.mlx import _memory
 
@@ -177,7 +162,7 @@ def test_a_table_that_fits_is_never_read_from_disk(model, auto):
     assert not auto.said
 
 
-# GB that macOS wrote to swap in each step of real runs of Gemma 4 E2B 4-bit on a 7 GB M1; the table is 1.32 GB.
+# GB swapped per step on a 7 GB M1 (Gemma 4 E2B 4-bit); the table is 1.32 GB.
 @pytest.mark.parametrize("name, swap, moves", [
     ("1 x 512 tokens", (0.508, 0.0, 0.205, 0.115, 0.095, 0.0, 0.0), None),
     ("1 x 2048 tokens", (0.0,) * 6, None),
@@ -218,7 +203,7 @@ def test_a_table_leaves_after_steps_that_needed_more_than_there_is(model, auto, 
     with batch_rows.tables_on_disk(model, auto.said.append) as tables:
         step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
         auto.peak, auto.swap = peak, swap
-        for number in range(1, 5):  # the compiled step carries on with the rows
+        for number in range(1, 5):
             assert mx.array_equal(step(ids), expected).item()
             tables.after_step()
             assert bool(tables.on_disk()) is (number >= steps)

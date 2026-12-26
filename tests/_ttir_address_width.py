@@ -1,31 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Test helper: compile Triton kernels for a CUDA target on a CPU-only host and find 32-bit
-products that feed a pointer offset.
-
-``compile_only()`` patches the Triton driver so every ``kernel[grid](...)`` launch compiles
-(warmup) instead of running, and records each kernel's TTIR. ``narrow_products(ttir)`` runs an
-interval analysis over the TTIR and returns every i32 ``arith.muli`` / ``arith.shli`` whose
-mathematical result can leave the int32 range and that reaches the offset operand of a
-``tt.addptr``. Known ranges: constants, ``tt.make_range``, program ids (x below 2**31, y and z
-below 65536, the CUDA grid limits), ``scf.for`` induction variables between their bounds, and
-everything derived from those by arithmetic; any other value (kernel arguments, loads, loop
-carried values) spans its whole type. A kernel's int64 specialization is clean when this
-returns nothing."""
+"""Finds i32 products feeding pointer offsets in CPU-compiled CUDA kernels."""
 
 from __future__ import annotations
 
@@ -63,7 +39,6 @@ def _full(width):
 
 
 def _strip_loc(text):
-    """Drop every balanced loc(...) attribute."""
     out, i = [], 0
     while True:
         j = text.find("loc(", i)
@@ -91,10 +66,7 @@ class _Op(SimpleNamespace):
 
 
 def _parse(ttir):
-    """Map each SSA value to its defining op (name, operands, result type, raw text).
-
-    MLIR numbers values per region, so sibling regions (scf.if / else, consecutive loops, reduce bodies)
-    reuse names: each definition gets a unique key, and operands resolve through the enclosing regions."""
+    """MLIR reuses SSA names in sibling regions."""
     defs = {}
     scopes = [{}]
     counts = {}
@@ -138,7 +110,7 @@ def _parse(ttir):
                 scopes.append({})
             continue
         name, count, opname, rest = m.groups()
-        # Result type: the text after the last " : " (and after "->" for casts / splats).
+        # Result type follows the last " : " (and "->" or "to" for casts).
         typ = rest.rsplit(" : ", 1)[-1] if " : " in rest else rest
         if "->" in typ:
             typ = typ.rsplit("->", 1)[-1]
@@ -181,7 +153,7 @@ class _Ranges:
         self.memo = {}
 
     def math(self, name):
-        """Mathematical (unwrapped) interval of the value's defining op."""
+        """Mathematical (unwrapped) interval."""
         if name in self.memo:
             return self.memo[name]
         self.memo[name] = _full(_width(self.defs[name].type)) if name in self.defs else I64
@@ -190,7 +162,7 @@ class _Ranges:
         return result
 
     def value(self, name):
-        """Interval the stored value can take: wrapped results span the whole type."""
+        """Wrapped results span the whole type."""
         op = self.defs.get(name)
         lo, hi = self.math(name)
         full = _full(_width(op.type)) if op is not None else I64
@@ -298,7 +270,6 @@ class _Ranges:
 
 
 def narrow_products(ttir):
-    """[(line, interval)] for each i32 multiply / shift that can wrap and reaches an addptr offset."""
     defs = _parse(ttir)
     ranges = _Ranges(defs)
     roots = []
@@ -324,7 +295,6 @@ def narrow_products(ttir):
 
 
 class _FakeDriver:
-    """Active-driver stand-in: compile for a CUDA target, never touch a device."""
 
     def __init__(self, capability):
         from triton.backends.compiler import GPUTarget
@@ -349,28 +319,24 @@ class _FakeDriver:
 
 @contextlib.contextmanager
 def compile_only(capability = 100, shared_memory = 232448):
-    """Within the block, Triton launches compile for sm<capability> and record TTIR instead of running.
-
-    Yields a dict {kernel name: [ttir, ...]} (one entry per specialization compiled); its "__grids__"
-    entry lists (kernel name, launch grid) for every launch."""
+    """__grids__ in the yielded dict lists (kernel name, launch grid) per launch."""
     from triton.runtime import driver
     from triton.runtime.jit import JITFunction
 
     compiled = {}
     grids = []
     real_run = JITFunction.run
-    # The private slot, not driver.active: a host without a usable CUDA driver cannot create one.
+    # Not driver.active: a host without a usable CUDA driver cannot create one.
     real_driver = driver._active
 
-    # The fake target's binaries land in each kernel's device-0 cache (and the attn_gym tuners keep
-    # winners picked under it); both are restored on exit so later real launches compile for the real GPU.
+    # Restore device caches and tuner winners so real launches compile for the real GPU.
     device_caches = {}
     winners = {}
 
     def run(self, *args, grid, warmup, **kwargs):
         if self not in device_caches and hasattr(self, "device_caches"):
             device_caches[self] = dict(self.device_caches)
-            # Clear so the binder is rebuilt for the fake target, not reused from a real-GPU device-0 entry.
+            # Clear so the binder is rebuilt for the fake target.
             self.device_caches.clear()
         launch_grid = grid(dict(zip(self.arg_names, args), **kwargs)) if callable(grid) else grid
         grids.append((self.fn.__name__, tuple(launch_grid) + (1,) * (3 - len(launch_grid))))

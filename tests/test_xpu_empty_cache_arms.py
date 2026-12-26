@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
 
-"""Checkpointing and patch_model_and_tokenizer free XPU cache via torch.xpu, not torch.cuda."""
-
 from __future__ import annotations
 
 import ast
@@ -55,7 +53,6 @@ def test_unpatch_releases_through_xpu(monkeypatch, calls):
 
 
 def _patch_model_final_release():
-    """patch_model_and_tokenizer's closing release statement, sliced with ast."""
     tree = ast.parse((ROOT / "patching_utils.py").read_text(encoding = "utf-8"))
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "patch_model_and_tokenizer")
     node = next(
@@ -68,7 +65,6 @@ def _patch_model_final_release():
 
 
 def _helper(gc):
-    """unsloth_zoo/_gc_passes.py loaded on its own (no torch import), reading `gc`."""
     path = ROOT / "_gc_passes.py"
     if not path.exists():
         return None
@@ -80,7 +76,7 @@ def _helper(gc):
 
 
 class _FakeGC:
-    """Int or None: a pass ran; `skip`: another thread was collecting, so it returned 0."""
+    """`skip`: another thread was collecting, so the pass returned 0."""
 
     def __init__(self, script, callbacks = ()):
         self.script = iter(script)
@@ -121,20 +117,18 @@ def test_patch_model_and_tokenizer_releases_through_the_active_backend(device_ty
 @pytest.mark.parametrize(
     "found,expected",
     [([5, 0, 7], 2), ([0, 9, 9], 1), ([4, 2, 1], 3), ([None, None, None], 3),
-     # A pass skipped for another thread's collection returns 0 too; it is not proof the heap is quiet.
+     # A pass skipped for another thread's collection returns 0 too, proving nothing.
      (["skip", 0, 9], 2), (["skip", "skip", "skip"], 3)],
 )
 def test_patch_model_and_tokenizer_stops_once_a_pass_finds_nothing(found, expected):
-    # A full pass that ran and found nothing changed nothing, so the next one cannot find anything either.
     seen = []
     fake_torch = SimpleNamespace(cuda = SimpleNamespace(empty_cache = lambda: seen.append("cuda")))
     _release(_FakeGC(found), fake_torch, "cuda")
-    # empty_cache still follows every collect that ran.
     assert seen == ["cuda"] * expected
 
 
 def test_patch_model_and_tokenizer_keeps_every_pass_when_gc_callbacks_are_registered():
-    # A gc callback runs around each pass and may drop references, so a 0 no longer proves the heap is quiet.
+    # A gc callback may drop references, so a 0 no longer proves the heap is quiet.
     seen = []
     fake_torch = SimpleNamespace(cuda = SimpleNamespace(empty_cache = lambda: seen.append("cuda")))
     _release(_FakeGC([0, 0, 0], callbacks = [print]), fake_torch, "cuda")
@@ -142,7 +136,6 @@ def test_patch_model_and_tokenizer_keeps_every_pass_when_gc_callbacks_are_regist
 
 
 def test_patch_model_and_tokenizer_keeps_collecting_while_another_thread_collects():
-    # Thread A is inside a collection, so the first pass returns 0; we must keep collecting.
     started, release = threading.Event(), threading.Event()
 
     class Slow:
@@ -177,7 +170,6 @@ def test_patch_model_and_tokenizer_keeps_collecting_while_another_thread_collect
         for _ in range(5):
             Ours()
         _release(real_gc, fake_torch, "cuda")
-        # Skipped, then found ours, then quiet.
         assert seen == ["cuda"] * 3
         assert not any(type(o) is Ours for o in real_gc.get_objects())
     finally:
