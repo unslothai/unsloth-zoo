@@ -10284,8 +10284,37 @@ pass
 _MERGED_ROLLOUT_FOLD_CHUNK_BYTES = 64 << 20
 
 
-def _merged_rollout_fold(W, module, adapter):
-    """fp32 row chunks round once: CUDA bf16 addmm rounds s * B @ A to bf16 before adding W."""
+def _merged_rollout_by_chance():
+    """Folds round by chance, so updates below half a 16-bit step reach the rollout on average (to nearest they are
+    dropped until they have grown). UNSLOTH_MERGE_ROUNDING=nearest, the switch of the 16-bit exports, turns it off."""
+    from .saving_utils import _merge_rounding_mode
+    return _merge_rounding_mode() != "nearest"
+pass
+
+
+def _merged_rollout_keys(state):
+    """The draw of each folded weight: a function of the weight's place in the model and the trainer's step (0 outside
+    one), so a repeated or resumed run and every rank that folds a copy round alike. None: to nearest."""
+    if not _merged_rollout_by_chance(): return [None] * len(state.entries)
+    import zlib
+    trainer = getattr(state.model_ref(), "_unsloth_rollout_trainer", None)
+    trainer = trainer() if trainer is not None else None
+    step = int(getattr(getattr(trainer, "state", None), "global_step", 0) or 0)
+    return [zlib.crc32(f"{i}.{step}".encode("utf-8")) for i in range(len(state.entries))]
+pass
+
+
+def merged_rollout_keeps_lora(model):
+    """True when every LoRA layer of this model is folded for its vLLM rollouts, and by chance rounding: the policy vLLM
+    samples then carries the whole update, so the trainer should not round its own away."""
+    if not _merged_rollout_by_chance(): return False
+    state = prepare_merged_rollout(model)
+    return state is not None and not state.rest
+pass
+
+
+def _merged_rollout_fold(W, module, adapter, key):
+    """fp32 row chunks round once: CUDA bf16 addmm rounds s * B @ A to bf16 before adding W. key: None rounds to nearest."""
     # All Unsloth Zoo code licensed under LGPLv3
     A, B = _merged_rollout_adapter_weights(module, adapter)
     A = A.to(W.dtype).float()
@@ -10294,7 +10323,11 @@ def _merged_rollout_fold(W, module, adapter):
     rows = max(1, _MERGED_ROLLOUT_FOLD_CHUNK_BYTES // (4 * W.shape[1]))
     for start in range(0, W.shape[0], rows):
         part = W[start:start + rows]
-        part.copy_(torch.addmm(part.float(), B[start:start + rows], A, alpha = s))
+        merged = torch.addmm(part.float(), B[start:start + rows], A, alpha = s)
+        if key is not None:
+            from .saving_utils import _stochastic_round
+            merged = _stochastic_round(merged, W.dtype, f"{key}.{start}")
+        part.copy_(merged)
 pass
 
 
@@ -10380,14 +10413,14 @@ def _merged_rollout_expert_refusal(name, module, adapter, fold_experts):
 pass
 
 
-def _merged_rollout_exact_target(ExactFoldTarget, module, W, adapter):
+def _merged_rollout_exact_target(ExactFoldTarget, module, W, adapter, key = None):
     """[E, N, K] view of W with A_e [R, K], B_e [N, R]; dense E = 1; PEFT experts store A as [r * E, in]."""
     # All Unsloth Zoo code licensed under LGPLv3
     A, B = _merged_rollout_adapter_weights(module, adapter)
     A = A.to(W.dtype)
     B = B.to(W.dtype)
     if not _merged_rollout_is_param_wrapper(module):
-        return ExactFoldTarget(W.unsqueeze(0), A.unsqueeze(0), B.unsqueeze(0), module.scaling[adapter])
+        return ExactFoldTarget(W.unsqueeze(0), A.unsqueeze(0), B.unsqueeze(0), module.scaling[adapter], key)
     E = W.shape[0]
     rank = A.shape[0] // E
     from unsloth_zoo.temporary_patches.moe_utils import moe_lora_b_layout_for_wrapper, LORA_B_LAYOUT_RANK_MAJOR
@@ -10397,7 +10430,7 @@ def _merged_rollout_exact_target(ExactFoldTarget, module, W, adapter):
     else:
         b = B.reshape(B.shape[0], E, rank).permute(1, 0, 2)
     w = W if getattr(module, "_did_swap_in_out_features", False) else W.transpose(1, 2)
-    return ExactFoldTarget(w, a, b, module.scaling[adapter])
+    return ExactFoldTarget(w, a, b, module.scaling[adapter], key)
 pass
 
 
@@ -10407,14 +10440,20 @@ def _merged_rollout_exact_fold(state, adapter):
     device = state.entries[0][1].device
     if state.stream is None: state.stream = torch.cuda.Stream(device = device)
     # A / B are cast once and held until the unfold, so the delta is recomputed from the same bits.
-    targets = [_merged_rollout_exact_target(ExactFoldTarget, module, W, adapter) for module, W, _ in state.entries]
+    targets = [
+        _merged_rollout_exact_target(ExactFoldTarget, module, W, adapter, key)
+        for (module, W, _), key in zip(state.entries, _merged_rollout_keys(state))
+    ]
     state.exact_targets = targets
     state.fixup = exact_fold(targets, stream = state.stream)
-    _merged_rollout_log_once(
-        f"Unsloth: exact merged rollout restores {state.fixup['bad']:,} of {state.fixup['elements']:,} weights "
-        f"({100 * state.fixup['bad'] / max(state.fixup['elements'], 1):.2f}%) from a "
-        f"{state.fixup.get('store_bytes', 0) / 2**20:.1f} MB host store."
-    )
+    if state.fixup["bad"] and "exact restore" not in _MERGED_ROLLOUT_LOGGED:
+        # Once per process: the numbers change with every step.
+        _MERGED_ROLLOUT_LOGGED.add("exact restore")
+        print(
+            f"Unsloth: exact merged rollout restores {state.fixup['bad']:,} of {state.fixup['elements']:,} weights "
+            f"({100 * state.fixup['bad'] / max(state.fixup['elements'], 1):.2f}%) from a "
+            f"{state.fixup.get('store_bytes', 0) / 2**20:.1f} MB host store."
+        )
 pass
 
 
@@ -10489,8 +10528,8 @@ def merged_rollout(state):
                     else:
                         _merged_rollout_refresh_pristine(state)
                         # W == P bit for bit here.
-                        for module, W, P in state.entries:
-                            _merged_rollout_fold(W, module, adapter)
+                        for (module, W, P), key in zip(state.entries, _merged_rollout_keys(state)):
+                            _merged_rollout_fold(W, module, adapter, key)
                 _merged_rollout_synchronize(state)
                 _MERGED_ROLLOUT_STATS["folds"] += 1
             yield

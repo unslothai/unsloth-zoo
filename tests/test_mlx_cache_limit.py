@@ -43,9 +43,9 @@ def _trainer(**args):
 
 def test_the_cache_follows_the_step_and_is_restored(machine):
     trainer = _trainer()
-    assert machine.cache == int(5.5 * GB)  # nothing is known before the first step
+    assert machine.cache == int(5.5 * GB)
     trainer._limit_buffer_cache()
-    assert machine.cache == 2 * GB  # what the step added
+    assert machine.cache == 2 * GB
     machine.peak = 4 * GB
     trainer._limit_buffer_cache()
     assert machine.cache == 3 * GB
@@ -95,7 +95,6 @@ MEMORY = int(7.6 * GB)  # what the process had before the run
 
 @pytest.fixture
 def memory(machine, monkeypatch):
-    """The memory limits a run sets, in order."""
     limits = [MEMORY]
 
     def set_memory_limit(limit):
