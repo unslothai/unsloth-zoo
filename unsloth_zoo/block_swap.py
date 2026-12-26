@@ -904,10 +904,12 @@ def _held(p):
 
 
 def _wraps(t):
+    """A tensor around other tensors (torchao FP8 / int8): no bytes of its own, and `.data` is a new wrapper."""
     return hasattr(type(t), "__tensor_flatten__") and getattr(t, "_local_tensor", None) is None
 
 
 def _tensors(t):
+    """The tensors that own t's bytes: the ones inside a wrapper, else t itself."""
     if not _wraps(t):
         return [t]
     return [inner for name in t.__tensor_flatten__()[0] for inner in _tensors(getattr(t, name))]
@@ -931,6 +933,7 @@ def _rewrapped(t, values):
 
 
 def _slots_of(index, p):
+    """Where p's bytes are in a block's `params` (several tensors for a wrapper), None if it does not swap p."""
     found = [index.get(id(t)) for t in _tensors(_held(p))] if p is not None else [None]
     return None if None in found else found
 
@@ -1103,6 +1106,7 @@ class _Block:
             self.set_disk(refs)
 
     def wrap_on_card(self):
+        """A wrapper made in host RAM says it is on the CPU, and has no setter: make it again around its card."""
         done = {}
         for m, name, k in self.where if self.wrapped else ():
             p = m._parameters[name]
