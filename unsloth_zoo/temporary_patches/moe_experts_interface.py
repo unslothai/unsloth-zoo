@@ -10,6 +10,8 @@ import weakref
 import torch
 import torch.nn as nn
 
+from unsloth_zoo.packed_experts import is_new_packed_expert_param
+
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import patch_function, logger
 
@@ -18,6 +20,7 @@ UNSLOTH_EXPERTS_IMPLEMENTATION = "unsloth"
 __all__ = [
     "UNSLOTH_EXPERTS_IMPLEMENTATION",
     "expert_forward_is_handled",
+    "runs_packed_ungated_experts",
     "unsloth_experts_forward",
     "patch_experts_interface",
 ]
@@ -58,6 +61,26 @@ def expert_forward_is_handled(module: nn.Module) -> bool:
     config = getattr(module, "config", None)
     implementation = getattr(config, "_experts_implementation", None)
     return implementation == UNSLOTH_EXPERTS_IMPLEMENTATION
+
+
+def runs_packed_ungated_experts(module) -> bool:
+    """Ungated experts routed through unsloth's forward: their packed stacks (NVFP4 / FP8) may stay packed."""
+    return (
+        hasattr(getattr(type(module), "forward", None), "__wrapped__")
+        and getattr(module, "has_gate", True) is False
+        and not getattr(module, "has_bias", False)
+        and not getattr(module, "has_post_expert_norm", False)
+        and getattr(getattr(module, "config", None), "_experts_implementation", None) == UNSLOTH_EXPERTS_IMPLEMENTATION
+        and _moe_utils_module().is_ungated_experts(module)
+    )
+
+
+def _packed_ungated_experts(module) -> bool:
+    # Merging a LoRA held by one stack only decodes that stack.
+    params = module._parameters
+    return "up_proj" in params and "gate_proj" not in params and any(
+        is_new_packed_expert_param(params.get(name)) for name in ("up_proj", "down_proj")
+    )
 
 
 _LAZY = {}
@@ -121,7 +144,7 @@ def _holds_packed_4bit_experts(model) -> bool:
         for module in model.modules():
             for name in _EXPERT_STACK_NAMES:
                 param = module._parameters.get(name) if hasattr(module, "_parameters") else None
-                if param is not None and type(param).__name__ == "Params4bit":
+                if param is not None and (type(param).__name__ == "Params4bit" or is_new_packed_expert_param(param)):
                     return True
     except Exception:
         return False
@@ -210,7 +233,7 @@ def interface_route_reads_stash(module) -> bool:
     config = getattr(module, "config", None)
     if getattr(config, "_experts_implementation", None) != UNSLOTH_EXPERTS_IMPLEMENTATION:
         return False
-    return _dense_standard_experts(module)
+    return _dense_standard_experts(module) or _packed_ungated_experts(module)
 
 
 def _checkpoint_routing(module, top_k_index, top_k_weights):
@@ -257,6 +280,11 @@ def unsloth_experts_forward(
         if _DECODING_DEPTH and _TRANSFORMERS_BATCHED_MM is not None and not torch.is_grad_enabled():
             return _TRANSFORMERS_BATCHED_MM(self, hidden_states, top_k_index, top_k_weights)
         return _TRANSFORMERS_GROUPED_MM(self, hidden_states, top_k_index, top_k_weights)
+    if _packed_ungated_experts(self):
+        moe_utils = _moe_utils_module()
+        top_k_index, top_k_weights = _checkpoint_routing(self, top_k_index, top_k_weights)
+        out = moe_utils.forward_native_grouped_mm(self, hidden_states, top_k_index, top_k_weights)
+        return out.to(hidden_states.dtype)
     if _dense_standard_with_expert_lora(self):
         # transformers' grouped_mm ignores the expert LoRA stash; the moe_utils backends apply it.
         return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)

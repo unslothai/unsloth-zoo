@@ -123,9 +123,11 @@ jobs:
         run: python -m pytest tests/test_mlx_compile_reports.py -v -rs
 
       - name: tests/test_mlx_cache_limit.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_cache_limit.py -v -rs
 
       - name: tests/test_mlx_qwen4_published_pictures.py
+        if: matrix.part == 1
         run: python -m pytest tests/test_mlx_qwen4_published_pictures.py -v -rs
 
       - name: tests/test_mlx_batch_rows.py

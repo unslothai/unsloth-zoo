@@ -200,11 +200,36 @@ try:
     check(True, "reuse_gathered accepts the fresh gather")
 except RuntimeError as e:
     check(False, f"reuse_gathered refused the fresh gather: {e}")
+
+# 8. every rank folds its own copy of the base with the gathered adapters: chance rounding draws alike on all of them
+import types  # noqa: E402
+
+m = build()
+m.layer.base_layer.weight = nn.Parameter((torch.randn(16, 8) * 0.03).bfloat16(), requires_grad=False)
+m.layer.scaling = {"default": 2.0}
+W = m.layer.base_layer.weight
+base = W.detach().clone()
+state = types.SimpleNamespace(entries=[(m.layer, W, base)], model_ref=lambda: m)
+folds = []
+for step in (5, 5, 6):
+    trainer = types.SimpleNamespace(state=types.SimpleNamespace(global_step=step))
+    m._unsloth_rollout_trainer = lambda: trainer
+    with torch.no_grad():
+        m.layer.lora_B["default"].weight._local_tensor.mul_(1e-3 if not folds else 1.0)
+        vu._lora_state_dict(m)
+        W.copy_(base)
+        vu._merged_rollout_fold(W, m.layer, "default", vu._merged_rollout_keys(state)[0])
+    folds.append(W.detach().clone())
+    both = [torch.empty_like(W) for _ in range(2)]
+    dist.all_gather(both, W.detach().contiguous())
+    check(torch.equal(both[0], both[1]) and not torch.equal(W, base), f"both ranks fold to the same bits at step {step}")
+check(torch.equal(folds[0], folds[1]) and not torch.equal(folds[0], folds[2]), "the draw repeats with the step and changes with it")
 os.environ.pop("UNSLOTH_FSDP2_MERGED_ROLLOUT")
 DTensor.full_tensor = orig
 dist.barrier()
 dist.destroy_process_group()
 print(f"[rank {rank}] ALL PASS", flush=True)
+os._exit(0)  # a C++ thread still running at interpreter exit can abort a rank after all checks passed
 '''
 
 
