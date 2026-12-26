@@ -2779,6 +2779,8 @@ def _padding_free_sample_packs(batches):
 class MLXTrainer:
     """MLX-native trainer for Apple Silicon, mirroring SFTTrainer's constructor API."""
 
+    _default_memory_limit = None  # (default limit, what macOS recommends, whether the user was told), in bytes
+
     config_class = MLXTrainingConfig
     preference_kind = None
 
@@ -5000,7 +5002,7 @@ class MLXTrainer:
     def _lift_memory_limit(self, needed, report=None):
         """Give a run that needs more than the default limit the limit from before it. Over its limit MLX waits for the GPU
         after every operation and keeps no freed buffer: up to 4.6 times the time per step, for 2% less memory."""
-        if getattr(self, "_default_memory_limit", None) is None:
+        if self._default_memory_limit is None:
             return
         limit, recommended, told = self._default_memory_limit
         if limit and needed > limit:
@@ -5758,8 +5760,9 @@ class MLXTrainer:
             if self.is_main_process:
                 self._setup_report_to_callbacks()
             with self._tables_on_disk(_main_print) as self._batch_rows:
-                _PEAK.mark()
-                self._lift_memory_limit(mx.get_active_memory())
+                if self._default_memory_limit is not None:
+                    _PEAK.mark()
+                    self._lift_memory_limit(mx.get_active_memory())
                 return self._train_inner()
         finally:
             # The correction belongs to this run only.
@@ -9010,7 +9013,7 @@ class MLXTrainer:
             mx.eval(*eval_targets)
             if _keep_layers is not None and _grpo_skip is None:
                 _keep_layers.observe(_keep_shape, shared_prompt_ratio(batch_data))
-            _needed, _tables = _PEAK.since_mark(), self._batch_rows
+            _needed, _tables = _PEAK.since_mark() if self._default_memory_limit is not None else 0, self._batch_rows
             _tables_moved = _tables is not None and len(_tables.moved)
             if _tables is not None:
                 _tables.after_step()
