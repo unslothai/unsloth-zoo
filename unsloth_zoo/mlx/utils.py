@@ -1,5 +1,21 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""MLX utilities for Apple Silicon training: CCE and baseline CE losses, batching, weight helpers, and LoRA/merged model
+save, load and export to safetensors, GGUF, HuggingFace Hub."""
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -74,6 +90,7 @@ _MLX_NORM_OUTPUT_CAST_STATE = _MLXNormOutputCastState()
 
 
 def _mlx_norm_path_part_is_norm(part: str) -> bool:
+    # "norm" matches RMSNorm/LayerNorm/input_layernorm; ln_* covers GPT-2/GPT-OSS.
     return "norm" in part or part.startswith("ln_") or part == "ln_f"
 
 
@@ -172,6 +189,7 @@ def _has_mlx_parameterized_non_norm_children(module) -> bool:
 
 
 def is_mlx_norm_output_cast_candidate(module_path, module) -> bool:
+    """Return whether a custom module itself produces norm-like output."""
     _mx, _nn, tree_flatten = _mlx_norm_runtime()
     base_norm_classes = tuple(
         cls for cls in (getattr(_nn, "RMSNorm", None), getattr(_nn, "LayerNorm", None))
@@ -352,7 +370,9 @@ def restore_mlx_norm_output_cast_state(snapshot) -> None:
 
 
 def set_mlx_norm_output_cast_to_input_dtype(enabled: bool, model=None) -> None:
-    """Patches norm classes process-wide: overlapping runs in one process are unsafe; snapshot and restore the state."""
+    """Toggles casting norm outputs back to activation dtype, so fp32 norms do not inflate LoRA/QLoRA memory; patches
+    norm classes process-wide, so overlapping runs in one process are unsafe; bracket changes with
+    snapshot_mlx_norm_output_cast_state and restore_mlx_norm_output_cast_state."""
     with _MLX_NORM_OUTPUT_CAST_STATE.lock:
         try:
             from . import compile as _mlx_compile
@@ -369,7 +389,9 @@ def set_mlx_norm_output_cast_to_input_dtype(enabled: bool, model=None) -> None:
         _set_mlx_norm_output_cast_classes(enabled, norm_classes)
 
 
-# MLX raises on backward through a gather/scatter index; detaching indices changes no forward value.
+# MLX raises instead of returning zero on backward through a gather/scatter index, aborting graphs that derive indices
+# from activations (MoE routing, SwitchGLU gather-sort, GLM-5.x sparse mask); detaching changes no forward value;
+# producers, consumers and integer __getitem__ keys are detached.
 _MLX_INDEX_PRODUCERS = ("argpartition", "argsort", "argmax", "argmin")
 _MLX_INDEX_CONSUMERS = {  # index-argument positions, by op
     "take": (1,), "take_along_axis": (1,), "put_along_axis": (1,),
@@ -377,12 +399,14 @@ _MLX_INDEX_CONSUMERS = {  # index-argument positions, by op
 _MLX_INDEX_KEYWORDS = frozenset(("indices", "lhs_indices", "rhs_indices"))
 _MLX_INDEX_OP_NAMES = _MLX_INDEX_PRODUCERS + tuple(_MLX_INDEX_CONSUMERS)
 _MLX_INDEX_GRADIENT_LOCK = threading.RLock()
-# Runs still needing mlx.core wrapped: process-wide and guarded by the lock, as unpatching is process-wide.
+# Physical depth (runs still needing mlx.core wrapped) is global under the lock since unpatching is process-wide; the logical depth below is context-local.
 _MLX_TRAINING_PATCH_DEPTH = 0
-# Whether this context is inside a training step: a global would let one thread's eval clear another's flag.
+# Logical depth (is this context inside a training step) is a ContextVar, since a global fails both ways: never cleared
+# makes evals read as training; always cleared lets one eval clear another's flag, sending a GLM-5.x call with no
+# use_kernel to the fused kernel (no VJP); covers threads and asyncio Tasks.
 _MLX_TRAINING_ACTIVE_DEPTH = contextvars.ContextVar(
     "unsloth_mlx_training_active_depth", default=0)
-# Tuple, not list: a mutable ContextVar default is shared by every context that never set one.
+# Tuple, not list: a mutable ContextVar default is shared by every context that never set one, which puts the stack back in global scope.
 _MLX_TRAINING_PAUSE_STACK = contextvars.ContextVar(
     "unsloth_mlx_training_pause_stack", default=())
 # MLX differentiates integer arrays, so only real index positions are detached.
@@ -476,7 +500,8 @@ def _carry_window_masks(outer, inner):
 
 
 class _PaddingFreeLayout(NamedTuple):
-    """Flat [1, total] <-> right-padded [num_rows, span]; slots[n] is token n's padded position; total >= span."""
+    """Flat stream [1, total] <-> right-padded rows [num_rows, span]; slots[n] is token n's padded position, injective.
+    total >= span, so a backbone that crops a mask to the flat length leaves it whole."""
     slots: mx.array
     num_rows: int
     span: int
@@ -491,7 +516,8 @@ def _padding_free_layout(slots, row_mask):
 
 
 def _padding_free_capacity(tokens, num_rows, span):
-    """At least span, rounded to 64; None below an eighth saved, where scatter and gather cost more than padding."""
+    """Flat capacity for a (family, width): at least span and rounded to 64; None below an eighth saved, where the
+    per-mixer scatter and gather cost more than the padding."""
     capacity = -(-max(tokens, span, 1) // 64) * 64
     return capacity if capacity * 8 <= num_rows * span * 7 else None
 
@@ -527,7 +553,8 @@ def _wrap_create_causal_mask(original):
 
 
 def _windowed_attention(sdpa, q, k, v, scale, window, block):
-    # Blocks fold into the batch: per-block slices would exceed Metal's kernel argument limit in the backward.
+    # Query blocks folded into the batch, each vs its own and the previous key block; per-block slices would fuse their
+    # full-size gradient scatters past Metal's kernel argument limit.
     B, T = q.shape[0], q.shape[-2]
     n = -(-T // block)
 
@@ -550,14 +577,14 @@ def _windowed_attention(sdpa, q, k, v, scale, window, block):
 
 
 def _windowing_pays(q, k, block):
-    # Skipped scores vs padded, folded q/k/v copies; 2.5 is empirical.
+    # Skipped scores vs padded, folded q/k/v copies; 2.5 measured on bf16 training attention.
     heads, T, dim = q.shape[1], q.shape[2], q.shape[3]
     padded = -(-T // block) * block
     skipped = heads * (T * T - 2 * block * padded)
     return skipped >= 2.5 * (heads + 2 * k.shape[1]) * padded * dim
 
 
-# mlx 0.32.4 trains head dims above 256 fused only on NAX; elsewhere its fallback builds all T x S scores.
+# mlx 0.32.4 trains head dims above 256 fused only on NAX; elsewhere its fallback builds all T x S scores at once.
 _FUSED_TRAINING_HEAD_DIM = 256
 _CHUNKED_ATTENTION_QUERIES = 512
 
@@ -570,7 +597,7 @@ def _chunking_bounds_scores(q, v, mask):
 
 
 def _query_chunked_attention(sdpa, q, k, v, scale, mask, block):
-    # Peak memory grows with T rather than T^2.
+    # Peak grows with T rather than T^2; wrapping chunks in mx.checkpoint measured no lower.
     T, S = q.shape[-2], k.shape[-2]
     n = -(-T // block)
     bounds = [T * i // n for i in range(n + 1)]
@@ -592,15 +619,16 @@ def _as_array_mask(q, k, mask):
     return mx.arange(S)[None] <= mx.arange(S - T, S)[:, None]
 
 
-# mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype; fp32 wins only at these sizes.
+# mlx 0.32.5 fused SDPA VJP keeps its P and dS tiles in input dtype; fp32 wins only at 2047+ queries and D64/128.
 _FP32_CAUSAL_HEAD_DIMS = frozenset((64, 128))
 _FP32_CAUSAL_MIN_QUERIES = 2047
-# Set by MLXTrainer under float16 loss scaling: scaled grads do not underflow, so fp32 only costs time.
+# Set by MLXTrainer under float16 loss scaling: scaled grads no longer underflow, so the fp32 route only costs time.
 _MLX_LOSS_SCALED_TRAINING = contextvars.ContextVar("unsloth_mlx_loss_scaled_training", default=False)
 
 
 def _fp32_runs_stock_kernels():
-    # NAX GPUs run fp32 attention on their NAX kernels only under TF32; otherwise the fp32 route can cost more.
+    # NAX GPUs run fp32 attention on their NAX kernels only under TF32; otherwise the fp32 forward and VJP GEMMs cost
+    # more than the unfused path at D128, and the forward no longer rounds like the stock one.
     from .attention import _stock_runs_nax, _tf32_enabled
 
     return _tf32_enabled() or not _stock_runs_nax()
@@ -620,12 +648,14 @@ def _fp32_attention(sdpa, q, k, v, scale, mask):
     return out.astype(q.dtype)
 
 
-# Vision head dims of the Qwen3-VL family (Qwen3.5 64, Qwen3-VL 72 and 80).
+# Vision head dims of the Qwen3-VL family (Qwen3.5 64, Qwen3-VL 72 and 80), all fused by mlx from 9 queries.
 _FP32_VISION_HEAD_DIMS = frozenset((64, 72, 80))
 
 
 def fused_vision_attention(q, k, v, *, scale):
-    """fp32 inputs inside a training step, stock dtype outside; on None the caller keeps its explicit path."""
+    """Mask-free fused SDPA for a vision chunk whose fallback is an explicit fp32 softmax: fp32 inputs inside a
+    training step, the stock fused forward outside one. Returns None, so the caller keeps its explicit path, when mlx
+    would not fuse the call, off the GPU, and under UNSLOTH_MLX_FP32_TRAIN_ATTENTION=0."""
     if not _fp32_attention_routes(q, k, v, None, _FP32_VISION_HEAD_DIMS):
         return None
     sdpa = mx.fast.scaled_dot_product_attention
@@ -639,7 +669,7 @@ def _wrap_training_sdpa(original):
     @wraps(original)
     def wrapper(q, k, v, *, scale, mask=None, **kwargs):
         T = q.shape[-2]
-        # mlx 0.32.4's fused VJP raises for <= 8 queries and for sinks: an array mask goes unfused.
+        # mlx 0.32.4's fused VJP raises for the vector kernel (<= 8 queries) and sinks: an array mask goes unfused.
         if (T <= 8 or kwargs.get("sinks") is not None) and (
                 mask is None or isinstance(mask, str) and mask == "causal") and mlx_training_patches_active():
             mask = _as_array_mask(q, k, mask)
@@ -650,7 +680,7 @@ def _wrap_training_sdpa(original):
                 block = max(_TRAINING_ATTENTION_BLOCK, window)
                 if _windowing_pays(q, k, block):
                     return _windowed_attention(original, q, k, v, scale, window, block)
-        # Disjoint by head dim: D64/D128 fp32 route, D > 256 query chunks, else stock.
+        # Disjoint by head dim, so each call takes at most one: D64/D128 fp32 route, D > 256 query chunks, else stock.
         if (all(value is None for value in kwargs.values()) and isinstance(mask, str) and mask == "causal"
                 and T >= _FP32_CAUSAL_MIN_QUERIES and mlx_training_patches_active()
                 and not _MLX_LOSS_SCALED_TRAINING.get()
@@ -708,7 +738,7 @@ def _set_mlx_train_qmm(enabled: bool) -> None:
 
 
 def acquire_mlx_training_patches() -> None:
-    """Reference-counted: mlx.core patches are process-wide, so an inner run must not unpatch an outer one."""
+    """Reference-counted because the mlx.core patches are process-wide while trainer runs are not, so an inner run must not unpatch an outer one."""
     global _MLX_TRAINING_PATCH_DEPTH
     with _MLX_INDEX_GRADIENT_LOCK:
         from .attention import install_sparse_attention_training
@@ -735,7 +765,9 @@ def release_mlx_training_patches() -> None:
 
 
 def pause_mlx_training_patches() -> bool:
-    """Clears only this context's flag; returns whether process-wide patches came off, for resume."""
+    """Pauses training patches around evaluation under model.eval(), which would otherwise take training paths; clears
+    only this context's flag; returns whether process-wide patches came off, which stay while another run needs them
+    (harmless, as evaluation takes no gradients)."""
     global _MLX_TRAINING_PATCH_DEPTH
     _MLX_TRAINING_PAUSE_STACK.set(
         _MLX_TRAINING_PAUSE_STACK.get() + (_MLX_TRAINING_ACTIVE_DEPTH.get(),))
@@ -751,7 +783,9 @@ def pause_mlx_training_patches() -> bool:
 
 
 def resume_mlx_training_patches(paused: bool) -> None:
-    """Increments, never assigns 1: another trainer may have acquired the patches during the pause."""
+    """Undoes pause_mlx_training_patches by increment, never assignment: if another trainer acquired during the pause,
+    assigning 1 would drop this run's reference and let that trainer's release unpatch mlx.core mid-differentiation.
+    Depth comes off this context's own stack, not a second acquire()."""
     global _MLX_TRAINING_PATCH_DEPTH
     with _MLX_INDEX_GRADIENT_LOCK:
         if paused:
@@ -774,7 +808,8 @@ _MLX_GELU_APPROX_FINITE_GRAD = None
 
 
 def _gelu_approx_finite_grad(x):
-    # Before mlx 0.32.5 fp16 grads are NaN for large |x|; clipping other dtypes can trip a shapeless compile bug.
+    # Before mlx 0.32.5 fp16 grads are NaN for |x| >= ~148 (4906 is this clipped body). Other dtypes stay plain:
+    # the clipped graph trips shapeless compile's stale-shape bug when first traced inside a gradient.
     if x.dtype != mx.float16:
         return 0.5 * x * (1 + mx.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
     t = mx.clip(x, -10, 10)
@@ -784,7 +819,7 @@ def _gelu_approx_finite_grad(x):
 
 
 def apply_gelu_approx_finite_grad() -> bool:
-    """Must run before a model is first traced: mx.compile'd callers keep the function they traced."""
+    """Idempotent. Must run before a model is first traced: mx.compile'd callers keep the function they traced."""
     global _MLX_GELU_APPROX_FINITE_GRAD
     activations = importlib.import_module("mlx.nn.layers.activations")
     if _MLX_GELU_APPROX_FINITE_GRAD is None:
@@ -815,6 +850,7 @@ def _get_transformer_layers(model):
 
 
 def _get_vision_encoder_layers(model):
+    """Finds vision tower encoder layers (e.g. SigLIP for Gemma3) at model.vision_tower.vision_model.encoder.layers, plus fallback paths for other VLM families."""
     vt = getattr(model, "vision_tower", None) or getattr(model, "vision_model", None)
     if vt is None:
         return None
@@ -836,12 +872,12 @@ def _get_vision_encoder_layers(model):
 
 
 def _detach_integer_arrays(value):
-    """mx.checkpoint makes every argument a primal, so token ids a layer embeds would be differentiated as indices."""
+    """mx.checkpoint makes every argument a primal of the recomputed function, so a layer that embeds the token ids it was handed derives a gather index."""
     if isinstance(value, list):
         return [_detach_integer_arrays(v) for v in value]
     if isinstance(value, tuple):
         detached = tuple(_detach_integer_arrays(v) for v in value)
-        # Rebuilding a NamedTuple as a plain tuple would break a layer's field access.
+        # A NamedTuple is a tuple subclass; rebuilding it as a plain tuple would turn a layer's payload.ids into an AttributeError.
         return type(value)(*detached) if hasattr(value, "_fields") else detached
     if isinstance(value, dict):
         return {k: _detach_integer_arrays(v) for k, v in value.items()}
@@ -870,7 +906,8 @@ def _entries(container):
 
 
 def _passthrough(x):
-    # Gives each returned write its own cotangent: mx.vjp skips stop_gradient outputs and seeds duplicates once.
+    # A Depends node (no copy) gives each returned write its own cotangent: mx.vjp skips a stop_gradient output,
+    # shifting the rest, and seeds an output returned twice only once.
     return mx.depends([x], [x])[0]
 
 
@@ -881,12 +918,14 @@ def _tie_shared_kv_cotangent(x, shared_kv):
 
 @_tie_shared_kv_cotangent.vjp
 def _tie_shared_kv_cotangent_vjp(primals, cotangents, outputs):
-    # Runs the K/V cotangent with this layer's backward; deferred, it keeps every borrower's T x T arrays alive.
+    # Only the source layer backward consumes the borrowed K/V cotangent; mx.eval defers it to there, keeping every
+    # borrowing layer T x T attention cotangents alive; the hidden state cotangent makes it run in place.
     d_x, d_shared_kv = cotangents
     return mx.depends(d_x, list(d_shared_kv)), d_shared_kv
 
 
 def _tie_to_hidden_state(args, shared_kv):
+    """Tie borrowed K/V to the layer's hidden-state input, when it has both."""
     if (not args or not isinstance(args[0], mx.array)
             or not isinstance(shared_kv, (tuple, list)) or not shared_kv
             or not all(isinstance(a, mx.array) for a in shared_kv)):
@@ -900,7 +939,7 @@ _GC_BYPASS_DEPTH = contextvars.ContextVar("unsloth_mlx_gc_bypass_depth", default
 
 @contextlib.contextmanager
 def gradient_checkpointing_bypassed():
-    """Checkpointed layers out of training run their own __call__ inside this context."""
+    """Checkpointed layers out of training run their own __call__ inside this context; generation enters it."""
     depth = _GC_BYPASS_DEPTH.get()
     _GC_BYPASS_DEPTH.set(depth + 1)
     try:
@@ -922,19 +961,20 @@ def checkpointed_layers(count):
 
 
 def exempt_from_gradient_checkpointing(model):
-    """For an inference engine sharing the layer classes, which would otherwise run the checkpoint wrapper."""
+    """Layers of ``model`` skip the class-level checkpoint wrapper, which an inference engine sharing the layer classes
+    would otherwise run, re-assigning its parameters, on every forward."""
     for _, module in model.named_modules():
         module._unsloth_no_checkpoint = True
     return model
 
 
-# The key dropout continues from while a VJP reruns a checkpointed layer; per context, as threads can train.
+# The key dropout continues from while a VJP runs a checkpointed layer again; per context, as threads can train at once.
 _DROPOUT_REPLAY = contextvars.ContextVar("unsloth_mlx_dropout_replay", default=None)
 _bernoulli = mx.random.bernoulli
 
 
 def _replayable_bernoulli(p=0.5, shape=None, key=None, **kwargs):
-    """nn.Dropout draws from this; MLX has no way to set its global key back to a traced one."""
+    """mx.random.bernoulli, which nn.Dropout draws from. MLX has no way to set its global key back to a traced one."""
     replay = _DROPOUT_REPLAY.get()
     if key is None and replay is not None:
         replay[0], key = mx.random.split(replay[0])  # as the global key steps
@@ -942,7 +982,8 @@ def _replayable_bernoulli(p=0.5, shape=None, key=None, **kwargs):
 
 
 def _checkpoint(fn):
-    """The VJP's second call of fn must draw the first call's dropout masks, or the gradient is wrong."""
+    """`mx.checkpoint` whose second call of ``fn``, in the VJP, draws the dropout masks of the first: with new masks the
+    gradient is not the gradient of the loss that was returned."""
     if callable(mx.random.state):  # the torch shim, whose checkpoint restores the RNG itself
         return mx.checkpoint(fn)
     replay = _DROPOUT_REPLAY.get()  # set when an outer checkpoint is repeating this one
@@ -964,7 +1005,7 @@ def _checkpoint(fn):
 
 def _patch_layer_class_for_gc(layer_cls):
     if getattr(layer_cls, '_orig_call', None) is not None:
-        return
+        return  # already patched
     mx.random.bernoulli = _replayable_bernoulli
     layer_cls._orig_call = layer_cls.__call__
     fn = layer_cls.__call__
@@ -982,9 +1023,11 @@ def _patch_layer_class_for_gc(layer_cls):
             if "shared_kv" in kwargs:
                 args, kwargs["shared_kv"] = _tie_to_hidden_state(
                     args, kwargs["shared_kv"])
-            # Layers can write into a dict or list later layers read; checkpoint copies arguments, so return the writes.
+            # Layers can write into a dict or list later layers read (Mistral Large 4's K/V, Inkling 2's residual
+            # history); the checkpoint copies its arguments, so return the writes.
             shared = _shared_containers(args, kwargs)
-            # Holding those containers in the closure would form a cycle through the MLX graph that Python's gc cannot see.
+            # The closure must not hold those containers: they get its outputs, a cycle through the MLX graph that
+            # Python's gc cannot see, which kept compiled traces and their layers alive.
             outer = (tuple(None if i in shared else a for i, a in enumerate(args)),
                      {k: None if k in shared else v for k, v in kwargs.items()})
             wrote = False
@@ -1018,7 +1061,7 @@ def _patch_layer_class_for_gc(layer_cls):
                         target[k:k + 1] = [written[k]]
             return out
 
-        # Shared K/V must be a traced argument and result; reading it off the slot makes the VJP drop the gradient.
+        # Shared K/V must cross the checkpoint boundary as a traced argument and traced result; reading it off the slot makes the VJP drop the gradient.
         outer = (args, kwargs)
 
         def inner_fn(params, borrowed, *args, **kwargs):
@@ -1053,7 +1096,9 @@ def _unpatch_layer_class_gc(layer_cls):
 
 
 def apply_gradient_checkpointing(model):
-    """Patches the class of the language and vision layers to run under mx.checkpoint."""
+    """Applies gradient checkpointing to language and vision layers by patching each layer __call__ with mx.checkpoint;
+    trades ~30% extra compute for memory, critical for VLM vision towers at native resolution, which could otherwise
+    need tens of GB."""
     lm_layers = _get_transformer_layers(model)
     if lm_layers is not None and len(lm_layers) > 0:
         _patch_layer_class_for_gc(type(lm_layers[0]))
@@ -1066,11 +1111,13 @@ def apply_gradient_checkpointing(model):
 
 
 def gradient_checkpointing_applied(model):
+    """True if the language layers of `model` run under `mx.checkpoint`."""
     layers = _get_transformer_layers(model)
     return bool(layers) and getattr(type(layers[0]), "_orig_call", None) is not None
 
 
 def remove_gradient_checkpointing(model):
+    """Remove gradient checkpointing, restoring original layer __call__."""
     lm_layers = _get_transformer_layers(model)
     if lm_layers is not None and len(lm_layers) > 0:
         _unpatch_layer_class_gc(type(lm_layers[0]))
@@ -1084,7 +1131,7 @@ def _add_lora():
     return mx.compile(lambda y, z, scale: y + (scale * z).astype(y.dtype), shapeless=True)
 
 
-# One threadgroup per row: its threads sum x @ A, then each writes its share of y + scale * (z @ B).
+# One threadgroup per row: its threads add up x @ A, then each writes y + scale * (z @ B) for its share of the outputs.
 _LORA_SOURCE = """
     uint t = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.y;
     device const T* values = x + row * D;
@@ -1128,6 +1175,7 @@ def _lora_launch(x, y, a, b, scale):
 
 @functools.lru_cache(maxsize=None)
 def _lora_launch_works(dtype, rank):
+    """Whether this GPU runs the kernel for `rank` and agrees with mx.matmul to the rounding of `dtype`."""
     if not mx.metal.is_available() or mx.default_device().type != mx.gpu:
         return False
     x, y, a, b = (mx.random.normal(shape, key=mx.random.key(i))
@@ -1184,7 +1232,7 @@ def lean_lora_calls(call=None):
         last[:] = None, None
 
 
-# Families mixing tokens only in a _PADDING_FREE_MIXERS child, with no position-dependent backbone input.
+# Families whose decoder layers mix tokens only inside one of these children, with no position-dependent backbone input.
 _PADDING_FREE_MODEL_TYPES = frozenset((
     "llama", "mistral", "qwen2", "qwen3", "qwen3_moe", "gemma3_text", "qwen3_next"))
 # mlx-vlm families whose embedder output is per token, besides positions and masks that only the mixers read.
@@ -1195,7 +1243,7 @@ _PADDING_FREE_MIXERS = ("self_attn", "linear_attn")
 def _padding_free_mask(mask, layout):
     if not isinstance(mask, mx.array):
         return mask
-    # Masks built at the flat length come out span-sized (_wrap_create_causal_mask).
+    # Masks built at the flat length come out span-sized (_wrap_create_causal_mask), and crops to it are no-ops.
     if mask.shape[-2:] != (layout.span, layout.span):
         raise NotImplementedError(
             f"Unsloth MLX: padding-free cannot map a {mask.shape} attention mask onto {layout.span}-token rows.")
@@ -1275,7 +1323,9 @@ def padding_free_mixer_classes(model):
 
 
 def install_padding_free(model):
-    """Returns classes for remove_padding_free; patches are process-global, so concurrent runs are unsafe."""
+    """Route each decoder layer's token mixer through per-row padding inside padding-free forwards; returns the patched
+    classes for remove_padding_free. Outside a padding-free batch the patched mixers run unchanged.
+    The patches are process-global and assume one training run at a time; nested and sequential runs are safe."""
     mixer_classes, reason = padding_free_mixer_classes(model)
     if reason is not None:
         raise NotImplementedError(f"Unsloth MLX: padding_free=True: {reason}.")
@@ -1291,7 +1341,8 @@ def remove_padding_free(mixer_classes):
 
 
 def make_padding_free_loss_fn(loss_fn):
-    """Text batches may end with (slots, row_mask); VLM dicts carry slots over their attention_mask's rows."""
+    """Accept padding-free batches besides padded ones: text tuples end with (slots, row_mask), VLM dicts carry
+    slots over their attention_mask's rows."""
     def padding_free_loss_fn(model, *args, **kwargs):
         if args and isinstance(args[-1], (tuple, list)):
             *args, layout = args
@@ -1311,12 +1362,18 @@ def make_padding_free_loss_fn(loss_fn):
 
 
 def _get_text_model(model):
+    """Get the inner text model, unwrapping multimodal wrappers if present.
+
+    Standard models (Llama, Qwen) are themselves the text model; multimodal
+    wrappers (Gemma 4) expose it at model.language_model.
+    """
     if hasattr(model, "language_model"):
         return model.language_model
     return model
 
 
 def _get_text_backbone(model):
+    """Get a separable hidden-state backbone when the model exposes one."""
     tm = _get_text_model(model)
     backbone = getattr(tm, "model", None)
     if backbone is None and getattr(tm, "lm_head", None) is not None:
@@ -1369,6 +1426,7 @@ def _validate_output_token_mask(model):
 
 
 def _has_hidden_stack(obj):
+    """Whether an object exposes embed_tokens/layers/norm for manual hidden-state forward."""
     if obj is None:
         return False
     return (
@@ -1408,7 +1466,9 @@ def _build_gemma_image_attention_mask(token_type_ids, attention_mask=None,
     return mx.expand_dims(mask, axis=1)
 
 
-# These read the padding mask or a stored _full_attn_mask; elsewhere a supplied mask replaces causality.
+# Families reading the padding mask or falling back on a stored _full_attn_mask (falcon_perception never clears it);
+# elsewhere a supplied mask replaces causality. Listed, not probed: molmo_point declares mask but never reads it; keyed
+# on model_type, so aliases need entries.
 _VLM_FAMILIES_KEEPING_FORWARDED_MASK = frozenset({
     "gemma3", "paligemma",
     "llava_qwen2", "fastvlm",                    # FastVLM answers to both
@@ -1418,12 +1478,14 @@ _VLM_FAMILIES_KEEPING_FORWARDED_MASK = frozenset({
 
 def _keeps_forwarded_mask(model):
     model_type = _config_get(getattr(model, "config", None), "model_type")
-    # mlx-vlm lower-cases model_type to resolve the module but keeps the config's own spelling.
+    # mlx-vlm lower-cases model_type to resolve the module but keeps the config's own spelling, so the lookup must lower-case the same way.
     return str(model_type).lower() in _VLM_FAMILIES_KEEPING_FORWARDED_MASK
 
 
 class _SharedKVSlot:
-    """Lets KV-shared layers borrow K/V in training; checkpointing needs K/V as arguments, not attribute reads."""
+    """Training-semantics cache so KV-shared layers borrow K/V; position stays 0 and nothing is trimmed; no version gate
+    since gemma4 from mlx-vlm 0.5.0 reads shared K/V from layer results; borrow/install/recorded pass K/V as
+    arguments because checkpointing cannot see attribute reads."""
 
     __slots__ = ("keys", "values")
 
@@ -1444,6 +1506,7 @@ class _SharedKVSlot:
         return keys, values
 
     def borrow(self):
+        """K/V to pass into the next layer's traced region, if any."""
         return None if self.keys is None else (self.keys, self.values)
 
     def install(self, borrowed):
@@ -1454,13 +1517,16 @@ class _SharedKVSlot:
         return self.keys, self.values
 
 
-# RoPEs that rotate by position alone; a name cannot vouch for custom classes, so callers gate on model type.
+# RoPE class names whose mlx-lm/mlx-vlm implementations rotate by position alone. Others pick their frequencies from the
+# forward's length or the batch's largest offset (dynamic NTK, longrope's short/long switch). A name cannot vouch for an
+# arbitrary model's own class, so callers gate on model type first.
 _POSITION_ONLY_ROPES = frozenset((
     "RoPE", "EagerRoPE", "Llama3RoPE", "YarnRoPE", "ProportionalRoPE", "MRoPERotaryEmbedding", "Qwen3_5RotaryEmbedding",
 ))
 
 
 def _length_dependent_ropes(backbone):
+    """RoPE classes in backbone not known to rotate by position alone."""
     names = {type(module).__name__ for _, module in backbone.named_modules()}
     return sorted(name for name in names if ("RoPE" in name or "Rotary" in name) and name not in _POSITION_ONLY_ROPES)
 
@@ -1470,7 +1536,11 @@ def _repeat_prefix(prefix, repeats, interleaved=False):
 
 
 class _PrefixKVSlot:
-    """Records a prompt's post-RoPE K/V, or prepends recorded K/V to each row at offset = prompt length."""
+    """A layer's cache for a shared-prompt forward. Built without a prefix, it records the prompt's post-RoPE K/V; built
+    from them, it puts the prompt batch, repeated repeats times as a preference batch holds every chosen row before any
+    rejected one (interleaved: each prompt repeats times in turn, as GRPO holds a group's rows), ahead of its rows' own
+    K/V at offset = prompt length, so attention applies RoPE there and a bottom-right causal mask. Re-runnable under
+    mx.checkpoint."""
 
     __slots__ = ("keys", "values", "offset", "repeats", "recording", "interleaved")
     borrow, install, recorded = _SharedKVSlot.borrow, _SharedKVSlot.install, _SharedKVSlot.recorded
@@ -1498,7 +1568,8 @@ class _PrefixKVSlot:
 
 
 class _PrefixStateSlot:
-    """_PrefixKVSlot for linear-attention layers; it has no __slots__ since mlx-vlm tags caches with metadata."""
+    """_PrefixKVSlot for a linear-attention layer (mlx-vlm's ArraysCache protocol): it records the prompt's final conv
+    window and recurrent state, or starts every row from them. Unslotted, since mlx-vlm tags caches with metadata."""
 
     lengths = None
 
@@ -1532,7 +1603,7 @@ class _PrefixStateSlot:
 
 
 def _prefix_cache(backbone, recorded=None, repeats=1, interleaved=False):
-    """Recording slots, or slots extending `recorded`; None where gemma4 reads another layer's K/V."""
+    """Recording slots for backbone's layers, or slots extending recorded; None where gemma4 reads another layer's K/V."""
     if recorded is not None:
         return [None if slot is None else type(slot)(slot.recorded(), repeats, interleaved) for slot in recorded]
     sources = getattr(backbone, "previous_kvs", None) or range(len(backbone.layers))
@@ -1542,11 +1613,13 @@ def _prefix_cache(backbone, recorded=None, repeats=1, interleaved=False):
     ]
 
 
-# These scale token embeddings only on the ids path; gemma3 is absent as _run_hidden_stack compensates.
+# Language models that scale token embeddings by sqrt(hidden_size) on the ids path only, so multimodal forwards lose the
+# scale; gemma3 is absent because _run_hidden_stack, its route, already compensates.
 _VLM_EMBED_SCALE_FAMILIES = frozenset({"gemma3n_text"})
 
 
 def _vlm_embed_scale(model):
+    """The embedding scale this family's LM applies only on the ids path."""
     config = getattr(getattr(_get_text_model(model), "model", None), "config", None)
     if _config_get(config, "model_type") not in _VLM_EMBED_SCALE_FAMILIES:
         return None
@@ -1555,7 +1628,8 @@ def _vlm_embed_scale(model):
 
 
 def _apply_vlm_embed_scale(model, input_ids, merged_embeds):
-    """Finds unscaled positions by difference, not id: an id mask would rescale gemma3n's closing audio delimiter."""
+    """Scales only positions still holding plain token embeddings (merged features are already scaled), found by
+    difference, not id: an id mask would rescale gemma3n's closing audio delimiter."""
     scale = _vlm_embed_scale(model)
     if scale is None or input_ids is None:
         return merged_embeds
@@ -1565,27 +1639,33 @@ def _apply_vlm_embed_scale(model, input_ids, merged_embeds):
         return merged_embeds
     raw = embed_tokens(input_ids).astype(merged_embeds.dtype)
     untouched = mx.all(merged_embeds == raw, axis=-1, keepdims=True)
-    # Scale in the embedding dtype like the ids path; an fp32 product rounded to bf16 gives different values.
+    # Scales in the embedding dtype as the ids path does; an fp32 product rounded back to bf16 lands on different values.
     return mx.where(untouched, merged_embeds * scale, merged_embeds)
 
 
-# Families whose MLX stack scales embeddings by sqrt(hidden_size) after the module, exposing no attribute.
+# Families whose MLX stack scales the embedding by sqrt(hidden_size) after the module returns, without exposing the
+# factor as an attribute; named by normalized base type, since a tower is reachable as gemma3 or gemma3_text.
 _MLX_SQRT_EMBED_SCALE_FAMILIES = frozenset({
     "gemma", "gemma2", "gemma3", "gemma3n",
 })
-# Fallback when transformers lacks the family; minicpm3 is absent: its reference scales outside the embedding.
+# Architectures transformers always scaled inside the embedding, used when installed transformers predates them;
+# minicpm3 is absent: no supported transformers has one, and its trust_remote_code reference scales outside the
+# embedding like mlx-lm, so correcting would make MLX scale_emb times weaker.
 _SCALED_INSIDE_WHEN_UNASKABLE = frozenset({
     "gemma3", "gemma3n", "gemma4", "gemma4_unified",
 })
 
 
 def _model_type_base(model_type):
+    """The spelling both the family sets and the transformers lookup use."""
     return str(model_type or "").removesuffix("_text")
 
 
 @lru_cache(maxsize=None)
 def _transformers_scales_inside_embedding(model_type):
-    """None if undeterminable; reads transformers via its loader, never imports it (no torch on macOS arm64)."""
+    """Asks whether installed transformers applies the embedding multiply inside the module, so NEFTune fires after it
+    (gemma/gemma2 moved it mid-range); None if unaskable; read via loader, never imported (no torch on macOS arm64);
+    source before compiled code, so source-less packages work"""
     base = _model_type_base(model_type)
     if not base:
         return None
@@ -1613,7 +1693,9 @@ def _transformers_scales_inside_embedding(model_type):
 
 
 def _neftune_embed_scale(model):
-    """The multiply MLX applies after the embedding module, by which NEFTune noise is divided, or None."""
+    """Returns the post-embedding multiply that NEFTune noise is divided by, or None; MLX multiplies after the embedding
+    module returns, so noise injected there is scaled too; transformers adds noise after the same multiply wherever
+    it sits inside the embedding."""
     text_model = _get_text_model(model)
     backbone = getattr(text_model, "model", None)
     # mlx-lm keeps this on `args`, mlx-vlm on `config`, at either level.
@@ -1672,7 +1754,8 @@ def _vlm_compares_embedding_values(model):
 
 
 def _identify_vlm_embedding_module(model):
-    """Identifies the embedding by observed output shapes: an untied lm_head shares the weight shape."""
+    """Identifies the embedding by observed output shapes, not lookup, since wrappers vary and an untied lm_head shares
+    the weight shape; drops modules another encloses so the adapter wins over the embedding it wraps; None declines."""
     calls, stack, swapped, recorders = [], [], [], {}
     def _recorder(base):
         cls = recorders.get(base)
@@ -1696,7 +1779,7 @@ def _identify_vlm_embedding_module(model):
     try:
         seen = set()
         for _, module in model.named_modules():
-            # One module can appear under several names; wrapping it twice would leave a recorder installed.
+            # One module can appear under several names; wrapping it once per name would stack recorders and leave one installed.
             if id(module) in seen:
                 continue
             seen.add(id(module))
@@ -1731,8 +1814,11 @@ def _identify_vlm_embedding_module(model):
 
 
 def _probe_vlm_embedding_module(model):
-    """Flipping training mode requantizes the weights."""
-    # Never rebind mx.random.state: it shadows mx.compile's sentinel, freezing NEFTune into a fixed offset.
+    """Runs _identify_vlm_embedding_module and restores the random stream it consumed; training mode is left alone since
+    flipping it requantizes quantized-activation weights."""
+    # Rewinds via the key's own words (as the compile fallbacks do), surviving mlx 0.32 making mx.random.state a
+    # sentinel; an unreadable key leaves probe draws in place. Never rebind mx.random.state: it shadows mx.compile's
+    # sentinel, freezing NEFTune into a fixed offset.
     rng_key = _mlx_rng_key()
     try:
         return _identify_vlm_embedding_module(model)
@@ -1743,14 +1829,17 @@ def _probe_vlm_embedding_module(model):
 
 
 def _shared_kv_slot_count(model):
-    """0 without K/V sharing; first_kv_shared_layer_idx is no test, as it is positive even with zero sharing."""
+    """Cache slots this stack needs, or 0 when it shares no K/V; not first_kv_shared_layer_idx > 0, since upstream
+    derives it as num_hidden_layers - num_kv_shared_layers, positive even with zero sharing (gemma4 12B/26B)."""
     backbone = getattr(_get_text_model(model), "model", None)
     if backbone is None:
         return 0
     config = getattr(backbone, "config", None)
     if not (_config_get(config, "num_kv_shared_layers") or 0):
         return 0
-    # mlx-vlm 0.5.0+ threads shared K/V itself; passing our shorter slot list would drop the shared tail.
+    # mlx-vlm 0.5.0+ threads shared K/V itself, so _fix_gemma4_kv_sharing skips those backbones; their slots are shorter
+    # than the layer count, so handing them over as cache silently drops the shared tail; imported here, not at module
+    # scope, as loader and this module import nothing from each other.
     from .loader import _gemma4_has_native_shared_kv
     if _gemma4_has_native_shared_kv(backbone):
         return 0
@@ -1758,11 +1847,13 @@ def _shared_kv_slot_count(model):
 
 
 def _build_shared_kv_caches(model):
+    """Fresh per-forward slots for a stack that shares K/V, else None."""
     slots = _shared_kv_slot_count(model)
     return [_SharedKVSlot() for _ in range(slots)] if slots else None
 
 
 def _run_hidden_stack(stack, inputs, inputs_embeds=None, **kwargs):
+    """Execute a language stack up to pre-lm_head hidden states."""
     from mlx_vlm.models.base import create_attention_mask
 
     config = getattr(stack, "config", None)
@@ -1779,7 +1870,7 @@ def _run_hidden_stack(stack, inputs, inputs_embeds=None, **kwargs):
     mask = kwargs.get("mask")
     if mask is None:
         mask = kwargs.get("attention_mask_4d")
-    # No fallback to the 2-D attention_mask: layers use the mask verbatim, so it would replace causality.
+    # No fallback to the 2-D attention_mask: layers use the mask they are handed verbatim, so a 2-D mask would replace causality.
     token_type_ids = kwargs.get("token_type_ids")
     token_type_mask = None
     if token_type_ids is not None:
@@ -1791,7 +1882,8 @@ def _run_hidden_stack(stack, inputs, inputs_embeds=None, **kwargs):
     if mask is None and token_type_mask is None:
         mask = create_attention_mask(h, cache)
 
-    # Fall back to config when the stack lacks these, else windowed layers would all go global.
+    # mlx-vlm gemma3/gemma4 stacks copy these onto the module, falling back to config (sliding_window) so windowed masks
+    # still build instead of every layer going global.
     sliding_window_pattern = getattr(stack, "sliding_window_pattern", None)
     if sliding_window_pattern is None:
         sliding_window_pattern = _config_get(config, "sliding_window_pattern")
@@ -1818,11 +1910,13 @@ def _run_hidden_stack(stack, inputs, inputs_embeds=None, **kwargs):
 
 
 def _has_direct_hidden_stack(model):
+    """Whether the text model exposes layers/norm directly instead of under .model."""
     tm = _get_text_model(model)
     return not hasattr(tm, "model") and _has_hidden_stack(tm)
 
 
 def _forward_text_hidden_states(model, inputs, inputs_embeds=None, **kwargs):
+    """Run a text stack up to pre-lm_head hidden states for CCE."""
     composite = _get_encoder_decoder_backbone(model)
     if composite is not None:
         hidden, _ = composite(inputs, **_filter_backbone_kwargs(composite, kwargs))
@@ -1888,7 +1982,7 @@ _RAW_HEAD_TYPES = (nn.Linear, nn.QuantizedLinear, nn.Embedding, nn.QuantizedEmbe
 
 
 def _self_attr_chain(node):
-    """Dotted chain for an attribute rooted at self, else None; subscripts and calls break the chain."""
+    """Dotted chain for an ast.Attribute rooted at self, else None; subscripts, calls, or other roots break the chain."""
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
@@ -1899,7 +1993,7 @@ def _self_attr_chain(node):
 
 
 def _output_accessor_chains(tree):
-    """Chains accessed as self.X.as_linear(...) or self.X.weight.T."""
+    """Chains with recognized accessor syntax (self.X.as_linear(...) or self.X.weight.T) from a parsed body; syntax-level, so strings and comments never contribute."""
     chains = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
@@ -1917,7 +2011,9 @@ def _output_accessor_chains(tree):
 
 
 def _analyze_output_route(tm):
-    """Returns (accessor_modules, called_module_ids, references_tie_flag); dead branches count as evidence."""
+    """Returns (accessor_modules, called_module_ids, references_tie_flag) from the AST of type(tm).__call__ plus one
+    self.method() hop; reachability is not analyzed, so dead branches count; uniqueness and fail-closed consumers
+    bound mis-selection."""
     cls = type(tm)
 
     def _parse(method):
@@ -1970,11 +2066,14 @@ def _analyze_output_route(tm):
 
 
 def _output_accessor_modules(tm):
+    """Maps id(module) to (path, module) for live modules with recognized accessors in the analyzed forward bodies (see _analyze_output_route)."""
     return _analyze_output_route(tm)[0]
 
 
 def _resolve_embedding_anchor(owner, types, accessor_modules=None):
-    """Several candidates resolve only by live accessor identity: dimensions can be stale after a vocab resize."""
+    """Returns (name, module) of the unique direct child whose exact type is in types, else None; with several
+    candidates (Gemma-4 has a second vocab-sized embedding) only live accessor identity resolves, as dimensions can
+    be stale after a vocab resize; still ambiguous gives None."""
     children = getattr(owner, "children", None)
     if not callable(children):
         return None
@@ -1985,7 +2084,7 @@ def _resolve_embedding_anchor(owner, types, accessor_modules=None):
 
 
 def _embedding_dims(emb):
-    """Returns (vocab, hidden); QuantizedEmbedding packs its weight, so its shape is not usable."""
+    """Returns (vocab, hidden); QuantizedEmbedding packs its weight, so the stored attributes are read instead of the array shape."""
     if type(emb) is nn.QuantizedEmbedding:
         return int(emb.num_embeddings), int(emb.dims)
     return int(emb.weight.shape[0]), int(emb.weight.shape[1])
@@ -2007,7 +2106,19 @@ def _resolve_module_path(model, path):
 
 
 def describe_output_head(model):
-    """Resolve the live output head from affirmative evidence only; a missing lm_head never implies tying."""
+    """Resolve the live output head with affirmative evidence only: a True tie
+    flag, a real ``lm_head``, or (when no flag attribute exists) an embedding
+    named via a live-resolving ``.as_linear(...)`` / ``.weight.T`` accessor in
+    the analyzed forward bodies (see ``_analyze_output_route``). Missing
+    ``lm_head`` never implies tying; conflicting flags fail closed. ``path`` is
+    rooted at the argument (VLM wrappers keep the ``language_model.`` prefix);
+    at unknown status ``candidate_*`` carry the unique shape-matched alt head.
+    A True flag is corroborated against the route: if a live ``lm_head`` is
+    called there with no syntactic flag reference and no accessor for the
+    anchored embedding, it fails closed to unknown (Qwen2-MoE ships a dead
+    flag). Syntax is evidence, not proof — deeper consultation downgrades
+    conservatively to baseline; a dead reference keeps today's resolution.
+    """
     prefix = "language_model." if hasattr(model, "language_model") else ""
     tm = _get_text_model(model)
     backbone = getattr(tm, "model", None)
@@ -2022,20 +2133,31 @@ def describe_output_head(model):
     )
 
     flags, flag_attr_present = [], False
-    # Some VLM language stacks carry the live tie flag only on tm.config.
+    # Include config: some models (e.g. VLM language stacks) carry the live
+    # tie flag only on tm.config, the same site logit_scale/softcap are read from.
     for holder in (tm, getattr(tm, "args", None), getattr(tm, "config", None)):
         if holder is None or not hasattr(holder, "tie_word_embeddings"):
             continue
         flag_attr_present = True
         value = holder.tie_word_embeddings
-        # The forward uses the flag by truthiness, and from_dict may leave it an int or string.
+        # Mirror the forward's `if self.args.tie_word_embeddings:` truthiness for
+        # any value: from_dict does not coerce, so a config may ship the flag as
+        # an int or string, and the forward consumes it by truth value. Only a
+        # value whose truth is undefined (raises) stays unread.
         try:
             flags.append(bool(value))
         except Exception:
             pass
     conflicting = len(set(flags)) > 1
 
-    # A True tie flag is contradicted when the route calls a live lm_head and shows no sign of tying.
+    # An uncorroborated True flag: the analyzed route calls a live lm_head
+    # at EITHER supported location (any type — a wrapped head the forward
+    # uses is just as contradictory as a raw one), shows no syntactic flag
+    # consultation, and no accessor evidence for the anchored embedding.
+    # When both routes are syntactically visible the flag plausibly selects
+    # between them through indirection the analyzer cannot see, so the flag
+    # keeps winning there. No execution-order claim is made; syntax alone
+    # fails closed (see the docstring for both residual directions).
     live_head_ids = {
         id(owner.lm_head)
         for owner in (tm, backbone)
@@ -2051,7 +2173,10 @@ def describe_output_head(model):
     if conflicting:
         pass
     elif flags and flags[0]:
-        # Never fall through to a possibly dead lm_head under a truthy tie flag: it would train the wrong weight.
+        # A truthy tie flag routes the forward through the embedding: resolve
+        # that anchor (unless the flag is contradicted), else fail closed to
+        # unknown -- never fall through to a possibly-dead lm_head, which would
+        # train the wrong weight.
         if emb_entry is not None and not flag_contradicted:
             head, path, status = emb_entry[1], emb_prefix + emb_entry[0], "tied"
     elif getattr(tm, "lm_head", None) is not None:
@@ -2059,6 +2184,8 @@ def describe_output_head(model):
     elif backbone is not None and getattr(backbone, "lm_head", None) is not None:
         head, path, status = backbone.lm_head, prefix + "model.lm_head", "untied"
     elif not flag_attr_present and emb_entry is not None:
+        # Same structured interpretation as the anchor: tied evidence means
+        # the analyzed output-route bodies access THIS embedding module.
         if id(emb_entry[1]) in accessor_modules:
             head, path, status = emb_entry[1], emb_prefix + emb_entry[0], "tied"
 
@@ -2112,6 +2239,7 @@ def _rotate_head_input(head, hidden):
 
 
 def _get_lm_head_layer(model):
+    """Returns the output head resolved by describe_output_head; raises for unknown topology, since the loss factories gate on the descriptor first."""
     desc = describe_output_head(model)
     if desc.module is None:
         raise ValueError(
@@ -2122,6 +2250,7 @@ def _get_lm_head_layer(model):
 
 
 def _is_quantized_layer(layer):
+    """Check if a layer has quantized weights (has .scales attribute)."""
     return hasattr(layer, "scales")
 
 
@@ -2130,20 +2259,23 @@ def _logit_softcap_unset(tm):
 
 
 def _get_logit_softcap(model):
+    """Get logit softcapping value if model uses it (e.g. Gemma-2/4), else 0.0."""
     tm = _get_output_transform_owner(model)
     softcap = getattr(tm, "final_logit_softcapping", None)
     if softcap is None and hasattr(tm, "args"):
         softcap = getattr(tm.args, "final_logit_softcapping", None)
-    # Inkling 2 caps from its text config alone; a model that sets the knob itself, even to None, decides.
+    # Inkling 2 caps from its text config alone; a model that sets the knob itself, even to None (Gemma 4), decides.
     if _logit_softcap_unset(tm):
         softcap = getattr(getattr(tm, "config", None), "final_logit_softcapping", None)
     return float(softcap) if softcap is not None and softcap > 0 else 0.0
 
 
 def _get_logit_scale(model):
-    """Returns (scale, invalid) for the forward's logit_scale, which CCE bypasses; callers fall back if invalid."""
+    """Returns (scale, invalid) for the logit_scale multiply that Cohere-family forwards apply inside the forward, which
+    CCE bypasses and must re-apply; scale is None when absent or 1.0; invalid covers bool, non-scalar, non-finite or
+    out-of-range values, where callers must fall back."""
     tm = _get_output_transform_owner(model)
-    # args serves cohere/cohere2/cohere2_moe, config serves aya_vision; no upstream forward reads it off the module.
+    # Reads only verified application sites: args (cohere/cohere2/cohere2_moe) then config (aya_vision), since no upstream forward reads a direct attribute.
     scale = None
     if hasattr(tm, "args"):
         scale = getattr(tm.args, "logit_scale", None)
@@ -2153,7 +2285,7 @@ def _get_logit_scale(model):
 
 
 def _validated_head_multiplier(scale):
-    """Returns (scale, invalid); scale is None when absent or a no-op 1.0."""
+    """Returns ``(scale, invalid)``, scale None when absent or a no-op 1.0."""
     if scale is None:
         return None, False
     if isinstance(scale, bool) or not isinstance(scale, numbers.Real):
@@ -2166,7 +2298,7 @@ def _validated_head_multiplier(scale):
         return None, True
     if scale == 1.0:
         return None, False
-    # Extreme scales can under/overflow before accumulation, so fail closed outside the validated range.
+    # Pre-scaling is validated only for moderate magnitudes; extreme scales can under/overflow before accumulation, so fail closed outside 2^-6..4.
     if scale != 0.0 and not (2.0 ** -6 <= abs(scale) <= 2.0 ** 2):
         return None, True
     return scale, False
@@ -2174,7 +2306,9 @@ def _validated_head_multiplier(scale):
 
 _KNOB_MISSING = object()
 
-# Lookup sites in consumer-preference order; attr is the live module attribute, which may drift from config.
+# Knobs that transform logits after the output head, with lookup sites in consumer-preference order; attr is the live
+# module attribute (Granite/Phi3Small read a constructor copy, so copy vs config drift must fail closed), others read
+# args (config for VLM wrappers).
 _HEAD_TRANSFORM_KNOBS = {
     "logit_scale": ("args", "config"),          # Cohere: out * logit_scale
     "output_multiplier": ("attr", "args", "config"),  # Muse Glimmer: pre-softcap multiply
@@ -2183,7 +2317,8 @@ _HEAD_TRANSFORM_KNOBS = {
     "dim_model_base": ("args", "config"),       # MiniCPM untied ratio divide
     "mup_width_multiplier": ("attr", "args", "config"),  # Phi3Small masked tail
 }
-# Fused CCE scales before it caps, so a knob listed above asserts that its model does too.
+# Where a knob is read and which values are usable, not where it sits in the forward; fused CCE pre-scales then caps, so
+# a row here asserts the model scales before it caps, as every softcapping architecture in mlx-lm and mlx-vlm does.
 _KNOB_AUX_SITES = {
     "embedding_multiplier": ("args", "config"),
     "hidden_size": ("args", "config"),
@@ -2191,7 +2326,7 @@ _KNOB_AUX_SITES = {
 
 
 def _knob_values_equal(a, b):
-    """Raising or non-boolean comparisons count as disagreement."""
+    """Total equality: raising / non-boolean comparisons count as disagreement."""
     try:
         return a is b or bool(a == b)
     except Exception:
@@ -2199,7 +2334,7 @@ def _knob_values_equal(a, b):
 
 
 def _knob_value(tm, name, sites):
-    """Returns (value, conflict); a present None is a value, _KNOB_MISSING means no site defines the knob."""
+    """Returns (value, conflict) from the consumer sites, or _KNOB_MISSING when no site defines the knob; a present None is a value, never absence."""
     holders = {"attr": tm, "args": getattr(tm, "args", None), "config": getattr(tm, "config", None)}
     found = [v for site in sites if holders[site] is not None
              for v in (getattr(holders[site], name, _KNOB_MISSING),)
@@ -2211,7 +2346,7 @@ def _knob_value(tm, name, sites):
 
 
 def _validated_knob(value, source):
-    """Returns (value, problem), where problem is a reason string or None."""
+    """Normalize one knob value to a finite float, or return a reason string."""
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None, f"{source} is not a finite real scalar"
     try:
@@ -2224,9 +2359,15 @@ def _validated_knob(value, source):
 
 
 def _detect_logit_softcap(model):
-    """Returns (softcap, problem); RecurrentGemma's logits_soft_cap caps for any truthy value."""
+    """Logit softcap from either known attr, as ``(softcap, problem)``.
+
+    ``final_logit_softcapping`` keeps its ``_get_logit_softcap`` semantics.
+    ``logits_soft_cap`` (RecurrentGemma) caps for any truthy value: None/0.0
+    mean no cap, a positive finite real caps, anything else (or both attrs
+    present) fails closed rather than dropping the cap.
+    """
     tm = _get_output_transform_owner(model)
-    # Presence, not value: an explicit None still makes the dual-attr combination unverified.
+    # Presence, not value: an explicitly-None legacy attr still makes the dual-attr combination unverified.
     legacy = getattr(tm, "final_logit_softcapping", _KNOB_MISSING)
     if legacy is _KNOB_MISSING and hasattr(tm, "args"):
         legacy = getattr(tm.args, "final_logit_softcapping", _KNOB_MISSING)
@@ -2254,6 +2395,7 @@ def _detect_logit_softcap(model):
 
 
 def _aux_knob(tm, name):
+    """A ratio's companion knob: value or a fail-closed reason string."""
     value, conflict = _knob_value(tm, name, _KNOB_AUX_SITES[name])
     if conflict or value is _KNOB_MISSING:
         return None, (f"{name} is missing or inconsistent across its "
@@ -2262,7 +2404,8 @@ def _aux_knob(tm, name):
 
 
 def _detect_head_transform(model, head_status):
-    """Returns (scale, problem): a problem means fall back to eager, scale None is a no-op."""
+    """Resolves output-transform knobs to one logit scale as (scale, problem): a problem string means fall back to
+    eager, scale None is a no-op, and head_status selects branch-conditional transforms as the forwards do."""
     tm = _get_output_transform_owner(model)
     present = {}
     for name, sites in _HEAD_TRANSFORM_KNOBS.items():
@@ -2278,13 +2421,14 @@ def _detect_head_transform(model, head_status):
         return None, None
     knob, raw = next(iter(present.items()))
     if knob == "mup_width_multiplier":
-        # Phi3Small masks dummy-token logits after the divide, so presence alone makes the tail non-scalar.
+        # Its only consumer (Phi3Small) masks dummy-token logits after the value-guarded divide, so presence alone makes the tail non-scalar.
         return None, ("mup_width_multiplier models mask logits after the "
                       "output head, which fused CCE cannot reproduce")
     if knob in ("logit_scale", "output_multiplier"):
-        # The forward would multiply logits by None, so fail closed rather than run unscaled.
+        # A present-None value is malformed live state (the forward would multiply logits by None); fail closed rather than run unscaled.
         if raw is None:
             return None, f"{knob} is present but None"
+        # logit_scale re-reads its own consumer sites; output_multiplier is read straight off the resolved knob, whose sites already agreed.
         scale, invalid = (
             _get_logit_scale(model)
             if knob == "logit_scale"
@@ -2324,11 +2468,14 @@ def _detect_head_transform(model, head_status):
 
 
 def _is_lm_head_trainable(model):
-    """Whether fused CCE needs the head's weight gradient; if False, callers wrap it in mx.stop_gradient."""
+    """Whether fused CCE computes the head's weight gradient: False when LoRA freezes it or it is unresolved (callers
+    then wrap it in mx.stop_gradient); True when trainable or with no adapters; resolved by module identity, not
+    name."""
     trainable = dict(mlx.utils.tree_flatten(model.trainable_parameters()))
-    # Module-anchored, so unrelated trainables with lora in their name are not treated as adapters.
+    # Module-anchored so unrelated trainables containing the substring lora are not treated as adapter state.
     adapter_keys = set(collect_mlx_lora_adapter_tensors(model))
-    # Skip reload-leaked base tensors in a LoRA-wrapped head but keep intentional trainables like lm_head.bias.
+    # Drops reload-leaked base tensors inside a LoRA-wrapped head (would defeat the CCE memory guard) but keeps
+    # intentional trainables like lm_head.bias; shares the filter with save_trainable_adapters.
     _lora_module_names = [name for name, _ in iter_mlx_lora_modules(model)]
     lora_module_prefixes = tuple(f"{name}." for name in _lora_module_names if name)
     has_root_lora_module = any(name == "" for name in _lora_module_names)
@@ -2367,7 +2514,8 @@ def _supports_text_lora_cce(desc, label_smoothing):
 
 
 def _kept_head_rows(model, rows):
-    """Inkling slices its padded head's logits to unpadded_vocab_size, so CCE must not score the other rows."""
+    """Leading head rows whose logits the forward keeps, or None for all: Inkling slices its padded head's logits to
+    unpadded_vocab_size, and CCE must not score the rest."""
     tm = _get_text_model(model)
     for holder in (tm, getattr(tm, "args", None), getattr(tm, "config", None)):
         kept = getattr(holder, "unpadded_vocab_size", None)
@@ -2431,7 +2579,7 @@ def _runtime_cce_by_mode(**kwargs):
     loss_only = _get_runtime_cce(**kwargs)
     if not (kwargs.get("quantized") or kwargs.get("weight_is_frozen")):
         return lambda model: loss_only
-    # Training builds a frozen head's hidden gradient in the forward, which would double evaluation cost.
+    # Training builds a frozen head's hidden gradient in the forward, which would double evaluation cost, where nothing is differentiated.
     training = _get_runtime_cce(**kwargs, precompute_hidden_gradient=True)
     return lambda model: training if model.training else loss_only
 
@@ -2445,10 +2593,14 @@ def _reduce_token_losses(loss, ntoks, dft):
 
 
 def make_cce_loss_fn(model, label_smoothing=0.0, loss_type="nll"):
-    """Chunked CCE without full logits; loss_type="dft" applies only on the runtime-cce backend, fallbacks ignore it."""
+    """Chunked cross-entropy loss from hidden states and the LM head weight, avoiding full logit materialization;
+    returns (model, batch, lengths, labels=None) -> (loss, ntoks), with targets labels[:,1:] masked by != -100; sets
+    _unsloth_cce_backend for logging. loss_type="dft" applies only on the runtime-cce backend; fallbacks ignore it."""
     label_smoothing = _normalize_label_smoothing(label_smoothing)
     dft = loss_type == "dft"
-    # Backboneless models cannot yield pre-head hidden states, so only the full forward is faithful.
+    # Checks topology first (mirrors the VLM factory), then head eligibility, then scale validation, so no positive CCE
+    # notice precedes a fallback; backboneless models cannot yield pre-head hidden states, so the full forward is the
+    # only faithful loss.
     if _get_text_backbone(model) is None and not _has_direct_hidden_stack(model):
         print("Unsloth: text model does not expose a separable hidden-state "
               "backbone for CCE; falling back to standard cross-entropy.")
@@ -2497,13 +2649,17 @@ def make_cce_loss_fn(model, label_smoothing=0.0, loss_type="nll"):
     _head_path = head_desc.path
 
     def _get_backbone(model):
+        """Get backbone (for hidden states) from the live model tree."""
         return _forward_text_hidden_states
 
     def _get_lm_weight_layer(model):
+        """Re-resolve the head from the live model tree by its descriptor path."""
         return _resolve_module_path(model, _head_path)
 
     if use_quantized:
-        # Quantized CCE backward zeros the weight gradient, so full fine-tuning would silently skip the head update.
+        # Backstop: quantized CCE backward zeros the weight gradient (dequant->grad->requant unimplemented); fine for a
+        # frozen LM head (LoRA on a quantized base flows grad through grad_hidden), but full fine-tuning would silently
+        # skip the head update; the loader rejects this earlier.
         if getattr(model, "_unsloth_full_finetuning", False):
             raise ValueError(
                 "Unsloth: full_finetuning=True with a quantized LM head is "
@@ -2547,7 +2703,7 @@ def make_cce_loss_fn(model, label_smoothing=0.0, loss_type="nll"):
             w, sc, bi = _head_rows(_rows, w, sc, bi)
             steps = mx.arange(1, targets.shape[1] + 1)
             length_mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
-            # Widen unsigned dtypes so mx.where can inject the signed -100.
+            # Widen unsigned dtypes so mx.where can inject the signed -100; mx.where on uint crashes the torch-backed shim.
             targets = _normalize_cce_label_dtype(targets)
             if labels is None:
                 mask = length_mask
@@ -2558,7 +2714,7 @@ def make_cce_loss_fn(model, label_smoothing=0.0, loss_type="nll"):
             ntoks = mask.sum()
             hidden_flat = hidden.reshape((-1, hidden.shape[-1]))
             if logit_scale is not None:
-                # (h * s) @ W equals s * (h @ W), so softcap sees scaled logits and cached kernels stay scale-independent.
+                # (h * s) @ W equals s * (h @ W) per vocab chunk, so softcap and the CCE backward see scaled logits while cached kernels stay scale-independent.
                 hidden_flat = hidden_flat * logit_scale
             targets_flat = masked_targets.reshape((-1,))  # runtime CCE validates dtype before narrowing
             hidden_flat, targets_flat = _compact_cce_inputs(
@@ -2629,6 +2785,7 @@ def _compact_cce_inputs(hidden, targets, indices):
 
 
 def _model_logits(output):
+    """mlx_lm models return the logits array; mlx-vlm wrappers wrap them."""
     logits = getattr(output, "logits", None)
     if logits is not None:
         return logits
@@ -2642,17 +2799,20 @@ def _model_logits(output):
 
 
 def _masked_correct(logits, targets, mask):
+    """Supervised positions whose argmax is the target (eval token accuracy)."""
     hits = mx.logical_and(mx.argmax(logits, axis=-1) == targets, mask.astype(mx.bool_))
     return hits.astype(mx.float32).sum()
 
 
 def make_baseline_loss_fn(label_smoothing=0.0):
-    """Builds the standard cross-entropy loss over full logits; the returned loss_fn gives (loss, ntoks)."""
+    """Standard cross-entropy over full LM-head logits, used when use_cce=False; returns (model, batch, lengths,
+    labels=None) -> (loss, ntoks); with label_smoothing=0 the labels=None branch is byte-identical to
+    mlx_lm.tuner.trainer.default_loss."""
     eps = _normalize_label_smoothing(label_smoothing)
     if eps > 0.0:
 
         def _token_ce(logits, targets):
-            # HF LabelSmoother form: lse - (1-eps)*target - eps*mean_v, reduced in float32.
+            # HF LabelSmoother form: lse - (1-eps)*target - eps*mean_v, with the smoothed vocabulary term reduced in float32.
             logits32 = logits.astype(mx.float32)
             lse = mx.logsumexp(logits32, axis=-1)
             tgt = mx.take_along_axis(
@@ -2664,7 +2824,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
     def loss_fn(model, batch, lengths, labels=None, return_correct=False):
         if labels is None:
-            # Half-open [start, end) mask, matching mlx_lm's lengths convention.
+            # Half-open [start, end) end-exclusive mask; matches the CCE/labels paths (:360, :393, :439) and mlx_lm's lengths convention.
             inputs = batch[:, :-1]
             targets = batch[:, 1:]
             logits = _model_logits(model(inputs))
@@ -2672,14 +2832,14 @@ def make_baseline_loss_fn(label_smoothing=0.0):
             mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
             ce = _token_ce(logits, targets) * mask
             ntoks = mask.sum()
-            # Raw ntoks without a safe denominator, to match mlx_lm default_loss exactly.
+            # Raw ntoks (no safe denominator) to match mlx_lm default_loss byte-for-byte; the safe wrapper stays on the labels-aware path.
             ce = ce.astype(mx.float32).sum() / ntoks
             if return_correct:
                 return ce, ntoks, _masked_correct(logits, targets, mask)
             return ce, ntoks
         # labels-aware path: train_on_responses_only style masking.
         inputs = batch[:, :-1]
-        # Widen unsigned dtypes so the targets != -100 compare sees signed int64.
+        # Widen unsigned dtypes so mx.where(..., -100, ...) and the targets != -100 compare both see signed int64.
         targets = _normalize_cce_label_dtype(labels[:, 1:])
         logits = _model_logits(model(inputs))
         steps = mx.arange(1, targets.shape[1] + 1)
@@ -2688,7 +2848,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
             mask = length_mask.astype(mx.float32)
         else:
             mask = mx.logical_and(targets != -100, length_mask).astype(mx.float32)
-        # MLX cross-entropy has no ignore_index; the mask already zeros these positions in the loss.
+        # Replace -100 with 0 before CE since MLX has no ignore_index; the mask already zeros these positions in the loss.
         safe_targets = mx.where(
             targets == -100, mx.array(0, dtype=targets.dtype), targets,
         )
@@ -2703,7 +2863,8 @@ def make_baseline_loss_fn(label_smoothing=0.0):
     return loss_fn
 
 
-# Shared with the CUDA collator so the two backends cannot drift apart.
+# Image/vision/audio special tokens that never contribute to loss; shared with the CUDA collator via
+# unsloth_zoo/vlm_tokens.py so the two backends cannot drift apart.
 from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
@@ -2744,7 +2905,7 @@ def _convert_token_to_id(tokenizer, token):
 
 
 def _get_vlm_ignore_token_ids(processor=None, config=None, model=None):
-    """Token IDs to ignore in VLM SFT labels, mirroring the CUDA vision collator's best-effort masking."""
+    """Resolves VLM token IDs to ignore in SFT labels, mirroring the CUDA vision collator's best-effort masking without depending on processor state on the model."""
     if processor is None and model is not None:
         processor = getattr(model, "_processor", None)
     if config is None and model is not None:
@@ -2762,7 +2923,7 @@ def _get_vlm_ignore_token_ids(processor=None, config=None, model=None):
             "audio_token",
             "boi_token",
             "eoi_token",
-            # Gemma 4 wraps every audio run in these, as boi/eoi wrap an image run (processing_gemma4.py).
+            # Gemma 4 wraps every audio run in these, as boi/eoi wrap an image run: processing_gemma4.py builds boa_token + placeholders + eoa_token per clip.
             "boa_token",
             "eoa_token",
         ):
@@ -2779,7 +2940,7 @@ def _get_vlm_ignore_token_ids(processor=None, config=None, model=None):
             "image_token_id",
             "video_token_id",
             "audio_token_id",
-            # Delimiters around a media run are generated like the run, so they are not targets either.
+            # Delimiters around a media run are generated the same way as the run, so they are no more a target than the run itself.
             "audio_start_id",
             "audio_end_id",
             "boa_token_id",
@@ -2806,21 +2967,26 @@ def _get_vlm_ignore_token_ids(processor=None, config=None, model=None):
     ):
         _append_unique_int(ids, _config_get(config, key, None))
 
-    # Phi-4 declares its audio placeholder <|endoftext11|> in neither tokenizer attributes nor checkpoint config.
+    # The repeated audio placeholder the names above can miss: Phi-4 spells it <|endoftext11|>, declares it in neither
+    # tokenizer attributes nor checkpoint config, so every audio position was a supervised target; resolved as run
+    # counting does.
     for token_id in _get_vlm_audio_soft_token_ids(processor, config) or ():
         _append_unique_int(ids, token_id)
 
     if not ids:
         return None
-    return ids
+    return ids  # plain Python list; avoids mx.eval in the hot path
 
 
 def _get_image_token_ids(model):
+    """Backward-compatible wrapper for legacy callers."""
     return _get_vlm_ignore_token_ids(model=model)
 
 
 def _get_vlm_audio_soft_token_ids(processor=None, config=None):
-    """Repeated audio placeholder IDs only; image and per-clip begin/end audio delimiters are excluded."""
+    """Resolves repeated audio placeholder (soft) token IDs; families identifying placeholders only by config index
+    resolve via a config when reachable; image and per-clip begin/end audio delimiters are excluded; if nothing
+    resolves, the row is refused, not trained on unverifiable alignment"""
     ids = []
     tokenizer = _get_processor_tokenizer(processor)
     if tokenizer is not None:
@@ -2837,7 +3003,9 @@ def _get_vlm_audio_soft_token_ids(processor=None, config=None):
 
 
 def _normalize_cce_label_dtype(labels):
-    """Widens unsigned labels to int64; uint64 >= 2**63 maps to an out-of-vocab sentinel, never to -100."""
+    """Widens unsigned label dtypes to int64 so -100 can be injected; uint64 values above 2**63 wrap negative on cast,
+    so they map to a positive out-of-vocab 1<<62 sentinel that runtime CCE's check NaN-poisons, not colliding with
+    ignore_index=-100."""
     if labels is None:
         return labels
     dtype = getattr(labels, "dtype", None)
@@ -2845,7 +3013,7 @@ def _normalize_cce_label_dtype(labels):
         return labels
     uint64_dtype = getattr(mx, "uint64", None)
     if uint64_dtype is not None and dtype == uint64_dtype:
-        # uint64 compares crash the torch shim, so cast first; labels_i64 < 0 catches every uint64 >= 2**63.
+        # Cast to signed int64 first since uint64 compares crash the torch shim; labels_i64 < 0 catches every uint64 >= 2**63.
         labels_i64 = labels.astype(mx.int64)
         invalid_sentinel = mx.array((1 << 62), dtype=mx.int64)
         return mx.where(labels_i64 < 0, invalid_sentinel, labels_i64)
@@ -2863,7 +3031,9 @@ def _normalize_cce_label_dtype(labels):
 
 
 def _stage_vlm_label_mask_np(inputs, ignore_token_ids=None, labels=None):
-    """Decides only which positions are ignored; float compares mirror MLX float32 narrowing."""
+    """Decides which VLM positions are ignored (ignore tokens, attention zeros, prior -100 mask positions); label values
+    come at finalize time from the same converted ids as the legacy path; float compares mirror MLX float32
+    narrowing."""
     generated = labels is None
     if labels is None:
         labels = inputs.get(_RAW_INPUT_IDS_FOR_LABELS)
@@ -2934,7 +3104,8 @@ def _reject_non_integer_host_vlm_ids(context):
 
 
 def _vlm_ids_integer_host(inputs):
-    """True for integer host ids; float or exotic dtypes take the bit-exact legacy path."""
+    """True when label-bearing ids are integer host values; float or exotic dtypes route to the bit-exact legacy path,
+    not a numpy re-implementation of MLX float semantics."""
     ids = inputs.get(_RAW_INPUT_IDS_FOR_LABELS)
     if ids is None:
         ids = inputs.get("input_ids")
@@ -2957,11 +3128,14 @@ def _vlm_ids_integer_host(inputs):
 
 
 def _vlm_inputs_host_valued(inputs):
+    """False when any processor output field arrived as an MLX array."""
     return not any(_contains_mlx_values(value) for value in inputs.values())
 
 
 class _HostStagedVLMBatch:
-    """Host-side VLM batch, pre-MLX except prefinalized (synchronous mode only); lazy graphs cannot cross threads."""
+    """Host-side VLM batch, pre-MLX; prefinalized holds an MLX batch only in synchronous mode, while producer mode
+    materializes MLX outputs producer-side since lazy graphs cannot cross threads; pc_opaque defers the combine to
+    the consumer."""
 
     __slots__ = ("inputs", "label_mask", "widen_labels_int64", "host_valued",
                  "ignore_token_ids", "config", "prefinalized", "pc_opaque",
@@ -2983,7 +3157,9 @@ class _HostStagedVLMBatch:
 
 
 def _finalize_vlm_batch(staged, keep_raw_carrier=False, phase=None):
-    """Converts staged VLM batches to MLX; call only from the consumer thread."""
+    """Single consumer-thread point converting staged VLM batches to MLX; opaque payloads run their combine and label
+    decisions here; phase is forwarded to compile prep, and the content phase stops at the width seam so the caller
+    can pad, then run positions."""
     if staged.prefinalized is not None:
         return _prepare_vlm_batch_for_compile(
             staged.prefinalized, staged.config, phase=phase,
@@ -3010,14 +3186,15 @@ def _finalize_vlm_batch(staged, keep_raw_carrier=False, phase=None):
         )
     batch = _to_mx_vlm_batch(staged.inputs)
     if staged.label_mask is None:
-        # Opaque processor outputs (MLX arrays) run the legacy label path on the consumer thread.
+        # Opaque processor outputs (mlx-vlm wrappers return MLX arrays) run the legacy label path on the consumer
+        # thread; the producer only materialized pending graphs.
         batch["labels"] = _apply_vlm_label_masks(
             batch, ignore_token_ids=staged.ignore_token_ids,
         )
         batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
         return _prepare_vlm_batch_for_compile(batch, staged.config, phase=phase)
     if staged.label_mask is not None:
-        # Values use the same converted ids as the legacy path, so conversion-time errors match exactly.
+        # Values use the same converted ids as the legacy path, so conversion-time errors match exactly; only the host-decided placement differs.
         raw = (
             batch.get(_RAW_INPUT_IDS_FOR_LABELS)
             if keep_raw_carrier
@@ -3049,12 +3226,15 @@ def _mask_label_token_ids(targets, ignore_token_ids, ignore_index=-100):
 
 
 def _mask_image_tokens(targets, image_token_ids):
+    """Set image/vision token positions in targets to -100."""
     return _mask_label_token_ids(targets, image_token_ids)
 
 
 def _apply_vlm_label_masks(batch_dict, labels=None, ignore_token_ids=None,
                            ignore_index=-100):
-    # Do not narrow to int32: invalid ids such as uint32(2**32-100) would wrap to -100.
+    # Do not narrow to int32: runtime CCE validates the original dtype before its own narrow, so wide/unsigned invalid
+    # ids (e.g. uint32(2**32-100)) must stay out-of-vocab sentinels, not wrap to -100; prefer the pre-narrow raw carrier
+    # when deriving labels from input_ids.
     generated = labels is None
     if labels is None:
         labels = batch_dict.get(_RAW_INPUT_IDS_FOR_LABELS, batch_dict["input_ids"])
@@ -3068,7 +3248,7 @@ def _apply_vlm_label_masks(batch_dict, labels=None, ignore_token_ids=None,
     labels = _mask_label_token_ids(labels, ignore_token_ids, ignore_index)
     spans = _audio_span_positions_np(batch_dict, labels.shape)
     if spans is not None:
-        # Host staging could not claim this processor output, so its audio spans are masked here.
+        # This path decides labels for processor output the host staging could not claim, so it also owns the span masking.
         labels = mx.where(mx.array(spans),
                           mx.array(ignore_index, dtype=labels.dtype), labels)
     attention_mask = batch_dict.get("attention_mask")
@@ -3082,7 +3262,8 @@ def _apply_vlm_label_masks(batch_dict, labels=None, ignore_token_ids=None,
 
 
 def _mask_prompt_tokens(targets, assistant_token_id):
-    """Masks positions before each row's first assistant token; a row without the token is left unmasked."""
+    """Masks positions before each row's first assistant_token_id to -100 (train_on_completions_only); a row without the
+    token is left unmasked, assumed all completion."""
     if assistant_token_id <= 0:
         return targets
     targets = _normalize_cce_label_dtype(targets)
@@ -3095,6 +3276,7 @@ def _mask_prompt_tokens(targets, assistant_token_id):
 
 
 def _is_vlm_model(model) -> bool:
+    """Check if model is a VLM (has language_model + vision component)."""
     if getattr(model, "_unsloth_text_only_vlm", False):
         return False
     explicit_flag = getattr(model, "_is_vlm_model", None)
@@ -3108,7 +3290,7 @@ def _is_vlm_model(model) -> bool:
 
 
 def _align_logits_with_labels(logits, labels):
-    """VLMs can inject vision tokens that change the logits length relative to the labels."""
+    """Truncates logits or labels so sequence dimensions match, since VLMs can inject vision tokens that change the logits length relative to the labels."""
     l_seq = logits.shape[1]
     t_seq = labels.shape[1]
     if l_seq > t_seq:
@@ -3119,7 +3301,8 @@ def _align_logits_with_labels(logits, labels):
 
 
 def _trim_sequence_aligned_vlm_kwargs(extra_kwargs, seq_len):
-    """The loss shifts input_ids before the model builds rotary embeddings, so position_ids must be trimmed to match."""
+    """Trims sequence-aligned VLM kwargs such as Qwen3-VL position_ids to the shifted token length, since the loss
+    shifts input_ids before the model builds rotary embeddings."""
     position_ids = extra_kwargs.get("position_ids")
     if position_ids is not None and hasattr(position_ids, "shape"):
         if position_ids.shape[-1] != seq_len:
@@ -3128,11 +3311,12 @@ def _trim_sequence_aligned_vlm_kwargs(extra_kwargs, seq_len):
 
 
 def _vlm_forward_logits(model, batch_dict):
+    """Logits for every position of a collated VLM batch dict."""
     input_ids = batch_dict["input_ids"]
     pixel_values = batch_dict.get("pixel_values")
     attention_mask = batch_dict.get("attention_mask")
 
-    # The caller shifts: Qwen3-VL mRoPE/deepstack need the full sequence, as in `_vlm_hidden_states`.
+    # The full sequence is left for the caller to shift (Qwen3-VL mRoPE/deepstack need it); mirrors `_vlm_hidden_states` so use_cce={True,False} stay in parity.
     inputs = input_ids
 
     # Extras (e.g. image_grid_thw) pass through; `_unsloth_*` carriers do not.
@@ -3151,7 +3335,7 @@ def _vlm_forward_logits(model, batch_dict):
     shared_kv = _build_shared_kv_caches(model)
     if shared_kv is not None:
         fwd_kwargs["cache"] = shared_kv
-    # gemma3n scales embeddings only on the ids path; without this rescale text embeddings train too small.
+    # gemma3n scales embeddings only on the ids path; merge and rescale here as `_vlm_cce_forward` does, or text embeddings train ~45x too small.
     scaled_embeds = None
     # Self-routed generation wrappers consume premerged embeddings, not pixels.
     if (_vlm_embed_scale(model) is not None
@@ -3171,7 +3355,7 @@ def _vlm_forward_logits(model, batch_dict):
         for key, value in embed_kwargs.items():
             fwd_kwargs.setdefault(key, value)
     if scaled_embeds is not None:
-        # Not `model(...)`: mlx-vlm <= 0.4.4 re-embeds from ids there and drops `inputs_embeds`.
+        # Not `model(...)`: mlx-vlm <= 0.4.4 re-embeds from ids there and drops `inputs_embeds`, losing the rescale.
         output = _get_text_model(model)(
             inputs, inputs_embeds=scaled_embeds,
             **_drop_pair_token_type_ids(batch_dict, fwd_kwargs),
@@ -3183,6 +3367,7 @@ def _vlm_forward_logits(model, batch_dict):
 
 def make_vlm_baseline_loss_fn(model=None, assistant_token_id=0,
                               ignore_token_ids=None):
+    """Standard cross-entropy loss for VLMs over a batch dict with input_ids, pixel_values and attention_mask; returns (model, batch_dict) -> (loss, ntoks)."""
     _image_token_ids = (
         ignore_token_ids
         if ignore_token_ids is not None
@@ -3195,9 +3380,11 @@ def make_vlm_baseline_loss_fn(model=None, assistant_token_id=0,
         attention_mask = batch_dict.get("attention_mask")
         labels = batch_dict.get("labels")
         logits = _vlm_forward_logits(model, batch_dict).astype(mx.float32)
+        # Drop the final position so logits predict the next token.
         logits = logits[:, :-1, :]
 
         if labels is not None:
+            # Extra masks keep externally supplied labels compatible.
             targets = _normalize_cce_label_dtype(labels[:, 1:])
             targets = _mask_image_tokens(targets, _image_token_ids)
             # _apply_vlm_label_masks ignores assistant boundaries; mask here.
@@ -3209,7 +3396,8 @@ def make_vlm_baseline_loss_fn(model=None, assistant_token_id=0,
                 length_mask = mx.ones_like(targets, dtype=mx.float32)
             mask = mx.logical_and(targets != -100, length_mask).astype(mx.float32)
         else:
-            # Raw ids: the int32 narrow could wrap wide invalid ids to -100 and hide them from the CCE check.
+            # Prefer the raw pre-narrow input_ids so wide invalid ids (e.g. np.uint32(2**32-100)) reach runtime CCE as
+            # out-of-vocab sentinels instead of wrapping to -100 via the int32 narrow.
             target_source = batch_dict.get(_RAW_INPUT_IDS_FOR_LABELS, input_ids)
             targets = _normalize_cce_label_dtype(target_source[:, 1:])
 
@@ -3230,7 +3418,7 @@ def make_vlm_baseline_loss_fn(model=None, assistant_token_id=0,
                 length_mask,
             )
 
-        # MLX cross_entropy has no ignore_index; the mask zeroes these positions.
+        # Replace -100 with 0 before CE since MLX has no ignore_index; the mask already zeros out these positions in the loss.
         safe_targets = mx.where(
             targets == -100, mx.array(0, dtype=targets.dtype), targets,
         )
@@ -3259,7 +3447,9 @@ def _call_forwards_mm_token_type_ids(call):
 
 
 def _drop_pair_token_type_ids(batch_dict, kwargs):
-    """Gemma3 reads token_type_ids 1 as image and attends bidirectionally, leaking future answer tokens."""
+    """Drops token_type_ids from text-stack kwargs for suffix-supervised rows: Gemma3 reads 1 as image and makes marked
+    spans bidirectional, letting the answer attend to its future tokens; model kwargs keep it for PaliGemma's
+    prefix-LM."""
     if not batch_dict.get("_unsloth_suffix_only_loss", False):
         return kwargs
     return {k: v for k, v in kwargs.items() if k != "token_type_ids"}
@@ -3273,7 +3463,7 @@ def _apply_static_vlm_metadata(model, batch_dict, kwargs):
     ):
         return
     if not keys:
-        # Compile only: an unpatched tower still calls `.tolist()` on what it is handed.
+        # Compile only: an unpatched tower (`patch_mode="unpatched"`) still calls `.tolist()` on what it is handed.
         decision = getattr(model, "_unsloth_compile_decision", None)
         if decision is None or not getattr(decision, "enabled", False):
             return
@@ -3290,6 +3480,8 @@ def _apply_static_vlm_metadata(model, batch_dict, kwargs):
 
 
 def _unpack_embed_result(embed_result, model, input_ids=None, attention_mask=None):
+    """Unpacks get_input_embeddings output into embeds and backbone kwargs, handling plain mx.array returns and the
+    InputEmbeddingsFeatures dataclass (gemma4 per_layer_inputs, qwen3-vl position_ids)."""
     backbone_kwargs = {}
     if hasattr(embed_result, "inputs_embeds"):
         merged_embeds = embed_result.inputs_embeds
@@ -3299,8 +3491,10 @@ def _unpack_embed_result(embed_result, model, input_ids=None, attention_mask=Non
                 backbone_kwargs["attention_mask_4d"] = embed_result.attention_mask_4d
         if getattr(embed_result, "position_ids", None) is not None:
             backbone_kwargs["position_ids"] = embed_result.position_ids
+        # Gemma4: per-layer inputs for vision token injection
         if getattr(embed_result, "per_layer_inputs", None) is not None:
             backbone_kwargs["per_layer_inputs"] = embed_result.per_layer_inputs
+        # Qwen3-VL deepstack: visual position masks + visual embeds
         if getattr(embed_result, "visual_pos_masks", None) is not None:
             backbone_kwargs["visual_pos_masks"] = embed_result.visual_pos_masks
         if getattr(embed_result, "deepstack_visual_embeds", None) is not None:
@@ -3335,7 +3529,8 @@ def _unpack_embed_result(embed_result, model, input_ids=None, attention_mask=Non
 
 
 def _get_backbone_embed_kwarg(backbone):
-    # An override that only forwards **kwargs hides its parent's embeddings kwarg, so walk the MRO past it.
+    # A backbone without its own __call__ (a bare nn.Module) takes no embeddings kwarg either. An override that only
+    # forwards **kwargs (SenseNova Loop over Qwen3.5) hides its parent's, so the MRO is walked past it.
     calls = [klass.__dict__["__call__"] for klass in type(backbone).__mro__ if "__call__" in klass.__dict__]
     for call in calls or [getattr(backbone, "__call__", None)]:
         try:
@@ -3379,6 +3574,7 @@ _PADDING_FREE_VLM_ROW_KWARGS = frozenset(("position_ids", "attention_mask", "tok
 
 
 def _padding_free_vlm_inputs(inputs, embeds, kwargs, layout):
+    """Move the merged embeddings, and the other per-token backbone inputs, onto the flat stream."""
     shape = (layout.num_rows, layout.span)
     if embeds is None or embeds.shape[:2] != shape or inputs.shape != shape:
         raise NotImplementedError("Unsloth MLX: padding-free needs one merged embedding per input token.")
@@ -3397,15 +3593,18 @@ def _padding_free_vlm_inputs(inputs, embeds, kwargs, layout):
 
 
 def _vlm_hidden_states(model, batch_dict, cache=None):
-    """Pre-lm_head hidden states, for the flat stream's tokens in a padding-free scope; vision and merge run padded."""
+    """Pre-lm_head hidden states for every position of a collated VLM batch dict; inside a padding-free scope, for
+    the flat stream's tokens, with the vision tower and the merge still run on the padded rows."""
     input_ids = batch_dict["input_ids"]
     pixel_values = batch_dict.get("pixel_values")
     attention_mask = batch_dict.get("attention_mask")
 
-    # The full sequence; the caller shifts it.
+    # The full sequence, left for the caller to shift (Qwen3-VL mRoPE/deepstack).
     inputs = input_ids
     fwd_attn_mask = attention_mask
 
+    # Collect extra keys (e.g. image_grid_thw for Qwen); read the private collated-position flag first, then strip all
+    # `_unsloth_*` carriers so the embedder/backbone never sees them.
     use_collated_position_ids = bool(
         batch_dict.get("_unsloth_collated_position_ids")
     )
@@ -3437,7 +3636,8 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
             embed_result, model, input_ids=inputs, attention_mask=attention_mask,
         )
         merged_embeds = _apply_vlm_embed_scale(model, inputs, merged_embeds)
-    # Collated mRoPE ids match CUDA; recomputing them in the embedder changes the Qwen3-VL loss.
+    # Prefer collator-built mRoPE IDs when present: Qwen/GLM collators build CUDA-parity full-sequence positions;
+    # recomputing in the embedder moved Qwen3-VL first-step loss from ~6.45 to ~6.90 on the real-cat fixture.
     if use_collated_position_ids and "position_ids" in extra_kwargs:
         backbone_kwargs["position_ids"] = extra_kwargs["position_ids"]
     if "token_type_ids" in _drop_pair_token_type_ids(batch_dict, extra_kwargs):
@@ -3456,7 +3656,7 @@ def _vlm_hidden_states(model, batch_dict, cache=None):
     if shared_kv is not None:
         backbone_kwargs["cache"] = shared_kv
     layout = _PADDING_FREE_LAYOUT.get()
-    # Mirrors mlx-vlm 0.8.5's Gemma 3 call: padding_mask keeps left padding out of attention.
+    # Mirrors mlx-vlm 0.8.5's Gemma 3 call: padding_mask keeps left padding out of attention; has_image_tokens (pixels in batch) says whether image-token ids are image blocks.
     mirrors_model_call = (merged_embeds is not None and "token_type_ids" not in backbone_kwargs
                           and _keeps_forwarded_mask(model))
     backbone_params = inspect.signature(getattr(_get_text_backbone(model), "__call__", None) or (lambda: None)).parameters
@@ -3485,7 +3685,8 @@ def _gemma4_image_features(model, pixels, inputs):
     return model.embed_vision(model.vision_tower(pixels, inputs.get("image_position_ids")))
 
 
-# Families whose embedder takes cached_image_features; Qwen3-VL is absent: that path drops its deepstack.
+# Families whose embedder takes cached_image_features in place of exactly what the encoder computes: the encoder, the
+# per-image inputs it reads beside the pixels, and the modules it runs. Qwen3-VL's cached path drops its deepstack.
 _VLM_IMAGE_ENCODERS = {
     "qwen3_5": (_qwen35_image_features, ("image_grid_thw",), ("vision_tower",)),
     "qwen3_5_moe": (_qwen35_image_features, ("image_grid_thw",), ("vision_tower",)),
@@ -3516,7 +3717,8 @@ def _vlm_image_encoder(model):
 
 
 def _vlm_image_features(model, batch_dict, copies=1):
-    """Features of images repeated `copies` times from one tower run; None when there is no cached path."""
+    """Features of a batch whose images repeat ``copies`` times, from one tower run over the first copy, laid out as
+    the embedder lays them; None when the family or batch has no cached path."""
     encoder = _vlm_image_encoder(model)
     pixels = batch_dict.get("pixel_values")
     if encoder is None or pixels is None or batch_dict.get("pixel_values_videos") is not None:
@@ -3539,6 +3741,7 @@ def _vlm_image_features(model, batch_dict, copies=1):
 
 def _vlm_cce_forward(model, batch_dict, image_token_ids=None,
                      assistant_token_id=0):
+    """Shared VLM CCE forward: embed -> backbone -> hidden + masked_targets + ntoks."""
     input_ids = batch_dict["input_ids"]
     attention_mask = batch_dict.get("attention_mask")
     labels = batch_dict.get("labels")
@@ -3548,6 +3751,7 @@ def _vlm_cce_forward(model, batch_dict, image_token_ids=None,
         hidden = hidden[:, :-1, :]
 
     if labels is not None:
+        # Extra mask keeps externally supplied labels compatible.
         targets = labels[:, 1:]
         masked_targets = _mask_image_tokens(targets, image_token_ids)
         if attention_mask is not None:
@@ -3563,7 +3767,8 @@ def _vlm_cce_forward(model, batch_dict, image_token_ids=None,
         masked_targets = _mask_prompt_tokens(masked_targets, assistant_token_id)
         ntoks = (masked_targets != -100).sum()
     else:
-        # Raw ids: the int32 narrow could wrap wide invalid ids to -100 and hide them from the CCE check.
+        # Prefer the raw pre-narrow input_ids so wide invalid ids (e.g. np.uint32(2**32-100)) reach runtime CCE as
+        # out-of-vocab sentinels instead of wrapping to -100 via the int32 narrow.
         target_source = batch_dict.get(_RAW_INPUT_IDS_FOR_LABELS, input_ids)
         targets = _normalize_cce_label_dtype(target_source[:, 1:])
 
@@ -3585,7 +3790,7 @@ def _vlm_cce_forward(model, batch_dict, image_token_ids=None,
         masked_targets = mx.pad(masked_targets, ((0, 0), (0, 1)), constant_values=-100)
         return hidden, mx.take(masked_targets.reshape(-1), layout.slots)[None], ntoks
 
-    # Vision token injection changes the sequence length.
+    # Align sequence lengths (vision token injection changes seq len)
     h_seq, t_seq = hidden.shape[1], masked_targets.shape[1]
     if h_seq > t_seq:
         hidden = hidden[:, :t_seq, :]
@@ -3620,7 +3825,8 @@ def _config_to_mapping(config):
 
 
 def _phi4mm_token_ids(config):
-    """Phi-4-multimodal's config.json declares no image or audio token id, so read mlx-vlm's dataclass defaults."""
+    """Phi-4-multimodal image and audio token ids: its checkpoint config.json declares neither, so read mlx-vlm's
+    dataclass defaults, since training threads the checkpoint mapping, not the config object."""
     image_id = _config_get(config, "image_token_index")
     audio_id = _config_get(config, "audio_token_index")
     if image_id is None or audio_id is None:
@@ -3666,7 +3872,9 @@ def _mlx_vlm_canonical_model_type(model_type):
     return name
 
 
-# Families whose mlx-vlm code needs the vision grid as an array; others keep a tuple mx.compile will not trace.
+# Families whose mlx-vlm code indexes the vision grid as an array (`.tolist()`, `.prod()`, `[:, 1:]`) get an array,
+# since a tuple raises there; others keep the tuple Qwen/Paddle compile patches trace (an array becomes a tracer under
+# mx.compile); pinned by tests/test_mlx_text_path_contract.py.
 _VLM_ARRAY_GRID_MODEL_TYPES = frozenset({
     "glm4v",
     "glm_ocr",
@@ -3688,13 +3896,14 @@ _VLM_MIXED_MEDIA_MODEL_TYPES = {"gemma4"}
 
 
 def _vlm_encodes_both_media(model_type):
-    # Zoo's Qwen replacements also encode both media, but only once installed (not with patch_mode="unpatched").
+    # Zoo's Qwen replacements do too, but only once installed (patch_mode="unpatched" keeps upstream's one stream).
     from unsloth_zoo.mlx.compile import _MIXED_MEDIA_ARCHES
 
     return model_type in _VLM_MIXED_MEDIA_MODEL_TYPES or model_type in _MIXED_MEDIA_ARCHES
 
 
-# Towers that read these keys on the host, where mx.compile would pass a tracer, get Python values.
+# Towers that read these keys on the host (a tracer under mx.compile) get the processor's Python values, set per family
+# since a tuple raises in the towers above.
 _VLM_STATIC_METADATA_MODEL_TYPES = {
     # Its embedder reads only the image grid; there is no video pixel path.
     "dots_ocr": ("image_grid_thw",),
@@ -3733,7 +3942,9 @@ def _normalize_int_tuple(values):
 
 
 def _normalize_numpy_cce_labels(labels):
-    """np.uint64 above 2**63-1 overflows int64, so it maps to an invalid 1<<62 sentinel, not ignore_index -100."""
+    """Numpy analogue of _normalize_cce_label_dtype for VLM expand paths: np.uint64 above 2**63-1 would OverflowError in
+    the int64 buffer, so they map to a 1<<62 sentinel, not ignore_index=-100; other unsigned dtypes downcast to
+    int64."""
     labels_np = np.asarray(labels)
     if labels_np.dtype == np.uint64:
         overflow_mask = labels_np > np.uint64((1 << 63) - 1)
@@ -3790,7 +4001,7 @@ def _expand_image_token_sequences(
 
     padded_ids = np.zeros((len(expanded_ids), max_len), dtype=np.int32)
     padded_masks = np.zeros((len(expanded_masks), max_len), dtype=np.int32)
-    # int64 so wide invalid labels survive until the runtime CCE validity check.
+    # Labels use int64 so wide invalid values survive without OverflowError until the runtime CCE validity check; CCE owns dtype narrowing after validation.
     padded_labels = (
         np.full((len(expanded_labels), max_len), -100, dtype=np.int64)
         if expanded_labels is not None else None
@@ -4123,7 +4334,8 @@ def _build_glm_ocr_position_ids(
 
 _RAW_INPUT_IDS_FOR_LABELS = "_unsloth_raw_input_ids_for_labels"
 
-# Only these are padded; any other array sharing an extent declines the batch.
+# Only these are padded: text-width-aligned arrays the VLM pipeline owns, right-padded with an inert value (pad =
+# tokenizer pad id); any other array sharing an extent declines the batch.
 _VLM_WIDTH_PADDABLE_KEYS = {
     "input_ids": "pad",
     "attention_mask": 0,
@@ -4134,6 +4346,7 @@ _VLM_WIDTH_PADDABLE_KEYS = {
 }
 # Width-derived arrays generated AFTER width finalization (sequence axis last).
 _VLM_WIDTH_GENERATED_KEYS = ("position_ids",)
+# Model types whose position ids the position phase builds and rebuilds after planned padding; elsewhere ids are processor-authored, so the batch declines.
 _VLM_QWEN_FRAME_SPLIT_MODEL_TYPES = frozenset({
     "qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4", "qwen4_moe", "prism_hadamard_qwen35",
 })
@@ -4161,7 +4374,8 @@ _VLM_POSITION_GENERATING_MODEL_TYPES = (
 
 
 def _vlm_pipeline_disposable_keys(config):
-    """Keys the position phase overwrites, so they can neither decline a batch nor forbid extents."""
+    """Keys the position-recording phase overwrites wholesale for this config; anything a processor placed under them is
+    disposable for width admission, so it can neither decline a batch nor forbid extents."""
     model_type = _config_get(config, "model_type")
     if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES:
         return frozenset(("position_ids",))
@@ -4171,7 +4385,9 @@ def _vlm_pipeline_disposable_keys(config):
 
 
 def _vlm_width_survey(batch_dict, disposable_keys=None):
-    """Returns (text_width, symbolic_axes, padable, forbidden); planned widths must avoid forbidden extents."""
+    """Returns (text_width, symbolic_axes, padable, forbidden); padable is False when right-padding cannot be proven
+    safe; planned widths must avoid forbidden extents or untouched arrays would share the text width and reclassify
+    the batch."""
     if not _MX_ARRAY_CAPTURES_VALID:
         return None, None, False, frozenset()
 
@@ -4198,7 +4414,8 @@ def _vlm_width_survey(batch_dict, disposable_keys=None):
         nonlocal declined
         if declined:
             return
-        # Dispatch on raw runtime types like the family serializer, since __class__ can lie.
+        # Mirror the family serializer's dispatch on raw runtime types (a lying __class__ cannot smuggle a non-container
+        # in) and exact built-in constants; anything else has no validated metadata and refuses padding.
         node_type = type(node)
         if node_type is _MX_ARRAY_TYPE:
             extents = dims_of(node)
@@ -4249,7 +4466,9 @@ def _vlm_width_survey(batch_dict, disposable_keys=None):
                 forbidden.update(value_dims)
             continue
         if key in disposable_keys:
-            # The position phase rebuilds this key, so it neither declines the batch nor forbids extents.
+            # The position phase rebuilds this key wholesale, so it is disposable: it neither declines the batch nor
+            # forbids extents; only a canonical exact-array sequence-last position_ids gets the symbolic axis; anything
+            # else stays concrete and still surfaces drift.
             if (
                 key in _VLM_WIDTH_GENERATED_KEYS
                 and type(value) is _MX_ARRAY_TYPE
@@ -4276,7 +4495,9 @@ def _vlm_width_survey(batch_dict, disposable_keys=None):
 def _finalize_vlm_batch_width(
     batch_dict, target_width, pad_token_id, disposable_keys=None,
 ):
-    """Call after expansion and masking but before width-derived sidecars; declined batches pass through unpadded."""
+    """Right-pads text-aligned arrays after expansion and masking, before width-derived sidecars; pad id under zero
+    attention mask, labels -100; declined batches pass through; a target below the current width fails hard;
+    max_seq_length is never consulted since expanded widths may exceed it."""
     width, _axes, padable, forbidden = _vlm_width_survey(
         batch_dict, disposable_keys=disposable_keys,
     )
@@ -4305,7 +4526,7 @@ def _finalize_vlm_batch_width(
         )
     for key, pad_value in _VLM_WIDTH_PADDABLE_KEYS.items():
         value = batch_dict.get(key)
-        # Read metadata through the captured descriptors, so a patched property cannot skip a pad.
+        # The survey guarantees paddable keys are exact mx arrays and metadata uses the same captured descriptors, so a patched property cannot skip a pad.
         if type(value) is not _MX_ARRAY_TYPE:
             continue
         value_shape = tuple(
@@ -4329,7 +4550,9 @@ def _finalize_vlm_batch_width(
 
 
 def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
-    """"content" may rebuild text arrays; "positions" needs the final text width; None runs both."""
+    """Splits the prepare work at the width seam: "content" does sidecar normalization and expansions that may rebuild
+    text arrays; "positions" records absolute positions and width-derived sidecars, which need the final text width;
+    None runs both, byte-identical to the historical single pass."""
     if phase is None:
         batch_dict = _prepare_vlm_batch_for_compile(
             batch_dict, config, phase="content",
@@ -4342,14 +4565,15 @@ def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
     if phase != "content":
         raise ValueError(f"unknown VLM prepare phase: {phase!r}")
     validate_legacy_image_batch(batch_dict)
-    # This marker is pipeline-private: processor output carrying it would misclassify foreign position ids.
+    # The provenance marker (_unsloth_collated_position_ids) is pipeline-private: processor output carrying it is a
+    # forgery that would misclassify foreign position ids as regenerated.
     batch_dict.pop("_unsloth_collated_position_ids", None)
     model_type = _config_get(config, "model_type")
     vision_config = _config_to_mapping(_config_get(config, "vision_config", {}))
 
     image_grid_thw = _normalize_grid_thw(batch_dict.get("image_grid_thw"))
     video_grid_thw = _normalize_grid_thw(batch_dict.get("video_grid_thw"))
-    # Kimi's processor names this metadata differently and emits two-element rows for stills.
+    # Kimi's processor names the same (t, h, w) metadata differently and emits two-element rows for stills.
     grid_thws = _normalize_grid_thw(batch_dict.get("grid_thws"))
     image_grid_hws = _normalize_grid_thw(batch_dict.get("image_grid_hws"))
     video_grid_hws = _normalize_grid_thw(batch_dict.get("video_grid_hws"))
@@ -4357,7 +4581,7 @@ def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
     spatial_shapes = _normalize_size_tuples(batch_dict.get("spatial_shapes"))
     images_spatial_crop = _normalize_size_tuples(batch_dict.get("images_spatial_crop"))
     audio_embed_sizes = _normalize_int_tuple(batch_dict.get("audio_embed_sizes"))
-    # Resolved, not raw: an aliased config is routed to the canonical family's tower.
+    # Resolved, not raw: an aliased config is routed to the canonical family's tower, so the grid form has to follow it there.
     grid_as_array = (
         _mlx_vlm_canonical_model_type(model_type) in _VLM_ARRAY_GRID_MODEL_TYPES
     )
@@ -4382,11 +4606,11 @@ def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
                 value = normalized
             batch_dict[key] = value
             static_metadata[key] = normalized
-    # An always-present empty dict would add a new key to every text-only batch's pytree.
+    # Only when there is metadata: every VLM batch passes through here, and an always-present empty dict would add a new key to every text-only batch's pytree.
     if static_metadata:
         batch_dict["_unsloth_static_vlm_metadata"] = static_metadata
     if audio_embed_sizes is not None:
-        # The model calls .item() on each entry, so hand over an array.
+        # The model calls .item() on each entry, so hand over an array; the tuple above is only for this function's span arithmetic.
         batch_dict["audio_embed_sizes"] = mx.array(list(audio_embed_sizes))
 
     if model_type == "multi_modality":
@@ -4394,7 +4618,9 @@ def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
         if input_ids is not None:
             _labels = batch_dict.get("labels")
             _raw_labels = batch_dict.get(_RAW_INPUT_IDS_FOR_LABELS)
-            # Without labels, expand the raw carrier so wide invalid ids stay visible; with labels, drop it as stale.
+            # Labels absent: expand the raw pre-narrow carrier so labels-free paths still see wide invalid ids for
+            # NaN-poisoning; labels present: pop the stale carrier so a pre-expansion copy cannot break
+            # _apply_response_mask_to_vlm_batch with a shape mismatch.
             _label_source = _labels if _labels is not None else _raw_labels
             _expanded = _expand_image_token_sequences(
                 input_ids=input_ids,
@@ -4441,6 +4667,7 @@ def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
                     replacements.append(tuple(batch_replacements))
                 _labels = batch_dict.get("labels")
                 _raw_labels = batch_dict.get(_RAW_INPUT_IDS_FOR_LABELS)
+                # Same rule as the multi_modality branch above: expand the raw carrier when labels are absent and pop it when labels exist.
                 _label_source = _labels if _labels is not None else _raw_labels
                 _expanded = _expand_token_runs(
                     input_ids=input_ids,
@@ -4516,6 +4743,7 @@ def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
             if replacements:
                 _labels = batch_dict.get("labels")
                 _raw_labels = batch_dict.get(_RAW_INPUT_IDS_FOR_LABELS)
+                # Same rule as the multi_modality branch above: expand the raw carrier when labels are absent and pop it when labels exist.
                 _label_source = _labels if _labels is not None else _raw_labels
                 _expanded = _expand_token_runs(
                     input_ids=input_ids,
@@ -4542,7 +4770,7 @@ def _prepare_vlm_batch_for_compile(batch_dict, config, phase=None):
 
 @lru_cache(maxsize=None)
 def _qwen2_5_vl_spaces_video_by_time():
-    """Whether the installed mlx-vlm spaces Qwen2.5-VL video frames by tokens_per_second (0.8.1+)."""
+    """Whether the installed mlx-vlm spaces Qwen2.5-VL video frames by tokens_per_second (HF parity, 0.8.1+)."""
     try:
         language = importlib.import_module("mlx_vlm.models.qwen2_5_vl.language")
         return "tokens_per_second" in inspect.getsource(language.LanguageModel.get_rope_index)
@@ -4551,7 +4779,7 @@ def _qwen2_5_vl_spaces_video_by_time():
 
 
 def _vlm_positions_for_compile(batch_dict, config):
-    """Needs the final text arrays; planned padding tails never shift a content position."""
+    """Records absolute-position constants and width-derived sidecars from the final text arrays; planned padding tails never shift a content position."""
     model_type = _config_get(config, "model_type")
     config = _multimodal_config(config)
     vision_config = _config_to_mapping(_config_get(config, "vision_config", {}))
@@ -4626,7 +4854,9 @@ def _vlm_positions_for_compile(batch_dict, config):
 
 
 def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, loss_type="nll"):
-    """CCE loss with baseline fallback; assistant_token_id > 0 masks tokens before its first occurrence."""
+    """CCE loss over pre-lm_head hidden states from get_input_embeddings() merged embeddings, with baseline loss as
+    fallback; assistant_token_id > 0 enables completion-only training, masking tokens before its first occurrence;
+    returns (model, batch_dict) -> (loss, ntoks). loss_type="dft" applies only on the runtime-cce backend."""
     dft = loss_type == "dft"
     def _marked_vlm_baseline():
         loss_fn = make_vlm_baseline_loss_fn(
@@ -4680,6 +4910,7 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
     if _softcap_problem is not None:
         print(f"Unsloth: {_softcap_problem}; falling back to standard cross-entropy.")
         return _marked_vlm_baseline()
+    # Every decision prints when it declines; print when it accepts too, since a silently ignored head transform is the failure this prevents.
     if softcap > 0:
         print(f"Unsloth: VLM CCE using logit_softcap={softcap} for this model.")
     if logit_scale is not None:
@@ -4688,7 +4919,7 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
     _rows = _kept_head_rows(model, lm_layer.weight.shape[0])
     use_quantized = _is_quantized_layer(lm_layer)
     _head_path = head_desc.path
-    # Evaluated once, so call this after LoRA setup.
+    # Evaluate once (after LoRA setup); trainability doesn't change mid-training.
     _skip_weight_grad = not _is_lm_head_trainable(model)
 
     _image_token_ids = (
@@ -4703,7 +4934,8 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
         print(f"Unsloth: Completion-only training (assistant_token_id={_assistant_token_id}).")
 
     if use_quantized:
-        # Backstop in case the loader check is bypassed: a quantized LM head would silently never update.
+        # Backstop as in the text CCE path: full FT against a quantized LM head silently skips the LM head update;
+        # reject loudly in case the loader check is bypassed.
         if getattr(model, "_unsloth_full_finetuning", False):
             raise ValueError(
                 "Unsloth: full_finetuning=True with a quantized VLM LM head "
@@ -4736,10 +4968,11 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
             if bi is None and quant_mode == "affine":
                 bi = mx.zeros_like(sc)
             w, sc, bi = _head_rows(_rows, w, sc, bi)
-            # The quantized backward already returns zero weight gradients, so stop_gradient is not needed here.
+            # Quantized backward already returns zero weight/scales/biases gradients (see runtime_cce.py VJP), so
+            # stop_gradient is redundant here even when the LM head is frozen.
             hidden_flat = hidden.reshape((-1, hidden.shape[-1]))
             if logit_scale is not None:
-                # (h * s) @ W equals s * (h @ W), so scaling the hidden states applies logit_scale.
+                # (h * s) @ W equals s * (h @ W) per vocab chunk; Aya Vision and Cohere2-MoE apply logit_scale in their forward tails.
                 hidden_flat = hidden_flat * logit_scale
             targets_flat = masked_targets.reshape((-1,))  # runtime CCE validates dtype before narrowing
             indices = batch_dict.get("_unsloth_cce_indices")
@@ -4804,7 +5037,7 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
     loss_fn._unsloth_cce_backend = "runtime-cce"
     loss_fn._unsloth_cce_compaction = lm_layer.weight.shape[0] >= 8192
     if use_quantized:
-        # Absolute import: transformers' remote-code walk cannot resolve a dotted relative import.
+        # Absolute import: a dotted relative import is unresolvable to transformers' remote-code walk; see tests/test_relative_imports_resolve.py.
         from unsloth_zoo.mlx.cce import runtime_cce
         budget = runtime_cce._CHUNK_BUDGET or runtime_cce._get_memory_budget()
         base_chunk = max(2048, (lm_layer.weight.shape[0] + 15) // 16)
@@ -4814,23 +5047,25 @@ def make_vlm_cce_loss_fn(model, assistant_token_id=0, ignore_token_ids=None, los
 
 
 def _get_vlm_image_size(config, processor):
-    """Target size for uniform resizing; None for a processor that sizes images to its own token budget."""
+    """Target size for uniform resizing, from vision_config.image_size then processor.image_processor.size, else 512;
+    None for a processor that sizes images to its own token budget; encoder-tile sizes (<= patch * merge) and
+    area-style size dicts (Qwen2.5-VL min/max pixels: as dimensions they upsample to 3136x3136 and OOM) are skipped."""
     vc = config.get("vision_config") if isinstance(config, dict) else getattr(config, "vision_config", None)
     if vc is not None:
         sz = vc.get("image_size") if isinstance(vc, dict) else getattr(vc, "image_size", None)
         if isinstance(sz, int) and sz > 0:
             return sz
     ip = getattr(processor, "image_processor", None)
-    # Gemma 4 resizes to its soft-token budget itself; its `size` (224) is nominal, not an input limit.
+    # Gemma 4 resizes every image to its soft-token budget itself; its `size` (224) is nominal, not an input limit.
     if getattr(ip, "max_soft_tokens", None) is not None:
         return None
     if ip is not None:
         sz = getattr(ip, "size", None)
         candidate = None
         if isinstance(sz, dict):
-            # In Qwen2.5-VL style dicts, shortest_edge and longest_edge are pixel areas, not dimensions.
+            # Skip area-pixel-count dicts (Qwen2.5-VL style): their shortest_edge and longest_edge are area bounds, not dimensions.
             if "longest_edge" in sz and sz.get("longest_edge", 0) > 1_000_000:
-                pass
+                pass  # area-count form, fall through to default
             else:
                 h = sz.get("height", sz.get("shortest_edge", 0))
                 if isinstance(h, int) and 0 < h < 4096:
@@ -4851,7 +5086,7 @@ def _vlm_pos_int(obj, *keys):
 
 
 def _vlm_encoder_tile(*sources):
-    """Largest patch * merge side in pixels across vision_config and image processor."""
+    """Largest patch * merge side across vision_config / image processor (Inkling 2: 20 * 2 = 40)."""
     tile = 0
     for src in sources:
         patch = None if src is None else _vlm_pos_int(src, "native_patch_size", "patch_size")
@@ -4862,12 +5097,14 @@ def _vlm_encoder_tile(*sources):
 
 
 def _is_vlm_no_resize_image_size(image_size):
+    """Return True when a VLM image-size override means preserve full size."""
     return image_size is None or (
         isinstance(image_size, str) and image_size.lower() == "max"
     )
 
 
 def _resolve_vlm_image_size(image_size, config, processor):
+    """Resolve omitted VLM image size while preserving explicit no-resize."""
     if isinstance(image_size, str) and image_size.lower() == "max":
         return None
     if image_size is None:
@@ -4886,7 +5123,9 @@ def _get_processor_tokenizer(processor):
     tokenizer = getattr(processor, "tokenizer", None)
     if tokenizer is not processor and callable(tokenizer):
         return tokenizer
-    # On HF fast tokenizers _tokenizer is the low-level Rust backend; unwrap only wrappers lacking the HF API.
+    # HF fast tokenizers expose the public API directly while their _tokenizer is the low-level Rust backend (no
+    # convert_tokens_to_ids, chat_template or apply_chat_template); only unwrap _tokenizer for wrappers lacking the HF
+    # API (mlx-lm TokenizerWrapper proxies it).
     if hasattr(processor, "convert_tokens_to_ids"):
         return processor
     if hasattr(processor, "_tokenizer"):
@@ -4911,6 +5150,7 @@ def _mlx_builtin_chat_template(chat_template):
 
 
 def _apply_mlx_chat_template_override(target, chat_template, *, is_vlm=False):
+    """Apply an explicit template override to a tokenizer or VLM processor."""
     if chat_template is None:
         return target
 
@@ -4956,6 +5196,7 @@ def normalize_mlx_chat_template(
     is_vlm=False,
     strict=False,
 ):
+    """Normalize chat template state for MLX text tokenizers and VLM processors."""
     if target is None:
         return target
 
@@ -5005,7 +5246,8 @@ def normalize_vlm_processor_chat_template(
     model_type=None,
     strict=False,
 ):
-    """mlx-vlm processors often lack the inner tokenizer's chat template, which apply_chat_template() needs there."""
+    """mlx-vlm processors often lack the chat template their inner tokenizer has; copy it onto the processor, since
+    Transformers' apply_chat_template() reads it there."""
     return normalize_mlx_chat_template(
         processor,
         chat_template=chat_template,
@@ -5039,7 +5281,8 @@ def _collect_mlx_values(value, out):
 
 
 def _materialize_mlx_values(*trees):
-    """Call on the thread that created the arrays: lazy MLX arrays cannot be evaluated elsewhere."""
+    """Materializes pending MLX graphs on the creating thread, since lazy arrays cannot be evaluated elsewhere;
+    completes only work the processor already issued there, so payloads cross the prefetch boundary materialized."""
     arrays = []
     for tree in trees:
         _collect_mlx_values(tree, arrays)
@@ -5056,6 +5299,7 @@ def _reject_mlx_valued_text(context):
 
 
 def _guard_host_token_output(value, state, context):
+    """Record/reject an MLX-valued tokenizer or template output pre-conversion."""
     if state is not None and _contains_mlx_values(value):
         if state.get("reject_mlx_valued"):
             raise ValueError(
@@ -5188,7 +5432,9 @@ def _normalize_mlx_messages(messages, *, is_vlm=False):
                             clean.pop(key, None)
                         if video is not None:
                             clean["video"] = video
-                        # Gemma 3n's template renders a placeholder for 'audio' alone, so aliases must be renamed.
+                        # Gemma 3n's template renders a placeholder for 'audio' alone, so a part left under an alias
+                        # carries a clip with nothing behind it; an untyped one reaches neither the family gate nor the
+                        # extractor.
                         if "type" not in clean:
                             if "text" in clean:
                                 clean["type"] = "text"
@@ -5249,7 +5495,7 @@ def _vlm_numbered_audio_stem(processor):
 
 
 def _flatten_vlm_content_for_text_template(messages, image_token=None, audio_stem=None):
-    """Rebuilds shallowly, since deepcopy would clone every PIL image on each row."""
+    """Renders list-style content as text for text-only templates via a shallow rebuild; deepcopy would clone every PIL image on each row, per training sample."""
     flattened = []
     clips = 0
     for message in messages:
@@ -5276,6 +5522,7 @@ def _flatten_vlm_content_for_text_template(messages, image_token=None, audio_ste
 
 
 def _flatten_vlm_messages_to_content_parts(messages):
+    """Flatten role messages for mlx-vlm processors with content-part templates."""
     parts = []
     for message in messages:
         content = message.get("content", "")
@@ -5408,7 +5655,7 @@ def _vlm_token_messages(processor, messages):
 
 
 def _mark_vlm_image_parts(messages, image_token):
-    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render."""
+    """Swaps image parts for a literal image token via a shallow copy; deep copying would duplicate the row's PIL images on every render."""
     if not image_token:
         return messages
     marked = []
@@ -5455,7 +5702,8 @@ def _render_vlm_messages(
                                         getattr(tokenizer, "boi_token", None)) if token}
 
     def _candidates():
-        # Built lazily: the later shapes allocate, and the first one renders for nearly every family.
+        # Built lazily: the later shapes allocate, and the first one renders for
+        # nearly every family.
         yield render_messages
         marked = _mark_vlm_image_parts(render_messages, image_token)
         yield marked
@@ -5489,7 +5737,9 @@ def _render_vlm_messages(
             continue
         return text
     if rendered is not None:
-        # Templates may legitimately drop or rewrite content, so the checks above never fail an accepted render.
+        # A template may transform its render (Qwen3/QwQ strip <think> from history, autoescaping ones rewrite < and &,
+        # others drop roles they do not model); the checks above only pick the best-preserved candidate and cannot tell
+        # that from damage, so they never fail an accepted render.
         return rendered
     raise RuntimeError(
         "Unsloth MLX VLM: failed to render chat messages with this "
@@ -5508,7 +5758,7 @@ def _looks_like_mlx_chat_messages(value):
 
 
 def _mlx_row_tools(row):
-    # As in TRL's SFTTrainer; empty tools are dropped because Llama renders tool boilerplate for [].
+    # As TRL's SFTTrainer: JSON-string tools decoded, empty tools dropped (Llama renders tool boilerplate for []).
     tools = row.get("tools") if isinstance(row, Mapping) else None
     if isinstance(tools, str):
         tools = json.loads(tools)
@@ -5550,6 +5800,7 @@ def render_mlx_chat_example(
     is_vlm=False,
     allow_raw_text=True,
 ):
+    """Render one text/chat training example for MLX text or VLM pipelines."""
     _validate_mlx_training_row(target, item)
     if item is None:
         return None
@@ -5599,6 +5850,7 @@ def render_mlx_chat_example(
 
 
 def collect_mlx_texts(target, item, *, dataset_text_field="text", is_vlm=False):
+    """Return one or more rendered text strings from a dataset row or formatter output."""
     if item is None:
         return []
     if isinstance(item, list) and not _looks_like_mlx_chat_messages(item):
@@ -5628,6 +5880,7 @@ def _render_mlx_prompt_completion_texts(
     dataset_text_field="text",
     is_vlm=False,
 ):
+    """Render prompt and completion parts separately for text label masking."""
     if not isinstance(item, dict) or "prompt" not in item or "completion" not in item:
         return None
     prompt = render_mlx_chat_example(
@@ -5648,6 +5901,7 @@ def _render_mlx_prompt_completion_texts(
 
 
 def _looks_like_mlx_chat_value(value):
+    """Return True for one chat message or a list of chat messages."""
     return (
         _looks_like_mlx_chat_messages(value)
         or (
@@ -5659,6 +5913,7 @@ def _looks_like_mlx_chat_value(value):
 
 
 def _flatten_mlx_chat_template_ids(value, state=None):
+    """Flatten tokenizer chat-template output to a single token-id list."""
     if isinstance(value, Mapping):
         value = value["input_ids"]
     value = _guard_host_token_output(value, state, "the chat template")
@@ -5670,6 +5925,7 @@ def _flatten_mlx_chat_template_ids(value, state=None):
 
 
 def _flatten_mlx_chat_template_field(value, field_name, state=None):
+    """Flatten one field from tokenizer chat-template output."""
     if isinstance(value, Mapping):
         value = value[field_name]
     value = _guard_host_token_output(value, state, "the chat template")
@@ -5681,6 +5937,7 @@ def _flatten_mlx_chat_template_field(value, field_name, state=None):
 
 
 def _apply_mlx_chat_template_ids(tokenizer, messages, _unsloth_state=None, /, **kwargs):
+    """Tokenize messages through apply_chat_template with a HF-compatible fallback."""
     try:
         return _flatten_mlx_chat_template_ids(
             tokenizer.apply_chat_template(messages, **kwargs),
@@ -5695,6 +5952,7 @@ def _apply_mlx_chat_template_ids(tokenizer, messages, _unsloth_state=None, /, **
 
 
 def _apply_mlx_chat_template_dict(tokenizer, messages, _unsloth_state=None, /, **kwargs):
+    """Tokenize messages through apply_chat_template and preserve returned masks."""
     try:
         value = tokenizer.apply_chat_template(messages, **kwargs)
     except TypeError:
@@ -5712,6 +5970,7 @@ def _apply_mlx_chat_template_dict(tokenizer, messages, _unsloth_state=None, /, *
 
 
 def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None):
+    """Build labels from input_ids, applying completion then assistant masks."""
     labels = list(input_ids)
     if completion_mask is not None:
         labels = [
@@ -5727,6 +5986,7 @@ def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_ma
 
 
 def _validate_mlx_assistant_mask(input_ids, assistant_mask, *, source):
+    """Validate one assistant mask and mirror TRL's no-assistant-token error."""
     if len(assistant_mask) != len(input_ids):
         raise ValueError(
             f"Unsloth MLX: {source} assistant_masks must match input_ids length."
@@ -5742,6 +6002,7 @@ def _validate_mlx_assistant_mask(input_ids, assistant_mask, *, source):
 
 
 def _is_mlx_sft_conversational_value(value):
+    """Return True for ChatML values accepted by SFT assistant-only loss."""
     return (
         isinstance(value, list)
         and len(value) > 0
@@ -5752,6 +6013,7 @@ def _is_mlx_sft_conversational_value(value):
 
 
 def _is_mlx_sft_conversational_row(item):
+    """Return whether one row can support SFT assistant-only loss."""
     if _is_mlx_sft_conversational_value(item):
         return True
     if not isinstance(item, Mapping):
@@ -5768,7 +6030,7 @@ def _is_mlx_sft_conversational_row(item):
 
 
 def _validate_mlx_text_assistant_only_dataset(dataset):
-    """Checks only the first sample, like SFTTrainer."""
+    """Reject first-sample non-conversational datasets like SFTTrainer."""
     for item in dataset:
         if not _is_mlx_sft_conversational_row(item):
             raise ValueError(
@@ -5790,6 +6052,7 @@ def _tokenize_mlx_conversational_prompt_completion(
     completion_only_loss=None,
     state=None,
 ):
+    """Tokenize conversational prompt/completion rows using TRL's split."""
     prompt_messages = _normalize_mlx_messages(prompt, is_vlm=False)
     completion_messages = _normalize_mlx_messages(completion, is_vlm=False)
     template_kwargs = dict(chat_template_kwargs or {})
@@ -5846,6 +6109,7 @@ def _tokenize_mlx_prompt_completion(
     completion_only_loss=None,
     state=None,
 ):
+    """Tokenize a text prompt/completion pair and mask prompt labels like TRL."""
     encoded = _encode_mlx_prompt_completion(
         tokenizer, prompt, prompt + completion, append_eos=False, state=state,
     )
@@ -5860,6 +6124,7 @@ def _tokenize_mlx_prompt_completion(
 
 @dataclass(frozen=True)
 class _MLXPromptCompletionTokens:
+    """Immutable encoding shared by SFT and preference tokenization."""
 
     prompt_ids: tuple
     input_ids: tuple
@@ -5869,7 +6134,9 @@ class _MLXPromptCompletionTokens:
 def _mlx_prompt_completion_boundary(
     prompt_ids, input_ids, *, strict=True, step_back=False,
 ):
-    """step_back skips the prefix check like ORPOTrainer.build_tokenized_answer; preference prompts only."""
+    """Completion boundary tolerating one boundary-merged token; without strict it falls where tokenizations diverge;
+    step_back skips the check as ORPOTrainer.build_tokenized_answer does (trl/trainer/orpo_trainer.py), for
+    preference prompts only; SFT mismatches stay errors."""
     prompt_ids = tuple(prompt_ids)
     input_ids = tuple(input_ids)
     if input_ids[:len(prompt_ids)] == prompt_ids:
@@ -5894,6 +6161,7 @@ def _encode_mlx_prompt_completion(
     tokenizer, prompt_text, full_text, *, append_eos=True, state=None,
     step_back=False,
 ):
+    """Encode a prompt and its full text with one EOS policy."""
     prompt_ids = tuple(int(x) for x in encode_mlx_text(
         tokenizer, prompt_text, state=state,
     ))
@@ -5909,7 +6177,7 @@ def _encode_mlx_prompt_completion(
     return _MLXPromptCompletionTokens(
         prompt_ids,
         input_ids,
-        # A template may re-render the prompt's last message once a completion follows, so it may not be a prefix.
+        # A template may re-render the prompt's last message once a completion follows, leaving it no longer even a text prefix.
         _mlx_prompt_completion_boundary(
             prompt_ids, input_ids, strict=full_text.startswith(prompt_text),
             step_back=step_back,
@@ -5926,6 +6194,7 @@ def _mask_mlx_prompt_completion_labels(
     completion_only_loss=None,
     assistant_mask=None,
 ):
+    """Build labels by masking the prompt prefix from prompt/completion ids."""
     if input_ids[:len(prompt_ids)] != prompt_ids:
         warnings.warn(
             "Mismatch between tokenized prompt and tokenized prompt+completion; "
@@ -5960,6 +6229,7 @@ def _tokenize_mlx_prompt_completion_row(
     assistant_only_loss=False,
     state=None,
 ):
+    """Tokenize one text prompt/completion row, including conversational rows."""
     if not isinstance(item, dict) or "prompt" not in item or "completion" not in item:
         return None
     prompt = item.get("prompt")
@@ -5994,6 +6264,7 @@ def _tokenize_mlx_prompt_completion_row(
 
 
 def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
+    """Tokenize one conversational row with chat-template assistant masks."""
     messages = (
         item if _looks_like_mlx_chat_messages(item)
         else _select_mlx_messages_or_raw(item)
@@ -6040,6 +6311,7 @@ def _prepare_labeled_text_dataset(
     completion_only_loss=None,
     assistant_only_loss=False,
 ):
+    """Materialize text rows that need explicit labels into token ids."""
     formatted = []
     for item in dataset:
         source = formatting_func(item) if formatting_func is not None else item
@@ -6070,7 +6342,8 @@ def _prepare_labeled_text_dataset(
 
 
 def _coerce_mlx_token_list(value, field_name, state=None):
-    """MLX-valued fields clear host_valued: converting them is MLX work the prefetch producer must reject."""
+    """Converts a pretokenized token-id field to a list; with state, an MLX-valued field marks host_valued=False first,
+    since that conversion is MLX work the prefetch producer must reject."""
     if state is not None and _contains_mlx_values(value):
         if state.get("reject_mlx_valued"):
             raise ValueError(
@@ -6090,12 +6363,13 @@ def _coerce_mlx_token_list(value, field_name, state=None):
 
 
 def _mlx_text_pad_id(tokenizer):
+    """Return the tokenizer pad id used by TRL's text data collator."""
     pad_id = getattr(tokenizer, "pad_token_id", None)
     return int(pad_id) if pad_id is not None else 0
 
 
 def _resolve_mlx_pretokenized_completion_only_loss(dataset, completion_only_loss):
-    """Matches SFTTrainer's default, resolved from the first raw row."""
+    """Resolve SFTTrainer's default loss mode from the first raw text row."""
     if completion_only_loss is not None:
         return completion_only_loss
     for item in dataset:
@@ -6106,7 +6380,8 @@ def _resolve_mlx_pretokenized_completion_only_loss(dataset, completion_only_loss
 def _prompt_completion_formatter_conflict(
     dataset, formatting_func, completion_only_loss
 ):
-    """SFTTrainer by default rejects a formatting_func that erases the prompt/completion boundary."""
+    """Flags a formatting_func that erases the prompt/completion boundary, as SFTTrainer rejects under its
+    completion_only_loss default, rather than training on the full sequence; only reached when no rows were labeled."""
     if formatting_func is None or completion_only_loss is not None:
         return False
     for item in dataset:
@@ -6121,6 +6396,7 @@ def _tokenize_mlx_pretokenized_row(
     assistant_only_loss=False,
     state=None,
 ):
+    """Read input_ids plus optional labels/completion_mask from one text row."""
     if not isinstance(item, Mapping) or "input_ids" not in item:
         return None
 
@@ -6185,6 +6461,7 @@ def _prepare_pretokenized_text_dataset(
     completion_only_loss=None,
     assistant_only_loss=False,
 ):
+    """Materialize pretokenized text rows and report whether input_ids appeared."""
     completion_only_loss = _resolve_mlx_pretokenized_completion_only_loss(
         dataset,
         completion_only_loss,
@@ -6234,6 +6511,7 @@ def _ensure_reiterable_text_dataset(dataset):
 
 
 def _is_mlx_lazy_text_source(dataset):
+    """Return whether streaming text must avoid map-style source operations."""
     try:
         from datasets import Dataset as HFDataset
         from datasets import IterableDataset as HFIterableDataset
@@ -6249,28 +6527,31 @@ def _is_mlx_lazy_text_source(dataset):
     if isinstance(dataset, Iterator):
         return True
     source_mro = type(dataset).__mro__
-    # Map-style methods may be unusable, so they are not probed just to classify the source.
+    # Explicit iteration wins over map-style methods, which may be advisory or deliberately unusable, so they must not be probed just to classify the source.
     if any("__iter__" in cls.__dict__ for cls in source_mro):
         return True
-    # A source with only __getitem__ iterates via Python's sequence fallback, so it stays lazy.
+    # Python's sequence-iteration fallback accepts __getitem__ without __iter__: having both protocols means map-style,
+    # while getitem-only stays lazy; neither is probed.
     has_getitem = any("__getitem__" in cls.__dict__ for cls in source_mro)
     has_len = any("__len__" in cls.__dict__ for cls in source_mro)
     return has_getitem and not has_len
 
 
 def _is_mlx_hf_iterable_text_source(dataset):
-    """Checked via sys.modules so datasets is never imported; an unimported package has no instances."""
+    """Whether the source is a Hugging Face IterableDataset; checked via sys.modules so datasets is never imported, as an unimported package cannot have instances."""
     hf_datasets = sys.modules.get("datasets")
     hf_iterable = getattr(hf_datasets, "IterableDataset", None)
     return hf_iterable is not None and isinstance(dataset, hf_iterable)
 
 
 def _mlx_lazy_text_source(dataset):
+    """Return the raw source beneath an MLX prepared iterable view."""
     return getattr(dataset, "_mlx_source_dataset", dataset)
 
 
 class _MLXIterableTokenizedDatasetView:
-    """Deliberately has no __len__ or __getitem__; keeps the source's replay or one-shot behavior."""
+    """Iterable-only view over the lazy text pipeline, deliberately without __len__ or __getitem__; keeps the source's
+    replay or one-shot behavior and forwards epoch changes without consuming a row."""
 
     _INVALIDATED_SOURCE_METADATA = frozenset((
         "column_names", "features", "info", "num_columns", "supervised_keys",
@@ -6300,7 +6581,7 @@ class _MLXIterableTokenizedDatasetView:
         self._response_mask_fn = response_mask_fn
 
     def __getattr__(self, name):
-        """Exposes public metadata and cursor state, not raw transforms."""
+        """Lazily expose public metadata and cursor state, not raw transforms."""
         if name.startswith("_") or name in self._INVALIDATED_SOURCE_METADATA:
             raise AttributeError(name)
         value = getattr(self._mlx_source_dataset, name)
@@ -6359,14 +6640,16 @@ class _MLXIterableTokenizedDatasetView:
 
 
 def _labeled_row_has_supervision(labels, max_seq_length):
-    # An all-masked batch aborts training; labels[1:max_seq_length] follows the causal shift and length cap.
+    # Keep rows with a supervised token in labels[1:max_seq_length] (causal shift, length-capped); an all-masked batch
+    # aborts training; labels=None is always kept.
     if labels is None:
         return True
     return any(int(x) != -100 for x in labels[1:max_seq_length])
 
 
 class _HostStagedTextBatch:
-    """host_valued is False if any field arrived as an MLX array, which the prefetch producer rejects."""
+    """Host-side text batch awaiting MLX finalization; host_valued is False if any field arrived as an MLX array, which
+    synchronous mode accepts but the prefetch producer rejects."""
 
     __slots__ = ("ids", "lengths_info", "labels", "host_valued")
 
@@ -6397,7 +6680,8 @@ def _stage_tokenized_text_batch(
     host_valued=None,
     width_policy=None,
 ):
-    """No MLX work here; the lazy pipeline passes host_valued, as row normalization hides MLX origin."""
+    """Host staging of one pretokenized batch, no MLX work; host_valued=None derives the flag from items, while the lazy
+    pipeline passes the stream flag from row normalization, where MLX origin is still visible."""
     valid_items = [item for item in batch_items if item is not None]
     lengths = [
         0 if item is None else min(len(item[0]), max_seq_length)
@@ -6448,6 +6732,7 @@ def _stage_tokenized_text_batch(
 
 def _create_tokenized_text_batch(batch_items, max_seq_length, pad_id=0,
                                  labels_expected=None):
+    """Pad pretokenized ids plus optional labels for one MLX text batch."""
     # host_valued=True skips the provenance scan: this finalizes immediately.
     return _finalize_text_batch(_stage_tokenized_text_batch(
         batch_items, max_seq_length, pad_id=pad_id,
@@ -6456,6 +6741,7 @@ def _create_tokenized_text_batch(batch_items, max_seq_length, pad_id=0,
 
 
 def _create_labeled_text_batch(batch_items, max_seq_length, pad_id=0):
+    """Pad token ids and labels for one labeled MLX text batch."""
     return _create_tokenized_text_batch(batch_items, max_seq_length, pad_id=pad_id)
 
 
@@ -6464,7 +6750,7 @@ _INT32_MAX = 2 ** 31 - 1
 
 
 def _compact_token_row(values):
-    """Read-only int32 array for a 1-D integer row that fits int32, else a tuple of ints."""
+    """Read-only int32 array for a 1-D integer row inside int32, else the historical tuple(int(x))."""
     wide = None
     if isinstance(values, (list, tuple)):
         # fromiter coerces each element like int().
@@ -6526,7 +6812,8 @@ class _FiniteTextRow:
 
 def _finite_text_pad_width(raw_width, *, pad_to_multiple=0, minimum_width=1,
                            max_seq_length):
-    """Fixed order: round up to 1 + k * pad_to_multiple, then minimum width, then the max_seq_length cap."""
+    """Pad width policy: optional 1 + pad_to_multiple * ceil(raw_width / pad_to_multiple) round-up (identity at zero),
+    then minimum width, then the max_seq_length cap; this order is fixed."""
     width = int(raw_width)
     if pad_to_multiple:
         width = 1 + pad_to_multiple * (
@@ -6538,6 +6825,7 @@ def _finite_text_pad_width(raw_width, *, pad_to_multiple=0, minimum_width=1,
 
 
 class _FiniteVisitMixin:
+    """Absolute-visit mapping shared by finite CPU batch plans."""
 
     __slots__ = ()
 
@@ -6548,7 +6836,9 @@ class _FiniteVisitMixin:
         return self._visit_policy
 
     def batch_index_for_visit(self, absolute_visit):
-        """epoch_permute keeps the stored order for epoch 0, then permutes by seed and epoch, never ambient RNG."""
+        """Identity plans replay the schedule cyclically (visit % len); epoch_permute replays the stored order for epoch
+        0, then a deterministic permutation of the same batches derived only from the normalized seed and epoch,
+        never ambient RNG."""
         count = len(self._schedule)
         if count == 0:
             raise ValueError("cannot resolve a visit on an empty schedule")
@@ -6566,6 +6856,7 @@ class _FiniteVisitMixin:
         return cached[1][position]
 
     def _build_visit_permutation(self, epoch):
+        """One O(len) deterministic permutation build per epoch transition."""
         rng = np.random.RandomState(
             (int(self._visit_seed) + int(epoch)) % (2 ** 32)
         )
@@ -6573,7 +6864,7 @@ class _FiniteVisitMixin:
             int(index) for index in rng.permutation(len(self._schedule))
         )
 
-    # The original cut stays until the shape planner settles, since sorting can add compiled shapes.
+    # The original cut stays available until the shape planner settles on one, since sorting can add compiled shapes.
     def install_length_sorted_windows(self, schedule, widths=None):
         self._window_sort_layouts = {
             False: (self._schedule, self._widths),
@@ -6596,6 +6887,7 @@ class _FiniteVisitMixin:
 
 
 class FiniteTextBatchPlan(_FiniteVisitMixin):
+    """CPU-backed finite text schedule with on-demand MLX materialization."""
 
     __slots__ = (
         "_rows",
@@ -6644,13 +6936,15 @@ class FiniteTextBatchPlan(_FiniteVisitMixin):
         self._padding_free_capacities = {}
         self._window_sort_layouts = None
         self._visit_policy = str(visit_policy)
-        # Normalized eagerly so a plan rebuilt on resume derives identical visits, whatever the ambient RNG state.
+        # Seed normalized eagerly so visits never depend on ambient RNG state; a plan rebuilt in a fresh process on resume derives identical visits.
         self._visit_seed = (
             None if self._visit_policy == "identity"
             else _normalize_seed(visit_seed)
         )
         self._visit_epoch_cache = None
-        # Micro-batches per dataset pass, not len(schedule), which num_batches can extend over several passes.
+        # Micro-batches per ONE dataset pass (not len(schedule) once a num_batches horizon cycles the plan); batching
+        # drops sub-two-token rows and can expand one source item into several, so only the plan knows this count;
+        # callback epoch accounting reads it.
         self._cycle_length = (
             None if cycle_length is None else max(1, int(cycle_length))
         )
@@ -6685,10 +6979,11 @@ class FiniteTextBatchPlan(_FiniteVisitMixin):
 
     @property
     def cycle_length(self):
+        """Micro-batches in one dataset pass (<= len(self))."""
         return self._cycle_length
 
     def batch_width(self, index):
-        # Explicit widths are authoritative, so skip the per-row length scan.
+        # Explicit widths are authoritative, so skip the per-row length scan (constructor validation keeps widths and schedule index-aligned).
         if self._widths is not None:
             return self._widths[int(index)]
         batch_indices = self._schedule[index]
@@ -6743,6 +7038,7 @@ class FiniteTextBatchPlan(_FiniteVisitMixin):
         self._cce_capacities = {}
         if not enabled:
             return
+        # Counted in C and cached per row: label-masked corpora put every token of every row in this window.
         row_counts = {}
 
         def supervised(row_index):
@@ -6779,7 +7075,8 @@ class FiniteTextBatchPlan(_FiniteVisitMixin):
                 self._cce_capacities[family, width] = capacity
 
     def configure_padding_free(self, enabled=True, indices=None):
-        """One fixed capacity per (family, width) adds no compiled variants; returns (padding-free shapes, all shapes)."""
+        """Fix one flat-token capacity per admitted (family, width), like CCE compaction, so padding-free adds no
+        compiled variants; returns (padding-free shapes, all shapes). `indices` limits it to those batches."""
         self._padding_free_capacities = {}
         if not enabled:
             return 0, 0
@@ -6802,7 +7099,8 @@ class FiniteTextBatchPlan(_FiniteVisitMixin):
         return len(self._padding_free_capacities), len(counts)
 
     def _padding_free_batch(self, index, width, capacity, cce_capacity):
-        """Dummy tail tokens are unsupervised and map to spare pad slots so slots stays injective."""
+        """Flat [1, capacity + 1] ids and next-token labels for the real tokens, in row order; dummy tail tokens are
+        unsupervised and map to spare pad slots so slots stays injective."""
         batch_indices = self._schedule[index]
         span = width - 1
         ids = np.full(capacity + 1, self.pad_id, dtype=np.int32)
@@ -6980,7 +7278,10 @@ def _shuffled_full_batch_schedule(
         tuple(indices[start : start + batch_size])
         for start in range(0, row_count if keep_remainder else row_count - batch_size + 1, batch_size)
     ]
-    # Plan-local RNG with a canonicalized seed, so a resume in a fresh process can rebuild the schedule.
+    # Plan-local RNG through _normalize_seed: same permutation stream as the
+    # historical np.random.seed(int(seed)) global path for explicit seeds,
+    # while ``None`` (and the default creator's previously ambient ``0``) are
+    # canonicalized so fresh-process resume can reconstruct the schedule.
     rng = np.random.RandomState(_normalize_seed(seed))
     schedule = []
     while True:
@@ -6994,6 +7295,7 @@ def _shuffled_full_batch_schedule(
 
 def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
                                 num_batches=None, seed=42, pad_id=0, keep_remainder=False):
+    """Plan pretokenized rows with mlx-lm's sorting and shuffle contract."""
     tokenized = [
         row for row in tokenized
         if _labeled_row_has_supervision(row[1], max_seq_length)
@@ -7012,7 +7314,7 @@ def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
         cycle_length=cycle_length,
         max_seq_length=max_seq_length,
         pad_id=pad_id,
-        # Only one full shuffled cycle can be re-permuted per epoch; truncated or expanded schedules replay as stored.
+        # One reusable shuffled cycle is eligible for epoch-permuted visits; horizon-expanded or truncated schedules replay stored order (identity).
         visit_policy="epoch_permute" if num_batches is None else "identity",
         visit_seed=seed,
     )
@@ -7020,6 +7322,7 @@ def _create_tokenized_text_plan(tokenized, batch_size, max_seq_length,
 
 def _create_tokenized_text_batches(tokenized, batch_size, max_seq_length,
                                    num_batches=None, seed=42, pad_id=0):
+    """Batch pretokenized text rows with mlx-lm's sorting and shuffle contract."""
     return _create_tokenized_text_plan(
         tokenized,
         batch_size,
@@ -7032,6 +7335,7 @@ def _create_tokenized_text_batches(tokenized, batch_size, max_seq_length,
 
 def _create_labeled_text_batches(tokenized, batch_size, max_seq_length,
                                  num_batches=None, seed=42, pad_id=0):
+    """Batch labeled text rows with mlx-lm's default sorting and shuffle contract."""
     return _create_tokenized_text_batches(
         tokenized,
         batch_size,
@@ -7044,6 +7348,7 @@ def _create_labeled_text_batches(tokenized, batch_size, max_seq_length,
 
 def _iterate_tokenized_text_batches(tokenized, batch_size, max_seq_length,
                                     seed=42, loop=False, pad_id=0):
+    """Yield pretokenized text batches with the same grouping used by materialization."""
     tokenized = [
         row for row in tokenized
         if _labeled_row_has_supervision(row[1], max_seq_length)
@@ -7074,6 +7379,7 @@ def _iterate_tokenized_text_batches(tokenized, batch_size, max_seq_length,
 
 def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
                                   seed=42, loop=False, pad_id=0):
+    """Yield labeled text batches with the same grouping used by materialization."""
     yield from _iterate_tokenized_text_batches(
         tokenized,
         batch_size,
@@ -7111,7 +7417,9 @@ def _resize_vlm_images(images, image_size):
             if _is_vlm_no_resize_image_size(image_size):
                 pass
             elif isinstance(image_size, int):
-                # Only shrink, as processors handle upscaling; scale by the larger side so tall images shrink too.
+                # Match UnslothVisionDataCollator resize="min": shrink large images to the model limit, but let
+                # processors handle upscaling; scale on the larger side so tall portrait images (e.g. 512x2048 with a
+                # 512 cap) also shrink instead of slipping through a width-only check.
                 width, height = image.size
                 side = max(width, height)
                 if side > image_size:
@@ -7154,7 +7462,7 @@ def _vlm_vision_part_state(messages):
 _VIDEO_PART_TYPES = ("video", "video_url", "input_video")
 
 
-# A class, so no dataset field can forge an already-decoded clip.
+# Internal carrier for already-decoded frames plus their rate; a class, so no dataset field can forge it.
 _DecodedClip = collections.namedtuple("_DecodedClip", ("frames", "fps"))
 
 
@@ -7181,7 +7489,7 @@ def _video_part_payload(part):
 def _require_video_runtime():
     import importlib.util
 
-    # HF video processors and the frame decoder need torch, which the MLX extra does not install.
+    # HF video processors and the frame decoder both build torch tensors; the MLX extra does not install torch.
     if importlib.util.find_spec("torch") is None:
         raise ImportError(
             "Unsloth MLX VLM: video rows need PyTorch and torchvision for frame decoding and the "
@@ -7214,7 +7522,7 @@ def _vlm_size_factor(processor):
 
 
 def _vlm_clip_frames(processor):
-    """Frames per clip the processor takes at inference; None reads clips at 2 frames per second."""
+    """Frames per clip the processor takes at inference (Gemma 4: 32); None reads clips at 2 frames per second."""
     video_processor = getattr(processor, "video_processor", None)
     if video_processor is None:
         return None
@@ -7290,7 +7598,7 @@ def _extract_vlm_media(
                         if video is not None and not _is_decoded_clip(video):
                             videos.append({**part, "video": video})
                         elif video is not None:
-                            # Already-decoded frames skip the decoder but keep the part's rate.
+                            # Already-decoded frames: skip the decoder but keep the part's rate.
                             videos.append(_DecodedClip(video, part.get("fps")))
 
     if (
@@ -7305,7 +7613,7 @@ def _extract_vlm_media(
         videos = top_level_videos
         videos_from_row = True
     if videos_from_row and isinstance(messages, list):
-        # A bare placeholder's decode hints (video_start, nframes, fps) belong to the row clip it stands for.
+        # A bare placeholder's decode hints (video_start, nframes, fps...) belong to the row clip it stands for.
         hints = [
             {k: v for k, v in part.items() if k != "type" and k not in _VIDEO_PART_TYPES}
             for message in messages if isinstance(message, dict) and isinstance(message.get("content"), list)
@@ -7399,6 +7707,7 @@ def _extract_vlm_images(
 def _extract_vlm_pc_media(
     item, prompt_messages, completion_messages, image_size, size_factor=None, clip_frames=None,
 ):
+    """Extract VLM PC media with CUDA's embedded-then-top-level preference."""
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
         # Hide the row's images (embedded-first preference) but not its videos: no branch below recovers those.
@@ -7443,6 +7752,7 @@ def _extract_vlm_pc_media(
 
 
 def _extract_vlm_pc_images(item, prompt_messages, completion_messages, image_size):
+    """Extract VLM PC images with CUDA's embedded-then-top-level preference."""
     images, _, _ = _extract_vlm_pc_media(
         item, prompt_messages, completion_messages, image_size,
     )
@@ -7462,6 +7772,7 @@ _AUDIO_SOFT_TOKEN_STRINGS = (
 )
 
 class _AudioVersions(NamedTuple):
+    """The first mlx-vlm release containing a family's qualified audio path."""
 
     minimum: str
 
@@ -7470,18 +7781,54 @@ class _AudioVersions(NamedTuple):
             return False
         try:
             found = _Version(installed)
-            # Only published final releases were probed.
+            # Only published final releases were probed; mlx-vlm has shipped no prerelease, post-release or local build in 73 releases.
             if found.is_prerelease or found.is_postrelease or found.local:
                 return False
             return _Version(self.minimum) <= found
         except Exception:
+            # An unparseable version is not evidence; refusing beats raising.
             return False
 
     def __str__(self):
         return f">={self.minimum}"
 
 
-# mlx-vlm below 0.6.2 cannot load Gemma 4 E2B (#1301); below 0.6.10, pre-converted Nemotron convs fail.
+# Families and the mlx-vlm releases their audio path is qualified for.
+#
+# Probes ran on 0.4.4. gemma3n, phi4mm and minicpmo ship a byte-identical
+# processor from 0.4.4 through 0.6.9.
+#
+# Gemma 4 starts at 0.6.2, not 0.4.4: below that mlx-vlm cannot load the
+# checkpoint at all. E2B's KV-shared layers reuse an earlier layer's K/V and
+# ship no k_proj/v_proj/k_norm, and mlx-vlm built those modules for every layer
+# until Blaizzy/mlx-vlm#1301, so loading died on 60 missing tensors.
+#
+# The 0.4.4 this replaces was correct when written -- the export before
+# 2026-07-06 shipped those projections -- and was invalidated by the checkpoint
+# being re-uploaded. A version key cannot express a fact about an artefact, so
+# re-measure with `tests/gemma4_audio_version_probe.py` rather than argue.
+#
+# Measured on macos-14 against mlx-community/gemma-4-e2b-it-4bit @ 2387675275,
+# 0.4.4 through 0.6.4: load, placeholder count vs the positions `audio_tower`
+# returns at 0.5s/1.0s/2.0s/3.7s, two clips giving two losses. 0.6.1 red,
+# 0.6.2-0.6.4 green.
+#
+# Raw mlx-vlm 0.6.4 fails on these weights -- #1498
+# made sanitize unconditional, double-transposing pre-converted convs -- but
+# loader.py's `_ensure_audio_conv_sanitize` (PR 879) undoes it, and upstream
+# fixed it in 0.6.5 (#1523).
+# Unified needs 0.6.5's processor/audio-layout fix; Qwen needs 0.6.7's batched
+# mel input and sample-domain length fixes. 0.6.10 is the latest real-model gate.
+#
+# Nemotron is 0.6.10, not the 0.5.0 that first carried it: below that,
+# `sanitize_audio_weights` transposes `sound_encoder.encoder.*` convs
+# unconditionally, so a pre-converted weight double-transposes and the load
+# fails ((128,3,3,1) -> (128,3,1,3) on 0.5.0/0.6.4/0.6.7, untouched on 0.6.10+).
+# `_ensure_audio_conv_sanitize` cannot repair it: it keys on markers in the
+# sanitize source, and Nemotron's `Model.sanitize` delegates to a module-level
+# function carrying neither.
+#
+# LFM3 Audio / Omni: measured on 0.7.11 against LiquidAI/LFM3-Audio-2B and LFM3-Omni-2B.
 _AUDIO_QUALIFIED_FAMILIES: "dict[str, _AudioVersions]" = {
     "gemma3n": _AudioVersions("0.4.4"),
     "gemma4": _AudioVersions("0.6.2"),
@@ -7494,7 +7841,9 @@ _AUDIO_QUALIFIED_FAMILIES: "dict[str, _AudioVersions]" = {
     "lfm3_omni": _AudioVersions("0.7.11"),
 }
 
-# Older transformers releases expand these families' audio tokens differently.
+# Families probed on a newer transformers than this package pins (5.5, per _AUDIO_MIN_TRANSFORMERS); older releases
+# expand audio tokens differently, so they are refused; redundant now that gemma4's floor is 0.6.2 (its mlx-vlm needs
+# transformers>=5.5.0), kept for hand-assembled environments.
 _AUDIO_MIN_TRANSFORMERS = {"gemma4": (5, 5), "gemma4_unified": (5, 5)}
 
 _AUDIO_CAST_HINT = (
@@ -7505,6 +7854,7 @@ _AUDIO_CAST_HINT = (
 
 
 def _audio_family_from_processor(processor):
+    """Lowercase audio family key from the processor's defining module (mlx_vlm.models.<family>.processing_<family>), with a class-name fallback for wrappers."""
     module = getattr(type(processor), "__module__", "") or ""
     for part in module.lower().split("."):
         if part.startswith("processing_"):
@@ -7534,6 +7884,7 @@ def _installed_mlx_vlm_version():
 
 
 def _check_audio_transformers_floor(family):
+    """Refuse a family probed only on a newer transformers than is installed."""
     floor = _AUDIO_MIN_TRANSFORMERS.get(family)
     if not floor:
         return
@@ -7541,7 +7892,8 @@ def _check_audio_transformers_floor(family):
         import transformers
 
         version = transformers.__version__
-        # Compare the whole version, not .release, which reads 5.5rc1 as 5.5.
+        # Parse with PEP 440, not int(split(".")), which raised on "5.5rc1" or a v-prefixed tag; compare the whole
+        # version, not .release, which reads 5.5rc1 as 5.5 while PEP 440 sorts it below 5.5.0.
         found = _Version(version)
     except Exception:
         raise NotImplementedError(
@@ -7558,12 +7910,13 @@ def _check_audio_transformers_floor(family):
         )
 
 
-# Gemma 4's audio encoder has two stride-2, kernel-3 time convs, each padding one frame on either side.
+# Gemma 4's audio encoder subsamples time through two stride-2, kernel-3 conv blocks (SubSampleConvProjection), each padding one frame on either side.
 _GEMMA4_AUDIO_SUBSAMPLE_BLOCKS = 2
 
 
 def _gemma4_audio_frame_mask(extractor, waveform, sampling_rate):
-    """Extracts the clip alone: batching pads to the longest clip and would shift its valid frame count."""
+    """Mel frames one clip fills, extracted alone: mlx-vlm pads to the batch's longest clip, so batching would shift a
+    clip's valid count."""
     features = extractor(
         [np.asarray(waveform, dtype=np.float32)],
         sampling_rate=sampling_rate,
@@ -7571,7 +7924,7 @@ def _gemma4_audio_frame_mask(extractor, waveform, sampling_rate):
     )
     if "input_features_mask" in features:
         return np.asarray(features["input_features_mask"])[0].astype(bool)
-    # Without a mask, Gemma 4 treats every frame as real audio.
+    # An extractor that reports no mask leaves the encoder without one too, and Gemma 4 then treats every frame as real audio.
     return np.ones(
         int(np.asarray(features["input_features"]).shape[-2]), dtype=bool,
     )
@@ -7585,7 +7938,9 @@ def _gemma4_audio_encoder_positions(frames):
 
 
 def _gemma4_audio_placeholder_count(processor, waveform, sampling_rate):
-    """Must equal the audio tower's output positions; mlx-vlm's ceil(duration / 40 ms) count can run one over."""
+    """Placeholder count per Gemma 4 clip, which must equal the audio tower's output positions; read off the installed
+    extractor since mlx-vlm 0.5.0 added a semicausal left-pad to framing, and mlx-vlm's own ceil(duration / 40 ms)
+    count can run one over."""
     extractor = getattr(processor, "feature_extractor", None)
     if extractor is None:
         raise NotImplementedError(
@@ -7599,16 +7954,16 @@ def _gemma4_audio_placeholder_count(processor, waveform, sampling_rate):
 
 
 def _trim_gemma4_audio_batch_mask(inputs, clips, processor):
-    """Restores each clip's own frame mask so batch-padding silence is not counted as valid speech frames."""
+    """Restores each clip's own frame mask so batch-padding silence is not counted as valid speech frames, keeping the valid count in step with its placeholder run."""
     extractor = getattr(processor, "feature_extractor", None)
     features = inputs.get("input_features")
     if extractor is None or features is None:
         return inputs
     mask = inputs.get("input_features_mask")
-    # Without a mask every padded frame looks real, so one is written even if the extractor reports none.
+    # An extractor that reports no mask leaves every padded frame looking real, so the batch needs one written for it rather than left out.
     shape = np.asarray(features).shape[:2]
     if mask is not None and np.asarray(mask).shape != shape:
-        # Nothing downstream checks this, and a mask short of its features would broadcast over uncovered rows.
+        # Nothing downstream compares these two, and a mask short of its features broadcasts over the rows it does not cover.
         raise ValueError(
             f"Unsloth MLX: {type(processor).__name__} returned an audio mask "
             f"of shape {tuple(np.asarray(mask).shape)} for features of shape "
@@ -7616,10 +7971,10 @@ def _trim_gemma4_audio_batch_mask(inputs, clips, processor):
             f"be paired with their clips."
         )
     if shape[0] != len(clips):
-        # The feature-count check reports this; a partial repair would hide it.
+        # The feature-count check reports this; repairing part of the batch would hide it behind a plausible-looking mask.
         return inputs
     if len(clips) < 2:
-        # A single clip has no batch padding to trim.
+        # One clip is extracted the way it will be used, so nothing was padded against a neighbour and its mask already covers only its own audio.
         return inputs
     trimmed = np.zeros(shape, dtype=bool)
     default_rate = audio_extractor_sampling_rate(processor)
@@ -7645,7 +8000,8 @@ def _repair_gemma4_audio_processor(processor):
             f"be matched to the model's audio encoder. This mlx-vlm release is "
             f"not usable for Gemma 4 audio training."
         )
-    # Bound on the instance: a class-level patch would affect every use of the processor type in this process.
+    # Bound on the instance, not the class: a class-level patch would follow the processor type into every other use in
+    # this process; unlike __call__, this one is reached via the instance dict.
     processor._compute_audio_num_tokens = partial(
         _gemma4_audio_placeholder_count, processor,
     )
@@ -7665,19 +8021,22 @@ def _audio_count_corrected(processor):
 
 
 def _audio_repaired_processor(processor):
-    """Returns a copy that counts audio placeholders as the encoder does, leaving the shared processor untouched."""
+    """Returns a copy that counts audio placeholders as the encoder does, leaving the shared processor untouched; the
+    batch-mask half can only apply where the batch is held, and a corrected count with an uncorrected mask misaligns."""
     repair = _AUDIO_PROCESSOR_REPAIRS.get(
         _audio_family_from_processor(processor),
     )
     if repair is None:
         return processor
     corrected = copy.copy(processor)
-    # Restore only an instance-level hook; pinning an inherited one would shadow the class's own.
+    # Only an instance-level hook is ours to put back; pinning an inherited one would leave a copy shadowing the class's own.
     state = getattr(processor, "__dict__", None) or {}
     own_hook = state.get("_compute_audio_num_tokens", _AUDIO_NO_OWN_HOOK)
     repair(corrected)
     if _audio_count_corrected(processor):
-        # The copy shares state with the caller's processor, so undo the correction there and refuse.
+        # The copy shares state with the processor this run was handed, so the correction reached it too; half of it
+        # (the batch mask) can only apply to a batch collated here, and the count alone misaligns a batch that lined up
+        # before, so put back what was there and refuse.
         if own_hook is _AUDIO_NO_OWN_HOOK:
             del corrected._compute_audio_num_tokens
         else:
@@ -7694,13 +8053,14 @@ def _repair_audio_batch(inputs, clips, processor):
     repair = _AUDIO_BATCH_MASK_REPAIRS.get(
         _audio_family_from_processor(processor),
     )
-    # Placeholder count and batch mask must be corrected together; either alone misaligns them.
+    # Only on the processor whose count was corrected: the two describe one contract, so applying either alone puts them out of step.
     if not clips or repair is None or not _audio_count_corrected(processor):
         return inputs
     return repair(inputs, clips, processor)
 
 
 def _check_audio_family_gate(processor):
+    """Refuse audio rows for families/versions without a verified contract."""
     family = _audio_family_from_processor(processor)
     probed = _AUDIO_QUALIFIED_FAMILIES.get(family)
     installed = _installed_mlx_vlm_version()
@@ -7732,6 +8092,7 @@ def _check_audio_family_gate(processor):
 
 
 def audio_extractor_sampling_rate(processor):
+    """The sampling rate this processor's audio feature extractor expects."""
     for holder in (
         getattr(processor, "feature_extractor", None),
         # Some name their audio extractor separately, and only it knows the rate.
@@ -7750,7 +8111,8 @@ def audio_extractor_sampling_rate(processor):
 
 
 class AudioInputCapability(NamedTuple):
-    """processor_ok and model_ok are None when not evaluated; capable needs both True."""
+    """Audio-input verdict: capable needs processor_ok and model_ok both True (None means not evaluated), so a
+    model-less call can refute a checkpoint but never confirm one; reason names the observation."""
 
     capable: bool
     reason: str
@@ -7758,22 +8120,23 @@ class AudioInputCapability(NamedTuple):
     model_ok: "bool | None"
 
 
+# Two pitches two octaves apart, long enough for any pinned extractor's framing and short enough that four calls cost a moment.
 _AUDIO_PROBE_TONES = (440.0, 1760.0)
 _AUDIO_PROBE_SECONDS = 0.2
 _AUDIO_PROBE_RATE = 16000
-# Marker-free by contract: callers supply candidate prompts with their processor's marker through texts.
+# Marker-free by contract: which marker a processor needs is prompt-rendering knowledge, so callers supply their own candidates through texts.
 _AUDIO_PROBE_TEXT = "Describe the audio."
 
 
 def _audio_probe_tone(rate, hertz):
-    """Builds a fresh tone each call, so a processor keying on buffer identity never sees the same object twice."""
+    """Builds a fresh mono tone each call, so a processor keying on buffer identity rather than sample values never sees the same object twice."""
     count = max(int(rate * _AUDIO_PROBE_SECONDS), 1)
     time = np.arange(count, dtype=np.float32) / float(rate)
     return (0.25 * np.sin(2.0 * np.pi * hertz * time)).astype(np.float32)
 
 
 def _audio_probe_fingerprint(value):
-    """Fingerprints arrays by their bytes, so output that only echoes the call cannot pass as evidence."""
+    """Content fingerprint of processor output, with arrays keyed by their bytes, so a field that echoes the call rather than the audio cannot pass as evidence."""
     if isinstance(value, Mapping):
         return tuple(
             (str(key), _audio_probe_fingerprint(value[key]))
@@ -7785,7 +8148,7 @@ def _audio_probe_fingerprint(value):
         try:
             value = np.asarray(value)
         except Exception:
-            # Cast only dtypes numpy lacks, where float32 is lossless; casting all would collapse large exact integers.
+            # Cast only the dtypes numpy has no equivalent for, where float32 is lossless; casting everything would collapse large exact integers.
             value = np.asarray(value.astype(mx.float32))
     if isinstance(value, np.ndarray):
         if value.dtype == object:
@@ -7801,7 +8164,7 @@ def _audio_probe_once(processor, text, kwarg, rate, hertz, held):
     # Held for the probe's lifetime so no later buffer can reuse its address.
     held.append(clip)
     payload = _format_vlm_audio_for_processor([[clip]], processor=processor)
-    # A payload-shape refusal must not report a working checkpoint as not capable.
+    # Answering "not capable" from a payload-shape refusal would report a working checkpoint as unusable.
     return _call_pairing_audio_on_refusal(
         lambda call_kwargs: processor(**call_kwargs),
         {"text": [text], kwarg: payload}, kwarg,
@@ -7810,7 +8173,8 @@ def _audio_probe_once(processor, text, kwarg, rate, hertz, held):
 
 
 def _audio_probe_processor(processor, texts):
-    """After a warm-up, the same tone twice must agree and a second tone must differ."""
+    """Whether audio reaches the output: per candidate text, a warm-up call, then the same tone twice must agree, then a
+    second tone must differ; length-sized, echoing or audio-dropping processors are refused."""
     try:
         kwarg = _vlm_processor_audio_kwarg(processor)
     except Exception:
@@ -7850,7 +8214,9 @@ def _audio_probe_processor(processor, texts):
 
 
 def _model_carries_audio_modules(model):
-    """Walks named_modules because model families name and nest their audio modules differently."""
+    """Detects audio modules by walking named_modules, not a fixed list, since pinned families name them audio_tower,
+    embed_audio, audio_projection_layer, audio_encoder or audio_projection, and Phi-4 nests its pair under an
+    intermediate submodule."""
     walk = getattr(model, "named_modules", None)
     if walk is None:
         return False
@@ -7867,7 +8233,9 @@ def _model_carries_audio_modules(model):
 
 
 def audio_input_capability(model, processor, texts=None):
-    """Never raises; a positive does not prove features merge correctly. texts gives candidate prompts."""
+    """Observed behavior: audio must change processor output and the model must carry audio modules; texts gives
+    candidate prompts (some need a template-only marker); never raises and unevaluable answers not capable; a
+    positive does not prove features merge correctly."""
     processor_ok = model_ok = None
     try:
         if isinstance(texts, str):
@@ -7882,7 +8250,7 @@ def audio_input_capability(model, processor, texts=None):
         return AudioInputCapability(
             bool(processor_ok and model_ok), reason, processor_ok, model_ok,
         )
-    except BaseException as exc:  # a load must never fail on this check
+    except BaseException as exc:  # totality: a load must never fail on this
         return AudioInputCapability(
             False, f"the capability check could not run ({type(exc).__name__})",
             processor_ok, model_ok,
@@ -7890,7 +8258,8 @@ def audio_input_capability(model, processor, texts=None):
 
 
 class _AudioClip(np.ndarray):
-    """Views, slices and copies keep sampling_rate; concatenation, stacking, np.asarray and pickling drop it."""
+    """Mono ndarray carrying its decode sampling_rate through views, slices and copies only; concatenation, stacking,
+    np.asarray and pickling drop it, so those steps must pass the rate explicitly."""
 
     def __new__(cls, samples, sampling_rate):
         obj = np.asarray(samples, dtype=np.float32).view(cls)
@@ -7903,11 +8272,13 @@ class _AudioClip(np.ndarray):
 
 
 def _audio_samples_to_mono(samples, *, channel_first):
-    """channel_first must come from the source's layout: a short clip can have more channels than samples."""
+    """Reduces decoded samples to 1-D mono; channel_first is the source's documented layout (torchcodec gives (channels,
+    samples)), since a short clip can have more channels than samples."""
     array = np.asarray(samples)
     if array.ndim == 1:
         return array
     if array.ndim == 2 and channel_first:
+        # Mirrors the datasets mono accessor.
         return array.mean(axis=0)
     raise ValueError(
         f"Unsloth MLX: expected a mono waveform, got an array of shape "
@@ -7917,14 +8288,16 @@ def _audio_samples_to_mono(samples, *, channel_first):
 
 
 def _normalize_audio_clip(clip, expected_rate):
-    """Decoded audio must carry its own sampling rate, or features silently change."""
+    """Coerces decoded audio (datasets 3.x {array, sampling_rate} mappings, 4.x get_all_samples() decoders) to mono at
+    expected_rate; each must carry its own rate or features silently change; undecoded path/bytes mappings and bare
+    paths or URLs are refused; cast the column to decode."""
     if isinstance(clip, (str, os.PathLike)):
         raise ValueError(
             f"Unsloth MLX: audio file paths are not decoded during training. "
             f"{_AUDIO_CAST_HINT}"
         )
     if hasattr(clip, "get_all_samples"):
-        # datasets 4.x decoder: its rate is fixed at construction.
+        # datasets 4.x: rate is fixed at construction, so read once and verify.
         decoded = clip.get_all_samples()
         samples = _audio_samples_to_mono(
             getattr(decoded, "data", decoded), channel_first=True,
@@ -7965,7 +8338,7 @@ def _normalize_audio_clip(clip, expected_rate):
 
 
 def _is_vlm_audio_part(part):
-    # The template also renders a placeholder for a key-only {"audio": clip} part.
+    # Key-only {"audio": clip} too: the template renders a placeholder for it, so skipping it left the row a waveform short.
     return isinstance(part, dict) and (
         part.get("type") in _AUDIO_PART_TYPES
         or any(key in part for key in _AUDIO_PART_TYPES)
@@ -7999,9 +8372,11 @@ def _vlm_audio_part_state(messages):
 
 
 def _raw_row_has_audio(item):
-    """Best-effort check on the raw row; unparseable shapes count as audio-free and fail later in collation."""
+    """Best-effort audio detection on the raw row, before any formatter rewrites it; unparseable shapes count as
+    audio-free and fall through to the normal collation errors."""
     if isinstance(item, list):
-        # A bare message list is a valid row; a formatter could drop its clips before the gate sees them.
+        # A bare message list is a supported row shape (_collate_vlm_batch normalizes one), so it must be scanned here
+        # too, or a formatter that drops its clips leaves the gate nothing to refuse.
         try:
             return any(_vlm_audio_part_state(_normalize_vlm_messages(item)))
         except Exception:
@@ -8009,7 +8384,8 @@ def _raw_row_has_audio(item):
     if not isinstance(item, dict):
         return False
     if "role" in item and "content" in item:
-        # A single message is a valid row, and _select_vlm_messages_or_raw returns it raw, so scan it here.
+        # A single message is a valid row (wrapped as [item] by _normalize_mlx_messages); scanned here because
+        # _select_vlm_messages_or_raw returns it raw, skipping the identity guard.
         try:
             if any(_vlm_audio_part_state(_normalize_vlm_messages(item))):
                 return True
@@ -8033,7 +8409,8 @@ def _raw_row_has_audio(item):
 
 
 def _format_vlm_row_gating_audio(row, formatting_func, processor):
-    """Gates audio before the formatter can hide it from the later collation gate."""
+    """Formats one row and gates audio before a formatter can hide it, since the collation that follows runs without a
+    formatter and its gate would have nothing to refuse."""
     _validate_mlx_image_input(processor, _row_has_images(row))
     if formatting_func is not None:
         if _raw_row_has_audio(row):
@@ -8044,6 +8421,8 @@ def _format_vlm_row_gating_audio(row, formatting_func, processor):
 
 
 def _extract_vlm_audio(item, messages, processor):
+    """Collects a row's clips as mono waveforms at the model rate, from message audio parts then top-level audio/audios
+    columns; rows with audio pass the family gate before any decoding."""
     bare_placeholders, payloads = _vlm_audio_part_state(messages)
     column = []
     if isinstance(item, dict):
@@ -8088,7 +8467,9 @@ _AUDIO_FEATURE_PAYLOAD_KEYS = (
     "input_features", "input_audio_embeds", "audio_features", "sound_clips",
 )
 
-# These may be ragged lists with one tensor per image or clip; collapsing to value[0] drops later media.
+# Some image processors keep one tensor per image when aspect-ratio preprocessing gives different shapes; the vision
+# tower consumes that ragged list, so collapsing to value[0] silently drops later images. Gemma 4's per-patch positions
+# pair with its pixels entry by entry (clips of different lengths), so they stay ragged alongside.
 _VLM_RAGGED_MEDIA_PAYLOAD_KEYS = (
     *_AUDIO_FEATURE_PAYLOAD_KEYS,
     "pixel_values",
@@ -8099,7 +8480,8 @@ _VLM_RAGGED_MEDIA_PAYLOAD_KEYS = (
 
 
 def _assert_audio_features_present(inputs, expected, processor):
-    """Without a feature payload, training would run on placeholders with nothing behind them."""
+    """Fails if clips were passed but no feature payload came back, which would train on placeholders with nothing
+    behind them; masks and size vectors do not count, and payloads need one entry per clip."""
     if not expected or not isinstance(inputs, Mapping):
         return
     for key in _AUDIO_FEATURE_PAYLOAD_KEYS:
@@ -8132,7 +8514,8 @@ def _assert_audio_features_present(inputs, expected, processor):
 
 
 def _image_bounds_per_row(inputs):
-    """Bounds are absolute columns including left pads, so any repair that moves tokens invalidates them."""
+    """MiniCPM-V and MiniCPM-o image_bound values are absolute columns offset by each row's leading pads, so any repair
+    that moves tokens invalidates them, as it does audio_bounds."""
     bounds = inputs.get("image_bound") if isinstance(inputs, Mapping) else None
     if bounds is None:
         return None
@@ -8144,7 +8527,8 @@ def _image_bounds_per_row(inputs):
 
 
 def _audio_bounds_per_row(inputs):
-    """Processor-stated (start, end) spans per row; they can be wrong, see _assert_audio_bounds_intact."""
+    """Per-row (start, end) audio spans as stated by the processor; MiniCPM-o repeats <unk> so run counting carries no
+    evidence there, but reported spans can still be wrong (see _assert_audio_bounds_intact)."""
     bounds = inputs.get("audio_bounds") if isinstance(inputs, Mapping) else None
     if bounds is None:
         return None
@@ -8156,13 +8540,14 @@ def _audio_bounds_per_row(inputs):
 
 
 def _audio_span_positions_np(inputs, shape):
-    """Found by span, not token id: MiniCPM-o's <unk> marker is also a real unknown word."""
+    """Positions inside stated audio spans (placeholders, never text to predict), found by span not token id since
+    MiniCPM-o's <unk> marker is also a real unknown word; None if no spans."""
     bounds = _audio_bounds_per_row(inputs)
     if not bounds or len(shape) != 2:
         return None
     rows, width = int(shape[0]), int(shape[1])
     positions = np.zeros((rows, width), dtype=bool)
-    # Callers run after the collation check, which refuses spans outside their row.
+    # Callers run after the collation check, which has already refused spans that fall outside their row.
     for row, spans in enumerate(bounds[:rows]):
         for start, end in spans:
             positions[row, int(start):int(end)] = True
@@ -8171,7 +8556,8 @@ def _audio_span_positions_np(inputs, shape):
 
 def _assert_audio_bounds_intact(rows, ids, attention_mask, audio_counts,
                                 max_seq_length, processor):
-    """Requires one span per clip, over attended content, each naming one repeated token common to the batch."""
+    """Rejects rows whose stated spans cannot be trusted: one span per clip, each covering real content so truncation
+    cannot have clipped it, each naming a repeated token common to every span in the batch."""
     ids_np = np.asarray(ids)
     if ids_np.ndim == 1:
         ids_np = ids_np.reshape(1, -1)
@@ -8198,8 +8584,9 @@ def _assert_audio_bounds_intact(rows, ids, attention_mask, audio_counts,
             width if mask_np is None
             else int(mask_np[index].astype(bool).sum())
         )
-        # Audio rows only: stated-span processors report bounds for every row, including audio-free ones.
+        # Check only audio-bearing rows, as the run path does: a stated-span family reports bounds for every row, so an audio-free one would be capped too.
         if expected and max_seq_length and attended > int(max_seq_length):
+            # Padding is not the row's own length, so this counts the tokens the model attends, the same quantity the run check caps.
             raise ValueError(
                 f"Unsloth MLX: row {index} is {attended} tokens but "
                 f"max_seq_length={max_seq_length}; this processor did not apply "
@@ -8226,14 +8613,16 @@ def _assert_audio_bounds_intact(rows, ids, attention_mask, audio_counts,
                     f"{end}) outside its {width} position(s), so the span names "
                     f"tokens the row does not have."
                 )
-            # Check attended positions, not a count: a left-padded row holds its content at the top of the range.
+            # Check attended positions rather than a count: a left-padded row holds content at the top of the range, so
+            # comparing against a total rejects well-placed spans.
             if mask_np is not None and not mask_np[index][start:end].astype(bool).all():
                 raise ValueError(
                     f"Unsloth MLX: row {index} has an audio span ({start}, "
                     f"{end}) covering padding, so its clip is not aligned with "
                     f"the tokens the model attends."
                 )
-            # A delimiter in the rendered text shifts later spans onto ordinary tokens; only a run check reveals it.
+            # These processors pair the n-th opening and n-th closing delimiter, so a delimiter in the rendered text
+            # shifts later spans onto ordinary tokens; only a run check (one repeated marker token) reveals it.
             run = np.unique(ids_np[index][start:end])
             if run.size != 1 or (marker is not None and run[0] != marker):
                 raise ValueError(
@@ -8254,7 +8643,7 @@ def _extractor_window_samples(processor):
     samples = getattr(extractor, "n_samples", None)
     try:
         if samples is None:
-            # Gemma's extractors state the window as call defaults.
+            # Gemma's extractors state the window as call defaults instead.
             defaults = inspect.signature(extractor.__call__).parameters
             if defaults["truncation"].default is True:
                 samples = defaults["max_length"].default
@@ -8280,7 +8669,7 @@ def _audio_clip_limit_samples(processor):
 
 
 def _split_audio_past_the_window(messages, clips, processor):
-    """Splits clips past the processor's limit into near-equal pieces, each with its own placeholder."""
+    """Splits clips past the processor's limit into near-equal pieces, none too short to frame, one placeholder each; otherwise returns its arguments unchanged."""
     if not clips:
         return messages, clips
     limit = _audio_clip_limit_samples(processor)
@@ -8332,7 +8721,8 @@ def _audio_delimiter_strings(processor):
 
 
 def _assert_text_carries_no_audio_delimiters(texts, clips, processor):
-    """Spans pair the n-th open and close delimiter per row, so delimiters in the text shift the pairing."""
+    """Refuses audio rows whose text already holds the run delimiters before the processor expands it; spans pair the
+    n-th open and close delimiter per row, so text-supplied ones shift the pairing."""
     delimiters = _audio_delimiter_strings(processor)
     if not delimiters:
         return
@@ -8350,7 +8740,9 @@ def _assert_text_carries_no_audio_delimiters(texts, clips, processor):
 
 
 def _assert_audio_clips_fit_the_extractor(clips, processor):
-    """Placeholders are counted from the whole waveform, so any past the extractor window would get no audio."""
+    """Rejects clips longer than the extractor's fixed window: the run is sized from the whole waveform, so positions
+    for audio the model never receives keep text embeddings; whole-clip counts one or two above the embeddings are
+    upstream rounding and allowed."""
     window = _extractor_window_samples(processor)
     if not window or not clips:
         return
@@ -8373,7 +8765,8 @@ _reported_cut_audio = set()
 
 
 def _assert_audio_runs_cover_their_clips(clips, processor):
-    """Gemma 4 unified caps placeholders but keeps every frame, so surplus frames spill onto the next clip."""
+    """Refuses a long clip whose surplus frames would spill onto the next clip's positions (Gemma 4 unified caps the run
+    but keeps every frame); a plain cut only warns once; message rows are split first."""
     if not any(clips or ()):
         return
     advice = "Split the clip, or give the row as messages."
@@ -8409,7 +8802,9 @@ def _assert_audio_runs_cover_their_clips(clips, processor):
 
 def _assert_audio_runs_intact(inputs, audio_counts, processor, max_seq_length,
                               truncated=True, clips=None):
-    """Checks one placeholder run per clip, or the processor's stated spans when it reports them."""
+    """Rejects rows whose audio runs were dropped or shortened: one run per clip, length within max_seq_length (some
+    processors divert truncation to the extractor), fixed counts checked; span processors defer to
+    _assert_audio_bounds_intact; run-path clips may not exceed the cap their audio ignores."""
     ids = inputs.get("input_ids") if isinstance(inputs, Mapping) else None
     if ids is None:
         if not any(audio_counts):
@@ -8420,7 +8815,7 @@ def _assert_audio_runs_intact(inputs, audio_counts, processor, max_seq_length,
         )
     bounds = _audio_bounds_per_row(inputs)
     if bounds is not None:
-        # Stated spans take precedence over inferred runs.
+        # Stated spans take precedence over inferred runs, so when bounds exist they are checked instead of the runs rather than alongside them.
         total_runs = _assert_audio_bounds_intact(
             bounds, ids, inputs.get("attention_mask"), audio_counts,
             max_seq_length if truncated else None, processor,
@@ -8442,14 +8837,14 @@ def _assert_audio_runs_intact(inputs, audio_counts, processor, max_seq_length,
         max_seq_length if truncated else None,
         budget=_audio_fixed_budget(processor),
     )
-    # Placeholders without a clip also misalign the sequence, e.g. when a formatter dropped the clip.
+    # Placeholders without a clip misalign the sequence however they got there, e.g. a formatter that kept the text but dropped the clip.
     _assert_audio_features_present(inputs, total_runs, processor)
     _assert_audio_runs_cover_their_clips(clips, processor)
 
 
 def _assert_audio_runs_intact_ids(ids, attention_mask, audio_counts, soft_ids,
                                   max_seq_length, budget=None):
-    """Returns the total number of placeholder runs across all rows."""
+    """Returns the total of surviving placeholder runs over materialized ids; the caller's run-integrity contract defines what counts as intact."""
     if not soft_ids:
         return 0
     total_runs = 0
@@ -8458,7 +8853,7 @@ def _assert_audio_runs_intact_ids(ids, attention_mask, audio_counts, soft_ids,
         np.asarray(attention_mask) if attention_mask is not None else None
     )
     if rows.ndim == 1:
-        # Some processors emit a single unbatched row.
+        # Some processors emit a single unbatched row; verify it as one.
         rows = rows[None, :]
     if attention_mask is not None and attention_mask.ndim == 1:
         attention_mask = attention_mask[None, :]
@@ -8488,7 +8883,8 @@ def _assert_audio_runs_intact_ids(ids, attention_mask, audio_counts, soft_ids,
         starts = int(begins.sum())
         total_runs += starts
         if expected_clips and budget:
-            # Check every run, not the total: a short run can hide behind a long one and misalign clips.
+            # Fixed-budget families merge exactly `budget` per clip, so every run must be that length; checking only the
+            # total lets a short run hide behind a long one and misalign clips.
             ends = is_soft & ~np.concatenate((is_soft[1:], [False]))
             lengths = (np.flatnonzero(ends) - np.flatnonzero(begins) + 1).tolist()
             if any(int(length) != budget for length in lengths):
@@ -8506,7 +8902,9 @@ def _assert_audio_runs_intact_ids(ids, attention_mask, audio_counts, soft_ids,
                 f"tokenization. Every clip needs its own placeholder in the "
                 f"rendered text, and none may be dropped by truncation."
             )
-        # Audio rows only: plain text or image batches may legitimately exceed the cap.
+        # Audio rows only: the cap keeps a placeholder run from being cut unnoticed; omni checkpoints resolve soft ids
+        # without audio, so plain text or image batches over the cap would be refused, though the shape planner states
+        # such widths are normal.
         if max_seq_length is None or not expected_clips:
             continue
         if int(valid.sum()) > int(max_seq_length):
@@ -8524,12 +8922,14 @@ def _assert_audio_runs_intact_ids(ids, attention_mask, audio_counts, soft_ids,
 def _vlm_processor_prefers_nested_audio(processor):
     cls = processor.__class__
     marker = f"{getattr(cls, '__module__', '')}.{getattr(cls, '__name__', '')}".lower()
-    # Given a flat list, these processors may hand all clips to row 0 when the text lacks audio markers.
+    # A flat list makes these processors guess row ownership: they count audio markers in the rendered text, which a
+    # chat template need not emit, and hand all clips to row 0 on a short count.
     return any(name in marker for name in ("minicpmo",))
 
 
 def _call_pairing_audio_on_refusal(invoke, kwargs, audio_kwarg, to_pairs):
-    """Retries once with (samples, rate) pairs, since the accepted audio shape is not discoverable."""
+    """Retries once as (samples, rate) pairs after a bare-waveform refusal, since the shape is not discoverable; a
+    second refusal surfaces the first, and pair-building errors raise as themselves."""
     try:
         return invoke(kwargs)
     except ValueError as error:
@@ -8545,13 +8945,15 @@ def _call_pairing_audio_on_refusal(invoke, kwargs, audio_kwarg, to_pairs):
 
 
 def _mlx_vlm_audio_rate(processor):
-    """The rate mlx-vlm assumes for audio it forwards untouched."""
+    """The rate mlx-vlm assumes for audio it forwards untouched (feature_extractor.sampling_rate, else 16000), so pairs
+    carry the rate the rest of mlx-vlm assumes rather than an enforced one."""
     extractor = getattr(processor, "feature_extractor", None)
     return getattr(extractor, "sampling_rate", None) or 16000
 
 
 def _audio_payload_as_pairs(clips, processor):
-    """Nested rows are paired clip by clip; pairing a whole row would fuse it or fail in numpy."""
+    """Pairs each clip as (samples, rate) using its decode rate or the extractor rate; nested rows are paired clip by
+    clip, since pairing a whole row would fuse it or fail inside numpy."""
     default_rate = audio_extractor_sampling_rate(processor)
 
     def _pair(clip):
@@ -8564,6 +8966,7 @@ def _audio_payload_as_pairs(clips, processor):
 
 
 def _format_vlm_audio_for_processor(all_audio, processor=None):
+    """Group per-row clips the way this processor assigns them to rows."""
     if not all_audio or not any(all_audio):
         return None
     if processor is not None and _vlm_processor_prefers_nested_audio(processor):
@@ -8617,6 +9020,7 @@ def _nest_vlm_images_by_sample(all_images):
 def _vlm_processor_prefers_nested_images(processor):
     cls = processor.__class__
     marker = f"{getattr(cls, '__module__', '')}.{getattr(cls, '__name__', '')}".lower()
+    # These processors need images grouped per-prompt; others take a flat list.
     return any(
         name in marker
         for name in (
@@ -8648,8 +9052,12 @@ def _format_vlm_images_for_processor(all_images, processor=None, image_layout=No
     return _flatten_vlm_images(all_images)
 
 
+# Private key carrying raw (pre-int32-narrowing) input_ids to labels-free and response-mask paths; stripped from model
+# forward kwargs so the backbone never sees it.
 
-# Rows hold different clip and image counts, so these keys convert row by row, never stacked.
+
+# Per-row media keys convert row by row because rows hold different clip and image counts; stacking raises, the fallback
+# keeps only row 0's coordinates, and ragged shapes survive for the planner.
 _VLM_PER_ROW_MEDIA_KEYS = ("audio_bounds", "image_bound", "tgt_sizes")
 
 
@@ -8660,7 +9068,7 @@ def _to_mx_vlm_batch(inputs):
     batch = {}
     for key, value in inputs.items():
         if key == "sound_clips" and isinstance(value, (list, tuple)):
-            # Nemotron's outer list is the clip axis; stacked clips would be downmixed as one 2-D clip.
+            # Nemotron's outer list is the clip axis; stacking equal-length clips would turn it into one 2-D clip, which its extractor downmixes.
             batch[key] = [
                 x if isinstance(x, mx.array) else mx.array(np.asarray(x))
                 for x in value
@@ -8681,7 +9089,8 @@ def _to_mx_vlm_batch(inputs):
                 ])
             except Exception:
                 if key in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS and len(value) > 1:
-                    # Keeping only value[0] would leave one media payload for the ids and labels of every entry.
+                    # Unequal media shapes do not stack; dropping to value[0] would leave one payload behind the ids,
+                    # placeholder runs and labels of all of them, so every entry is kept.
                     batch[key] = [
                         x if isinstance(x, mx.array) else mx.array(np.asarray(x))
                         for x in value
@@ -8698,7 +9107,8 @@ def _to_mx_vlm_batch(inputs):
             batch[key] = batch[key].reshape((1, -1))
 
     if "input_ids" in batch:
-        # Keep ids from before the int32 narrow: invalid ids like uint32(2**32-100) would wrap to -100.
+        # Keep raw input_ids under a private key before the int32 narrow, so labels-free paths use original ids; wide
+        # invalid ids like uint32(2**32-100) would wrap to -100 (ignore_index).
         if "labels" not in batch:
             batch[_RAW_INPUT_IDS_FOR_LABELS] = _normalize_cce_label_dtype(
                 batch["input_ids"]
@@ -8706,7 +9116,8 @@ def _to_mx_vlm_batch(inputs):
         batch["input_ids"] = batch["input_ids"].astype(mx.int32)
     if "attention_mask" in batch:
         batch["attention_mask"] = batch["attention_mask"].astype(mx.int32)
-    # Do not narrow labels to int32: runtime CCE validates the original dtype.
+    # Do not narrow labels to int32: runtime CCE validates the original dtype; unsigned label dtypes still widen to
+    # int64 so mx.where can apply the signed -100 sentinel.
     if "labels" in batch:
         batch["labels"] = _normalize_cce_label_dtype(batch["labels"])
     if "token_type_ids" in batch:
@@ -8723,6 +9134,7 @@ _PYTORCH_ONLY_PROCESSOR_OUTPUT = (
 
 
 def _convert_vlm_processor_output(value, return_tensors):
+    """Convert PyTorch-only processor output without changing its containers."""
 
     import torch
 
@@ -8786,7 +9198,7 @@ def _invoke_vlm_processor(processor_call, args, kwargs):
     image_keys = set(ImagesKwargs.__annotations__)
     _scope_vlm_component_call(tokenizer)
     _scope_vlm_component_call(image_processor)
-    # Scope options per call, so they stay isolated from other calls and threads.
+    # Keep component identity/state, and isolate options from other calls/threads.
     options = dict(_VLM_COMPONENT_KWARGS.get())
     options[id(image_processor)] = (text_keys - image_keys, {})
     options[id(tokenizer)] = (
@@ -8801,6 +9213,7 @@ def _invoke_vlm_processor(processor_call, args, kwargs):
 
 
 def _call_vlm_processor(processor_call, args, kwargs):
+    """Scope modality options and negotiate PyTorch-only processor output."""
 
     return_tensors = kwargs.get("return_tensors")
     try:
@@ -8827,7 +9240,7 @@ _VLM_MM_TOKEN_TYPE_PROCESSOR_MARKERS = (
 
 
 def _effective_processor_call_owner(cls):
-    """First MRO class that defines __call__, which tells inherited calls from subclass overrides."""
+    """First MRO class supplying the active __call__, so inherited behavior and a subclass override are told apart at the policy boundary."""
 
     return next(
         (
@@ -8840,16 +9253,18 @@ def _effective_processor_call_owner(cls):
 
 
 def _processor_class_owns_gemma3n_token_types(cls):
+    """Recognizes Gemma3n by the first MRO class supplying __call__, so a subclass in a custom namespace or an overridden call keeps its own behavior."""
 
     owner = _effective_processor_call_owner(cls)
-    # Class names can be reused by custom processors; the module supplying __call__ identifies the owner.
+    # Class names can be regenerated or reused by custom processors; only the module supplying the effective call identifies the installed owner.
     module = str(getattr(owner, "__module__", "")).lower()
-    # Remote-code loads put the marker in a module suffix, never as its own path component.
+    # Remote-code and single-file loads put the marker in a module suffix (`...selfcontained.processing_gemma3n`), never as its own path component.
     return "gemma3n" in module
 
 
 def _vlm_processor_requests_mm_token_type_ids(processor):
-    """Whether the processor wants mm_token_type_ids, judged by the class defining __call__, not wrapper names."""
+    """Whether the processor owns the multimodal token-type flag, judged by the effective __call__ owner (Gemma3n builds
+    token types itself); wrapper class names never grant or suppress it."""
 
     cls = processor.__class__
     owner = _effective_processor_call_owner(cls)
@@ -8864,6 +9279,7 @@ def _vlm_processor_requests_mm_token_type_ids(processor):
 
 
 def _mlx_vlm_process_inputs_adapter(original):
+    """Adapts mlx-vlm's processor boundary for Transformers' PyTorch-only output contract and for processors that take audio as (samples, rate) pairs."""
 
     if getattr(original, "_unsloth_pytorch_processor_output", False):
         return original
@@ -8889,7 +9305,8 @@ def _mlx_vlm_process_inputs_adapter(original):
             return_tensors=return_tensors,
             **kwargs,
         )
-        # mlx-vlm refuses tuples, so pairs are built only after a bare-waveform refusal.
+        # mlx-vlm sends bare waveforms and refuses tuples, so pair-wanting processors cannot be reached; the audio rate
+        # is read only when reshaping, since non-audio processors may lack it.
         def _as_pairs(clips):
             rate = _mlx_vlm_audio_rate(processor)
             return [(np.asarray(clip), rate) for clip in clips]
@@ -8904,7 +9321,8 @@ def _mlx_vlm_process_inputs_adapter(original):
 
 
 def _drop_unsupported_processor_kwargs(processor, kwargs):
-    """Filters up front, since per-keyword retries fail again when a second keyword is also rejected."""
+    """Filters collation kwargs up front by __call__'s signature, since per-keyword retries fail again when a second
+    keyword is also rejected; a **kwargs signature keeps everything."""
     try:
         params = inspect.signature(processor.__call__).parameters
     except (TypeError, ValueError):
@@ -9110,7 +9528,7 @@ def _processor_vlm_inputs(
                 f"Unsloth MLX: video training is not supported for {model_type} yet; "
                 "its MLX backbone drops `pixel_values_videos` on the floor."
             )
-        # Like the CUDA collator, pass fps only when it aligns clip for clip.
+        # As the CUDA collator: per-row clip lists, fps only when it aligns clip-for-clip.
         nested = [list(row) for row in all_videos if row]
         flat_fps = []
         aligned = True
@@ -9155,7 +9573,7 @@ def _processor_vlm_inputs(
     if audio is not None:
         audio_kwarg = _vlm_processor_audio_kwarg(processor)
         base_kwargs[audio_kwarg] = audio
-        # Collate through the repaired copy; the caller's processor stays unchanged.
+        # Everything below collates through the corrected copy of the processor; the caller's processor stays as mlx-vlm made it.
         processor = _audio_repaired_processor(processor)
     if truncation:
         base_kwargs.update(_drop_unsupported_processor_kwargs(processor, {
@@ -9163,7 +9581,9 @@ def _processor_vlm_inputs(
             **({} if max_seq_length is None else {"max_length": max_seq_length}),
         }))
         if audio is not None:
-            # transformers fans flat max_length out to audio as a sample budget; empty audio_kwargs shields it.
+            # transformers' _merge_kwargs fans flat max_length to each modality that declares it, so audio reads the
+            # token cap as a sample budget (Gemma 3n returns empty input_features); an empty audio_kwargs shields audio
+            # alone, as scoping text would drop padding, add_special_tokens and return_tensors.
             base_kwargs.update(_drop_unsupported_processor_kwargs(
                 processor, {"audio_kwargs": {}},
             ))
@@ -9205,7 +9625,8 @@ def _processor_vlm_inputs(
                     and "unexpected keyword argument" in str(exc)
                     and "audio_kwargs" in proc_kwargs
                 ):
-                    # Gemma 4 forwards leftover kwargs to its tokenizer, so it rejects the audio_kwargs shield.
+                    # Gemma 4 handles audio itself and forwards leftover kwargs to its tokenizer, so it rejects the
+                    # audio_kwargs shield; its feature extractor never sees the flat text cap.
                     proc_kwargs.pop("audio_kwargs")
                     try:
                         return _call_vlm_processor(processor, (), proc_kwargs)
@@ -9253,7 +9674,7 @@ def _processor_vlm_inputs(
         raise first_error
 
     def _require_video_output(inputs):
-        # A processor can accept `videos` and still emit nothing for them.
+        # A processor can take `videos` (or **kwargs) and still emit nothing for them (Unsloth's gemma3 call patch).
         if videos is not None and not any("video" in key and inputs.get(key) is not None for key in inputs):
             raise ValueError(
                 f"Unsloth MLX: `{type(processor).__name__}` accepted the video inputs but returned no video "
@@ -9263,7 +9684,7 @@ def _processor_vlm_inputs(
 
     if audio_kwarg is None:
         inputs = _require_video_output(_run_layouts())
-        # Free-form floats or Mappings in second_per_grid_ts would fracture compile families.
+        # As free-form floats/Mappings they fracture compile families; the positions phase consumes the timing.
         timing = inputs.pop("second_per_grid_ts", None)
         if timing is not None:
             inputs["_unsloth_second_per_grid_ts"] = tuple(float(t) for t in np.asarray(timing).reshape(-1))
@@ -9292,6 +9713,7 @@ def _processor_vlm_inputs(
 
 
 def _as_numpy_vlm_field(inputs, key):
+    """Return a processor output field as a 2-D numpy array."""
     value = inputs[key]
     arr = np.asarray(value)
     if arr.ndim == 1:
@@ -9299,10 +9721,11 @@ def _as_numpy_vlm_field(inputs, key):
     return arr
 
 
-# Processor-authored arrays aligned to the token columns, beyond `_VLM_WIDTH_PADDABLE_KEYS`.
+# Text-width-aligned arrays a processor authors itself, beyond `_VLM_WIDTH_PADDABLE_KEYS`; the deepseek pair place image embeddings at these indices.
 _VLM_PROCESSOR_TOKEN_ALIGNED_KEYS = ("images_seq_mask",)
 
-# Compaction may move only keys inert at zero, since the gather writes zero into vacated slots.
+# Compaction may move only keys inert at zero, since the gather writes zero into vacated slots; label carriers are
+# dropped and rebuilt from repaired ids, while ids and mask move on their own.
 _VLM_RELOCATABLE_SIDECAR_KEYS = tuple(
     key for key, inert in _VLM_WIDTH_PADDABLE_KEYS.items()
     if inert == 0 and key != "attention_mask"
@@ -9310,7 +9733,15 @@ _VLM_RELOCATABLE_SIDECAR_KEYS = tuple(
 
 
 def _vlm_token_aligned_sidecars(inputs, ids_shape):
-    """Fields are matched by name, since an (images, 2) grid can match a two-token batch by shape."""
+    """Return the processor fields whose columns are the token positions.
+
+    Left at the pre-repair columns these mark the wrong tokens: gemma4 builds
+    its bidirectional multimodal blocks from `mm_token_type_ids`, the deepseek
+    pair place image embeddings at `images_seq_mask` indices. Named, not
+    recognised by shape, since a shape does not say what indexes it -- an
+    (images, 2) grid matches a two-token batch -- so an unlisted sidecar is left
+    alone, as `_vlm_width_survey` also declines to guess.
+    """
     sidecars = {}
     for key in _VLM_RELOCATABLE_SIDECAR_KEYS:
         if inputs.get(key) is None:
@@ -9322,12 +9753,13 @@ def _vlm_token_aligned_sidecars(inputs, ids_shape):
 
 
 def _right_pad_vlm_rows(inputs, processor):
-    """Compacts real tokens to the front: once the mask is withheld, causality excludes only trailing pads."""
+    """Compacts each row's real tokens to the front: once the mask is withheld, causality excludes only trailing pads,
+    while deepseek_vl_v2 and the falcon pair left-pad whatever side is requested."""
     value = inputs.get("attention_mask") if hasattr(inputs, "get") else None
     if value is None:
         return inputs
     mask = _as_numpy_vlm_field(inputs, "attention_mask")
-    # An interior pad counts as much as a leading one.
+    # Content-then-padding, so an interior pad counts as much as a leading one.
     moved = np.any(mask[:, :-1] < mask[:, 1:], axis=1)
     if not moved.any():
         return inputs
@@ -9342,20 +9774,23 @@ def _right_pad_vlm_rows(inputs, processor):
             f"re-derived for the repaired row order."
         )
     bounds = _audio_bounds_per_row(inputs) or ()
-    # Only rows the repair moves lose their span coordinates.
+    # Only rows the repair moves lose their span coordinates; a content-first row keeps valid spans whatever its
+    # neighbours' padding, and span-less rows have nothing to invalidate.
     stale = [
         index for index, spans in enumerate(bounds)
         if spans and index < moved.shape[0] and bool(moved[index])
     ]
     if stale:
-        # Spans index the pre-repair layout and nothing re-derives them, so audio would land on wrong tokens.
+        # Stated spans are coordinates into the pre-repair layout and nothing re-derives them, so each clip's audio
+        # would land on moved tokens; attended ends mean no later check catches it.
         raise ValueError(
             f"Unsloth MLX: {type(processor).__name__} did not put row(s) "
             f"{stale} content-first despite being asked for right-padded rows, "
             f"and reports their audio positions as spans, which name the layout "
             f"the repair replaces."
         )
-    # Sidecar relocation skips `image_bound`, so stale spans would silently misplace image features.
+    # Same for image spans: `image_bound` is an (images, 2) grid, neither width-generated nor token-aligned, so sidecar
+    # relocation leaves stale columns that stay attended, and features scatter silently onto moved tokens.
     image_stale = [
         index for index, spans in enumerate(_image_bounds_per_row(inputs) or ())
         if spans and index < moved.shape[0] and bool(moved[index])
@@ -9380,6 +9815,7 @@ def _right_pad_vlm_rows(inputs, processor):
 
 
 def _common_text_prefix(left, right):
+    """Return CUDA's shared rendered prompt prefix for VLM PC rows."""
     end = 0
     for lhs, rhs in zip(left, right):
         if lhs != rhs:
@@ -9389,12 +9825,14 @@ def _common_text_prefix(left, right):
 
 
 def _vlm_tokenizer_padding_side(processor):
+    """Resolve the tokenizer padding side used by CUDA's VLM collator."""
     tokenizer = _get_processor_tokenizer(processor)
     side = getattr(tokenizer, "padding_side", "right")
     return "left" if side == "left" else "right"
 
 
 def _vlm_pad_token_id(processor, default=None):
+    """Return the processor tokenizer pad id, or ``default`` when it has none."""
     tokenizer = _get_processor_tokenizer(processor)
     pad_id = getattr(tokenizer, "pad_token_id", None)
     if pad_id is None:
@@ -9407,6 +9845,7 @@ def _vlm_pad_token_id(processor, default=None):
 
 
 def _concat_vlm_token_type_ids(prompt_inputs, completion_inputs, p_ids, c_ids):
+    """Concatenate token-type metadata the same way CUDA's collator does."""
     for key in ("token_type_ids", "mm_token_type_ids"):
         if key not in prompt_inputs and key not in completion_inputs:
             continue
@@ -9423,6 +9862,7 @@ def _concat_vlm_token_type_ids(prompt_inputs, completion_inputs, p_ids, c_ids):
 
 
 def _flush_vlm_arrays_to_side(input_ids, attention_mask, side, pad_id, extras):
+    """Move non-pad VLM PC tokens to the tokenizer padding side."""
     keep = attention_mask.astype(bool)
     if keep.all():
         return input_ids, attention_mask, extras
@@ -9460,6 +9900,7 @@ def _flush_vlm_arrays_to_side(input_ids, attention_mask, side, pad_id, extras):
 
 
 def _truncate_vlm_arrays_by_side(input_ids, attention_mask, side, max_seq_length, extras):
+    """Truncate VLM PC arrays from the same side as CUDA."""
     if max_seq_length is None or max_seq_length <= 0 or input_ids.shape[1] <= max_seq_length:
         return input_ids, attention_mask, extras
     if side == "left":
@@ -9562,12 +10003,13 @@ def _collate_vlm_prompt_completion_batch(
         completion_raw = item.get("completion", "")
         prompt = _normalize_vlm_messages(prompt_raw)
         completion = _normalize_vlm_messages(completion_raw)
-        # If the completion is chat-style, wrap a raw prompt as a user message so both render through one template.
+        # Coerce a raw prompt to a user chat message when the completion is chat-style, so both render through one
+        # template and split cleanly (avoids None + list).
         if isinstance(completion, list) and isinstance(prompt, str):
             prompt = [{"role": "user", "content": prompt}]
         prompt_messages = prompt if isinstance(prompt, list) else None
         completion_messages = completion if isinstance(completion, list) else None
-        # Scan the completion too, so a misplaced clip cannot pass the gate.
+        # Audio conditions the response, so it belongs in the prompt half; scanning the completion keeps a misplaced clip from passing the gate.
         if any(_vlm_audio_part_state(completion_messages or [])):
             raise ValueError(
                 "Unsloth MLX: audio in the completion half is not supported; "
@@ -9637,7 +10079,8 @@ def _collate_vlm_prompt_completion_batch(
     # Untruncated halves: only run presence is checkable until the combine.
     audio_counts = [len(clips) for clips in all_audio]
     if any(audio_counts) and _audio_bounds_per_row(prompt_inputs) is not None:
-        # Spans are absolute coordinates into one half; combine, flush and truncate can move tokens off them.
+        # Stated spans are absolute coordinates into one half; combine plus flush and truncate can move tokens off them,
+        # and relocation is unverified, so the whole format is refused.
         raise NotImplementedError(
             f"Unsloth MLX: {type(processor).__name__} reports audio positions as "
             f"spans, which prompt/completion collation can move the tokens out "
@@ -9666,11 +10109,11 @@ def _collate_vlm_prompt_completion_batch(
         _vlm_inputs_host_valued(prompt_inputs)
         and _vlm_inputs_host_valued(completion_inputs)
     )
-    # The carrier transports data, never the live processor, so read tokenizer scalars on this thread.
+    # Snapshot tokenizer-derived collation scalars while this thread owns the processor; the carrier transports data, never the live processor.
     flush_side = _vlm_tokenizer_padding_side(processor)
     pad_id = _vlm_pad_token_id(processor)
     if not pc_host_valued and reject_mlx_valued:
-        # Materialize here: lazy MLX arrays cannot cross threads.
+        # Materialize processor-owned MLX outputs here, since lazy arrays cannot cross threads, and defer combine and labels.
         _materialize_mlx_values(prompt_inputs, completion_inputs)
         return _HostStagedVLMBatch(
             None, None, host_valued=False,
@@ -9706,7 +10149,8 @@ def _combine_vlm_prompt_completion_inputs(
     image_token_ids=None,
     image_context_limit=None,
 ):
-    """Takes tokenizer scalars, never the processor: it may run on the consumer thread via pc_opaque."""
+    """Concatenates prompt/completion outputs into one staged batch: on the collating thread if host-valued, else on the
+    consumer via pc_opaque; takes tokenizer scalars, never the processor itself."""
     pc_host_valued = (
         _vlm_inputs_host_valued(prompt_inputs)
         and _vlm_inputs_host_valued(completion_inputs)
@@ -9752,7 +10196,8 @@ def _combine_vlm_prompt_completion_inputs(
         input_ids, attention_mask, "right", pad_id, extras,
     )
     if audio_counts and any(audio_counts):
-        # A cut audio run still leaves one run per clip, identifiable only by length, so check the fixed budget.
+        # Flush and truncate is where a prompt-side run can be cut; check it against the family's fixed budget, since a
+        # cut run still leaves one run per clip, identifiable only by length.
         _assert_audio_runs_intact_ids(
             input_ids, attention_mask, audio_counts, audio_soft_ids,
             input_ids.shape[1] if expanded else max_seq_length, budget=audio_budget,
@@ -9781,7 +10226,7 @@ def _combine_vlm_prompt_completion_inputs(
             widen_labels_int64=completion_only_loss_enabled,
         )
     if reject_mlx_valued:
-        # Float or exotic ids must never reach MLX conversion off the consumer thread.
+        # Non-stageable producer batches (float or exotic ids) must never reach MLX conversion off the consumer thread.
         _reject_non_integer_host_vlm_ids("the processor")
     batch = _to_mx_vlm_batch(combined_inputs)
     batch["labels"] = _apply_vlm_label_masks(
@@ -9802,6 +10247,8 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
                        formatting_func=None, ignore_token_ids=None,
                        completion_only_loss=None,
                        return_prompt_completion=False, image_context_limit=None):
+    """Collates VLM samples with one processor() call (tokenize, image process, pad) after uniform image resizing and
+    chat templating, mirroring the GPU UnslothVisionDataCollator."""
     normalize_vlm_processor_chat_template(processor, strict=False)
     if reject_mlx_valued and any(_contains_mlx_values(item) for item in items):
         # Reject before formatting or the processor touches them off-thread.
@@ -9931,7 +10378,8 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             inputs, label_mask, ignore_token_ids=ignore_token_ids,
         )
     elif reject_mlx_valued and not _vlm_inputs_host_valued(inputs):
-        # Materialize here: lazy MLX arrays cannot cross threads. Labels are decided at finalize.
+        # Processor emitted MLX arrays (mlx-vlm wrappers always do): materialize pending graphs here since lazy arrays
+        # cannot cross threads, carry the payload untouched, decide labels at finalize.
         _materialize_mlx_values(inputs)
         staged = _HostStagedVLMBatch(
             inputs, None, host_valued=False,
@@ -9941,7 +10389,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
         # Host-valued non-integer ids: legacy conversion would run producer-side.
         _reject_non_integer_host_vlm_ids("the processor")
     else:
-        # MLX-valued outputs get labels here, then are wrapped so the finalizer remains the only exit to the trainer.
+        # MLX-valued processor outputs take the legacy synchronous label path, wrapped so the finalizer remains the only exit to the trainer.
         batch = _to_mx_vlm_batch(inputs)
         batch["labels"] = _apply_vlm_label_masks(
             batch, ignore_token_ids=ignore_token_ids,
@@ -9954,7 +10402,9 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
 
 
 def _apply_response_mask_to_vlm_batch(batch_dict, mask_fn, ignore_token_ids=None):
-    # Mask on raw ids: int32 narrowing can wrap wide invalid ids to -100.
+    """Adds an mx.array 'labels' key by running the dataset_utils.train_on_responses_only masking closure with the current VLM labels over plain-list input_ids."""
+    # Prefer raw pre-int32-narrowing input_ids so masking sees original processor ids; wide invalid ids like
+    # uint32(2**32-100) would already have wrapped to -100 in batch_dict.
     raw_input_ids = batch_dict.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
     input_ids = raw_input_ids if raw_input_ids is not None else batch_dict["input_ids"]
     ids_list = input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids
@@ -9970,7 +10420,8 @@ def _apply_response_mask_to_vlm_batch(batch_dict, mask_fn, ignore_token_ids=None
     labels_list = result["labels"]
     if hasattr(labels_list, "tolist"):
         labels_list = labels_list.tolist()
-    # Widen unsigned label dtypes so mx.where with -100 does not crash and wide invalid ids stay sentinels.
+    # Widen unsigned label dtypes (numpy and mx) so mx.where with -100 does not crash and wide invalid ids reach runtime
+    # CCE as sentinels; then apply shared image-token and attention masking.
     labels_np = _normalize_numpy_cce_labels(labels_list)
     labels_array = _normalize_cce_label_dtype(mx.array(labels_np))
     batch_dict["labels"] = _apply_vlm_label_masks(
@@ -9982,6 +10433,7 @@ def _apply_response_mask_to_vlm_batch(batch_dict, mask_fn, ignore_token_ids=None
 
 
 def _vlm_trainable_label_rows(batch_dict):
+    """Return per-row trainability from VLM labels after response masking."""
     if isinstance(batch_dict, _HostStagedVLMBatch):
         if batch_dict.prefinalized is not None:
             return _vlm_trainable_label_rows(batch_dict.prefinalized)
@@ -10016,7 +10468,9 @@ def _build_response_masked_vlm_batch(
     target_width=None,
     width_policy=None,
 ):
-    """target_width pads after expansion and masking so tails stay inert."""
+    """Host-staged streams finalize in one _finalize_vlm_batch call (yield_host_staged defers it for the prefetch
+    producer); response-masked streams keep the legacy order and are rejected in producer modes; target_width pads
+    after expansion and masking so tails stay inert."""
     staged, is_prompt_completion = _collate_vlm_batch(
         items, processor, max_seq_length, image_size,
         reject_mlx_valued=reject_mlx_valued,
@@ -10027,14 +10481,14 @@ def _build_response_masked_vlm_batch(
         image_context_limit=_vlm_image_context_limit(config),
     )
     staged.config = config
-    # Unplanned batches stay single-pass so a broken batch raises before the response-mask callback.
+    # Unplanned batches keep the single-pass order, including its failure ordering: a broken batch raises before the response-mask callback.
     widening = target_width is not None or (
         width_policy is not None and getattr(width_policy, "armed", True)
     )
     phase = "content" if widening else None
 
     def _seal(batch_dict):
-        """Pad to the chosen endpoint before recording positions."""
+        """Width seam: pad to the chosen endpoint, then record positions."""
         target = target_width
         if target is None and widening and width_policy is not None:
             target = _resolve_stream_vlm_target(
@@ -10055,7 +10509,8 @@ def _build_response_masked_vlm_batch(
         )
 
     if response_mask_fn is not None and not is_prompt_completion:
-        # Image-token expansion shifts positions, so response masking needs converted tensors and cannot be staged.
+        # Response-mask closures act on converted, compile-prepared tensors (image-token expansion shifts positions), so
+        # masking stays consumer-side and cannot be staged.
         if yield_host_staged:
             raise ValueError(
                 "Unsloth MLX VLM: train_on_responses_only streams are not "
@@ -10077,7 +10532,7 @@ def _build_response_masked_vlm_batch(
         return batch_dict
     if yield_host_staged:
         if target_width is not None:
-            # Staging defers conversion, so there is no width to pad yet.
+            # Staging defers conversion, so there is no width to pad yet; the sized planner owns every endpoint and never stages.
             raise ValueError(
                 "Unsloth MLX VLM: a planned target_width cannot be applied to "
                 "a host-staged batch; finalize on the consumer thread first."
@@ -10108,7 +10563,7 @@ def _filter_trainable_vlm_indices(
     formatted_items = {} if formatting_func is not None else None
     supervision = {}
     removed = 0
-    # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
+    # Formatted rows are kept for the batch builder, so they outlive later reads and carry the same reuse-buffer exposure as the planner.
     media_pins = []
     for idx in indices:
         item = _format_vlm_row_gating_audio(
@@ -10127,7 +10582,7 @@ def _filter_trainable_vlm_indices(
             return_prompt_completion=True,
         )
         valid_rows = _vlm_trainable_label_rows(batch_dict)
-        # Removal uses the causal-shift predicate, the checker flag the full row; a 1-token row can differ.
+        # Removal uses the causal-shift predicate while the checker flag keeps the legacy full-row one; a 1-token row can pass one and fail the other.
         labels = batch_dict.get("labels")
         if labels is None:
             checker_good = True
@@ -10155,12 +10610,13 @@ def _filter_trainable_vlm_indices(
     return kept_indices, removed, formatted_items, supervision
 
 
-# Depth 8 covers a chat row; the bound stops self-referential rows from recursing forever.
+# Depth 8 covers a chat row (row, messages, message, content, part); the bound stops self-referential rows from recursing forever.
 _VLM_ROW_SNAPSHOT_DEPTH = 8
 
 
 def _vlm_pil_image_is_decoded(image):
-    """Reads _im first: on Pillow 11+ .im raises before load, on older releases it is None until loaded."""
+    """Whether a PIL image holds a decoded raster; reads _im first, which stays correct on Pillow 11+ (.im raises before
+    load), older releases (.im None until loaded) and python -O."""
     for attribute in ("_im", "im"):
         try:
             return getattr(image, attribute) is not None
@@ -10170,16 +10626,21 @@ def _vlm_pil_image_is_decoded(image):
 
 
 def _vlm_media_bytes_digest(array):
-    """CRC-32 over the whole buffer: sums and xors miss flips or rolls, and sparse samples miss mutations."""
+    """Order-sensitive CRC-32 over the whole buffer: byte sum and byte xor miss in-place permutations such as flips or
+    rolls, and a sparse sample can miss a mutation; a raw-byte view, exact for floats; computed once per scheduled
+    slot at plan construction."""
     flat = np.ascontiguousarray(array).reshape(-1).view(np.uint8)
     return zlib.crc32(memoryview(flat))
 
 
 def _vlm_media_fingerprint(payload):
-    """Content probe for mutable media; None skips it, as for undecoded PIL images, which probing would decode."""
+    """Content probe for mutable media, or None to skip it: rows hold payloads by reference, so a reused decode buffer
+    rewrites stored rows; probing reports that rather than copying each payload. Undecoded PIL handles are skipped,
+    since probing would force the decode."""
     try:
         if isinstance(payload, _LazyVLMImage):
-            # A released handle re-opens its path, so file identity is the probe.
+            # A released handle re-opens its path, so the file is the payload and a reused path aliases like a reused
+            # buffer; identity metadata is O(1) versus O(size) re-reads.
             return ("lazyfile", payload.path, _vlm_file_identity(payload.path))
         if isinstance(payload, np.ndarray):
             return ("ndarray", payload.shape, str(payload.dtype),
@@ -10191,13 +10652,14 @@ def _vlm_media_fingerprint(payload):
         if pil_image is not None and isinstance(payload, pil_image.Image):
             if not _vlm_pil_image_is_decoded(payload):
                 return None
+            # Already decoded, so asarray reads the existing raster.
             return ("image", payload.mode, payload.size,
                     _vlm_media_bytes_digest(np.asarray(payload)))
         torch_module = sys.modules.get("torch")
         if torch_module is not None and isinstance(payload, torch_module.Tensor):
             return ("tensor", tuple(payload.shape), str(payload.dtype),
                     _vlm_media_bytes_digest(payload.detach().cpu().numpy()))
-        # mlx arrays support in-place __setitem__, so they can alias like numpy arrays.
+        # mlx arrays support in-place __setitem__, so an mlx-native dataset can alias exactly like a numpy one.
         if isinstance(payload, _MX_ARRAY_TYPE):
             return ("mx", payload.shape, str(payload.dtype),
                     _vlm_media_bytes_digest(np.asarray(payload)))
@@ -10208,6 +10670,7 @@ def _vlm_media_fingerprint(payload):
 
 
 def _verify_vlm_media_pins(pins, *, since_construction=False):
+    """Raise when a stored payload changed after the row that holds it was read."""
     for payload, taken in pins:
         if taken is None:
             continue
@@ -10234,7 +10697,8 @@ def _verify_vlm_media_pins(pins, *, since_construction=False):
 
 
 def _snapshot_formatted_vlm_row(item, _depth=0, _pins=None):
-    """Protects stored rows from a mutating formatting_func; containers are rebuilt, media only referenced."""
+    """Snapshots a stored row so a formatting_func that mutates and returns its argument cannot rewrite earlier visits;
+    containers are rebuilt, media only referenced; _pins records per-media probes."""
     if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
         return item
     if isinstance(item, dict):
@@ -10247,7 +10711,8 @@ def _snapshot_formatted_vlm_row(item, _depth=0, _pins=None):
             _snapshot_formatted_vlm_row(value, _depth + 1, _pins) for value in item
         ]
     if type(item) is tuple:
-        # Tuple elements can be mutable; tuple subclasses are left alone since their constructors differ.
+        # Tuples are immutable but their elements are not, and image helpers accept them like lists; tuple subclasses
+        # (namedtuples) are left alone, not rebuilt via the wrong constructor.
         return tuple(
             _snapshot_formatted_vlm_row(value, _depth + 1, _pins) for value in item
         )
@@ -10259,7 +10724,8 @@ def _snapshot_formatted_vlm_row(item, _depth=0, _pins=None):
 
 
 class _FiniteVLMRow:
-    """pins let materialize catch a payload mutated after construction, since the plan holds it unconverted."""
+    """CPU-side formatted VLM row with its checker flag; pins keep the media probes alive so a payload mutated after
+    construction is caught at materialize, since the plan holds it unconverted."""
 
     __slots__ = ("item", "checker_good", "pins")
 
@@ -10270,6 +10736,7 @@ class _FiniteVLMRow:
 
 
 def _pinned_finite_vlm_row(item, checker_good=True, *, _all_pins=None, snapshot=True):
+    """Build one plan row, keeping its media probes for the materialize check."""
     pins = []
     stored = _snapshot_formatted_vlm_row(item, _pins=pins)
     if _all_pins is not None:
@@ -10281,7 +10748,8 @@ def _pinned_finite_vlm_row(item, checker_good=True, *, _all_pins=None, snapshot=
     )
 
 
-# Descriptors are captured at import so later mx.array patches cannot forge shape or dtype.
+# Trusts a genuine mlx.core at import; array shape and dtype come from descriptors captured here and probe-validated, so
+# later mx.array patches cannot forge them; failed captures make array leaves unplannable.
 _MX_ARRAY_TYPE = mx.array
 _MX_ARRAY_SHAPE = getattr(mx.array, "shape", None)
 _MX_ARRAY_DTYPE = getattr(mx.array, "dtype", None)
@@ -10299,7 +10767,8 @@ _MX_DTYPE_EQ = getattr(type(getattr(mx, "int32", None)), "__eq__", None)
 
 
 def _vlm_family_dtype_name(dtype_value):
-    """Dtype reads mint fresh wrappers, so compare with the __eq__ and singletons captured at import."""
+    """Stable dtype name, or None; dtype reads mint fresh wrappers, so comparison uses __eq__ and dtype singletons
+    captured at import, so later patching of the Dtype class cannot forge or hide a name."""
     if _MX_DTYPE_EQ is None:
         return None
     for candidate, name in _MX_DTYPE_TABLE:
@@ -10329,12 +10798,14 @@ def _validate_mx_array_captures():
 _MX_ARRAY_CAPTURES_VALID = _validate_mx_array_captures()
 
 
-# The first-read tag wins; types are held weakly so per-batch types can be reclaimed.
+# Per-type tag is first-read-wins and held weakly so per-batch types are reclaimed; recurring types keep one tag per
+# process; cross-process equality needs honest introspection.
 _VLM_TYPE_TAG_CACHE = {}
 
 
 def _vlm_family_type_tag(node_type):
-    """A type whose introspection varies keeps its first tag for its lifetime."""
+    """First-observed type tag, stable across hostile metaclasses: a type whose introspection raises tags as
+    'unidentifiable.type', and one whose introspection varies keeps its first tag for its lifetime."""
     entry = _VLM_TYPE_TAG_CACHE.get(id(node_type))
     if entry is not None and entry[0]() is node_type:
         return entry[1]
@@ -10357,7 +10828,8 @@ def _vlm_family_type_tag(node_type):
 
 
 def _vlm_family_encode_key(key):
-    """Encodes exact built-in keys at least as finely as mx.compile's __hash__; others get unstable_key, unplannable."""
+    """Key encoding must be at least as fine as mx.compile's __hash__ for exact built-ins; anything else (subclass
+    hashes, NaN floats, arbitrary objects) is tagged unstable_key, excluding the family from planning."""
     key_type = type(key)
     if key_type is bool or key_type is int:
         return ("int", int(key))
@@ -10378,7 +10850,8 @@ def _vlm_family_encode_key(key):
 
 
 def _audio_fixed_budget(processor, config=None):
-    """None when a per-token duration exists: audio_soft_tokens_per_image is then only an upper bound (Gemma 4)."""
+    """Fixed per-clip placeholder count (Gemma 3n); None when a per-token duration exists, since
+    audio_soft_tokens_per_image is then only an upper bound (Gemma 4) and is checked against encoder output."""
     if getattr(processor, "audio_ms_per_token", None):
         return None
     for source in (config, getattr(processor, "config", None)):
@@ -10401,21 +10874,25 @@ _AUDIO_OUTPUT_ATTRS = ("talker", "code2wav")
 _AUDIO_MERGE_SENTINEL = "_unsloth_audio_merge_patched"
 _AUDIO_MERGE_HOLDERS = "_unsloth_audio_merge_holders"
 _AUDIO_MERGE_ORIGINAL = "_unsloth_audio_merge_original"
-# The hold count update is not atomic under the GIL; two trainers could both install a wrapper.
+# The hold count is read, decided on and written back in steps the GIL does not make atomic, so two trainers starting
+# together could both install a wrapper; the module-level lock is taken twice per run.
 _AUDIO_MERGE_LOCK = threading.Lock()
 
-# In these families padding shifts the next row's audio merge; Gemma 3n and Phi-4 must not get this patch.
+# Families whose merge walks a flattened feature block with a running placeholder count consume a padded row's tail in
+# the next row; Gemma 3n and Phi-4 must not get this patch.
 _AUDIO_MERGE_PATCH_FAMILIES = frozenset({"gemma4"})
 
 
 def audio_merge_patch_needed(config):
-    """Case-insensitive because mlx-vlm lowercases model_type when selecting the module."""
+    """Case-insensitive model_type match against the merge-patch families, since mlx-vlm lowercases model_type when
+    selecting the module; an exact match would skip the needed correction."""
     model_type = _config_get(config, "model_type")
     return str(model_type).lower() in _AUDIO_MERGE_PATCH_FAMILIES
 
 
 def _compact_audio_features(embeddings, padding_mask, placeholders_per_row):
-    """Drops padded frames (True in padding_mask), which the upstream placeholder walk would consume."""
+    """Keeps only valid audio embeddings in clip order so the upstream placeholder walk is not consumed by padding; each
+    text row must match its clip count exactly or the batch is rejected; padding_mask marks padded frames."""
     selected = []
     counts = []
     for index in range(embeddings.shape[0]):
@@ -10447,8 +10924,10 @@ def _compact_audio_features(embeddings, padding_mask, placeholders_per_row):
 
 
 def install_audio_merge_patch(model, audio_token_id):
-    """Patches the instance, not the class; True means a hold that must be released exactly once."""
-    # Capture, install and record under one lock, or an installer mid-restore captures the outgoing wrapper.
+    """Patches the audio merge on the instance, not the class, so inference on same-type models is unaffected; installs
+    are ref-counted and True means a hold that must be released exactly once."""
+    # Capture, install and record are one transition under the lock; split apart, an installer arriving mid-restore
+    # captures the outgoing wrapper as its original and the remover overwrites the new one.
     with _AUDIO_MERGE_LOCK:
         holders = getattr(model, _AUDIO_MERGE_HOLDERS, 0)
         if holders:
@@ -10487,12 +10966,13 @@ def install_audio_merge_patch(model, audio_token_id):
         model.get_input_embeddings = patched
         setattr(model, _AUDIO_MERGE_SENTINEL, True)
         setattr(model, _AUDIO_MERGE_HOLDERS, 1)
-        # Record a prior instance-level wrapper so removal restores it, not deletes it.
+        # Restore exactly what was there; deleting would discard someone else's instance-level wrapper.
         setattr(model, _AUDIO_MERGE_ORIGINAL, original if had_instance_attr else None)
         return True
 
 
 def remove_audio_merge_patch(model):
+    """Release one hold on the corrected merge, restoring it at the last."""
     with _AUDIO_MERGE_LOCK:
         holders = getattr(model, _AUDIO_MERGE_HOLDERS, 0)
         if holders <= 0:
@@ -10500,7 +10980,7 @@ def remove_audio_merge_patch(model):
         if holders > 1:
             setattr(model, _AUDIO_MERGE_HOLDERS, holders - 1)
             return False
-        # Restore inside the lock together with the count drop.
+        # Last holder restores inside the lock together with the count drop, for the reason install gives.
         previous = getattr(model, _AUDIO_MERGE_ORIGINAL, None)
         if previous is not None:
             model.get_input_embeddings = previous
@@ -10524,7 +11004,9 @@ def _masked_scatter_rowwise(embeds, mask, source):
 
 
 def freeze_audio_modules(model):
-    """Audio modules are inference-only here: the merge assumes output is a fixed function of the clip."""
+    """Freezes audio towers, projections and output modules, inference-only here: towers carry fp32 promotions and host
+    syncs, and the merge assumes output is a fixed function of the clip; a full fine-tune would otherwise optimize
+    them. Returns the frozen module names."""
     frozen = []
     seen = set()
     for attr in _AUDIO_TOWER_ATTRS + _AUDIO_OUTPUT_ATTRS:
@@ -10536,7 +11018,8 @@ def freeze_audio_modules(model):
             module = getattr(owner, attr, None) if owner is not None else None
             if module is None or not hasattr(module, "freeze"):
                 continue
-            # Freeze every owner: a distinct thinker.audio_tower beside a top-level one would stay trainable.
+            # Freeze every owner, not just the first: a distinct `thinker.audio_tower` beside a top-level one would stay
+            # trainable; dedupe by identity so an alias is not reported twice.
             if id(module) in seen:
                 continue
             seen.add(id(module))
@@ -10546,14 +11029,16 @@ def freeze_audio_modules(model):
 
 
 def _vlm_batch_carries_audio(batch):
-    """Audio features have no padable axis, so batches carrying them cannot be planned for compiled signatures."""
+    """Whether a prepared batch carries audio feature tensors; their per-clip extents belong to no padable axis, so such
+    batches cannot be planned for compiled signatures."""
     if not isinstance(batch, Mapping):
         return False
     for key in _AUDIO_FEATURE_PAYLOAD_KEYS:
         value = batch.get(key)
         if value is None:
             continue
-        # MiniCPM-o returns audio_features shaped (0, 80, 0) for text-only batches; empty means no audio.
+        # An empty payload means no audio: MiniCPM-o returns audio_features shaped (0, 80, 0) for text-only batches,
+        # which must not route eagerly or abort a strict run.
         shape = getattr(value, "shape", None)
         if shape is not None:
             if all(int(dim) for dim in shape):
@@ -10565,9 +11050,11 @@ def _vlm_batch_carries_audio(batch):
 
 
 def _vlm_batch_family(batch, symbolic_axes=None):
-    """Compile-key family mirroring mx.compile's pytree walk; symbolic_axes maps leaf paths to the sequence axis."""
+    """Process-stable compile-key family mirroring mx.compile's pytree walk (raw list storage, tuple iteration,
+    insertion-ordered dicts); symbolic_axes maps leaf paths to axes whose extent becomes 'sequence'; unsupported
+    structures get mapping or opaque tags."""
     def encode(node, path):
-        # Use the raw runtime type, as mx.compile's PyDict_Check and PyList_Check do; __class__ can lie.
+        # Dispatch on the raw runtime type, which a lying __class__ cannot mislead, matching the PyDict_Check and PyList_Check calls the compile walk makes.
         node_type = type(node)
         if issubclass(node_type, dict):
             return ("dict",) + tuple(
@@ -10582,11 +11069,14 @@ def _vlm_batch_family(batch, symbolic_axes=None):
                     for key, value in node.items()
                 )
             except Exception:
-                # mx.compile rejects non-dict mappings unread, so a raising items() must not break surveying.
+                # mx.compile rejects non-dict mappings unread, so a raising items() must not break surveying; the tag marks the family unplannable.
                 return ("mapping", tag, "unreadable")
             return ("mapping", tag) + entries
         if issubclass(node_type, (list, tuple)):
-            # A tuple subclass can override iteration, so mx.compile's walk and ours could see different items.
+            # transforms.cpp indexes lists raw but iterates tuples through the
+            # Python protocol, so every list is eligible while only exact tuples
+            # are: a tuple subclass can route iteration through tp_iter that no
+            # attribute inspection sees, letting the two walks see different items.
             if issubclass(node_type, tuple) and node_type is not tuple:
                 return ("unstable_const", _vlm_family_type_tag(node_type))
             # mlx >= 0.33 traces [x] and (x,) separately (ml-explore/mlx#5113).
@@ -10597,7 +11087,8 @@ def _vlm_batch_family(batch, symbolic_axes=None):
                 for position, item in enumerate(walk)
             )
         if node_type is _MX_ARRAY_TYPE:
-            # Read metadata through validated import-time descriptors, so no patchable protocol participates.
+            # Metadata comes from validated import-time descriptors and dtype names by captured equality, so no
+            # patchable protocol participates; unvalidated captures make the leaf opt out.
             if not _MX_ARRAY_CAPTURES_VALID:
                 return ("unstable_const", _vlm_family_type_tag(node_type))
             shape = _MX_ARRAY_SHAPE.__get__(node, node_type)
@@ -10630,7 +11121,9 @@ def _vlm_batch_family(batch, symbolic_axes=None):
 
 
 def _vlm_family_is_plannable(family):
-    """False for components that can split a family across compile keys or that the compile walk rejects."""
+    """False if any component is unstable_key, unstable_const, mapping or opaque; those can split a family across
+    compile keys or are rejected by the compile walk, and such families are never planned, not even as an exact
+    signature; their runs fall back to eager or strict error."""
     if not isinstance(family, tuple) or not family:
         return True
     if family[0] in ("unstable_key", "unstable_const", "mapping", "opaque"):
@@ -10643,6 +11136,7 @@ def _vlm_family_is_plannable(family):
 
 
 def _vlm_family_divergence(expected, observed, path="batch"):
+    """Return the location and description of the first difference between two families from _vlm_batch_family, or None if equal."""
     if expected == observed:
         return None
     if (
@@ -10704,19 +11198,35 @@ def _vlm_family_divergence(expected, observed, path="batch"):
     return f"{path}: surveyed {expected!r} vs runtime {observed!r}"
 
 
-# Keyed on kind: messages interpolate values, which would defeat the warnings registry.
+# Warn once per problem kind per process, not per batch; key on kind, since interpolated values would defeat the
+# warnings registry and stderr fallback; a race only duplicates a message.
 _reported_unrewindable_keys = set()
 
 
 def _warn_unrewindable_key(kind, message):
-    """Never raises; avoids catch_warnings because MLX training runs these paths from more than one thread."""
+    """Report a key we cannot rewind, at most once per kind, without ever raising.
+
+    Every caller reads the key *before* entering the `try` that a raise here
+    would land in: both trainer captures sit above their compile-fallback
+    `try`, and `_preserved_preprocessing_rng` captures before it yields. This
+    path is documented as declining rather than failing, so under
+    `PYTHONWARNINGS=error` (or any filter promoting RuntimeWarning) the
+    diagnostic must not become the abort it is warning about.
+
+    Not `catch_warnings` + `simplefilter`: that mutates a process-global filter
+    list, and MLX training runs these paths from more than one thread, where it
+    would briefly disarm another thread's warnings-as-errors. Falling back to
+    stderr keeps the message instead of swallowing it.
+    """
     if kind in _reported_unrewindable_keys:
         return
     _reported_unrewindable_keys.add(kind)
     try:
         warnings.warn(message, RuntimeWarning, stacklevel = 3)
     except Exception:
-        # A filter may promote the warning to an error, and stderr may be closed; neither may abort the run.
+        # If a filter promotes the warning to an error, print it to stderr instead; guard that write too, since stderr
+        # can be closed or raise and this helper runs above the try, so an unreportable diagnostic must not become the
+        # abort
         try:
             print(message, file = sys.stderr)
         except Exception:
@@ -10724,7 +11234,9 @@ def _warn_unrewindable_key(kind, message):
 
 
 def _mlx_rng_key():
-    """Current MLX PRNG key as two 32-bit words, or None if it is unreadable or not two words."""
+    """Return the current MLX PRNG key as two 32-bit words, or None if unreadable (e.g. the torch shim's callable
+    state); a readable key that is not two words warns once and declines, so compile fallbacks are not silently left
+    unrestored."""
     try:
         words = mx.random.state[0].tolist()
     except Exception:
@@ -10742,7 +11254,8 @@ def _mlx_rng_key():
 
 
 def _as_uint32_pair(high, low):
-    """Out-of-range words return None: wrapping (2**32, 0) would restore the wrong key (0, 0)."""
+    """Return both words as uint32, or None if either is outside [-(2**31), 2**32); negatives are masked to 32 bits,
+    while (2**32, 0) is rejected rather than wrapped into a wrong key (0, 0); this keeps the restore unguarded."""
     converted = []
     for word in (high, low):
         if not -(2**31) <= word < 2**32:
@@ -10759,7 +11272,8 @@ def _as_uint32_pair(high, low):
 
 
 def _restore_mlx_rng_key(words):
-    """Reseeds because mlx 0.32.1 made mx.random.state refuse item assignment; unguarded so failures surface."""
+    """Rewind to a key from _mlx_rng_key by reseeding with its words, since mlx 0.32.1 made mx.random.state refuse item
+    assignment; unguarded so failures are not hidden as no-ops."""
     if words is None:
         return
     pair = _as_uint32_pair(int(words[0]), int(words[1]))
@@ -10769,7 +11283,8 @@ def _restore_mlx_rng_key(words):
 
 
 def _compile_state_snapshot(tree):
-    """A trace that raises leaves placeholder arrays and added keys in the captured state, which eager eval rejects."""
+    """Shallow copies of every dict / list in a compiled step's captured state: a trace that
+    raises leaves its placeholder arrays (and keys it added) there, which eager eval rejects."""
     snapshot = []
     pending = [tree]
     while pending:
@@ -10794,7 +11309,8 @@ def _restore_compile_state(snapshot):
 
 
 def recompute_in_backward(fn, captured):
-    """Run a compiled step with mlx 0.33's MLX_COMPILE_RECOMPUTE pass, dropping the pass if it raises."""
+    """Run a compiled step whose captured state is `captured` with mlx 0.33's MLX_COMPILE_RECOMPUTE pass, dropping the
+    pass if it raises."""
     enabled = True
 
     def call(*args, **kwargs):
@@ -10817,7 +11333,8 @@ def recompute_in_backward(fn, captured):
 
 @contextlib.contextmanager
 def _preserved_preprocessing_rng():
-    """Keeps the survey's augmenting processor from shifting global RNG; private RNGs stay the caller's job."""
+    """Restore process-global RNG state after the block, so the descriptor survey's augmenting processor does not shift
+    compile runs off the eager seed stream; private RNGs stay the caller's job."""
     states = []
     try:
         states.append((random.setstate, random.getstate()))
@@ -10849,7 +11366,8 @@ def _preserved_preprocessing_rng():
 
 
 def _vlm_file_identity(path):
-    """File identity; a change exposes a rewritten shared path that would give every row the last sample's pixels."""
+    """Identity (device, inode, mtime_ns, size) of a file via O(1) stat, or None if unreadable; identity exposes a
+    shared path that would hand every row the last sample's pixels on reopen."""
     try:
         status = os.stat(path)
     except OSError:
@@ -10858,6 +11376,7 @@ def _vlm_file_identity(path):
 
 
 def _raise_vlm_lazy_file_changed(path):
+    """Report a released image whose file no longer holds that row's sample."""
     raise ValueError(
         "Unsloth MLX VLM: the file backing a dataset image changed after the "
         f"row holding it was read ({path}), so stored rows no longer match "
@@ -10869,7 +11388,8 @@ def _raise_vlm_lazy_file_changed(path):
 
 
 class _LazyVLMImage:
-    """Stand-in for a file-backed PIL image, since PIL.Image.open pins one descriptor per row until decoded."""
+    """A stand-in for a file-backed PIL image: PIL.Image.open pins one descriptor per row until decoded, so the path is
+    reopened at materialization; identity separates per-row from shared scratch files."""
 
     __slots__ = ("path", "identity")
 
@@ -10878,7 +11398,7 @@ class _LazyVLMImage:
         self.identity = _vlm_file_identity(path)
 
     def open(self):
-        # The file can be rewritten between planning and materializing this row.
+        # Re-check file identity here as well as at plan build, since the file can be rewritten between planning and materializing this row.
         if _vlm_file_identity(self.path) != self.identity:
             _raise_vlm_lazy_file_changed(self.path)
         from PIL import Image as _PIL_Image
@@ -10887,7 +11407,8 @@ class _LazyVLMImage:
 
 
 def _vlm_releasable_image_path(value):
-    """Caller-owned streams cannot be reopened, and seeked images would reopen at frame zero, so both give None."""
+    """Return the absolute path of an undecoded, PIL-owned, file-backed image, else None: caller-owned streams cannot be
+    reopened, decoded rasters hold no descriptor, and seeked frames would reopen at frame zero."""
     if not getattr(value, "_exclusive_fp", False):
         return None
     if getattr(value, "fp", None) is None:
@@ -10905,7 +11426,7 @@ def _vlm_releasable_image_path(value):
         except Exception:
             return None
     try:
-        # An absolute path survives a later chdir; checking it here fails at build time, not mid-epoch.
+        # Store an absolute path so a later chdir cannot break the re-open, and check it now so an unreadable source fails at build time, not mid-epoch.
         path = os.path.abspath(filename)
         if not os.path.isfile(path):
             return None
@@ -10915,7 +11436,8 @@ def _vlm_releasable_image_path(value):
 
 
 def _release_vlm_row_image_handles(item, _depth=0):
-    """Swap lazy PIL handles for path references; never closes the payload, which the dataset may still own."""
+    """Swap releasable lazy PIL handles in a row for path references; returns the same item when none qualify and never
+    closes the payload, which the dataset may still own."""
     if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
         return item
     path = _vlm_releasable_image_path(item)
@@ -10931,7 +11453,8 @@ def _release_vlm_row_image_handles(item, _depth=0):
                 released[key] = new_value
         return item if released is None else released
     if isinstance(item, tuple):
-        # Rebuild with the concrete type so namedtuples are not flattened.
+        # Rebuild tuples with their concrete type so namedtuples are not flattened; fall back to positional construction
+        # when the type does not take an iterable.
         walked = [_release_vlm_row_image_handles(value, _depth + 1) for value in item]
         if all(new is old for new, old in zip(walked, item)):
             return item
@@ -10954,6 +11477,7 @@ def _release_vlm_row_image_handles(item, _depth=0):
 
 
 def _restore_vlm_row_image_handles(item, _depth=0):
+    """Re-open the handles ``_release_vlm_row_image_handles`` put aside."""
     if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
         return item
     if isinstance(item, _LazyVLMImage):
@@ -10968,7 +11492,8 @@ def _restore_vlm_row_image_handles(item, _depth=0):
                 restored[key] = new_value
         return item if restored is None else restored
     if isinstance(item, tuple):
-        # Rebuild with the concrete type so namedtuples are not flattened.
+        # Rebuild tuples with their concrete type so namedtuples are not flattened; fall back to positional construction
+        # when the type does not take an iterable.
         walked = [_restore_vlm_row_image_handles(value, _depth + 1) for value in item]
         if all(new is old for new, old in zip(walked, item)):
             return item
@@ -10991,7 +11516,8 @@ def _restore_vlm_row_image_handles(item, _depth=0):
 
 
 def _vlm_cce_indices(selected, tokens, small_capacity_limit):
-    """Fixed-capacity (row, column) indices padded with -1, or None when the selection exceeds capacity."""
+    """Fixed-capacity (row, column) CCE indices over tokens target positions, or None when the selection fills more
+    than half of them."""
     capacity = tokens // 512 * 256
     if capacity <= 0 or len(selected) > capacity:
         return None
@@ -11003,7 +11529,8 @@ def _vlm_cce_indices(selected, tokens, small_capacity_limit):
 
 
 def _compact_vlm_cce_batch(batch, small_capacity_limit=0):
-    """Returns None when labels are not 2-D or supervised targets exceed the fixed CCE capacity."""
+    """Attach fixed-capacity CCE indices for a VLM batch's supervised targets; returns None when labels are not 2-D or
+    supervised targets fill more than half the target positions."""
     labels = batch.get("labels")
     if labels is None or labels.ndim != 2:
         return None
@@ -11019,7 +11546,8 @@ def _real_token_count(batch):
 
 
 def _padding_free_vlm_batch(batch, capacity, compact, small_capacity_limit=0):
-    """Slots hold real tokens in row order, then a dummy tail of pad slots; None if left-padded or over capacity."""
+    """Add the flat-stream slots to a right-padded VLM batch: real tokens in row order, then a dummy tail on spare pad
+    slots; None when a row is left-padded or the batch outgrows capacity."""
     ids, mask = batch.get("input_ids"), batch.get("attention_mask")
     if ids is None or mask is None or ids.ndim != 2:
         return None
@@ -11044,7 +11572,9 @@ def _padding_free_vlm_batch(batch, capacity, compact, small_capacity_limit=0):
 
 
 class FiniteVLMBatchPlan(_FiniteVisitMixin):
-    """Visits are identity-only: VLM epochs replay the stored schedule. The cache keeps only the latest batch."""
+    """Rows hold formatted items (formatting_func runs once per scheduled slot); the schedule holds row positions and a
+    pad mask; the cache keeps only the latest batch; visits are identity-only, and VLM epochs replay the stored
+    schedule, so only text plans permute."""
 
     __slots__ = (
         "_rows",
@@ -11102,7 +11632,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         )
         self._processor = processor
         self._config = config
-        # None means no cap to the VLM builder.
+        # None stays None: the VLM builder reads it as no cap (no max_length, truncation a no-op), and the plan only forwards it.
         self.max_seq_length = (
             None if max_seq_length is None else int(max_seq_length)
         )
@@ -11156,11 +11686,13 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
 
     @property
     def cycle_length(self):
-        """Micro-batches in one dataset pass."""
+        """Micro-batches in one dataset pass (<= len(self))."""
         return self._cycle_length
 
     def _build_batch(self, index, target_width=None):
-        # Rows are still the caller's objects, so verify media again before payloads reach the processor.
+        """Builds through the complete existing VLM builder, right-padded to target_width when an endpoint is given."""
+        # Re-read the media probes before payloads reach the processor, since the construction check only covers the
+        # read window and rows are still the caller's objects.
         for i in self._schedule[index]:
             _verify_vlm_media_pins(self._rows[i].pins, since_construction=True)
         batch_items = [
@@ -11189,7 +11721,8 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return batch_dict
 
     def set_shape_plan(self, shape_plan, planned_widths):
-        """planned_widths has one event width per scheduled batch, raw for declined batches."""
+        """Installs an admission plan and each batch's planned event width (raw for declined batches); invalidates the
+        cache so no pre-install batch serves a planned fetch."""
         if getattr(shape_plan.report, "action", None) not in ("exact", "bucket"):
             raise ValueError("only exact or bucket shape plans can be installed")
         planned_widths = tuple(
@@ -11234,7 +11767,8 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return report
 
     def configure_padding_free(self, enabled=True, indices=None):
-        """Fix one flat-token capacity per (family, width); returns (padding-free shapes, all shapes)."""
+        """Fix one flat-token capacity per (family, width) from the surveyed real-token counts, as FiniteTextBatchPlan
+        does; returns (padding-free shapes, all shapes). `indices` limits it to those batches."""
         self._padding_free_capacities = {}
         self._padding_free_dense.clear()
         if not enabled:
@@ -11276,7 +11810,9 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return compacted
 
     def materialize(self, index, target_width=None, *, phase=None):
-        """With a shape plan, phase selects the planned endpoint width and structural drift raises."""
+        """Builds through the full VLM builder; the MRU cache serves a repeat at the same width; target_width right-pads
+        to an endpoint; with a shape plan, phase resolves the planned endpoint and hard-fails on structural drift
+        before a compiled call; None/None keeps per-batch-maximum padding."""
         index = operator.index(index)
         check_drift = False
         if (
@@ -11296,12 +11832,14 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         cached = self._mru
         if cached is not None and cached[0] == (index, target_width):
             _key, cached_batch, drift_checked = cached
-            # A batch cached by an explicit-width fetch has not passed the drift check.
+            # Cache identity covers shape, not provenance: a batch cached by an explicit-width fetch has not passed the
+            # structural proof, so a planned fetch must verify it first.
             if check_drift and not drift_checked:
                 self.check_family_drift(index, cached_batch)
                 self._mru = (_key, cached_batch, True)
             return cached_batch
-        # Drop the cached batch before building the next, or two image/text batches stay resident.
+        # Drop the cached batch before building its replacement, since it is the last reference to the previous batch
+        # and holding it keeps two image/text batches resident; same-batch retries return earlier.
         self._mru = None
         cached = None
         batch_dict = self._build_batch(index, target_width=target_width)
@@ -11314,6 +11852,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return self.materialize(index)
 
     def materialize_all(self):
+        """Eager-list compatibility: build and evaluate every batch."""
         batches = [self.materialize(index) for index in range(len(self))]
         all_tensors = []
         for batch_dict in batches:
@@ -11325,7 +11864,8 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return batches
 
     def supervision_counts(self, max_check=100):
-        """Uses construction metadata only, so no rank-local processor work precedes a distributed reduction."""
+        """Returns (all_masked_rows, trainable_rows) over the first max_check rows from construction metadata only; no
+        processor work, so no rank-local work precedes a distributed reduction."""
         seen_bad = 0
         seen_good = 0
         checked = 0
@@ -11346,7 +11886,9 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return seen_bad, seen_good
 
     def advance_preprocessing(self, visits):
-        """Replays the processor over the first visits so a resumed run's RNG draws match the killed run."""
+        """Replays the processor over the first visits, discarding batches, so a resumed run's RNG draws match the
+        killed run; skipping would hand the first resumed batch the opening draw. Clamped to the schedule (eager
+        replay ran each batch once); RNG state is not preserved."""
         visits = min(operator.index(visits), len(self._schedule))
         if visits <= 0:
             return
@@ -11357,7 +11899,9 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         self._mru = None
 
     def ensure_descriptors(self):
-        """Global preprocessing RNG is preserved, but processor-owned draw state advances by one survey."""
+        """Surveys each batch's compile-key family once, dropping the MRU cache and holding one batch at a time; global
+        preprocessing RNG is preserved so augmentation draws are not consumed, but privately held processor draw
+        state advances by one survey (see check_family_drift)."""
         if self._descriptors is not None:
             return self._descriptors
         self._mru = None
@@ -11375,7 +11919,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                     batch,
                     disposable_keys=_vlm_pipeline_disposable_keys(self._config),
                 )
-                # Symbolic families let padable batches that differ only in text width coincide.
+                # Padable batches get symbolic families so batches differing only in text width coincide; declined batches keep every extent concrete.
                 family = _vlm_batch_family(
                     batch, symbolic_axes=axes if padable else None,
                 )
@@ -11396,12 +11940,14 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
 
     @property
     def pad_token_id(self):
-        """Without a pad id no batch can be widened."""
+        """Tokenizer pad id that planned padding would use, or None; without one no batch can be widened, so width
+        planning degrades the run to eager before surveying."""
         tokenizer = getattr(self._processor, "tokenizer", self._processor)
         return getattr(tokenizer, "pad_token_id", None)
 
     def carries_audio_hint(self):
-        """Builds one batch when no survey has run; callers that must materialize nothing should survey first."""
+        """Audio presence without forcing a full survey: uses the survey if one has run, else builds a single batch;
+        callers that must materialize nothing should survey and ask carries_audio."""
         if self._audio_flags is not None:
             return any(self._audio_flags)
         if not len(self._schedule):
@@ -11414,7 +11960,8 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
             del batch
 
     def carries_audio_in(self, indices):
-        """Limited to the named batches: a whole-plan answer would count dropped tail batches."""
+        """Whether any named surveyed batch carries audio; a whole-plan answer would count dropped tail batches and
+        route runs eagerly or abort strict mode, as family admission already avoids by limiting to the executed set."""
         flags = self._audio_flags
         if flags is None:
             raise RuntimeError(
@@ -11424,6 +11971,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return any(flags[index] for index in indices if 0 <= index < len(flags))
 
     def carries_audio(self):
+        """Whether any surveyed batch carries audio feature tensors."""
         if self._audio_flags is None:
             raise RuntimeError(
                 "Unsloth MLX: VLM batch families have not been surveyed; "
@@ -11432,6 +11980,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return any(self._audio_flags)
 
     def batch_family(self, index):
+        """Surveyed compile-key family for one scheduled batch."""
         if self._descriptors is None:
             raise RuntimeError(
                 "Unsloth MLX: VLM batch families have not been surveyed; "
@@ -11440,7 +11989,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return self._descriptors[operator.index(index)]
 
     def batch_width(self, index):
-        """None when the batch exposes no 2-D input_ids."""
+        """Surveyed post-prepare text width for one scheduled batch; None when the batch exposes no 2-D input_ids."""
         if self._descriptors is None:
             raise RuntimeError(
                 "Unsloth MLX: VLM batch widths have not been surveyed; "
@@ -11449,7 +11998,9 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return self._widths[operator.index(index)]
 
     def planned_event_widths(self):
-        """Padable widths skip untouched-array extents, even past the surveyed max width; declined batches stay raw."""
+        """Padable batches take the rounded width capped at the surveyed max final width (not max_seq_length), bumped
+        off untouched-array extents even past the cap; declined batches keep raw widths. Stepping up costs few pad
+        columns; declining would split one shared endpoint per raw width."""
         if self._descriptors is None:
             raise RuntimeError(
                 "Unsloth MLX: VLM batch widths have not been surveyed; "
@@ -11480,7 +12031,9 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return tuple(widths)
 
     def check_family_drift(self, index, batch):
-        """Value nondeterminism in equal-shaped arrays goes undetected by design."""
+        """Hard-fails when a batch's structure leaves its surveyed family: container structure, dict keys and order,
+        constants and extents off the text axis must hold; planned padding on that axis is not drift; value
+        nondeterminism in equal-shaped arrays goes undetected by design."""
         index = operator.index(index)
         _width, axes, padable, _forbidden = _vlm_width_survey(
             batch,
@@ -11511,7 +12064,8 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
                        num_epochs=None, completion_only_loss=None,
                        image_size=None, comm_group=None,
                        distributed_pad_mode="cycle"):
-    """Returns None for an empty dataset."""
+    """Build the CPU-backed VLM plan without materializing batches, mirroring the eager builder but storing row indices
+    and pad masks; None for an empty dataset (the wrapper keeps [])."""
     import numpy as np
 
     if not _vlm_has_sized_index_space(dataset):
@@ -11562,6 +12116,7 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
         return None
 
     def _epoch_indices(epoch_idx):
+        """Return CUDA-style sampler order over the filtered VLM dataset."""
         if dataset_order == "torch_randperm":
             order = _torch_randperm_order(len(base_indices), base_seed + epoch_idx)
             return [base_indices[i] for i in order]
@@ -11616,10 +12171,13 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
         )
 
     if formatted_items is None:
-        # Rows are read per scheduled slot so stochastic datasets refresh.
+        # Rows are read per scheduled slot so stochastic datasets refresh, each snapshotted; media stays referenced and
+        # media_pins probes it for shared decode buffers; a shared process-global RNG is drawn in a different order than
+        # eager building.
         media_pins = []
         rows = tuple(
-            # Release before pinning: a pin holds its payload and would keep each file open.
+            # Release before pinning, since a pin holds its payload and would keep each file open; the stand-in is
+            # pinned by identity (one stat), catching datasets rewriting one shared path.
             _pinned_finite_vlm_row(
                 _release_vlm_row_image_handles(
                     _format_vlm_row_gating_audio(
@@ -11639,6 +12197,7 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
             offset += len(batch)
         schedule = remapped
     else:
+        # Compact remap over already-formatted rows; the eager builder reused those same per-index objects on every visit.
         used = []
         seen_used = set()
         for batch in schedule:
@@ -11647,7 +12206,7 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
                     seen_used.add(idx)
                     used.append(idx)
         position = {idx: pos for pos, idx in enumerate(used)}
-        # The filter already formatted these, so rows are referenced, not snapshotted.
+        # The filter already formatted these, so rows are referenced rather than snapshotted, but they reach the processor just as late.
         rows = tuple(
             _pinned_finite_vlm_row(
                 _release_vlm_row_image_handles(formatted_items[idx]),
@@ -11657,7 +12216,11 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
             for idx in used
         )
         schedule = [tuple(position[idx] for idx in batch) for batch in schedule]
-    # The trainer needs the exact per-pass count to force the epoch-final optimizer step.
+    # Micro-batches in ONE dataset pass, counted through the same rank slicing the
+    # schedule uses. The trainer needs the exact figure to force the epoch-final
+    # optimizer step; without it the dataset-size approximation still fired the
+    # epoch callbacks while no update was forced there, so on_epoch_end saw
+    # weights missing the epoch's last batch and its gradient crossed the boundary.
     cycle_length = sum(
         1 for start in range(0, len(base_indices), global_batch_size)
         if _rank_slice_distributed_batch(
@@ -11689,6 +12252,7 @@ def create_vlm_batches(dataset, processor, config, batch_size, max_seq_length,
                        num_epochs=None, completion_only_loss=None,
                        image_size=None, comm_group=None,
                        distributed_pad_mode="cycle"):
+    """Eager-list compatibility wrapper over the finite VLM batch plan."""
     plan = _create_vlm_batch_plan(
         dataset, processor, config, batch_size, max_seq_length,
         num_batches=num_batches, seed=seed,
@@ -11702,7 +12266,9 @@ def create_vlm_batches(dataset, processor, config, batch_size, max_seq_length,
 
 
 def _vlm_has_sized_index_space(dataset):
-    """Checks the type, so instance __getattr__ proxies do not count as sized."""
+    """True when the type declares __len__ and __getitem__ (instance __getattr__ proxies do not count) and does not
+    inherit a known iterable-only base; other sources stream lazily, since permutations and response-mask pre-scans
+    need real indexing."""
     cls = type(dataset)
     if not callable(getattr(cls, "__len__", None)):
         return False
@@ -11718,7 +12284,7 @@ def _vlm_has_sized_index_space(dataset):
 
 
 def _resolve_stream_vlm_target(batch_dict, config, processor, width_policy):
-    """Returns None when the batch cannot or need not be widened."""
+    """Endpoint for a streamed VLM batch, or None when widening cannot materialize."""
     ids = batch_dict.get("input_ids")
     shape = getattr(ids, "shape", None)
     if shape is None or len(shape) < 2:
@@ -11745,6 +12311,7 @@ def _resolve_stream_vlm_target(batch_dict, config, processor, width_policy):
 
 
 def _widen_finalized_vlm_batch(batch_dict, config, processor, width_policy):
+    """Prefetch-path widening of a finalized VLM batch, then positions."""
     target = _resolve_stream_vlm_target(
         batch_dict, config, processor, width_policy,
     )
@@ -11771,6 +12338,9 @@ def _iterate_lazy_vlm_training_batches(
     ignore_token_ids=None, yield_host_staged=False, reject_mlx_valued=False,
     should_stop=None, width_policy=None,
 ):
+    """Yield unsized VLM batches under the lazy text-stream lifecycle; single-process only, as every-rank consumption is
+    removed and rank-owned ragged VLM dispatch is a follow-up; filtering, masking and collation reuse the sized-path
+    helpers."""
     if (yield_host_staged or reject_mlx_valued) and response_mask_fn is not None:
         # Zero-touch rejection: no set_epoch, no iterator, no source pull.
         raise ValueError(
@@ -11807,9 +12377,12 @@ def _iterate_lazy_vlm_training_batches(
         )
 
     def _filter_stream_item(item):
+        """Returns a formatted trainable streaming row, or None to skip it; synchronous response-masked filtering runs
+        the legacy closure, while producer modes reject before reaching here."""
         if response_mask_fn is None:
             return item
         if yield_host_staged or reject_mlx_valued:
+            # Producer-destined streams cannot run the consumer-side closure.
             raise ValueError(
                 "Unsloth MLX VLM: train_on_responses_only streams are not "
                 "covered by the prefetch producer yet; use "
@@ -11994,6 +12567,7 @@ def iterate_vlm_training_batches(dataset, processor, config, batch_size,
                                   prefetch_skip_batches=0,
                                   prefetch_control=None,
                                   width_policy=None):
+    """Streaming VLM batch generator that calls the processor directly; it yields dicts with input_ids, pixel_values, attention_mask, and optionally labels."""
     import numpy as np
 
     image_size = _resolve_vlm_image_size(image_size, config, processor)
@@ -12002,6 +12576,7 @@ def iterate_vlm_training_batches(dataset, processor, config, batch_size,
     global_batch_size = _distributed_global_batch_size(batch_size, comm_group)
 
     def _build_batch(items, batch_formatting_func):
+        """Build one VLM batch with the selected formatting function."""
         return _build_response_masked_vlm_batch(
             items,
             processor,
@@ -12064,6 +12639,7 @@ def iterate_vlm_training_batches(dataset, processor, config, batch_size,
                     indices[i : i + global_batch_size]
                     for i in range(0, len(indices), global_batch_size)
                 ]
+                # Local RNG keeps order reproducible under `seed`; reseed per epoch.
                 rng = np.random.default_rng(base_seed + epoch)
                 order = rng.permutation(len(batch_indices))
                 for b in order:
@@ -12098,7 +12674,7 @@ def iterate_vlm_training_batches(dataset, processor, config, batch_size,
     else:
         prefetch_depth = _validate_streaming_prefetch(prefetch_batches)
         if prefetch_depth and _distributed_rank_size(comm_group)[1] == 1:
-            # The shared producer thread only stages batches; the VLM finalizer converts them on the consumer thread.
+            # The shared producer stages; the VLM finalizer converts on the consumer thread; response-masked streams reject at iterator entry.
             prefetcher = _LazyTextPrefetcher(
                 None,
                 prefetch_depth,
@@ -12158,7 +12734,9 @@ def _prepare_dataset(dataset, tokenizer, dataset_text_field="text",
                      formatting_func=None, chat_template=None,
                      model_name=None, model_type=None,
                      append_eos=True):
-    """Pass append_eos=False when the chat template already adds EOS."""
+    """Wrap an HF dataset in mlx-lm CacheDataset, pre-formatting rows with formatting_func and keeping rendered text
+    token-exact; append_eos defaults to True for raw text, and Unsloth passes False since its chat template already
+    adds EOS."""
     from mlx_lm.tuner.datasets import CacheDataset
 
     normalize_mlx_chat_template(
@@ -12170,6 +12748,7 @@ def _prepare_dataset(dataset, tokenizer, dataset_text_field="text",
         strict=False,
     )
 
+    # Pre-format items into [{"text": str}, ...] so TextDataset can consume them.
     formatted = []
     for item in dataset:
         if formatting_func is not None:
@@ -12199,6 +12778,7 @@ def _prepare_dataset(dataset, tokenizer, dataset_text_field="text",
     _eos_id = getattr(tokenizer, "eos_token_id", None) if append_eos else None
 
     class _StudioTextDataset:
+        """TextDataset variant; optionally appends EOS for mlx-lm parity, but Unsloth passes append_eos=False since chat templates already render EOS."""
 
         def __init__(self, data, tokenizer, text_key="text", eos_id=None):
             self._data = data
@@ -12235,6 +12815,7 @@ def _create_default_text_plan(
     seed=42,
     keep_remainder=False,
 ):
+    """Build the CPU equivalent of mlx-lm's finite text batch schedule."""
     schedule, cycle_length = _shuffled_full_batch_schedule(
         len(dataset),
         batch_size,
@@ -12253,7 +12834,7 @@ def _create_default_text_plan(
         cycle_length=cycle_length,
         max_seq_length=max_seq_length,
         pad_id=0,
-        # Matches mlx-lm iterate_batches padding to keep its causal-shift contract and bounded signatures.
+        # Match mlx-lm iterate_batches padding (1 + 32*ceil(len/32)) to keep its causal-shift contract and bounded signatures.
         minimum_width=2,
         pad_to_multiple=32,
         visit_policy="epoch_permute" if num_batches is None else "identity",
@@ -12269,7 +12850,9 @@ def _create_text_batch_plan(dataset, tokenizer, batch_size, max_seq_length,
                             completion_only_loss=None,
                             assistant_only_loss=False, comm_group=None,
                             distributed_pad_mode="cycle"):
-    """batch_size is per rank; comm_group pads tail batches so ranks get equal counts."""
+    """Build a finite CPU text plan via mlx_lm iterate_batches: length-sorted, padded to the batch max rounded to a
+    multiple of 32, capped at max_seq_length; tokenized by TextDataset to match mlx_lm.lora; DDP batch_size is
+    per-rank, comm_group pads tail batches so ranks get equal counts."""
     # "empty" padding means eval, which scores every row; training keeps mlx-lm's full batches.
     keep_remainder = distributed_pad_mode == "empty"
     dataset = _ensure_reiterable_text_dataset(dataset)
@@ -12373,6 +12956,7 @@ def create_batches(dataset, tokenizer, batch_size, max_seq_length,
                    model_name=None, model_type=None, append_eos=True,
                    completion_only_loss=None, assistant_only_loss=False,
                    comm_group=None, distributed_pad_mode="cycle"):
+    """Pre-tokenize and eagerly batch a HuggingFace dataset for MLX."""
     return _create_text_batch_plan(
         dataset=dataset,
         tokenizer=tokenizer,
@@ -12394,6 +12978,7 @@ def create_batches(dataset, tokenizer, batch_size, max_seq_length,
 
 
 def _distributed_rank_size(comm_group=None):
+    """Return ``(rank, world_size)`` for an optional MLX distributed group."""
     if comm_group is None:
         return 0, 1
     rank = int(comm_group.rank())
@@ -12408,6 +12993,7 @@ def _distributed_rank_size(comm_group=None):
 
 
 def _distributed_global_batch_size(local_batch_size, comm_group=None):
+    """Return the global micro-batch size implied by local batch and world."""
     _, world_size = _distributed_rank_size(comm_group)
     return int(local_batch_size) * world_size
 
@@ -12419,7 +13005,8 @@ def _rank_slice_distributed_batch(
     pad_source=None,
     pad_mode="cycle",
 ):
-    """Tail batches are padded so collectives stay aligned; "empty" (eval) pad rows add no tokens."""
+    """Return this rank's slice of one global DDP micro-batch; tail batches are padded so collectives stay aligned,
+    using cycle for training and empty for eval so pad rows add no tokens."""
     rank, world_size = _distributed_rank_size(comm_group)
     items = list(items)
     if world_size <= 1:
@@ -12449,6 +13036,7 @@ def _rank_slice_distributed_batch(
 
 
 def _make_text_batch_from_items(batch_items, tokenizer, max_seq_length):
+    """Tokenize raw rows and pad to the mlx-lm rule (finalized MLX batch)."""
     return _finalize_text_batch(
         _stage_text_batch_from_items(batch_items, tokenizer, max_seq_length)
     )
@@ -12456,6 +13044,7 @@ def _make_text_batch_from_items(batch_items, tokenizer, max_seq_length):
 
 def _stage_text_batch_from_items(batch_items, tokenizer, max_seq_length,
                                  host_valued=True, width_policy=None):
+    """Build a text training batch from tokenized items."""
     valid_items = [item for item in batch_items if item is not None]
     with_offsets = bool(
         valid_items
@@ -12514,7 +13103,8 @@ def _stage_text_batch_from_items(batch_items, tokenizer, max_seq_length,
 
 
 def _mask_empty_vlm_padding_rows(batch_dict, empty_rows, processor=None):
-    """Masks labels only: processors attach row-aligned image features and the forward needs a valid row."""
+    """Mask synthetic eval padding rows via labels only; input_ids and attention_mask stay intact, since processors
+    attach row-aligned image features and the forward needs a valid row."""
     if not any(empty_rows):
         return batch_dict
     row_mask = np.asarray(empty_rows, dtype=bool)
@@ -12543,9 +13133,13 @@ def _create_distributed_text_plan(
     distributed_pad_mode="cycle",
     tokenizer=None,
 ):
-    # CacheDataset.itemlen returns the dict key count (1) for {text} rows, so measure the tokenized row.
+    """Distributed variant of mlx-lm's length-sorted text batch iterator."""
+    # Length is measured on the tokenized row: CacheDataset.itemlen returns the dict key count (1) for {text} rows, so
+    # it cannot gate the two-token minimum; dataset[idx][0] yields the processed token ids and caches the row for reuse
+    # by the batch build.
     len_fn = lambda idx: len(dataset[idx][0])
-    # Length sorting puts rows without a causal target first, which could trip the zero-supervised-token abort.
+    # Drop rows under two tokens (no causal target): length sorting puts them first, and an all-short first microbatch
+    # would trip the zero-supervised-token abort in trainer.py.
     idx = sorted((i for i in range(len(dataset)) if len_fn(i) >= 2), key=len_fn)
     if not idx:
         raise ValueError(
@@ -12561,7 +13155,7 @@ def _create_distributed_text_plan(
     rng = np.random.RandomState(_normalize_seed(seed))
 
     schedule = []
-    # Micro-batch count per full pass, even when num_batches truncates the first pass.
+    # Micro-batch count per pass: every permutation visits all global batches and local slices stay non-empty, even when num_batches truncates the first pass.
     cycle_length = sum(
         1 for group in batch_idx
         if _rank_slice_distributed_batch(
@@ -12622,6 +13216,7 @@ def _create_distributed_text_batches(
     distributed_pad_mode="cycle",
     tokenizer=None,
 ):
+    """Eager compatibility wrapper for distributed text batching."""
     return _create_distributed_text_plan(
         dataset,
         batch_size,
@@ -12677,6 +13272,7 @@ def _finite_row_schedule(
     grad_accum=None,
     comm_group=None,
 ):
+    """Build a finite, epoch-bounded microbatch schedule from row indices."""
     global_batch_size = _distributed_global_batch_size(batch_size, comm_group)
 
     def batches_for_epoch(epoch):
@@ -12708,6 +13304,7 @@ def _finite_batch_schedule(
     num_epochs=None,
     grad_accum=None,
 ):
+    """Build a finite horizon from already-bounded epoch microbatches."""
     first_batches = tuple(tuple(batch) for batch in batches_for_epoch(0))
     cycle_length = len(first_batches)
     if cycle_length == 0:
@@ -12738,7 +13335,8 @@ def _finite_batch_schedule(
 
 
 def _length_sorted_windows(schedule, row_length, grad_accum, cycle_length=None):
-    """Windows restart at every cycle_length boundary, so each optimizer step keeps its own rows."""
+    """Re-cut each accumulation window's rows longest first into micro-batches of the original sizes; windows restart
+    at every cycle_length boundary, as the trainer's epoch-final update does, so each optimizer step keeps its rows."""
     schedule = tuple(tuple(batch) for batch in schedule)
     accum = max(1, int(grad_accum or 1))
     if accum == 1:
@@ -12796,7 +13394,7 @@ def _length_grouped_order(lengths, batch_size, seed, mega_batch_mult=None):
 
 
 def _length_grouped_window(local_batch_size, comm_group=None, grad_accum=None):
-    # Mirrors HF Trainer._get_train_sampler: train_batch_size * gradient_accumulation_steps.
+    # HF Trainer._get_train_sampler: train_batch_size * gradient_accumulation_steps, over the global batch.
     global_batch_size = _distributed_global_batch_size(local_batch_size, comm_group)
     return global_batch_size * max(1, int(grad_accum or 1))
 
@@ -12822,7 +13420,8 @@ def _create_ordered_text_plan(
     comm_group=None,
     length_sorted_windows=False,
 ):
-    """Text batch plan over an explicit dataset order; under DDP, returns this rank's slice of global batches."""
+    """Build a text batch plan over an explicit dataset order, mirroring CUDA's sampler stream without changing mlx-lm
+    batching; under DDP, comm_group expands to global micro-batches and returns this rank's slice."""
 
     labeled = False
     tokenized = []
@@ -12966,6 +13565,7 @@ def create_ordered_batches(dataset, tokenizer, batch_size, max_seq_length,
                            num_epochs=None, grad_accum=None, append_eos=True,
                            completion_only_loss=None, assistant_only_loss=False,
                            comm_group=None):
+    """Eagerly create text batches with an explicit dataset order."""
     return _create_ordered_text_plan(
         dataset=dataset,
         tokenizer=tokenizer,
@@ -13013,9 +13613,10 @@ def _iter_tokenized_text_rows(dataset, tokenizer, dataset_text_field="text",
 
 
 def _apply_mlx_response_mask_to_text_row(input_ids, labels, mask_fn, state=None):
+    """Apply the CUDA response-marker closure to one tokenized text row."""
     mask_batch = {"input_ids": [list(input_ids)]}
     if labels is not None:
-        # The shared CUDA closure needs tensor-like labels with tolist.
+        # The shared CUDA closure accepts tensor-like labels with ``tolist``.
         mask_batch["labels"] = np.asarray([labels], dtype=np.int64)
     result = mask_fn(mask_batch)
     masked = result.get("labels") if isinstance(result, Mapping) else None
@@ -13127,7 +13728,7 @@ def _iter_lazy_tokenized_text_rows(
         if completion_only_loss is not None:
             return completion_only_loss
         if item_has_boundary or row_has_boundary:
-            # Inheriting False from an earlier plain-text row would silently train on prompt tokens.
+            # Resolve from the row's own shape; inheriting a plain-text row's False would silently train prompt tokens, depending on row order.
             state["pretokenized_completion_only_loss"] = True
             return True
         if "pretokenized_completion_only_loss" in state:
@@ -13138,7 +13739,7 @@ def _iter_lazy_tokenized_text_rows(
         completion_mode,
         has_completion_boundary=False,
     ):
-        # The () sentinel marks rows whose labels are empty, which is not a switch to an unlabeled schema.
+        # Empty label-owned rows have no labels yet are not an unlabeled schema transition; the non-None () sentinel preserves that.
         label_owned = response_mask_fn is not None or assistant_only_loss or (
             completion_mode is True and has_completion_boundary
         )
@@ -13160,6 +13761,7 @@ def _iter_lazy_tokenized_text_rows(
             isinstance(item, list) and not _looks_like_mlx_chat_messages(item)
         ) else [item]
         if not source_rows:
+            # Validate the original logical row, before any formatter runs.
             source_rows = [None]
         source_has_input_ids = any(
             isinstance(row, Mapping) and "input_ids" in row
@@ -13170,7 +13772,7 @@ def _iter_lazy_tokenized_text_rows(
             and formatting_func is not None
             and "assistant_source_checked" not in state
         ):
-            # Validate only the first original sample, as the eager path does; pretokenized rows bypass this.
+            # Eager/SFT contract: validate the first original sample once, then every formatter result; pretokenized rows bypass both.
             if not source_has_input_ids:
                 _require_assistant_conversation(item)
             state["assistant_source_checked"] = True
@@ -13398,6 +14000,7 @@ def _iter_lazy_tokenized_text_rows(
 
 
 def _close_mlx_owned_iterator(iterator):
+    """Close an iterator owned by the lazy text pipeline when supported."""
     if iterator is None:
         return
     close = getattr(iterator, "close", None)
@@ -13408,7 +14011,9 @@ def _close_mlx_owned_iterator(iterator):
 
 def _probe_lazy_replayability(source_dataset, current_iterator, set_epoch,
                               require_replayable, resume_error):
-    """Returns (replayable, cached_next_iterator); replayable None means unknown until the first restart."""
+    """Return (replayable, cached_next_iterator); replayable is True, False or None (unknown until first restart), and
+    the iterator is kept only for sources without set_epoch, since epoch-aware sources recreate after set_epoch
+    advances."""
     if isinstance(source_dataset, Iterator):
         replayable = False
     elif _is_mlx_hf_iterable_text_source(source_dataset):
@@ -13436,6 +14041,7 @@ def _probe_lazy_replayability(source_dataset, current_iterator, set_epoch,
 
 
 def _validate_streaming_prefetch(value):
+    """Validate streaming_prefetch_batches before source consumption."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             "Unsloth MLX: streaming_prefetch_batches must be an integer >= 0 "
@@ -13455,7 +14061,9 @@ _PREFETCH_ERROR = "error"
 
 
 class _LazyTextPrefetcher:
-    """Single-producer prefetch; read-ahead never exceeds depth, and MLX finalization stays on the consumer."""
+    """A bounded single-producer prefetch: a queue slot is reserved before staging, so read-ahead equals the configured
+    depth; MLX finalization stays on the consumer; a timed-out join marks it ORPHANED, blocking reuse of shared
+    preprocessing."""
 
     _JOIN_TIMEOUT = 5.0
     _QUIESCE_TIMEOUT = 30.0
@@ -13488,7 +14096,7 @@ class _LazyTextPrefetcher:
                 if self._stop.is_set():
                     return
                 try:
-                    next(iterator)
+                    next(iterator)  # resume fast-forward on the producer thread
                 except StopIteration:
                     if self._stop.is_set():
                         return  # cooperative stop during skip, not exhaustion
@@ -13506,7 +14114,7 @@ class _LazyTextPrefetcher:
                     self._quiescent.clear()
                     continue
                 if not self._slots.acquire(timeout=0.05):
-                    continue
+                    continue  # queue full: stay responsive to stop/pause
                 try:
                     staged = next(iterator)
                 except StopIteration:
@@ -13529,12 +14137,12 @@ class _LazyTextPrefetcher:
                     except Exception:
                         pass
             finally:
-                # quiesce() treats _done as proof the thread left shared objects, so set it only after cleanup.
+                # quiesce() treats _done as proof the thread is finished with shared objects, so set it only after cleanup.
                 self._done.set()
 
     def _ensure_started(self):
         with self._lifecycle_lock:
-            # One lock for check and start, so a concurrent close() cannot report clean and then see a new producer.
+            # One lock covers the closed check and thread publication, so a concurrent close() cannot report clean and then see a new producer.
             if self._closed or self._stop.is_set():
                 raise StopIteration
             if self._thread is None:
@@ -13579,7 +14187,7 @@ class _LazyTextPrefetcher:
             if self._quiescent.wait(timeout=0.05):
                 return
             if self._done.is_set():
-                return
+                return  # a terminated producer is trivially quiescent
             if time.monotonic() >= deadline:
                 self._pause.clear()
                 raise RuntimeError(
@@ -13592,8 +14200,10 @@ class _LazyTextPrefetcher:
         self._pause.clear()
 
     def close(self):
-        """Idempotent; returns False if the producer is still alive, and shared preprocessing is then unsafe to reuse."""
-        # Set before the join, so an interrupt leaves the producer marked orphaned, not falsely clean.
+        """Joins the producer then drains queued batches; terminal, idempotent and safe for concurrent callers. Returns
+        True only if it terminated and was drained under one lock, else False for a live orphan; orphaned is set
+        before the join so an interrupted join leaves a live producer classified as orphan."""
+        # Mark orphaned before the join: an interrupt during the lock, join, or drain leaves the producer unresolved, not falsely clean.
         self.orphaned = True
         with self._lifecycle_lock:
             self._stop.set()
@@ -13605,13 +14215,13 @@ class _LazyTextPrefetcher:
                 thread.join(timeout=self._JOIN_TIMEOUT)
             terminated = thread is None or not thread.is_alive()
             if terminated:
-                # Drain only after the thread is dead; clear orphaned last, so an interrupt keeps it set.
+                # A joined-dead thread never writes again, so no batch is lost; orphaned is cleared only after the drain, so an interrupt keeps it set.
                 self._drain_envelopes()
                 self.orphaned = False
             return terminated
 
     def _drain_envelopes(self):
-        """Frees queued payloads at close, before the consumer generator is collected."""
+        """Discards queued batches so payloads (device tensors for opaque VLM outputs) are freed at close, not held until the consumer generator is collected."""
         while True:
             try:
                 self._envelopes.get_nowait()
@@ -13623,6 +14233,7 @@ class _LazyTextPrefetcher:
 
 
 def _validate_streaming_length_window(value):
+    """Validate streaming_text_length_window_batches before source consumption."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             "Unsloth MLX: streaming_text_length_window_batches must be an "
@@ -13637,12 +14248,14 @@ def _validate_streaming_length_window(value):
 
 
 def _lazy_window_sort_key(item, max_seq_length):
+    """Window grouping key: exact truncated prepared-token length."""
     if item is None:
         return 0
     return min(len(item[0]), max_seq_length)
 
 
 def _window_batch_permutation(seed, epoch, window_ordinal, count):
+    """Deterministic batch-order permutation for one flushed window."""
     mix = (int(seed) * 1_000_003 + int(epoch) * 9_973 + int(window_ordinal)) % (2 ** 32)
     return np.random.RandomState(mix).permutation(count)
 
@@ -13673,7 +14286,9 @@ def _iterate_lazy_text_training_batches(
     should_stop=None,
     width_policy=None,
 ):
-    """Length-groups each window unless sequential or window 1; replay needs a fresh iter(source) per pass."""
+    """Unsized text: sequential or window 1 keeps source order; otherwise pooled windows are stable-sorted by token
+    length and full chunks emitted in a seeded permutation, partial chunk last; replayable sources need fresh
+    iter(source) traversals; resume may open one extra non-consuming iterator."""
     if dataset_order == "torch_randperm":
         raise ValueError(
             "Unsloth MLX: dataset_order='torch_randperm' is not supported for "
@@ -13687,7 +14302,7 @@ def _iterate_lazy_text_training_batches(
         # Sequential contract: exact source order, length grouping off.
         length_window = 1
     window_seed = _normalize_seed(window_seed)
-    # Only multi-rank slicing needs cycle padding; other iterators must not retain a pass-long first batch.
+    # Cycle padding only feeds direct multi-rank slicing; single-process and rank-0 owner iterators must not retain a pass-long first batch.
     needs_padding_source = _distributed_rank_size(comm_group)[1] > 1
 
     prepared_view = (
@@ -13766,7 +14381,7 @@ def _iterate_lazy_text_training_batches(
             window_ordinal = 0
 
             def _flush_window():
-                # Permute only the full chunks, so a partial chunk always emits last.
+                # Stable sort by truncated length, chunk, then seeded-permute only the FULL chunks, so a partial chunk always emits last.
                 nonlocal window_rows, window_ordinal, yielded
                 if not window_rows:
                     return
@@ -13847,7 +14462,7 @@ def _iterate_lazy_text_training_batches(
                     yield first
 
             def _stoppable(source):
-                # Checked before each pull, so a stop costs no extra blocking read, and again after it.
+                # Cancellation lands between source rows: checked before each pull (so a stop costs no extra blocking read) and after it.
                 iterator = iter(source)
                 while True:
                     if should_stop():
@@ -14003,7 +14618,7 @@ def _iterate_lazy_text_training_batches(
             if replay_iterator is active_iterator
             else (active_iterator, replay_iterator)
         )
-        # Suppress close errors here so they cannot replace an in-flight failure.
+        # Close every owned cursor without replacing an in-flight failure; the epoch-boundary close above stays strict and surfaces errors.
         for iterator in cleanup_iterators:
             try:
                 _close_mlx_owned_iterator(iterator)
@@ -14019,6 +14634,7 @@ def _pad_dispatched_text_batch(
     pad_mode,
     cycle_source=None,
 ):
+    """Pad one owner-built global text batch before rank dispatch."""
     input_ids, lengths, labels = batch
     row_count = int(input_ids.shape[0])
     if row_count >= target_size:
@@ -14098,7 +14714,8 @@ def _iterate_dispatched_lazy_text_training_batches(
     distributed_pad_mode="cycle",
     **kwargs,
 ):
-    """Rank 0 alone reads the global unsharded stream and dispatches batches to all DDP ranks."""
+    """Dispatch batches from rank 0, the only rank reading the source, to all DDP ranks; the source is the global
+    unsharded stream, and rank 0 keeps its first batch for legacy cycle padding."""
     rank, world_size = _distributed_rank_size(comm_group)
     target_size = int(batch_size) * world_size
     if target_size <= 0:
@@ -14125,7 +14742,8 @@ def _iterate_dispatched_lazy_text_training_batches(
                     "before split_dataset_by_node(); MLX owns rank partitioning."
                 )
         except BaseException as exc:
-            # Defer even interrupts: peers block in the collective below until rank 0 broadcasts failure.
+            # Defer even interrupts: peers block in the dispatch collective below, so rank 0 must broadcast failure
+            # status before unwinding; re-raised through the loop's rank-0 path.
             owner_contract_error = exc
         owner_iterator = _iterate_lazy_text_training_batches(
             dataset,
@@ -14147,7 +14765,7 @@ def _iterate_dispatched_lazy_text_training_batches(
             width = 0
             has_labels = 0
             status = 0
-            # Drop the previous fetch before pulling, so two batches are never held alongside the window.
+            # Drop the previous fetch before pulling so dispatch never holds two batches alongside the window.
             owner_batch = input_ids = lengths = labels = None
             if rank == 0:
                 try:
@@ -14172,7 +14790,8 @@ def _iterate_dispatched_lazy_text_training_batches(
                 except StopIteration:
                     pass
                 except BaseException as exc:
-                    # Catch interrupts too: peers enter the all_sum below and would hang if rank 0 unwound past it.
+                    # Synchronize interrupts too: peers enter the all_sum below and would hang if rank 0 unwound past
+                    # it; rank 0 re-raises the original error after the sync.
                     owner_error = exc
                     status = -1
 
@@ -14353,7 +14972,9 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                              prefetch_skip_batches=0,
                              prefetch_control=None,
                              width_policy=None):
-    """Yields (batch, lengths, labels); labels is None unless prompt/completion masking applies."""
+    """Streaming MLX batch generator: map-style data keeps mlx-lm batching; unsized text is tokenized incrementally with
+    at most length_window_batches global micro-batches of prepared rows held (plus one pass-long cycle-padding batch
+    under DDP); yields (batch, lengths, labels), labels None unless prompt/completion masking."""
     from mlx_lm.tuner.trainer import iterate_batches
 
     if _is_mlx_lazy_text_source(dataset):
@@ -14445,7 +15066,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
     if assistant_only_loss:
         _validate_mlx_text_assistant_only_dataset(dataset)
 
-    # Normalize once and keep the returned tokenizer: plain-text data with completion_only_loss=None
+    # Normalize once and keep the returned tokenizer, which may swap it; plain-text data with completion_only_loss=None
     # falls through the labeled block, so never normalize twice.
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -14533,24 +15154,25 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
 
 
 def _inherit_target_permissions(tmp_file, target):
-    """Copy the target's mode and group to the temp file, else os.replace may widen 0600 to 0644 or change group."""
+    """Copy the target's mode and group onto the temp file before os.replace, else a re-save widens 0600 to 0644 or,
+    outside setgid dirs, moves the file to the writer's group; owner and POSIX ACLs are not carried."""
     try:
         info = os.stat(str(target))
     except OSError:
         return  # First save, or an unreadable target; the umask default stands.
     try:
-        # Group before mode: chown clears the setgid bit on some systems.
+        # Group before mode: chown clears the setgid bit on some systems, so applying the mode afterwards keeps it; the owner is left alone.
         os.chown(str(tmp_file), -1, info.st_gid)
     except (OSError, AttributeError):
         pass  # Not a member of that group, a filesystem without ownership, or Windows (no os.chown).
     try:
         os.chmod(str(tmp_file), info.st_mode & 0o7777)
     except OSError:
-        pass
+        pass  # Filesystem that will not take a chmod.
 
 
 def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
-    # mlx-lm reload fails on adapter_config.json without adapters.safetensors beside it.
+    # Refuse to write adapter_config.json without adapters.safetensors beside it; mlx-lm reload chokes on the missing weights file.
     if not tensors:
         raise ValueError(
             "Unsloth: _save_adapter_artifacts() requires non-empty "
@@ -14603,7 +15225,8 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
 
-    # mx.load() arrays stay file-backed, so saving over their source file truncates them mid-read (mlx 0.32.1).
+    # mx.load() arrays stay file-backed, so saving over the source truncates them mid-read (mlx 0.32.1, 'Unable to read
+    # from file'); re-saving into the source directory is the ordinary switch/merge path.
     target = path / "adapters.safetensors"
     mx.eval(*tensors.values())
     tmp_file = target.with_name(f"{target.stem}.tmp{target.suffix}")
@@ -14623,6 +15246,7 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
 
 
 class LoRAPointwiseConv2d(nn.Module):
+    """LoRA for plain, ungrouped 1x1 convolutions in channel-last layout."""
 
     @staticmethod
     def supports(module):
@@ -14667,6 +15291,7 @@ _HADAMARD_PACK_MODULES = (
 
 
 def _hadamard_pack_modules():
+    """The loaded Hadamard-packed layer modules (Ternary Bonsai 2)."""
     modules = (sys.modules.get(name) for name in _HADAMARD_PACK_MODULES)
     return tuple(module for module in modules
                  if isinstance(getattr(module, "HadamardQuantizedLinear", None), type))
@@ -14751,7 +15376,7 @@ def _scaled_quantized_weight_components(module):
 
 
 def _packed_only_experts():
-    """mlx-vlm can only build Mistral 5 experts packed: a dense copy could not be loaded again."""
+    """mlx-vlm's Mistral 5 experts, which it can only build packed: a dense copy could not be loaded again."""
     return getattr(sys.modules.get("mlx_vlm.models.mistral5.language"), "PackedExperts", ())
 
 
@@ -14761,7 +15386,8 @@ def _packed_only_modules(model):
 
 
 def _dense_quantized_modules_mlx_lm_skips(model):
-    """Dequantize the global-scale NVFP4 and mlx-vlm switch layers that mlx-lm's dequantize_model skips."""
+    """Dequantize what mlx-lm's dequantize_model skips and would save packed (global-scale NVFP4, mlx-vlm's
+    QuantizedSwitchLinear), folding in the global scale and any AWQ pre_quant_scale."""
     vlm_switch = getattr(sys.modules.get("mlx_vlm.models.switch_layers"), "QuantizedSwitchLinear", None)
     vlm_switch = vlm_switch if isinstance(vlm_switch, type) else ()
     kept = _packed_only_modules(model)
@@ -14990,11 +15616,13 @@ class LoRAScaledQuantizedSwitchLinear(nn.Module):
 
 
 def _extract_mlx_lora_parameters(model):
+    """Extract global rank, scale, and dropout from the model's first LoRA module."""
     rank, scale, dropout = 8, 1.0, 0.0
     for _, m in iter_mlx_lora_modules(model):
         a_tensor = m.lora_a
         a_shape = tuple(getattr(a_tensor, "shape", ()))
-        # Switch LoRA layouts vary across mlx-lm versions, but lora_b's last axis is always rank.
+        # Switch LoRA layouts vary across mlx-lm versions; lora_b's last axis is always rank, so prefer it when
+        # num_experts is declared; plain LoRALinear uses shape[-1] for rank.
         b_tensor = getattr(m, "lora_b", None)
         b_shape = tuple(getattr(b_tensor, "shape", ())) if b_tensor is not None else ()
         if hasattr(m, "num_experts") and len(b_shape) >= 3:
@@ -15011,7 +15639,8 @@ def _extract_mlx_lora_parameters(model):
 
 
 def iter_mlx_lora_modules(model):
-    """mlx-lm reload only recreates wrappers with lowercase lora_a / lora_b."""
+    """Yield (name, module) for modules with both lora_a and lora_b, skipping uppercase or half-built ones, since mlx-lm
+    reload only recreates lowercase lora_a / lora_b wrappers."""
     for module_name, module in model.named_modules():
         if hasattr(module, "lora_a") and hasattr(module, "lora_b"):
             yield module_name, module
@@ -15023,7 +15652,8 @@ def is_mlx_dora_module(module):
 
 
 def collect_mlx_lora_adapter_tensors(model):
-    """Anchored on modules so that names like router.lora_gate.weight are not exported."""
+    """Collect tensors of modules with a complete LoRA pair, anchored on modules so names like router.lora_gate.weight
+    are not exported; LoRA stays detectable after freeze or reload."""
     parameters = dict(mlx.utils.tree_flatten(model.parameters()))
     adapter_keys = set()
     for module_name, module in iter_mlx_lora_modules(model):
@@ -15037,7 +15667,8 @@ def collect_mlx_lora_adapter_tensors(model):
     return {name: value for name, value in parameters.items() if name in adapter_keys}
 
 
-# Reload-leaked wrapped base tensors, dropped from adapter saves; .linear.bias and .bias stay trainable.
+# Wrapped base and quantization tensor suffixes (LoRALinear, DoRALinear, LoRAEmbedding) are reload-leaked state dropped
+# from adapter saves; .linear.bias and .bias stay trainable.
 _LORA_WRAPPED_BASE_SUFFIXES = (
     ".weight",
     ".scales",
@@ -15053,7 +15684,7 @@ _LORA_WRAPPED_BASE_SUFFIXES = (
     ".embedding.biases",
 )
 
-# A root-level LoRA wrapper has an empty module prefix, so suffix matching alone cannot work.
+# Same wrapped-base set for the root-level LoRA wrapper case, where the empty module prefix means suffix matching alone cannot work.
 _ROOT_LORA_WRAPPED_BASE_KEYS = frozenset({
     "weight", "scales", "biases",
     "linear.weight", "linear.scales", "linear.biases",
@@ -15065,6 +15696,8 @@ _ROOT_LORA_WRAPPED_BASE_KEYS = frozenset({
 def _is_base_tensor_inside_lora_module(
     key, lora_module_prefixes, has_root_lora_module=False,
 ):
+    """True when key is a wrapped base or quantization tensor under a LoRA module prefix; the root wrapper is covered by
+    has_root_lora_module, since an empty prefix would match every key."""
     matches_prefix = lora_module_prefixes and any(
         key.startswith(p) for p in lora_module_prefixes
     )
@@ -15076,7 +15709,8 @@ def _is_base_tensor_inside_lora_module(
 
 
 def save_trainable_adapters(model, path, adapter_config=None):
-    """Save trainable parameters plus all LoRA tensors, frozen or not, without wrapped base weights."""
+    """Save trainable parameters plus all LoRA adapter tensors, frozen or not; wrapped base weights inside LoRA modules
+    are excluded, as reload leaks them and would bloat the adapter export."""
     refuse_released_vision(model, "saving", whole_model=False)
     _reject_mixed_lora_dora(model)
     trainable = dict(mlx.utils.tree_flatten(model.trainable_parameters()))
@@ -15104,14 +15738,17 @@ def save_trainable_adapters(model, path, adapter_config=None):
 
 
 def save_optimizer_state(optimizer, path):
+    """Save Adam/AdamW moments, step and learning_rate to optimizer_state.safetensors for identical resume; quantized
+    first moments flatten to .m.0/.1/.2 and group_size/bits go in metadata."""
     import os
     os.makedirs(path, exist_ok=True)
     flat = dict(mlx.utils.tree_flatten(optimizer.state))
     target = f"{path}/optimizer_state.safetensors"
-    # The state may be file-backed by the target: evaluate it and write beside the target, then replace.
+    # load_optimizer_state() returns file-backed mx.load() arrays, so checkpointing over the resume source truncates
+    # them; write beside the target, then replace.
     if flat:
         mx.eval(*flat.values())
-    # mx.save_safetensors appends .safetensors to any path lacking it, so the temp name must end in it.
+    # Name the temp file .tmp.safetensors, not .safetensors.tmp: mx.save_safetensors appends .safetensors to any path lacking it, silently writing a third file.
     tmp_target = f"{path}/optimizer_state.tmp.safetensors"
     try:
         precreate_private_temp(tmp_target, target)
@@ -15123,7 +15760,7 @@ def save_optimizer_state(optimizer, path):
             try:
                 mx.save_safetensors(tmp_target, flat, metadata = metadata)
             except TypeError:
-                # backend without metadata support
+                # backend without metadata support; fall through
                 mx.save_safetensors(tmp_target, flat)
         else:
             mx.save_safetensors(tmp_target, flat)
@@ -15138,13 +15775,16 @@ def save_optimizer_state(optimizer, path):
 
 
 def load_optimizer_state(optimizer, path):
+    """Load optimizer_state.safetensors into optimizer.state; a missing file raises FileNotFoundError rather than
+    resetting Adam moments, and quantized moments are reconciled with the target optimizer."""
     from .optimizers_quantized import (
         state_has_quantized_moments,
         unpack_quantized_moments,
     )
 
     state_path = f"{path}/optimizer_state.safetensors"
-    # Loading twice would keep two copies of a multi-GB checkpoint live; the torch shim returns a bare dict.
+    # Metadata form first: loading twice would keep two copies of a multi-GB optimizer checkpoint live; backends without
+    # return_metadata (torch shim) return a bare dict, so check the shape.
     metadata = {}
     try:
         loaded = mx.load(state_path, return_metadata=True)
@@ -15178,6 +15818,8 @@ def load_optimizer_state(optimizer, path):
 
 
 def save_trainer_state(trainer_state, path):
+    """Save scalar trainer state (global_step, train_loss_history, best_metric, best_step (may be null),
+    es_patience_counter) to trainer_state.json, kept apart from the safetensors blob as they are not tensors."""
     import json
     import os
     os.makedirs(path, exist_ok=True)
@@ -15186,6 +15828,7 @@ def save_trainer_state(trainer_state, path):
 
 
 def load_trainer_state(path):
+    """Inverse of save_trainer_state; raises FileNotFoundError when trainer_state.json is missing, since resume requires it."""
     import json
     with open(f"{path}/trainer_state.json", "r") as f:
         return json.load(f)
@@ -15232,7 +15875,7 @@ def _lora_module_types(model):
                 f" wrapping {type(_base).__name__}" if _base is not None else ""
             )
     in_stack = re.compile(r"^model\.layers\.\d+\.")
-    # mlx-vlm text decoder; the PEFT converter maps it to the model family's transformers path or refuses it.
+    # mlx-vlm text decoder; the PEFT converter maps it to the transformers path of the model family or refuses it.
     vlm_text_stack = re.compile(r"^language_model\.model\.layers\.\d+\.")
     unsupported = {
         n: t.split(":", 1)[1]
@@ -15253,7 +15896,9 @@ def _lora_module_types(model):
 
 
 def save_lora_adapters(model, path, adapter_config=None, adapter_format="mlx"):
-    """adapter_format is mlx or peft (HF layout); vLLM cannot load per-module rank/alpha."""
+    """Save lora_a/lora_b and DoRA magnitudes; adapter_format is mlx (native) or peft (HF layout), where uniform LoRA
+    loads in transformers, PEFT and vLLM, but per-module rank/alpha only in transformers/PEFT (vLLM has one global
+    rank/alpha)."""
     refuse_released_vision(model, "saving", whole_model=False)
     if adapter_format not in ("mlx", "peft"):
         raise ValueError(
@@ -15289,6 +15934,7 @@ def save_lora_adapters(model, path, adapter_config=None, adapter_format="mlx"):
             raise ValueError(
                 f"Unsloth MLX: {_m2s_emb} carry {_TIED_FULL_STATE_REASON}."
             )
+        # PEFT has no per-module dropout.
         _dropouts = set()
         for _name, _module in model.named_modules():
             if _name in module_types:
@@ -15353,7 +15999,8 @@ def _model_ties_output_to_embedding(model, by_name=None):
         return True
     if by_name is None:
         by_name = dict(model.named_modules())
-    # No head module means tied, even if declared False; bare 'output' counts only at root (attention reuses it).
+    # No head module means tied, even if declared False (some use as_linear); bare 'output' matches root only, since
+    # nested attention projections share the name.
     return not any(
         name in ("lm_head", "output", "embed_out")
         or name.endswith(".lm_head")
@@ -15522,7 +16169,8 @@ def _effective_mlx_quantization_map(model):
     for name, module in model.named_modules():
         if not name:
             continue
-        # isinstance, because training-time subclasses such as NEFTune's _NEFTuneEmbed must still match.
+        # Use isinstance, not an exact class-name match: training-time subclasses such as NEFTune's _NEFTuneEmbed must
+        # still match, else embed_tokens is dropped from the map.
         if not isinstance(module, quantized_types):
             continue
         name = _canonical_mlx_quantization_path(name)
@@ -15601,7 +16249,7 @@ def _get_mlx_config_quantization(model):
 def _get_mlx_dropout_probability(drop):
     if drop is None:
         return 0.0
-    # MLX nn.Dropout stores keep-prob as _p_1; shims may also set a stale .p, so _p_1 wins.
+    # MLX nn.Dropout stores keep-prob as _p_1; shims may also set a stale .p, so _p_1 wins when numeric and .p is the fallback.
     p1 = getattr(drop, "_p_1", None)
     if p1 is not None:
         try:
@@ -15629,6 +16277,8 @@ def _read_mlx_lora_dropout(module):
 
 
 def _coerce_mlx_lora_scale(scale, default=1.0):
+    """Return a Python float from a LoRA wrapper's scale: LoRASwitchLinear stores per-expert mx.array scales, which
+    float() and .item() reject; read the first broadcast value (alpha/r) instead of defaulting to 1.0."""
     if scale is None:
         return float(default)
 
@@ -15658,7 +16308,7 @@ def _infer_mlx_lora_rank(module):
     lora_a = getattr(module, "lora_a", None)
     lora_b = getattr(module, "lora_b", None)
 
-    # mlx-lm sometimes wraps tensors in nn.Linear layers.
+    # mlx-lm sometimes wraps tensors in nn.Linear layers; unwrap to .weight.
     is_layer = False
     if lora_a is not None and not hasattr(lora_a, "shape") and hasattr(lora_a, "weight"):
         lora_a = lora_a.weight
@@ -15669,6 +16319,7 @@ def _infer_mlx_lora_rank(module):
 
     lora_a_shape = tuple(lora_a.shape) if lora_a is not None and hasattr(lora_a, "shape") else ()
     lora_b_shape = tuple(lora_b.shape) if lora_b is not None and hasattr(lora_b, "shape") else ()
+    # Both halves required; a half-built module is not a reliable rank source.
     if not lora_a_shape or not lora_b_shape:
         return None
 
@@ -15691,7 +16342,7 @@ def _infer_mlx_lora_rank(module):
     if len(lora_a_shape) < 2 or len(lora_b_shape) < 2:
         return None
 
-    # mlx-lm layer convention: lora_a (rank, in), lora_b (out, rank).
+    # Standard 2D LoRA, two conventions: 1 = mlx-lm layer, lora_a (rank, in) and lora_b (out, rank); 2 = raw array, below.
     if is_layer:
         if lora_a_shape[0] == lora_b_shape[-1]:
             return int(lora_a_shape[0])
@@ -15705,7 +16356,8 @@ def _infer_mlx_lora_rank(module):
 
 
 def _sync_mlx_lora_keys(adapter_config, lora_parameters):
-    """An empty path list is a valid pin; without one, drop stale keys so mlx-lm falls back to its scan."""
+    """Mirror unsloth_mlx_lora_module_paths into lora_parameters["keys"] (an empty list is a valid pin); otherwise drop
+    a stale caller keys so mlx-lm.load_adapters falls back to its scan."""
     if "unsloth_mlx_lora_module_paths" in adapter_config:
         lora_parameters["keys"] = list(
             adapter_config.get("unsloth_mlx_lora_module_paths") or []
@@ -15806,23 +16458,27 @@ def _enrich_mlx_adapter_config(model, adapter_config):
     else:
         adapter_config.pop("unsloth_peft_converted", None)
 
-    # Stamping LoRA fields without LoRA modules makes mlx-lm.load_adapters() inject wrappers and breaks reload.
+    # Only stamp LoRA fields when live LoRA modules exist or the caller declared a lora/dora artifact; otherwise
+    # mlx-lm.load_adapters() injects wrappers and breaks reload.
     has_lora_modules = any(True for _ in iter_mlx_lora_modules(model))
     declared_lora_artifact = (
         has_lora_modules
         and adapter_config.get("fine_tune_type") in {"lora", "dora"}
     )
-    # With a stale 'full', mlx-lm reload skips LoRA wrapping and drops the tensors.
+    # Override a stale caller fine_tune_type of 'full' when LoRA modules are live; otherwise mlx-lm reload skips LoRA wrapping and drops tensors.
     if has_lora_modules and adapter_config.get("fine_tune_type") == "full":
         adapter_config["fine_tune_type"] = "lora"
         declared_lora_artifact = True
-    # If DoRA were stamped 'lora', mlx-lm load_adapters() would silently drop the m magnitude tensors.
+    # Detect DoRA so 'dora' is stamped instead of 'lora'; otherwise mlx-lm load_adapters() rebuilds plain LoRA and the
+    # saved q_proj.m magnitude tensor drops via strict=False.
     has_dora_modules = any(
         type(module).__name__.startswith("DoRA")
         for _, module in iter_mlx_lora_modules(model)
     )
     if has_lora_modules or declared_lora_artifact:
-        # Re-derive from live modules so stale caller lora_parameters cannot survive.
+        # Saved tensor shapes are authoritative: re-derive rank/scale/dropout from live modules so a stale caller
+        # lora_parameters (e.g. rank=99) cannot survive; the path-filtered walker never borrows rank from unselected
+        # modules.
         _has_explicit_paths_hint = "unsloth_mlx_lora_module_paths" in adapter_config
         if has_lora_modules and not _has_explicit_paths_hint:
             rank, scale, dropout = _extract_mlx_lora_parameters(model)
@@ -15838,7 +16494,7 @@ def _enrich_mlx_adapter_config(model, adapter_config):
                 "scale": scale,
                 "dropout": dropout,
             }
-        # mlx-vlm reads these at top level; overwrite so stale caller values cannot shadow them.
+        # Mirror lora_parameters to top level for mlx-vlm, overwriting caller-supplied rank/scale/dropout so stale values cannot shadow the canonical ones.
         if "lora_parameters" in adapter_config:
             lora_parameters = adapter_config["lora_parameters"]
             for key in ("rank", "scale", "dropout"):
@@ -15887,11 +16543,12 @@ def _enrich_mlx_adapter_config(model, adapter_config):
                     adapter_config["num_layers"] = len(layers)
             except Exception:
                 pass
-        # A stale 'dora' over plain LoRA makes mlx-lm expect an m tensor and drop every adapter via strict=False.
+        # Derive fine_tune_type from the live model so a stale caller value (e.g. dora over plain LoRA) cannot survive;
+        # otherwise mlx-lm expects an m tensor and drops every adapter via strict=False.
         adapter_config["fine_tune_type"] = "dora" if has_dora_modules else "lora"
         adapter_config["peft_type"] = "LORA"
     else:
-        # Stamp 'full' explicitly: mlx-lm defaults a missing fine_tune_type to 'lora'.
+        # Full fine-tune: stamp 'full' explicitly so reload takes the no-LoRA path, since mlx-lm defaults a missing fine_tune_type to 'lora'.
         adapter_config["fine_tune_type"] = "full"
         for _stale in (
             "peft_type", "lora_parameters", "rank", "scale", "dropout",
@@ -15901,8 +16558,12 @@ def _enrich_mlx_adapter_config(model, adapter_config):
         ):
             adapter_config.pop(_stale, None)
 
+    # Persist module paths and rank/scale/dropout so reload reproduces logits; the walker backfills lora_parameters via
+    # _infer_mlx_lora_rank and honours explicit path filters.
     try:
+        # Reuse the loader-side normalizer so save and load accept the same shapes: str, list, tuple, set, dict or pathlib.Path.
         from .loader import _normalize_mlx_lora_module_paths
+        # distinguish "caller passed nothing" from "caller passed [] / None".
         has_explicit_paths = "unsloth_mlx_lora_module_paths" in adapter_config
         raw_explicit_paths = (
             adapter_config.get("unsloth_mlx_lora_module_paths")
@@ -15913,18 +16574,20 @@ def _enrich_mlx_adapter_config(model, adapter_config):
             adapter_config["unsloth_mlx_lora_module_paths"] = explicit_paths
         else:
             explicit_paths = None
-        # An empty explicit list pins caller topology but must not suppress rank inference; treat it as no filter.
+        # An empty explicit list pins caller topology but must not suppress global parameter inference; treat empty as no filter.
         explicit_path_set = set(explicit_paths) if explicit_paths else None
 
         lora_paths = []
         lora_rank = None
         lora_scale = None
         lora_dropout = None
+        # Track whether an explicit filter selected any live module; if it did but rank inference failed, refusing the
+        # caller fallback prevents persisting stale rank=8 placeholders.
         selected_lora_seen = False
         for name, module in iter_mlx_lora_modules(model):
             lora_paths.append(name)
             inferred_rank = _infer_mlx_lora_rank(module)
-            # An unrelated LoRA outside the caller's paths must not supply the rank.
+            # Only infer from caller-selected modules so an unrelated LoRA cannot write the wrong language-tower params.
             if explicit_path_set is not None and name not in explicit_path_set:
                 continue
             selected_lora_seen = True
@@ -15940,13 +16603,13 @@ def _enrich_mlx_adapter_config(model, adapter_config):
         if lora_paths and not has_explicit_paths:
             adapter_config["unsloth_mlx_lora_module_paths"] = lora_paths
 
-        # Live modules describe the tensors being saved, so an inferable live rank overrides caller metadata.
+        # Live LoRA module state describes the tensors being saved, so an inferable live rank always overrides caller scalar metadata.
         existing_lora_parameters = dict(adapter_config.get("lora_parameters") or {})
         has_caller_lora_metadata = any(
             key in existing_lora_parameters or key in adapter_config
             for key in ("rank", "scale", "dropout")
         )
-        # If selected modules exist but no rank could be inferred, caller metadata is stale: do not fall back to it.
+        # When explicit paths selected real modules but rank inference failed everywhere, do not fall back to caller metadata; it is stale by construction.
         allow_caller_metadata_fallback = not (
             explicit_path_set is not None
             and selected_lora_seen
@@ -15960,7 +16623,8 @@ def _enrich_mlx_adapter_config(model, adapter_config):
                 "scale": lora_scale,
                 "dropout": lora_dropout,
             })
-            # Without keys, mlx-lm load_adapters() scans every Linear/Embedding/Switch layer.
+            # Mirror the authoritative path list under keys so mlx-lm load_adapters() does not treat a missing keys as
+            # scanning every Linear/Embedding/Switch layer.
             lora_parameters = _sync_mlx_lora_keys(adapter_config, lora_parameters)
             adapter_config["lora_parameters"] = lora_parameters
             adapter_config["rank"] = lora_rank
@@ -15968,7 +16632,8 @@ def _enrich_mlx_adapter_config(model, adapter_config):
             adapter_config["dropout"] = lora_dropout
             adapter_config.setdefault("peft_type", "LORA")
             adapter_config.setdefault("fine_tune_type", "lora")
-            # mlx-lm load_adapters() reads config.num_layers, so the key must exist; -1 means all layers.
+            # mlx-lm load_adapters() attribute-accesses config.num_layers on a SimpleNamespace, so the key must exist;
+            # -1 is the legacy all-layers sentinel when undetected.
             if "num_layers" not in adapter_config:
                 layers = _get_transformer_layers(model)
                 try:
@@ -15979,10 +16644,13 @@ def _enrich_mlx_adapter_config(model, adapter_config):
                     n_layers = -1
                 adapter_config["num_layers"] = n_layers
         elif has_caller_lora_metadata and allow_caller_metadata_fallback:
+            # Caller-supplied metadata path: copy top-level rank/scale/dropout into lora_parameters (or vice versa) and
+            # backfill missing keys from inferred values so mlx-lm load_adapters sees a complete dict
             lora_parameters = existing_lora_parameters
             for key in ("rank", "scale", "dropout"):
                 if key not in lora_parameters and key in adapter_config:
                     lora_parameters[key] = adapter_config[key]
+            # Rank first because it gates the final write below.
             inferred_fallbacks = (
                 ("rank", lora_rank, None),
                 ("scale", lora_scale, 1.0),
@@ -15992,7 +16660,7 @@ def _enrich_mlx_adapter_config(model, adapter_config):
                 if key in lora_parameters:
                     continue
                 if inferred_value is None and default_value is None:
-                    # Rank has no safe default; leave it absent.
+                    # No inferred value AND no safe default (rank); leave absent.
                     continue
                 lora_parameters[key] = (
                     inferred_value if inferred_value is not None else default_value
@@ -16005,6 +16673,7 @@ def _enrich_mlx_adapter_config(model, adapter_config):
                         adapter_config[key] = lora_parameters[key]
                 adapter_config.setdefault("peft_type", "LORA")
                 adapter_config.setdefault("fine_tune_type", "lora")
+                # Same -1 sentinel as the main branch.
                 if "num_layers" not in adapter_config:
                     layers = _get_transformer_layers(model)
                     try:
@@ -16015,6 +16684,7 @@ def _enrich_mlx_adapter_config(model, adapter_config):
                         n_layers = -1
                     adapter_config["num_layers"] = n_layers
     except (TypeError, ValueError, AttributeError) as _enrich_exc:
+        # Surface enrichment failures as a warning so the user knows adapter_config metadata may be incomplete on reload.
         import warnings as _warnings
         _warnings.warn(
             f"Unsloth MLX: skipped LoRA metadata enrichment "
@@ -16026,6 +16696,7 @@ def _enrich_mlx_adapter_config(model, adapter_config):
 
 
 def _config_to_plain_python(value):
+    """Recursively convert config dataclasses and containers to plain Python."""
     import dataclasses
 
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
@@ -16046,7 +16717,8 @@ def _config_to_plain_python(value):
 
 
 def _get_model_config(model):
-    """mlx-lm keeps the raw dict at model._config; mlx-vlm exposes dataclasses at model.config."""
+    """Return the config dict of an MLX model: mlx-lm keeps the raw dict at model._config, mlx-vlm exposes dataclasses
+    at model.config, and the model.args dataclass is the fallback."""
     import dataclasses
 
     if hasattr(model, "_config") and isinstance(model._config, dict):
@@ -16071,10 +16743,12 @@ def _get_model_config(model):
 
 
 def _get_src_path(model):
+    """Get the original model source path/repo for copying auxiliary files."""
     return getattr(model, "_src_path", None)
 
 
 def _save_mlx_config(config, config_path, *, is_vlm=False):
+    """Save MLX config using the backend-aware upstream helper."""
     config = copy.deepcopy(config)
     if is_vlm:
         if "quantization" in config:
@@ -16087,6 +16761,7 @@ def _save_mlx_config(config, config_path, *, is_vlm=False):
 
 
 def _has_vision_config(config):
+    """Return whether a raw or thinker-wrapped VLM config has vision settings."""
     if not isinstance(config, dict):
         return False
     thinker_config = config.get("thinker_config")
@@ -16107,6 +16782,7 @@ class _MlxVlmSanitizeProxy:
 
 
 def _copy_mlx_vlm_sanitize_weights(weights):
+    """Copy MLX arrays before replaying sanitizer transforms."""
     return {
         key: mx.array(value) if isinstance(value, mx.array) else value
         for key, value in weights.items()
@@ -16114,6 +16790,7 @@ def _copy_mlx_vlm_sanitize_weights(weights):
 
 
 def _call_mlx_vlm_sanitize(cls, config, weights):
+    """Call an mlx-vlm sanitize method with its expected signature."""
     sanitize = getattr(cls, "sanitize", None)
     if sanitize is None:
         return weights
@@ -16126,6 +16803,7 @@ def _call_mlx_vlm_sanitize(cls, config, weights):
 
 
 def _add_mlx_vlm_sanitize_step(steps, module):
+    """Append a real mlx-vlm module sanitizer once, preserving order."""
     if module is None or getattr(module, "sanitize", None) is None:
         return
     if all(existing is not module for existing, _ in steps):
@@ -16133,10 +16811,11 @@ def _add_mlx_vlm_sanitize_step(steps, module):
 
 
 def _get_mlx_vlm_model_sanitize_pipelines(model):
+    """Build sanitizer pipelines from a loaded mlx-vlm model and submodules."""
     if model is None:
         return []
 
-    # A wrapper without its own sanitize still needs pipelines for its submodule sanitizers.
+    # Submodule-only sanitizers (wrapper without its own sanitize) still need replay pipelines, so the wrapper step is optional.
     model_step = [(model, None)] if getattr(model, "sanitize", None) is not None else []
     pipelines = [model_step] if model_step else []
 
@@ -16155,6 +16834,7 @@ def _get_mlx_vlm_model_sanitize_pipelines(model):
 
 
 def _get_nested_config(config, *names):
+    """Walk nested config attributes, returning None for missing segments."""
     cur = config
     for name in names:
         cur = getattr(cur, name, None)
@@ -16164,6 +16844,7 @@ def _get_nested_config(config, *names):
 
 
 def _build_mlx_vlm_sanitize_steps(config):
+    """Build class-based mlx-vlm sanitizer steps from a saved VLM config."""
     if not _has_vision_config(config):
         return []
 
@@ -16222,6 +16903,7 @@ def _build_mlx_vlm_sanitize_steps(config):
 
 
 def _build_mlx_vlm_sanitize_pipelines(config, model=None):
+    """Combine real-model and config-derived sanitizer replay pipelines."""
     pipelines = _get_mlx_vlm_model_sanitize_pipelines(model)
     class_steps = _build_mlx_vlm_sanitize_steps(config)
     if class_steps:
@@ -16230,7 +16912,7 @@ def _build_mlx_vlm_sanitize_pipelines(config, model=None):
 
 
 def _apply_mlx_vlm_sanitizers(steps, weights):
-    """Replay a sanitizer pipeline; None if any step raises."""
+    """Replay a sanitizer pipeline and return None if any step rejects it."""
     sanitized = dict(weights)
     for cls, config in steps:
         try:
@@ -16241,13 +16923,15 @@ def _apply_mlx_vlm_sanitizers(steps, weights):
 
 
 def _vlm_gguf_name_candidates(name):
+    """Yield HF/llama.cpp tensor-name candidates for an MLX VLM tensor."""
     candidates = []
 
     def add(value):
         if value not in candidates:
             candidates.append(value)
 
-    # llama.cpp drops unrecognized tensor names, so a missed model. prefix costs the mmproj its projector.
+    # An encoder kept at top level sits under model. in the HF layout these converters read; llama.cpp drops
+    # unrecognized tensor names, so a missed prefix costs the mmproj its projector.
     if name.startswith(
         (
             "audio_tower.",
@@ -16273,7 +16957,8 @@ def _vlm_gguf_name_candidates(name):
         add(f"model.language_model.visual.{suffix}")
         add(f"vit.{suffix}")
 
-    # Key-gated sanitizers (Qwen3.5) shift norms only under these pre-fold text-tower names.
+    # Pre-fold text-tower names: key-gated sanitizers (Qwen3.5) shift only under these, so replay can recover the shift
+    # from an already-converted MLX checkpoint where measurement is bare.
     if name.startswith("language_model.model."):
         suffix = name[len("language_model.model."):]
         add(f"model.language_model.{suffix}")
@@ -16285,7 +16970,8 @@ def _vlm_gguf_name_candidates(name):
 
 
 def _vlm_gguf_layout_candidates(name, tensor):
-    """Axis moves only, kept separate so the caller knows if one won; with equal-sized axes the shape cannot tell."""
+    """Return candidates that only move axes, named apart so the caller can tell which one won: equal-sized axis
+    permutations leave the shape unchanged, and the MoE pass would move them a second time."""
     shape = getattr(tensor, "shape", ())
     if len(shape) == 5:
         return [mx.transpose(tensor, (0, 4, 1, 2, 3))]
@@ -16297,6 +16983,7 @@ def _vlm_gguf_layout_candidates(name, tensor):
 
 
 def _vlm_gguf_tensor_candidates(name, tensor, norm_offset=1.0):
+    """Yield HF-layout tensor candidates for an MLX VLM tensor."""
     candidates = _vlm_gguf_layout_candidates(name, tensor)
     shape = getattr(tensor, "shape", ())
 
@@ -16308,6 +16995,7 @@ def _vlm_gguf_tensor_candidates(name, tensor, norm_offset=1.0):
 
 
 def _has_vlm_gguf_tensor_candidate(name, tensor):
+    """Return whether a tensor shape can require HF-layout recovery."""
     shape = getattr(tensor, "shape", ())
     if len(shape) in (4, 5) or (
         len(shape) == 3 and "depthwise_conv1d.weight" in name
@@ -16320,6 +17008,7 @@ def _has_vlm_gguf_tensor_candidate(name, tensor):
 
 
 def _has_vlm_gguf_rewrite_candidate(name, tensor):
+    """Return whether a tensor can differ between mlx-vlm and GGUF layouts."""
     if any(candidate_name != name for candidate_name in _vlm_gguf_name_candidates(name)):
         return True
     return _has_vlm_gguf_tensor_candidate(name, tensor)
@@ -16342,6 +17031,7 @@ def _mlx_tensors_identical(actual, expected):
 
 
 def _mlx_arrays_match(actual, expected):
+    """Compare MLX-like arrays without assuming a concrete backend type."""
     shape = getattr(actual, "shape", None)
     if shape != getattr(expected, "shape", None):
         return False
@@ -16358,11 +17048,12 @@ def _mlx_arrays_match(actual, expected):
 
 
 def _is_mlx_vlm_sanitize_step(value):
+    """Return whether a value is one sanitizer step tuple."""
     return isinstance(value, tuple) and len(value) == 2
 
 
 def _normalize_mlx_vlm_sanitize_pipelines(sanitize_steps):
-    """Accept a legacy flat step list as well as a list of pipelines."""
+    """Normalize legacy step lists and multi-pipeline sanitizer inputs."""
     if not sanitize_steps:
         return []
     if all(_is_mlx_vlm_sanitize_step(step) for step in sanitize_steps):
@@ -16411,7 +17102,8 @@ _MLX_NORM_OFFSET_PROBE = 1.0
 
 
 def _mlx_norm_offset_probe(weights, fill):
-    """Fill 1-D float weights but keep keys, shapes and dtypes, which are all the sanitizer gates read."""
+    """Replace every 1-D float weight with fill, keeping keys, shapes and dtypes, which are all the real sanitizer gates
+    read, so the replay reproduces the gate with a chosen value."""
     return {
         key: (
             mx.zeros(value.shape, dtype=value.dtype) + fill
@@ -16423,16 +17115,18 @@ def _mlx_norm_offset_probe(weights, fill):
 
 
 def _mlx_constant_1d_value(value):
+    """Return the single value a 1-D float array holds, or None if it varies."""
     if getattr(value, "ndim", None) != 1:
         return None
     if not mx.issubdtype(value.dtype, mx.floating):
         return None
-    # mx.min raises on a zero-size array, which would discard every other measured offset.
+    # mx.min refuses a zero-size reduce, and raising there would discard every offset measured alongside this one.
     if value.shape[0] == 0:
         return None
     low = mx.min(value).item()
     high = mx.max(value).item()
-    # Dividing by a zeroed probe gives inf or NaN, and NaN would pass the spread check below as constant.
+    # A sanitizer dividing by a probe-zeroed weight yields inf or NaN; NaN fails every comparison, so the spread check
+    # reads it as constant and export subtracts it into a real weight.
     if not math.isfinite(low) or not math.isfinite(high):
         return None
     if abs(low - high) > _MLX_NORM_OFFSET_TOLERANCE:
@@ -16441,7 +17135,8 @@ def _mlx_constant_1d_value(value):
 
 
 def _mlx_sanitize_probe(model, weights):
-    """Use a shallow copy: phi4mm caches split LoRA weights on the instance; gemma3_text pops lm_head when tied."""
+    """Run model.sanitize on a shallow copy, since phi4mm caches split LoRA weights on the instance and gemma3_text pops
+    lm_head for tied checkpoints; an uncopyable model is left unmeasured."""
     from .loader import _qwen4_layout_for_norm_offsets
 
     probe = copy.copy(model)
@@ -16450,7 +17145,9 @@ def _mlx_sanitize_probe(model, weights):
 
 
 def _mlx_sanitizer_norm_offsets(model):
-    """Measure constants the sanitizer adds to 1-D float weights; None means unmeasurable, not unshifted."""
+    """Measure the constant a sanitizer adds to 1-D float weights by replaying all-zero and all-one probes; keys must
+    rise by the difference, rejecting invented tensors (Inkling's expert scales) and non-additive transforms; None
+    means unmeasurable, not unshifted."""
     src_path = _get_src_path(model)
     sanitize = getattr(model, "sanitize", None)
     if src_path is None or not callable(sanitize):
@@ -16499,6 +17196,7 @@ def _mlx_measure_norm_offsets(replay, weights):
 
 
 def _sync_gguf_nextn_layer_config(config, model):
+    """Align speculative-layer config metadata with exported MLX layers."""
     if model is None or not isinstance(config, dict):
         return False
 
@@ -16567,7 +17265,8 @@ _INKLING2_SOURCE_VISION = (
 
 
 def _inkling2_source_weights(weights):
-    """Invert mlx-vlm's inkling2 sanitize; returns {source name: (mlx-vlm name it is stored beside, tensor)}."""
+    """Invert mlx-vlm's inkling2 sanitize: mlx-vlm names -> the source checkpoint layout llama.cpp converts.
+    Returns {source name: (mlx-vlm name it is stored beside, tensor)}."""
     out, experts = {}, {}
     conv = lambda value: value.transpose(0, 2, 1)
     for key, value in weights.items():
@@ -16642,7 +17341,8 @@ _MLX_GGUF_SOURCE_LAYOUTS = {
 
 
 def _restore_mlx_gguf_source_layout(path):
-    """Returns the tensor count, or None when the model type is unregistered and the generic passes apply."""
+    """Rewrite the export dir into the source layout of a model registered in _MLX_GGUF_SOURCE_LAYOUTS; returns the
+    tensor count, or None when the model is not registered and the generic passes apply."""
     path = Path(path)
     config_path = path / "config.json"
     if not config_path.exists():
@@ -16660,7 +17360,7 @@ def _restore_mlx_gguf_source_layout(path):
     for name, (source, tensor) in restored.items():
         shards[shard_of[source]][name] = tensor
     del weights, restored, tensor
-    # Loaded arrays keep their file open, so a shard that a later one still reads can be replaced.
+    # Loaded arrays keep their file open, so a shard a later one still reads can be replaced; written shards keep names only.
     for file in files:
         tensors, shards[file.name] = shards[file.name], sorted(shards[file.name])
         if tensors:
@@ -16682,7 +17382,9 @@ def _prepare_mlx_gguf_export_directory(
     path, model=None, replay_sanitizers=True, norm_offsets=_UNMEASURED,
     relaid_out=None,
 ):
-    """replay_sanitizers gates only name/layout inversion; relaid_out collects names whose axes were moved."""
+    """Restore HF tensor names, layouts and norm convention in the export dir; replay_sanitizers gates VLM-only
+    name/layout inversion while the norm fix always runs; norm_offsets is shared by every pass and relaid_out
+    collects names whose axes were moved."""
     path = Path(path)
     config_path = path / "config.json"
     if not config_path.exists():
@@ -16717,12 +17419,12 @@ def _prepare_mlx_gguf_export_directory(
                 updated[name] = tensor
                 continue
             original_tensor = tensor
-            # An already-converted MLX source measures no shift at load yet still holds shifted norms, so try 1.0.
+            # An empty measurement is ambiguous: an already-converted MLX source shifts nothing at load yet still holds shifted norms.
             offset = 1.0 if not norm_offsets else norm_offsets.get(name, 0.0)
             new_name, tensor, changed = _rewrite_mlx_vlm_tensor_for_gguf(
                 name, tensor, sanitize_steps, offset
             )
-            # The per-tensor replay cannot observe a checkpoint-wide gate, so apply the measured offset here.
+            # The replay cannot observe a gate spanning the whole checkpoint, so a value it leaves alone is one the measurement must recover.
             if (
                 norm_offsets
                 and offset
@@ -16734,7 +17436,9 @@ def _prepare_mlx_gguf_export_directory(
                 raise RuntimeError(
                     f"Unsloth: duplicate tensor name after GGUF rewrite: {new_name}"
                 )
-            # Equal-sized axes permute unseen, and the later MoE pass would invert the tensor a second time.
+            # Judge by which candidate won, not the shape: equal-sized axes permute unseen, and an adjacent-axis move is
+            # its own inverse, so a second inversion in the later MoE pass would be accepted, leaving the tensor
+            # transposed off HF layout.
             if relaid_out is not None and changed and any(
                 _mlx_arrays_match(tensor, candidate)
                 for candidate in _vlm_gguf_layout_candidates(name, original_tensor)
@@ -16744,7 +17448,7 @@ def _prepare_mlx_gguf_export_directory(
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
-            # mx.load() arrays may be file-backed; saving over the source can truncate them before they materialize.
+            # mx.load() arrays may be file-backed; saving over the source can truncate them before they materialize, so write beside and replace.
             mx.eval(*updated.values())
             tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
             mx.save_safetensors(str(tmp_file), updated, metadata={"format": "mlx"})
@@ -16774,7 +17478,8 @@ def _prepare_mlx_gguf_export_directory(
     return rewritten
 
 
-# llama.cpp cannot map mlx-lm's stacked SwitchLinear names; try legacy leaf names first, identity last.
+# mlx-lm stacks per-expert HF tensors into one SwitchLinear name llama.cpp cannot map; try legacy leaf names first and
+# identity last, since only they name tensors the converter reads.
 _MOE_EXPERT_GROUPS = ("experts", "mlp")
 _MOE_EXPERT_LEAF_ALIASES = (
     {"gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"},
@@ -16815,12 +17520,21 @@ def _mlx_stacked_expert_tensor_names(model, tensor_names):
 
 @contextlib.contextmanager
 def _mlx_module_state_restored(modules):
-    """Restores each module's own dict entries and attributes, not state inside objects it references."""
+    """Restores each mlx module's dict entries (also inside plain lists and dicts) and plain attributes on exit; state
+    inside plain objects it merely references is not reached."""
     state = [(module, dict(module) if isinstance(module, dict) else None,
               dict(vars(module))) for module in modules]
+    pending, held = [value for _, items, _ in state for value in (items or {}).values()], []
+    while pending:
+        if isinstance(value := pending.pop(), list) or type(value) is dict:  # a Module is a dict too
+            held.append((value, value.copy()))
+            pending += value.values() if type(value) is dict else value
     try:
         yield
     finally:
+        for value, items in held:
+            value.clear()
+            (value.update if type(value) is dict else value.extend)(items)
         for module, items, attributes in state:
             if items is not None:
                 # Through `dict`: `Module.update` reads a nested parameter tree.
@@ -16831,7 +17545,7 @@ def _mlx_module_state_restored(modules):
 
 
 class _MlxReplayedSanitizers:
-    """Gemma 3 drops lm_head when handed no lm_head.weight, so model modules are restored after each replay."""
+    """Replays sanitizers in order without changing any model module; Gemma 3 ties its head and drops lm_head when handed no lm_head.weight."""
 
     def __init__(self, owners, held):
         self.owners = tuple(owners)
@@ -16841,12 +17555,14 @@ class _MlxReplayedSanitizers:
         with _mlx_module_state_restored(self.held):
             for owner in self.owners:
                 weights = owner.sanitize(weights)
+                # A failed replay writes nothing: the export is then what it was without this pass.
                 if not isinstance(weights, Mapping):
                     raise TypeError("sanitize did not return a mapping")
             return weights
 
 
 def _mlx_moe_sanitizers(model):
+    """Sanitizers that may own an MoE block's expert stacking, composition first."""
     owners = []
     for owner in (model, getattr(model, "vision_tower", None),
                   getattr(model, "language_model", None),
@@ -16863,7 +17579,8 @@ def _mlx_moe_sanitizers(model):
 
 
 def _mlx_moe_sanitized_probe(sanitizer, probe):
-    """mlx-vlm's in-place += on norm weights would write through to shared cached markers, so copy 1-D ones."""
+    """Copy 1-D probe tensors when the sanitizer writes in place, since mlx-vlm's += on norm weights writes through to
+    shared shape-cached markers; wider copies would cost a synchronization."""
     if _mlx_sanitizer_writes_in_place(sanitizer):
         probe = {
             name: mx.array(tensor) if getattr(tensor, "ndim", 0) == 1 else tensor
@@ -16880,7 +17597,8 @@ def _mlx_augmented_assignment(instruction):
 
 
 def _mlx_sanitizer_writes_in_place(sanitizer):
-    """Read from bytecode, since measuring would cost the synchronization this avoids."""
+    """Check whether the sanitizer's bytecode has an augmented assignment that may write through, read from bytecode
+    since measuring would cost the synchronization this avoids."""
     if getattr(sanitizer, "_writes_in_place", None) is None:
         sanitizer._writes_in_place = any(
             _mlx_augmented_assignment(instruction)
@@ -16908,13 +17626,16 @@ _NGRAM_PARTS, _NGRAM_PARTS_ON_THE_HUB = ".ngram_embedding.shards.", ".ngram_embe
 
 
 def _mlx_moe_dropped_the_gguf_namespace_in_the_tower(name, renamed):
-    """llama.cpp's converter strips `language_model.` and looks the rest up under `model.`."""
+    """Whether this rename keeps a text tower but drops the namespace llama.cpp maps it
+    under: the converter strips `language_model.` and looks the rest up under `model.`,
+    so a rename off `language_model.model.` moves the tensor out of the tables."""
     return (name.startswith(_GGUF_TEXT_TOWER_NAMESPACE + ".")
             and renamed.startswith("language_model.")
             and not renamed.startswith(_GGUF_TEXT_TOWER_NAMESPACE + "."))
 
 
 def _mlx_moe_parent_substitutions(renames):
+    """The module relocations a set of proved renames is made of."""
     substitutions = [("", "")]
     for name, renamed in renames.items():
         head = len(os.path.commonprefix([name, renamed]))
@@ -16926,6 +17647,7 @@ def _mlx_moe_parent_substitutions(renames):
 
 
 def _mlx_moe_probe_tensor(shape, value):
+    """A tiny marker of the same rank as a per-expert slice."""
     return mx.full(tuple(min(dim, 2) for dim in shape), value, dtype=mx.float32)
 
 
@@ -16943,6 +17665,7 @@ def _mlx_moe_probe_is_stacked_in_order(stacked, num_experts):
 
 
 def _candidate_mlx_moe_unstack_plans(stacked, parents=(("", ""),)):
+    """Yield per-expert naming plans to try, most trustworthy first."""
     for parent in parents:
         for group in _MOE_EXPERT_GROUPS:
             for leaf_alias in _MOE_EXPERT_LEAF_ALIASES:
@@ -16957,6 +17680,7 @@ def _candidate_mlx_moe_unstack_plans(stacked, parents=(("", ""),)):
 
 
 def _build_mlx_moe_expert_unstack_plan(model, stacked, staged, parents=(("", ""),)):
+    """Recover per-expert HF names, then prove them by replaying sanitize()."""
     sanitizers = _mlx_moe_sanitizers(model)
     # Sanitizers read non-expert weights too, so replay against the whole checkpoint.
     others = {name: tensor for name, tensor in staged.items() if name not in stacked}
@@ -16988,6 +17712,7 @@ _MOE_VOCABULARY_CALLS = 2
 
 
 def _mlx_sanitizer_own_functions(found, package, mentioned):
+    """The package's own functions one global name reaches, only those named beside a class."""
     def owned(value):
         return (inspect.isfunction(value)
                 and (getattr(value, "__module__", "") or "").split(".")[0] == package)
@@ -16999,7 +17724,7 @@ def _mlx_sanitizer_own_functions(found, package, mentioned):
 
 
 def _mlx_sanitizer_code(sanitizers):
-    """Stays in the model's own package: walking into mlx or numpy would add a vocabulary of everything."""
+    """Collect the code objects a sanitizer reaches within the model's own package; walking into mlx or numpy would add a vocabulary of everything and prove nothing."""
     reached, walked = [], set()
 
     def walk(function, calls):
@@ -17012,7 +17737,8 @@ def _mlx_sanitizer_code(sanitizers):
             return
         package = (getattr(function, "__module__", "") or "").split(".")[0]
         namespace = getattr(function, "__globals__", None) or {}
-        # Before Python 3.12 (PEP 709) a comprehension has its own code object, hiding names from co_names.
+        # Descend into nested code objects: before PEP 709 (3.12) a comprehension has its own code object, hiding from
+        # co_names the helper a rename is spelled in.
         names, mentioned, pending = [], set(), [code]
         while pending:
             current = pending.pop(0)
@@ -17061,7 +17787,7 @@ def _mlx_sanitizer_vocabulary(sanitizers):
 
 
 def _mlx_sanitizer_fusion_groups(sanitizers):
-    """Each tuple of names a sanitizer holds is one fuser's inputs in concatenation order."""
+    """Each tuple of names a sanitizer holds is one fuser's inputs in concatenation order, so the tuple itself is the group."""
     def named(obj):
         return (isinstance(obj, tuple) and 1 < len(obj) <= _MOE_SPLIT_PARTS
                 and len(set(obj)) == len(obj)
@@ -17081,13 +17807,14 @@ def _mlx_sanitizer_fusion_groups(sanitizers):
 
 
 def _mlx_moe_rename_candidates(vocabulary, names, ubiquity=_MOE_VOCABULARY_UBIQUITY):
-    """A ubiquity of 1 offers every fragment, which is right once names is already narrowed."""
+    """Return substitutions to try, as (replaced, replacement) pairs; ubiquity of 1 offers every fragment, right once names is already narrowed."""
     limit = max(1, int(len(names) * ubiquity))
     for replaced in vocabulary:
         carried = [name for name in names if replaced in name]
         if not carried:
             continue
-        # A fragment on most tensors is skipped unless every carrier starts with it, as in a relocated namespace.
+        # A fragment on most tensors names the checkpoint's shape, not a block layout, unless every carrier starts with
+        # it, as in a relocated namespace such as qwen4_exp.
         relocation = len(carried) > limit
         if relocation and not all(name.startswith(replaced) for name in carried):
             continue
@@ -17106,6 +17833,7 @@ def _mlx_moe_rename_candidates(vocabulary, names, ubiquity=_MOE_VOCABULARY_UBIQU
 
 
 def _mlx_moe_renamed(names, replaced, replacement):
+    """Apply one substitution, keeping only the names it changes."""
     renamed = {}
     for name in names:
         if replaced in name:
@@ -17115,11 +17843,13 @@ def _mlx_moe_renamed(names, replaced, replacement):
     return renamed if len(set(renamed.values())) == len(renamed) else {}
 
 
-# Tensor n is marked base + n * spread; two unlike probes tell a constant offset from a scale or swap.
+# Two probes as (base, spread), tensor n marked base + n * spread: one probe cannot tell a doubled 1-D tensor from an
+# offset one; two alike cannot tell a constant from a swap.
 _MOE_PROBE_MARKERS = ((3.0, 1.0), (5.0, 7.0))
 
 def _mlx_moe_replay_marker(shape, value):
-    """1-D markers stay whole, since a truncated corner would read a shift as a constant."""
+    """Build a replay marker: 1-D markers are kept whole, since a truncated corner would read a shift as a constant;
+    wider ones are truncated and counted, not filled, so axis moves still show."""
     if len(shape) == 1:
         return mx.full(shape, value, dtype=mx.float32)
     shape = tuple(min(dim, 2) for dim in shape)
@@ -17148,12 +17878,13 @@ def _mlx_moe_constant_offset(sanitized, marker):
         return None
 
 
-# Axis moves as (source, destination), HF to MLX, e.g. Kimi Linear's KDA convolutions.
+# Axis pairs an mlx-lm sanitizer moves, as (source, destination) HF to MLX: Kimi Linear stores KDA convolutions (d_inner, d_conv, 1) for (d_inner, 1, d_conv).
 _MOE_TENSOR_LAYOUTS = ((2, 1), (1, 0), (2, 0))
 
 
 def _mlx_moe_replay_match(sanitized, marker):
-    """Returns (added constant, axis move), or None when neither explains the change."""
+    """Describe what a sanitizer did to one marker: an added constant and an axis move, or None; measured with the name,
+    since a re-laid-out tensor cannot be inverted by renaming."""
     if sanitized is marker:
         return 0.0, None
     if sanitized is None:
@@ -17173,6 +17904,8 @@ def _mlx_moe_replay_match(sanitized, marker):
 
 
 def _mlx_moe_replayed_corrections(sanitizers, proposal, staged, markers=None, required=()):
+    """For each saved tensor a sanitizer still produces, the correction that produced it, e.g. step3p5's norm weight one
+    greater or Kimi Linear's KDA convolutions transposed."""
     markers = {} if markers is None else markers
     for sanitizer in sanitizers:
         corrections, replays = {}, []
@@ -17189,6 +17922,7 @@ def _mlx_moe_replayed_corrections(sanitizers, proposal, staged, markers=None, re
             except Exception:
                 replays = []
                 break
+            # Nothing below recovers a missing name, so bail on the first replay.
             if not required <= set(sanitized):
                 replays = []
                 break
@@ -17208,6 +17942,7 @@ def _mlx_moe_replayed_corrections(sanitizers, proposal, staged, markers=None, re
 
 
 def _completed_mlx_moe_rename_candidate(candidate, corrections, unproven, vocabulary, replay):
+    """Finish a candidate with a second substitution on what it missed."""
     for replaced, replacement in _mlx_moe_rename_candidates(
         vocabulary, [candidate[name] for name in unproven], ubiquity=1
     ):
@@ -17230,7 +17965,7 @@ def _completed_mlx_moe_rename_candidate(candidate, corrections, unproven, vocabu
     return candidate, corrections
 
 
-# Parts per merge; widening costs a vocabulary factor per part.
+# Splits here are two-part (gate/up, MLA key/value); DBRX's per-expert split belongs to the stack family; widening costs a vocabulary factor per part.
 _MOE_MERGE_PARTS = 2
 _MOE_MERGE_PROBE_WIDTHS = (2, None)
 _MOE_MERGE_ROUNDS = 4
@@ -17239,17 +17974,19 @@ _MOE_MERGE_KEPT = ((None,), 0, False)
 
 
 def _mlx_moe_moved_shape(shape, layout):
+    """The shape a part has once the sanitizer's axis move is undone."""
     if layout is None:
         return tuple(shape)
     return tuple(mx.moveaxis(mx.zeros(tuple(shape)), layout[1], layout[0]).shape)
 
 
 def _mlx_moe_group_recipe(parts, recipe):
+    """A group's recipe: the merge, or the identity for a lone part."""
     return (parts,) + (recipe if len(parts) > 1 else _MOE_MERGE_KEPT)
 
 
 def _mlx_moe_merged(parts, recipe):
-    """A share means the sanitizer fused several tensors into one part, so the result is one slice of it."""
+    """Rebuild the checkpoint tensor from split parts; a share means the sanitizer fused several tensors into one part, so the result is only one slice of it."""
     _, layouts, axis, flattened, *share = recipe
     merged = mx.concatenate(
         [
@@ -17296,7 +18033,7 @@ def _mlx_moe_merge_recipes(shapes):
 
 
 def _mlx_moe_merge_groups(staged, substitutions):
-    """Parts follow substitution order: checkpoint order could collect a layer's parts the other way round."""
+    """Group staged tensors by each substituted name, in substitution order rather than checkpoint order, which would collect a layer's parts the other way round."""
     groups = {}
     for name in staged:
         for rank, (replaced, replacement) in enumerate(substitutions):
@@ -17312,6 +18049,7 @@ def _mlx_moe_merge_groups(staged, substitutions):
 
 
 def _mlx_moe_merge_arrivals(staged, vocabulary):
+    """For each staged name, the names one substitution could restore it to."""
     arrivals = {}
     for replaced, replacement in _mlx_moe_rename_candidates(vocabulary, list(staged)):
         for name, target in _mlx_moe_renamed(staged, replaced, replacement).items():
@@ -17322,7 +18060,7 @@ def _mlx_moe_merge_arrivals(staged, vocabulary):
 
 def _proved_mlx_moe_merge_recipe(sanitizer, staged, groups, recipes, width,
                                  native=False):
-    """Yields (recipe, None) when proved, or (None, name) for a tensor the sanitizer wanted and did not find."""
+    """Return the recipe under which the sanitizer reproduces every merged part, or else the name of a tensor it wanted and did not find."""
     merged_parts = {part for parts in groups.values() for part in parts}
     others, floor_probe = {}, {}
     for position, (name, tensor) in enumerate(staged.items()):
@@ -17333,7 +18071,7 @@ def _proved_mlx_moe_merge_recipe(sanitizer, staged, groups, recipes, width,
             others[name] = marker
     # The floor: a sanitizer can drop a sibling once the fused tensor is present.
     try:
-        # `floor_probe` shares markers with `others`; the probe helper shields them from a sanitizer's in-place `+=`.
+        # Must use the probe helper: `floor_probe` shares marker objects with `others`, so an in-place `+=` measures the floor one step ahead.
         floor = _mlx_moe_sanitized_probe(sanitizer, floor_probe)
     except Exception:
         return
@@ -17421,7 +18159,8 @@ def _mlx_moe_restored_module(name):
 
 def _completed_mlx_moe_merge_plan(sanitizers, staged, arrivals, groups, substitutions,
                                   recipe):
-    """mlx-vlm 0.7.8 expert helpers skip a missing sibling, so siblings join only while replay proves it."""
+    """mlx-vlm 0.7.8 expert helpers skip a missing sibling and accept <name>.weight, so the plan extends to siblings and
+    drops .weight only while replay still proves it."""
     modules = {_mlx_moe_restored_module(target) for target in groups}
     claimed = {part for parts in groups.values() for part in parts}
     tried = set(substitutions)
@@ -17453,6 +18192,7 @@ def _completed_mlx_moe_merge_plan(sanitizers, staged, arrivals, groups, substitu
 
 def _proved_mlx_moe_merge_plan(sanitizers, staged, arrivals, target, substitutions,
                                attempted):
+    """The rewrite one set of substitutions proves, completed from what it fails on."""
     count = len(substitutions)
     for _ in range(_MOE_MERGE_ROUNDS):
         groups = _mlx_moe_merge_groups(staged, substitutions)
@@ -17468,6 +18208,7 @@ def _proved_mlx_moe_merge_plan(sanitizers, staged, arrivals, target, substitutio
             if len(group) > 1
         ):
             return None
+        # Keyed by the grouping, not the target, and only once worth replaying.
         grouping = tuple(sorted((t, tuple(g)) for t, g in groups.items()))
         if grouping in attempted:
             return None
@@ -17494,7 +18235,7 @@ def _proved_mlx_moe_merge_plan(sanitizers, staged, arrivals, target, substitutio
 
 
 def _build_mlx_moe_merge_plan(model, staged, sanitizers=None):
-    """Recovers tensors a sanitizer split, such as GraniteMoE's fused gate/up projection."""
+    """Recover checkpoint tensors a sanitizer split into several staged ones, such as GraniteMoE's fused gate/up projection, which no rename reaches."""
     owned = _mlx_moe_sanitizers(model)
     vocabulary = _mlx_sanitizer_vocabulary(owned)
     if not vocabulary:
@@ -17524,6 +18265,7 @@ def _build_mlx_moe_merge_plan(model, staged, sanitizers=None):
 
 
 class _MlxRelabelledSanitizer:
+    """A sanitizer relabelled to spell its output the way a proved rename does."""
 
     def __init__(self, inner, renames):
         self.inner, self.renames = inner, renames
@@ -17535,10 +18277,12 @@ class _MlxRelabelledSanitizer:
 
 
 def _build_mlx_moe_renamed_merge_plan(model, staged, renames):
-    """Covers splits that also relocate (Qwen3-VL-MoE): a merge is one substitution away only once renamed."""
+    """Build the merges still needed after renames are proved, for when splitting plus relocating leaves no staged name
+    one substitution from the checkpoint's but the proved name is one away, as in Qwen3-VL-MoE."""
     if not renames:
         return {}
     renamed = {renames.get(name, name): tensor for name, tensor in staged.items()}
+    # Two staged tensors under one name is not a checkpoint.
     if len(renamed) != len(staged):
         return {}
     merges = _build_mlx_moe_merge_plan(
@@ -17558,7 +18302,8 @@ def _build_mlx_moe_renamed_merge_plan(model, staged, renames):
 
 
 def _mlx_moe_expert_stacks(staged):
-    """DBRX builds expert names with f-strings, so a run of indices identifies the group, not a fragment."""
+    """Find groups of staged names alike but for one component spelling a run of experts; DBRX builds them with
+    f-strings, so no fragment stands for the index and the run identifies them."""
     runs = {}
     for name in staged:
         components = name.split(".")
@@ -17573,7 +18318,7 @@ def _mlx_moe_expert_stacks(staged):
 
 
 def _mlx_moe_stack_recipes(rank, count):
-    """Parts all share one layout, so the search is layouts times axes, not layouts to the expert count."""
+    """Yield every concatenation recipe for the parts of one split, all arranged alike, so the search is layouts times axes, not layouts to the expert count."""
     choices = [None] + [layout for layout in _MOE_TENSOR_LAYOUTS
                         if max(layout) < rank]
     for layout in choices:
@@ -17586,6 +18331,7 @@ def _mlx_moe_stack_recipes(rank, count):
 
 def _proved_mlx_moe_expert_stack(sanitizers, staged, heads, tail, fragment,
                                  recipes):
+    """The rewrite one fragment proves, for every group of experts it names."""
     stripped = fragment.strip(".")
     if not stripped or "." in stripped:
         return None
@@ -17599,6 +18345,7 @@ def _proved_mlx_moe_expert_stack(sanitizers, staged, heads, tail, fragment,
                     break
                 target = target[: -len(".weight")]
             groups[target] = parts
+        # Short when the spelling did not apply to every head.
         if len(groups) != len(heads):
             continue
         # A group cannot rebuild its own part, and the floor holds the parts out.
@@ -17622,6 +18369,7 @@ def _proved_mlx_moe_expert_stack(sanitizers, staged, heads, tail, fragment,
 
 
 def _build_mlx_moe_expert_stack_plan(model, staged):
+    """Recover a checkpoint tensor a sanitizer split into one tensor per expert; DBRX's parts differ only by index, so a run of indices identifies the group."""
     sanitizers = _mlx_moe_sanitizers(model)
     vocabulary = _mlx_sanitizer_vocabulary(sanitizers)
     if not vocabulary:
@@ -17653,7 +18401,8 @@ _MOE_SPLIT_PARTS = 4
 
 
 def _mlx_moe_split_recipes(rank, count):
-    """Tries both directions of each axis move, since a split applies the move to the parts it hands over."""
+    """Yield every way one staged tensor could be the concatenation of count parts, trying both directions of each axis
+    move, since a split applies the move to the parts it hands over."""
     moves = [layout for layout in _MOE_TENSOR_LAYOUTS if max(layout) < rank]
     # Moved layouts first, identity last: where both replay the moved one is right.
     for layout in moves + [(after, before) for before, after in moves] + [None]:
@@ -17662,6 +18411,7 @@ def _mlx_moe_split_recipes(rank, count):
 
 
 def _proved_mlx_moe_name_split(sanitizer, staged, source, proposals, recipes):
+    """Return the naming and recipe under which the sanitizer fuses new-named parts into source, so the one tensor they were built into must come back."""
     others = {name: mx.full(tuple(tensor.shape), float(position), dtype=mx.float32)
               for position, (name, tensor) in enumerate(staged.items())
               if name != source}
@@ -17704,7 +18454,8 @@ def _proved_mlx_moe_name_split(sanitizer, staged, source, proposals, recipes):
 
 
 def _build_mlx_moe_name_split_plan(model, staged, claimed):
-    """Recovers tensors a sanitizer fused into one, as glm5_next does with a layer's three KDA convolutions."""
+    """Recover checkpoint tensors a sanitizer fused into one staged tensor, as glm5_next does with a layer's three KDA
+    convolutions; each part is a share of its source."""
     sanitizers = _mlx_moe_sanitizers(model)
     groups = _mlx_sanitizer_fusion_groups(sanitizers)
     if not groups:
@@ -17715,6 +18466,7 @@ def _build_mlx_moe_name_split_plan(model, staged, claimed):
         if source in claimed or _kept_for_the_gguf_converter(source):
             continue
         rank = len(staged[source].shape)
+        # Names first: string work, unlike a replay.
         proposals = []
         for group, fragments in groups:
             for replaced in fragments:
@@ -17743,7 +18495,8 @@ def _build_mlx_moe_name_split_plan(model, staged, claimed):
 
 
 def _mlx_moe_merge_placement(files, merges):
-    """Rewriting a shard drops its parts, so each merge goes to the first shard holding any of its parts."""
+    """Return which shard receives each merged tensor and which holds each part; rewriting a shard drops the parts it
+    held, so a merge goes to the first shard holding its parts."""
     owned, owner, anchors = {}, {}, {}
     if merges:
         consumed = {part for parts, *_ in merges.values() for part in parts}
@@ -17759,7 +18512,8 @@ def _mlx_moe_merge_placement(files, merges):
 
 
 def _mlx_moe_written_order(files, plan, merges, owned):
-    """Read-back order depends only on names, so one-byte files stand in for the checkpoint."""
+    """Return every name the rewrite writes, in read-back order; probed by writing one-byte files, since order depends
+    only on names, so the checkpoint is not written again."""
     consumed = {part for parts, *_ in merges.values() for part in parts}
     order = []
     with tempfile.TemporaryDirectory() as directory:
@@ -17780,7 +18534,7 @@ def _mlx_moe_written_order(files, plan, merges, owned):
 
 
 def _mlx_moe_shard_merges(file, tensors, owner, owned):
-    """A function rather than a block, so the loaded shards are released on return."""
+    """Build every merged tensor one shard receives from the shards holding its parts; a function rather than a block, so those shards are released on return."""
     built, loaded = {}, {}
     for target, recipe in owned.items():
         parts = recipe[0]
@@ -17800,7 +18554,8 @@ def _mlx_moe_shard_merges(file, tensors, owner, owned):
 
 
 def _mlx_moe_rewritten_checkpoint(staged, plan, offsets, layouts, merges):
-    """Returns None if two names collide: they would land in different shards and the index picks by position."""
+    """Return the names and tensors the rewrite writes, or None if two collide, since colliding reconstructions land in
+    different shards and the index picks one by position."""
     consumed = {part for parts, *_ in merges.values() for part in parts}
     written = {
         target: _mlx_moe_merged([staged[part] for part in recipe[0]], recipe)
@@ -17827,7 +18582,9 @@ def _mlx_moe_rewritten_checkpoint(staged, plan, offsets, layouts, merges):
 
 def _confirmed_mlx_moe_rewrite(sanitizers, files, plan, offsets, layouts, merges,
                                restored=(), owned=None):
-    """Compares all tensors at once, not markers, which bfloat16 cannot tell apart."""
+    """Check whether replaying the whole rewrite returns the staged checkpoint, compared on tensors rather than markers
+    (bfloat16 cannot tell them apart) and all at once; the sanitizer's own losses are excluded, but every claimed
+    tensor must come back."""
     claimed = set(plan) | set(offsets) | set(layouts)
     claimed.update(part for parts, *_ in merges.values() for part in parts)
     order = _mlx_moe_written_order(files, plan, merges, owned or {})
@@ -17845,7 +18602,7 @@ def _confirmed_mlx_moe_rewrite(sanitizers, files, plan, offsets, layouts, merges
                 produced[part] = ()
         for target, (parts, *_) in merges.items():
             produced[parts[-1]] = (target,)
-        # Replayed in both orders, since sanitize may depend on the order of names.
+        # Replaying reversed falsifies the assumption that sanitize reads a mapping.
         forwards = _replayed_mlx_moe_rewrite(
             sanitizer, files, plan, offsets, layouts, merges, produced, required,
             order, reverse=False)
@@ -17863,6 +18620,7 @@ def _confirmed_mlx_moe_rewrite(sanitizers, files, plan, offsets, layouts, merges
 
 
 def _mlx_moe_floor_names(sanitizer, files, claimed):
+    """Every staged name the rewrite has to hand back, or None if it cannot run."""
     required = set()
     try:
         floor = sanitizer.sanitize(_mlx_staged_checkpoint(files))
@@ -17883,7 +18641,9 @@ _MOE_REWRITE_COLLIDES = object()
 
 def _replayed_mlx_moe_rewrite(sanitizer, files, plan, offsets, layouts, merges,
                               produced, required, order, reverse, mirrored=None):
-    """None means failure; run one replay at a time, since each holds every shard."""
+    """Replay the rewrite once against the shards, returning the residue they cannot account for, compared with
+    mirrored; None means failure, and _MOE_REWRITE_COLLIDES means one name is wanted twice; one replay at a time,
+    since each holds every shard."""
     try:
         written = _mlx_moe_rewritten_checkpoint(
             _mlx_staged_checkpoint(files), plan, offsets, layouts, merges)
@@ -17920,6 +18680,8 @@ def _replayed_mlx_moe_rewrite(sanitizer, files, plan, offsets, layouts, merges,
 
 
 def _kept_mlx_moe_residue(unaccounted, mirrored, name, tensor):
+    """Keep a residue for the other replay, or check it against what that replay left; a name the other replay never
+    produced is a disagreement, and names are checked before values."""
     if mirrored is None:
         unaccounted[name] = tensor
         return True
@@ -17938,6 +18700,7 @@ def _mlx_tensor_held(tensor):
 
 
 def _build_mlx_moe_rename_plan(model, staged, split_plan, exclude=()):
+    """Recover names and values a sanitizer changed, proving each by replaying it."""
     sanitizers = _mlx_moe_sanitizers(model)
     vocabulary = _mlx_sanitizer_vocabulary(sanitizers)
     if not vocabulary:
@@ -17951,6 +18714,7 @@ def _build_mlx_moe_rename_plan(model, staged, split_plan, exclude=()):
                 tuple(staged[name].shape)[1:], dtype=staged[name].dtype
             )
 
+    # One cache for the whole search: every candidate re-marks the same shapes.
     markers = {}
 
     def replay(proposal, required=frozenset()):
@@ -17963,7 +18727,7 @@ def _build_mlx_moe_rename_plan(model, staged, split_plan, exclude=()):
     claimed_names = frozenset(claimed)
 
     def produced_once(proposal):
-        """Two tensors given the same produced name would reach the replay as a single probe entry."""
+        """True if every produced name is distinct from the others and from the split's; two names landing on one reach the replay through a single probe entry."""
         produced = proposal.values()
         return len(set(produced)) == len(proposal) and claimed_names.isdisjoint(produced)
 
@@ -18019,7 +18783,7 @@ def _build_mlx_moe_rename_plan(model, staged, split_plan, exclude=()):
     return renames, constants, layouts
 
 
-# Projections llama.cpp maps under `model.layers.{bid}.`; deliberately wider than one architecture needs.
+# Per-layer projections llama.cpp maps under `model.layers.{bid}.` (mlx-lm spelling); deliberately wider than any one architecture needs.
 _GGUF_MAPPED_LAYER_LEAVES = frozenset((
     "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
     "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
@@ -18027,7 +18791,8 @@ _GGUF_MAPPED_LAYER_LEAVES = frozenset((
 
 
 def _kept_for_the_gguf_converter(name):
-    """Errs towards keeping, as dropping a name the converter reads breaks exports."""
+    """Check whether a name is left alone: judged from the HF layer prefix since exact matching needs llama.cpp's
+    per-architecture table; errs towards keeping, as dropping a name the converter reads breaks exports."""
     parts = name.split(".")
     return (len(parts) > 4 and parts[0] == "model" and parts[1] == "layers"
             and parts[2].isdigit()
@@ -18035,6 +18800,7 @@ def _kept_for_the_gguf_converter(name):
 
 
 def _mlx_staged_checkpoint(files):
+    """Every staged tensor, read afresh from the shards."""
     staged = {}
     for file in files:
         staged.update(mx.load(str(file)))
@@ -18127,8 +18893,10 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
 def _prepare_moe_gguf_export_directory(
     path, model=None, source_norm_offsets=_UNMEASURED, source_layouts=()
 ):
+    """Restore the MoE tensor names and values llama.cpp converters read."""
     path = Path(path)
     files = sorted(path.glob("*.safetensors"))
+    # One shared measurement, so the two passes cannot disagree about the source.
     if source_norm_offsets is _UNMEASURED:
         source_norm_offsets = _mlx_sanitizer_norm_offsets(model)
     plan, offsets, layouts, merges = _plan_mlx_moe_gguf_rewrite(
@@ -18155,6 +18923,7 @@ def _prepare_moe_gguf_export_directory(
                 name_map[part] = ()
 
     for file in files:
+        # One shard at a time: the mx.eval below materializes all of it.
         tensors = mx.load(str(file))
         if file not in owned and not any(
             name in plan or name in offsets or name in layouts or name in consumed
@@ -18233,7 +19002,7 @@ _MODEL_WEIGHT_SUFFIXES = (
     ".pth",
 )
 _MODEL_SIDECAR_SUFFIXES = (".json", ".jinja", ".model", ".txt", ".py")
-# Merged saves emit MLX weights: a copied GPTQ/AWQ descriptor would mis-detect the export as packed.
+# Merged saves emit MLX weights, so a copied GPTQ/AWQ descriptor would mis-detect the export as packed.
 _PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json"})
 
 
@@ -18244,7 +19013,8 @@ def _asset_link_stays_in_the_model(file, source):
 
 @contextlib.contextmanager
 def _detached_detokenizer(processor):
-    """transformers deep-copies processor attributes to serialize, and the naive detokenizer cannot be copied."""
+    """Detach mlx-vlm's streaming detokenizer during the block: transformers deep-copies processor attributes to
+    serialize, and the naive one (tiktoken tokenizers such as Kimi) cannot be copied."""
     detokenizer = vars(processor).pop("detokenizer", None) if hasattr(processor, "__dict__") else None
     try:
         yield
@@ -18386,6 +19156,7 @@ def _save_vlm_processor_assets(processor, path, sources=()):
 
 
 def _copy_source_sidecars(src_path, path):
+    """Copy non-weight source sidecars that tokenizer/model saves may omit."""
     copied = 0
     src_path = Path(src_path)
     path = Path(path)
@@ -18416,7 +19187,9 @@ def _copy_source_sidecars(src_path, path):
         copied += 1
     return copied
 
-# Keep in sync with saving_utils._merge_rounding_mode; MLX installs ship without torch.
+# Same switch, spellings and default as the torch merge (saving_utils._merge_rounding_mode), re-read here since MLX
+# installs ship without torch: "auto" rounds to nearest where that keeps _MLX_MERGE_KEEP of a layer's LoRA, else at
+# random, as nearest drops low-lr LoRA deltas below half a 16-bit step of W.
 _MLX_MERGE_ROUNDING_MODES = ("auto", "nearest", "stochastic")
 _MLX_MERGE_KEEP = 0.98
 _MLX_MERGE_SAMPLE_ROWS = 256
@@ -18473,12 +19246,15 @@ def _mlx_round_merged_weight(w, dtype, key, base):
 
 
 def _merge_on_quantized_grid(base, delta, magnitude, key):
-    """Rounds base + `delta` stochastically on the base's grid; groups that move too far or are nan are requantized."""
+    """``base`` plus the float32 ``delta``, with DoRA's row norms ``magnitude`` or None. A quantized base sits exactly on
+    its grid, so round to nearest takes an update below half a step back out. Keep the grid and round the update up or
+    down at random, by the fraction of a step left over: it then survives on average, except where a code is already at
+    the end of the grid. Groups that move by more than a third of a step, or are nan, are quantized again as mlx-lm does."""
     import copy
     import zlib
     bits, size = base.bits, base.group_size
     seed = zlib.crc32(str(key).encode("utf-8")) ^ _MLX_SR_SEED
-    # Blocks of about a million weights, chained one after the other, bound peak memory.
+    # About a million weights at a time, one block after the other, as each weight takes 50 bytes on the way.
     block, parts = max(1, 2 ** 20 // delta.shape[-1]), []
     for start in range(0, delta.size // delta.shape[-1], block):
         packed, scales, biases, change = (
@@ -18510,7 +19286,11 @@ def _merge_on_quantized_grid(base, delta, magnitude, key):
 
 
 def _fuse_mlx_lora_float32(module, dequantize, key):
-    """Fuse in float32 and round once, as mlx-lm's fuse rounds repeatedly; None leaves the module to its own fuse."""
+    """Fuse an mlx-lm LoRA / DoRA layer in float32 and round the merged weight once to the base dtype, or return None
+    to leave the module to its own fuse. mlx-lm's fuse casts the delta to the 16-bit base dtype before adding it
+    (two roundings) and dequantizes a QLoRA base in 16-bit (three); on NAX GPUs its float32 GEMM also runs as TF32,
+    so the delta is taken on the CPU there. A quantized base kept quantized (merged_4bit) rounds to its own grid, or
+    uses mlx-lm's fuse with UNSLOTH_MERGE_ROUNDING=nearest and for modes other than affine."""
     try:
         from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear, LoRASwitchLinear
         from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
@@ -18535,7 +19315,7 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
         if not dequantize and (args["mode"] != "affine" or _mlx_merge_rounding_mode() == "nearest"):
             return None
         try:
-            # The dtype mlx-lm's fuse writes (the scales dtype, else bf16), taken lazily.
+            # The dtype mlx-lm's fuse writes (the scales dtype, else bf16), taken lazily, and the same weights in float32.
             out_dtype = mx.dequantize(base.weight, base.scales, base.get("biases"), **args).dtype
             weight = mx.dequantize(base.weight, base.scales, base.get("biases"), dtype = mx.float32, **args)
         except (TypeError, ValueError):
@@ -18572,7 +19352,8 @@ def _fuse_mlx_lora_float32(module, dequantize, key):
 
 
 def _fuse_mlx_module(module, dequantize, key=None):
-    """A flagless fuse (ExtendedLmHead) is called as is; save_merged_model dequantizes afterwards."""
+    """Call module.fuse(dequantize=); a flagless fuse (ExtendedLmHead) is called as is, and save_merged_model
+    dequantizes afterwards. Plain mlx-lm LoRA / DoRA layers fuse in float32 with one rounding (key seeds it)."""
     fused = _fuse_mlx_lora_float32(module, dequantize, key)
     if fused is not None:
         return fused
@@ -18603,10 +19384,12 @@ def _model_has_quantized_module(model):
     def _is_quantized(module):
         if isinstance(module, quantized_types):
             return True
-        # Catches MLA's QuantizedMultiLinear and distributed Quantized*Linear, which match no type above.
+        # MLA's QuantizedMultiLinear and distributed Quantized*Linear match none of the checks above; missing one writes
+        # quantized tensors with no load metadata.
         if type(module).__name__.startswith("Quantized"):
             return True
-        # mlx.nn QQLinear matches no check above; it has a packed uint32 weight only after eval().
+        # mlx.nn QQLinear is neither a subclass nor Quantized*-named, so detect a packed uint32 weight, not
+        # bits/group_size alone; it is packed after save_merged_model's eval().
         if hasattr(module, "bits") and hasattr(module, "group_size"):
             weight = getattr(module, "weight", None)
             return weight is not None and weight.dtype == mx.uint32
@@ -18615,7 +19398,7 @@ def _model_has_quantized_module(model):
     return any(_is_quantized(module) for _, module in model.named_modules())
 
 
-# Must match the loader's runtime-quantization defaults.
+# The loader's runtime-quantization defaults; using them keeps save- and load-quantized models on the same grid.
 _MERGED_SAVE_QUANT_BITS = 4
 _MERGED_SAVE_QUANT_GROUP_SIZE = 64
 _MERGED_SAVE_QUANT_MODE = "affine"
@@ -18630,7 +19413,8 @@ def _merged_save_cast_dtypes():
 
 
 def _merged_save_cast_dtype(config):
-    """mlx-lm reads only torch_dtype, but transformers >= 4.56 writes dtype, so both are checked."""
+    """Return the checkpoint dtype as mlx_lm.convert resolves it; mlx-lm reads only torch_dtype, but transformers >=
+    4.56 writes dtype, so both spellings are checked."""
     if not isinstance(config, dict):
         return None
     candidates = [config.get("torch_dtype"), config.get("dtype")]
@@ -18646,7 +19430,8 @@ def _merged_save_cast_dtype(config):
 
 
 def _cast_merged_model_to_config_dtype(model, config):
-    """Cast before quantizing, as mlx_lm.convert does, so float32 scales and norms do not reach a 4-bit file."""
+    """Cast floating parameters to the config dtype before quantizing, as mlx_lm.convert does, so full_finetuning
+    float32 scales, norms and embeddings do not reach a 4-bit file."""
     from mlx.utils import tree_map_with_path
 
     dtype = _merged_save_cast_dtype(config)
@@ -18666,7 +19451,8 @@ def _cast_merged_model_to_config_dtype(model, config):
 
 
 def _quantize_merged_model_for_save(model):
-    """Uses the loader's predicate, not a bare nn.quantize, so embeddings and lm_head are skipped."""
+    """Quantize an unquantized merged model so merged_4bit is really 4-bit, since LoRALinear.fuse only requantizes
+    quantized bases; uses the loader's predicate, not a bare nn.quantize, so embeddings and lm_head are skipped."""
     from mlx_lm.utils import quantize_model
     from .loader import _MLXQuantizationSpec, _compose_mlx_quant_predicate
 
@@ -18679,7 +19465,8 @@ def _quantize_merged_model_for_save(model):
     )
     predicate = _compose_mlx_quant_predicate(model, spec, is_vlm=False)
     config = _get_model_config(model) or {}
-    # A stale grid breaks the reload (KeyError) or is copied over tensors that do not use it.
+    # Any grid here is stale: kept, quantize_model() emits per-layer entries with no top-level group_size (reload raises
+    # KeyError) or copies a populated one over tensors that do not use it.
     config = _strip_mlx_quantization_metadata(config)
     model = _cast_merged_model_to_config_dtype(model, config)
     model, updated_config = quantize_model(
@@ -18691,7 +19478,8 @@ def _quantize_merged_model_for_save(model):
         quant_predicate=predicate,
     )
     if not _model_has_quantized_module(model):
-        # quantize_model() writes the grid from its arguments even when it converted no layer.
+        # quantize_model() writes the grid from its arguments, not from what it converted; incompatible dimensions would
+        # label a full-precision checkpoint 4-bit.
         model._config = _strip_mlx_quantization_metadata(updated_config)
         print(
             "Unsloth: save_method='merged_4bit' could not quantize any layer of "
@@ -18713,30 +19501,9 @@ def _quantize_merged_model_for_save(model):
 _ABSENT = object()
 
 
-def _snapshot_mlx_model_state(model):
-    """Holding these references keeps the originals alive beside the copies, raising peak save memory."""
-    return (model.leaf_modules(), model.parameters(),
-            getattr(model, "_config", _ABSENT))
-
-
-def _restore_mlx_model_state(model, snapshot):
-    """Undo the save-time cast and quantize; the LoRA fuse stays on purpose."""
-    leaf_modules, parameters, config = snapshot
-    model.update_modules(leaf_modules)
-    model.update(parameters)
-    if config is _ABSENT:
-        # Quantizing sets `_config`: left behind, later saves write 4-bit metadata over full-precision weights.
-        try:
-            delattr(model, "_config")
-        except AttributeError:
-            pass
-    else:
-        model._config = config
-    mx.clear_cache()
-
-
 def live_state(model):
-    """`model.state` minus unread modules, unless the model itself holds arrays: a copy would lose their updates."""
+    """`model.state` without the modules a text-only load left unread: a compiled step or an mx.eval that takes them
+    in reads them. An array held by the model itself needs `model.state`: a step's update to it would stay in the copy."""
     unread = getattr(model, "_unsloth_unread_modules", ())
     if not unread or any(isinstance(value, mx.array) for value in model.values()):
         return model.state
@@ -18758,20 +19525,70 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         model._unsloth_batch_rows.put_back()
 
 
+_SAVED_AT_ONCE = 128 << 20  # bytes
+
+
+def _save_model_files(path, model):
+    """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
+    from mlx_lm.utils import get_total_parameters, make_shards
+
+    names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
+             mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64"}
+    path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
+    size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
+    model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
+    shards, weight_map = make_shards(weights), {}
+    weights.clear()
+    for index in range(len(shards)):
+        shard, shards[index] = shards[index], None
+        file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
+        header, end = {"__metadata__": {"format": "mlx"}}, 0
+        for name, value in shard.items():
+            header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
+        weight_map.update(dict.fromkeys(shard, file))
+        header = json.dumps(header).encode()
+        header += b" " * (-len(header) % 8)
+        with open(path / file, "wb") as stream:
+            stream.write(len(header).to_bytes(8, "little") + header)
+            batch = []
+            for name in list(shard):
+                batch.append(shard.pop(name))
+                if shard and sum(value.nbytes for value in batch) < _SAVED_AT_ONCE:
+                    continue
+                mx.eval(batch)
+                for value in batch:
+                    if value.size:
+                        # Not flat: a dimension is an int32, and one tensor can be over 2 GB.
+                        stream.write(memoryview(mx.contiguous(mx.atleast_1d(value)).view(mx.uint8)))
+                batch, value = [], None
+    index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
+    (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
+
+
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
-    """Fuse LoRA and save an HF-style merged dir; quantize_unquantized is only set by merged_4bit."""
-    from mlx_lm.utils import save_model, create_model_card, dequantize_model
-    from mlx.utils import tree_unflatten
-
+    """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
+    fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
+    (push_to_hub_merged's default, which must keep precision). The caller's model keeps its adapters and quantization."""
     refuse_released_vision(model, "saving")
     if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
+    model.eval()
+    try:
+        with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
+            _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+    finally:
+        mx.clear_cache()
+
+
+def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
+    from mlx_lm.utils import create_model_card, dequantize_model
+    from mlx.utils import tree_unflatten
+
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    restore_after_save = None
 
-    model.eval()
+    # Fuse LoRA weights into base model (mlx-lm pattern)
     packed_only = _packed_only_modules(model)
     fused_linears = [
         (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
@@ -18792,49 +19609,28 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             if unpacked:
                 model._config = _dense_hadamard_pack_config(model._config)
     elif quantize_unquantized and not _model_has_quantized_module(model):
-        # Never write a full-precision merged_4bit save in silence.
+        # If the fuse left nothing to requantize, quantize now or print a notice; never write a full-precision save in silence.
         if _is_vlm_model(model) or _has_vision_config(_get_model_config(model)):
             print(
                 "Unsloth: save_method='merged_4bit' on an unquantized VLM is "
                 "not supported yet — saving at full precision instead. Load "
                 "the VLM quantized (the default) to get a 4-bit merge."
             )
-            # A surviving grid would label this full-precision artifact 4-bit.
+            # A surviving grid would label this full-precision artifact 4-bit; strip what is saved, since
+            # _get_model_config may resolve from model.config or model.args.
             cfg = _get_model_config(model)
             if isinstance(cfg, dict):
                 model._config = _strip_mlx_quantization_metadata(cfg)
         else:
-            # Quantizing rewrites the caller's live model: snapshot before the try, so a failed quantize is undone too.
-            restore_after_save = _snapshot_mlx_model_state(model)
-
-    # `model` is rebound below; this is what the caller still holds.
-    caller_model = model
-    # Float32 masters of float16 full modules save at the checkpoint's float16.
-    full_module_params = [
-        (m, m.parameters()) for _, m in model.named_modules()
-        if getattr(m, "_unsloth_full_module_dtype", None) is not None
-    ]
-    for m, params in full_module_params:
-        m.update(mlx.utils.tree_map(
-            lambda v, d=m._unsloth_full_module_dtype: v.astype(d) if v.dtype == mx.float32 else v,
-            params,
-        ))
-
-    try:
-        if restore_after_save is not None:
             model = _quantize_merged_model_for_save(model)
 
-        de_lora_model = model
+    # Float32 masters of float16 full modules save at the checkpoint's float16.
+    for _, m in model.named_modules():
+        if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
+            m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-        save_model(path, de_lora_model, donate_model=False)
-
-        config = _get_model_config(model)
-    finally:
-        if restore_after_save is not None:
-            _restore_mlx_model_state(caller_model, restore_after_save)
-            restore_after_save = None
-        for m, params in full_module_params:
-            m.update(params)
+    _save_model_files(path, model)
+    config = _get_model_config(model)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
@@ -18857,6 +19653,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
     try:
         create_model_card(path, hf_repo)
     except Exception:
+        # hf_repo missing on Hub — write a minimal card
         readme = path / "README.md"
         if not readme.exists():
             readme.write_text("---\nlibrary_name: mlx\ntags:\n- mlx\n- unsloth\n---\n")
@@ -18865,7 +19662,9 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
 
 def _ensure_hub_repo_visibility(api, repo_id, private):
-    """private=None skips the update; if it fails, False soft-fails and True raises only if confirmed non-private."""
+    """Create the repo, then set visibility: None skips the update; False soft-fails on error since stuck-private is not
+    a leak; True raises on update failure only if repo_info confirms non-private (tokens may lack
+    write:repo_settings)."""
     _create_repo_kwargs = {"repo_id": repo_id, "exist_ok": True}
     if private is not None:
         _create_repo_kwargs["private"] = bool(private)
@@ -18886,6 +19685,7 @@ def _ensure_hub_repo_visibility(api, repo_id, private):
             print(f"Unsloth: Could not update repo visibility ({exc}); continuing.")
             return
 
+        # private=True: verify before blocking the upload.
         try:
             info = api.repo_info(repo_id=repo_id, repo_type="model")
             if bool(getattr(info, "private", False)):
@@ -18903,7 +19703,7 @@ def _ensure_hub_repo_visibility(api, repo_id, private):
         ) from exc
 
 
-# Must match push_to_hub_merged's defaults.
+# Module-level defaults so _caller_wants_commit_metadata can tell an explicit Unsloth default from a caller's own commit string; same as push_to_hub_merged.
 _LORA_DEFAULT_COMMIT_MESSAGE = "Trained with Unsloth"
 _LORA_DEFAULT_COMMIT_DESCRIPTION = "Upload LoRA adapters trained with Unsloth 2x faster"
 
@@ -18919,20 +19719,23 @@ def _push_lora_adapters_to_hub(
     create_pr=False,
     revision=None,
 ):
-    """No save_model fallback: it would overwrite adapters.safetensors with a full model."""
+    """Upload a written LoRA adapter dir with push_to_hub_merged's repo, commit, privacy and tag semantics, minus its
+    save_model fallback, which would overwrite adapters.safetensors with a full model."""
     from huggingface_hub import HfApi
 
     save_directory = Path(save_directory)
     if repo_id is None:
         repo_id = save_directory.name
 
-    # Capture intent before backfilling defaults; upload_large_folder cannot keep commit metadata.
+    # Capture intent before backfilling defaults; Unsloth default strings count as None so a forwarded default is not a
+    # custom request; upload_large_folder cannot keep commit metadata.
     _caller_wants_commit_metadata = bool(
         create_pr
         or commit_message not in (None, _LORA_DEFAULT_COMMIT_MESSAGE)
         or commit_description not in (None, _LORA_DEFAULT_COMMIT_DESCRIPTION)
     )
 
+    # Match push_to_hub_merged's commit conventions so history looks the same across CUDA and MLX backends.
     if commit_message is None:
         commit_message = _LORA_DEFAULT_COMMIT_MESSAGE
     if "Unsloth" not in commit_message:
@@ -18949,7 +19752,7 @@ def _push_lora_adapters_to_hub(
         try:
             from huggingface_hub import ModelCard
             card_path = save_directory / "README.md"
-            # Fresh adapter dirs have no README, so ModelCard.load() would raise and drop the tags.
+            # Seed a minimal card: fresh adapter dirs have no README, so ModelCard.load() would raise and drop the tags.
             if not card_path.exists():
                 card_path.write_text(
                     "---\n"
@@ -18968,11 +19771,13 @@ def _push_lora_adapters_to_hub(
         except Exception as exc:
             print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
 
-    # Allow-list: never push stale merged-model artifacts or GGUF exports to the adapter repo.
+    # Allow-list adapter-relevant files only; prevents accidentally pushing
+    # stale merged-model artifacts or external GGUF exports under the LoRA
+    # adapter repo (data-leak guard for the public-by-default case).
     _lora_allow_patterns = [
         "adapters.safetensors",
         "adapter_config.json",
-        # `adapter_model.safetensors` is left out on purpose: MLX does not write it, so a PEFT file is stale.
+        # `adapter_model.safetensors` is excluded on purpose: MLX writes `adapters.safetensors`, so a PEFT file is stale and would corrupt the remote artifact.
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json",
@@ -18991,7 +19796,7 @@ def _push_lora_adapters_to_hub(
         ".gitattributes",
     ]
 
-    # upload_large_folder is the last resort: it drops commit_message, commit_description and create_pr.
+    # Prefer upload_folder for small LoRA dirs: one commit honours commit_message, create_pr and revision; upload_large_folder is the last-resort fallback.
     try:
         api.upload_folder(
             folder_path=str(save_directory),
@@ -19004,6 +19809,7 @@ def _push_lora_adapters_to_hub(
             allow_patterns=_lora_allow_patterns,
         )
     except (AttributeError, TypeError) as exc:
+        # Refuse to fall back to upload_large_folder when the caller asked for commit metadata it cannot preserve.
         if _caller_wants_commit_metadata:
             raise RuntimeError(
                 "Unsloth: upload_folder() failed but commit metadata or "
@@ -19037,7 +19843,9 @@ def save_pretrained_merged(
     create_pr=False,
     revision=None,
 ):
-    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision)."""
+    """Mirror CUDA save_pretrained_merged: save_method is lora (adapters, default), merged_16bit (fused, dequantized
+    fp16/bf16 for GGUF), or merged_4bit (keeps base 4-bit or quantizes; unquantized VLMs save full precision);
+    repo_id defaults to the save_directory name."""
     method = (save_method or "lora").lower().replace(" ", "_")
     if method not in ("lora", "merged_16bit", "merged_4bit"):
         raise ValueError(
@@ -19052,13 +19860,16 @@ def save_pretrained_merged(
                 "Unsloth: save_method='lora' but the model has no LoRA "
                 "layers — there's nothing to save. Use 'merged_16bit' instead."
             )
-        # Exclude base weights wrapped by LoRA modules: a reload can leave them trainable.
+        # Keep trainable non-LoRA tensors outside LoRA modules; exclude wrapped base weights inside them so a
+        # reload-trainable q_proj.weight cannot leak into the save.
         trainable = dict(mlx.utils.tree_flatten(model.trainable_parameters()))
         adapter_keys = set(adapter_tensors)
         lora_module_prefixes = tuple(
             f"{name}." for name, _ in iter_mlx_lora_modules(model) if name
         )
-        # Non-base trainable params under a LoRA module (e.g. q_proj.bias) are user state and must be saved.
+        # Route to save_trainable_adapters when an external or non-base trainable param sits under a LoRA module (e.g.
+        # q_proj.bias); _is_base_tensor_inside_lora_module treats wrapped .weight/.scales/.biases (+ .linear.*) as
+        # reload-leaks; everything else under a LoRA prefix is user state.
         has_root_lora_module = any(
             name == "" for name, _ in iter_mlx_lora_modules(model)
         )
@@ -19078,6 +19889,7 @@ def save_pretrained_merged(
         except Exception:
             pass
     else:
+        # merged_16bit dequantizes fused weights to fp16/bf16; merged_4bit keeps the base quantization with LoRA absorbed.
         save_merged_model(
             model, tokenizer, save_directory,
             dequantize=(method == "merged_16bit"),
@@ -19086,7 +19898,8 @@ def save_pretrained_merged(
 
     if push_to_hub:
         if method == "lora":
-            # push_to_hub_merged would save a merged model here and overwrite adapters.safetensors.
+            # LoRA artifacts must not route through push_to_hub_merged: it would fall back to save_merged_model (no
+            # index.json) and overwrite adapters.safetensors.
             _push_lora_adapters_to_hub(
                 save_directory,
                 repo_id=repo_id,
@@ -19113,22 +19926,23 @@ def save_pretrained_merged(
 
 
 def _is_trusted_local_llama_cpp_dir(llama_cpp_folder):
-    """pip install runs the checkout's build backend, so only managed or operator-named checkouts qualify."""
+    """Only a llama.cpp checkout under ~/.unsloth or named by UNSLOTH_LLAMA_CPP_PATH may be pip installed, since that
+    runs its build backend; a CWD-relative ./llama.cpp never qualifies."""
     from unsloth_zoo.llama_cpp import UNSLOTH_HOME
 
     def _canonical(path):
-        # realpath makes a symlinked home (or macOS /tmp) compare equal; normcase handles Windows paths.
+        # Use realpath so a symlinked home (or macOS /tmp, which resolves to /private/tmp) compares equal; normcase handles case-insensitive Windows paths.
         return os.path.normcase(os.path.realpath(path))
 
     def _contains(parent, child):
         parent = _canonical(parent)
-        # The trailing separator stops ~/.unsloth-evil matching ~/.unsloth; join keeps a root parent as /.
+        # A trailing separator stops ~/.unsloth-evil matching inside ~/.unsloth; join with an empty part keeps a root parent as / rather than //.
         return child == parent or child.startswith(os.path.join(parent, ""))
 
     try:
         real_folder = _canonical(llama_cpp_folder)
         if _contains(UNSLOTH_HOME, real_folder): return True
-        # LLAMA_CPP_DEFAULT_DIR uses the variable verbatim while Studio strips it, so trust both spellings.
+        # Trust both raw and stripped spellings of UNSLOTH_LLAMA_CPP_PATH: LLAMA_CPP_DEFAULT_DIR uses it verbatim while Studio strips it.
         raw = os.environ.get("UNSLOTH_LLAMA_CPP_PATH") or ""
         for operator_path in (raw, raw.strip()):
             if operator_path and _contains(operator_path, real_folder): return True
@@ -19139,14 +19953,15 @@ def _is_trusted_local_llama_cpp_dir(llama_cpp_folder):
 
 
 def _install_llama_cpp_macos(llama_cpp_folder=None):
+    """Install llama.cpp on macOS by cloning and building with cmake."""
     import subprocess
     if llama_cpp_folder is None:
-        # Use the managed checkout so nothing is built or installed from the working directory.
+        # Use the managed checkout, not a CWD-relative llama.cpp, so nothing is built or installed from the working directory.
         from unsloth_zoo.llama_cpp import LLAMA_CPP_DEFAULT_DIR
         llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR
 
     def _clone():
-        # Always unslothai/llama.cpp: the prebuilt release's source, else its default branch.
+        # Always unslothai/llama.cpp: the source of the release a prebuilt install would use, else its default branch.
         from unsloth_zoo.llama_cpp import _install_fork_release_source, LLAMA_CPP_FORK_GIT_URL
         if _install_fork_release_source(llama_cpp_folder) is not None: return
         print("Unsloth: Cloning llama.cpp...")
@@ -19158,7 +19973,17 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
     if not os.path.exists(llama_cpp_folder):
         _clone()
     elif not os.path.isfile(os.path.join(llama_cpp_folder, "CMakeLists.txt")):
-        # Only delete our own prebuilt install in a managed location, never a user's own directory.
+        # The folder exists but is not a llama.cpp source tree -- e.g. a prior
+        # prebuilt install left binaries + a marker (and no CMakeLists.txt). cmake
+        # would fail against it, so replace it with a fresh source checkout before
+        # building. A real source tree (CMakeLists.txt present) is kept and rebuilt.
+        #
+        # Only ever delete a directory we recognise as our own managed prebuilt
+        # install (carries UNSLOTH_PREBUILT_INFO.json) AND that lives in a
+        # safe-to-delete location (under ~/.unsloth or the legacy ./llama.cpp).
+        # Reuse the same guards the generic installer uses so a user-pointed
+        # UNSLOTH_LLAMA_CPP_PATH that happens to be a non-source directory is
+        # never wiped out from under the caller.
         from unsloth_zoo.llama_cpp import _is_safe_to_delete, UNSLOTH_PREBUILT_INFO_FILENAME
         is_prebuilt_install = os.path.isfile(
             os.path.join(llama_cpp_folder, UNSLOTH_PREBUILT_INFO_FILENAME)
@@ -19174,7 +19999,7 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
         shutil.rmtree(llama_cpp_folder, ignore_errors=True)
         _clone()
 
-    # Install gguf from the checkout only when it is trusted: pip runs its build code.
+    # Prefer gguf from the cloned repo only when the checkout is trusted; otherwise install the index copy, avoiding an unvetted local build.
     gguf_py_dir = os.path.join(llama_cpp_folder, "gguf-py")
     if os.path.exists(gguf_py_dir) and _is_trusted_local_llama_cpp_dir(llama_cpp_folder):
         subprocess.run(
@@ -19189,11 +20014,13 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
             check=True, capture_output=True,
         )
 
+    # Build with cmake (Metal support on macOS)
     build_dir = os.path.join(llama_cpp_folder, "build")
     print("Unsloth: Building llama.cpp with cmake...")
 
     def _run_build_step(cmd, description):
-        # CalledProcessError would hide the captured build log, so put it in the RuntimeError.
+        # capture_output keeps success quiet, so on failure the captured output goes into the RuntimeError
+        # (CalledProcessError would hide the build log); mirrors llama_cpp.py.
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as exc:
@@ -19211,7 +20038,7 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
     for t in targets:
         target_args += ["--target", t]
 
-    # The web UI is off unless opted in; a build that keeps it retries once without it.
+    # Built without llama-server's web UI unless opted in; a build that keeps it retries once without; see llama_cpp.py.
     from unsloth_zoo.llama_cpp import (
         _llama_cpp_no_ui_flags, _llama_cpp_no_ui_reason,
         _llama_cpp_no_ui_requested, _is_llama_cpp_ui_failure, _llama_cpp_no_ui_notice,
@@ -19225,7 +20052,8 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
                 shutil.rmtree(build_dir)
             _run_build_step(
                 ["cmake", llama_cpp_folder, "-B", build_dir,
-                 # Single-config generators ignore --config Release at build time, leaving unoptimized binaries.
+                 # macOS uses a single-config generator, so the build type must be set at configure time; --config Release at
+                 # build time is ignored, leaving slow unoptimized binaries.
                  "-DCMAKE_BUILD_TYPE=Release",
                  "-DBUILD_SHARED_LIBS=OFF", "-DGGML_METAL=ON",
                  *(no_ui_flags if no_ui else ())],
@@ -19251,7 +20079,8 @@ def _install_llama_cpp_macos(llama_cpp_folder=None):
     print("Unsloth: llama.cpp installed successfully.")
 
 
-# Repackaging suffixes: the imatrix is published against the base model, so these are peeled repeatedly.
+# Suffixes naming a repackaging, not another model; the imatrix is published against the base, so peel repeatedly after
+# the verbatim name (-unsloth-bnb-4bit); bit markers cover -4bit and -4-bit.
 _REPACKAGED_MODEL_SUFFIX = re.compile(
     r"-(?:\d+-?bit|int\d+|bf16|fp16|f16|fp8|mxfp4|float16|float32|mlx|awq|gptq|hqq|bnb|unsloth)$",
     re.IGNORECASE,
@@ -19259,7 +20088,8 @@ _REPACKAGED_MODEL_SUFFIX = re.compile(
 
 
 def _exported_gguf_files(save_directory, imatrix_source=None):
-    """Excludes a caller's imatrix inside save_directory, which would be published as a model."""
+    """Excludes a caller-supplied imatrix: it may sit inside save_directory (copied out before use, original stays), and
+    the summary and Hub upload glob would publish it as a model."""
     files = sorted(Path(save_directory).glob("*.gguf"))
     if imatrix_source is None:
         return files
@@ -19267,7 +20097,8 @@ def _exported_gguf_files(save_directory, imatrix_source=None):
 
 
 def _is_same_file(a, b):
-    """samefile handles case-insensitive mounts, APFS NFD names and symlinks, which string equality misses."""
+    """Asks the filesystem (os.path.samefile) since case-insensitive mounts, APFS NFD storage and symlinks defeat string
+    equality; abspath fallback if a path is gone."""
     try:
         return os.path.samefile(a, b)
     except OSError:
@@ -19277,12 +20108,13 @@ def _is_same_file(a, b):
 
 
 def _gguf_file_stem(model):
-    # A stem of "", "." or ".." would write files beside save_directory or mangle the name.
+    # A stem of "", "." or ".." would write files beside save_directory, or mangle the name for "..".
     stem = str(getattr(model, "_hf_repo", None) or "").rstrip("/").split("/")[-1]
     return "model" if stem in ("", ".", "..") else stem
 
 
 def _gguf_imatrix_repo_candidates(model):
+    """unsloth/<base>-GGUF repo ids that may ship an upstream imatrix for this model."""
     repos = []
     sources = (
         getattr(model, "_hf_repo", None),
@@ -19315,7 +20147,8 @@ _GGUF_SHARD_SUFFIX = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 
 
 def _gguf_shard_family(first_file, produced_files):
-    """Shards share first_file's stem; a projector has its own, and name patterns could misfire on model names."""
+    """first_file plus the shards llama.cpp wrote for the same --outfile; grouped by stem so a vision projector (its own
+    --outfile) is excluded, since name patterns would misfire on a model legitimately named example-mmproj-model."""
     def shard_stem(path):
         name = os.path.basename(path)
         match = _GGUF_SHARD_SUFFIX.search(name)
@@ -19337,7 +20170,8 @@ _GGUF_QUANT_ALIASES = {
 
 
 def _normalize_gguf_quantization_methods(quantization_method):
-    """Returns (unique lower-case types, whether a list was passed); BF16 and bf16 name the same file."""
+    """Returns ordered unique lower-case llama.cpp types and whether a list/tuple was passed; folded because outputs are
+    {base}.{TYPE}.gguf, so BF16 and bf16 are one file."""
     is_list = isinstance(quantization_method, (list, tuple))
     methods = list(quantization_method) if is_list else [quantization_method]
     if not methods:
@@ -19366,7 +20200,39 @@ def save_pretrained_gguf(
     token=None,
     imatrix_file=None,
 ):
-    """Save as GGUF. imatrix_file: None = off, a path, or True = download upstream unsloth/<base>-GGUF imatrix."""
+    """Save LoRA-fused model in GGUF format for llama.cpp inference.
+
+    Follows the same pipeline as unsloth's CUDA path:
+    1. Merge LoRA and save as HF-compatible safetensors
+    2. Install/check llama.cpp
+    3. Download and patch convert_hf_to_gguf.py
+    4. Convert safetensors -> GGUF (bf16/f16 intermediate)
+    5. Quantize to target format if needed
+
+    Args:
+        model: MLX model (with or without LoRA).
+        tokenizer: Tokenizer to save alongside.
+        save_directory: Output directory for GGUF file(s).
+        quantization_method: Quantization to apply. Options:
+            "not_quantized" - bf16, no quantization
+            "fast_quantized" - q8_0 (fast, good quality)
+            "quantized" - q4_k_m (small, fast inference)
+            Or any llama.cpp quant type: q2_k, q3_k_m, q4_k_m, q5_k_m,
+            q6_k, q8_0, f16, bf16, f32, etc.
+            A list/tuple, e.g. ``["q4_k_m", "q8_0"]``, emits one GGUF per
+            type from a single merge + convert.
+        first_conversion: Optional override for the intermediate GGUF
+            dtype produced by convert_hf_to_gguf before llama-quantize
+            compresses it to ``quantization_method``. Pass ``"f32"`` /
+            ``"f16"`` / ``"bf16"`` to force a specific intermediate.
+            Default: a lone full-precision target directly, f32 if f32 is
+            among the targets, else bf16.
+        token: HuggingFace token for reading the upstream imatrix.
+        imatrix_file: None = off; a path = that file; True = download the
+            upstream unsloth/<base>-GGUF imatrix. Quants that need one
+            whatever the model are refused up front (IMATRIX_REQUIRED_QUANTS);
+            the rest are left to llama.cpp.
+    """
     from unsloth_zoo.llama_cpp import (
         convert_to_gguf,
         quantize_gguf,
@@ -19382,7 +20248,9 @@ def save_pretrained_gguf(
         loaded_remote_code,
     )
 
-    # Normalize once so every later comparison agrees, or "Q4_K_M" could lose its imatrix.
+    # Normalize once so every later comparison agrees. The direct-conversion test below and the
+    # gate on llama-quantize used to normalize differently, so "Q4_K_M" lost its imatrix to a run
+    # that then went ahead without it.
     quant_types, is_list = _normalize_gguf_quantization_methods(quantization_method)
     if first_conversion is not None:
         if not isinstance(first_conversion, str):
@@ -19392,12 +20260,13 @@ def save_pretrained_gguf(
             )
         first_conversion = first_conversion.strip().lower()
 
-    # Captured before imatrix_file can be cleared: the path must not be reported or uploaded as an output.
+    # Captured before the drop guard can clear imatrix_file: the path may sit inside
+    # save_directory, and must not be reported or uploaded as a file this export produced.
     imatrix_source = None
     if isinstance(imatrix_file, (str, os.PathLike)):
         imatrix_source = os.path.expanduser(os.fspath(imatrix_file))
 
-    # Checked before the merge: llama-quantize would only refuse these after it.
+    # Ahead of the output directory and the merge: llama-quantize only refuses these ~10 minutes in.
     needs_imatrix = [q for q in quant_types if quant_requires_imatrix(q)]
     if needs_imatrix and not imatrix_file:
         raise RuntimeError(
@@ -19409,6 +20278,7 @@ def save_pretrained_gguf(
     save_directory = Path(save_directory)
     save_directory.mkdir(parents=True, exist_ok=True)
 
+    # Apple Silicon always supports bf16
     model_dtype = "bf16"
 
     if first_conversion is None:
@@ -19426,6 +20296,7 @@ def save_pretrained_gguf(
     else:
         to_quantize = [q for q in quant_types if q != first_conversion]
 
+    # No real quant pass means nothing for an imatrix to weight: drop it rather than resolve it.
     if imatrix_file and not any(q not in _GGUF_FULL_PRECISION_TYPES for q in to_quantize):
         warnings.warn(
             f"Unsloth: ignoring imatrix_file -- '{', '.join(quant_types)}' is written without "
@@ -19433,7 +20304,10 @@ def save_pretrained_gguf(
         )
         imatrix_file = None
 
-    # An imatrix named like an output would be overwritten, so refuse, even if imatrix_file was cleared above.
+    # An imatrix named like a file this export writes is destroyed by it: the outputs overwrite by
+    # name and the intermediate is then deleted, while resolution has already copied it out, so the
+    # export succeeds having eaten the caller's input. Refuse rather than relocate; where their
+    # file belongs is their call. Checked even if the drop guard cleared imatrix_file: same loss.
     if imatrix_source is not None:
         base = save_directory / _gguf_file_stem(model)
         for out in (f"{base}.{t.upper()}.gguf" for t in dict.fromkeys([first_conversion, *quant_types])):
@@ -19444,6 +20318,7 @@ def save_pretrained_gguf(
                     "Move the imatrix outside save_directory, or rename it."
                 )
 
+    # GGUF conversion requires torch (used by llama.cpp's convert_hf_to_gguf.py)
     try:
         import torch  # noqa: F401
     except ImportError:
@@ -19454,7 +20329,8 @@ def save_pretrained_gguf(
         )
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        # Before the merge so a bad path fails early; outside save_directory so it is not taken for an export.
+        # Before the merge so a bad path fails in seconds, and outside save_directory so the
+        # result is never mistaken for an exported model.
         imatrix = resolve_imatrix_file(
             imatrix_file,
             dest_dir=os.path.join(tmp_dir, "imatrix"),
@@ -19486,7 +20362,9 @@ def save_pretrained_gguf(
                 "for llama.cpp GGUF export."
             )
 
-        # mlx-vlm's save_config strips architectures, so restore it from the original HF config.
+        # Restore architectures from the original HF config since mlx-vlm's
+        # save_config strips that key. convert_to_gguf reconciles MTP metadata
+        # with the exported tensor names for every save path.
         _config_path = tmp_path / "config.json"
         if _config_path.exists():
             _cfg = json.loads(_config_path.read_text())
@@ -19509,13 +20387,28 @@ def save_pretrained_gguf(
         except Exception:
             print("Unsloth: Installing llama.cpp (this only happens once)...")
             try:
-                # gpu_support=False: GGUF export only needs the CPU llama-quantize.
+                # Prefer the shared installer on every platform: it tries a
+                # prebuilt llama.cpp archive first and only then compiles.
+                # gpu_support=False everywhere: GGUF export only needs the CPU-only
+                # llama-quantize, so no GPU/CUDA build is required. On macOS the
+                # flag is moot anyway -- the installer returns the same universal
+                # unslothai/llama.cpp macOS/Metal bundle regardless, and the macOS
+                # source-build fallback below compiles with Metal on its own.
+                # install_llama_cpp also creates ~/.unsloth before cloning, so a
+                # fresh machine is fine.
                 quantizer_location, converter_location = install_llama_cpp(
                     llama_cpp_folder,
                     gpu_support = False,
                 )
             except RuntimeError as exc:
-                # Shared suffix of the apt-get errors from do_we_need_sudo and install_package, which macOS cannot satisfy.
+                # The source-build fallback resolves missing system build-deps via
+                # apt-get, which does not exist on macOS. Both raise sites for that
+                # (do_we_need_sudo and install_package) end with the same phrase
+                # "Is this NOT a Linux / Mac based computer?", so match on that shared
+                # suffix rather than one variant. Only when the prebuilt was
+                # unavailable AND we hit that macOS-only failure do we build from
+                # source with cmake + Metal via the macOS helper, then re-probe for
+                # the freshly built binaries.
                 if (
                     sys.platform != "darwin"
                     or "Is this NOT a Linux / Mac based computer?" not in str(exc)
@@ -19525,11 +20418,18 @@ def save_pretrained_gguf(
                 quantizer_location, converter_location = check_llama_cpp(llama_cpp_folder)
         llama_cpp_folder = os.path.dirname(converter_location)
 
-        # Always use the wrapper so UNSLOTH_LLAMA_CPP_SCRIPTS_DIR is honored even with a cached converter.
+        # why: always go through the wrapper so UNSLOTH_LLAMA_CPP_SCRIPTS_DIR
+        # is honored even when a cached converter file exists.
         converter = os.path.join(llama_cpp_folder, "unsloth_convert_hf_to_gguf.py")
         supported_text_archs = None
         supported_vision_archs = None
-        # A pin would outrank the converter tag and stop the staged resolver repairing an incomplete install.
+        # internal_scripts_dir_pin rather than setting the variable here: deriving
+        # trust from the variable alone made an install Unsloth had just downloaded
+        # look user-pinned, which turned UNSLOTH_CONVERTER_SCAN_STRICT off for this
+        # whole path. Pinning at all is skipped when a converter tag is set, since
+        # the pin outranks it and made that escape hatch inert, and when the install
+        # is incomplete, since pinning it is what stops the staged resolver from
+        # repairing it. A pin the USER set is left alone by the helper itself.
         _pin_is_safe = (
             not os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip()
             and not _converter_dir_is_incomplete(llama_cpp_folder)
@@ -19570,7 +20470,8 @@ def save_pretrained_gguf(
                 if not original_pythonpath
                 else gguf_py_dir + os.pathsep + original_pythonpath
             )
-        # Only a load that approved remote code lets the converter import auto_map code.
+        # The converter may load the tokenizer with trust_remote_code=True; only a load that approved remote
+        # code (FastMLXModel.from_pretrained(trust_remote_code=True)) lets it import auto_map code.
         try:
             with converter_remote_code_guard(loaded_remote_code(model, tokenizer)):
                 produced_files, _ = convert_to_gguf(**kwargs)
@@ -19587,7 +20488,9 @@ def save_pretrained_gguf(
                 raise RuntimeError(
                     "Unsloth: the GGUF converter reported no output file to quantize."
                 )
-            # Use the reported file, not the --outfile name: past --split-max-size the converter writes shards.
+            # What the converter reported, never the requested --outfile name: past
+            # --split-max-size it writes shards instead, and llama.cpp finds the rest
+            # from shard 1's split.count. The model always converts before any projector.
             base_gguf = produced_files[0]
             base_files = _gguf_shard_family(base_gguf, produced_files)
             final_ggufs = []
@@ -19611,7 +20514,8 @@ def save_pretrained_gguf(
                     os.remove(stale)
                     print(f"Unsloth: Removed intermediate {Path(stale).name}")
 
-    # Only files this export wrote, not an earlier export's; push_to_hub_gguf publishes this list.
+    # Only what THIS export wrote: a *.gguf already in save_directory (an earlier export, another
+    # model) is not part of it, and push_to_hub_gguf publishes exactly this list.
     written = {os.path.abspath(f) for f in (*produced_files, *final_ggufs) if os.path.isfile(f)}
     gguf_files = [
         f for f in _exported_gguf_files(save_directory, imatrix_source)
@@ -19642,7 +20546,22 @@ def push_to_hub_merged(
     revision=None,
     _always_save=False,
 ):
-    """Push the merged model to the Hub; repo_id defaults to the save_directory name."""
+    """Push merged model to HuggingFace Hub.
+
+    Args:
+        model: MLX model.
+        tokenizer: Tokenizer.
+        save_directory: Local path with saved model (or where to save).
+        repo_id: HuggingFace repo ID (e.g. "username/model-name").
+            If None, uses save_directory as repo_id.
+        token: HuggingFace token.
+        private: Whether repo should be private.
+        tags: Additional tags appended to the model card.
+        commit_message: Commit title for the upload.
+        commit_description: Optional longer commit body.
+        create_pr: If True, push to a PR branch instead of main.
+        revision: Target branch (defaults to main).
+    """
     from huggingface_hub import HfApi
 
     save_directory = Path(save_directory)
@@ -19666,14 +20585,16 @@ def push_to_hub_merged(
     if repo_id is None:
         repo_id = save_directory.name
 
-    # Capture intent before backfilling defaults; Unsloth's own defaults do not count as a custom request.
+    # Capture intent before backfilling defaults; upload_large_folder cannot keep commit_message, commit_description or
+    # create_pr, so those force upload_folder; Unsloth defaults count as None so a forwarded default is not a custom
+    # request.
     _caller_wants_commit_metadata = bool(
         create_pr
         or commit_message not in (None, _PUSH_MERGED_DEFAULT_COMMIT_MESSAGE)
         or commit_description not in (None, _PUSH_MERGED_DEFAULT_COMMIT_DESCRIPTION)
     )
 
-    # Match the GPU path's commit suffix.
+    # Match the GPU path's (Trained with Unsloth) commit suffix so commit history is recognizable across both backends.
     if commit_message is None:
         commit_message = ""
     if "Unsloth" not in commit_message:
@@ -19690,7 +20611,7 @@ def push_to_hub_merged(
         try:
             from huggingface_hub import ModelCard
             card_path = save_directory / "README.md"
-            # ModelCard.load() crashes without a README, which would silently lose the requested tags.
+            # Seed a minimal card: fresh dirs without a README would make ModelCard.load() crash and silently lose the requested tags.
             if not card_path.exists():
                 card_path.write_text(
                     "---\n"
@@ -19719,7 +20640,7 @@ def push_to_hub_merged(
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
-    # upload_large_folder resumes multi-GB uploads but drops commit metadata and create_pr.
+    # upload_large_folder resumes and chunks multi-GB merges but drops commit_message, commit_description and create_pr; use upload_folder when any is set.
     if _caller_wants_commit_metadata:
         try:
             api.upload_folder(
@@ -19733,6 +20654,7 @@ def push_to_hub_merged(
                 **upload_filter,
             )
         except (AttributeError, TypeError) as exc:
+            # Refuse to fall back to upload_large_folder, which cannot preserve commit_message, commit_description or create_pr.
             if _caller_wants_commit_metadata:
                 raise RuntimeError(
                     "Unsloth: upload_folder() failed but commit metadata "
@@ -19782,7 +20704,21 @@ def push_to_hub_gguf(
     first_conversion=None,
     imatrix_file=None,
 ):
-    """Export to GGUF and push to the Hub; export arguments pass through to save_pretrained_gguf."""
+    """Export to GGUF and push to HuggingFace Hub.
+
+    Args:
+        model: MLX model.
+        tokenizer: Tokenizer.
+        save_directory: Local path for GGUF output.
+        repo_id: HuggingFace repo ID.
+        quantization_method: GGUF quantization type, or a list/tuple of types.
+        token: HuggingFace token.
+        private: Whether repo should be private.
+        first_conversion: Optional intermediate GGUF dtype passed through to
+            save_pretrained_gguf. Placed after the pre-existing arguments so
+            positional callers keep their meaning.
+        imatrix_file: Importance matrix passed through to save_pretrained_gguf.
+    """
     from huggingface_hub import HfApi
 
     save_directory = Path(save_directory)
@@ -19799,7 +20735,7 @@ def push_to_hub_gguf(
     reported = result.get("gguf_files") if isinstance(result, dict) else None
 
     api = HfApi(token=token)
-    # Fail loudly so a private=True request never leaks GGUF shards publicly.
+    # Same fail-loud private=True rule as the LoRA and merged paths, so a private=True request never leaks GGUF shards publicly.
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     gguf_files = _exported_gguf_files(
