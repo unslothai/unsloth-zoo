@@ -154,6 +154,12 @@ jobs:
       - name: tests/test_mlx_compile_reports.py
         run: python -m pytest tests/test_mlx_compile_reports.py -v -rs
 
+      - name: tests/test_mlx_cache_limit.py
+        run: python -m pytest tests/test_mlx_cache_limit.py -v -rs
+
+      - name: tests/test_mlx_qwen4_published_pictures.py
+        run: python -m pytest tests/test_mlx_qwen4_published_pictures.py -v -rs
+
       - name: tests/test_mlx_batch_rows.py
         run: python -m pytest tests/test_mlx_batch_rows.py -v -rs
 
