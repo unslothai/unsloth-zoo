@@ -2,8 +2,11 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Offloaded MoE experts: small forwards copy only routed rows to GPU scratch, prompts take whole stacks."""
 
+import functools
 import inspect
 import itertools
+import os
+import sys
 import time
 
 import torch
@@ -25,6 +28,64 @@ _CHUNK = 16
 _WHOLE_ROUTES = 4
 # Decay of an expert's use count, per forward.
 _DECAY = 0.98
+
+
+try:
+    import triton
+    import triton.language as tl
+    if not callable(getattr(triton, "jit", None)) or tuple(map(int, triton.__version__.split(".")[:2])) < (3, 3):
+        triton = None
+except Exception:  # Triton is optional.
+    triton = None
+
+
+if triton is not None:
+    @triton.jit(do_not_specialize = ["width"])
+    def _expert_cache_copy_kernel(dst, src, pair, width):
+        i = tl.program_id(1)
+        target = tl.load(pair + i)
+        source = tl.load(pair + tl.num_programs(1) + i)
+        col = tl.program_id(0).to(tl.int64) * 1024 + tl.arange(0, 1024)
+        values = tl.load(src + source * width + col, mask = col < width, other = 0)
+        tl.store(dst + target * width + col, values, mask = col < width)
+
+
+def _launch_expert_copy(dst, src, pair):
+    width = dst.shape[1]
+    _expert_cache_copy_kernel[((width + 1023) // 1024, pair.shape[1])](
+        dst, src, pair, width, num_warps = 4, enable_fp_fusion = False,
+    )
+    torch.autograd.graph.increment_version(dst)
+
+
+@functools.lru_cache(None)
+def _expert_copy_ready(device):
+    """Check this launch once per card, outside capture. A failed check keeps the chunked torch copy."""
+    with torch.inference_mode(False), torch.no_grad():
+        src = torch.arange(3 * 1025, device = device).view(3, 1025)
+        dst = torch.zeros_like(src)
+        pair = torch.tensor([[2, 0], [0, 1]], dtype = torch.int64, device = device)
+        try:
+            _launch_expert_copy(dst, src, pair)
+        except torch.OutOfMemoryError:
+            raise
+        except Exception:
+            return False
+        return torch.equal(dst, torch.stack((src[1], torch.zeros_like(src[0]), src[0])))
+
+
+def _expert_copy_enabled(pair):
+    """UNSLOTH_DECODE_EXPERT_COPY=0 keeps the chunked copy even on Linux with NVIDIA."""
+    if not pair.is_cuda or triton is None or not sys.platform.startswith("linux") or not torch.version.cuda:
+        return False
+    from .fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
+    return (
+        os.environ.get("UNSLOTH_DECODE_EXPERT_COPY", "1").strip().lower() not in ("0", "off", "false", "no")
+        and os.environ.get("TRITON_INTERPRET") != "1" and pair.dtype == torch.int64 and 0 < pair.shape[1] <= 65535
+        and not torch.compiler.is_compiling() and not torch.jit.is_tracing() and not dispatch_modes_active()
+        and not torch._C._is_torch_function_mode_enabled() and not torch._C._are_functorch_transforms_active()
+        and not is_cpp_fake_tensor(pair)
+    )
 
 
 def _id_argument(module):
@@ -373,6 +434,14 @@ class OffloadedExperts:
     def _copy(self, dst, to, src, at):
         device = dst[0].device
         pair = torch.from_numpy(self.np.stack((to, at))).to(device, non_blocking = True)
+        # Cache and scratch are disjoint. Each destination occurs once, even when the slot and expert ids match.
+        if _expert_copy_enabled(pair) and all(d.dtype == torch.int64 for d in dst):
+            with torch.cuda.device_of(pair):
+                if not torch.cuda.is_current_stream_capturing() and _expert_copy_ready(device):
+                    for d, s in zip(dst, src):
+                        _launch_expert_copy(d, s, pair)
+                    self.stats["direct_copies"] = self.stats.get("direct_copies", 0) + len(dst)
+                    return
         for d, s in zip(dst, src):
             for a in range(0, pair.shape[1], _CHUNK):
                 d.index_copy_(0, pair[0, a:a + _CHUNK], s.index_select(0, pair[1, a:a + _CHUNK]))

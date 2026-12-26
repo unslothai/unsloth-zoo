@@ -383,3 +383,28 @@ def test_a_closed_reader_frees_its_buffers_and_the_next_has_another_serial(card)
     sw.lift_experts({_CARD: _room(sw, 3)})
     assert sw._experts.serial != first.serial
     sw.unlift()
+
+
+def test_cache_copy_skips_intermediate_rows(monkeypatch):
+    import numpy as np
+
+    pytest.importorskip("triton", minversion = "3.3")
+    from triton.runtime.interpreter import InterpretedFunction
+
+    # Run the shipped kernel on CPU, including its tail, in a single call across a chunk boundary.
+    kernel = getattr(oe, "_expert_cache_copy_kernel", None)
+    if kernel is not None and not isinstance(kernel, InterpretedFunction):
+        monkeypatch.setattr(oe, "_expert_cache_copy_kernel", InterpretedFunction(kernel.fn))
+    monkeypatch.setattr(oe, "_expert_copy_enabled", lambda pair: True, raising = False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    reader = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    reader.np, reader.stats = np, {}
+    src = torch.arange(23 * 1031, dtype = torch.int64).reshape(23, -1) - (1 << 60)
+    dst = torch.full_like(src, -1)
+    to, at = np.arange(19, dtype = np.int64), np.arange(18, -1, -1, dtype = np.int64)
+    expected = dst.clone()
+    expected[:19] = src[:19].flip(0)
+    with patch.object(torch.Tensor, "index_select", side_effect = AssertionError("temporary row gather")):
+        reader._copy([dst], to, [src], at)
+    assert torch.equal(dst, expected)
+    assert reader.stats.get("direct_copies", 0) == 1
