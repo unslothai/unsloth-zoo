@@ -19657,7 +19657,8 @@ def save_pretrained_gguf(
             token=token,
         )
 
-        tmp_path = Path(tmp_dir) / "merged"
+        # llama.cpp takes general.name from the folder name, so merge under the save folder's name.
+        tmp_path = Path(tmp_dir) / "merged" / (os.path.basename(os.path.abspath(save_directory)) or "model")
         is_vlm_model = _is_vlm_model(model)
         print("Unsloth: Merging LoRA weights and saving to 16-bit...")
         save_merged_model(model, tokenizer, tmp_path, dequantize=True)
