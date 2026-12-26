@@ -864,6 +864,21 @@ _DEVICE_CHUNK_ARCHS = frozenset(((8, 0), (8, 6), (8, 9)))
 _DEVICE_CHUNKS_FAILED = set()
 _DEVICE_CHUNKS_DEFAULT = {}
 GROUPED_DEVICE_CHUNK_STATS = {"calls": 0, "chunks": 0}
+# {type: row caps for (x @ W^T, x @ W)} of types with 32-value blocks, measured on an RTX 3090 (sm86) and an RTX 5060 Ti
+# (sm120) with the experts of Gemma 4 26B-A4B and Qwen4-35B-A3B. They go before the caps below, which are one for all.
+_GROUPED_CAP_SMALL_BLOCKS = {
+    (8, 6): {T.Q5_1: (16, 32), T.Q5_0: (16, 48), T.Q4_0: (16, 64), T.IQ4_NL: (32, 48)},
+    (12, 0): {T.Q5_1: (64, 32), T.Q5_0: (32, 64), T.Q4_0: (32, 64), T.IQ4_NL: (64, 64), T.Q8_0: (64, 96)},
+}
+
+
+def _small_block_cap(arch, ggml_type, trans_b):
+    if not _env_on("UNSLOTH_GGUF_SMALL_BLOCK_ROWS"):
+        return None
+    caps = _GROUPED_CAP_SMALL_BLOCKS.get(arch, {}).get(ggml_type)
+    return None if caps is None else caps[0 if trans_b else 1]
+
+
 # {trans_b: row caps for (other 256-value blocks, Q6_K, smaller blocks, 256-value i-quants)}
 _GROUPED_CAP_DEVICE = {
     (8, 0): {True: (40, 8, 48, 16), False: (80, 24, 48, 40)},
@@ -884,6 +899,10 @@ def _device_chunk_row_cap(device, ggml_type, trans_b):
     key = (device.index or 0, ggml_type, bool(trans_b))
     if key not in _DEVICE_CHUNK_ROW_CAPS:
         arch = tuple(torch.cuda.get_device_capability(key[0]))
+        small = _small_block_cap(arch, ggml_type, trans_b)
+        if small is not None:
+            _DEVICE_CHUNK_ROW_CAPS[key] = small
+            return small
         caps = _GROUPED_CAP_DEVICE.get(arch)
         if caps is not None:
             caps = caps[key[2]]
