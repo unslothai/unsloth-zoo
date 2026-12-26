@@ -1672,7 +1672,7 @@ def test_moe_experts_refused_without_the_exact_fold(monkeypatch):
 def test_cuda_failed_self_check_falls_back_to_copy(monkeypatch, capsys):
     import unsloth_zoo.merged_rollout_exact as ex
     monkeypatch.setattr(ex, "_SELF_CHECK", {})
-    monkeypatch.setattr(ex, "_self_check", lambda device, dtype: "fold is 3 ulp from the reference")
+    monkeypatch.setattr(ex, "_self_check", lambda *args: "fold is 3 ulp from the reference")
     model, llm, vllm_model = _make_model(device = "cuda")
     state = prepare_merged_rollout(model)
     assert state is not None and all(P is not None for _, _, P in state.entries)
