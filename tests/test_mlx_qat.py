@@ -95,6 +95,7 @@ def test_straight_through_gradients_match_the_dense_reference():
     from unsloth_zoo.mlx import qat
 
     layer = _lora(True, mx.float32)
+    layer.linear.scales[0, 0] = layer.linear.biases[0, 0] = layer.lora_a[:64] = 0  # a constant group
     x = mx.random.normal((3, 5, 128))
 
     def dense_ste(a, b, xx):
@@ -220,14 +221,21 @@ def test_text_only_vlm_is_validated_before_mutation(kwargs, make):
     assert tree_flatten(model.trainable_parameters())
 
 
-def test_text_only_vlm_trains_the_language_tower_with_qat():
-    model = _peft(_text_only_vlm())
-    patched = [n for n, m in model.named_modules() if getattr(m, "_unsloth_mlx_qat_active", False)]
-    assert len(patched) == 14 and all(n.startswith("language_model.") for n in patched)
-
-
-def test_vlm_is_refused(monkeypatch):
-    from unsloth_zoo.mlx import utils
-    monkeypatch.setattr(utils, "_is_vlm_model", lambda model: True)
-    with pytest.raises(NotImplementedError, match="VLM"):
-        _peft(_tiny_llama())
+@pytest.mark.parametrize("language", [True, False])
+def test_vlm_trains_every_quantized_tower_with_qat(language):
+    model = _text_only_vlm()
+    model._unsloth_text_only_vlm, model.vision_tower = False, nn.Module()
+    peft = partial(_peft, target_modules=["q_proj", "fc1", "fc2"], finetune_vision_layers=True, finetune_language_layers=language)
+    refused = [nn.QuantizedLinear(128, 128, group_size=32, bits=4, mode="mxfp4"), nn.QuantizedLinear(128, 128, bits=8)]
+    for model.vision_tower.fc1 in refused:
+        with pytest.raises((NotImplementedError, ValueError), match="fc1 is"):
+            peft(model, qat_scheme="int4")
+        assert not any(isinstance(m, LoRALinear) for _, m in model.named_modules())
+    model.vision_tower.fc1, model.vision_tower.fc2 = nn.QuantizedLinear(128, 128), nn.Linear(128, 128)
+    for _ in range(2):  # the second call keeps the adapters, one of them over a dense layer
+        model = peft(model)
+        patched = [n for n, m in model.named_modules() if getattr(m, "_unsloth_mlx_qat_active", False)]
+        assert sorted(n.rpartition(".")[2] for n in patched) == ["fc1", *["q_proj"] * (2 * language)]
+    for model.vision_tower.fc1.linear in refused:
+        with pytest.raises((NotImplementedError, ValueError), match="fc1 is"):
+            peft(model, qat_scheme="int4")

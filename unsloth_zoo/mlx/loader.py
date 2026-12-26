@@ -9470,7 +9470,7 @@ def _warn_text_only_towers(model, vision_flag, train_vision, train_projector, *,
 def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
-                    dry_run):
+                    dry_run, found=None):
     """Adapt the vision tower and connector, returning what each flag selected; the `dry_run` pass is the only source of
     refusals and warnings, since raising later would leave adapters for the retry to stack on."""
     if dry_run:
@@ -9509,20 +9509,20 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
             if role_paths:
                 vision_lora_count = _lora_walk_module(
                     tower_owner, vision_attr, lora_config, None,
-                    match_paths=set(role_paths), dry_run=dry_run,
+                    match_paths=set(role_paths), dry_run=dry_run, found=found,
                 )
         else:
             # The caller named these, so they decide inside a nested connector too, unless the projector pass adapts it.
             vision_lora_count = _lora_walk_module(
                 tower_owner, vision_attr, lora_config, target_modules,
-                skip_subtrees=nested_projectors, dry_run=dry_run,
+                skip_subtrees=nested_projectors, dry_run=dry_run, found=found,
             )
     projector_lora_count = 0
     if train_projector:
         for p_owner, p_attr, _, _ in projector_entries:
             projector_lora_count += _lora_walk_module(
                 p_owner, p_attr, lora_config,
-                target_modules=(), match_all_linear=True, dry_run=dry_run,
+                target_modules=(), match_all_linear=True, dry_run=dry_run, found=found,
             )
 
     # Not a no-op: the run looks healthy while the decoder trains alone.
@@ -9552,6 +9552,7 @@ def _lora_walk_module(
     skip_subtrees=(),
     match_paths=None,
     dry_run=False,
+    found=None,
 ):
     """LoRA for encoders and connectors, which lack the flat `.layers` structure mlx-lm's `linear_to_lora_layers` expects."""
     try:
@@ -9588,6 +9589,8 @@ def _lora_walk_module(
         if dry_run:
             # Building it would draw from the executing pass's RNG.
             replacements += 1
+            if found is not None:
+                found.append((name, child))
             continue
         lora_layer = spec.wrapper_type.from_base(
             child,
@@ -12065,12 +12068,12 @@ class FastMLXModel:
                 )
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
-                # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
+                # Every kept language wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
                 from mlx_lm.tuner.lora import LoRALinear
+                language = {id(m) for _n, m in (model.language_model if is_vlm else model).named_modules()}
+                bases = [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept]
                 validate_mlx_qat_targets(
-                    [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept],
-                    qat_scheme,
-                )
+                    [pair for pair, (_n, module) in zip(bases, kept) if id(module) in language], qat_scheme, bases)
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
         repack = sys.modules.get(f"{__package__}.repack")
@@ -12132,12 +12135,13 @@ class FastMLXModel:
                     target.unfreeze()
         elif is_vlm:
             # Decide, and refuse, before anything is modified.
+            tower_targets = []
             _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
                 train_vision=train_vision, train_projector=train_projector,
                 targets_defaulted=targets_defaulted,
                 finetune_attention_modules=finetune_attention_modules,
-                finetune_mlp_modules=finetune_mlp_modules, dry_run=True,
+                finetune_mlp_modules=finetune_mlp_modules, dry_run=True, found=tower_targets,
             )
 
             # Keys are rooted at `model`, but the LoRA call targets `model.language_model`, so the `language_model.` prefix is dropped.
@@ -12172,9 +12176,11 @@ class FastMLXModel:
                      "layer_keys": language_layer_keys,
                      "qat_scheme": qat_scheme}, dry_run=True,
                 )
-            if qat_scheme not in (None, False) and not language_lora_keys:
-                from .qat import validate_mlx_qat_targets
-                validate_mlx_qat_targets((), qat_scheme)
+            if qat_scheme not in (None, False):
+                from .qat import validate_mlx_qat_targets, validate_mlx_qat_towers
+                validate_mlx_qat_towers(tower_targets, qat_scheme)
+                if not language_lora_keys:
+                    validate_mlx_qat_targets((), qat_scheme, tower_targets)
 
             # Scopes embedding_learning_rate to exactly these tensors.
             model._unsloth_cpt_full_module_weight_keys = (
@@ -12317,11 +12323,11 @@ class FastMLXModel:
             from .qat import _QAT_FLAG, apply_mlx_qat
             # Kept adapters a previous call already put under QAT need nothing more.
             qat_done = has_adapters and all(
-                getattr(module, _QAT_FLAG, False) for _name, module in kept if hasattr(module, "linear")
+                getattr(module, _QAT_FLAG, False) for _name, module in kept
+                if hasattr(getattr(module, "linear", None), "scales")
             )
             if not qat_done:
-                # Text-only VLMs: only the validated language tower is simulated.
-                apply_mlx_qat(model.language_model if is_vlm else model)
+                apply_mlx_qat(model)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):
