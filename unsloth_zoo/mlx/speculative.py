@@ -5218,7 +5218,13 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
         assistant = str(getattr(model.config, "model_type", "")).endswith("_assistant")
         return (_built(AssistantDrafter, _dense_table(model), target, lazy = lazy, fast_verify = fast_verify) if assistant
                 else _head_drafter(model, target, lazy = lazy, quantize = quantize, fast_verify = fast_verify, **kwargs))
-    return _built({"dflash": ContextDrafter, "eagle3": Eagle3Drafter}[kind], model, target, lazy = lazy, quantize = quantize, fast_verify = fast_verify, **kwargs)
+    drafter = _built({"dflash": ContextDrafter, "eagle3": Eagle3Drafter}[kind], model, target, lazy = lazy, quantize = quantize, fast_verify = fast_verify, **kwargs)
+    if kind == "dflash" and isinstance(dflash := source_config.get("dflash_config"), dict):
+        from .inference import correct_drafter_selection
+
+        # After every check of the drafter's class and `_logits` while it is built.
+        correct_drafter_selection(model, target, dflash.get("selector_softcap_mode"))
+    return drafter
 
 
 def _checkpoint_keys(path: Path) -> dict[str, Path]:
