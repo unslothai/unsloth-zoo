@@ -76,8 +76,11 @@ def runs_packed_ungated_experts(module) -> bool:
 
 
 def _packed_ungated_experts(module) -> bool:
+    # Merging a LoRA held by one stack only decodes that stack.
     params = module._parameters
-    return "gate_proj" not in params and is_new_packed_expert_param(params.get("up_proj"))
+    return "up_proj" in params and "gate_proj" not in params and any(
+        is_new_packed_expert_param(params.get(name)) for name in ("up_proj", "down_proj")
+    )
 
 
 _LAZY = {}

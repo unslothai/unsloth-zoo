@@ -74,11 +74,11 @@ def _step(model, hidden, index, weights, grad):
     return {"out": out.detach(), "input": hidden.grad, "routing": weights.grad, **grads}
 
 
-def _lora(model, dtype = torch.float32):
+def _lora(model, dtype = torch.float32, stacks = ("up_proj", "down_proj")):
     from peft import LoraConfig, get_peft_model
 
-    model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = [], target_parameters = [
-        "experts.up_proj", "experts.down_proj"]))
+    model = get_peft_model(model, LoraConfig(
+        r = 4, lora_alpha = 8, target_modules = [], target_parameters = [f"experts.{name}" for name in stacks]))
     generator = torch.Generator().manual_seed(3)
     for name, p in model.named_parameters():
         if "lora_" in name:
@@ -116,3 +116,43 @@ def test_the_lora_merges_into_the_decoded_stack():
         merged = packed.merge_and_unload()
         assert not is_new_packed_expert_param(merged.experts.up_proj)
         torch.testing.assert_close(merged(*batch), want, rtol = 2e-4, atol = 2e-5)
+
+
+@pytest.mark.parametrize("stack", ("up_proj", "down_proj"))
+@pytest.mark.parametrize("fmt", sorted(QUANTIZE))
+def test_a_lora_on_one_stack_merges_and_the_other_stays_packed(fmt, stack, monkeypatch):
+    monkeypatch.setattr(mu, "moe_compute_dtype", lambda hidden: hidden.dtype)
+    packed, dense, width = _pair(fmt, None)
+    packed, dense = _lora(packed, stacks = (stack,)), _lora(dense, stacks = (stack,))
+    batch = _batch(width)
+    with torch.no_grad():
+        want = dense(*batch)
+        merged = packed.merge_and_unload()
+        still_packed = {n: is_new_packed_expert_param(getattr(merged.experts, n)) for n in ("up_proj", "down_proj")}
+        assert still_packed == {"up_proj": stack != "up_proj", "down_proj": stack != "down_proj"}
+        torch.testing.assert_close(merged(*batch), want, rtol = 2e-4, atol = 2e-5)
+
+
+@pytest.mark.parametrize("compiled", (False, True))
+def test_every_layer_of_a_chain_runs_packed(compiled, monkeypatch):
+    monkeypatch.setattr(mu, "moe_compute_dtype", lambda hidden: hidden.dtype)
+    layers = 4
+    ran, forward = [], mu.forward_native_grouped_mm
+    monkeypatch.setattr(mu, "forward_native_grouped_mm", lambda self, *args: ran.append(id(self)) or forward(self, *args))
+    pairs = [_pair("nvfp4", None)[:2] for _ in range(layers)]
+    hidden, index, weights = _batch(H)
+    grads = []
+    for side in zip(*pairs):
+        blocks = [_lora(block) for block in side]
+        run = [torch.compile(b, backend = "aot_eager") for b in blocks] if compiled else blocks
+        for _ in range(2):   # the first call also measures that the forward reads the LoRA
+            ran.clear()
+            out = hidden
+            for block in run:
+                out = out + block(out, index, weights)
+        out.square().sum().backward()
+        grads.append([p.grad for b in blocks for n, p in b.named_parameters() if "lora_" in n])
+        assert len(ran) == len(set(ran)) == (layers if side[0] is pairs[0][0] else 0)
+    assert len(grads[0]) == len(grads[1]) == 4 * layers
+    for got, want in zip(*grads):
+        torch.testing.assert_close(got, want, rtol = 2e-4, atol = 2e-5)

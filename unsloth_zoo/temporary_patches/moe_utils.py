@@ -3258,7 +3258,8 @@ def is_ungated_experts(module) -> bool:
 
 
 def _moe_uses_new_packed_expert_weights(module) -> bool:
-    for name in ("gate_up_proj", "down_proj"):
+    up = "up_proj" if "up_proj" in getattr(module, "_parameters", ()) else "gate_up_proj"
+    for name in (up, "down_proj"):
         param = getattr(module, name, None)
         while param is not None and hasattr(param, "base_layer"):
             param = param.base_layer
