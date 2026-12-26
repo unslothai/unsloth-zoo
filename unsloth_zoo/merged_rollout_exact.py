@@ -274,7 +274,7 @@ if triton is not None:
             pos = tl.load(eoff + g) + _prefix(esc.to(tl.int32))
             flat_idx = (e.to(tl.int64) * N + rn[:, None].to(tl.int64)) * K + rk[None, :].to(tl.int64)
             tl.store(idx_out + pos, flat_idx, mask = esc)
-            # Original bits as int16: one store holds fp16 and bf16 weights.
+            # Original bits as int16: one store holds fp16 and bf16 weights alike.
             tl.store(val_out + pos, w.to(tl.int16, bitcast = True), mask = esc)
 
     @triton.jit

@@ -98,7 +98,7 @@ def _bundled_cuda_lib_dirs():
     import sysconfig
 
     roots, dirs = [], []
-    # Non-standard-prefix and editable installs need both roots.
+    # Both roots are needed to cover non-standard-prefix and editable installs.
     roots.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     try:
         roots.append(sysconfig.get_paths()["purelib"])

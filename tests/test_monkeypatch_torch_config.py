@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""pytest >= 9.2 undo deleted torch config keys, breaking later torch.compile."""
+"""pytest >= 9.2 deleted torch config keys on undo, breaking later torch.compile calls."""
 
 import pytest
 

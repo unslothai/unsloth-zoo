@@ -24,7 +24,6 @@ from .utils import (
 from .gemma import _linear_boundary_dtype, _to_boundary_dtype, _to_forced_output_dtype
 
 # Mirrors gemma.py: flex dispatch can be turned off globally.
-# Mirrors gemma.py: flex dispatch can be disabled globally.
 _UNSLOTH_FLEX_ATTENTION_DISABLED = os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0"
 
 
@@ -122,7 +121,7 @@ def _qwen3_moe_rms_norm(hidden_states_2d, weight_1d, variance_epsilon):
 pass
 
 def _qwen3_moe_rms_norm_float32(hidden_states_2d, weight_1d, variance_epsilon):
-    # Full float32 finetuning: consumers are float32, so no fp16 clamp / cast.
+    # Full finetuning in float32: the consumers are float32, so no fp16 clamp / cast.
     x_fp32 = hidden_states_2d.to(torch.float32)
     variance = x_fp32.pow(2).mean(-1, keepdim = True)
     return x_fp32 * torch.rsqrt(variance + variance_epsilon) * weight_1d.to(torch.float32)

@@ -328,7 +328,7 @@ def _collector_mirror_scope():
 
 
 def _mirror_pin():
-    """Compiled code must read this micro-batch's collector as if the only active one."""
+    """Compiled code must read this micro-batch's collector as if it were the only active one."""
     if _MIRROR[0] is None:
         return
     var = _MIRROR[0][0]

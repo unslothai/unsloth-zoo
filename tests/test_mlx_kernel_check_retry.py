@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Kernel checks macOS killed for memory rerun later; wrong or crashing kernels are remembered."""
+"""A kernel check that macOS killed for memory is asked again later; a wrong or crashing kernel is remembered."""
 
 import json
 
