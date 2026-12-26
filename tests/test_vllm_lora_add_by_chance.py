@@ -120,7 +120,8 @@ def _expand(input_ptr, out_ptr, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, EVEN_K, SLIC
 @pytest.mark.parametrize("rows, slices, rank, tile", [
     (1, 1, 16, (16, 16, 4)), (64, 1, 8, (16, 16, 4)), (65, 1, 16, (32, 16, 4)), (16, 3, 16, (16, 16, 4)),
     (32, 2, 32, (32, 16, 4)), (64, 2, 16, (64, 16, 2)), (4096, 3, 32, (64, 16, 2)),
-    (64, 3, 32, None), (1, 1, 64, None),  # not measured, or vLLM's is as fast
+    (1, 1, 64, (16, 32, 4)), (2048, 1, 64, (32, 32, 4)), (1, 2, 64, (16, 32, 4)), (256, 2, 64, (64, 16, 2)),
+    (64, 3, 32, None), (32, 3, 64, None),  # vLLM's is as fast
 ])
 def test_the_tile_fits_the_rows(add, rows, slices, rank, tile):
     kernel = add._Kernel(None, types.SimpleNamespace(fn = _expand))

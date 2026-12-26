@@ -64,15 +64,18 @@ def _recompiled(kernel, changes, **names):
 
 
 def _tile(rows, slices, rank):
-    """(rows, ranks, warps) of the tile that was fastest, or None for vLLM's: 64 rows by 32 ranks for any batch, also for
-    one row. The result is the same bit for bit."""
-    if rank > 32:
-        return None
+    """(rows, ranks, warps) of the tile that was fastest on an RTX 5060 Ti, or None for vLLM's: 64 rows by 32 ranks for
+    any batch, also for one row. The result is the same bit for bit."""
+    ranks = 16 if rank <= 32 else 32
     if slices == 1:
-        return (16, 16, 4) if rows <= 64 else (32, 16, 4)
-    if rows <= 32:
-        return (16 if rows <= 16 else 32, 16, 4)
-    return None if rows <= 64 and rank > 16 else (64, 16, 2)
+        return (16 if rows <= 64 else 32, ranks, 4)
+    if rows > 64:
+        return (64, 16, 2)
+    if rows <= 16:
+        return (16, ranks, 4)
+    if rows <= 32 and rank <= 32:
+        return (32, 16, 4)
+    return (64, 16, 2) if rank <= 16 else None
 
 
 class _Kernel:
