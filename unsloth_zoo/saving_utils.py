@@ -21,6 +21,7 @@ from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
 from .expert_stacks import has_single_experts, shards_left_to_the_second_pass, stack_per_expert_weights, stacked_layout
 from .saved_names import names_transformers_cannot_read
+from .shard_names import _shard_name_stays_inside
 from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, logger
 from collections import defaultdict
 
@@ -4788,43 +4789,6 @@ def _carry_over_rope_scaling(base_config, trained_config, model):
     pass
     return carried
 pass
-
-
-def _shard_name_stays_inside(name):
-    """Whether `name` stays under its directory by both POSIX and Windows rules, as exports move between them."""
-    if not isinstance(name, str) or not name:
-        return False
-    if "\x00" in name:
-        # `os.path.exists` raises ValueError on NUL.
-        return False
-    if ntpath.splitdrive(name)[0]:
-        # `ntpath.isabs("C:..\\x")` is False and normpath keeps `C:` ahead of the `..`, so reject any drive.
-        return False
-    # Windows trims trailing spaces and periods, so `.. .` opens as `..`; a plain rstrip would miss that.
-    def _as_windows_opens_it(component):
-        if component and not (set(component) - {".", " "}):
-            _dots = component.count(".")
-            return "" if _dots == 0 else ("." if _dots == 1 else "..")
-        return component.rstrip(" .")
-
-    _windows_view = "\\".join(
-        _as_windows_opens_it(_component)
-        for _component in name.replace("/", "\\").split("\\")
-    )
-    for _candidate in (name, _windows_view):
-        for _module in (posixpath, ntpath):
-            if _module.isabs(_candidate):
-                return False
-            if _candidate[:1] in ("\\", "/"):
-                # Rooted but drive-relative: `ntpath.isabs` can say False, yet it lands at the current drive's root.
-                return False
-            # Normalise the candidate alone: a prefix test on a stand-in root can be fooled by a sibling of its name.
-            _normalized = _module.normpath(_candidate)
-            if _normalized in (_module.curdir, _module.pardir):
-                return False
-            if _normalized.startswith(_module.pardir + _module.sep):
-                return False
-    return True
 
 
 def _has_directory_component(name):
