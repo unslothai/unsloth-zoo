@@ -62,7 +62,6 @@ def test_reentrant_checkpoint_recompute_keeps_the_bank(bank):
 
 
 def test_a_recompute_measured_as_a_kept_layer_releases_the_bank(bank):
-    # Unsloth's planner measures one recompute as if the layer had no checkpoint; the gradient stays the same.
     from unsloth_zoo.gradient_checkpointing import _GC_RECOMPUTE_TLS, _gradient_checkpoint_recompute_marker, measured_as_kept_layer
 
     base, quant, refills = bank

@@ -906,12 +906,12 @@ pass
 
 # Thread-local; active only while checkpoint backward re-runs forward.
 class _RecomputeState(threading.local):
-    """Set both up front: Dynamo guards on attribute existence, so adding one later forces a recompile."""
+    """Set all up front: Dynamo guards on attribute existence, so adding one later forces a recompile."""
 
     def __init__(self):
         self.active = False
         self.function = None
-        self.as_kept = False   # Unsloth's planner measures this replay as a layer without a checkpoint
+        self.as_kept = False
 
 
 _GC_RECOMPUTE_TLS = _RecomputeState()
