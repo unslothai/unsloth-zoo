@@ -3385,7 +3385,7 @@ def test_audio_merge_compacts_valid_features_per_row():
 
 
 def test_qualified_families_carry_their_probed_requirements():
-    """gemma4 floor 0.6.2: older mlx-vlm cannot load E2B's KV-shared layers (Blaizzy/mlx-vlm 1301)."""
+    """gemma4 floor 0.6.2: older mlx-vlm cannot load E2B's KV-shared layers (Blaizzy/mlx-vlm#1301)."""
     from unsloth_zoo.mlx import utils as mlx_utils
 
     versions = mlx_utils._AudioVersions
@@ -6070,6 +6070,23 @@ def test_vlm_rendering_keeps_image_order_without_stringifying_parts(tmp_path, mo
         {"type": "text", "text": "before"}, {"type": image_type},
         {"type": "text", "text": "after"}]}]
     assert _render_vlm_messages(processor, messages) == "before<|picture|>after"
+
+
+def test_vlm_rendering_keeps_the_picture_part_when_only_answers_must_be_strings():
+    """Unsloth rewrites such an answer in a chat of only text, so a text-only probe would say that lists work."""
+    from types import SimpleNamespace
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.mlx.utils import _render_vlm_messages
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"x": 0})))
+    tokenizer.chat_template = (
+        "{% for m in messages %}{% if m['role'] == 'assistant' %}{{ '|' + m['content'] }}{% else %}"
+        "{% for p in m['content'] %}{{ '<start><|picture|><end>' if p['type'] == 'image' else p['text'] }}"
+        "{% endfor %}{% endif %}{% endfor %}")
+    processor = SimpleNamespace(tokenizer=tokenizer, image_token="<|picture|>")
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "A"}]}]
+    assert _render_vlm_messages(processor, messages) == "<start><|picture|><end>Q|A"
 
 
 @pytest.mark.parametrize("layout", ["nested", "decoder", "view"])

@@ -5342,9 +5342,10 @@ def _processor_accepts_assistant_list_content(processor):
     if cached is not None:
         return not cached
 
+    # "keep_list": see _mark_vlm_image_parts.
     probe = [
-        {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-        {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]},
+        {"role": "user", "content": [{"type": "text", "text": "Hi", "keep_list": True}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello", "keep_list": True}]},
     ]
     try:
         processor.apply_chat_template(probe, tokenize=False, add_generation_prompt=False)
@@ -5408,7 +5409,8 @@ def _vlm_token_messages(processor, messages):
 
 
 def _mark_vlm_image_parts(messages, image_token):
-    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render."""
+    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render.
+    Without keep_list, Unsloth would join the blocks of such a row with line breaks (unsloth#26857)."""
     if not image_token:
         return messages
     marked = []
@@ -5416,7 +5418,7 @@ def _mark_vlm_image_parts(messages, image_token):
         content = message.get("content", "")
         if isinstance(content, list):
             message = {**message, "content": [
-                {"type": "text", "text": image_token}
+                {"type": "text", "text": image_token, "keep_list": True}
                 if isinstance(part, dict) and part.get("type") == "image" else part
                 for part in content
             ]}
@@ -18739,6 +18741,68 @@ def live_state(model):
     if not unread or any(isinstance(value, mx.array) for value in model.values()):
         return model.state
     return {name: child for name, child in model.state.items() if name not in unread}
+
+
+def _array_names(tree, names=None):
+    """The keys on the way to each array of `tree`, in the order MLX walks it, as one flat list."""
+    names = [] if names is None else names
+    for key, value in tree.items() if isinstance(tree, dict) else enumerate(tree):
+        if isinstance(value, mx.array):
+            names.append(key)
+        elif isinstance(value, (dict, list, tuple)) and value:
+            names.append((key,))
+            _array_names(value, names)
+            names.append(None)
+    return names
+
+
+def compile_step(step, model, inputs, outputs):
+    """`mx.compile` for a step that captures `model`. MLX writes a step's results into `outputs` by position, without a
+    look at their number or names, so a state that gained or lost an array since the trace gets them in wrong places or
+    crashes. Each set of names gets its own trace; one that changes the names while it runs is traced every time."""
+    # The positions Qwen-like models keep from their last forward or generation: dropped, so that they cost no trace.
+    kept = [(module, name) for _, module in (model.named_modules() if isinstance(model, nn.Module) else ())
+            for name in ("_position_ids", "_rope_deltas") if hasattr(module, name)]
+    changes = []  # what each trace that did so added or dropped
+
+    def forget():
+        for module, name in kept:
+            if getattr(module, name, None) is not None:
+                setattr(module, name, None)
+
+    @functools.wraps(step)
+    def traced(*args, **kwargs):
+        before = _array_names(outputs)
+        try:
+            result = step(*args, **kwargs)
+        finally:
+            forget()
+        after = _array_names(outputs)
+        if after != before:
+            changes.append(sorted({str(name) for name in {*before} ^ {*after}}))
+        return result
+
+    def build():  # MLX keeps its traces by function, so each set of names needs its own
+        return mx.compile(functools.wraps(step)(lambda *args, **kwargs: traced(*args, **kwargs)), inputs=inputs, outputs=outputs)
+
+    forget()
+    compiled = {hash(tuple(_array_names(inputs))): build()}
+
+    @functools.wraps(step)
+    def call(*args, **kwargs):
+        forget()
+        names, seen = hash(tuple(_array_names(inputs))), len(changes)
+        if names not in compiled:
+            compiled[names] = build()
+        try:
+            return compiled[names](*args, **kwargs)
+        finally:
+            if len(changes) > seen:
+                del compiled[names]
+                if len(changes) == 3:
+                    warnings.warn(f"Unsloth: the training step adds or drops {', '.join(changes[-1]) or 'arrays'} in the "
+                                  "model's state, so MLX compiles it again every time.", RuntimeWarning, stacklevel=2)
+    return call
 
 
 def refuse_released_vision(model, action, *, whole_model=True) -> None:

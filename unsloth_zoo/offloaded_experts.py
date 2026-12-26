@@ -60,7 +60,8 @@ def expert_stacks(block):
     out = {}
     for m, _, k in block.where:
         experts = getattr(m, "num_experts", None)
-        if not isinstance(experts, int) or k in (i for ks in out.values() for i in ks):
+        if not isinstance(experts, int) or k in getattr(block, "wrapped", ()) \
+                or k in (i for ks in out.values() for i in ks):
             continue
         if _rows_by_expert(block.params[k], _spec(block, k), experts) and _id_argument(m) is not None:
             out.setdefault(m, []).append(k)
