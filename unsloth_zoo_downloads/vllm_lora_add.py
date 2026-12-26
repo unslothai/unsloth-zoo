@@ -227,12 +227,20 @@ def _install(op):
 _CHANGES = {_LAYER: _install_streams, _OP: _install}
 
 
+def _change(module, name):
+    """An error here would stop vLLM's worker process, which can run as before."""
+    try:
+        _CHANGES[name](module)
+    except Exception as error:
+        _state["problem"] = repr(error)
+
+
 def install():
     """In this process, and in the vLLM processes that it starts."""
     os.environ.setdefault(_INHERITED, "1")
-    for name, change in _CHANGES.items():
+    for name in _CHANGES:
         try:
-            change(importlib.import_module(name))
+            _change(importlib.import_module(name), name)
         except Exception as error:
             _state["problem"] = repr(error)
     return installed()
@@ -263,7 +271,7 @@ class _AfterImport:
 
             def exec_module(module):
                 run(module)
-                _CHANGES[name](module)
+                _change(module, name)
 
             spec.loader.exec_module = exec_module
         return spec
@@ -274,8 +282,8 @@ def register():
     UNSLOTH_VLLM_LORA_ADD=1, are changed, and only once vLLM has imported its own kernel."""
     if os.environ.get(_INHERITED, "0").strip().lower() in ("", "0", "false", "off", "no"):
         return
-    for name, change in _CHANGES.items():
+    for name in _CHANGES:
         if name in sys.modules:
-            change(sys.modules[name])
+            _change(sys.modules[name], name)
         else:
             sys.meta_path.insert(0, _AfterImport(name))

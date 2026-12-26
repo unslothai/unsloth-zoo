@@ -258,6 +258,20 @@ def test_the_addition_of_the_two_streams(add, op, tmp_path, monkeypatch, text, t
     assert add.adds_on_two_streams() is taken and len(seen) == taken
 
 
+@pytest.mark.parametrize("imported", [False, True])
+def test_a_worker_of_an_unknown_vllm_still_starts(add, op, tmp_path, monkeypatch, imported):
+    calls = op()
+    (tmp_path / "fake_vllm_layer.py").write_text("class Renamed: pass\n", encoding = "utf-8")
+    monkeypatch.setattr(add, "_CHANGES", {"fake_vllm_layer": add._install_streams, "fake_vllm_kernels": add._install})
+    monkeypatch.delitem(sys.modules, "fake_vllm_layer", raising = False)
+    monkeypatch.setenv(add._INHERITED, "1")
+    if imported: importlib.import_module("fake_vllm_layer")
+    add.register()
+    assert importlib.import_module("fake_vllm_layer").Renamed
+    importlib.import_module("fake_vllm_kernels")._lora_expand()
+    assert calls == ["by chance"] and add.installed() and not add.adds_on_two_streams()
+
+
 def test_the_two_streams_without_a_card_add_as_vllm_does(add):
     add._state["streams"] = True
     out, term = torch.randn(3, 5).to(BF16), torch.randn(3, 5).to(BF16)
