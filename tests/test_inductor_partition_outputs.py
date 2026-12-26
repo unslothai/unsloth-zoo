@@ -70,12 +70,12 @@ def test_results_of_a_piece_do_not_share_memory(monkeypatch, tmp_path, pool, pat
         monkeypatch.setattr(MemoryPlanner, "compute_buffer_groups", MemoryPlanner.compute_buffer_groups._unsloth_original)
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(scheduler.Scheduler, "should_partition", _cut)
+    # Another test file leaves this off, which hides the overlap. Not config.patch: it cannot read the setting then.
+    monkeypatch.setattr(config, "inplace_buffers", True, raising = False)
     torch.manual_seed(0)
     inputs = [torch.randn(16, 16) * 0.1 for _ in range(4)]
     torch._dynamo.reset()
-    # Other test files leave inplace_buffers off, which hides the overlap.
-    settings = dict(memory_planning = True, memory_pool = pool, graph_partition = True, inplace_buffers = True)
-    with config.patch(**settings), torch.no_grad():
+    with config.patch(memory_planning = True, memory_pool = pool, graph_partition = True), torch.no_grad():
         got = torch.compile(_model)(*inputs)
     torch._dynamo.reset()
     gap = max(float((x - y).abs().max()) for x, y in zip(got, _model(*inputs)))
