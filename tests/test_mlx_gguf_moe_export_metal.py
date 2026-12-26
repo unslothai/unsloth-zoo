@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Real-runtime: GGUF staging restores per-expert HF names; llama.cpp cannot map stacked switch_mlp."""
 
 import json
 import os
@@ -39,7 +24,7 @@ CONFIG = dict(
 
 
 def _static_sanitize_family(loader):
-    """Resolved at runtime: llava_onevision exists only from mlx-vlm 0.7.0, yet pyproject admits 0.6.4."""
+    """llava_onevision exists only from mlx-vlm 0.7.0, but pyproject admits 0.6.4."""
     import importlib
     import inspect
     import pkgutil
@@ -52,7 +37,7 @@ def _static_sanitize_family(loader):
             importlib.import_module(f"mlx_vlm.models.{name}.{name}")
         except Exception:
             continue
-        # Use loader._resolve_mlx_vlm_model_class, the class _ensure_native_vlm_weight_names installs on.
+        # _ensure_native_vlm_weight_names installs on the class this resolver returns.
         resolved = loader._resolve_mlx_vlm_model_class(name)
         if resolved is not None and isinstance(
             inspect.getattr_static(resolved, "sanitize", None), staticmethod
@@ -197,7 +182,6 @@ def test_native_name_sanitizer_keeps_converted_norms(source_form):
     for key, value in expected.items():
         assert mx.array_equal(sanitized[key], value).item(), key
 
-    # GGUF export must still measure the shift it converts back.
     from unsloth_zoo.mlx import utils as mlx_utils
     model = Reshifting()
     offsets = mlx_utils._mlx_measure_norm_offsets(
@@ -242,7 +226,7 @@ def test_moe_staging_restores_names_mlx_sanitize_maps_back_bitwise(tmp_path):
     index = json.loads((path / "model.safetensors.index.json").read_text())
     assert set(index["weight_map"]) == set(rewritten)
 
-    # Replaying mlx-lm's HF-to-MLX map must land rewritten names back on the tensors it was saved from.
+    # Replaying mlx-lm's HF-to-MLX map must restore the saved tensors from the rewritten names.
     restored = model.sanitize(dict(rewritten))
     for name in stacked_names:
         assert _bytes_identical(restored[name], staged[name]), name
@@ -277,7 +261,6 @@ def test_moe_staging_holds_no_more_shards_open_as_a_checkpoint_is_split(
 
 
 def _bytes_identical(actual, expected):
-    """The same tensor as stored: dtype, shape and bits, not numeric equality."""
     return (actual.dtype == expected.dtype and actual.shape == expected.shape
             and bool(mx.all(mx.view(actual, mx.uint8) == mx.view(expected, mx.uint8))))
 
@@ -305,13 +288,12 @@ def _tiny_inkling2(model_type):
 @metal_only
 @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
 def test_inkling2_export_is_the_source_layout_mlx_vlm_sanitizes_back_bitwise(tmp_path, model_type):
-    """llama.cpp's Inkling 2 converter reads only the source checkpoint names, which mlx-vlm's sanitize maps from."""
     from unsloth_zoo.mlx.utils import _restore_mlx_gguf_source_layout
 
     model, config, loop = _tiny_inkling2(model_type)
     params = dict(tree_flatten(model.parameters()))
 
-    # Up, then everything else, then gate projections: the fused expert tensor lands in the last shard and reads the first.
+    # This shard order puts the fused expert tensor in the last shard, reading from the first.
     def shard_of(k):
         return 1 if "up_proj" in k else 3 if "gate_proj" in k else 2
     shards = {f"model-0000{i}-of-00003.safetensors": {k: v for k, v in params.items() if shard_of(k) == i} for i in (1, 2, 3)}
@@ -332,7 +314,7 @@ def test_inkling2_export_is_the_source_layout_mlx_vlm_sanitizes_back_bitwise(tmp
     assert not [k for k in exported if k.startswith("model.visual.") and any(s in k for s in ("layernorm", "lambda_", ".fc1.", ".fc2."))]
     assert "model.llm.layers.1.mlp.experts.w13_weight" in exported and "model.llm.layers.2.attn.k_sconv.static_w" in exported
     assert ("model.llm.middle_cycle_cross_pass_kv_queries" in exported) == bool(loop)
-    # The converter squeezes axis 1 of the [channels, 1, kernel] source convolutions; mlx-vlm accepts either layout.
+    # The converter squeezes axis 1 of the [channels, 1, kernel] source convolutions.
     for name in ("attn_sconv", "mlp_sconv", "attn.k_sconv", "attn.v_sconv"):
         assert exported[f"model.llm.layers.0.{name}.weight"].shape[1:] == (1, 4), name
     if loop:  # two queries per core layer, as the converter checks
@@ -347,7 +329,6 @@ def test_inkling2_export_is_the_source_layout_mlx_vlm_sanitizes_back_bitwise(tmp
 
 @metal_only
 def test_inkling2_save_pretrained_gguf_hands_the_converter_dense_source_tensors(monkeypatch, tmp_path):
-    """Through save_pretrained_gguf: a quantized Inkling 2 reached the converter in mlx-vlm names with packed experts."""
     pytest.importorskip("torch")
     import mlx.nn as nn
     from unsloth_zoo import llama_cpp
@@ -378,3 +359,51 @@ def test_inkling2_save_pretrained_gguf_hands_the_converter_dense_source_tensors(
     assert not [k for k, v in seen.items() if v.dtype == mx.uint32 or k.endswith((".scales", ".biases"))]
     restored = model.sanitize(seen)
     assert {k: v.shape for k, v in restored.items()} == shapes
+
+
+QWEN4 = dict(
+    model_type="qwen4_moe_text", hidden_size=64, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+    linear_num_value_heads=4, linear_num_key_heads=2, linear_key_head_dim=16, linear_value_head_dim=16, linear_conv_kernel_dim=4,
+    num_experts=4, num_experts_per_tok=2, shared_expert_intermediate_size=32, moe_intermediate_size=32, rms_norm_eps=1e-6,
+    vocab_size=128, max_position_embeddings=512, hc_lowrank=8, ple_layer_ids=[2, 3], heads_per_ngram=2, ngram_vocab_size_base=200,
+    make_ngram_vocab_size_divisible_by=8, split_ngram_parts=4, indexer_n_heads=2, indexer_head_dim=16, eos_token_id=0,
+    rope_parameters={"type": "default", "mrope_section": [2, 1, 1], "rope_theta": 1e7, "partial_rotary_factor": 0.25},
+)
+QWEN4_VISION = dict(depth=1, hidden_size=32, intermediate_size=64, out_hidden_size=64, num_heads=2, patch_size=16,
+                    spatial_merge_size=2, temporal_patch_size=2, num_position_embeddings=16, deepstack_visual_indexes=[])
+
+
+@pytest.mark.parametrize("stated_parts", [4, 128])
+@pytest.mark.parametrize("text_only", [False, True])
+def test_qwen4_export_has_the_names_the_converter_reads(tmp_path, stated_parts, text_only):
+    from mlx_simulation import mlx_is_simulated
+    if mlx_is_simulated():
+        pytest.skip(reason="the simulated mlx has no real sanitize to replay")
+    qwen4 = pytest.importorskip("mlx_vlm.models.qwen4_moe")
+    from unsloth_zoo.mlx import loader, utils
+
+    loader._keep_qwen4_ngram_tables_resident("qwen4_moe")
+    loader._ensure_qwen4_mlx_lm_layout("qwen4_moe")
+    config = qwen4.ModelConfig(text_config=qwen4.TextConfig(**QWEN4), vision_config=qwen4.VisionConfig(**QWEN4_VISION), model_type="qwen4_moe")
+    model = qwen4.Model(config)
+    model._unsloth_text_only_vlm = text_only
+    params = {name: mx.random.normal(value.shape) if value.dtype == mx.float32 else value
+              for name, value in tree_flatten(model.parameters()) if not (text_only and name.startswith("vision_tower."))}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), params)
+    model._config = dict(model_type="qwen4_moe", text_config=dict(QWEN4, split_ngram_parts=stated_parts), vision_config=QWEN4_VISION)
+    (tmp_path / "config.json").write_text(json.dumps(model._config))
+
+    moved = set()
+    utils._prepare_mlx_gguf_export_directory(tmp_path, model=model, replay_sanitizers=utils._is_vlm_model(model), norm_offsets={}, relaid_out=moved)
+    utils._prepare_moe_gguf_export_directory(tmp_path, model=model, source_norm_offsets={}, source_layouts=moved)
+    exported = mx.load(str(tmp_path / "model.safetensors"))
+    assert not [name for name in exported if "switch_mlp" in name or ".shards." in name]
+    layer = "model.language_model.layers."
+    for expert in range(4):
+        assert mx.array_equal(exported[f"{layer}2.mlp.experts.{expert}.up_proj.weight"],
+                              params["language_model.model.layers.2.mlp.switch_mlp.up_proj.weight"][expert]).item()
+    parts = [name for name in exported if name.startswith(f"{layer}1.ple.ple_embedding.ngram_embedding.shard_")]
+    assert len(parts) == 4 == json.loads((tmp_path / "config.json").read_text())["text_config"]["split_ngram_parts"]
+    restored = model.sanitize(exported)
+    assert restored.keys() == params.keys()
+    assert all(mx.array_equal(restored[name], value).item() for name, value in params.items())

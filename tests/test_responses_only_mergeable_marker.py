@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# aya-vision renders <|START_RESPONSE|> as plain text; byte-level BPE glues its "|>" onto the answer
-# ("|>\\sigma" -> "|>\\"), so the full marker never appears and the row trained on nothing.
+# Byte-level BPE may glue a plain-text marker's "|>" onto the answer, hiding the full marker.
 
 import pytest
 
@@ -81,7 +67,6 @@ def test_special_token_markers_keep_their_core():
 
 
 def test_plain_text_only_marker_keeps_its_core():
-    # No added token to anchor a shrunk core, so the unstable edge stays required.
     from unsloth_zoo.dataset_utils import _find_common_token_ids
     tok = _tokenizer()
     ids = tok("<|START_RESPONSE|>", add_special_tokens = False).input_ids

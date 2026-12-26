@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests the role column pick: chosen by alias membership, not a cardinality tie; aliases match regardless of case or whitespace (unsloth#1766)."""
 
 import pytest
 from datasets import Dataset
@@ -78,7 +63,6 @@ def test_many_row_dataset_still_resolves():
 
 
 def test_mixed_case_roles_resolve_on_a_large_dataset():
-    """No tie here: the alias check itself compared "Human" against a lowercase list."""
     rows = [
         {"conversations": [{"from": "Human", "value": f"q{i}"}, {"from": "GPT", "value": f"a{i}"}]}
         for i in range(20)
@@ -101,7 +85,6 @@ def test_caller_supplied_aliases_are_also_normalized():
 
 
 def test_an_unknown_role_still_raises():
-    """Normalization must not turn the alias check into a no-op."""
     rows = [
         {"conversations": [{"from": "moderator", "value": "hi"},
                            {"from": "moderator", "value": "yo"}]},
@@ -118,7 +101,7 @@ def test_a_non_sharegpt_dataset_is_returned_untouched():
 
 @pytest.mark.parametrize("start_method", ["fork", "spawn"])
 def test_the_resolved_columns_survive_a_multiprocess_map(start_method):
-    """Values _standardize_dataset closes over must reach the workers; Windows has no fork, so spawn runs there, and spawn is where a closure can fail to arrive."""
+    """spawn is where closed-over values can fail to reach workers; Windows has no fork."""
     multiprocess = pytest.importorskip("multiprocess")
 
     previous = multiprocess.get_start_method(allow_none = True)
@@ -162,7 +145,7 @@ def test_a_role_padded_with_a_non_breaking_space_resolves():
 
 
 def test_many_spellings_of_one_role_all_resolve():
-    """More distinct spellings than the memo cap must still all resolve."""
+    """Use more distinct spellings than the memo cap."""
     spellings = ["human", "Human", "HUMAN", " human", "human ", "  HuMaN  "]
     spellings += [" " * n + "human" for n in range(2, 90)]
     rows = [
@@ -176,7 +159,6 @@ def test_many_spellings_of_one_role_all_resolve():
 
 
 def test_the_memo_never_changes_the_resolved_role():
-    """The memo may not depend on row order or on where a batch boundary falls."""
     pairs = [("human", "user"), ("GPT", "assistant"), ("System", "system"),
              (" input ", "user"), ("OUTPUT", "assistant"), ("human", "user")]
     rows = [{"conversations": [{"from": role, "value": "x"}]} for role, _ in pairs]
@@ -185,7 +167,7 @@ def test_the_memo_never_changes_the_resolved_role():
 
 
 def test_an_unknown_role_beyond_the_sampled_rows_still_raises():
-    """Only the first ten rows decide the column, so an unknown role in a later row must still raise inside the map; the memo fast path must not swallow it."""
+    """Only the first ten rows pick the column, so later unknown roles must raise inside map."""
     rows = [{"conversations": [{"from": "human", "value": "hi"},
                                {"from": "gpt", "value": "yo"}]} for _ in range(12)]
     rows.append({"conversations": [{"from": "moderator", "value": "stop"}]})
@@ -217,7 +199,7 @@ def test_a_null_role_or_content_raises_the_same_error_in_any_row(index, key):
 
 
 def test_aliases_that_normalize_into_each_other_are_refused():
-    """Aliases "Human" and "human" were distinct keys that both worked; after normalization the later assignment would silently relabel every such message."""
+    """"Human" and "human" collide after normalization, silently relabelling messages."""
     rows = [
         {"conversations": [{"from": "Human", "value": "hi"},
                            {"from": "gpt", "value": "yo"}]},
@@ -244,7 +226,6 @@ def test_a_repeated_alias_within_one_role_is_fine():
 
 
 def test_the_default_alias_lists_are_disjoint():
-    """Nobody who passes nothing may ever see the refusal above."""
     import inspect
 
     from unsloth_zoo.dataset_utils import _normalize_role_alias
@@ -260,7 +241,6 @@ def test_the_default_alias_lists_are_disjoint():
 
 
 def test_the_multiprocess_map_test_leaves_the_start_method_as_it_found_it():
-    """Restoring only a non-None previous leaves the method pinned, so the probe test skips."""
     multiprocess = pytest.importorskip("multiprocess")
 
     before = multiprocess.get_start_method(allow_none = True)
@@ -276,7 +256,7 @@ def test_the_multiprocess_map_test_leaves_the_start_method_as_it_found_it():
 
 
 _BOTH_ALIAS_CASES = {
-    # CONTENT is a role word, so both columns are alias-only with one unique value; the old cardinality heuristic took the second key and swapped them.
+    # The content is a role word too, so both columns are alias-only with one unique value.
     "role_content_one_turn": (
         [{"conversations": [{"role": "user", "content": "assistant"}]}],
         [("user", "assistant")],
@@ -306,7 +286,7 @@ def test_the_conventional_key_name_breaks_a_two_alias_tie(name):
 
 
 def test_an_unconventional_key_pair_still_uses_the_value_evidence():
-    """NEGATIVE CONTROL: the key names may only break a tie the values cannot."""
+    """Key names may only break a tie the values cannot."""
     rows = [
         {"conversations": [{"speaker": "human", "utterance": "hello there"},
                            {"speaker": "gpt", "utterance": "hi"}]},
@@ -317,7 +297,6 @@ def test_an_unconventional_key_pair_still_uses_the_value_evidence():
 
 
 def test_an_ordinary_dataset_is_unaffected_by_the_tie_break():
-    """A normal dataset never reaches the new branch: its content is not alias-only."""
     rows = [
         {"conversations": [{"content": "what is 2 + 2", "role": "user"},
                            {"content": "4", "role": "assistant"}]},

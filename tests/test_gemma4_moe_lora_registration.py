@@ -1,4 +1,5 @@
-"""Gemma-4 MoE LoRA extractor registration (PR 624) on a stub: idempotent, no raise, PEFT 0.18/0.19"""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Gemma-4 MoE LoRA extractor registration (PR 624) on a stub."""
 
 from __future__ import annotations
 
@@ -29,7 +30,6 @@ def _fresh_stub_class():
 
 
 class _StubWrapper:
-    """PEFT ParamWrapper stand-in: parameter_name, get_base_layer(), private _did_swap_in_out_features"""
 
     def __init__(self, parameter_name: str, base_layer, peft_swapped: bool):
         self.parameter_name = parameter_name
@@ -52,7 +52,6 @@ def test_register_is_idempotent():
     cls = _fresh_stub_class()
     assert g4._register_gemma4_lora_extractor(cls) is True
     fn_before = cls._unsloth_lora_extractor_fn
-    # Second call short-circuits on _unsloth_lora_extractor_registered.
     assert g4._register_gemma4_lora_extractor(cls) is True
     assert cls._unsloth_lora_extractor_fn is fn_before
     assert cls._unsloth_model_type == "gemma4_moe"
@@ -75,23 +74,20 @@ def test_register_failure_preserves_class_state(monkeypatch):
 
 
 def test_register_does_not_disturb_sibling_registration():
-    # Gemma-4 registration must not touch any class qwen3_moe would target.
     cls = _fresh_stub_class()
     assert g4._register_gemma4_lora_extractor(cls) is True
     qwen_extractor = _make_qwen_moe_lora_extractor()
     assert callable(qwen_extractor)
-    # Same factory, distinct instances.
     assert cls._unsloth_lora_extractor_fn is not qwen_extractor
 
 
 def _drive_extractor(cls, parameter_name: str, peft_swapped: bool):
-    """Compare the extractor's per-expert delta with a naive reference, on hand-built LoRA factors"""
     torch.manual_seed(0)
     base = cls()
     if parameter_name == "gate_up_proj":
         in_dim = base.hidden_dim
         out_dim = 2 * base.intermediate_dim
-    else:  # down_proj
+    else:
         in_dim = base.intermediate_dim
         out_dim = base.hidden_dim
 
@@ -156,12 +152,10 @@ def test_extractor_down_swapped_peft019():
 
 
 def test_patch_gemma4_moe_is_noop_without_gemma4(monkeypatch):
-    """Without models.gemma4.modeling_gemma4, patch_gemma4_moe must not raise; it returns via raise_error"""
-    g4.patch_gemma4_moe()  # must not raise
+    g4.patch_gemma4_moe()
 
 
 def test_register_handles_legacy_block_class_shape():
-    """A legacy Gemma4TextMoEBlock-shaped class registers the same way as Gemma4TextExperts."""
     LegacyBlock = _fresh_stub_class()
     assert g4._register_gemma4_lora_extractor(LegacyBlock) is True
     _drive_extractor(LegacyBlock, "gate_up_proj", peft_swapped=False)

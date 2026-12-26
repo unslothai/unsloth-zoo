@@ -1,28 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Unsloth Zoo - Utilities for Unsloth
-"""
-mlx.utils — tree functions that walk nested dicts/lists/tuples/namedtuples.
-
-MLX's tree_flatten produces flat dot-joined string keys
-(`"layers.0.attention.q_proj.weight"`); torch.utils._pytree uses
-opaque tree-spec objects.  We wrap torch's pytree to produce
-mlx-flavored output.
-"""
+"""Torch-backed mlx.utils tree functions with dotted string keys."""
 
 from __future__ import annotations
 
@@ -40,7 +19,6 @@ def _is_list_like(x):
 
 
 def tree_flatten(tree, prefix: str = "", is_leaf=None) -> list[tuple[str, Any]]:
-    """Flatten an mlx-style tree to a list of (dotted_key, leaf) pairs."""
     if is_leaf is not None and is_leaf(tree):
         return [(prefix, tree)]
     if _is_dict_like(tree):
@@ -59,7 +37,6 @@ def tree_flatten(tree, prefix: str = "", is_leaf=None) -> list[tuple[str, Any]]:
 
 
 def tree_unflatten(items: list[tuple[str, Any]]) -> Any:
-    """Inverse of tree_flatten: rebuild a nested dict from flat keys."""
     if not items:
         return {}
     out: dict = {}
@@ -76,7 +53,6 @@ def tree_unflatten(items: list[tuple[str, Any]]) -> Any:
 
 
 def _maybe_listify(node):
-    """Recursively turn dicts with all-integer keys into lists."""
     if isinstance(node, dict):
         keys = list(node.keys())
         all_int = bool(keys) and all(isinstance(k, str) and k.isdigit() for k in keys)
@@ -88,7 +64,6 @@ def _maybe_listify(node):
 
 
 def tree_map(fn, tree, *rest, is_leaf=None):
-    """Apply fn to every leaf of `tree`, with parallel leaves from *rest."""
     if is_leaf is not None and is_leaf(tree):
         return fn(tree, *rest)
     if _is_dict_like(tree):
@@ -107,7 +82,6 @@ def tree_map(fn, tree, *rest, is_leaf=None):
 
 
 def tree_map_with_path(fn, tree, prefix: str = "", is_leaf=None):
-    """Like tree_map but the callback receives the dotted path as first arg."""
     if is_leaf is not None and is_leaf(tree):
         return fn(prefix, tree)
     if _is_dict_like(tree):

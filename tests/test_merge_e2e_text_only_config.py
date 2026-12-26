@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """merged_16bit config must describe the weights written (issue 969), not the text_only config."""
 
@@ -31,7 +18,6 @@ _LANG_QV = ["q_proj", "v_proj"]
 
 
 def _gemma3_config():
-    """Tiny but architecturally real Gemma3 VLM (same shape as the passthrough suite)."""
     import transformers as T
     text = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=2,
                 num_attention_heads=4, num_key_value_heads=2, vocab_size=64,
@@ -42,7 +28,6 @@ def _gemma3_config():
 
 
 def _write_vlm_base(tmp_path):
-    """Save a full VLM checkpoint and return (base_dir, parent_config)."""
     import transformers as T
     if not H.family_available("gemma3"):
         pytest.skip("gemma3 unavailable in this transformers")
@@ -51,14 +36,13 @@ def _write_vlm_base(tmp_path):
     torch.manual_seed(H.SEED)
     try:
         vlm = T.AutoModelForImageTextToText.from_config(cfg).to(torch.float32)
-    except Exception as e:  # tiny VLM config quirks vary by version
+    except Exception as e:
         pytest.skip(f"could not instantiate tiny gemma3: {type(e).__name__}: {e}")
     vlm.save_pretrained(base_dir, safe_serialization=True)
     return base_dir, cfg
 
 
 def _text_only_model(cfg, base_dir):
-    """Nested text decoder pointed at the VLM checkpoint, as _get_text_only_config builds it."""
     import transformers as T
     text_config = cfg.get_text_config()
     torch.manual_seed(H.SEED)
@@ -83,7 +67,6 @@ def _saved_config(out_dir):
 
 
 def _reload_info(out_dir):
-    """Reload as the architecture the saved config declares and return loading info."""
     import transformers as T
     _, info = T.AutoModelForImageTextToText.from_pretrained(
         out_dir, output_loading_info=True, local_files_only=True)
@@ -91,7 +74,6 @@ def _reload_info(out_dir):
 
 
 def test_text_only_export_config_matches_written_weights(tmp_path):
-    """#969: a text_only export must declare the VLM it actually wrote."""
     H.set_offline_cpu_env()
     base_dir, cfg = _write_vlm_base(tmp_path)
     out_dir = os.path.join(str(tmp_path), "merged")
@@ -99,7 +81,7 @@ def test_text_only_export_config_matches_written_weights(tmp_path):
     pm = _attach_lora(_text_only_model(cfg, base_dir))
     H.run_merge(pm, base_dir, out_dir, save_dtype=torch.float32)
 
-    # transformers 5 flattens the VLM prefixes, so match on a substring, not the key name.
+    # transformers 5 flattens VLM prefixes, so match key substrings.
     written = list(H.read_safetensors_dir(out_dir))
     assert any("vision" in k for k in written), f"fixture wrote no vision weights: {written[:4]}"
 
@@ -115,7 +97,6 @@ def test_text_only_export_config_matches_written_weights(tmp_path):
 
 
 def test_text_only_export_preserves_resized_vocab(tmp_path):
-    """Without carry-over, export declares base vocab beside larger embeddings, so reload fails on size."""
     H.set_offline_cpu_env()
     base_dir, cfg = _write_vlm_base(tmp_path)
     out_dir = os.path.join(str(tmp_path), "merged")
@@ -143,7 +124,7 @@ def test_text_only_export_preserves_resized_vocab(tmp_path):
 
 
 def test_base_config_read_failure_falls_back_with_a_warning(tmp_path, monkeypatch):
-    """Base config read failure falls back to the issue 969 output, not a correct one; only a warning."""
+    """A failed base config read only warns and yields the issue 969 output."""
     import transformers
     import unsloth_zoo.saving_utils as SU
 
@@ -185,10 +166,10 @@ def _shape(top=_MISSING, nested=_MISSING):
 
 @pytest.mark.parametrize("top,nested,expected", [
     (64,       72,       72),    # PaliGemma: nested wins over a stale compat value
-    (_MISSING, 72,       72),    # Gemma3 / Qwen-VL: nested only
-    (72,       _MISSING, 72),    # plain LM: top level only
-    (72,       None,     72),    # nested present but unset -> fall back
-    (_MISSING, _MISSING, None),  # nothing to read
+    (_MISSING, 72,       72),
+    (72,       _MISSING, 72),
+    (72,       None,     72),
+    (_MISSING, _MISSING, None),
 ])
 def test_config_vocab_size_precedence(top, nested, expected):
     from unsloth_zoo.saving_utils import _config_vocab_size
@@ -196,7 +177,7 @@ def test_config_vocab_size_precedence(top, nested, expected):
 
 
 def test_carry_over_updates_both_levels_for_stale_top_level():
-    """PaliGemma: resize updates nested vocab and leaves a stale top-level value, so both must update."""
+    """PaliGemma resize leaves a stale top-level value, so both levels must update."""
     from unsloth_zoo.saving_utils import _carry_over_vocab_size
     base = _shape(top=64, nested=64)
     _carry_over_vocab_size(base, _shape(top=64, nested=72))
@@ -215,7 +196,6 @@ def test_carry_over_nested_only_and_top_only():
 
 
 def test_carry_over_leaves_a_distinct_top_level_vocabulary_alone():
-    """A top-level vocab differing from the text vocab is a distinct vocabulary; never overwrite it."""
     from unsloth_zoo.saving_utils import _carry_over_vocab_size
     base = _shape(top=64, nested=72)
     _carry_over_vocab_size(base, _shape(nested=80))
@@ -224,7 +204,7 @@ def test_carry_over_leaves_a_distinct_top_level_vocabulary_alone():
 
 
 def test_carry_over_preserves_ovis2_top_level_vocabulary():
-    """Ovis2 deliberately differs top-level and text vocab_size; one shared value breaks reload."""
+    """Ovis2's top-level and text vocab_size differ on purpose."""
     import transformers as T
     from unsloth_zoo.saving_utils import _carry_over_vocab_size
 
@@ -234,7 +214,7 @@ def test_carry_over_preserves_ovis2_top_level_vocabulary():
     top_before = base.vocab_size
     assert top_before != base.text_config.vocab_size, "fixture no longer has distinct levels"
 
-    _carry_over_vocab_size(base, trained)          # no resize at all
+    _carry_over_vocab_size(base, trained)
     assert base.vocab_size == top_before, "no-resize carry-over moved the top-level vocab"
 
     trained.text_config.vocab_size += 8
@@ -244,7 +224,6 @@ def test_carry_over_preserves_ovis2_top_level_vocabulary():
 
 
 def test_carry_over_warns_instead_of_raising_when_vocab_is_read_only():
-    """A config exposing vocab_size without a setter must not crash a working export."""
     from unsloth_zoo.saving_utils import _carry_over_vocab_size
 
     class ReadOnly:
@@ -258,7 +237,7 @@ def test_carry_over_warns_instead_of_raising_when_vocab_is_read_only():
 
 
 def test_carry_over_shrink_is_carried_too():
-    """Gemma3's tokenizer is shorter than its padded matrix, so shrink is a real case."""
+    """Gemma3's tokenizer is shorter than its padded matrix, so shrink is real."""
     from unsloth_zoo.saving_utils import _carry_over_vocab_size
     base = _shape(top=262208, nested=262208)
     _carry_over_vocab_size(base, _shape(nested=262149))
@@ -286,7 +265,7 @@ def test_carry_over_does_not_invent_fields():
 
 @pytest.mark.parametrize("family", ["qwen2_5_omni", "qwen3_omni_moe", "colqwen2", "t5gemma"])
 def test_carry_over_reaches_text_configs_not_named_text_config(family):
-    """Some configs nest text under another name, so .text_config misses it; use get_text_config()."""
+    """Some configs nest text under another name; use get_text_config()."""
     import transformers as T
     from unsloth_zoo.saving_utils import _carry_over_vocab_size, _config_vocab_size
 
@@ -311,7 +290,6 @@ def test_carry_over_reaches_text_configs_not_named_text_config(family):
 
 
 def test_carry_over_on_real_transformers_configs():
-    """Guard the precedence against config classes rather than stand-ins."""
     import transformers as T
     from unsloth_zoo.saving_utils import _carry_over_vocab_size, _config_vocab_size
 

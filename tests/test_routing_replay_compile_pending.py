@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""A cold fullgraph layer traces, and the pending forward count is not a Dynamo guard. CPU only."""
 
 import pytest
 import torch
@@ -142,7 +127,7 @@ def test_pending_forward_count_is_not_a_guard(replay, backend):
 
 
 def test_compiled_recompute_of_a_layer_that_never_replayed_keeps_natural_routing(replay):
-    # No formula yet (no forward replayed this layer): the fullgraph recompute must not probe it.
+    # No formula yet for this layer: the fullgraph recompute must not probe it.
     layer = _layer(replay, formula = None)
     fn = torch.compile(lambda x: layer(x), backend = "aot_eager", fullgraph = True)
     x = torch.randn(3, 8, requires_grad = True)
@@ -210,7 +195,7 @@ def test_non_reentrant_natural_forward_with_identical_inputs_keeps_its_own_routi
                 replay._STATE.has_pending = True
                 out, ids = checkpoint(fn, x, use_reentrant = False)
             else:
-                out, ids = fn(x)  # no checkpoint: the true gradients
+                out, ids = fn(x)
             replay._STATE.in_forward = False
             replay._STATE.record = None
             ids_out.append(ids.sort(-1).values.tolist())
@@ -231,8 +216,7 @@ def test_non_reentrant_natural_forward_with_identical_inputs_keeps_its_own_routi
 @pytest.mark.parametrize("use_reentrant", [False, True])
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 def test_early_stopped_recompute_clears_old_forwards(replay, backend, use_reentrant):
-    # Non-reentrant recompute stops early, so the flag must be set at run time or stale forwards
-    # stay pending and, with reused buffers, the next recompute routes naturally (wrong grads).
+    # Non-reentrant recompute stops early: set the flag at run time, or stale forwards stay pending.
     layer = _layer(replay)
     fn = torch.compile(lambda x: layer(x), backend = backend, fullgraph = True)
     buffers = [torch.arange(1.0, 9.0).reshape(1, 8) for _ in range(2)]

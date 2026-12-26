@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""train_on_responses_only: no vision-collator check on text-only; tokenized rows keep masking."""
 
 import pytest
 from datasets import Dataset
@@ -29,12 +14,11 @@ ROW = [USER_ID, 10, 11, ASSISTANT_ID, 20, 21]
 
 
 class StubEncoding(dict):
-    """Mimics real tokenizer output, a dict that also allows attribute access; datasets.map rejects non-dict output and the raw-text path passes it straight in."""
+    """datasets.map rejects non-dict tokenizer output."""
     __getattr__ = dict.__getitem__
 
 
 class StubTokenizer:
-    # Accepts **kwargs because the raw-text path calls with truncation/max_length, which nothing reached while that path still refused.
     def __call__(self, text, add_special_tokens = False, **kwargs):
         if isinstance(text, (list, tuple)):
             ids = [self(t).input_ids for t in text]
@@ -55,20 +39,18 @@ class StubTokenizer:
 
 
 class StubProcessor:
-    """A processor: what a multimodal model hands the trainer as its tokenizer."""
     def __init__(self):
         self.image_processor = object()
         self.tokenizer = StubTokenizer()
 
 
 class TextCollator:
-    """A plain text collator that happens to hold the processor."""
     def __init__(self, processor):
         self.tokenizer = processor
 
 
 class UnslothVisionDataCollator:
-    """Name-matched by the real check; rebuilds labels at collate time."""
+    """The real check matches this class by name."""
     def __init__(self, processor):
         self.processor = processor
         self.image_processor = processor.image_processor
@@ -92,7 +74,6 @@ def _raw_text():
 
 
 def test_pretokenized_rows_get_dataset_level_masking():
-    """The regression: this used to raise ValueError."""
     processor = StubProcessor()
     trainer = StubTrainer(TextCollator(processor), _pretokenized())
 
@@ -106,8 +87,7 @@ def test_pretokenized_rows_get_dataset_level_masking():
 
 
 def test_raw_text_rows_are_tokenized_and_masked():
-    """Raw text must be tokenized and masked, not refused: with TRL 0.22.2 the text column is gone
-    after _maybe_tokenize_dataset, so refusing would have broken four shipped notebooks."""
+    """With TRL 0.22.2 the text column is gone after _maybe_tokenize_dataset."""
     processor = StubProcessor()
     trainer = StubTrainer(TextCollator(processor), _raw_text())
 
@@ -122,7 +102,6 @@ def test_raw_text_rows_are_tokenized_and_masked():
 
 
 def test_unsloth_vision_collator_is_configured_not_bypassed():
-    """The real vision path must be untouched even with pretokenized rows."""
     processor = StubProcessor()
     collator = UnslothVisionDataCollator(processor)
     trainer = StubTrainer(collator, _pretokenized())
@@ -135,7 +114,6 @@ def test_unsloth_vision_collator_is_configured_not_bypassed():
 
 
 def test_iterable_dataset_clears_the_guard():
-    """IterableDataset has no column_names, so detection peeks a row instead; only the guard is asserted, not the text path behind it."""
     trainer = StubTrainer(TextCollator(StubProcessor()),
                           _pretokenized().to_iterable_dataset())
 

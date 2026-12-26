@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import copy
 import dataclasses
@@ -140,7 +127,7 @@ def test_real_checkpoint_spellings():
 def test_expert_pack_round_trip():
     head = build_nextn_head(_glm_config())
     module = head.state_dict()
-    # transformers < 5 keeps experts as a ModuleList of per-expert Linears: nothing to pack.
+    # transformers < 5 keeps experts as per-expert Linears, so there is nothing to pack.
     packed_layout = "heads.0.block.0.mlp.experts.gate_up_proj" in module
     per_expert = unpack_experts(module, ["heads.0.block.0.mlp.experts"])
     assert "heads.0.block.0.mlp.experts.3.gate_proj.weight" in per_expert
@@ -226,7 +213,7 @@ def test_head_serialized_copies(tmp_path):
     built = build_nextn_head(config, state_dict = sd, target_embed = embed, target_lm_head = lm, dtype = torch.bfloat16)
     assert built._frozen_kinds == {"heads.0.embed_tokens.weight": "duplicate", "heads.0.shared_head_head.weight": "owned"}
     assert built.heads[0].embed_weight is None
-    # The owned copy keeps its values through to_empty / dtype casts (it was once zeroed there).
+    # The owned copy must survive to_empty and dtype casts.
     assert torch.equal(built.heads[0].lm_head_weight.float(), own_head)
     assert not any("shared_head_head" in k or "embed_tokens" in k for k in built.mtp_state_dict())
 
@@ -255,7 +242,7 @@ def test_stitch_replace_and_append(tmp_path):
 
 
 def test_stitch_append_keeps_owned_copies(tmp_path):
-    """A full-model save drops the MTP layer: appending writes owned copies back, never duplicates."""
+    """A full-model save drops the MTP layer, so append writes owned copies, never duplicates."""
     config = _glm_config()
     head = build_nextn_head(config)
     sd = {k: v.clone() for k, v in _randomise(head).state_dict().items()}
@@ -269,7 +256,6 @@ def test_stitch_append_keeps_owned_copies(tmp_path):
     on_disk = load_file(str(bare / "model-mtp.safetensors"))
     assert torch.equal(on_disk["model.layers.2.shared_head.head.weight"], own_head)
     assert "model.layers.2.embed_tokens.weight" not in on_disk
-    # Saving again over it replaces only the trained tensors and leaves the copy as written.
     report = write_mtp_tensors(str(bare), built.mtp_state_dict(), **built.stitch_kwargs())
     assert report["mode"] == "replaced"
     assert torch.equal(load_file(str(bare / "model-mtp.safetensors"))["model.layers.2.shared_head.head.weight"], own_head)
@@ -280,7 +266,6 @@ def test_stitch_append_keeps_owned_copies(tmp_path):
 
 
 def _greedy_consistency(head, steps = 3):
-    """forward_train on a sequence built from the head's own greedy drafts reproduces them."""
     torch.manual_seed(0)
     embed = torch.nn.Embedding(VOCAB, HIDDEN)
     lm = torch.randn(VOCAB, HIDDEN)
@@ -308,7 +293,6 @@ def test_chained_heads_match_incremental_drafting_and_differ_from_one_head():
     assert len(head.heads) == 3 and head.chained
     drafts, teacher = _greedy_consistency(head)
     assert drafts == teacher
-    # The same weights drafted with head 0 at every step must give other drafts.
     head.family = dataclasses.replace(head.family, chained = False)
     torch.manual_seed(0)
     assert _greedy_consistency(head)[0] != drafts
@@ -354,7 +338,7 @@ def test_pre_norm_family_trains_on_last_layer_hidden(tmp_path):
     ids = torch.tensor([rows[0]["input_ids"] + [0] * 3])
     with torch.no_grad():
         out = target.model(input_ids = ids[:, :12], output_hidden_states = True)
-    # transformers' last hidden_states entry is post-norm; the pre-norm residual is the last layer's output.
+    # transformers' last hidden_states entry is post-norm, not the last layer's output.
     assert calls and not torch.allclose(calls[0][0, :9], out.last_hidden_state[0, :9], atol = 1e-4)
 
 
@@ -375,3 +359,48 @@ def test_empty_checkpoint_prefix_is_kept():
     assert head._ckpt_prefix == ""
     assert all(not k.startswith("model.") for k in head.mtp_state_dict())
     assert build_mtp_head(config)._ckpt_prefix == head.family.default_prefix()
+
+
+def test_recasting_a_built_head_keeps_fp32_rope_and_router_bias():
+    from unsloth_zoo.speculative.mtp import cast_mtp_head
+    from unsloth_zoo.speculative.nextn import _keep_in_fp32_names
+    head = _randomise(build_mtp_head(_glm_config(), dtype = torch.float32))
+    assert any("e_score_correction_bias" in n for n, _ in head.named_buffers())
+    # transformers < 5 does not mark the glm4_moe router bias fp32.
+    bias_fp32 = "e_score_correction_bias" in _keep_in_fp32_names(head.family)
+    names = [n for n, _ in head.named_buffers() if "inv_freq" in n or (bias_fp32 and "e_score_correction_bias" in n)]
+    assert any("inv_freq" in n for n in names)
+    with torch.no_grad():
+        for name, buffer in head.named_buffers():
+            if "e_score_correction_bias" in name:
+                buffer.copy_(0.7 + 1e-3 * torch.arange(buffer.numel(), dtype = torch.float32))
+    expected = {n: b.clone() for n, b in head.named_buffers() if n in names}
+    built = build_mtp_head(_glm_config(), dtype = torch.bfloat16)
+    cast = cast_mtp_head(head, torch.bfloat16)
+    assert {n: t.dtype for n, t in cast.state_dict().items()} == {n: t.dtype for n, t in built.state_dict().items()}
+    buffers = dict(cast.named_buffers())
+    for name, value in expected.items():
+        assert buffers[name].dtype == torch.float32 and torch.equal(buffers[name], value), name
+
+
+def test_stitch_append_keeps_fp32_router_bias(tmp_path):
+    """The router bias must stay fp32 on disk, or bf16 rounding can reorder the top-k experts."""
+    from unsloth_zoo.speculative.mtp import cast_mtp_head
+    from unsloth_zoo.speculative.nextn import _keep_in_fp32_names
+    config = _glm_config()
+    head = cast_mtp_head(_randomise(build_nextn_head(config)), torch.bfloat16)
+    if "e_score_correction_bias" not in _keep_in_fp32_names(head.family):
+        pytest.skip("this transformers keeps the glm4_moe router bias in the model dtype")
+    bias = torch.tensor([1.000, 1.001, 1.002, 1.003])
+    for name, buffer in head.named_buffers():
+        if "e_score_correction_bias" in name:
+            buffer.copy_(bias)
+    bare = _write_target_checkpoint(tmp_path / "bare", config)
+    save_file({k: v.to(torch.bfloat16) for k, v in load_file(str(bare / "model.safetensors")).items()},
+              str(bare / "model.safetensors"))
+    report = write_mtp_tensors(str(bare), head.mtp_state_dict(), **head.stitch_kwargs())
+    assert report["mode"] == "appended"
+    on_disk = load_file(str(bare / "model-mtp.safetensors"))
+    saved = on_disk["model.layers.2.mlp.gate.e_score_correction_bias"]
+    assert saved.dtype == torch.float32 and torch.equal(saved, bias)
+    assert on_disk["model.layers.2.eh_proj.weight"].dtype == torch.bfloat16

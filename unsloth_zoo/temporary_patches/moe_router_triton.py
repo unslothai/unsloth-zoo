@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Fused MoE router: logits to fp32 weights [T, k] and int64 ids [T, k] in one Triton launch, with a Triton backward;
-opt-in via UNSLOTH_MOE_FUSED_ROUTER=1 (read every eager call); ties pick lower index, NaN unsupported, bias gets no
-grad."""
+"""Opt-in via UNSLOTH_MOE_FUSED_ROUTER=1; NaN logits are unsupported and bias gets no grad."""
 
 __all__ = [
     "moe_router",
@@ -387,8 +372,7 @@ def fused_route_or_none(logits, top_k, mode = "softmax_topk", renorm = False, bi
     return moe_router(logits, top_k, mode, renorm, bias, n_group, topk_group, scale, mask_zero)
 
 
-# Patch a transformers router class only when its forward (and get_topk_indices) reads exactly as the forms below; a
-# reworded upstream router keeps its own forward.
+# A router is patched only when its forward reads exactly as one of these forms.
 _SOFTMAX_HEAD = (
     "hidden_states = hidden_states.reshape(-1, self.hidden_dim)",
     "router_logits = F.linear(hidden_states, self.weight)",
@@ -467,6 +451,8 @@ def _body_lines(fn):
     lines = [re.sub(r"\s+#.*$", "", x).strip() for x in src.splitlines()]
     while lines and not lines[0].startswith("def "):   # decorators
         lines.pop(0)
+    # compiler.constant_topk_counts wraps the counts of a compiled forward.
+    lines = [re.sub(r"len\(range\((self\.[\w.]+)\)\)", r"\1", x) for x in lines]
     return tuple(x for x in lines[1:] if x and not x.startswith("#"))
 
 
@@ -550,8 +536,6 @@ _ROUTER_CLASSES = (
 
 
 def patch_moe_fused_router():
-    """Swap the eager routing in matching transformers router classes for moe_router.
-    Installed only under UNSLOTH_MOE_FUSED_ROUTER=1; each call still re-reads the env."""
     if not fused_router_enabled() or not HAS_TRITON:
         return
     import importlib
@@ -571,8 +555,7 @@ def patch_moe_fused_router():
 
 
 def enable_fused_router(model):
-    """Loader hook patching router classes Unsloth's compiler re-created (compiled-cache modules) that the import-time
-    patch cannot reach; returns patched class names."""
+    """Patches router classes that Unsloth's compiler re-created."""
     if not fused_router_enabled() or not HAS_TRITON or model is None or not hasattr(model, "modules"):
         return []
     names = {name for _, name in _ROUTER_CLASSES}

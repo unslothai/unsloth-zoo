@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import copy
 import importlib
@@ -26,7 +13,7 @@ os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 from unsloth_zoo.temporary_patches import moe_utils as MU  # noqa: E402
 from unsloth_zoo.temporary_patches.utils import can_safely_patch  # noqa: E402
 
-# Experts classes whose forward zoo swaps for the MoE backend through patch_function (strict match).
+# Zoo swaps these forwards through patch_function, which matches strictly.
 _PATCHED_EXPERTS = [
     ("transformers.models.mixtral.modeling_mixtral", "MixtralExperts"),
     ("transformers.models.deepseek_v3.modeling_deepseek_v3", "DeepseekV3NaiveMoe"),
@@ -89,7 +76,7 @@ def _with_implementation(block, implementation, lora):
 @pytest.mark.parametrize("backend", ["native_torch", "grouped_mm"])
 @pytest.mark.parametrize("lora", [False, True])
 def test_ungated_post_norm_experts_match_eager(backend, lora, monkeypatch):
-    # Ergo: up_proj only (has_gate=False) with a per-expert post norm; the experts interface keeps transformers' forward.
+    # Ergo: up_proj only, with a per-expert post norm; it keeps transformers' forward.
     from unsloth_zoo.temporary_patches.moe_experts_interface import patch_experts_interface
 
     if backend == "grouped_mm" and not MU._check_torch_grouped_mm_supported():

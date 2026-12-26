@@ -2,8 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""The fused MXFP4 tile GEMM is sm_80+ only; below (T4) only decode rows take the grouped GEMV."""
-
 import types
 
 import pytest
@@ -17,14 +15,13 @@ from _torch_version_tag import drop_rocm_tag  # noqa: E402
 
 @pytest.fixture(autouse = True)
 def _fresh_trace_answers(monkeypatch):
-    # A traced test on a real GPU caches a passing in-trace probe that a later test's eager call would reuse.
+    # A traced test on a real GPU caches a passing probe that a later eager call would reuse.
     if hasattr(mg, "_TRACE_AVAILABLE"):
         monkeypatch.setattr(mg, "_TRACE_AVAILABLE", {})
 
 
 @pytest.fixture
 def gpu(monkeypatch):
-    """A verified CUDA device 0 of a chosen capability, no GPU needed."""
     def make(capability, hip = None):
         monkeypatch.setattr(mg, "_AVAILABLE_DTYPE", {
             (str(torch.device("cuda", 0)), dtype): True for dtype in (torch.float16, torch.bfloat16)
@@ -33,9 +30,7 @@ def gpu(monkeypatch):
         monkeypatch.setattr(torch.version, "hip", hip)
         if not hip:
             drop_rocm_tag(monkeypatch, torch)
-        # A traced call answers through _available_in_trace, which would run the real kernel self-check on a host
-        # that has a GPU (under the faked capability, hip version and capture state above: the ROCm runner's
-        # process died there). The verdict under test is the arch gate, so the self-check passes by fiat.
+        # A traced call would self-check under the faked capability and can kill the process.
         monkeypatch.setattr(mg, "mxfp4_grouped_mm_available", lambda device = None: True)
         monkeypatch.setattr(mg, "_probe_dense", lambda device, dtype: True)
         monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_GEMM", raising = False)
@@ -63,7 +58,7 @@ def test_sm75_opt_in_and_off_switch(gpu, monkeypatch):
 
 
 def test_rocm_is_not_gated_by_cuda_capability(gpu):
-    # ROCm reports gfx arch numbers as the capability; the CUDA mma.sync floor does not apply there.
+    # ROCm capability is a gfx arch number; the CUDA mma.sync floor does not apply.
     assert mg.mxfp4_gemm_available(gpu((7, 5), hip = "6.4"), torch.bfloat16)
 
 
@@ -81,9 +76,7 @@ def _rows(n, device, dtype = torch.float16):
 def test_stacked_experts_on_sm75_fuse_only_decode_rows(gpu, rows):
     device = gpu((7, 5))
     param = _expert_param(E = 32)
-    # Forward (transpose=True): the GEMV covers 2 * rows <= experts; everything else dequantizes.
     assert mse._fused(_rows(rows, device), param, True) is (2 * rows <= 32)
-    # dX (transpose=False) is always the tile kernel.
     assert not mse._fused(_rows(rows, device), param, False)
 
 
@@ -97,7 +90,6 @@ def test_stacked_experts_on_sm80_fuse_every_shape(gpu, rows):
 
 @pytest.mark.parametrize("device", [None, "cuda"])
 def test_unindexed_device_resolves_the_current_gpu(gpu, monkeypatch, device):
-    # Mixed GPUs: the arch answer for cuda:0 (sm80) must not be reused once cuda:1 (sm75) is current.
     gpu((8, 0))
     caps = {0: (8, 0), 1: (7, 5)}
     current = [0]
@@ -123,7 +115,6 @@ def test_no_cuda_answers_false_instead_of_raising(monkeypatch, device):
 
 @pytest.mark.parametrize("device", [None, "cuda"])
 def test_unindexed_device_resolves_the_current_gpu_for_the_gemv_probe(monkeypatch, device):
-    # The self-check result of cuda:0 must not answer for cuda:1.
     monkeypatch.setattr(mg, "_AVAILABLE_DTYPE", {
         (str(torch.device("cuda", 0)), torch.float16): True,
         (str(torch.device("cuda", 1)), torch.float16): False,
@@ -140,8 +131,7 @@ def test_unindexed_device_resolves_the_current_gpu_for_the_gemv_probe(monkeypatc
 @pytest.mark.parametrize("mode", ["compiling", "capturing"])
 @pytest.mark.parametrize("rows", [17, 2048])
 def test_stacked_experts_on_sm75_keep_the_device_schedule_when_traced(gpu, monkeypatch, mode, rows):
-    # The dequantize fallback reads routing offsets on the host (.tolist()), which causes a graph break, a fullgraph
-    # error and a CUDA graph capture error; compiled and captured calls keep the device schedule.
+    # The dequantize fallback reads offsets on the host, so traced or captured calls avoid it.
     device = gpu((7, 5))
     param = _expert_param(E = 32)
     assert not mse._fused(_rows(rows, device), param, True)
@@ -208,14 +198,14 @@ def test_stacked_experts_on_sm75_see_a_capture_on_the_operand_gpu(gpu, monkeypat
 @pytest.mark.parametrize("version,probed", [("3.0.0", False), ("3.1.0", False), ("3.2.0", False), ("3.3.0", True),
                                              ("3.9.1", True)])
 def test_triton_3_0_never_compiles_the_probe(monkeypatch, version, probed):
-    # Triton 3.0 (torch 2.4) aborts the process inside the probe's compile, so it must never run there.
+    # Triton 3.0 aborts the process compiling the probe.
     if not mg._HAS_TRITON:
         pytest.skip("no triton")
     calls = []
     monkeypatch.setattr(mg.triton, "__version__", version)
     monkeypatch.setattr(mg, "_AVAILABLE", {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    # Triton 3.1 / 3.2 abort the process compiling the kernels too (_triton_lowers_dot needs 3.3 on every arch).
+    # Triton 3.1 / 3.2 abort compiling the kernels too, on every arch.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (9, 0))
     monkeypatch.setattr(mg, "_probe", lambda device: calls.append(device) or True)
     assert mg.mxfp4_grouped_mm_available(torch.device("cuda", 0)) is probed

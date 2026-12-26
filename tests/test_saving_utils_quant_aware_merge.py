@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""End-to-end tests for _merge_moe_expert_quant_aware: bf16 writes unchanged; FP8 is dequantised, merged in bf16,
-requantised and written with weight_scale_inv; FP8 without a companion scale records a fallback and skips writing."""
 
 from __future__ import annotations
 
@@ -42,23 +26,22 @@ class _FakeFile:
 
 
 class _FakeMM:
-    """Stand-in for the mmap-backed safetensors output; collects writes to assert on."""
+    """Stand-in for the mmap-backed safetensors output."""
 
     def __init__(self):
-        self.writes = []  # list of (key, tensor, dtype) tuples
+        self.writes = []  # (key, tensor, dtype)
 
 
 def _identity_merge(W, lora_stats, expert_idx, num_experts, output_dtype):
-    """Stand-in 'merge' returning input unchanged; pins the wrapper without real LoRA math."""
     return W.to(output_dtype)
 
 
 @pytest.fixture(autouse=True)
 def _stub_write_tensor_direct_torch(monkeypatch):
-    """_write_tensor_direct_torch does real safetensors header arithmetic, so this stub only captures (key, tensor, dtype)."""
+    """The real writer does safetensors header arithmetic."""
     from unsloth_zoo import saving_utils
 
-    def _capture(mm, header_metadata, length_of_header, key, tensor, dtype):
+    def _capture(mm, header_metadata, length_of_header, key, tensor, dtype, required = False):
         mm.writes.append((key, tensor.detach().clone(), dtype))
 
     monkeypatch.setattr(saving_utils, "_write_tensor_direct_torch", _capture)

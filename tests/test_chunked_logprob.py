@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""unsloth_chunked_logprobs recomputes logits in backward; values and grads must match an fp64 oracle, and its GRPO path must match the old chunked function."""
 import inspect
 
 import pytest
@@ -251,7 +237,7 @@ def test_default_chunk_budget_shrinks_with_free_memory(monkeypatch):
 
 
 def test_default_chunk_budget_is_read_per_call(monkeypatch):
-    # A first call before the optimizer states exist must not size later chunks for memory that is gone.
+    # A call made before optimizer states exist must not size later chunks.
     import unsloth_zoo.memory_budget as tm
 
     free = [64.0]
@@ -262,7 +248,7 @@ def test_default_chunk_budget_is_read_per_call(monkeypatch):
 
 
 def test_fp32_projection_reraises_oom(monkeypatch):
-    # An OOM in the fp32-output GEMM must surface, not fall back to half logits mixed with an fp32 lse.
+    # An OOM in the fp32-output GEMM must surface, not mix half logits with an fp32 lse.
     def oom(*args, **kwargs):
         raise torch.OutOfMemoryError("CUDA out of memory")
 
@@ -325,8 +311,7 @@ def test_rows_honour_the_opt_in_128_row_alignment(monkeypatch):
     ({"fp32_lm_head": True}, "chunked_hidden_states_selective_log_softmax"),
 ])
 def test_grpo_route_hands_support_and_fp32_head_calls_to_their_scorers(monkeypatch, extra, target):
-    # Kept-set calls take the recompute kept-set scorer, an fp32 head the old chunked function (where the fused
-    # logits are 16-bit; float32-out fused logits keep the fused scorer).
+    # With 16-bit fused logits, an fp32 head goes to the old chunked function.
     monkeypatch.setattr(cl, "_FUSED_FP32_LOGITS", False)
     seen = []
     monkeypatch.setattr(rr, target, lambda *a, **k: seen.append(k) or "routed")
@@ -353,8 +338,7 @@ def test_masked_logprobs_forwards_max_rows_per_chunk(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 def test_public_scorer_matches_the_grpo_policy_scorer():
-    # function, while grpo_accumulated_loss scores the policy with the fused kernel: identical frozen weights must
-    # give a ratio of exactly 1.
+    # grpo_accumulated_loss uses the fused kernel; identical frozen weights must give a ratio of exactly 1.
     if not cl._FUSED_LINEAR:
         pytest.skip("UNSLOTH_FUSED_LINEAR=0")
     gen = torch.Generator().manual_seed(0)
@@ -394,9 +378,9 @@ def test_grpo_scorer_keeps_logits_truth_table(monkeypatch):
 @pytest.mark.parametrize("fused, support, length, batch, offloaded, kept_set_recompute", [
     (True, {}, 2000, 16, False, "1"),            # fused scorer: recomputes in backward, never offloads
     (False, {}, 2000, 16, True, "1"),            # kill switch: the old scorer keeps logits, long completions offload
-    (True, {"support_top_k": 20}, 2000, 16, False, "1"),  # kept-set scorer: recomputes in backward too
+    (True, {"support_top_k": 20}, 2000, 16, False, "1"),
     (True, {"support_top_k": 20}, 2000, 16, True, "0"),   # its kill switch: the old scorer again
-    (False, {}, 100, 4, False, "1"),             # short completions: the plain path, as before
+    (False, {}, 100, 4, False, "1"),
 ])
 def test_efficient_log_softmax_offloads_only_for_the_old_scorer(monkeypatch, fused, support, length, batch, offloaded,
                                                                  kept_set_recompute):
@@ -425,8 +409,7 @@ def test_grpo_switches_keep_entropy_policy_and_reference_on_one_scorer(flag):
     from unsloth_zoo.fused_losses import fused_linear as fl
     if torch.cuda.is_available() and not fl._HAS_TRITON:
         pytest.skip("the old scorers compile through Inductor, which needs Triton for GPU code")
-    # Counts fused entry points instead of comparing bits: on CPU a policy scored by the fused kernel drifts by about
-    # 1e-6 from the old reference scorer, less than two old-scorer paths differ on some runners (3e-5, Inductor vs ATen).
+    # Counts fused calls, not bits: old-scorer paths can differ more than fused and reference on CPU.
     child = (
         "import json, torch\n"
         "from unsloth_zoo import rl_replacements as rr\n"

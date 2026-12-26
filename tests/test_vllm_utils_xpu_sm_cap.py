@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""XPU lacks SM capability (get_device_capability fails); sm_cap = 0 gates SM90-only CUTLASS/DeepGEMM."""
 
 import importlib.util
 import pathlib
@@ -22,7 +7,7 @@ import re
 
 
 def _module_source_text(module_name: str) -> str:
-    # find_spec is metadata-only, so importing vllm_utils and its import-time torch.cuda probes is avoided on a CPU-only box.
+    # find_spec avoids importing vllm_utils, which probes CUDA.
     spec = importlib.util.find_spec(module_name)
     if spec is None or spec.origin in (None, "built-in"):
         raise ImportError(f"could not locate source for {module_name!r}")

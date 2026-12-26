@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Emitted MoE modules must import _fused_route_or_none, which routers call per forward (None unless
-UNSLOTH_MOE_FUSED_ROUTER=1); copied forwards lack the patch globals."""
 
 import ast
 import inspect
@@ -42,7 +26,6 @@ def compile_location(tmp_path, monkeypatch):
 
 
 def _functions_calling_helper():
-    """(file, qualname, source) of every function in temporary_patches that calls the helper."""
     found = []
     for path in sorted(PATCH_DIR.glob("*.py")):
         text = path.read_text()
@@ -65,7 +48,6 @@ CALLERS = _functions_calling_helper()
 
 
 def test_helper_callers_exist():
-    # gpt_oss, qwen3_moe, qwen3_vl_moe, moe_grouped_modulelist at the time of writing.
     assert {stem for stem, _, _ in CALLERS} >= {"gpt_oss", "qwen3_moe", "moe_grouped_modulelist"}
 
 
@@ -79,12 +61,10 @@ def test_emitted_copy_resolves_helper(compile_location, stem, fn_name, source):
     module = compiler.create_new_function(name, source, GPT_OSS_LOCATION, [], overwrite = True)
     helper = getattr(module, HELPER, None)
     assert callable(helper), f"{stem}.{fn_name} copied without {HELPER}"
-    # Unset flag: the helper declines, so every router keeps its eager path.
     assert helper(torch.randn(4, 8), 2, "softmax_topk", True) is None
 
 
 def test_compiled_gpt_oss_router_forward_runs(compile_location, monkeypatch):
-    """The real case: GptOssTopKRouter.forward copied into the compiled gpt_oss module."""
     modeling = pytest.importorskip(GPT_OSS_LOCATION)
     from unsloth_zoo.temporary_patches import gpt_oss
 
@@ -146,7 +126,7 @@ def test_gpt_oss_router_v5_flag_matches_installed_transformers():
 
 
 def test_version_under_compile_keeps_regex_cache():
-    # Version pattern in re._cache but evicted from re._cache2: the state torch 2.11 mis-replayed.
+    # torch 2.11 mis-replayed a pattern cached in re._cache but evicted from re._cache2.
     import re
     from unsloth_zoo.utils import Version
 

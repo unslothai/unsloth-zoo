@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Forward+backward on tiny random models for bf16 and T4 paths; CPU only, no downloads."""
-
 import json
 import os
 import subprocess
@@ -18,7 +16,7 @@ WORKER = Path(__file__).with_name("_fp16_path_tiny_worker.py")
 @pytest.fixture(scope = "module")
 def results():
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "")
-    # A flag leaked by another test would turn these forwards into hidden states / raw logits.
+    # A flag leaked by another test would change what these forwards return.
     for flag in ("UNSLOTH_RETURN_HIDDEN_STATES", "UNSLOTH_RETURN_LOGITS"):
         env.pop(flag, None)
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(WORKER.parent.parent), env.get("PYTHONPATH")]))

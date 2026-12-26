@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Selective-dequant backward: a transposed view (no copy) where the slice reads views exactly, else the copy; dX bitwise."""
 import pytest
 import torch
 
@@ -42,7 +28,7 @@ def _case(chunks_split):
         chunks.append((torch.tensor(ids, device = DEVICE), lo, hi, offs))
     plan = mu._SelectiveDequantPlan(E, x.shape[0], chunks)
     provided = []
-    # Keep each weight alive: a freed weight's address can be reused by a later contiguous copy and look like the same storage.
+    # Keep weights alive: a freed address can be reused and look like the same storage.
     kept = []
 
     def provider(experts):
@@ -76,7 +62,7 @@ def _backward_weights(chunks_split, monkeypatch, reads_views):
 @pytest.mark.parametrize("chunks_split", [0, 2])
 def test_backward_passes_the_planned_experts_as_a_view(chunks_split, monkeypatch):
     seen, provided = _backward_weights(chunks_split, monkeypatch, True)
-    assert [p for p, _ in seen] == provided   # same storage: no copy
+    assert [p for p, _ in seen] == provided
     assert not any(contiguous for _, contiguous in seen)
 
 

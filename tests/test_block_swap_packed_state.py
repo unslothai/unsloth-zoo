@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""state_dict / load_state_dict of packed expert stacks (NVFP4 / MXFP8 / MXFP4 style: codes + scales on the
-Parameter) that BlockSwap keeps in host memory, on CPU: the scales travel with the bytes both ways."""
 
 import contextlib
 import importlib.util
@@ -125,7 +109,6 @@ def test_state_dict_of_a_swapped_stack_keeps_its_scales():
         if isinstance(v, _ToyStack):
             assert type(state[k]) is _ToyStack
             assert torch.equal(state[k].packed_scales, v.packed_scales)
-    # Round trip through torch.save keeps the stack type and its scales.
     buf = io.BytesIO()
     torch.save(state, buf)
     buf.seek(0)
@@ -155,7 +138,6 @@ def test_load_of_bare_bytes_into_a_swapped_stack_is_refused_and_leaves_the_stack
     with pytest.raises(RuntimeError, match = "scales would be left stale"):
         layers.load_state_dict(state)
     assert all(torch.equal(a, b) for a, b in zip(host, stacks()))
-    # The norms (plain weights) did load; the stacks kept their bytes and their scales.
     assert all(torch.equal(l.experts.w.packed_scales, s) for l, s in zip(layers, scales))
 
 
@@ -176,7 +158,7 @@ def test_load_of_another_scale_layout_is_refused_and_leaves_that_stack_alone(lay
 
 
 def test_rejected_load_into_a_resident_stack_leaves_it_alone():
-    # The stack's own copy_ ignores scale dtype: torch's default copy must not run after the hook refuses.
+    # The stack's copy_ ignores scale dtype: torch's default copy must not run after the hook refuses.
     layers = _model(0)
     sw = _swap(layers)
     sw.enter(0)

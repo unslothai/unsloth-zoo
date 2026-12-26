@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Local 4bit merges must not need the Hub: merged_4bit and forced_merged_4bit never read base
-weights, so outages fall back; nf4/fp4 under merged_16bit must raise (fallback = silent no-op)."""
 
 import ast
 import inspect
@@ -36,15 +20,13 @@ BNB_CONFIG        = {"load_in_4bit": True}
 FP8_CONFIG        = {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic"}
 MXFP4_CONFIG      = {"quant_method": "mxfp4"}
 
-# The two save methods that fold LoRA into the weights already in memory.
 FOUR_BIT_SAVE_METHODS = ["merged_4bit", "forced_merged_4bit"]
 
-# All other save methods keep propagating a Hub outage; None stands for callers that do not know the save method (unsloth's _prewarm_base_model_hub_cache).
+# None stands for callers unaware of save method, like unsloth's _prewarm_base_model_hub_cache.
 HUB_DEPENDENT_SAVE_METHODS = ["merged_16bit", "mxfp4", "lora", None]
 
 
 def _make_local_model(directory, quantization_config = None):
-    """`check_local_model_exists` keys off a `.safetensors` file; `check_model_quantization_status` keys off config.json."""
     os.makedirs(directory, exist_ok = True)
     open(os.path.join(directory, "model.safetensors"), "wb").close()
     config = {"model_type": "llama"}
@@ -91,15 +73,12 @@ def _same_path(a, b):
     return os.path.realpath(str(a)) == os.path.realpath(str(b))
 
 
-# The regression: a repo-id shaped local 4bit directory, Hub down, 4bit merge.
-
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 @pytest.mark.parametrize("save_method", FOUR_BIT_SAVE_METHODS)
 @pytest.mark.parametrize("quant_config, label", _FOUR_BIT_QUANTS)
 def test_local_4bit_resolves_when_the_hub_is_unreachable(
     monkeypatch, tmp_path, error, save_method, quant_config, label,
 ):
-    """The 4bit merge reads no base weights, so the Hub has no say in it; this is priority 5's answer, unchanged."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), quant_config)
     _hub_raises(monkeypatch, error)
@@ -117,7 +96,6 @@ def test_local_4bit_resolves_when_the_hub_is_unreachable(
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 @pytest.mark.parametrize("save_method", FOUR_BIT_SAVE_METHODS)
 def test_local_4bit_fallback_emits_no_warning(monkeypatch, tmp_path, error, save_method):
-    """A resolution that succeeds is not something to warn about."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), NF4_CONFIG)
     _hub_raises(monkeypatch, error)
@@ -131,7 +109,7 @@ def test_local_4bit_fallback_emits_no_warning(monkeypatch, tmp_path, error, save
 
 @pytest.mark.parametrize("save_method", FOUR_BIT_SAVE_METHODS)
 def test_local_4bit_resolves_positionally_too(monkeypatch, tmp_path, save_method):
-    """merge_and_overwrite_lora passes the save method positionally after the token, so pin that order against a call site passing it as the token."""
+    """Pins the positional order: save_method follows the token."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), NF4_CONFIG)
     _hub_raises(monkeypatch, requests.exceptions.ConnectionError("dns failure"))
@@ -144,7 +122,7 @@ def test_local_4bit_resolves_positionally_too(monkeypatch, tmp_path, save_method
     assert quant_type == "nf4"
 
 
-# Everything the merge cannot complete offline must keep raising: nothing that raised may now return None, and nothing may reach the silent no-op.
+# Offline cases the merge can't complete must keep raising, never reaching the silent no-op.
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 @pytest.mark.parametrize("save_method", HUB_DEPENDENT_SAVE_METHODS)
@@ -152,7 +130,6 @@ def test_local_4bit_resolves_positionally_too(monkeypatch, tmp_path, save_method
 def test_local_4bit_still_raises_for_every_other_save_method(
     monkeypatch, tmp_path, error, save_method, quant_config, label,
 ):
-    """merged_16bit on an nf4/fp4 base writes nothing, so falling back would swap a loud failure for a silent no-op; same for every save method the Hub supplies."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), quant_config)
     _hub_raises(monkeypatch, error)
@@ -164,7 +141,6 @@ def test_local_4bit_still_raises_for_every_other_save_method(
 
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 def test_default_call_is_unchanged(monkeypatch, tmp_path, error):
-    """Two positional arguments is what outside callers use, so the default call must stay unchanged by the new save method parameter."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), NF4_CONFIG)
     _hub_raises(monkeypatch, error)
@@ -176,7 +152,6 @@ def test_default_call_is_unchanged(monkeypatch, tmp_path, error):
 @pytest.mark.parametrize("error", _TRANSPORT_ERRORS)
 @pytest.mark.parametrize("save_method", FOUR_BIT_SAVE_METHODS + HUB_DEPENDENT_SAVE_METHODS)
 def test_no_local_copy_still_raises(monkeypatch, tmp_path, error, save_method):
-    """The fallback returns only a directory that exists; with nothing on disk, could-not-tell must never become absent for any save method."""
     monkeypatch.chdir(tmp_path)
     _hub_raises(monkeypatch, error)
     with pytest.raises(RuntimeError):
@@ -186,7 +161,6 @@ def test_no_local_copy_still_raises(monkeypatch, tmp_path, error, save_method):
 
 
 def test_the_fallback_can_never_reach_the_silent_no_op(monkeypatch, tmp_path):
-    """The sink in merge_and_overwrite_lora reads the same save method the fallback fires on, so walk the whole product and check they are disjoint."""
     # Mirrors the gate in merge_and_overwrite_lora; pinned against the source below.
     def hits_the_silent_no_op(base_model_is_quantized, quant_type, save_method):
         return (
@@ -195,7 +169,6 @@ def test_the_fallback_can_never_reach_the_silent_no_op(monkeypatch, tmp_path):
             and save_method == "merged_16bit"
         )
 
-    # Whitespace-normalised (exact line match broke on reflow); pins the sink inputs and gate.
     normalised = " ".join(inspect.getsource(saving_utils.merge_and_overwrite_lora).split())
     for fragment in (
         "base_model_is_quantized and",
@@ -236,7 +209,6 @@ def test_the_fallback_can_never_reach_the_silent_no_op(monkeypatch, tmp_path):
 
 
 def test_every_merge_call_site_passes_the_save_method():
-    """Every merge call site must forward save_method, or the fallback traps whoever widens it."""
     tree = ast.parse(inspect.getsource(saving_utils.merge_and_overwrite_lora).lstrip())
     calls = [
         node for node in ast.walk(tree)
@@ -254,13 +226,10 @@ def test_every_merge_call_site_passes_the_save_method():
         assert "save_method" in passed, ast.dump(call)
 
 
-# A reachable Hub stays authoritative: nothing that resolved before changed.
-
 @pytest.mark.parametrize("save_method", FOUR_BIT_SAVE_METHODS)
 def test_reachable_hub_16bit_repo_still_outranks_the_local_4bit_copy(
     monkeypatch, tmp_path, save_method,
 ):
-    """The fallback lives only on the exception path, so with the Hub up the 16bit repo still wins at priority 3 for a 4bit merge."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), NF4_CONFIG)
 
@@ -285,7 +254,6 @@ def test_reachable_hub_16bit_repo_still_outranks_the_local_4bit_copy(
 def test_reachable_hub_absent_repo_still_falls_to_the_local_4bit_copy(
     monkeypatch, tmp_path, save_method,
 ):
-    """A genuinely absent repo was always priority 5 for every save method, and the new fallback must not narrow that."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), NF4_CONFIG)
     # fsspec converts RepositoryNotFoundError into a plain FileNotFoundError.
@@ -305,7 +273,6 @@ def test_reachable_hub_absent_repo_still_falls_to_the_local_4bit_copy(
 def test_local_fp8_serves_the_save_methods_that_can_read_it(
     monkeypatch, tmp_path, error, save_method,
 ):
-    """4bit merges use in-memory weights and merged_16bit dequantizes stored ones via _merge_and_overwrite_lora_fp8, so an unreachable Hub must not stop them."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), FP8_CONFIG)
     _hub_raises(monkeypatch, error)
@@ -327,7 +294,6 @@ def test_local_fp8_serves_the_save_methods_that_can_read_it(
 def test_priorities_1_and_2_still_never_probe_the_hub(
     monkeypatch, tmp_path, save_method, quant_config, source_info,
 ):
-    """Priorities 1 and 2 outrank every Hub answer and resolve before the probe, so the save method must not add a reason to consult the Hub."""
     monkeypatch.chdir(tmp_path)
     _make_local_model(os.path.join("outputs", "mymodel"), quant_config)
     _forbid_hub(monkeypatch)

@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""merged_16bit keeps config.json's transformers_version, else transformers warns to set fix_mistral_regex (unsloth#4996)."""
 
 from __future__ import annotations
 
@@ -27,7 +12,6 @@ import types
 
 import pytest
 
-# CPU-only bitsandbytes stub; needs a real __spec__ so find_spec() probes do not raise.
 if importlib.util.find_spec("bitsandbytes") is None:
     from importlib.machinery import ModuleSpec
     _bnb = types.ModuleType("bitsandbytes")
@@ -74,12 +58,11 @@ def test_reloaded_llama_tokenizer_gets_no_mistral_regex_warning(tmp_path):
         pytest.skip("transformers 4.57.3-4.57.6 warn for every locally saved tokenizer")
     from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-    # transformers only runs its Mistral regex check on vocabularies over 100k (Llama 3 has 128k).
+    # transformers' Mistral regex check runs only above 100k vocab.
     vocab = {f"t{i}": i for i in range(100_001)}
     backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="t0"))
     backend.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
     PreTrainedTokenizerFast(tokenizer_object=backend).save_pretrained(tmp_path)
-    # What config.save_pretrained wrote before merge_and_overwrite_lora post-processes it.
     _remove_transformers_version(_write(tmp_path / "config.json", transformers.__version__))
 
     records = []
@@ -87,7 +70,7 @@ def test_reloaded_llama_tokenizer_gets_no_mistral_regex_warning(tmp_path):
     handler.emit = records.append
     logger = logging.getLogger("transformers")
     logger.addHandler(handler)
-    # Importing unsloth_zoo can lower transformers' verbosity, which would hide the warning.
+    # unsloth_zoo import can lower transformers verbosity and hide the warning.
     verbosity = transformers.logging.get_verbosity()
     transformers.logging.set_verbosity_warning()
     try:

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU end-to-end regression for per-expert MoE merge (#5410)."""
 
 from __future__ import annotations
 
@@ -69,8 +54,7 @@ def _build_synthetic_layer(num_experts, rank_per, hidden, intermediate, layout, 
 
 
 def _peft_expert_factors(A, B, expert_idx, num_experts):
-    """Expert e's (A rows, B columns) from a PEFT fused pair: lora_A is expert-slowest (row block e*rank), lora_B
-    expert-fastest (reshape out,rank,E); restated, not imported."""
+    """Expert e of a PEFT fused pair: lora_A is expert-slowest, lora_B expert-fastest (out,rank,E)."""
     r = A.shape[0] // num_experts
     a = A[expert_idx * r:(expert_idx + 1) * r].to(torch.float64)
     b = B.reshape(B.shape[0], r, num_experts)[:, :, expert_idx].to(torch.float64)
@@ -95,7 +79,7 @@ def _analytic_down_delta(A, B, alpha, expert_idx, num_experts, layout):
 
 @pytest.mark.parametrize("layout", ["swapped", "standard"])
 def test_per_layer_merge_round_trip(layout):
-    # Needs num_experts != rank_per and both > 1: at E == r an axis shape error goes unseen; with either at 1 the packings coincide and the test proves nothing.
+    # num_experts != rank_per, both > 1, or axis and packing errors go unseen.
     num_layers, num_experts, rank_per = 2, 4, 3
     hidden, intermediate = 12, 8
     alpha = 8.0
@@ -157,7 +141,6 @@ def test_unrecognised_layout_records_fallback_and_first_error():
 
 
 def test_resolver_walks_outer_wrapper_chain():
-    """Walks past outer ParamWrapper (.module=None) to inner num_experts."""
     outer = _OuterParamWrapper(base_layer=_InnerMoE(num_experts=128))
     stats = LoraStats(module=outer, lora_A=None, lora_B=None, alpha=0.0)
     assert _resolve_num_experts_from_lora_stats(stats, fallback=-1) == 128

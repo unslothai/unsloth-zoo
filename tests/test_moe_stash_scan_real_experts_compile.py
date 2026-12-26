@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Stash scan traces under fullgraph for a real experts class (torch 2.14 AttributeError('__globals__'))."""
+"""torch 2.14 raised AttributeError('__globals__') here."""
 import pytest
 import torch
 

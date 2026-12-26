@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Exact fold / unfold kernel (merged_rollout_exact), CUDA only."""
 
 import pytest
 import torch
@@ -57,7 +42,7 @@ def test_fold_value_and_bit_exact_restore(rel, dtype):
     t = _target(W, A, B, scale)
     stats = ex.exact_fold([t])
     want = _oracle(W0, A, B, scale)
-    # fp32 rank-16 sum vs fp64 reference: equal except rare double-rounding ties, never more than 1 ulp.
+    # Rare fp32/fp64 double-rounding ties may differ, never by more than 1 ulp.
     diff = (_bits(W).int() - _bits(want).int()).abs()
     assert diff.max().item() <= 1 and (diff != 0).float().mean().item() < 1e-3
     assert 0 <= stats["bad"] < W.numel()
@@ -70,7 +55,7 @@ def test_many_cycles_with_growing_adapter_stay_bit_exact():
     W0 = W.clone()
     stream = torch.cuda.Stream()
     for step in range(200):
-        B.add_(torch.randn_like(B) * 0.05)   # optimizer step stand-in between rollouts
+        B.add_(torch.randn_like(B) * 0.05)
         t = _target(W, A, B, scale * (1 + step / 50))
         ex.exact_fold([t], stream = stream)
         ex.exact_unfold([t], stream = stream)
@@ -125,7 +110,7 @@ def test_transposed_expert_view():
 def test_signed_zero_and_nan_restore_bit_exact():
     W, A, B, scale = _dense(64, 256, 8, 1e-2)
     W[0, :8] = -0.0
-    B[0] = 0   # d == +0 on row 0, so the fold turns -0.0 into +0.0, equal by value but not by bits
+    B[0] = 0   # d == +0 on row 0, so the fold turns -0.0 into +0.0: equal value, different bits.
     W[1, :4] = float("nan")
     W0 = W.clone()
     t = _target(W, A, B, scale)
@@ -142,7 +127,6 @@ def test_fixup_store_is_small_for_small_deltas():
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_store_needs_no_positions(dtype):
-    # Trained-size adapter (|d| ~10% of |W|) takes the stream: a few bits per element, not 6 B.
     W, A, B, scale = _dense(1024, 4096, 16, 1e-1, dtype)
     W0 = W.clone()
     t = _target(W, A, B, scale)
@@ -153,32 +137,27 @@ def test_store_needs_no_positions(dtype):
     assert stats["bad"] > 0.01 * stats["elements"]
     assert host == stats["store_bytes"]
     assert host < 0.25 * 6 * stats["bad"]
-    # Escapes are what no code can name from (new, d): exponent-gap-0 ties (|c| = 1 while r = 0, so unfold cannot tell
-    # which of them moved) and gaps over 7 (tiny weights next to a large delta, |c| up to ~2^15). Measured on this
-    # adapter: bf16 1.3-1.4% of the inexact elements (bf16's 8-bit mantissa ties far more often), fp16 0.2%.
-    # Widening the code to gap 8 or 15 only removes 17% / 31% of the bf16 escapes, so the codes stay at gap 7.
+    # Escapes are exponent-gap-0 ties and gaps over 7, which no code can name from (new, d).
     assert escapes < (0.02 if dtype == torch.bfloat16 else 0.005) * stats["bad"]
-    # Escapes stay a small part of the store (6 B each against the stream's few bits per inexact element).
     assert escapes * 6 < 0.2 * host
     ex.exact_unfold([t])
     assert torch.equal(_bits(W), _bits(W0))
 
 
 def test_corrupted_fixup_store_is_caught(monkeypatch):
-    monkeypatch.setattr(ex, "_INDEXED_PER_TILE", -1)   # the stream form, whatever the per-weight choice would be
+    monkeypatch.setattr(ex, "_INDEXED_PER_TILE", -1)   # Forces the stream form.
     W, A, B, scale = _dense(256, 1024, 16, 1e-2)
     t = _target(W, A, B, scale)
     stats = ex.exact_fold([t])
     assert stats["bad"] > 0
     nz = (t.host_words != 0).nonzero()
-    t.host_words[nz[0, 0]] ^= 1 << 2   # flip: a wrong correction must not pass silently
+    t.host_words[nz[0, 0]] ^= 1 << 2
     with pytest.raises(RuntimeError, match = "checksum mismatch"):
         ex.exact_unfold([t])
 
 
 @pytest.mark.parametrize("rel, indexed", [(1e-4, True), (1e-3, True), (1e-1, False)])
 def test_small_adapters_take_the_indexed_form(rel, indexed):
-    # Few inexact elements per coded tile take the indexed form, trained-size adapters the stream; both restore in one call.
     W, A, B, scale = _dense(512, 2048, 16, rel, torch.float16)
     W2, A2, B2, scale2 = _dense(256, 1024, 16, 1e-1, torch.float16, seed = 5)
     W0, W20 = W.clone(), W2.clone()
@@ -196,7 +175,7 @@ def test_changed_adapter_between_fold_and_unfold_is_caught():
     W, A, B, scale = _dense(256, 1024, 16, 1e-2)
     t = _target(W, A, B, scale)
     ex.exact_fold([t])
-    B.add_(0.5)   # flip: d differs at unfold, so the round trip is wrong and must be detected
+    B.add_(0.5)
     with pytest.raises(RuntimeError, match = "checksum mismatch"):
         ex.exact_unfold([t])
 
@@ -209,7 +188,7 @@ def test_self_check_passes_and_is_cached():
 
 def test_failed_self_check_disables_exact(monkeypatch):
     monkeypatch.setattr(ex, "_SELF_CHECK", {})
-    monkeypatch.setattr(ex, "_self_check", lambda device, dtype: "unfold is not bit exact")
+    monkeypatch.setattr(ex, "_self_check", lambda *args: "unfold is not bit exact")
     assert not ex.exact_merge_available(torch.device("cuda"), torch.bfloat16)
     assert ex.exact_merge_failure(torch.device("cuda"), torch.bfloat16) == "unfold is not bit exact"
 
@@ -221,7 +200,6 @@ def _store_buffers(t):
 
 
 def _fresh_arenas(monkeypatch):
-    # Empty host arenas: a store must come from a new allocation, whatever earlier tests left in the shared ones.
     monkeypatch.setattr(ex, "_ARENAS", {True: ex._HostArena(True), False: ex._HostArena(False)})
 
 
@@ -238,7 +216,7 @@ def test_disable_pinned_memory_uses_pageable_stores(monkeypatch):
 
 
 def test_pinning_failure_falls_back_to_pageable(monkeypatch):
-    # WSL2 caps page-locked memory: the pinned allocation raises, the fold must still restore.
+    # WSL2 caps page-locked memory, so the pinned allocation can raise.
     real_empty = torch.empty
     def empty(*args, pin_memory = False, **kwargs):
         if pin_memory: raise RuntimeError("CUDA error: out of memory")
@@ -263,7 +241,7 @@ def test_host_allocation_failure_leaves_weights_untouched(monkeypatch):
     with pytest.raises(MemoryError):
         ex.exact_fold([t])
     assert torch.equal(_bits(W), _bits(W0))
-    ex.exact_unfold([t])   # nothing was folded: a no-op, not a checksum failure
+    ex.exact_unfold([t])
     assert torch.equal(_bits(W), _bits(W0))
 
 
@@ -281,7 +259,6 @@ def test_offload_failure_after_fold_restores_from_device_stores(monkeypatch):
 
 
 def test_unfold_on_another_stream_waits_for_the_offload():
-    # The offload's device-to-host copies are held back on their stream; an unfold on the default stream must not read the host stores before they land.
     W, A, B, scale = _dense(1024, 4096, 16, 1e-2)
     W0 = W.clone()
     t = _target(W, A, B, scale)

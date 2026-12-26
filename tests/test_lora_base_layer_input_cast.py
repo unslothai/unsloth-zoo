@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""LoRA base-layer input cast: SiGLIP fp32 weights keep it, FP8 weights must skip it."""
 
 from __future__ import annotations
 
@@ -85,7 +70,7 @@ def test_packed_or_integer_weights_never_become_the_activation_dtype():
 
 
 class _PackedBase(_Base):
-    """A packed base (MXFP4 / GGUF): `weight` decodes the whole matrix on every read, so it must never be read."""
+    """`weight` decodes the whole matrix on every read, so it must never be read."""
 
     _unsloth_mxfp4_packed_linear = True
 
@@ -125,8 +110,7 @@ def test_patch_lora_forwards_routes_through_the_helper():
 
 
 class _PackedBaseWithComputeDtype(_PackedBase):
-    """A real packed base computes in x's dtype outside autocast, so x must arrive in its `compute_dtype` (the dtype
-    its decoded weight has) without `weight` being read."""
+    """A real packed base computes in x's dtype outside autocast, so x needs its `compute_dtype`."""
 
     def __init__(self, compute_dtype):
         super().__init__()

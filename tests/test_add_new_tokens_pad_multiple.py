@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Opt-in row alignment for add_new_tokens (pad_to_multiple_of / UNSLOTH_VOCAB_PAD_MULTIPLE)."""
-
 import os
 
 import pytest
@@ -78,7 +76,7 @@ def test_opt_in_pads_rows_and_suppresses_them(monkeypatch, tmp_path, via_env):
 
     assert list(model.generation_config.suppress_tokens) == list(range(n, padded))
 
-    # Make the alignment rows win the argmax: generate must still never emit them.
+    # Rig the alignment rows to win argmax; generate must still never emit them.
     with torch.no_grad():
         head[n:] = 0.0
         head[n:, 0] = 1e4
@@ -133,7 +131,6 @@ def test_second_call_unsuppresses_the_rows_it_turns_into_tokens(monkeypatch):
 
 
 def test_padding_off_keeps_suppression_it_does_not_own(monkeypatch):
-    # The model's own suppress_tokens may name a spare row that a new token now takes; without padding, add_new_tokens must leave that list untouched.
     monkeypatch.delenv("UNSLOTH_VOCAB_PAD_MULTIPLE", raising = False)
     model, tokenizer = _load()
     rows = model.get_input_embeddings().weight.shape[0]
@@ -152,10 +149,8 @@ def test_padded_call_releases_only_its_own_rows(monkeypatch, tmp_path):
     n1 = len(tokenizer)
     padded = model.get_input_embeddings().weight.shape[0]
     assert model.config.unsloth_vocab_pad_ids == list(range(n1, padded))
-    # The caller suppresses an id of its own: still suppressed after it becomes a token.
     model.generation_config.suppress_tokens = [7] + list(model.generation_config.suppress_tokens)
 
-    # Ownership survives save / load, so a later call (padding off) still releases the reused row.
     model.save_pretrained(tmp_path / "m")
     tokenizer.save_pretrained(tmp_path / "m")
     model = AutoModelForCausalLM.from_pretrained(tmp_path / "m", torch_dtype = torch.float32)
@@ -168,7 +163,7 @@ def test_padded_call_releases_only_its_own_rows(monkeypatch, tmp_path):
 
 
 def test_legacy_padded_model_releases_its_rows(monkeypatch, tmp_path):
-    # Saved by padding code that suppressed the alignment rows but did not record them.
+    # Simulates padding code that suppressed alignment rows without recording them.
     monkeypatch.delenv("UNSLOTH_VOCAB_PAD_MULTIPLE", raising = False)
     model, tokenizer = _load()
     add_new_tokens(model, tokenizer, new_tokens = ["<unsloth_a>"], pad_to_multiple_of = 64)
@@ -190,7 +185,6 @@ def test_legacy_padded_model_releases_its_rows(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("pad", [None, 64])
 def test_legacy_padded_model_releases_its_rows_when_growing(monkeypatch, tmp_path, pad):
-    # Growing the embedding past legacy alignment rows must not hide the legacy layout, or the old alignment ids stay suppressed after becoming tokens.
     monkeypatch.delenv("UNSLOTH_VOCAB_PAD_MULTIPLE", raising = False)
     model, tokenizer = _load()
     add_new_tokens(model, tokenizer, new_tokens = ["<unsloth_a>"], pad_to_multiple_of = 64)
@@ -210,7 +204,7 @@ def test_legacy_padded_model_releases_its_rows_when_growing(monkeypatch, tmp_pat
 
 
 def test_alignment_rows_already_suppressed_are_still_recorded_for_vllm(monkeypatch):
-    # vLLM only biases recorded rows, so a row the caller already suppressed must still be recorded; it stays the caller's suppression once it becomes a token.
+    # vLLM only biases recorded rows, so caller-suppressed rows must be recorded too.
     monkeypatch.delenv("UNSLOTH_VOCAB_PAD_MULTIPLE", raising = False)
     model, tokenizer = _load()
     n0 = len(tokenizer)
@@ -225,7 +219,7 @@ def test_alignment_rows_already_suppressed_are_still_recorded_for_vllm(monkeypat
 
     add_new_tokens(model, tokenizer, new_tokens = ["<unsloth_b>", "<unsloth_c>"])
     assert tokenizer.convert_tokens_to_ids("<unsloth_b>") == n1
-    # n1 was the caller's: still suppressed. n1 + 1 was ours: released. Neither is an alignment row now.
+    # n1 was suppressed by the caller and stays; n1 + 1 was ours and is released.
     assert sorted(model.generation_config.suppress_tokens) == [7, n1] + list(range(n1 + 2, padded))
     assert model.config.unsloth_vocab_pad_ids == list(range(n1 + 2, padded))
     assert model.config.unsloth_vocab_pad_suppressed_ids == list(range(n1 + 2, padded))
@@ -289,8 +283,7 @@ class _AsyncClient:
 
 
 class _LLMEngine:
-    # vLLM 0.29 LLMEngine.add_request: process_inputs clones the params, or a prebuilt EngineCoreRequest keeps its own;
-    # then n > 1 fan-out, then engine_core.add_request.
+    # Mimics vLLM 0.29 LLMEngine.add_request; keep this order of params handling and n > 1 fan-out.
     def __init__(self):
         self.engine_core = _Client()
 
@@ -323,7 +316,7 @@ class _LLM:
 
 
 IDS = list(range(2000, 2063))
-# A hard mask: a finite bias (the OpenAI API's -100) only shifts the row.
+# A finite bias such as -100 only shifts the row, so the mask is -inf.
 WANT = {i: float("-inf") for i in IDS}
 
 
@@ -350,7 +343,6 @@ def test_vllm_generate_biases_padded_rows():
 
 
 def test_vllm_padded_vocab_biases_prebuilt_engine_core_request():
-    # LLMEngine.add_request(request_id, EngineCoreRequest, params) sends the request's own params.
     engine = _LLMEngine()
     _vllm_wrapper_ns()["suppress_vllm_padded_vocab"](engine, IDS)
     prebuilt = _EngineCoreRequest("r0", _Params({1: 1.0}))
@@ -363,7 +355,7 @@ def test_vllm_padded_vocab_biases_prebuilt_engine_core_request():
 
 
 def test_vllm_padded_vocab_biases_async_streaming_chunks():
-    # AsyncLLM streaming input: each chunk's SamplingParams go through process_inputs and straight to engine_core.add_request_async, never AsyncLLM.add_request.
+    # AsyncLLM streaming chunks go to engine_core.add_request_async, never AsyncLLM.add_request.
     import asyncio
 
     class AsyncLLM:
@@ -381,8 +373,7 @@ def test_vllm_padded_vocab_biases_async_streaming_chunks():
 
 
 def test_vllm_padded_vocab_not_biased_under_speculative_decoding():
-    # vLLM 0.29 SamplingParams._validate_spec_decode raises on any logit_bias with speculation, so requests are never
-    # biased; with no in-process model to mask, the rows would stay sampleable, so the load refuses instead.
+    # vLLM 0.29 rejects logit_bias under speculation; with no in-process model, the load refuses.
     llm = _LLM()
     add_request = llm.llm_engine.engine_core.add_request
     with pytest.raises(RuntimeError, match = "stay sampleable"):
@@ -391,10 +382,10 @@ def test_vllm_padded_vocab_not_biased_under_speculative_decoding():
 
 
 def test_vllm_padded_vocab_bias_respects_the_logit_bias_limit(capsys):
-    # vLLM 0.29 Model Runner V2 raises past MAX_NUM_LOGIT_BIAS_TOKENS (1024) entries per request.
+    # vLLM 0.29 Model Runner V2 raises past 1024 logit_bias entries per request.
     wrap = _vllm_wrapper_ns()["suppress_vllm_padded_vocab"]
     big = _LLMEngine()
-    wrap(big, list(range(2000, 3100)))  # pad_to_multiple_of = 2048 territory
+    wrap(big, list(range(2000, 3100)))
     big.add_request("r0", "p", _Params())
     big.add_request("r1", "p", _Params())
     assert [r.sampling_params.logit_bias for r in big.engine_core.seen] == [None, None]
@@ -414,9 +405,7 @@ class _V0Params:
 
 
 class _V0LLMEngine:
-    # vLLM 0.10.2 V0: LLMEngine.add_request rejects requests already carrying logits_processors;
-    # _add_processed_request(params = ...) is called by ParallelSampleSequenceGroup (n > 1) and
-    # _AsyncLLMEngine.add_request_async.
+    # vLLM 0.10.2 V0: add_request rejects preset logits_processors; n > 1 uses _add_processed_request.
     def __init__(self):
         self.seen = []
 
@@ -460,7 +449,6 @@ def test_vllm_padded_vocab_biases_v0_engine():
     seen[0].logits_processors[0]([], logits)
     assert torch.equal(logits[IDS], torch.full((len(IDS),), float("-inf")))
     assert int((logits != 0).sum()) == len(IDS)
-    # A padded row with a far larger logit than every real token still cannot be sampled.
     logits = torch.zeros(2100)
     logits[1] = 1.0
     logits[IDS[0]] = 200.0
@@ -503,7 +491,6 @@ def test_return_args_warns_for_padded_vocab(capsys):
     assert warn(SimpleNamespace(unsloth_vocab_pad_ids = IDS)) == IDS
     out = capsys.readouterr().out
     assert "vllm serve" in out and "logit_bias" in out and "2000 to 2062" in out
-    # load_vllm's return_args exit warns before returning the args.
     path = pathlib.Path(unsloth_zoo.__file__).parent / "vllm_utils.py"
     load_vllm = next(n for n in ast.walk(ast.parse(path.read_text(encoding = "utf-8-sig")))
                      if isinstance(n, ast.FunctionDef) and n.name == "load_vllm")
@@ -513,7 +500,7 @@ def test_return_args_warns_for_padded_vocab(capsys):
 
 
 def test_caller_suppression_kept_after_owned_rows_run_out(monkeypatch):
-    # Once all Unsloth-suppressed rows are tokens, the leftover alignment row is the caller's; an empty ownership record must not mean all rows are ours.
+    # An empty ownership record must not mean all rows are ours.
     from unsloth_zoo.tokenizer_utils import _round_up_vocab
     monkeypatch.delenv("UNSLOTH_VOCAB_PAD_MULTIPLE", raising = False)
     model, tokenizer = _load()
@@ -536,7 +523,7 @@ def test_caller_suppression_kept_after_owned_rows_run_out(monkeypatch):
 
 
 def test_merged_export_config_keeps_vocab_pad_records():
-    # merge_and_overwrite_lora writes the base config with the trained vocab_size, so alignment-row records must travel with it or vLLM samples tokenless rows.
+    # The merged export writes the trained vocab_size, so pad records must travel with it.
     from transformers import LlamaConfig
     from unsloth_zoo.saving_utils import _carry_over_vocab_size
     from unsloth_zoo.vllm_utils import _padded_vocab_ids
@@ -548,7 +535,6 @@ def test_merged_export_config_keeps_vocab_pad_records():
     assert base.vocab_size == 128
     assert _padded_vocab_ids(base) == list(range(101, 128))
     assert base.unsloth_vocab_pad_suppressed_ids == list(range(102, 128))
-    # An unpadded model adds nothing to the exported config.
     plain = LlamaConfig(vocab_size = 100)
     _carry_over_vocab_size(plain, LlamaConfig(vocab_size = 101))
     assert not hasattr(plain, "unsloth_vocab_pad_ids")
@@ -556,7 +542,7 @@ def test_merged_export_config_keeps_vocab_pad_records():
 
 
 def test_merged_export_tolerates_an_ambiguous_text_config():
-    # get_text_config() raises on configs with several text sections; the export must not abort.
+    # get_text_config() raises on configs with several text sections.
     from types import SimpleNamespace
     from unsloth_zoo.saving_utils import _carry_over_vocab_pad_records
 
@@ -574,7 +560,7 @@ def test_merged_export_tolerates_an_ambiguous_text_config():
 
 
 class _VllmModel(torch.nn.Module):
-    # A vLLM *ForCausalLM: the runner samples (and verifies drafts) from model.compute_logits.
+    # vLLM's runner samples and verifies drafts from model.compute_logits.
     def __init__(self, vocab = 2100):
         super().__init__()
         self.vocab = vocab
@@ -587,7 +573,6 @@ class _VllmModel(torch.nn.Module):
 
 
 def _inproc_llm():
-    # In-process engine: llm_engine.engine_core.engine_core holds the model runner.
     from types import SimpleNamespace
     llm = _LLM()
     runner = SimpleNamespace(model = _VllmModel())
@@ -605,7 +590,6 @@ def _assert_padded_rows_masked(model, ids = IDS):
 
 
 def test_vllm_padded_vocab_masked_in_model_under_speculative_decoding(capsys):
-    # logit_bias is refused with speculation, so the target logits are masked instead.
     llm, model = _inproc_llm()
     wrap = _vllm_wrapper_ns()["suppress_vllm_padded_vocab"]
     wrap(llm, IDS, speculative = True)
@@ -638,13 +622,13 @@ def test_vllm_padded_vocab_masked_in_model_when_a_request_overflows_the_limit(ca
 
 
 class _ShardedVllmModel(_VllmModel):
-    # TP models that opt in to batch-sharded sampling: the vocab-sharded logits skip compute_logits.
+    # Batch-sharded sampling uses compute_logits_local, skipping compute_logits.
     def compute_logits_local(self, hidden_states):
         return _VllmModel.compute_logits(self, hidden_states)
 
 
 def _sampled_logits(runner):
-    # vLLM 0.29 MRV2: compute_logits_local with a BatchSharder, compute_logits otherwise.
+    # vLLM 0.29 MRV2 calls compute_logits_local only with a BatchSharder.
     hidden = torch.zeros(3, 4)
     if runner.batch_sharder is not None:
         return runner.model.compute_logits_local(hidden)
@@ -652,7 +636,6 @@ def _sampled_logits(runner):
 
 
 def test_vllm_padded_vocab_masked_in_model_turns_off_batch_sharded_sampling(capsys):
-    # The mask does not wrap compute_logits_local, so batch-sharded sampling is switched off.
     llm, _ = _inproc_llm()
     runner = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.model_runner
     runner.model, runner.batch_sharder = _ShardedVllmModel(), object()
@@ -664,7 +647,6 @@ def test_vllm_padded_vocab_masked_in_model_turns_off_batch_sharded_sampling(caps
 
 
 def test_merged_export_drops_pad_records_training_released(monkeypatch, tmp_path):
-    # Training fills every pad row, so the saved base config's records are stale.
     from transformers import AutoConfig
     from unsloth_zoo.saving_utils import _carry_over_vocab_size
     from unsloth_zoo.vllm_utils import _padded_vocab_ids

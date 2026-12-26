@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""128-row chunk alignment: no chunk above torch.chunk's largest, losses and gradients up to sum order."""
 import math
 import os
 
@@ -41,7 +27,6 @@ def _ce_module():
 
 
 def _run_fused(ce, bsz, qlen, n_chunks, dtype, hd = 8, vocab = 48, bias = False):
-    """Fused CE loss and grads, plus the row count of every chunk it ran."""
     g = torch.Generator().manual_seed(0)
     hidden = torch.randn(bsz, qlen, hd, generator = g, dtype = dtype).requires_grad_(True)
     weight = (torch.randn(vocab, hd, generator = g, dtype = dtype) * 0.5).requires_grad_(True)
@@ -52,8 +37,7 @@ def _run_fused(ce, bsz, qlen, n_chunks, dtype, hd = 8, vocab = 48, bias = False)
     def loss_function(hidden_states, *args, **kwargs):
         rows.append(int(hidden_states.shape[0]))
         return ce.compute_fused_ce_loss(hidden_states, *args, **kwargs)
-    # Positional order of UnslothFusedLoss.apply: loss_function, hidden_states, lm_head_weight, lm_head_bias, labels,
-    # mask, n_items, scaling, shift_labels, target_gb, torch_compile, overwrite, extra_kwargs.
+    # Positional order of UnslothFusedLoss.apply.
     loss = ce.UnslothFusedLoss.apply(
         loss_function, hidden, weight, b, labels, None, None, None, True, None, False, False,
         {"n_chunks": n_chunks},
@@ -96,7 +80,6 @@ def test_fused_ce_matches_previous_chunking(monkeypatch, dtype, tol, bsz, qlen, 
 
 @pytest.mark.parametrize("bsz, qlen, n_chunks", [(1, 50, 4), (2, 9, 4), (1, 1000, 12), (1, 7, 3)])
 def test_fused_ce_small_inputs_keep_torch_chunk(monkeypatch, bsz, qlen, n_chunks):
-    """Under 128 rows per chunk the boundaries are torch.chunk's, unchanged."""
     ce = _ce_module()
     monkeypatch.setattr(ce, "CHUNK_ALIGN_ROWS", ALIGN, raising = False)
     _, _, rows = _run_fused(ce, bsz, qlen, n_chunks, torch.float32)
@@ -132,7 +115,6 @@ def test_chunk_row_bounds_keeps_budget_for_small_chunks():
 
 @pytest.mark.parametrize("bsz, qlen, n_chunks", ODD_SHAPES[:2])
 def test_default_is_off_and_keeps_torch_chunk(bsz, qlen, n_chunks):
-    """Opt-in: without UNSLOTH_CE_CHUNK_ALIGN=1 the boundaries are torch.chunk's."""
     ce = _ce_module()
     if os.environ.get("UNSLOTH_CE_CHUNK_ALIGN", "0").strip() == "1":
         pytest.skip("UNSLOTH_CE_CHUNK_ALIGN=1 set in the environment")

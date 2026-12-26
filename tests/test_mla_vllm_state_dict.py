@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fast_inference on DeepSeek-V2 / V3 multi-head latent attention: vLLM's DeepseekV2MLAAttention and
-DeepseekV2MoE module tree (vllm/model_executor/models/deepseek_v2.py) maps back onto the HF names, every
-tensor aliasing vLLM's storage, and the rebuilt HF model computes what the HF reference computes."""
 
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -56,8 +39,7 @@ def _stacked_hf(hf):
 
 
 def _vllm_deepseek_from_hf(hf, fused_qkv_a = True, fused_shared_experts = False, indexer = False):
-    """Mirrors vLLM's DeepseekV2ForCausalLM: fused_qkv_a_proj = [q_a_proj | kv_a_proj_with_mqa] when
-    q_lora_rank is set, a MoE block of gate (+ e_score_correction_bias), shared_experts and routed experts."""
+    """Mirrors vLLM: fused_qkv_a_proj is [q_a_proj | kv_a_proj_with_mqa] when q_lora_rank is set."""
     sd = hf.state_dict()
     config = hf.config
     root = torch.nn.Module()
@@ -164,7 +146,6 @@ def test_mla_state_dict_matches_hf_and_aliases_vllm(monkeypatch, version, q_lora
     assert set(expected) - set(state_dict) == set()
     for key, value in expected.items():
         assert torch.equal(state_dict[key].to(value.dtype), value), key
-    # Shared, not copied: every tensor lives in vLLM's storage (fused_qkv_a_proj rows included).
     storages = {t.untyped_storage().data_ptr() for t in vllm_model.parameters()}
     for key in expected:
         assert quant_state_dict[key].untyped_storage().data_ptr() in storages, key
@@ -198,12 +179,10 @@ def test_mla_rebuilt_hf_model_matches_reference_logits(monkeypatch, version, q_l
         got = rebuilt(input_ids = ids).logits
     torch.testing.assert_close(got, ref, rtol = 1e-5, atol = 1e-5)
     if not _stacked_hf(hf):
-        # Per-expert Linears are views of vLLM's stacked experts, not copies.
         w13 = quant_state_dict["model.layers.1.mlp.experts.gate_up_proj"]
         gate = rebuilt.model.layers[1].mlp.experts[1].gate_proj.weight
         assert gate.untyped_storage().data_ptr() == w13.untyped_storage().data_ptr()
     if version == 3:
-        # The noaux_tc router bias is the vLLM tensor, not the meta template's zeros.
         bias = rebuilt.model.layers[1].mlp.gate.e_score_correction_bias
         assert bias.data_ptr() == quant_state_dict["model.layers.1.mlp.gate.e_score_correction_bias"].data_ptr()
 
@@ -224,8 +203,7 @@ def test_mla_fused_shared_experts_refused(monkeypatch):
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_mla_yarn_softmax_scale_matches_vllm(monkeypatch, version):
-    # vLLM (and DeepSeek's reference) scale MLA logits by qk_head_dim ** -0.5 * mscale(mscale_all_dim) ** 2 under
-    # YaRN; transformers < 5 DeepseekV2Attention drops the mscale ** 2, so the rebuild sets it.
+    # vLLM scales MLA logits by mscale ** 2 under YaRN; transformers < 5 drops it, so the rebuild sets it.
     import math
     from unsloth_zoo import vllm_utils
     transformers = pytest.importorskip("transformers")
@@ -256,8 +234,7 @@ class _FakeWithLoRA(torch.nn.Module):
 
 
 def _fake_vllm_mla_lora(separate_wrappers, q_lora_rank = True):
-    """vLLM's MLA layer under enable_lora: 0.11.2 gives attn.X and attn.mla_attn.X separate wrappers (the adapter
-    lands in attn.X's, the forward calls mla_attn.X's); 0.34 wraps once and both names hold it."""
+    """vLLM 0.11.2 wraps attn.X and attn.mla_attn.X separately and calls the latter; 0.34 wraps once."""
     root = torch.nn.Module()
     attn = torch.nn.Module()
     attn.kv_b_proj = _FakeWithLoRA(_linear(torch.zeros(4, 4)))
@@ -295,7 +272,7 @@ def test_mla_attention_lora_refused_when_vllm_forward_reads_another_wrapper(monk
 
 
 def test_vllm_lora_model_unwraps_cuda_graph_wrapper(monkeypatch):
-    # vLLM 0.11 keeps runner.model as a CUDAGraphWrapper (not an nn.Module) that forwards attributes to .runnable.
+    # vLLM 0.11's CUDAGraphWrapper is not an nn.Module; it forwards attributes to .runnable.
     from unsloth_zoo import vllm_utils
     inner = _fake_vllm_mla_lora(separate_wrappers = True)
     class CUDAGraphWrapper:
@@ -309,7 +286,7 @@ def test_vllm_lora_model_unwraps_cuda_graph_wrapper(monkeypatch):
 
 
 def test_mla_unfused_kv_a_lora_refused_when_q_lora_rank_is_none(monkeypatch):
-    # q_lora_rank = None (DeepSeek-V2-Lite): vLLM keeps kv_a_proj_with_mqa and q_proj as their own modules.
+    # With q_lora_rank = None, vLLM keeps kv_a_proj_with_mqa and q_proj as their own modules.
     from unsloth_zoo import vllm_utils
     monkeypatch.delenv("UNSLOTH_DISABLE_LORA_NAME_CHECK", raising = False)
     vllm_model = _fake_vllm_mla_lora(True, q_lora_rank = False)

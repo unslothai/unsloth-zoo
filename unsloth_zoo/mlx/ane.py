@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Private AppleNeuralEngine runtime (undocumented, may change per macOS); fp16 IOSurface tensors;
-raises AneError, never guesses; only full row tiles split; opt-in UNSLOTH_MLX_ANE_PREFILL=1."""
+"""Private AppleNeuralEngine runtime: undocumented, may change per macOS."""
 
 import collections
 import concurrent.futures
@@ -42,6 +28,9 @@ from typing import NamedTuple
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from ._memory import (_BANKS, _BANK_LOCK, _PRESSURE_CRITICAL, _PRESSURE_WARN, _WIRED_FACTOR,
+                      _pressure_level, _vm_statistics, _working_set)
 
 __all__ = ["AneError", "available", "Surface", "Program", "Blob", "Function",
            "AnePrefillStatus", "prepare_ane_prefill", "release_ane_prefill", "ane_prefill_mlp"]
@@ -466,8 +455,6 @@ _ACT_SCALE = 1 / 16     # keeps the fp16 activation and its down projection in r
 _MIN_GAIN = 0.05        # below this the split is not worth its approximation
 _WATCHDOG = 5.0         # seconds a Neural Engine evaluation may take before the split is abandoned
 _MEMORY_SHARE = 0.5     # of the memory the model leaves free; the rest stays for the KV cache and activations
-_PRESSURE_WARN, _PRESSURE_CRITICAL = 2, 4   # kern.memorystatus_vm_pressure_level
-_WIRED_FACTOR = 3       # the Neural Engine wires 1.85x (M3 Max) to 2.7x (M5 Pro) a program's int8 weights in prefill
 _BANK_BYTES = 2 << 30   # int8 weights per program; 1-4 GB banks load on M3 Max, and 2 GB ones on M5 Pro
 _STATE = "_unsloth_ane_split"
 _PREPARED = "_unsloth_ane_status"   # the model's last prepare
@@ -488,15 +475,11 @@ class AnePrefillStatus(NamedTuple):
     reason: str = ""
     # System wired memory each program load added, over its int8 weight bytes (median); noisy, so only reported.
     wired_factor: float = 0.0
-    # Why nothing attached: no_neural_engine, not_gpu, timed_out, no_eligible_mlps, calibration_failed, no_gain, not_enough_memory,
-    # load_failed, failed
     code: str = ""
 
 
 class AnePrefillAvailability(NamedTuple):
     available: bool
-    # "", no_neural_engine, not_gpu, distributed, timed_out, not_downloaded, no_eligible_mlps; after a prepare its
-    # code, failed or released
     reason: str
     layers: int   # MLPs the split takes: eligible ones before a prepare (approximate from a checkpoint), attached after
 
@@ -659,39 +642,10 @@ def _split_bytes(mlp, k):
     return _WIRED_FACTOR * 3 * k * _logical_shape(_projections(mlp)[2])[0]
 
 
-class _VMStatistics(ctypes.Structure):
-    _fields_ = [("free", ctypes.c_uint32), ("active", ctypes.c_uint32), ("inactive", ctypes.c_uint32),
-                ("wire", ctypes.c_uint32), ("rest", ctypes.c_uint8 * 256)]
-
-
-@functools.cache
-def _libc():
-    libc = ctypes.CDLL(None)
-    libc.mach_host_self.restype = ctypes.c_uint32
-    return libc
-
-
 def _wired_bytes():
     """System-wide wired memory (Neural Engine buffers show); None if the kernel is silent."""
-    libc = _libc()
-    stats, count = _VMStatistics(), ctypes.c_uint32(38)   # HOST_VM_INFO64_COUNT
-    if libc.host_statistics64(libc.mach_host_self(), 4, ctypes.byref(stats), ctypes.byref(count)):   # HOST_VM_INFO64
-        return None
-    return stats.wire * ctypes.c_size_t.in_dll(libc, "vm_kernel_page_size").value
-
-
-def _pressure_level():
-    """The kernel's memory pressure level (1 normal, 2 warn, 4 critical); 1 when it does not answer."""
-    level, size = ctypes.c_int(1), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
-    if _libc().sysctlbyname(b"kern.memorystatus_vm_pressure_level", ctypes.byref(level), ctypes.byref(size), None,
-                            ctypes.c_size_t(0)):
-        return 1
-    return level.value
-
-
-def _working_set():
-    info = mx.device_info()
-    return 0.85 * info["memory_size"]
+    found = _vm_statistics()
+    return None if found is None else found[0].wire * found[1]
 
 
 def _memory_budget():
@@ -706,8 +660,7 @@ class _Attached:
 
 
 def _relieve(group):
-    """Release programs from `group`'s end until active plus Neural Engine wired memory fits the
-    working set, or all at critical pressure; programs are wired whole, detached layers too."""
+    """Release programs from `group`'s end until memory fits the working set, or all at critical pressure."""
     level = _pressure_level()
     attached = [m for m in map(lambda ref: ref(), group.mlps)
                 if m is not None and getattr(m.__dict__.get(_STATE), "group", None) is group]
@@ -767,7 +720,8 @@ class _PackedRemainder:
         if x.dtype != self.dtype:
             x = x.astype(mx.result_type(x, self.dtype))
         n, k = tile.shape[0], x.shape[1]
-        if (int8 and x.dtype == self.encoding and (low := nax.int8_prefill_min_rows(n, k)) and len(x) >= low
+        if (int8 and not inference._ONE_TOKEN_FORWARD.get() and x.dtype == self.encoding and nax._int8_dtype_ok(x.dtype)
+                and (low := nax.int8_prefill_dense_min_rows(n, k, self.bits, self.group_size)) and len(x) >= low
                 and nax.int8_qmm_supported(n, k, self.group_size, self.bits, "affine")):
             result = repack._repacked_int8_qmm(x, tile, self.group_size, self.bits, check_finite = True)
             y = inference._checked_int8_result(result, checks = checks)
@@ -789,9 +743,6 @@ def _weak_source(p, weight):
     return weakref.ref(p), weight._replace(arrays=tuple(weakref.ref(a) for a in weight.arrays))
 
 
-_BANKS = weakref.WeakSet()
-
-
 def prepared_source(p):
     with _LOCK:
         return any(id(p) in bank.source_ids for bank in _BANKS if bank.users)
@@ -806,18 +757,26 @@ class _Bank:
     """One program per run of layers, since the system loads at most 127; unloads with its last split."""
 
     def __init__(self, layers, tile):
+        from .offload import _reserve_ane_memory
         from .repack import publication_lock
         with publication_lock:
             sources = [_sources(mlp) for mlp, _ in layers]
         self.sources = [tuple(_weak_source(*group) for group in layer) for layer in sources]
         self.source_ids = {id(group[0]) for layer in sources for group in layer}
-        source, before = _bank_program(layers, tile, sources), _wired_bytes()
-        self.program = Program(*source)
-        after = _wired_bytes()
-        self.wired = None if before is None or after is None else after - before
         self.bytes = sum(3 * k * source[2][1].arrays[0].shape[0] for (_, k), source in zip(layers, sources))
         self.users = 0
-        _BANKS.add(self)
+        with _BANK_LOCK:
+            _BANKS.add(self)
+        try:
+            _reserve_ane_memory()
+            source, before = _bank_program(layers, tile, sources), _wired_bytes()
+            self.program = Program(*source)
+        except BaseException:
+            with _BANK_LOCK:
+                _BANKS.discard(self)
+            raise
+        after = _wired_bytes()
+        self.wired = None if before is None or after is None else after - before
 
     def matches(self, mlp, procedure):
         from .repack import publication_lock
@@ -833,8 +792,10 @@ class _Bank:
 
     def release(self):
         self.users -= 1
-        if not self.users:
+        if not self.users and not any(split.bank is self for split in _ABANDONED):
             self.program.close()
+            with _BANK_LOCK:
+                _BANKS.discard(self)
 
 
 class _Split:
@@ -866,8 +827,7 @@ class _Split:
         self.bank.release()
 
     def evaluate(self):
-        """Run the Neural Engine half on the worker. A timed-out evaluation may still be running, so its native objects
-        are never released, not even at exit, and since it holds the worker every split stops."""
+        """A timed-out evaluation may still be running, so its native objects are never released."""
         try:
             _worker().run(self.request.run)
         except concurrent.futures.TimeoutError:
@@ -1032,8 +992,7 @@ def _route(mlp, tile):
 
 
 def _rerouted(now, tuned):
-    """Whether the share no longer fits the GPU routes: a projection takes a faster route than
-    tuned, or Int8 Prefill is off for an int8-tuned share; slower routes only lower GPU time."""
+    """True if a projection's route is faster than tuned, or Int8 Prefill is off for an int8-tuned share."""
     rank = {"stock": 0, "tiled": 1, "dense": 1, "staged": 1, "compact": 1, "int8": 2}
     return (any(rank[a] > rank[b] for a, b in zip(now.split("/"), tuned.split("/")))
             or _int8(tuned) and not _int8(now))
@@ -1053,8 +1012,7 @@ def _generation_routes(model):
 
 @contextmanager
 def _remainder_routes(model, splits):
-    """With Int8 Prefill on, give the splits' GPU remainders the generation's prefill routes: they are outside the
-    parameter tree, so its scopes never reach them. Off, they stay stock, which measured faster beside dense."""
+    """GPU remainders are outside the parameter tree, so the generation's route scopes never reach them."""
     with _gpu_routes(model, [p for s in splits if _int8(s.route) for p in s.rest if not isinstance(p, _PackedRemainder)]):
         yield
 
@@ -1072,8 +1030,7 @@ def _gpu_routes(model, projections):
 
 
 def _calibrate(model, mlp, tile, surfaces):
-    """(share, GPU ms, split ms, split at that share) for one tile: a tile costs about max(g (1 - s), a s), lowest at
-    s = g / (g + a); the chosen share is timed end to end since both units share memory bandwidth."""
+    """At share s a tile costs about max(g (1 - s), a s), g GPU and a ANE ms; lowest at s = g / (g + a)."""
     gate = _projections(mlp)[0]
     channels, hidden = _logical_shape(gate)
     x = (mx.random.normal((tile, hidden), key = mx.random.key(1)) * 0.5).astype(_dtype(gate))
@@ -1108,8 +1065,7 @@ def _candidates(model):
 
 
 def prepare_ane_prefill(model, *, tile = _TILE, share = None):
-    """Split dense SwiGLU MLPs onto the ANE if 5%+ faster than GPU; default share (channel fraction)
-    calibrated on 1st layer of most common quant; cached per machine, macOS, MLX, shape."""
+    """Splits dense SwiGLU MLPs onto the Neural Engine if 5%+ faster than GPU; share is the channel fraction."""
     started = time.perf_counter()
     try:
         status = _prepare(model, tile, share)
@@ -1151,8 +1107,12 @@ def _prepare(model, tile, share):
         elif cached is not None:
             share, gpu, split_ms = cached["share"], cached["gpu_ms"], cached["split_ms"]
         else:
+            from .inference import forward_tokens
+
             try:
-                share, gpu, split_ms, first = _calibrate(model, probe, tile, surfaces)
+                # Timed as a prefill whatever forward this was entered from: the result is cached under the route.
+                with forward_tokens(None):
+                    share, gpu, split_ms, first = _calibrate(model, probe, tile, surfaces)
             except (AneError, concurrent.futures.TimeoutError) as error:
                 return AnePrefillStatus(0, seconds = time.perf_counter() - started, reason = f"calibration failed: {error}",
                                         code = "calibration_failed")
@@ -1220,6 +1180,9 @@ def _prepare(model, tile, share):
 
 def release_ane_prefill(model):
     """Detach and unload every Neural Engine split in `model`; the next generation with the split on prepares again."""
+    from .inference import invalidate_inference_scopes
+
+    invalidate_inference_scopes(model)
     with _LOCK:
         model.__dict__.pop(_PREPARED, None)
         model.__dict__.pop("_unsloth_ane_prepared", None)
@@ -1230,8 +1193,7 @@ def release_ane_prefill(model):
 
 
 def ane_prefill_available(model):
-    """Whether `ane_prefill=True` splits any of `model`'s MLPs here: before a prepare, from the runtime, device and eligible
-    MLPs; after one, the layers it attached or why none. It ignores the flag and the env switch, and changes nothing."""
+    """Ignores the ane_prefill flag and the env switch, and changes nothing."""
     if not available():
         return AnePrefillAvailability(False, "no_neural_engine", 0)
     if mx.default_device() != mx.gpu:
@@ -1253,8 +1215,7 @@ def ane_prefill_available(model):
 
 
 def ane_prefill_checkpoint_available(model_dir):
-    """`ane_prefill_available` for a downloaded MLX checkpoint, from its config.json and safetensors headers ("not_downloaded"
-    without them). Headers cannot show the activation, gain or free memory, so `layers` counts the MLPs prepare would try."""
+    """Headers cannot show activation, gain or free memory, so layers counts MLPs prepare would try."""
     if not available():
         return AnePrefillAvailability(False, "no_neural_engine", 0)
     model_dir = Path(model_dir)
@@ -1295,8 +1256,6 @@ def ane_prefill_checkpoint_available(model_dir):
 
 @contextmanager
 def ane_prefill_mlp(model, ane_prefill = None, *, _modules = None):
-    """Prefill tiles use Neural Engine split (approx. int8) when UNSLOTH_MLX_ANE_PREFILL=1; partial
-    tiles pad only if calibrated faster; short tiles, training, failed splits stay native."""
     changed, tracked = [], hasattr(model, "__dict__")
     try:
         with _LOCK:

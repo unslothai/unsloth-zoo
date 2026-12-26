@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Routed-expert LoRA folded into grouped GEMM; forward/grads match fp64 and separated path."""
 
 import pytest
 import torch
@@ -54,7 +39,7 @@ def _force_triton(monkeypatch):
 
 
 class Experts(nn.Module):
-    """Qwen3-MoE-style fused experts: gate_up_proj [E, 2I, H], down_proj [E, H, I] (out, in), SiLU."""
+    """Fused experts: gate_up_proj [E, 2I, H], down_proj [E, H, I] (out, in)."""
 
     def __init__(self, E, H, I, dtype, device, seed = 0):
         super().__init__()
@@ -86,7 +71,6 @@ def _routing(T, E, k, device, seed, skew = True):
 
 
 def _reference(mod, x, idx, w, gu, dn, s):
-    """fp64 per-token reference of the same MoE (SiLU-gated, gate first)."""
     T, H = x.shape
     out = torch.zeros(T, H, dtype = torch.float64, device = x.device)
     W1 = mod.gate_up_proj.double()
@@ -127,7 +111,7 @@ def _rel(a, b):
 
 
 def _compare(fold, split, ref, slack = 1.5, floor = 2e-3):
-    """Fold error vs fp64 within slack x the separated path's (plus a bf16 floor), every tensor."""
+    """Fold error vs fp64 must stay within slack x the separated path's, plus a bf16 floor."""
     names = ["out", "dX", "dA_gate_up", "dB_gate_up", "dA_down", "dB_down"]
     flat = lambda r: [r[0], r[1], *r[2]]
     rows = []
@@ -139,8 +123,6 @@ def _compare(fold, split, ref, slack = 1.5, floor = 2e-3):
         assert cos > 0.9999, (name, cos)
     return rows
 
-
-# ---------------------------------------------------------------- CPU
 
 
 def test_kill_switch_and_cpu_decline(monkeypatch):
@@ -156,7 +138,6 @@ def test_kill_switch_and_cpu_decline(monkeypatch):
 
 
 def test_native_loop_unchanged_by_the_switch(monkeypatch):
-    """native_torch keeps the separated arithmetic: bitwise the same output and grads with the fold on or off."""
     E, H, I, T, k, r, s = 4, 32, 24, 40, 2, 8, 2.0
     mod = Experts(E, H, I, torch.bfloat16, "cpu")
     gu, dn = _lora(E, H, 2 * I, r, "cpu", 1), _lora(E, I, H, r, "cpu", 2)
@@ -169,8 +150,6 @@ def test_native_loop_unchanged_by_the_switch(monkeypatch):
     for a, b in zip([on[0], on[1], *on[2]], [off[0], off[1], *off[2]]):
         assert torch.equal(a, b)
 
-
-# ---------------------------------------------------------------- GPU kernel
 
 
 @needs_kernel
@@ -196,7 +175,6 @@ def test_kernel_fold_matches_fp64(dtype, rank):
     split = MU._grouped_mm_eager(x, w_nk.transpose(-2, -1), offsets) + MU._grouped_mm_eager(t, b, offsets) * s
     ef, es = _rel(got.double(), ref), _rel(split.double(), ref)
     assert ef <= 1.25 * es + 1e-4, (ef, es)
-    # Accumulate mode: out += s * t @ b in place, rows of the empty expert untouched.
     base = torch.randn(M, N, generator = g).to(dev, dtype)
     before = base.clone()
     MG.generic_lora_accumulate_(base, t, b, offsets, s)
@@ -210,7 +188,7 @@ def test_kernel_fold_matches_fp64(dtype, rank):
 
 @needs_kernel
 def test_kernel_variants_do_not_grow_with_rows():
-    """Row counts change every step; the folded launch must not compile a variant per count (README 13.2)."""
+    """The folded launch must not compile a variant per row count (README 13.2)."""
     dev = torch.device("cuda")
     if not MG.triton_grouped_available(dev):
         pytest.skip("Triton grouped GEMM unavailable")
@@ -232,8 +210,6 @@ def test_kernel_variants_do_not_grow_with_rows():
     # Tiles follow rows per expert (a few buckets), never the exact count.
     assert seen[-1] - seen[0] <= 2, seen
 
-
-# ---------------------------------------------------------------- GPU end to end through forward_native_grouped_mm
 
 
 @needs_kernel
@@ -259,7 +235,7 @@ def test_grouped_mm_fold_parity(monkeypatch, rank, dtype):
 
 @needs_kernel
 def test_fold_recompute_provider_calls(monkeypatch):
-    """Recompute keeps the separated path's dequant count: one provider call in forward, one in backward."""
+    """Recompute keeps the separated path's dequant count: one provider call each way."""
     _force_triton(monkeypatch)
     dev = torch.device("cuda")
     E, K, N, r, M = 4, 64, 48, 16, 80
@@ -270,7 +246,7 @@ def test_fold_recompute_provider_calls(monkeypatch):
 
     def provider():
         calls.append(1)
-        return stored.clone().transpose(-2, -1)   # a fresh tensor, as a dequant would return
+        return stored.clone().transpose(-2, -1)
 
     x = torch.randn(M, K, device = dev, dtype = torch.bfloat16, requires_grad = True)
     first = (torch.randn(E, K, r, device = dev) * 0.1).to(torch.bfloat16).requires_grad_(True)
@@ -279,7 +255,6 @@ def test_fold_recompute_provider_calls(monkeypatch):
     assert len(calls) == 1
     y.float().sum().backward()
     assert len(calls) == 2 and x.grad is not None and first.grad is not None and second.grad is not None
-    # Pinned (recompute False): one call, the weight is saved instead.
     calls.clear()
     y = LF._GroupedLoraFold.apply(x, first, second, offsets, 1.0, provider, False, None)
     y.float().sum().backward()
@@ -288,7 +263,6 @@ def test_fold_recompute_provider_calls(monkeypatch):
 
 @needs_kernel
 def test_fold_declines_where_base_keeps_cublas(monkeypatch):
-    """Auto policy off sm80 / sm89 / sm12x (and forced off): the base GEMM is cuBLAS, so the fold stays out."""
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
     MU._TRITON_GROUPED_MM_POLICY.clear()
     x = torch.randn(64, 32, device = "cuda", dtype = torch.bfloat16)
@@ -300,14 +274,13 @@ def test_fold_declines_where_base_keeps_cublas(monkeypatch):
     assert LF.lora_fold_decline_reason(x, first, second, trainable) == "trainable_base"
     _force_triton(monkeypatch)
     assert LF.lora_fold_decline_reason(x, first, second, w) is None
-    assert LF.lora_fold_decline_reason(x, first, second, w.cpu()) == "device"   # offloaded stack
+    assert LF.lora_fold_decline_reason(x, first, second, w.cpu()) == "device"
 
 @needs_kernel
 @pytest.mark.parametrize("fresh", [False, True])
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 def test_fold_traces_without_extra_graphs(monkeypatch, backend, fresh):
-    """Traced fold is one opaque op with the same breaks as the separated path; forward and dX run
-    through it and match eager; a trace before the kernel self-check must not cost a recompile."""
+    """A trace before the kernel self-check must not cost a recompile."""
     from torch._dynamo.utils import counters
     _force_triton(monkeypatch)
     if LF._FOLD_OP is None:

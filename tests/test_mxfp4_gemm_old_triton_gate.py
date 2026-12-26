@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""CPU: below Triton 3.3 the fused MXFP4 GEMM stays off every NVIDIA GPU without reaching the probe (compiling aborts)."""
 
 import pytest
 import torch
@@ -28,7 +27,7 @@ def test_availability_skips_the_probe_on_old_triton(monkeypatch, capability, tri
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: capability)
     monkeypatch.setattr(torch.version, "hip", None)
-    # A ROCm wheel still reads as ROCm through its +rocm version tag: fake the CUDA card all the way.
+    # A ROCm wheel's +rocm version tag still reads as ROCm, so fake that too.
     monkeypatch.setattr(mg, "is_rocm_torch", lambda torch_mod = None: False)
     monkeypatch.setattr(mg.triton, "__version__", triton_version)
     monkeypatch.setattr(mg, "_AVAILABLE", {})

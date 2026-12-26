@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU backend (unsloth_zoo.cpu): selection rules and the chunked cross entropy."""
 
 import importlib
 import os
@@ -32,7 +17,7 @@ def _device_type_module():
 @pytest.mark.parametrize(
     "env, rocm, nvidia, expected",
     [
-        ({}, False, False, True),                                     # plain CPU host
+        ({}, False, False, True),
         ({"UNSLOTH_DISABLE_CPU_FALLBACK": "1"}, False, False, False),  # opt-out keeps the error
         ({}, True, False, False),                                     # ROCm host, wrong torch: keep AMD hint
         ({}, False, True, False),                                     # NVIDIA driver, CPU wheel: keep hint
@@ -57,7 +42,7 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
     nvidia = nvidia is True
     monkeypatch.setattr(dt, "_detect_amd_rocm_runtime", lambda: rocm)
     monkeypatch.setattr(dt, "_intel_gpu_present", lambda: False)
-    # An NVIDIA driver on a Windows on Arm runner is allowed the CPU backend (no CUDA PyTorch there): not this table.
+    # A Windows on Arm runner with an NVIDIA driver is allowed the CPU backend, unlike this table.
     monkeypatch.setattr(dt, "_windows_on_arm", lambda: False)
     real_exists = dt.os.path.exists
     monkeypatch.setattr(dt.os.path, "exists", lambda p: nvidia if p == "/proc/driver/nvidia/version"
@@ -66,10 +51,61 @@ def test_cpu_backend_allowed(monkeypatch, env, rocm, nvidia, expected):
     assert dt.cpu_backend_allowed() is expected
 
 
+@pytest.fixture
+def driver(monkeypatch):
+    """A CUDA build of torch: what reaches the driver."""
+    asked = []
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    for module in (torch.cuda, torch.cuda.graphs):
+        monkeypatch.setattr(module, "is_current_stream_capturing", lambda: asked.append(1) or True)
+    monkeypatch.setattr(torch._C, "_cuda_init", lambda: asked.append("start"), raising = False)
+    return asked
+
+
+def test_no_capture_question_reaches_a_missing_driver(monkeypatch, driver):
+    dt = _device_type_module()
+    assert dt._keep_torch_from_a_missing_driver("cpu")
+    assert not dt._keep_torch_from_a_missing_driver("cpu")  # once
+    for module in (torch.cuda, torch.cuda.graphs):
+        assert module.is_current_stream_capturing() is False
+    from transformers.utils import import_utils
+    if hasattr(import_utils, "is_cuda_stream_capturing"):
+        assert import_utils.is_cuda_stream_capturing() is False
+    assert not driver
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)  # a GPU made visible later
+    assert torch.cuda.is_current_stream_capturing() is True and driver
+
+
+def test_cuda_does_not_start_without_a_gpu(monkeypatch, driver):
+    """torch.compile starts CUDA for its cache key and takes a RuntimeError for "no GPU"; a missing driver ends Python."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    dt = _device_type_module()
+    assert dt._keep_torch_from_a_missing_driver("cpu")
+    with pytest.raises(RuntimeError, match = "No CUDA GPUs"):
+        torch._C._cuda_init()
+    assert not driver
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)  # a GPU made visible later
+    torch._C._cuda_init()
+    assert driver == ["start"]
+
+
+@pytest.mark.parametrize("device, build", [("cuda", "13.0"), ("hip", "13.0"), ("mlx", "13.0"), ("cpu", None)])
+def test_the_cuda_functions_of_torch_stay(monkeypatch, driver, device, build):
+    dt = _device_type_module()
+    monkeypatch.setattr(torch.version, "cuda", build)
+    monkeypatch.setattr(torch.version, "hip", None)
+    own, start = torch.cuda.is_current_stream_capturing, torch._C._cuda_init
+    assert not dt._keep_torch_from_a_missing_driver(device)
+    assert torch.cuda.is_current_stream_capturing is own and torch._C._cuda_init is start
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", None)  # an old torch
+    dt._keep_torch_from_a_missing_driver("cpu")
+    assert torch.cuda.is_current_stream_capturing is None
+
+
 @pytest.mark.parametrize("build, expected", [("win-arm64", True), ("win-amd64", False)])
 def test_windows_on_arm_nvidia_gpu_trains_on_cpu(monkeypatch, build, expected):
-    """No CUDA PyTorch for Windows on Arm (RTX Spark N1X): CPU backend with a warning. x64 Python, native or emulated
-    (platform.machine() reads the physical ARM64 CPU there), keeps the reinstall error."""
+    """x64 Python on ARM, where platform.machine() reads ARM64, keeps the reinstall error."""
     import platform
     import sysconfig
     dt = _device_type_module()
@@ -155,14 +191,16 @@ def test_chunked_ce_all_ignored_matches_mean_nan():
 
 @pytest.mark.parametrize("amp", [None, torch.bfloat16])
 def test_chunked_ce_casts_an_fp32_head_once_under_autocast(amp):
-    """The detached head misses autocast's cast cache: it is cast once per call, not twice per chunk."""
+    """The detached head misses autocast's cast cache, so it must be cast once per call."""
     from torch.utils._python_dispatch import TorchDispatchMode
     from unsloth_zoo.cpu.ops import chunked_linear_cross_entropy
 
     class HeadCasts(TorchDispatchMode):
         count = 0
         def __torch_dispatch__(self, func, types, args = (), kwargs = None):
-            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)):
+            # Count low-precision casts only: CPUs without native bf16 upcast head blocks to fp32.
+            if func is torch.ops.aten._to_copy.default and tuple(args[0].shape) in ((97, 16), (16, 97)) \
+                    and (kwargs or {}).get("dtype") in (torch.bfloat16, torch.float16):
                 HeadCasts.count += 1
             return func(*args, **(kwargs or {}))
 
@@ -197,7 +235,7 @@ def test_bf16_policy_override(monkeypatch):
 
 
 def test_bf16_policy_times_bf16_when_cpu_flags_are_unreadable(monkeypatch):
-    """Windows has no /proc/cpuinfo: the answer comes from timing bf16 autocast against fp32."""
+    """Windows has no /proc/cpuinfo, so bf16 support is timed against fp32."""
     from unsloth_zoo.cpu import runtime
     monkeypatch.delenv("UNSLOTH_CPU_BF16", raising = False)
     monkeypatch.setattr(runtime, "cpu_flags", lambda: frozenset())
@@ -209,8 +247,7 @@ def test_bf16_policy_times_bf16_when_cpu_flags_are_unreadable(monkeypatch):
 
 
 def test_bnb_cpu_4bit_grads_survive_eval_forward():
-    """bitsandbytes repacks Linear4bit weights for its AVX512-BF16 kernel on an eval no-grad forward,
-    after which backward is wrong. The CPU loader turns that repacking off; check grads after an eval."""
+    """bitsandbytes repacks Linear4bit weights on an eval no-grad forward, which breaks backward."""
     from unsloth_zoo.cpu.runtime import cpu_bnb_4bit_supported
     if not cpu_bnb_4bit_supported():
         pytest.skip("no working bitsandbytes CPU 4-bit backend on this host")
@@ -237,7 +274,6 @@ def test_bnb_cpu_4bit_grads_survive_eval_forward():
 
 @pytest.fixture
 def dtype_policy(monkeypatch):
-    """Pin the CPU bf16 / fp16 answers via their env overrides; the cached answers are dropped after."""
     from unsloth_zoo.cpu import runtime
 
     def pin(bf16, fp16):
@@ -252,8 +288,8 @@ def dtype_policy(monkeypatch):
 
 @pytest.mark.parametrize("bf16, fp16, expected", [
     ("1", "1", (False, True)),   # native bf16 wins: no loss scaling needed
-    ("0", "1", (True, False)),   # native fp16 only: fp16 autocast + CPU GradScaler
-    ("0", "0", (False, False)),  # neither: fp32
+    ("0", "1", (True, False)),
+    ("0", "0", (False, False)),
 ])
 def test_fp16_request_picks_the_native_half_precision(dtype_policy, bf16, fp16, expected):
     from types import SimpleNamespace
@@ -266,7 +302,7 @@ def test_fp16_request_picks_the_native_half_precision(dtype_policy, bf16, fp16, 
 
 
 def test_fp16_trainer_gets_cpu_autocast_and_grad_scaler(monkeypatch, tmp_path, dtype_policy):
-    """accelerate leaves fp16 on CPU as a silent fp32 run; the CPU backend enables autocast + GradScaler."""
+    """accelerate leaves fp16 on CPU as a silent fp32 run."""
     from unsloth_zoo.cpu.trainer import _patch_cpu_fp16_accelerator, _patch_post_init
     from transformers import Trainer, TrainingArguments
     dtype_policy("0", "1")
@@ -288,8 +324,7 @@ def test_fp16_trainer_gets_cpu_autocast_and_grad_scaler(monkeypatch, tmp_path, d
 
 @pytest.mark.parametrize("half", ["bf16", "fp16"])
 def test_cpu_autocast_does_not_hand_a_no_grad_cast_to_the_grad_pass(monkeypatch, tmp_path, dtype_policy, half):
-    """A no_grad forward before the grad forward in one loss (KTO's KL pass) must not leave the grad pass a detached
-    low-precision copy of a fp32 weight (a LoRA adapter): torch.autocast caches it for the whole region otherwise."""
+    """torch.autocast must not hand a no_grad forward's detached cast of an fp32 weight to the grad pass."""
     from unsloth_zoo.cpu.trainer import _patch_cpu_autocast_cache, _patch_cpu_fp16_accelerator, _patch_post_init
     from transformers import Trainer, TrainingArguments
     dtype_policy(*(("1", "0") if half == "bf16" else ("0", "1")))
@@ -307,7 +342,7 @@ def test_cpu_autocast_does_not_hand_a_no_grad_cast_to_the_grad_pass(monkeypatch,
     assert trainer.accelerator.native_amp
     prepared = trainer.accelerator.prepare(model)
     x = torch.randn(2, 8)
-    # The trainer's loss context (transformers 4.x) and accelerate's own autocast (5.x, and every custom loop).
+    # Covers transformers 4.x's loss context and accelerate's autocast (5.x and custom loops).
     for context in (trainer.compute_loss_context_manager, trainer.accelerator.autocast):
         model.zero_grad(set_to_none = True)
         seen.clear()
@@ -315,15 +350,14 @@ def test_cpu_autocast_does_not_hand_a_no_grad_cast_to_the_grad_pass(monkeypatch,
             with torch.no_grad():
                 prepared(x)
             out = prepared(x)
-        assert seen == [{"bf16": torch.bfloat16, "fp16": torch.float16}[half]] * 2  # autocast really ran
+        assert seen == [{"bf16": torch.bfloat16, "fp16": torch.float16}[half]] * 2
         out.float().sum().backward()
         assert model[0].weight.grad is not None, context.__name__
 
 
 @pytest.mark.parametrize("packing_supported", [False, True])
 def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy, monkeypatch, packing_supported):
-    """Packing / padding_free stay on only where transformers keeps packed examples apart (masking_utils + torch 2.6);
-    the trainer then still checks the model itself (test_cpu_train_speed)."""
+    """Packing stays on only where transformers keeps packed examples apart (masking_utils + torch 2.6)."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
     dtype_policy("0", "0")
@@ -335,10 +369,39 @@ def test_cpu_training_arguments_turn_off_packing_and_gpu_optimizers(dtype_policy
     assert (args.packing, args.eval_packing, args.padding_free) == (packing_supported,) * 3
 
 
+@pytest.mark.parametrize("set_after_config", [False, True])
+def test_activation_offloading_request_still_trains_on_cpu(monkeypatch, tmp_path, set_after_config):
+    from datasets import Dataset
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer
+    from trl import SFTConfig, SFTTrainer
+    from unsloth_zoo.cpu.trainer import _patch_cpu_fp16_accelerator, _patch_post_init
+    from _tiny_qwen3 import tiny_snapshot
+    if torch.cuda.is_available():
+        pytest.skip(reason = "the offloader only fails without an accelerator")
+    path = tiny_snapshot()
+    model = AutoModelForCausalLM.from_pretrained(path, dtype = torch.float32)
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    monkeypatch.setattr(SFTConfig, "__post_init__", SFTConfig.__post_init__)
+    monkeypatch.setattr(Trainer, "create_accelerator_and_postprocess", Trainer.create_accelerator_and_postprocess)
+    _patch_post_init(SFTConfig)
+    _patch_cpu_fp16_accelerator(Trainer)
+    args = SFTConfig(output_dir = str(tmp_path), activation_offloading = not set_after_config,
+                     per_device_train_batch_size = 2, max_steps = 1, report_to = "none", save_strategy = "no",
+                     optim = "sgd", learning_rate = 0.1)
+    assert args.activation_offloading is False and args.use_cpu
+    if set_after_config:
+        args.activation_offloading = True
+    dataset = Dataset.from_dict({"text": [f"hello world number {i}" for i in range(4)]})
+    trainer = SFTTrainer(model = model, args = args, train_dataset = dataset, processing_class = tokenizer)
+    assert trainer.args.activation_offloading is False
+    trainer.train()
+    assert trainer.state.global_step == 1
+
+
 @pytest.mark.parametrize("torch_version, expected", [("2.13.0+cpu", "adamw_torch_fused"), ("2.3.1", "adamw_torch")])
 @pytest.mark.parametrize("optim", ["adamw_torch", "adamw_torch_fused", "adamw_8bit", "paged_adamw_32bit"])
 def test_cpu_training_uses_the_fused_adamw_where_torch_has_it(monkeypatch, optim, torch_version, expected):
-    """transformers defaults to adamw_torch_fused from torch 2.8; torch has fused AdamW on CPU from 2.4."""
+    """transformers defaults to fused AdamW from torch 2.8; torch has it on CPU from 2.4."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu import trainer
     monkeypatch.setattr(trainer.torch, "__version__", torch_version)
@@ -368,6 +431,46 @@ def test_cpu_training_keeps_bnb_8bit_adamw_when_asked(monkeypatch, optim):
     assert trainer.normalize_cpu_training_arguments(make("paged_adamw_8bit")).optim == trainer._cpu_adamw()
     monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: False)
     assert trainer.normalize_cpu_training_arguments(make(optim)).optim == trainer._cpu_adamw()
+
+
+def test_cpu_training_keeps_torchao_8bit_adamw_when_asked(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import trainer
+
+    def make(name):
+        return SimpleNamespace(use_cpu = True, fp16 = False, bf16 = False, optim = name)
+
+    monkeypatch.setattr(trainer, "_cpu_torchao_8bit_adamw_works", lambda: True, raising = False)
+    monkeypatch.setattr(trainer, "_cpu_8bit_adamw_works", lambda: False)
+    monkeypatch.delenv("UNSLOTH_CPU_8BIT_OPTIMIZER", raising = False)
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == trainer._cpu_adamw()
+    monkeypatch.setenv("UNSLOTH_CPU_8BIT_OPTIMIZER", "1")
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == "adamw_torch_8bit"
+    for name in ("adamw_8bit", "adamw_bnb_8bit", "paged_adamw_8bit"):
+        assert trainer.normalize_cpu_training_arguments(make(name)).optim == trainer._cpu_adamw()
+    monkeypatch.setattr(trainer, "_cpu_torchao_8bit_adamw_works", lambda: False)
+    assert trainer.normalize_cpu_training_arguments(make("adamw_torch_8bit")).optim == trainer._cpu_adamw()
+
+
+def test_cpu_torchao_8bit_adamw_probe(monkeypatch):
+    import sys
+    from unsloth_zoo.cpu import trainer
+    trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+    try:
+        try:
+            import torchao.optim  # noqa: F401
+            expected = True
+        except Exception:
+            expected = False
+        if expected:
+            assert trainer._cpu_torchao_8bit_adamw_works() is True
+        trainer._cpu_torchao_8bit_adamw_works.cache_clear()
+        monkeypatch.setitem(sys.modules, "torchao", None)
+        monkeypatch.setitem(sys.modules, "torchao.optim", None)
+        monkeypatch.setitem(sys.modules, "torchao.prototype.low_bit_optim", None)
+        assert trainer._cpu_torchao_8bit_adamw_works() is False
+    finally:
+        trainer._cpu_torchao_8bit_adamw_works.cache_clear()
 
 
 def test_cpu_8bit_adamw_probe(monkeypatch):
@@ -415,15 +518,14 @@ def test_cpu_backend_installs_the_datasets_path_guard():
     folder = pytest.importorskip("datasets.packaged_modules.folder_based_builder.folder_based_builder")
     from unsloth_zoo.cpu.runtime import apply_cpu_security_patches
     applied = apply_cpu_security_patches()
-    # The datasets guard runs first; other device-independent guards (deepseek_v41) follow it.
+    # Other device-independent guards follow the datasets guard.
     assert applied[0] == "patch_datasets_folder_metadata_file_name", applied
     assert len(applied) == len(set(applied)), applied
     assert getattr(folder.FolderBasedBuilder._read_metadata, "_unsloth_file_name_guard", False)
-    assert apply_cpu_security_patches() == applied  # idempotent
+    assert apply_cpu_security_patches() == applied
 
 
 def test_generate_accepts_a_batch_encoding_as_input_ids():
-    """Notebook inference cells pass apply_chat_template(..., return_tensors = "pt") as input_ids."""
     from transformers import BatchEncoding
     from unsloth_zoo.cpu.loader import _unpack_encoding_generate
     seen = {}
@@ -447,8 +549,7 @@ def _tiny_llama():
 
 
 def test_deepcopied_models_run_their_own_weights():
-    """TRL reference models and merged copies are deepcopies; the patched forward and generate must
-    run the copy, not the model they were copied from."""
+    """The patched forward and generate of a deepcopy must run the copy's weights."""
     import copy
     from unsloth_zoo.cpu.loader import FastCPUModel
     from unsloth_zoo.cpu.ops import patch_chunked_causal_lm_loss
@@ -459,7 +560,7 @@ def test_deepcopied_models_run_their_own_weights():
     with torch.no_grad():
         clone.lm_head.weight.zero_()
     ids = torch.tensor([[1, 2, 3, 4]])
-    uniform = math.log(64)  # zero head -> uniform logits over the vocab
+    uniform = math.log(64)
     with torch.no_grad():
         assert abs(clone(input_ids = ids, labels = ids).loss.item() - uniform) < 1e-5
         assert abs(model(input_ids = ids, labels = ids).loss.item() - uniform) > 1e-3
@@ -525,12 +626,12 @@ def test_chunked_sft_step_keeps_token_count():
 
 
 def test_packed_sft_step_counts_every_ranks_tokens():
-    """Padding-free rows carry position_ids, no attention_mask: the count is gathered over ranks as TRL does it."""
+    """Padding-free rows carry position_ids and no attention_mask."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu.trainer import _count_sft_tokens
     gathered = []
 
-    def gather(tensor):  # two ranks with the same packed row length
+    def gather(tensor):
         gathered.append(tensor)
         return torch.stack([tensor, tensor])
 
@@ -542,6 +643,13 @@ def test_packed_sft_step_counts_every_ranks_tokens():
     assert trainer._total_train_tokens == 18 and trainer._metrics["train"]["num_tokens"] == [18]
     _count_sft_tokens(trainer, model, {"position_ids": torch.arange(9).expand(3, 1, 9)})  # mrope ids
     assert trainer._total_train_tokens == 36
+    positions = torch.tensor([[0, 1, 0, 1, 2], [0, 1, 2, 0, 1]])
+    _count_sft_tokens(trainer, model, {"position_ids": positions})
+    assert gathered[-1].item() == 10
+    assert trainer._total_train_tokens == 56 and trainer._metrics["train"]["num_tokens"] == [56]
+    _count_sft_tokens(trainer, model, {"position_ids": positions.expand(3, 2, 5)})
+    assert gathered[-1].item() == 10
+    assert trainer._total_train_tokens == 76
 
 
 def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
@@ -554,9 +662,7 @@ def _sft_trainer_stub(model, loss_type = "nll", accepts = False, **extra):
 
 
 def test_sft_loss_counts_items_for_a_mean_loss_model():
-    """Gemma 4 / Qwen-VL declare accepts_loss_kwargs = False (their forward loss is a micro-batch mean), but the CPU
-    SFT loss (chunked CE forward, or TRL's fused head in compute_loss) divides by num_items_in_batch itself: without
-    the count, gradient accumulation and data parallel averaged per micro-batch means (rows weighted unevenly)."""
+    """Without num_items_in_batch, the CPU SFT loss averages per micro-batch means under accumulation."""
     import trl.trainer.utils as trl_utils
     from unsloth_zoo.cpu.trainer import _count_items_for_sft_loss
 
@@ -579,8 +685,6 @@ def test_sft_loss_counts_items_for_a_mean_loss_model():
     {"loss_type": "chunked_nll"},
 ])
 def test_sft_loss_leaves_other_losses_alone(extra):
-    """A custom compute_loss_func, label smoothing (full logits, the model's own mean) or a loss TRL does not divide
-    by the count keep the model's flag; a model that already takes the count is untouched."""
     from unsloth_zoo.cpu.trainer import _count_items_for_sft_loss
     extra = dict(extra)
     accepts = extra.pop("accepts", False)
@@ -639,8 +743,7 @@ def test_kv_cache_is_off_for_training_without_checkpointing():
     ("all-linear", ["self_attn.wq_a", "self_attn.wo_a", "mlp.up"], None),
 ])
 def test_lora_targets_go_through_the_models_own_remap(targets, expected, saved):
-    """A model naming its projections differently (Unsloth's native DeepSeek-V4.1) exposes unsloth_lora_target_modules;
-    the CPU get_peft_model must use it as the GPU path does, else q/k/v/o and None miss its real Linears."""
+    """The CPU get_peft_model must honour unsloth_lora_target_modules, as the GPU path does."""
     import torch.nn as nn
     from unsloth_zoo.cpu.loader import FastCPUModel
     import peft
@@ -731,7 +834,7 @@ def test_lora_remap_is_skipped_when_the_language_layers_are_not_finetuned():
 
 
 def test_partial_llama_style_match_falls_back_to_the_peft_default():
-    """MPT-like: Wqkv + out_proj + up_proj/down_proj. up/down alone must not become the target set."""
+    """MPT-like layout: up/down alone must not become the target set."""
     import torch.nn as nn
     from unsloth_zoo.cpu.loader import FastCPUModel
     import peft
@@ -759,7 +862,7 @@ def test_partial_llama_style_match_falls_back_to_the_peft_default():
 
 
 def test_sft_evaluation_keeps_the_stock_loss_and_metrics():
-    """Under no_grad the chunked path is off, so TRL's own compute_loss (entropy / accuracy) must run."""
+    """Under no_grad the chunked path is off, so TRL's own compute_loss must run."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu.trainer import _patch_sft_compute_loss
 
@@ -792,7 +895,7 @@ def test_gguf_export_drops_the_unrequested_bf16_intermediate(monkeypatch, tmp_pa
         open(dst, "w").close()
 
     from types import SimpleNamespace
-    monkeypatch.setattr(loader, "_merged_copy", lambda model, method: (SimpleNamespace(save_pretrained = lambda d: None), False))
+    monkeypatch.setattr(loader, "_merged_copy", lambda *a: (SimpleNamespace(save_pretrained = lambda d: None), False))
     monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda print_output = False: ("q", "c"))
     monkeypatch.setattr(llama_cpp, "convert_to_gguf", convert)
     monkeypatch.setattr(llama_cpp, "quantize_gguf", quantize)
@@ -841,7 +944,7 @@ def test_for_training_and_get_peft_model_keep_every_n_layers():
 
 
 def test_for_training_and_get_peft_model_switch_reentrant_checkpointing():
-    # transformers < 5 defaults to reentrant, which fails backward when LoRA inputs do not require grad.
+    # transformers < 5 defaults to reentrant, which fails when LoRA inputs do not require grad.
     from transformers import LlamaConfig, LlamaForCausalLM
     from unsloth_zoo.cpu.loader import FastCPUModel
     def reentrant():
@@ -880,7 +983,7 @@ def test_unsupported_active_accelerator_keeps_its_error(monkeypatch, accelerator
     for key in ("UNSLOTH_DISABLE_CPU_FALLBACK", "UNSLOTH_ALLOW_CPU", "UNSLOTH_FORCE_CPU", "CUDA_VISIBLE_DEVICES"):
         monkeypatch.delenv(key, raising = False)
     monkeypatch.setattr(dt, "_IS_MLX", False)
-    # On Apple Silicon with MLX the module never imported torch; give the non-MLX path its global.
+    # With MLX on Apple Silicon the module never imported torch.
     monkeypatch.setattr(dt, "torch", torch, raising = False)
     monkeypatch.setattr(dt, "_GPU_INIT_SKIPPED", False)
     monkeypatch.setattr(dt.torch.cuda, "is_available", lambda: False)
@@ -897,6 +1000,40 @@ def test_unsupported_active_accelerator_keeps_its_error(monkeypatch, accelerator
         assert dt.get_device_type.__wrapped__() == expected
 
 
+def test_gguf_push_to_hub_is_refused_before_the_merge(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    merged = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: merged.append(1))
+    with pytest.raises(NotImplementedError, match = "push_to_hub"):
+        loader.save_pretrained_gguf(None, str(tmp_path / "user" / "m"), push_to_hub = True, token = "tok")
+    assert merged == [] and not (tmp_path / "user").exists()
+
+
+def test_merged_push_to_hub_uploads_instead_of_saving_locally(monkeypatch, tmp_path):
+    from unsloth_zoo.cpu import loader
+    pushed = []
+    monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: pushed.append((a, k)) or a[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    assert loader.save_pretrained_merged("model", repo, "tok", push_to_hub = True, token = "t", private = True) == repo
+    assert pushed == [(("model", repo, "tok", "merged_16bit"), {"token": "t", "private": True})]
+    assert not (tmp_path / "user").exists()
+
+
+@pytest.mark.parametrize("dtype, expected", [(None, "merged_16bit"), (torch.float32, "merged_float32"), ("float32", "merged_float32")])
+def test_merged_push_to_hub_honours_dtype(monkeypatch, tmp_path, dtype, expected):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a: None)
+    pushed = SimpleNamespace(push_to_hub = lambda repo, **kw: calls.append(("push", repo, kw["token"])))
+    monkeypatch.setattr(loader, "_merged_copy", lambda model, method: (calls.append(("merge", method)), (pushed, False))[1])
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: pytest.fail("saved locally"))
+    repo = str(tmp_path / "user" / "m")
+    loader.save_pretrained_merged("model", repo, None, push_to_hub = True, token = "t", dtype = dtype, maximum_memory_usage = 0.5)
+    assert calls == [("merge", expected), ("push", repo, "t")]
+
+
 def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     from types import SimpleNamespace
     from unsloth_zoo.cpu.loader import push_to_hub_merged
@@ -908,6 +1045,62 @@ def test_create_pr_puts_the_tokenizer_in_the_model_pr():
     assert calls[1][1]["create_pr"] is False and calls[1][1]["revision"] == "refs/pr/7"
 
 
+@pytest.mark.parametrize("save_method", ["lora", "merged_16bit"])
+def test_saved_and_pushed_tokenizers_pad_left_and_training_keeps_right(monkeypatch, tmp_path, save_method):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import loader
+    seen = []
+    tokenizer = SimpleNamespace(padding_side = "right")
+    tokenizer.save_pretrained = lambda directory: seen.append(tokenizer.padding_side)
+    tokenizer.push_to_hub = lambda repo, **kw: seen.append(tokenizer.padding_side)
+    model = SimpleNamespace(save_pretrained = lambda *a, **k: None, push_to_hub = lambda repo, **kw: None)
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: None)
+    loader.save_pretrained_merged(model, str(tmp_path), tokenizer, save_method = save_method)
+    loader.push_to_hub_merged(model, "user/repo", tokenizer, save_method = "lora")
+    assert seen == ["left", "left"]
+    assert tokenizer.padding_side == "right"
+    for other in (dict(can_generate = lambda: False), dict(config = SimpleNamespace(is_encoder_decoder = True))):
+        seen.clear()
+        vars(model).pop("can_generate", None)
+        vars(model).update(other)
+        loader.save_pretrained_merged(model, str(tmp_path), tokenizer, save_method = save_method)
+        loader.push_to_hub_merged(model, "user/repo", tokenizer, save_method = "lora")
+        assert seen == ["right", "right"], other
+
+
+def test_repo_code_model_with_its_own_generate_saves_left_padded(tmp_path):
+    import torch
+    from types import SimpleNamespace
+    from peft import LoraConfig, get_peft_model
+    from transformers import PretrainedConfig, PreTrainedModel
+    from unsloth_zoo.cpu import loader
+
+    class NoGenerate(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.proj = torch.nn.Linear(4, 4)
+
+    class OwnGenerate(NoGenerate):
+        def generate(self, *args, **kwargs):
+            pass
+
+    for cls, side in ((OwnGenerate, "left"), (NoGenerate, "right")):
+        for lora in (False, True):
+            seen = []
+            tokenizer = SimpleNamespace(padding_side = "right")
+            tokenizer.save_pretrained = lambda directory: seen.append(tokenizer.padding_side)
+            model = cls(PretrainedConfig())
+            assert not model.can_generate()
+            if lora:
+                model = get_peft_model(model, LoraConfig(target_modules = ["proj"]))
+            with loader._left_padding_side(tokenizer, model):
+                tokenizer.save_pretrained(str(tmp_path))
+            assert seen == [side], (cls.__name__, lora)
+            assert tokenizer.padding_side == "right"
+
+
 def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     from unsloth_zoo.cpu import loader
     merged = []
@@ -915,6 +1108,256 @@ def test_gguf_imatrix_quants_fail_before_the_merge(monkeypatch, tmp_path):
     with pytest.raises(NotImplementedError, match = "importance matrix"):
         loader.save_pretrained_gguf(None, str(tmp_path / "m"), quantization_method = "iq2_xxs")
     assert merged == []
+
+
+def _stub_gguf_export(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    calls = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: calls.append("merge"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: ("quantize", "convert"))
+    monkeypatch.setattr(llama_cpp, "convert_to_gguf", lambda *a, **k: ([str(tmp_path / "m.BF16.gguf")], None))
+
+    def quantize(src, dst, method, imatrix = None, **k):
+        # The imatrix is a temporary copy, so read it while llama-quantize would.
+        calls.append(("quantize", method, imatrix and (os.path.basename(imatrix), open(imatrix, "rb").read())))
+    monkeypatch.setattr(llama_cpp, "quantize_gguf", quantize)
+    model = SimpleNamespace(_unsloth_trust_remote_code = True, config = SimpleNamespace(_name_or_path = "org/Qwen3-0.6B-bnb-4bit"))
+    return loader, model, calls
+
+
+@pytest.mark.parametrize("method", ["gguf", "merged_16bit", "lora"])
+def test_cpu_sentencepiece_save_and_reload(monkeypatch, tmp_path, method):
+    import json
+    from pathlib import Path
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo import llama_cpp
+
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    model.save_pretrained = lambda path: None
+    cached = tmp_path / "tokenizer.model"
+    cached.write_bytes(b"sentencepiece")
+
+    def download(repo_id, filename, **kwargs):
+        assert (repo_id, filename) == ("org/tokenizer", "tokenizer.model")
+        return str(cached)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    tokenizer = _cpu_sft_tokenizer()
+    tokenizer.name_or_path = "org/tokenizer"
+    tokenizer.add_tokens(["<start_of_turn>"], special_tokens = True)
+    index = str(tokenizer.convert_tokens_to_ids("<start_of_turn>"))
+
+    def check(path):
+        assert (path / "tokenizer.model").read_bytes() == b"sentencepiece"
+        token = json.loads((path / "tokenizer_config.json").read_text())["added_tokens_decoder"][index]
+        assert token["content"] == "<start_of_turn>" and token["special"] is True
+
+    if method != "gguf":
+        local = tmp_path / "local"
+        loader.save_pretrained_merged(model, local, tokenizer, save_method = method)
+        check(local)
+        tokenizer = PreTrainedTokenizerFast.from_pretrained(str(local))
+        monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda *a, **kw: pytest.fail("local reload went online"))
+
+    def convert(output, merged, **kwargs):
+        check(Path(merged))
+        return [output + ".Q8_0.gguf"], None
+
+    monkeypatch.setattr(llama_cpp, "convert_to_gguf", convert)
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), tokenizer)
+
+
+def _byte_fallback_tokenizer(name_or_path, byte_fallback = True):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE(vocab = {"<unk>": 0, "a": 1}, merges = [], unk_token = "<unk>", byte_fallback = byte_fallback))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, unk_token = "<unk>")
+    tokenizer.name_or_path = str(name_or_path)
+    return tokenizer
+
+
+@pytest.mark.parametrize("name", ["adapter", ""])
+@pytest.mark.parametrize("byte_fallback", [True, False])
+def test_cpu_sentencepiece_falls_back_to_the_base_model(monkeypatch, tmp_path, name, byte_fallback):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    base, adapter, out = tmp_path / "base" / "sub", tmp_path / "adapter", tmp_path / "out"
+    base.mkdir(parents = True)
+    adapter.mkdir()
+    (base / "tokenizer.model").write_bytes(b"base")
+    model._unsloth_tokenizer_base_source = (str(base.parent), {"subfolder": "sub"})
+    loader.save_pretrained_merged(model, out, _byte_fallback_tokenizer(adapter if name else "", byte_fallback))
+    assert (out / "tokenizer.model").is_file() is byte_fallback
+
+
+def _sentencepiece_pair(folder, words):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from transformers.convert_slow_tokenizer import import_protobuf
+
+    proto = import_protobuf().ModelProto()
+    vocab = {word: i for i, word in enumerate(["<unk>", *words])}
+    for word in vocab:
+        proto.pieces.add(piece = word, score = 0.0)
+    folder.mkdir()
+    (folder / "tokenizer.model").write_bytes(proto.SerializeToString())
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object = Tokenizer(models.BPE(vocab = vocab, merges = [], unk_token = "<unk>", byte_fallback = True)))
+    tokenizer.name_or_path = str(folder)
+    return proto.SerializeToString(), tokenizer
+
+
+def test_cpu_sentencepiece_reused_folder_and_foreign_base(monkeypatch, tmp_path):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    first, first_tokenizer = _sentencepiece_pair(tmp_path / "first", ["a", "b", "c"])
+    second, second_tokenizer = _sentencepiece_pair(tmp_path / "second", ["b", "a", "c"])
+    out = tmp_path / "out"
+    saved = lambda: (out / "tokenizer.model").read_bytes() if (out / "tokenizer.model").is_file() else None
+
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() == first
+    loader.save_pretrained_merged(model, out, second_tokenizer)
+    assert saved() == second
+    second_tokenizer.name_or_path = ""
+    loader.save_pretrained_merged(model, out, second_tokenizer)
+    assert saved() == second
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "second"), {})
+    first_tokenizer.name_or_path = ""
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+    first_tokenizer.name_or_path = str(tmp_path / "second")
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+
+    def offline(*args, **kwargs):
+        raise LocalEntryNotFoundError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    (out / "tokenizer.model").write_bytes(second)
+    first_tokenizer.name_or_path = "org/first"
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() is None
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "first"), {})
+    loader.save_pretrained_merged(model, out, first_tokenizer)
+    assert saved() == first
+
+
+def test_cpu_sentencepiece_base_must_cover_an_extended_vocabulary(monkeypatch, tmp_path):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    base, tokenizer = _sentencepiece_pair(tmp_path / "base", ["a", "b"])
+    _, extended = _sentencepiece_pair(tmp_path / "extended", ["a", "b", "c"])
+    model._unsloth_tokenizer_base_source = (str(tmp_path / "base"), {})
+    tokenizer.name_or_path = extended.name_or_path = ""
+    tokenizer.add_tokens(["<added>"], special_tokens = True)
+    loader.save_pretrained_merged(model, tmp_path / "one", tokenizer)
+    assert (tmp_path / "one" / "tokenizer.model").read_bytes() == base
+    loader.save_pretrained_merged(model, tmp_path / "two", extended)
+    assert not (tmp_path / "two" / "tokenizer.model").exists()
+
+
+def test_cpu_sentencepiece_link_out_of_the_source_is_not_copied(monkeypatch, tmp_path):
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    source, out = tmp_path / "source", tmp_path / "out"
+    source.mkdir()
+    (tmp_path / "secret").write_bytes(b"secret")
+    try:
+        (source / "tokenizer.model").symlink_to(tmp_path / "secret")
+    except OSError:
+        pytest.skip("symlinks need a privilege here")
+    loader.save_pretrained_merged(model, out, _byte_fallback_tokenizer(source))
+    assert not (out / "tokenizer.model").exists()
+
+
+@pytest.mark.parametrize("byte_fallback", [True, False])
+def test_cpu_sentencepiece_warns_when_the_lookup_is_offline(monkeypatch, tmp_path, caplog, byte_fallback):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from unsloth_zoo import llama_cpp
+
+    def offline(*args, **kwargs):
+        raise LocalEntryNotFoundError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", offline)
+    with caplog.at_level("WARNING", logger = llama_cpp.logger.name):
+        llama_cpp.preserve_sentencepiece_tokenizer_assets(_byte_fallback_tokenizer("org/model", byte_fallback), tmp_path)
+    assert ("Could not restore SentencePiece" in caplog.text) is byte_fallback
+
+
+@pytest.mark.parametrize("case", ["missing", "no_model", "correct", "stale", "write_error"])
+def test_cpu_sentencepiece_restore_is_selective(monkeypatch, tmp_path, case):
+    import json
+    from types import SimpleNamespace
+    from tokenizers import AddedToken
+    from unsloth_zoo import llama_cpp
+
+    loader, model, _ = _stub_gguf_export(monkeypatch, tmp_path)
+    src, out = tmp_path / "src", tmp_path / "out"
+    out.mkdir()
+    if case != "missing":
+        src.mkdir()
+    token = AddedToken("<end_of_turn>", special = True)
+    decoder = {"106": token.__getstate__()}
+    config = {"chat_template": "edited"}
+    if case in ("correct", "stale", "write_error"):
+        (out / "tokenizer.model").write_bytes(b"saved")
+        config["added_tokens_decoder"] = decoder if case == "correct" else {}
+    original = json.dumps(config)
+    path = out / "tokenizer_config.json"
+    tokenizer = SimpleNamespace(name_or_path = str(src), added_tokens_decoder = {106: token},
+                                save_pretrained = lambda directory: path.write_text(original))
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda *a, **kw: pytest.fail("local source went online"))
+    if case == "write_error":
+        def fail(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(llama_cpp, "_atomic_write_bytes", fail)
+    loader.save_pretrained_merged(model, out, tokenizer)
+    if case == "stale":
+        assert json.loads(path.read_text())["added_tokens_decoder"] == decoder
+    else:
+        assert path.read_text() == original
+
+
+@pytest.mark.parametrize("method", ["q4_k_m", "iq2_xxs"])
+def test_gguf_imatrix_file_reaches_llama_quantize(monkeypatch, tmp_path, method):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    imatrix = tmp_path / "imatrix.gguf_file"
+    imatrix.write_bytes(b"x")
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = method, imatrix_file = str(imatrix))
+    assert ("quantize", method, ("imatrix.gguf", b"x")) in calls
+    assert imatrix.read_bytes() == b"x"
+
+
+def test_gguf_imatrix_true_fetches_the_upstream_imatrix(monkeypatch, tmp_path):
+    import huggingface_hub
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    upstream = tmp_path / "hub" / "imatrix_unsloth.dat"
+    upstream.parent.mkdir()
+    upstream.write_bytes(b"up")
+    searched = []
+
+    class Api:
+        def __init__(self, token = None): pass
+        def list_repo_files(self, repo):
+            searched.append(repo)
+            return ["imatrix_unsloth.dat"] if repo == "unsloth/Qwen3-0.6B-GGUF" else []
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **k: str(upstream))
+    loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "iq2_xxs", imatrix_file = True)
+    assert searched[0] == "unsloth/Qwen3-0.6B-bnb-4bit-GGUF" and searched[-1] == "unsloth/Qwen3-0.6B-GGUF"
+    assert ("quantize", "iq2_xxs", ("imatrix_unsloth.dat", b"up")) in calls
+
+
+def test_gguf_imatrix_file_is_checked_before_the_merge(monkeypatch, tmp_path):
+    loader, model, calls = _stub_gguf_export(monkeypatch, tmp_path)
+    with pytest.raises(FileNotFoundError, match = "imatrix"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m",
+                                    imatrix_file = str(tmp_path / "missing.dat"))
+    with pytest.raises(TypeError, match = "imatrix_file"):
+        loader.save_pretrained_gguf(model, str(tmp_path / "out"), quantization_method = "q4_k_m", imatrix_file = 3)
+    assert calls == []
 
 
 class _StubTokenizer:
@@ -931,8 +1374,6 @@ class _StubTokenizer:
 
 
 def test_reloaded_lora_checkpoint_is_trainable_and_keeps_its_weights(monkeypatch, tmp_path):
-    """FastLanguageModel.from_pretrained("lora_model") must give back a trainable PeftModel with the
-    saved adapter weights; get_peft_model on it keeps them; merged_16bit then writes a full model."""
     import transformers
     from types import SimpleNamespace
     from peft import LoraConfig, PeftModel, get_peft_model
@@ -1034,7 +1475,6 @@ def test_torch_dtype_alias_is_used_and_not_passed_twice(monkeypatch):
 
 
 def test_cpu_4bit_keeps_the_gpu_skip_modules_in_16bit(monkeypatch):
-    """lm_head, MoE routers, Mamba and vision towers stay out of NF4, as SKIP_QUANTIZATION_MODULES does on GPU."""
     import transformers
     from unsloth_zoo.cpu import loader
     from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
@@ -1058,7 +1498,7 @@ def test_cpu_4bit_keeps_the_gpu_skip_modules_in_16bit(monkeypatch):
 
 
 def test_fp16_autocast_chunked_loss_keeps_small_gradients_for_the_scaler():
-    """Under fp16 autocast the cached hidden gradient must survive until GradScaler's multiplier is applied."""
+    """The cached hidden gradient must survive fp16 until GradScaler's multiplier is applied."""
     from unsloth_zoo.cpu.ops import chunked_linear_cross_entropy
     torch.manual_seed(0)
     hidden = torch.randn(2, 8, 16, requires_grad = True)
@@ -1123,7 +1563,6 @@ def test_learned_position_tables_cap_max_seq_length(monkeypatch, tmp_path):
         tmp_path / "gpt2")
     model, _ = FastCPUModel.from_pretrained(str(tmp_path / "gpt2"), max_seq_length = 128, load_in_4bit = False)
     assert model.max_seq_length == 32
-    # RoPE models keep the requested length.
     _tiny_llama().save_pretrained(tmp_path / "llama")
     model, _ = FastCPUModel.from_pretrained(str(tmp_path / "llama"), max_seq_length = 128, load_in_4bit = False)
     assert model.max_seq_length == 128
@@ -1141,7 +1580,7 @@ def test_fp16_autocast_probe_works_with_the_device_less_api(monkeypatch):
         assert ops._cpu_fp16_autocast() is False
     with torch.autocast("cpu", dtype = torch.float16):
         with monkeypatch.context() as m:
-            # torch.autocast itself calls the real API on entry and exit, so stub only inside.
+            # torch.autocast calls the real API on entry and exit, so stub only inside.
             m.setattr(torch, "is_autocast_enabled", device_less)
             assert ops._cpu_fp16_autocast() is True
 
@@ -1245,9 +1684,18 @@ def test_gguf_on_a_cpu_without_native_bf16_is_not_rounded_through_fp16(monkeypat
     assert staged["dtype"] == "float32"
 
 
+@pytest.mark.parametrize("save_method", ["lora", "LoRA"])
+def test_gguf_lora_save_method_is_refused_before_the_merge(monkeypatch, tmp_path, save_method):
+    from unsloth_zoo.cpu import loader
+    merged = []
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: merged.append(1))
+    with pytest.raises(NotImplementedError, match = "save_method"):
+        loader.save_pretrained_gguf(None, str(tmp_path / "m"), save_method = save_method)
+    assert merged == [] and not (tmp_path / "m").exists()
+
+
 @pytest.mark.parametrize("softcap, temperature, scale, bias", [(None, 1.0, 1.0, False), (30.0, 0.7, 0.5, True)])
 def test_cpu_fused_lm_head_matches_an_fp64_reference(softcap, temperature, scale, bias):
-    """The torch twin of TRL's fused LM head kernel: log-probs, extras and gradients."""
     from unsloth_zoo.cpu.ops import cpu_chunked_log_probs
     torch.manual_seed(0)
     hidden, weight = torch.randn(37, 16) * 2, torch.randn(101, 16) * 0.3
@@ -1280,7 +1728,6 @@ def test_cpu_fused_lm_head_matches_an_fp64_reference(softcap, temperature, scale
 @pytest.mark.parametrize("softcap, temperature, scale, bias", [(None, 1.0, 1.0, False), (30.0, 0.7, 0.5, True)])
 @pytest.mark.parametrize("entropy_weight", [0.0, 0.1])
 def test_cpu_fused_lm_head_frozen_head_single_pass_matches_fp64(softcap, temperature, scale, bias, entropy_weight):
-    """Frozen-head single pass: outputs, extras and d/dhidden (with / without an entropy gradient) vs fp64."""
     from unsloth_zoo.cpu.ops import cpu_chunked_log_probs
     torch.manual_seed(0)
     hidden, weight = torch.randn(37, 16) * 2, torch.randn(101, 16) * 0.3
@@ -1307,7 +1754,6 @@ def test_cpu_fused_lm_head_frozen_head_single_pass_matches_fp64(softcap, tempera
 
 
 def test_cpu_fused_lm_head_single_pass_under_bf16_autocast_and_no_grad():
-    """bf16 autocast: gradients close to fp32; under no_grad only the requested outputs come back."""
     from unsloth_zoo.cpu.ops import cpu_chunked_log_probs
     torch.manual_seed(0)
     hidden, weight = torch.randn(64, 32), torch.randn(500, 32) * 0.2
@@ -1326,8 +1772,6 @@ def test_cpu_fused_lm_head_single_pass_under_bf16_autocast_and_no_grad():
 
 
 def test_trl_fused_lm_head_routes_cpu_tensors_to_torch(monkeypatch):
-    """TRL 1.x calls `_ChunkedLogProbFunction.apply` from SFTTrainer.compute_loss; CPU tensors (and a
-    missing kernel) take the torch path, accelerator tensors keep the kernel."""
     from types import SimpleNamespace
     from trl.trainer import utils as trl_utils
     from unsloth_zoo.cpu import ops
@@ -1342,16 +1786,15 @@ def test_trl_fused_lm_head_routes_cpu_tensors_to_torch(monkeypatch):
     monkeypatch.setattr(trl_utils, "_ChunkedLogProbFunction", Kernel, raising = False)
     monkeypatch.setattr(ops, "cpu_chunked_log_probs", lambda *a, **k: "torch")
     assert ops.patch_trl_fused_lm_head() is True
-    assert ops.patch_trl_fused_lm_head() is True  # idempotent: not wrapped twice
+    assert ops.patch_trl_fused_lm_head() is True
     dispatch = trl_utils._ChunkedLogProbFunction
     assert dispatch._kernel is Kernel
     assert dispatch.apply(torch.zeros(1, 2), None) == "torch" and calls == []
     assert dispatch.apply(SimpleNamespace(device = SimpleNamespace(type = "cuda")), None) == "kernel" and calls == ["cuda"]
-    # Triton missing (macOS, Windows without triton-windows): TRL leaves None, the torch path still answers.
+    # Without Triton, TRL leaves this None and the torch path must still answer.
     monkeypatch.setattr(trl_utils, "_ChunkedLogProbFunction", None)
     assert ops.patch_trl_fused_lm_head() is True
     assert trl_utils._ChunkedLogProbFunction.apply(torch.zeros(1, 2), None) == "torch"
-    # TRL before the fused head: nothing to route.
     monkeypatch.delattr(trl_utils, "_ChunkedLogProbFunction")
     assert ops.patch_trl_fused_lm_head() is False
 
@@ -1422,7 +1865,7 @@ def test_trl_fused_forward_on_cpu_matches_trl_kernel(monkeypatch):
 
 
 def test_cpu_fused_lm_head_with_every_label_masked():
-    """TRL passes hidden_states[mask] / labels[mask], which are empty for a fully masked batch."""
+    """TRL passes empty hidden_states[mask] / labels[mask] for a fully masked batch."""
     from unsloth_zoo.cpu.ops import cpu_chunked_log_probs
     hidden = torch.randn(0, 16, requires_grad = True)
     weight = torch.randn(101, 16, requires_grad = True)
@@ -1434,7 +1877,6 @@ def test_cpu_fused_lm_head_with_every_label_masked():
 
 
 def test_bf16_stored_frozen_linear_matches_fp32():
-    """Bf16StoredLinear equals fp32 on the same values, returns dX only; a trainable weight keeps its gradient."""
     from unsloth_zoo.cpu.ops import Bf16StoredLinear
     torch.manual_seed(0)
     ref = torch.nn.Linear(16, 8)
@@ -1468,7 +1910,7 @@ def test_bf16_stored_frozen_linear_matches_fp32():
 
 
 def test_bf16_storage_leaves_directly_read_projections_alone():
-    """Mamba reads dt_proj.weight directly (no module call); only always-called projections convert."""
+    """Mamba reads dt_proj.weight without a module call, so only always-called projections convert."""
     from unsloth_zoo.cpu.ops import Bf16StoredLinear, store_frozen_linears_in_bf16
 
     class Block(torch.nn.Module):
@@ -1502,7 +1944,7 @@ def test_store_frozen_linears_in_bf16_keeps_head_and_norms_fp32_and_merges_unrou
     loss = lora(input_ids = ids, labels = ids).loss
     loss.backward()
     assert all(p.grad is not None for n, p in lora.named_parameters() if p.requires_grad)
-    merged, _ = loader._merged_copy(lora, "merged_32bit")
+    merged, _ = loader._merged_copy(lora, "merged_float32")
     assert all(p.dtype == torch.float32 for p in merged.parameters())
     assert not any(type(m) is Bf16StoredLinear and m.weight.dtype == torch.bfloat16 for m in merged.modules())
     assert lora.base_model.model.model.layers[0].mlp.up_proj.weight.dtype == torch.bfloat16
@@ -1551,7 +1993,7 @@ def test_cpu_compile_without_a_toolchain_trains_eagerly(monkeypatch, capsys):
 
 
 def test_generate_runs_compiled_layers_eagerly(monkeypatch):
-    """Compiled training layers would recompile per layer against a KV cache; generate() forces eager."""
+    """Compiled training layers would recompile per layer against a KV cache."""
     from unsloth_zoo.cpu import loader
     stances = []
 
@@ -1577,7 +2019,6 @@ def test_generate_runs_compiled_layers_eagerly(monkeypatch):
 
 
 def test_cpu_causal_conv1d_matches_the_grouped_conv_reference():
-    """Values and gradients equal F.conv1d(groups = channels, padding = K - 1)[..., :L], with and without bias."""
     from unsloth_zoo.cpu.ops import cpu_causal_conv1d
     torch.manual_seed(0)
     for bias in (True, False):
@@ -1639,7 +2080,6 @@ def test_cpu_compile_probe_leaves_the_rng_alone(monkeypatch):
 
 
 def test_windows_compile_loads_the_msvc_environment(monkeypatch, tmp_path):
-    """Build Tools installed but no Developer Prompt: vswhere -> vcvars64.bat -> PATH / INCLUDE / LIB."""
     import shutil
     import subprocess
     from types import SimpleNamespace
@@ -1686,7 +2126,6 @@ def test_windows_compile_without_build_tools_says_how_to_install(monkeypatch):
 
 
 def _confident_rows(margins, vocab = 1003, hidden_size = 64):
-    """fp64 hidden states whose target logit leads every other class by the given margins."""
     generator = torch.Generator().manual_seed(0)
     weight = torch.randn(vocab, hidden_size, generator = generator, dtype = torch.float64) * 0.1
     hidden = torch.randn(len(margins), hidden_size, generator = generator, dtype = torch.float64)
@@ -1702,7 +2141,7 @@ def _confident_rows(margins, vocab = 1003, hidden_size = 64):
 
 @pytest.mark.parametrize("path", ["frozen_head", "trainable_head", "chunked_ce"])
 def test_confident_rows_keep_their_gradient(path):
-    """Softmax collapse (p_t rounds to 1 past a ~16.6 lead). Oracle: fp64 -softplus(lse(others) - z_t); fp64 log_softmax collapses too."""
+    """p_t rounds to 1 past a ~16.6 lead, so the fp64 oracle uses -softplus, not log_softmax."""
     from unsloth_zoo.cpu.ops import chunked_linear_cross_entropy, cpu_chunked_log_probs
     margins = [0, 5, 17, 20, 30, 50]
     hidden, weight, targets = _confident_rows(margins)
@@ -1733,7 +2172,7 @@ def test_confident_rows_keep_their_gradient(path):
 
 @pytest.mark.parametrize("name, resolved", [("org/model", "org/model"), ("org/model-bnb-4bit", "org/model")])
 def test_on_model_resolved_is_reported_and_not_passed_to_the_model(monkeypatch, name, resolved):
-    """Studio passes on_model_resolved (progress + stall watchdog) as on GPU; the model __init__ rejects it."""
+    """The model __init__ rejects on_model_resolved."""
     import transformers
     from unsloth_zoo.cpu import loader
     seen, reported = {}, []
@@ -1751,7 +2190,6 @@ def test_on_model_resolved_is_reported_and_not_passed_to_the_model(monkeypatch, 
 
 
 def test_on_model_resolved_reports_an_adapter_then_its_base(monkeypatch):
-    """As the GPU loader: the requested adapter repo first, then the base actually fetched."""
     import transformers
     from unsloth_zoo.cpu import loader
     reported = []
@@ -1766,7 +2204,7 @@ def test_on_model_resolved_reports_an_adapter_then_its_base(monkeypatch):
 
 
 def test_sft_config_takes_max_seq_length_as_max_length(monkeypatch, tmp_path):
-    """TRL 0.20 dropped SFTConfig(max_seq_length); Unsloth's GPU SFTConfig, notebooks and Studio still pass it."""
+    """TRL 0.20 dropped SFTConfig(max_seq_length), which Unsloth users still pass."""
     import dataclasses
     from trl import SFTConfig
     from unsloth_zoo.cpu.trainer import _patch_max_seq_length_alias
@@ -1774,7 +2212,7 @@ def test_sft_config_takes_max_seq_length_as_max_length(monkeypatch, tmp_path):
     _patch_max_seq_length_alias(SFTConfig)
     fields = SFTConfig.__dataclass_fields__
     if "max_seq_length" in fields:
-        # TRL < 0.20 still has the field (and maps it itself): left alone.
+        # TRL < 0.20 still has the field and maps it itself.
         assert not getattr(SFTConfig.__init__, "_unsloth_cpu", False)
         return
     default = fields["max_length"].default
@@ -1782,7 +2220,7 @@ def test_sft_config_takes_max_seq_length_as_max_length(monkeypatch, tmp_path):
     assert SFTConfig(max_seq_length = 77, **common).max_length == 77
     assert SFTConfig(max_seq_length = None, **common).max_length == default
     assert SFTConfig(max_length = 33, **common).max_length == 33
-    # As TRL's own alias did (< 0.20): max_seq_length wins over max_length.
+    # As in TRL's own alias (< 0.20), max_seq_length wins over max_length.
     assert SFTConfig(max_seq_length = 77, max_length = 33, **common).max_length == 77
 
     class Subclass(SFTConfig):  # the CPU UnslothTrainingArguments shape
@@ -1790,11 +2228,11 @@ def test_sft_config_takes_max_seq_length_as_max_length(monkeypatch, tmp_path):
             self.extra = extra
             super().__init__(*args, **kwargs)
     assert Subclass(extra = 1, max_seq_length = 55, **common).max_length == 55
-    _patch_max_seq_length_alias(SFTConfig)  # idempotent
+    _patch_max_seq_length_alias(SFTConfig)
     assert SFTConfig.__init__.__wrapped__.__qualname__.startswith("SFTConfig.")
 
     @dataclasses.dataclass
-    class HasField:  # a config that still declares max_seq_length is never touched
+    class HasField:
         max_seq_length: int = None
         max_length: int = None
     init = HasField.__init__
@@ -1803,7 +2241,7 @@ def test_sft_config_takes_max_seq_length_as_max_length(monkeypatch, tmp_path):
 
 
 def test_cpu_sft_trainer_pickles_by_reference(monkeypatch):
-    """TRL 0.24 - 1.7's tokenize map closes over the trainer; with dataset_num_proc > 1 the class must pickle by name."""
+    """TRL 0.24 - 1.7's tokenize map closes over the trainer, so the class must pickle by name."""
     import pickle
     import dill
     from trl.trainer import sft_trainer
@@ -1816,11 +2254,11 @@ def test_cpu_sft_trainer_pickles_by_reference(monkeypatch):
     monkeypatch.setattr(cpu_trainer, "_CPUSFTTrainer", cls, raising = False)
     assert pickle.loads(pickle.dumps(cls)) is cls
     assert dill.loads(dill.dumps(cls)) is cls
-    assert len(dill.dumps(cls)) < 200  # a reference, not the class and its globals by value
+    assert len(dill.dumps(cls)) < 200
 
 
 def test_cpu_sft_trainer_unpickles_as_the_cpu_class_in_a_fresh_process(monkeypatch, tmp_path):
-    """A process that never installed the CPU defaults (spawn worker) must not get stock TRL's SFTTrainer."""
+    """A spawn worker without the CPU defaults must not get stock TRL's SFTTrainer."""
     import pickle
     import subprocess
     import sys
@@ -1870,13 +2308,25 @@ model.save_pretrained(out_dir)
 assert resolved == [model_dir], resolved
 assert len(losses) == 3 and all(math.isfinite(x) for x in losses), losses
 assert os.path.isfile(os.path.join(out_dir, "adapter_model.safetensors"))
+# An unset max_length is the load's max_seq_length (32), as on GPU, not TRL's 1024; a set one wins.
+long_rows = Dataset.from_dict({"text": [" ".join(words * 8)] * 4})
+for kwargs, length in (({}, 32), ({"max_length": 8}, 8), ({"max_seq_length": 16}, 16)):
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows,
+                       args = SFTConfig(output_dir = out_dir, report_to = [], **kwargs))
+    widths = {len(ids) for ids in built.train_dataset["input_ids"]}
+    assert built.args.max_length == length and widths == {length}, (kwargs, built.args.max_length, widths)
+for chosen in (8, 1024):
+    chosen_later = SFTConfig(output_dir = out_dir, report_to = [])
+    chosen_later.max_length = chosen
+    built = SFTTrainer(model = model, tokenizer = tokenizer, train_dataset = long_rows, args = chosen_later)
+    assert built.args.max_length == chosen, (chosen, built.args.max_length)
 print("CPU_SFT_OK", losses)
 '''
 
 
 @pytest.mark.parametrize("serial_spawn", [False, True])
 def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
-    """SFTTrainer on FastCPUModel; with serial_spawn, dataset_num_proc = 1 (spawn re-imports __main__)."""
+    """spawn re-imports __main__, hence the serial_spawn case with dataset_num_proc = 1."""
     import subprocess
     import sys
     from tokenizers import Tokenizer, models, pre_tokenizers
@@ -1903,9 +2353,210 @@ def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
     assert done.returncode == 0 and "CPU_SFT_OK" in done.stdout, (done.stdout[-3000:], done.stderr[-5000:])
 
 
+@pytest.mark.parametrize("single", ["<s> $A", "<s> $A </s>"])
+def test_cpu_sft_text_rows_keep_one_bos_and_one_eos(tmp_path, single):
+    """A tokenizer appending EOS itself skips it on BOS-led rows, which are tokenized without specials."""
+    from datasets import Dataset
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    words = ["hi", "there", "<s>", "</s>", "<|im_end|>"]
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    specials = [("<s>", vocab["<s>"]), ("</s>", vocab["</s>"])]
+    backend.post_processor = processors.TemplateProcessing(single = single, special_tokens = specials)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                        bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+    base = sft_trainer.SFTTrainer
+    base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
+    rows = ["<s> hi there", "hi there", "<s> hi <|im_end|>\n"]
+    trainer = _make_cpu_sft_trainer(base)(
+        model = _tiny_llama(), processing_class = tokenizer, train_dataset = Dataset.from_dict({"text": rows}),
+        args = SFTConfig(output_dir = str(tmp_path), max_length = 16, report_to = [], use_cpu = True),
+    )
+    ids = [tokenizer.convert_ids_to_tokens(row["input_ids"]) for row in trainer.train_dataset]
+    assert ids == [
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "there", "</s>"],
+        ["<s>", "hi", "<|im_end|>"],
+    ], ids
+
+
+def _cpu_sft_tokenizer():
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+    words = ["hi", "there", "<s>", "</s>", "<|im_end|>", "extra"]
+    vocab = {"<pad>": 0, "<unk>": 1, **{w: i + 2 for i, w in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(single = "<s> $A", special_tokens = [("<s>", vocab["<s>"])])
+    return PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "<pad>", unk_token = "<unk>",
+                                   bos_token = "<s>", eos_token = "</s>", additional_special_tokens = ["<|im_end|>"])
+
+
+def _cpu_sft_rows(tmp_path, dataset, **config):
+    from trl import SFTConfig
+    from trl.trainer import sft_trainer
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    tokenizer = _cpu_sft_tokenizer()
+    base = sft_trainer.SFTTrainer
+    base = base.__mro__[1] if getattr(base, "_unsloth_cpu", False) else base
+    args = SFTConfig(output_dir = str(tmp_path), report_to = [], use_cpu = True, per_device_train_batch_size = 2,
+                     max_steps = 1, **{"max_length": 16, **config})
+    trainer = _make_cpu_sft_trainer(base)(
+        model = _tiny_llama(), processing_class = tokenizer, train_dataset = dataset, args = args,
+    )
+    batch = next(iter(trainer.get_train_dataloader()))
+    keep = batch["attention_mask"][0].bool()
+    ids = tokenizer.convert_ids_to_tokens(batch["input_ids"][0][keep].tolist())
+    labels = [i if i == -100 else tokenizer.convert_ids_to_tokens(i) for i in batch["labels"][0][keep].tolist()]
+    return ids, labels, args
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("<s> hi <|im_end|>\n", ["<s>", "hi", "<|im_end|>"]),
+    ("hi there", ["<s>", "hi", "there", "</s>"]),
+])
+@pytest.mark.parametrize("stream", ["generator", "mapped", "in_memory"])
+def test_cpu_sft_text_stream_without_columns_keeps_one_bos_and_one_eos(tmp_path, text, expected, stream):
+    from datasets import Dataset, IterableDataset
+
+    def rows():
+        yield from [{"raw": text}] * 4
+    field = "text"
+    if stream == "generator":
+        dataset = IterableDataset.from_generator(rows)
+        dataset = dataset.map(lambda row: {"text": row["raw"]}, remove_columns = ["raw"])
+    elif stream == "mapped":
+        dataset = IterableDataset.from_generator(rows).map(lambda row: {"body": row["raw"]})
+        field = "body"
+    else:
+        dataset = Dataset.from_list([{"text": text}] * 4)
+    if stream != "in_memory":
+        assert dataset.column_names is None
+    ids, labels, _ = _cpu_sft_rows(tmp_path, dataset, dataset_text_field = field)
+    assert ids == labels == expected, (ids, labels)
+
+
+@pytest.mark.parametrize("case", ["clean", "mapped", "null", "field_prompt", "stream", "ended"])
+def test_cpu_sft_prompt_completion_keeps_completion_eos_beside_text_column(tmp_path, case):
+    from datasets import Dataset, IterableDataset
+    rows = [{"prompt": "hi ", "completion": "there"}] * 4
+    config = {}
+    if case == "mapped":
+        dataset = Dataset.from_dict({"text": ["hi there"] * 4}).map(
+            lambda row: {"prompt": row["text"][:3], "completion": row["text"][3:]})
+    elif case == "null":
+        dataset = Dataset.from_list([{**row, "text": None} for row in rows])
+    elif case == "field_prompt":
+        dataset, config = Dataset.from_list(rows), {"dataset_text_field": "prompt"}
+    elif case == "stream":
+        def generate():
+            yield from [{**row, "text": "extra extra"} for row in rows]
+        dataset = IterableDataset.from_generator(generate)
+    elif case == "ended":
+        dataset = Dataset.from_list([{"prompt": "hi ", "completion": "there</s>", "text": "extra"}] * 4)
+    else:
+        dataset = Dataset.from_list(rows)
+    ids, labels, args = _cpu_sft_rows(tmp_path, dataset, **config)
+    assert ids == ["<s>", "hi", "there", "</s>"], ids
+    assert labels == [-100, -100, "there", "</s>"], labels
+    assert args.dataset_text_field == config.get("dataset_text_field", "text")
+
+
+def _gpu_route_rows(tmp_path, dataset, **config):
+    from types import SimpleNamespace
+    from trl import SFTConfig
+    from unsloth_zoo.dataset_utils import sft_prepare_dataset
+    tokenizer = _cpu_sft_tokenizer()
+    args = SFTConfig(output_dir = str(tmp_path), report_to = [], use_cpu = True, **{"max_length": 16, **config})
+    row = next(iter(sft_prepare_dataset(SimpleNamespace(model = None, data_collator = None), dataset, tokenizer,
+                                        args, False, None, "train")))
+    labels = row.get("labels", row["input_ids"])
+    if "completion_mask" in row:
+        labels = [i if m else -100 for i, m in zip(row["input_ids"], row["completion_mask"])]
+    return (tokenizer.convert_ids_to_tokens(row["input_ids"]),
+            [i if i == -100 else tokenizer.convert_ids_to_tokens(i) for i in labels])
+
+
+@pytest.mark.parametrize("case", ["mapped", "field_prompt", "stream"])
+def test_cpu_sft_text_rows_may_keep_a_prompt_column(tmp_path, case):
+    from datasets import Dataset, IterableDataset
+    config = {}
+    if case == "mapped":
+        make = lambda: Dataset.from_list([{"prompt": "hi", "answer": "there"}] * 4).map(
+            lambda row: {"text": row["prompt"] + " " + row["answer"]})
+    elif case == "field_prompt":
+        make, config = lambda: Dataset.from_list([{"prompt": "hi there"}] * 4), {"dataset_text_field": "prompt"}
+    else:
+        make = lambda: IterableDataset.from_generator(lambda: iter([{"prompt": "hi", "text": "hi there"}] * 4))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make(), **config)
+    assert ids == labels == ["<s>", "hi", "there", "</s>"], (ids, labels)
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make(), **config)
+
+
+@pytest.mark.parametrize("case", ["messages", "string_prompt", "text", "stream"])
+def test_cpu_sft_rollouts_may_keep_their_chat_prompt(tmp_path, monkeypatch, case):
+    import sys
+    from datasets import Dataset, IterableDataset
+    plain = _cpu_sft_tokenizer
+
+    def chat_tokenizer():
+        tokenizer = plain()
+        tokenizer.chat_template = "{{ bos_token }}{% for m in messages %}{{ ' ' + m['content'] }}{% endfor %}"
+        return tokenizer
+    monkeypatch.setattr(sys.modules[__name__], "_cpu_sft_tokenizer", chat_tokenizer)
+    prompt = [{"role": "user", "content": "hi"}]
+    messages = prompt + [{"role": "assistant", "content": "there"}]
+    row = {"prompt": prompt, "messages": messages}
+    if case == "string_prompt":
+        row = {"prompt": "hi", "messages": messages}
+    elif case == "text":
+        row = {"prompt": prompt, "text": "hi there"}
+    make = (lambda: IterableDataset.from_generator(lambda: iter([row] * 4))) if case == "stream" \
+        else (lambda: Dataset.from_list([row] * 4))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make())
+    assert ids[:3] == ["<s>", "hi", "there"], ids
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make())
+
+
+@pytest.mark.parametrize("case, max_length", [("short", 16), ("at_limit", 5), ("stream", 16), ("plain", 16)])
+def test_cpu_sft_rendered_prompt_keeps_one_bos(tmp_path, case, max_length):
+    from datasets import Dataset, IterableDataset
+    prompt = "hi" if case == "plain" else "<s> hi"
+    if case == "at_limit":
+        prompt += " hi"
+    rows = [{"prompt": prompt, "completion": " there"}] * 4
+    make = (lambda: IterableDataset.from_generator(lambda: iter(rows))) if case == "stream" \
+        else (lambda: Dataset.from_list(rows))
+    ids, labels, _ = _cpu_sft_rows(tmp_path, make(), max_length = max_length)
+    n_prompt = 3 if case == "at_limit" else 2
+    assert ids == ["<s>"] + ["hi"] * (n_prompt - 1) + ["there", "</s>"], ids
+    assert labels == [-100] * n_prompt + ["there", "</s>"], labels
+    assert (ids, labels) == _gpu_route_rows(tmp_path, make(), max_length = max_length)
+
+
+@pytest.mark.parametrize("extra", [
+    {"prompt": ["hi"], "completion": ["there"]},
+    {"messages": [[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "there"}]]},
+])
+def test_cpu_sft_text_shortcut_defers_structured_rows_to_trl(extra):
+    """TRL tokenizes prompt / completion and conversational columns over `text`."""
+    from datasets import Dataset
+    from transformers import AutoTokenizer
+    from trl import SFTConfig
+    from unsloth_zoo.cpu.trainer import _tokenize_text_rows
+    tokenizer = AutoTokenizer.from_pretrained("trl-internal-testing/tiny-Qwen3ForCausalLM")
+    dataset = Dataset.from_dict({"text": ["hi there"], **extra})
+    args = SFTConfig(output_dir = "unused", report_to = [], use_cpu = True)
+    assert _tokenize_text_rows(dataset, tokenizer, args, None) is dataset
+
+
 @pytest.mark.parametrize("requested, seen", [(1, None), (0, None), (None, None), (4, 4), (True, True), (-1, -1)])
 def test_serial_dataset_num_proc_maps_in_process(requested, seen):
-    """Stock TRL sees None for a serial 0 / 1 during __init__; the caller's config keeps its value."""
     from types import SimpleNamespace
     from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
 
@@ -1956,3 +2607,53 @@ def test_cpu_patches_rerun_after_the_model_load_and_before_lora(monkeypatch, tmp
     events.clear()
     captured = _capture_cpu_lora_config(nn.Sequential(nn.Linear(4, 4)), target_modules = ["0"])
     assert events == ["patches"] and captured["target_modules"] == ["0"]
+
+
+@pytest.mark.parametrize("max_length", [5, 16])
+def test_cpu_sft_bos_and_eos_tokenizer_matches_gpu_route(tmp_path, max_length, monkeypatch):
+    import sys
+    from datasets import Dataset
+    from tokenizers import processors
+    module = sys.modules[__name__]
+    plain = module._cpu_sft_tokenizer
+
+    def bos_and_eos():
+        tokenizer = plain()
+        vocab = tokenizer.get_vocab()
+        tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(
+            single = "<s> $A </s>", special_tokens = [("<s>", vocab["<s>"]), ("</s>", vocab["</s>"])])
+        return tokenizer
+
+    monkeypatch.setattr(module, "_cpu_sft_tokenizer", bos_and_eos)
+    rows = lambda: Dataset.from_list([{"prompt": "<s> hi hi", "completion": " there"}] * 4)
+    cpu = _cpu_sft_rows(tmp_path / "cpu", rows(), max_length = max_length)[:2]
+    gpu = _gpu_route_rows(tmp_path / "gpu", rows(), max_length = max_length)
+    assert tuple(cpu) == tuple(gpu), f"max_length = {max_length}: CPU ids / labels {cpu}, GPU route {gpu}"
+    assert any(label != -100 for label in cpu[1]), f"max_length = {max_length}: every label masked {cpu[1]}"
+
+
+def test_cpu_exports_skip_a_non_main_rank(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unsloth_zoo import llama_cpp
+    from unsloth_zoo.cpu import loader
+    wrote = []
+    model = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("adapter"))
+    tokenizer = SimpleNamespace(save_pretrained = lambda *a, **k: wrote.append("tokenizer"))
+    monkeypatch.setattr(loader, "_save_merged", lambda *a, **k: wrote.append("merged"))
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **k: wrote.append("llama.cpp"))
+    for method in ("lora", "merged_16bit"):
+        out = loader.save_pretrained_merged(
+            model, str(tmp_path / method), tokenizer, save_method = method, is_main_process = False,
+        )
+        assert out is None
+    assert loader.save_pretrained_gguf(model, str(tmp_path / "gguf"), tokenizer, is_main_process = False) is None
+    monkeypatch.setattr(loader, "push_to_hub_merged", lambda *a, **k: wrote.append("hub"))
+    assert loader.save_pretrained_merged(model, "user/repo", tokenizer, push_to_hub = True, is_main_process = False) is None
+    assert wrote == [] and list(tmp_path.iterdir()) == []
+    monkeypatch.undo()
+    monkeypatch.setattr(loader, "_refuse_public_repo_for_private_push", lambda *a, **k: wrote.append("hub"))
+    monkeypatch.setattr(loader, "_merged_copy", lambda *a, **k: wrote.append("hub"))
+    assert loader.push_to_hub_merged(model, "user/repo", tokenizer, is_main_process = False) is None
+    assert wrote == []
+    loader.save_pretrained_merged(model, str(tmp_path / "main"), tokenizer, save_method = "lora")
+    assert wrote == ["adapter", "tokenizer"]

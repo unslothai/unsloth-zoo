@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests UNSLOTH_GRPO_TRUNCATED_SUPPORT=1: tied top-p, recompute, entropy, raw SamplingParams."""
 
 import inspect
 import os
@@ -31,7 +16,7 @@ from test_grpo_truncated_support import _vllm_processed_logprobs  # noqa: E402
 
 @pytest.fixture(autouse = True)
 def _log_prob_route(monkeypatch):
-    # These stub UnslothEfficientGRPO, the log-prob route; test_grpo_fused_route.py covers the forward-gradient one.
+    # These stub the log-prob route, so GRPO_FWD_GRAD is off.
     import unsloth_zoo.fused_losses.fused_grpo as _fused_grpo
     monkeypatch.setattr(_fused_grpo, "GRPO_FWD_GRAD", False)
 
@@ -44,7 +29,6 @@ def test_tied_top_p_cutoff_matches_vllm_kept_count(top_p):
     kept = int(torch.isfinite(processed).sum())
     assert kept == round(100 * top_p)
     assert int(rr._truncated_support_mask(logits, 0, top_p, 0.0).sum()) == kept
-    # Every token is tied with the kept ones, so any of them scores as a kept token.
     for token in (0, 50, 99):
         got = rr._truncated_support_logps(logits, torch.tensor([token]), 0, top_p, 0.0)
         torch.testing.assert_close(got, torch.tensor([-float(torch.log(torch.tensor(float(kept))))]))
@@ -83,7 +67,6 @@ class _Model(torch.nn.Module):
 
 
 def _new_logps(monkeypatch, support, recompute = False, entropy = False, refused = False):
-    """The new logprobs grpo_accumulated_loss hands to the loss for a top_k = 2 vLLM rollout."""
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
@@ -110,7 +93,6 @@ def _new_logps(monkeypatch, support, recompute = False, entropy = False, refused
         use_vllm = True, beta = 0.0, vllm_importance_sampling_correction = False, _autocast_dtype = None,
     )
     if refused:
-        # Set by unsloth when the scored policy is not the sampler (e.g. vLLM weight sync skipped).
         trainer._unsloth_truncated_support_refused = True
     if entropy:
         args.top_entropy_quantile = 0.5
@@ -135,7 +117,7 @@ def test_recompute_helper_takes_the_truncated_support(monkeypatch):
 
 
 def test_refused_trainer_scores_the_full_vocabulary(monkeypatch):
-    # No old or ref logps here (beta = 0, efficient path), so only unsloth's refusal can tell the loss that the current policy's kept set is not the sampler's.
+    # Only unsloth's refusal reveals that the kept set differs from the sampler's.
     full = _new_logps(monkeypatch, support = False)
     torch.testing.assert_close(_new_logps(monkeypatch, support = True, refused = True), full)
     assert not torch.allclose(_new_logps(monkeypatch, support = True), full)
@@ -149,7 +131,6 @@ def test_entropy_scoring_keeps_the_truncated_support(monkeypatch):
 
 
 class _RawSamplingParams:
-    """vllm.SamplingParams built directly has no _set_kwargs, so grpo_update_SamplingParams reads its explicit keyword signature instead."""
 
     def __init__(
         self, n = 1, temperature = 1.0, top_p = 1.0, top_k = 0, min_p = 0.0, repetition_penalty = 1.0,
@@ -161,7 +142,7 @@ class _RawSamplingParams:
                 setattr(self, key, value)
 
 
-# Verbatim unsloth grpo_update_SamplingParams after change 11595, for the compiled trainer.
+# Verbatim unsloth grpo_update_SamplingParams after change 11595.
 _UNSLOTH_UPDATE = '''
 import inspect
 def grpo_update_SamplingParams(
@@ -225,9 +206,8 @@ def _raw_trainer(trainer_class = None, **raw):
 
 
 def test_raw_sampling_params_follow_unsloth_generation(monkeypatch):
-    # Current unsloth applies the raw fields that differ from SamplingParams(), so scoring does too.
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
-    # support_triton_sampler follows the installed vLLM; pinned so the kwargs compare exactly.
+    # The sampler default follows the installed vLLM; pin it so kwargs compare exactly.
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT_SAMPLER", "pytorch")
     klass = _compiled_trainer_class(monkeypatch)
     assert rr.grpo_truncated_support_kwargs(_raw_trainer(klass, top_k = 20)) == {
@@ -236,7 +216,6 @@ def test_raw_sampling_params_follow_unsloth_generation(monkeypatch):
     assert rr.grpo_truncated_support_kwargs(_raw_trainer(klass, top_p = 0.8)) == {
         "support_top_k": 0, "support_top_p": 0.8, "support_min_p": 0.0,
     }
-    # Fields left at the SamplingParams default do not override the config.
     assert rr.grpo_truncated_support_kwargs(_raw_trainer(klass, seed = 3)) == {
         "support_top_k": 0, "support_top_p": 0.9, "support_min_p": 0.0,
     }
@@ -245,10 +224,8 @@ def test_raw_sampling_params_follow_unsloth_generation(monkeypatch):
 
 
 def test_raw_sampling_params_follow_zoo_generation_helper(monkeypatch):
-    # Without unsloth's copy (before change 11595), zoo grpo_update_SamplingParams copies only
-    # non-empty list/tuple fields, so raw scalars never reach rollouts; scoring must not use them.
+    # Without unsloth's copy (before change 11595), zoo's helper never applies raw scalars to rollouts.
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
-    # support_triton_sampler follows the installed vLLM; pinned so the kwargs compare exactly.
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT_SAMPLER", "pytorch")
     applied = rr.grpo_update_SamplingParams(_RawSamplingParams, {}, _RawSamplingParams(top_k = 20, top_p = 0.8, stop = ["x"]))
     assert applied == {"stop": ["x"]}
@@ -259,8 +236,6 @@ def test_raw_sampling_params_follow_zoo_generation_helper(monkeypatch):
 
 
 def test_boundary_tied_sampled_token_is_in_the_denominator():
-    # 100 equal logits at top_p = 0.9 keep 90; a sampled token the sort dropped takes a kept token's place: logprob
-    # -log(90), d/dlogit = 1 - 1/90 as for a kept token.
     logits = torch.zeros(1, 100)
     keep = rr._truncated_support_mask(logits, 0, 0.9, 0.0)[0]
     for token in (int((~keep).nonzero()[0]), int(keep.nonzero()[0])):
@@ -271,7 +246,6 @@ def test_boundary_tied_sampled_token_is_in_the_denominator():
         torch.testing.assert_close(grad[0, token], torch.tensor(1.0 - 1.0 / 90))
         assert int((grad[0] != 0).sum()) == 90
         torch.testing.assert_close(grad.sum(), torch.tensor(0.0), atol = 1e-6, rtol = 0)
-    # A token strictly below the kept set is still added on top of it (91 terms).
     x = torch.cat([torch.zeros(1, 100), torch.full((1, 1), -30.0)], dim = 1).requires_grad_(True)
     got = rr._truncated_support_logps(x, torch.tensor([100]), 0, 0.9, 0.0)
     want = -30.0 - torch.logaddexp(torch.log(torch.tensor(90.0)), torch.tensor(-30.0))
@@ -279,10 +253,8 @@ def test_boundary_tied_sampled_token_is_in_the_denominator():
 
 
 def test_raw_sampling_params_temperature_is_not_a_false_blocker(monkeypatch):
-    # Rollouts sample at the trainer temperature: neither helper applies a raw SamplingParams
-    # temperature (unsloth skips it; zoo copies lists only), so it must not block truncated scoring.
+    # Neither helper applies a raw temperature to rollouts, so it must not block truncated scoring.
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT", "1")
-    # support_triton_sampler follows the installed vLLM; pinned so the kwargs compare exactly.
     monkeypatch.setenv("UNSLOTH_GRPO_TRUNCATED_SUPPORT_SAMPLER", "pytorch")
     want = {"support_top_k": 0, "support_top_p": 0.9, "support_min_p": 0.0}
     klass = _compiled_trainer_class(monkeypatch)

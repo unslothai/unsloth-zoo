@@ -35,21 +35,16 @@ import json
 import sys
 from pathlib import Path
 
-# Bare names only: re.compile(pattern) and model.eval() are not these builtins, and matching on attributes gave many false positives.
 SINKS = ("exec", "eval", "compile")
 
-# Notebooks are scanned too: in the notebooks repository they are the maintained source, and a cell runs under the same interpreter as a module.
 SUFFIXES = (".py", ".ipynb")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BASELINE_PATH = Path(__file__).resolve().parent / "exec_literals_baseline.json"
-# Repo-relative: the printed commands run from the root, where the bare filename is not a file.
 _BASELINE_REL = BASELINE_PATH.relative_to(REPO_ROOT).as_posix()
 
-# Last line, so a caller names which of the three red outcomes fired without parsing the prose.
 _VERDICT = "verdict: "
 
-# Paths not ours to fail on; `tests` is excluded because a test legitimately keeps a real `exec` around as the thing it asserts about.
 EXCLUDED_PARTS = frozenset({
     "tests", "node_modules", "build", "dist", ".venv", "venv", "site-packages",
     ".git", ".tox", ".mypy_cache", ".pytest_cache", "__pycache__", ".ipynb_checkpoints",
@@ -58,7 +53,6 @@ EXCLUDED_PARTS = frozenset({
 
 
 def _is_written_out(node: ast.AST) -> bool:
-    """Whether this argument is a string the file spells out in full."""
     if isinstance(node, ast.Constant):
         return isinstance(node.value, (str, bytes))
     if isinstance(node, ast.JoinedStr):
@@ -69,7 +63,6 @@ def _is_written_out(node: ast.AST) -> bool:
 
 
 def _key(relative: str, call: ast.Call) -> dict:
-    """Entry for a call: its file, sink, and a digest of ast.unparse(call), so reformatting or moving the call keeps it; changing its arguments does not."""
     return {
         "file": relative,
         "sink": call.func.id,
@@ -78,7 +71,6 @@ def _key(relative: str, call: ast.Call) -> dict:
 
 
 def _notebook_source(path: Path, relative: str) -> str:
-    """Joins a notebook's code cells, since a cell is not a module, and blanks %magic and !command lines so reported line numbers stay accurate."""
     try:
         document = json.loads(path.read_text(encoding = "utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -104,9 +96,7 @@ def scan_file(path: Path, relative: str) -> list[dict]:
         tree = ast.parse(source, filename = str(path))
     except (SyntaxError, ValueError, MemoryError, RecursionError) as error:
         if path.suffix == ".ipynb":
-            # A notebook that does not parse as one module is ordinary and not failed: a cell may be mid-edit or depend on an earlier `%%capture`.
             return []
-        # An unparseable .py file was not checked, and reporting it clean is the bypass this gate exists to avoid.
         raise SystemExit(f"{relative}: could not be parsed ({error.__class__.__name__})")
     found = []
     for node in ast.walk(tree):
@@ -131,7 +121,6 @@ def collect(targets: list[str]) -> list[dict]:
         elif root.is_dir():
             paths = sorted(q for s in SUFFIXES for q in root.rglob(f"*{s}"))
         else:
-            # A scan target that does not exist would silently cover less than claimed, so it is an error rather than a passing run.
             raise SystemExit(f"{target}: scan target does not exist, so nothing under it was checked")
         for path in paths:
             if not path.is_file():
@@ -139,7 +128,6 @@ def collect(targets: list[str]) -> list[dict]:
             try:
                 relative = path.relative_to(REPO_ROOT).as_posix()
             except ValueError:
-                # `--paths` may name a file outside the checkout (how the tests drive the gate), so it is reported by the name given.
                 relative = path.as_posix()
             if EXCLUDED_PARTS & set(Path(relative).parts):
                 continue
@@ -148,7 +136,6 @@ def collect(targets: list[str]) -> list[dict]:
 
 
 def _counted(entries: list[dict]) -> dict:
-    """Maps identity to occurrence count; matching both identity and count stops a new call taking the place of a removed one."""
     counts: dict = {}
     for entry in entries:
         counts[(entry["file"], entry["sink"], entry["digest"])] = (
@@ -172,7 +159,6 @@ def main() -> int:
     found = collect(targets)
 
     if arguments.update:
-        # --update carries existing reasons over; rebuilding from scratch would reset every hand-written justification, silently unreviewing entries.
         reasons = {(e["file"], e["sink"], e["digest"]): e.get("reason", "") for e in document["entries"]}
         document["entries"] = sorted(
             (
@@ -226,7 +212,6 @@ def main() -> int:
 
     stale = sorted(k for k in allowed if k not in observed)
     if stale:
-        # A baseline entry outliving its call site would re-permit whatever lands on that digest next, so stale entries are errors.
         print(f"{len(stale)} baseline entr(y/ies) no longer match any call:\n")
         for f, s, d in stale:
             print(f"  {f}  {s}  {d}")
@@ -264,7 +249,6 @@ def f(name, source):
 
 
 def self_test() -> int:
-    """Checks the rule fires on bad shapes and stays quiet on good ones; kept inline so the gate can self-verify on a runner with only Python."""
     import tempfile
 
     failures = []

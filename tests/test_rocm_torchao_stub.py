@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Windows ROCm torchao stub reads as absent (exec'd from utils.py; finder installed by hand)."""
 
 import ast
 import importlib
@@ -85,7 +70,7 @@ def test_stub_dunders_are_real_misses(stubbed_torchao):
 
 
 def test_a_source_lookup_walks_past_the_stub(stubbed_torchao):
-    """torch.library's fake-op registration takes this path; a sentinel __file__ raised TypeError."""
+    """A sentinel __file__ raised TypeError in torch.library's fake-op registration."""
     import torchao.quantization  # noqa: F401  a submodule stub in sys.modules as well
 
     ns: dict = {}
@@ -101,7 +86,6 @@ def test_stub_still_answers_the_names_callers_import(stubbed_torchao):
 
 
 def test_transformers_reads_the_stub_as_unavailable(stubbed_torchao):
-    # Without torch (Apple Silicon) the probe answers False before reading torchao: vacuous.
     pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
     from packaging.version import Version

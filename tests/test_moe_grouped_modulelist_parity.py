@@ -1,5 +1,4 @@
-"""Parity tests for the transformers<5 ModuleList grouped MoE path (transformers>=5 stacks experts)
-vs per-expert loop, forward/backward, default/cache/recompute; skipped without torch._grouped_mm."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import types
 import torch
 import torch.nn as nn
@@ -36,7 +35,7 @@ def _make_expert(hidden, inter, gname, uname, dname):
         (uname, nn.Linear(hidden, inter, bias=False)),
         (dname, nn.Linear(inter, hidden, bias=False)),
     ):
-        lin.weight.requires_grad_(False)  # frozen base experts (the grouped path's precondition)
+        lin.weight.requires_grad_(False)
         setattr(ex, name, lin.to(DEV, DTYPE))
     ex.act_fn = F.silu
     return ex
@@ -59,7 +58,7 @@ def _make_block(cls_name, spec, hidden, inter, num_experts, top_k, norm_topk_pro
 
 
 def _reference_forward(blk, hidden_states, spec):
-    """Plain per-expert loop matching grouped_moe_forward's math (fp32 combine)."""
+    """Must match grouped_moe_forward's math (fp32 combine)."""
     gname, uname, dname, router = spec
     is_3d = hidden_states.dim() == 3
     if is_3d:
@@ -120,7 +119,7 @@ def test_backward_parity(cls_name, spec):
     x1 = torch.randn(1, T, hidden, device=DEV, dtype=DTYPE, requires_grad=True)
     x2 = x1.detach().clone().requires_grad_(True)
     (_reference_forward(blk, x1, spec)[0]).float().pow(2).sum().backward()
-    blk._moe_recompute = True  # exercise the recompute autograd Function's dX
+    blk._moe_recompute = True
     (grouped_moe_forward(blk, x2)[0]).float().pow(2).sum().backward()
     rel = _rel_l2(x2.grad, x1.grad)
     assert rel < 1e-2, f"{cls_name}: input-grad relL2 {rel:.2e} exceeds bf16 noise floor"
@@ -131,7 +130,7 @@ def test_eligibility_and_shared_expert_bail():
     blk = _make_block("Qwen3MoeSparseMoeBlock", spec, 64, 128, 4, 2, True)
     assert _block_is_eligible(blk) is not None, "eligible ModuleList block not recognised"
 
-    blk.shared_expert = nn.Linear(64, 64, bias=False).to(DEV, DTYPE)  # routed grouping cannot cover it
+    blk.shared_expert = nn.Linear(64, 64, bias=False).to(DEV, DTYPE)
     assert _block_is_eligible(blk) is None, "block with a shared expert must bail to the original loop"
 
     unknown = _make_block("SomeUnknownMoeBlock", spec, 64, 128, 4, 2, True)
@@ -139,7 +138,6 @@ def test_eligibility_and_shared_expert_bail():
 
 
 def _eligible_block(cls_name, spec):
-    """A block with a real bound forward and no patch attrs, so enable/disable drive the lifecycle."""
     hidden, inter, E, top_k = 64, 128, 4, 2
     blk = type(cls_name, (nn.Module,), {})()
     blk.experts = nn.ModuleList(
@@ -197,8 +195,6 @@ def test_wrap_loader_idempotent_and_enables():
 
 
 def test_auto_enable_reevaluates_after_adapter_attaches():
-    """Re-running auto_enable after an adapter attaches reverts partly wrapped expert-LoRA blocks to
-    the loop; frozen blocks stay grouped (leaf-wrap safe), as do supported LoRA blocks."""
     spec = _BLOCK_SPECS["Qwen3MoeSparseMoeBlock"]
     model = nn.Module()
     model.layers = nn.ModuleList(
@@ -212,14 +208,14 @@ def test_auto_enable_reevaluates_after_adapter_attaches():
 
     getattr(lora_blk.experts[0], spec[0]).lora_A = nn.Identity()
 
-    auto_enable_grouped_moe(model)  # exactly what loader.py calls after patch_peft_model
+    auto_enable_grouped_moe(model)
     assert lora_blk.forward.__func__ is not grouped_moe_forward, "partially wrapped block must be restored"
     assert getattr(lora_blk, "_unsloth_moe_spec", None) is None, "restored block must be cleaned up"
     assert frozen_blk.forward.__func__ is grouped_moe_forward, "frozen block must stay on grouped path"
 
 
 def test_expert_compute_dtype_prefers_linear4bit_compute_dtype():
-    """The dtype guard reads Linear4bit.compute_dtype (what bnb matmuls in), not quant_state dtype."""
+    """compute_dtype is what bnb matmuls in, not the quant_state dtype."""
     if not HAS_BNB:
         pytest.skip("bitsandbytes not available")
     import bitsandbytes as bnb
@@ -228,30 +224,29 @@ def test_expert_compute_dtype_prefers_linear4bit_compute_dtype():
     ex = nn.Module()
     for name in spec[:3]:
         lin = bnb.nn.Linear4bit(64, 64, bias=False, compute_dtype=torch.bfloat16, quant_type="nf4")
-        setattr(ex, name, lin.to(DEV))  # .to(cuda) quantizes -> weight becomes Params4bit
+        setattr(ex, name, lin.to(DEV))  # .to(cuda) quantizes: weight becomes Params4bit
     assert _expert_compute_dtype([ex], spec) == torch.bfloat16
 
-    for name in spec[:3]:  # if compute_dtype is unset, fall back to the quant_state dtype
+    for name in spec[:3]:
         getattr(ex, name).compute_dtype = None
     assert isinstance(_expert_compute_dtype([ex], spec), torch.dtype)
 
 
 def test_experts_grouped_ready_checks_every_expert():
-    """A device / dtype / unfrozen mismatch on ANY expert (not just experts[0]) must fall back."""
     spec = _BLOCK_SPECS["Qwen3MoeSparseMoeBlock"]
     blk = _make_block("Qwen3MoeSparseMoeBlock", spec, 64, 128, 4, 2, True)
     experts = blk.experts
     dev = getattr(experts[0], spec[0]).weight.device
     assert _experts_grouped_ready(experts, spec, dev, DTYPE)
 
-    assert not _experts_grouped_ready(experts, spec, torch.device("cpu"), DTYPE)   # device
-    assert not _experts_grouped_ready(experts, spec, dev, torch.float32)           # compute dtype
-    getattr(experts[2], spec[1]).weight.requires_grad_(True)                        # unfrozen later expert
+    assert not _experts_grouped_ready(experts, spec, torch.device("cpu"), DTYPE)
+    assert not _experts_grouped_ready(experts, spec, dev, torch.float32)
+    getattr(experts[2], spec[1]).weight.requires_grad_(True)
     assert not _experts_grouped_ready(experts, spec, dev, DTYPE)
 
 
 def test_frozen_only_contract_for_experts():
-    """Frozen bnb 4-bit experts qualify; trainable ones bail: Params4bit cannot require grad."""
+    """Trainable bnb experts cannot occur: Params4bit cannot require grad."""
     spec = _BLOCK_SPECS["Qwen3MoeSparseMoeBlock"]
 
     if HAS_BNB:
@@ -269,9 +264,9 @@ def test_frozen_only_contract_for_experts():
         blk4.num_experts, blk4.top_k, blk4.norm_topk_prob = 2, 2, True
         assert _block_is_eligible(blk4) is not None, "frozen 4-bit experts should be eligible"
 
-    blk = _make_block("Qwen3MoeSparseMoeBlock", spec, 64, 128, 4, 2, True)  # frozen bf16 -> eligible
+    blk = _make_block("Qwen3MoeSparseMoeBlock", spec, 64, 128, 4, 2, True)
     assert _block_is_eligible(blk) is not None
-    getattr(blk.experts[0], spec[0]).weight.requires_grad_(True)  # unfrozen expert (reachable for bf16)
+    getattr(blk.experts[0], spec[0]).weight.requires_grad_(True)
     assert _block_is_eligible(blk) is None, "trainable expert must bail to the original loop"
 
 
@@ -281,7 +276,7 @@ if __name__ == "__main__":
 
 
 def test_enable_warms_the_probes_on_each_card_holding_experts(monkeypatch):
-    """Enable warms each card's probes, so a compiled first forward opens no eager probe."""
+    """A compiled first forward must open no eager probe."""
     from unsloth_zoo.temporary_patches import moe_utils
 
     seen = []
@@ -292,5 +287,4 @@ def test_enable_warms_the_probes_on_each_card_holding_experts(monkeypatch):
     model.layers = nn.ModuleList([_eligible_block("Qwen3MoeSparseMoeBlock", spec) for _ in range(2)])
     assert enable_grouped_moe(model, verbose=False) == 2
     device = next(model.layers[0].parameters()).device
-    # Once per card, not per block.
     assert seen == [("support", device), ("view", device)]

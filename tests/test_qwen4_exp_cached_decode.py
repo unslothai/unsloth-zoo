@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Cached QSA decode matches the recompute's logits; catches early pooling (SGLang #46125)."""
 
 import os
 
@@ -28,8 +13,7 @@ def _qsa_selects_topk():
     return hasattr(modeling, "select_compression_indices")
 
 
-# These paths re-implement the selection-mask QSA of transformers 5.22 - 5.25; on the top-k one (5.26+) Unsloth leaves
-# the indexer and attention stock (test_qwen4_exp_transformers_5_26.py).
+# These tests cover the selection-mask QSA of transformers 5.22 - 5.25, not top-k (5.26+).
 pytestmark = pytest.mark.skipif(_qsa_selects_topk(), reason = "transformers' QSA selects top-k blocks; left stock")
 import torch
 
@@ -46,11 +30,11 @@ _REAL_CACHED_DECODE = zoo._qwen4_exp_cached_decode
 def patched(monkeypatch):
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "gpu")
     monkeypatch.delenv("UNSLOTH_QWEN4_EXP_CACHED_DECODE", raising = False)
-    # The tiny model's contexts are far below the default minimum: engage from the budget on.
+    # The tiny model's contexts are below the default minimum.
     monkeypatch.setenv("UNSLOTH_QWEN4_EXP_CACHED_DECODE_MIN_CONTEXT", "0")
     zoo.patch_qwen4_exp()
     assert modeling.Qwen4ExpTextAttention.forward is zoo.qwen4_exp_attention_forward
-    # CPU: the torch linear-attention paths (the GPU host's Triton kernels reject CPU tensors).
+    # CPU run: the GPU host's Triton kernels reject CPU tensors.
     for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn",
                  "causal_conv1d_update"):
         original = getattr(getattr(modeling, name, None), "__wrapped__", None)
@@ -71,7 +55,7 @@ def _model(dtype = torch.float32, attn = "sdpa", lora = False, seed = 0):
         linear_num_key_heads = 2, linear_num_value_heads = 2, linear_key_head_dim = 16, linear_value_head_dim = 16,
         num_experts = 4, num_experts_per_tok = 2, moe_intermediate_size = 16, shared_expert_intermediate_size = 32,
         hc_count = 2, hc_lowrank = 8, ple_layer_ids = [],
-        # 16 index heads make an all-zero block score (a top-k tie, order unspecified) a 2^-16 event.
+        # 16 index heads make a top-k tie on an all-zero block score a 2^-16 event.
         layer_types = ["linear_attention", "full_attention", "linear_attention", "full_attention"],
     )
     config._attn_implementation = attn
@@ -102,7 +86,7 @@ def _set_adapters(model, enabled):
 
 
 def _positions(mask):
-    # What generate passes: cumulative positions from the first real token; pads get 1.
+    # What generate passes: positions count from the first real token; pads get 1.
     return (mask.long().cumsum(-1) - 1).masked_fill(mask == 0, 1)
 
 
@@ -118,7 +102,6 @@ def _batch(lengths, total, seed = 3):
 
 
 def _decode(model, ids, mask, prompt, steps, greedy):
-    """Prefill, then the given step sizes through the model's own cache. Greedy fills ids from the logits."""
     ids = ids.clone()
     pos = _positions(mask)
     with torch.no_grad():
@@ -137,7 +120,6 @@ def _decode(model, ids, mask, prompt, steps, greedy):
 
 
 def _recompute(model, ids, mask, monkeypatch):
-    """The reference: the whole prefix in one no-cache forward through transformers' per-query indexer loop."""
     monkeypatch.setenv("UNSLOTH_QWEN4_EXP_SPARSE_ATTN", "0")
     monkeypatch.setenv("UNSLOTH_QWEN4_EXP_VECTORISED_QSA", "0")
     with torch.no_grad():
@@ -149,7 +131,6 @@ def _recompute(model, ids, mask, monkeypatch):
 
 
 class _RawKeys:
-    """A cache whose indexer already holds this step's keys: the reference indexer reads them without a write."""
 
     def __init__(self, raw):
         self.raw = raw
@@ -159,7 +140,6 @@ class _RawKeys:
 
 
 def _reference_block_keys(indexer, raw, full_cos, full_sin, start, n_blocks):
-    """The reference indexer's pooled, normed, roped block keys of one row (fp32)."""
     d = indexer.index_head_dim
     slots = start + torch.arange(n_blocks * RATIO, device = raw.device)
     pooled = raw.index_select(0, slots).view(n_blocks, RATIO, d).float().mean(dim = 1).to(raw.dtype)
@@ -170,7 +150,6 @@ def _reference_block_keys(indexer, raw, full_cos, full_sin, start, n_blocks):
 
 
 def _install_checker(monkeypatch, record):
-    """Each cached step must match the reference indexer's selection and complete-block keys."""
     real = _REAL_CACHED_DECODE
 
     def checked(module, hidden_states, position_embeddings, attention_mask, past_key_values, kwargs):
@@ -217,10 +196,9 @@ TOL = {torch.float32: dict(rtol = 1e-4, atol = 1e-4), torch.bfloat16: dict(rtol 
 
 def _assert_matches(model, ids, mask, logits, monkeypatch, dtype, filled):
     want = _recompute(model, ids, mask, monkeypatch)
-    real = mask[:, : ids.shape[1]].bool()   # pad rows are not compared
+    real = mask[:, : ids.shape[1]].bool()
     torch.testing.assert_close(logits[real], want[real], **TOL[dtype])
     if filled:
-        # Every greedy token is the recompute's argmax wherever its top two are apart by more than the tolerance.
         at = torch.tensor(filled, device = ids.device)
         top2 = want[:, at - 1].topk(2, dim = -1).values
         clear = (top2[..., 0] - top2[..., 1]) > 2 * TOL[dtype]["atol"]
@@ -254,16 +232,15 @@ def _run(monkeypatch, *, lengths, steps, greedy = True, dtype = torch.float32, a
 
 @pytest.mark.parametrize("prompt", [10, 16, 40], ids = ["below_budget", "at_budget", "above_budget"])
 def test_greedy_decode_equals_full_recompute(patched, prompt):
-    # Left-padded batch (row 2 is 5 shorter); 30 steps cross the budget and the 64-token linear-attention chunk.
+    # 30 steps cross the budget and the 64-token linear-attention chunk.
     steps = [1] * 30
     engaged, record = _run(patched, lengths = [prompt, prompt - 5], steps = steps)
-    # Two QSA layers per step from the first step whose keys reach budget + ratio.
     expected = 2 * sum(1 for i in range(len(steps)) if prompt + i + 1 >= BUDGET + RATIO)
     assert engaged == expected == len(record) and engaged > 0
 
 
 def test_multi_token_steps_complete_blocks_inside_the_step(patched):
-    # Steps of 2 - 7 tokens: blocks complete in the middle of a step, and earlier rows of the step must not see them.
+    # Blocks complete mid-step, and earlier rows of that step must not see them.
     engaged, record = _run(patched, lengths = [23, 18], steps = [3, 1, 5, 2, 7, 1, 6, 3], greedy = False)
     assert engaged == 16 and len(record) == 16
 
@@ -291,19 +268,18 @@ def test_kill_switch_keeps_the_reference(patched):
 
 
 def test_min_context_gates_engagement(patched):
-    # Below MIN_CONTEXT the reference runs; from it on the cached path rebuilds and still matches the recompute.
     assert zoo._CACHED_DECODE_MIN_CONTEXT >= 16384
     patched.delenv("UNSLOTH_QWEN4_EXP_CACHED_DECODE_MIN_CONTEXT")
     engaged, record = _run(patched, lengths = [30, 25], steps = [1] * 8 + [3])
     assert engaged == 0 and record == []
-    # Threshold 36 keys: prompt 30, steps end at 31 .. 38 then 41 keys: 4 steps x 2 QSA layers engage.
+    # Threshold 36 keys: 4 steps x 2 QSA layers engage.
     patched.setenv("UNSLOTH_QWEN4_EXP_CACHED_DECODE_MIN_CONTEXT", "36")
     engaged, record = _run(patched, lengths = [30, 25], steps = [1] * 8 + [3])
     assert engaged == 8 == len(record) and min(record) == 36
 
 
 def test_block_pooled_before_it_completes_is_caught(patched):
-    # The SGLang #46125 bug: pool the block a step's last token falls in, before its remaining tokens are written.
+    # The SGLang #46125 bug: pooling a block before its remaining tokens are written.
     patched.setattr(zoo, "_qsa_pooled_blocks",
                     lambda n, start, ratio: torch.div(n - start + ratio - 1, ratio, rounding_mode = "floor").clamp_min(0))
     with pytest.raises(AssertionError, match = "selection differs|cached block keys"):
@@ -311,7 +287,7 @@ def test_block_pooled_before_it_completes_is_caught(patched):
 
 
 def test_cache_edits_rebuild_the_block_cache(patched):
-    # A beam reorder swaps the raw key tensor (rows exchanged): the block cache is rebuilt, never reused stale.
+    # A beam reorder swaps the raw key tensor: the block cache must be rebuilt.
     ids, mask, prompt = _batch([30, 26], 44)
     model = _model()
     record = []
@@ -333,7 +309,6 @@ def test_cache_edits_rebuild_the_block_cache(patched):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a CUDA device")
 def test_cuda_decode_step_has_no_host_sync(monkeypatch):
-    """Every cached-decode call runs under torch.cuda.set_sync_debug_mode('error'): any GPU -> CPU sync raises."""
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "gpu")
     monkeypatch.setenv("UNSLOTH_QWEN4_EXP_CACHED_DECODE_MIN_CONTEXT", "0")
     zoo.patch_qwen4_exp()
@@ -356,7 +331,7 @@ def test_cuda_decode_step_has_no_host_sync(monkeypatch):
         ids, mask, prompt = _batch([40, 33], 60)
         ids, mask = ids.cuda(), mask.cuda()
         _decode(model, ids, mask, prompt, [1] * 12 + [3, 5], greedy = True)
-    # Per dtype and QSA layer: the prefill (an empty cache: not taken, no sync either) and 14 cached steps.
+    # Per dtype and QSA layer, the empty-cache prefill is not taken and 14 steps are cached.
     assert len(calls) == 2 * 2 * 15 and sum(calls) == 2 * 2 * 14
     counter = zoo.QWEN4_EXP_CACHED_DECODE_MISMATCH.get(torch.device("cuda", torch.cuda.current_device()))
     assert counter is not None and int(counter) == 0
@@ -364,7 +339,6 @@ def test_cuda_decode_step_has_no_host_sync(monkeypatch):
 
 
 def test_ties_keep_the_count(patched):
-    # All-zero index keys: every block ties; still budget / ratio distinct visible blocks plus the tail.
     lengths, steps = [30, 25], [1] * 6 + [4]
     ids, mask, prompt = _batch(lengths, max(lengths) + sum(steps))
     model = _model()
@@ -387,7 +361,6 @@ def test_ties_keep_the_count(patched):
                     want = min(visible // RATIO, BUDGET // RATIO) * RATIO + visible % RATIO
                     assert tokens.numel() == want == tokens.unique().numel()
                     assert bool(((tokens >= start) & (tokens <= cur + i)).all())
-                    # Whole blocks counted from the row's first visible key, then the tail.
                     blocks = (tokens - start) // RATIO
                     whole = blocks[blocks < visible // RATIO]
                     assert bool((whole.bincount()[whole.unique()] == RATIO).all())
@@ -408,7 +381,6 @@ def test_dynamic_rope_keeps_the_reference(patched, rope_type):
 
 
 def _install_selection_checker(monkeypatch, record):
-    """Around every cached-decode step: the selection must equal the reference indexer's on the same inputs."""
     real = _REAL_CACHED_DECODE
 
     def checked(module, hidden_states, position_embeddings, attention_mask, past_key_values, kwargs):
@@ -437,8 +409,7 @@ def _install_selection_checker(monkeypatch, record):
 
 
 def test_padding_mask_with_gaps_matches_the_reference(patched):
-    # Right padding and holes inside the prompt (a 2D mask with interior zeros): transformers forms each query's
-    # blocks from its visible slots in order, not from contiguous slots after the first visible one.
+    # transformers forms each query's blocks from its visible slots, not from contiguous ones.
     total, steps = 44, [1] * 10 + [3, 1]
     ids, mask, _ = _batch([30, 30], total)
     mask[0, 5:8] = 0
@@ -458,7 +429,6 @@ def test_padding_mask_with_gaps_matches_the_reference(patched):
 
 
 def test_interior_gap_selection_equals_the_reference(patched):
-    # One hidden slot (3) in a 40-key row: 9 slots differed when blocks were taken from contiguous slots.
     from transformers.cache_utils import DynamicIndexedLayer
     model = _model()
     indexer = model.model.layers[1].self_attn.indexer
@@ -476,7 +446,6 @@ def test_interior_gap_selection_equals_the_reference(patched):
 
 
 def test_mask_outside_the_padding_shape_keeps_the_reference_on_cpu(patched):
-    # A host 4D mask whose rows disagree on slot 3 takes the reference before any cache write.
     from transformers.cache_utils import DynamicCache
     model = _model()
     module = model.model.layers[1].self_attn
@@ -500,7 +469,7 @@ def test_mask_outside_the_padding_shape_keeps_the_reference_on_cpu(patched):
 
 
 def test_inference_mode_then_no_grad_decode(patched):
-    # Counter must not become an inference tensor under inference_mode; no_grad add_() raises.
+    # The counter must not become an inference tensor, or add_() under no_grad raises.
     zoo.QWEN4_EXP_CACHED_DECODE_MISMATCH.clear()
     model = _model()
     ids, mask, prompt = _batch([30, 30], 40)

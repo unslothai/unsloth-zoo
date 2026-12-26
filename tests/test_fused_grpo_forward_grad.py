@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# GRPO-family loss with the gradient taken in the forward, against an fp64 transcription of TRL 1.15
-# GRPOTrainer._compute_loss (token-level importance sampling) differentiated by autograd.
 import os
 
 import pytest
@@ -41,7 +26,7 @@ def _case(seed, temperature, with_bias):
     adv[2] = 0.0
     z = (h.double() @ W.double().t() + (bias.double() if bias is not None else 0)) / temperature
     lp = torch.log_softmax(z, -1).gather(-1, tgt[..., None])[..., 0]
-    # Old / ref log-probs near the current ones so ratios straddle the clip range; a few rows exactly at 1.
+    # Old log-probs sit near current ones so ratios straddle the clip range; some are exactly 1.
     old = (lp + 0.35 * torch.randn(B, T, generator = g, dtype = torch.float64)).float()
     old[0, :3] = lp[0, :3].float()
     ref = (lp + 0.3 * torch.randn(B, T, generator = g, dtype = torch.float64)).float()
@@ -216,7 +201,7 @@ def test_bf16_head_grad_accumulates_in_fp32():
 
 @pytest.mark.parametrize("kind", ["grpo", "dapo", "cispo", "sapo"])
 def test_opcheck(kind, monkeypatch):
-    # Eager backward scales the saved gradients (op outputs) in place; opcheck compares outputs after backward.
+    # Eager backward scales the op outputs in place, and opcheck compares them after backward.
     monkeypatch.setattr(fl, "_KEEP_GRAPH", None)
     h, W, bias, tgt, mask, adv, old, ref, isr = _case(5, 0.9, True)
     w_tok, e_tok = fg.grpo_token_weights(mask, kind, num_items_in_batch = mask.sum(), max_completion_length = T,
@@ -234,7 +219,6 @@ def test_opcheck(kind, monkeypatch):
 
 @pytest.mark.parametrize("on", [True, False])
 def test_masked_tokens_with_garbage_side_inputs_stay_finite(monkeypatch, on):
-    # Padding positions may carry any old / ref log-prob; neither path may turn them into NaN.
     monkeypatch.setattr(fg, "GRPO_FWD_GRAD", on)
     cfg = CFGS[2]
     h, W, bias, tgt, mask, adv, old, ref, isr = _case(2, 1.0, False)

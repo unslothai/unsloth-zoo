@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The disk tier's spill striped over several local disks: each region is split by the disks' read speeds and each
-file is read on its own threads. CPU tests cover the split, reads at any offset, rewrites, the reader pools and which
-directories qualify; GPU tests train through a striped spill bitwise like a single file and like no swap."""
 
 import copy
 import importlib.util
@@ -87,7 +70,6 @@ def test_regions_split_by_weight_and_read_back_at_any_offset(tmp_path):
         total = _disk._round_up(n + 512 + 1000)
         assert sum(e[3] for e in ext) == total and all(e[3] % ALIGN == 0 and e[1] % ALIGN == 0 for e in ext)
         if total >= 3 * ALIGN:
-            # About 2 : 1, rounded down to whole pages for the first file.
             assert abs(ext[0][3] - 2 * total / 3) <= ALIGN and len(ext) == 2
     for base, x, y, n in regions:
         for off, m in ((0, n), (1, n - 1), (n // 2 + 3, n - n // 2 - 3), (n + 512, 1000), (n - 1, 514)):
@@ -97,7 +79,6 @@ def test_regions_split_by_weight_and_read_back_at_any_offset(tmp_path):
             want = torch.cat((x, torch.zeros(512, dtype = torch.uint8), y))[off:off + m]
             assert torch.equal(got, want), (base, off, m)
             del owner
-    # Both files hold bytes; the virtual size counts each region once.
     assert all(f.written > 0 for f in st.files)
     assert st.written == sum(f.written for f in st.files)
     st.close()
@@ -153,7 +134,6 @@ def test_disk_tier_reads_each_file_on_its_own_readers(tmp_path):
     for f in b.disk_futs:
         f.result()
     assert torch.equal(tier.ring[0][1][:n], x)
-    # Engagement: both files read, each on its own pool, in proportion to the split.
     assert len(tier.pools) == 2 and set(tier.file_bytes) == {f.directory for f in st.files}
     assert [tier.file_bytes[f.directory] for f in st.files] == [e[3] for e in st.regions[base]]
     tier.inflight.clear()
@@ -200,12 +180,11 @@ def test_stripe_dirs_weights_kill_switch_and_list(monkeypatch, tmp_path):
     monkeypatch.setattr(_disk, "pick_spill_dir", lambda need: dirs["nvme"])
     speeds = {dirs["nvme"]: 0.74, dirs["boot"]: 0.38}
     monkeypatch.setattr(_disk, "_read_speed", lambda d: speeds.get(d))
-    # The fake mounts sit on the host's real disk: its free space is not under test until the check below.
+    # The fake mounts sit on the host's real disk, so its free space is stubbed here.
     monkeypatch.setattr(_disk, "_keeps_free", lambda d, n: True)
     got = _disk._stripe_dirs(1 << 30)
     assert [d for d, _ in got] == [dirs["nvme"], dirs["boot"]]
     assert abs(got[0][1] - 0.74 / 1.12) < 1e-9 and abs(sum(w for _, w in got) - 1) < 1e-9
-    # The primary pick itself is unchanged.
     assert got[0][0] == _disk.pick_spill_dir(1)
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_STRIPE", "0")
     assert _disk._stripe_dirs(1 << 30) == [(dirs["nvme"], 1.0)]
@@ -213,11 +192,11 @@ def test_stripe_dirs_weights_kill_switch_and_list(monkeypatch, tmp_path):
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_DIR", dirs["nvme"])
     assert _disk._stripe_dirs(1 << 30) == [(dirs["nvme"], 1.0)]
     monkeypatch.delenv("UNSLOTH_OFFLOAD_DISK_DIR")
-    # Too slow to help (under 15% of the summed speed), or no room for its share: left out.
+    # Left out: under 15% of the summed speed, or no room for its share.
     speeds[dirs["boot"]] = 0.05
     assert len(_disk._stripe_dirs(1 << 30)) == 1
     speeds[dirs["boot"]] = 0.38
-    # A secondary disk (often the boot disk, holding the user's files) must also keep 20 GiB / 10% free after its share.
+    # A secondary disk must also keep 20 GiB / 10% free after its share.
     monkeypatch.setattr(_disk, "_keeps_free", lambda d, n: d != dirs["boot"])
     assert len(_disk._stripe_dirs(1 << 30)) == 1
     monkeypatch.undo()
@@ -234,8 +213,7 @@ def test_secondary_disk_keeps_room_for_the_users_files(monkeypatch, tmp_path):
 
 
 def test_dropping_a_disk_rechecks_the_others_larger_shares(monkeypatch, tmp_path):
-    """Three equally fast disks, 180 GiB to spill: 60 GiB each. A secondary that holds 65 GiB is fine at that
-    share, but once the other secondary drops out its share becomes 90 GiB, so it must drop out too."""
+    """At 60 GiB each the 65 GiB disk is fine; once the third drops out, 90 GiB is too much."""
     dirs = [str(tmp_path / n) for n in ("p", "a", "b")]
     for d in dirs:
         os.makedirs(d)
@@ -257,7 +235,7 @@ def test_list_env_stripes_over_exactly_those_dirs(monkeypatch, tmp_path):
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_STRIPE", os.pathsep.join((str(a), str(b))))
     monkeypatch.setitem(_disk._PROBE_SPEEDS, str(a), 3.0)
     monkeypatch.setitem(_disk._PROBE_SPEEDS, str(b), 1.0)
-    # Both dirs sit on the host's real disk, which may be past the 10% free floor a secondary must keep.
+    # The host's real disk may be past the 10% free floor a secondary must keep.
     monkeypatch.setattr(_disk, "_keeps_free", lambda d, n: True)
     st = _disk._shared_spill(16 << 20)
     assert isinstance(st, _disk.StripedSpill) and [f.directory for f in st.files] == [str(a), str(b)]
@@ -274,8 +252,6 @@ def test_read_speed_probe_measures_a_real_directory(tmp_path, monkeypatch):
     assert _disk._read_speed(str(tmp_path)) == v
     _disk._PROBE_SPEEDS.pop(str(tmp_path), None)
 
-
-# GPU: training through a striped spill ------------------------------------------------------------------------------
 
 def _triton_decode():
     return (torch.cuda.is_available() and sys.platform.startswith("linux") and _codec.triton_decode_available()
@@ -404,7 +380,6 @@ def test_training_through_a_striped_spill_is_bitwise(monkeypatch, tmp_path, comp
         tier = sw._disk_tier
         if striped:
             assert all(isinstance(b.disk_store, _disk.StripedSpill) for b in disk)
-            # Engagement: both files served reads on their own pools.
             assert set(tier.file_bytes) == set(dirs) and all(v > 0 for v in tier.file_bytes.values())
         else:
             assert not tier.file_bytes and not any(isinstance(b.disk_store, _disk.StripedSpill) for b in disk)

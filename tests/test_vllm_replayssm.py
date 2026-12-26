@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ReplaySSM gating in load_vllm (default on, UNSLOTH_VLLM_REPLAYSSM=0 off). AST-level: load_vllm needs a GPU."""
+"""AST-level because load_vllm needs a GPU."""
 
 import ast
 import importlib.util
@@ -112,7 +99,6 @@ def test_requested_only_for_engines_load_vllm_builds():
     assert 'replayssm_mode == "auto" and replayssm_type in _REPLAYSSM_GDN_MODEL_TYPES' in src
 
 
-# Drift guards against the installed vLLM, run whenever it has the engine arg load_vllm keys on.
 def _vllm_root():
     spec = importlib.util.find_spec("vllm")
     if spec is None or not spec.submodule_search_locations:
@@ -230,7 +216,7 @@ def test_mamba2_hybrid_hooks_count_the_ring(model_type):
     stock = (model_cls.get_mamba_state_shape_from_config(off), model_cls.get_mamba_state_dtype_from_config(off))
 
     assert _patch_vllm_replayssm_mamba2(model_type)
-    assert _patch_vllm_replayssm_mamba2(model_type)  # idempotent: no second wrap
+    assert _patch_vllm_replayssm_mamba2(model_type)
 
     shapes = model_cls.get_mamba_state_shape_from_config(on)
     dtypes = model_cls.get_mamba_state_dtype_from_config(on)

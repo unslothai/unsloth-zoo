@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A 16-bit fast_inference rebuild must not need bitsandbytes; only 4-bit quant_state weights import it."""
-
 import sys
 
 import pytest
@@ -53,7 +51,7 @@ def test_16bit_convert_runs_without_bitsandbytes(vu, monkeypatch):
 
 
 def test_4bit_weights_still_import_bitsandbytes(vu, monkeypatch):
-    # The 4-bit branch keeps needing bitsandbytes: with it blocked the error must surface, not be swallowed.
+    # With bitsandbytes blocked, the 4-bit error must surface, not be swallowed.
     monkeypatch.setattr(vu, "get_target_device", lambda *a, **k: torch.device("cpu"))
     config, state = _tiny_state()
     state["model.layers.0.self_attn.q_proj.weight.quant_state"] = object()

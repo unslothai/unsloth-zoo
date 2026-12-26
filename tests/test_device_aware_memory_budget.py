@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Tile / fused CE memory budgets must be read from the operand's device, not GPU 0."""
 import importlib
 import types
 
@@ -95,7 +81,6 @@ def test_cpu_operand_budgets_from_host_ram(monkeypatch):
 
 
 def test_fused_ce_budget_is_measured_once_per_device(monkeypatch):
-    """One host query per device, then cached: re-measuring every forward cost a query each step."""
     import torch
     ce, tiled, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 8 * GIB}, current = 1)
     first = ce.get_chunk_size(1, 16_384, 151_936)
@@ -109,7 +94,6 @@ def test_fused_ce_budget_is_measured_once_per_device(monkeypatch):
 
 
 def test_fused_ce_budget_is_read_once_per_device_across_shapes(monkeypatch):
-    """New vocab sizes and fixed_gb values must reuse the device reading, not query again."""
     ce, tiled, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 8 * GIB}, current = 1)
     ce.get_chunk_size(1, 16_384, 151_936)
     ce.get_chunk_size(1, 8_192, 151_936, fixed_gb = 0.5)

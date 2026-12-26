@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Stacked LoRA (stack_expert_lora via auto_enable_grouped_moe) matches UNSLOTH_MOE_STACKED_LORA=0
-bitwise on bf16/fp16; saved adapters keep PEFT per-expert keys, loadable without Unsloth."""
 import contextlib
 import json
 import os
@@ -34,6 +19,7 @@ from unsloth_zoo.temporary_patches import gpt_oss_grouped_qlora as gq  # noqa: E
 from unsloth_zoo.temporary_patches import gpt_oss_routed as gr  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_utils  # noqa: E402
+from _stale_torchao import with_prelude  # noqa: E402
 
 bnb = G.bnb
 STACK = ML._STACK_NAME
@@ -100,8 +86,7 @@ def _randomize(model, seed, lora_dtype = None, adapter = None):
 
 
 def build(mode = "bf16", r = 16, base = "nf4", seed = 7, **lora_kw):
-    """PeftModel over gpt-oss-shaped experts (the grouped QLoRA tests' builders), unstacked."""
-    if base == "bf16":   # plain frozen bf16 Linear experts: the per-expert loop trains them
+    if base == "bf16":
         ex = G._Experts(True)
         for projs in (ex.gate_up_projs, ex.down_projs):
             for i, p in enumerate(projs):
@@ -126,7 +111,7 @@ def experts_of(model):
 
 def stack(model, on = True):
     with _env(UNSLOTH_MOE_STACKED_LORA = "1" if on else "0"):
-        ML.auto_enable_grouped_moe(model)   # the loader entry point
+        ML.auto_enable_grouped_moe(model)
     return model
 
 
@@ -143,7 +128,7 @@ def n_trainable(model):
 
 
 def expert_lora(model):
-    """{(proj list, expert, "A"/"B"): (weight, grad)} as PEFT's per-expert view."""
+    """{(proj list, expert, "A"/"B"): (weight, grad)}"""
     ex = experts_of(model)
     out = {}
     for lname in ("gate_up_projs", "down_projs"):
@@ -175,7 +160,7 @@ def _inputs(mode, x_dtype, T = 96, seed = 3, unrouted = False):
     g = torch.Generator(device = "cuda").manual_seed(seed)
     x = torch.randn(1, T, G.H, device = "cuda", generator = g).to(x_dtype)
     up = torch.randn(1, T, G.H, device = "cuda", generator = g)
-    if unrouted:   # expert 0 gets no token: zero grads on the grouped path, stacked or not
+    if unrouted:   # Expert 0 gets no token, so its grads are zero.
         gc = torch.Generator().manual_seed(seed)
         idx = torch.stack([torch.randperm(G.E - 1, generator = gc)[:G.TOP_K] + 1 for _ in range(T)]).cuda()
         w = torch.zeros(T, G.E, device = "cuda").scatter_(1, idx, 1.0 / G.TOP_K)
@@ -206,7 +191,6 @@ def _count_stack_reads(monkeypatch):
 
 
 def _per_call_stack(t, depth = 3):
-    """True when autograd shows a per-call torch.stack of per-expert weights behind `t`."""
     todo = [(t.grad_fn, 0)]
     while todo:
         fn, d = todo.pop()
@@ -218,7 +202,6 @@ def _per_call_stack(t, depth = 3):
     return False
 
 
-# ----------------------------------------------------------------------------- bitwise parity
 @pytest.mark.parametrize("mode,x_dtype", [
     pytest.param("bf16", torch.bfloat16, marks = needs_bf16),
     pytest.param("bf16", torch.float32, marks = needs_bf16),
@@ -240,8 +223,8 @@ def test_stacked_matches_unstacked_bitwise(mode, x_dtype, unrouted, monkeypatch)
     with _count_stack_reads(monkeypatch) as hits:
         os_, dxs = fwd_bwd(ms, x, idx, w, up)
     assert gq.CALLS[key] == before + 1
-    assert hits and all(hits)   # both projections read the stacks, never torch.stack per expert
-    if mode == "fp16":   # the fp16 path's A / B operands come from the stacks
+    assert hits and all(hits)
+    if mode == "fp16":
         assert len(fp16_operands) == 4 and not any(map(_per_call_stack, fp16_operands))
     fp16_operands.clear()
     ou, dxu = fwd_bwd(mu, x, idx, w, up)
@@ -256,7 +239,6 @@ def test_stacked_matches_unstacked_bitwise(mode, x_dtype, unrouted, monkeypatch)
                 assert g is not None and torch.count_nonzero(g) == 0, k
 
 
-# ----------------------------------------------------------------------------- optimizers
 def _opt_steps(model, mode, make_opt, steps = 3):
     opt = make_opt([p for p in model.parameters() if p.requires_grad])
     for s in range(steps):
@@ -286,9 +268,7 @@ def _bnb_state_per_expert(opt, model):
 @pytest.mark.parametrize("mode", [pytest.param("bf16", marks = needs_bf16), pytest.param("fp16", marks = needs_fp16)])
 @pytest.mark.parametrize("optim", ["adamw_torch", "adamw_8bit"])
 def test_optimizer_steps_bitwise(mode, optim):
-    """3 optimizer steps must match bitwise, bnb 8-bit states included; per-expert tensors must be whole 256-element
-    blocks and >= min_8bit_size (4096) (r=16, hidden / inter 256; gpt-oss-20b: 2880 x r is block-aligned for r % 4 ==
-    0)."""
+    """bnb 8-bit needs per-expert tensors of whole 256-element blocks and >= min_8bit_size (4096)."""
     if optim == "adamw_8bit":
         make = lambda ps: bnb.optim.AdamW8bit(ps, lr = 1e-2, weight_decay = 0.01)
     else:
@@ -299,7 +279,7 @@ def test_optimizer_steps_bitwise(mode, optim):
         ou = _opt_steps(mu, mode, make)
         assert_lora_equal(ms, mu, grads = False)
         w0 = expert_lora(build(mode))
-        assert any(not torch.equal(w0[k][0], v[0]) for k, v in expert_lora(ms).items())   # steps moved them
+        assert any(not torch.equal(w0[k][0], v[0]) for k, v in expert_lora(ms).items())
         if optim == "adamw_8bit":
             s, u = _bnb_state_per_expert(os_, ms), _bnb_state_per_expert(ou, mu)
             assert s.keys() == u.keys() and len(s) == 4 * G.E
@@ -307,7 +287,6 @@ def test_optimizer_steps_bitwise(mode, optim):
                 assert all(torch.equal(a, b) for a, b in zip(s[k], u[k])), k
 
 
-# ----------------------------------------------------------------------------- PEFT compatibility
 def _st_load(path):
     from safetensors.torch import load_file
     return load_file(os.path.join(str(path), "adapter_model.safetensors"))
@@ -364,7 +343,7 @@ def test_save_pretrained_keys_values_and_plain_peft_reload(tmp_path):
     a, b = _st_load(ds), _st_load(du)
     assert list(a) == list(b) and len(a) == 4 * G.E and all(torch.equal(a[k], b[k]) for k in a)
     assert not any(STACK in k for k in a)
-    # Base for a process without Unsloth: plain Linear experts with the dequantized NF4 weights.
+    # Base for a process without Unsloth: plain Linear experts with dequantized NF4 weights.
     ex = experts_of(mu)
     weights = {}
     for lname in ("gate_up_projs", "down_projs"):
@@ -375,7 +354,7 @@ def test_save_pretrained_keys_values_and_plain_peft_reload(tmp_path):
     torch.manual_seed(0)
     torch.save({"E": G.E, "H": G.H, "I": G.I, "weights": weights, "x": torch.randn(5, G.H)}, tmp_path / "base.pt")
     script = tmp_path / "plain.py"
-    script.write_text(PLAIN_SCRIPT)
+    script.write_text(with_prelude(PLAIN_SCRIPT))
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     p = subprocess.run([sys.executable, str(script), str(tmp_path / "base.pt"), str(tmp_path / "res.json"), str(ds), str(du)],
                        env = env, cwd = str(tmp_path), capture_output = True, text = True)
@@ -388,7 +367,6 @@ def test_save_pretrained_keys_values_and_plain_peft_reload(tmp_path):
     assert torch.equal(ls["base_model.model.experts.down_projs.3.lora_B.default.weight"].cuda().to(ref[("down_projs", 3, "B")][0].dtype),
                        ref[("down_projs", 3, "B")][0])
 
-    # And back into a stacked model (load hooks write the stack slices).
     m2 = build("bf16", seed = 99)
     stack(m2)
     assert n_stacked(m2) == 4
@@ -439,7 +417,6 @@ def test_adapter_disable_add_switch_delete():
     assert torch.equal(same(), y0) and n_stacked(ms) == 4
 
 
-# ----------------------------------------------------------------------------- routed decode
 def _routed_pair():
     ms, mu = pair("bf16")
     return experts_of(ms.eval()), experts_of(mu.eval())
@@ -455,18 +432,18 @@ def test_routed_decode_reads_the_stacks(T):
     def both():
         with torch.no_grad():
             a, b = gr.routed_experts_forward(es, x, idx, w), gr.routed_experts_forward(eu, x, idx, w)
-        assert a is not None and b is not None   # routed, not the dense fallback
+        assert a is not None and b is not None
         assert torch.equal(a, b)
         return a
 
     y0 = both()
     for projs in (es.gate_up_projs, es.down_projs):
-        assert projs._unsloth_routed_lora.get("stacks") is not None   # the stacked reader ran
+        assert projs._unsloth_routed_lora.get("stacks") is not None
     with torch.no_grad():
         dense = G.torch_native_forward(es, x, idx, w)
         dense_u = G.torch_native_forward(eu, x, idx, w)
     assert torch.equal(dense, dense_u)
-    # An optimizer-style in-place step reaches the kernels; a storage swap (.data =) too.
+    # An in-place step and a .data swap must both reach the kernels.
     with torch.no_grad():
         for projs_s, projs_u in ((es.gate_up_projs, eu.gate_up_projs), (es.down_projs, eu.down_projs)):
             getattr(projs_s[0].lora_B["default"], STACK).add_(0.05)
@@ -492,7 +469,7 @@ def test_routed_decode_compile_fullgraph_and_cuda_graph_replay():
         ref1 = gr.routed_experts_forward(eu, x, idx, w)
         ref2 = gr.routed_experts_forward(eu, x, idx2, w2)
         assert torch.equal(gr.routed_experts_forward(es, x, idx, w), ref1)
-        # Inductor skips bfloat16 below sm80, so T4 has no fullgraph; CUDA graph still runs.
+        # Inductor skips bfloat16 below sm80, so T4 has no fullgraph.
         if torch.cuda.get_device_capability(x.device) >= (8, 0):
             torch._dynamo.reset()
             from torch._dynamo.utils import counters
@@ -527,10 +504,8 @@ def test_routed_decode_compile_fullgraph_and_cuda_graph_replay():
         assert torch.equal(out, ref1)
 
 
-# ----------------------------------------------------------------------------- readiness / declines
 @needs_bf16
 def test_ready_signature_tracks_the_stack():
-    """The readiness cache keys on the stack: an in-place cast (same Parameter object) re-checks."""
     ms, _ = pair("bf16")
     ex = experts_of(ms)
     assert ex._grouped_bnb4bit_ready()
@@ -551,7 +526,6 @@ def test_enable_is_idempotent():
 
 
 def _decline_model(case, monkeypatch):
-    """(model, expected #stacks) for a setup the stacking must not (fully) convert."""
     if case == "dropout":
         return build(lora_dropout = 0.1), 0
     if case == "two_adapters":
@@ -604,7 +578,7 @@ def test_declines_keep_per_expert_parameters(case, monkeypatch):
 @needs_bf16
 @pytest.mark.parametrize("value", ["1", "partial"])
 def test_compile_disable_still_stacks(value, monkeypatch):
-    """UNSLOTH_COMPILE_DISABLE only skips torch.compile: the grouped path stacks as it does by default."""
+    """UNSLOTH_COMPILE_DISABLE only skips torch.compile; the grouped path still stacks."""
     with _env(UNSLOTH_MOE_STACKED_LORA = "1"):
         default = build()
         ML.auto_enable_grouped_moe(default)
@@ -617,7 +591,6 @@ def test_compile_disable_still_stacks(value, monkeypatch):
 
 @needs_bf16
 def test_stacking_is_loader_only():
-    """enable_grouped_moe (no loader) and gpt-oss experts without LoRA stack nothing."""
     m = build()
     ML.enable_grouped_moe(m, verbose = False)
     ML.enable_grouped_moe(m, verbose = False, stack_lora = True)   # ModuleList MoE blocks only

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Local index weight_map shard names must never escape save_directory; they were used raw."""
+"""Index weight_map shard names must never escape save_directory."""
 
 from __future__ import annotations
 
@@ -35,7 +22,6 @@ FAMILY = "llama"
 
 PAYLOAD = "unsloth-not-a-real-shard.safetensors"
 
-# Every one of these is a `weight_map` value that must not survive as written.
 HOSTILE_NAMES = [
     pytest.param(f"../../escaped/{PAYLOAD}", id = "relative-traversal"),
     pytest.param(f"/{PAYLOAD}",              id = "absolute-path"),
@@ -48,12 +34,11 @@ HOSTILE_NAMES = [
 
 @pytest.fixture(autouse = True)
 def _merge_on_the_cpu(monkeypatch):
-    """Pin the merge to CPU: only control flow is under test, so no hardware dependency."""
     monkeypatch.setattr(saving_utils, "_active_merge_device", lambda: "cpu")
 
 
 def _stub_the_hub(monkeypatch):
-    """Stubs a Hub repo id as resolving and unquantized, offline; the same-named working dir is read."""
+    """The stubbed Hub repo id makes the same-named working directory be read."""
     monkeypatch.setattr(
         saving_utils, "check_hf_model_exists", lambda *a, **k: True, raising = True,
     )
@@ -64,7 +49,6 @@ def _stub_the_hub(monkeypatch):
 
 
 def _shadow_directory(tmp_path, weight_map_value):
-    """Shadowing ns/base dir holds a hostile index and no shards; returns path relative to tmp_path."""
     real_base = os.path.join(str(tmp_path), "real_base")
     shadow = os.path.join(str(tmp_path), "ns", "base")
     os.makedirs(shadow, exist_ok = True)
@@ -83,7 +67,6 @@ def _shadow_directory(tmp_path, weight_map_value):
 
 
 def _plant_payload(tmp_path, base_rel, weight_map_value):
-    """Plants a real payload file so the copy is not skipped; only paths under tmp_path are planted."""
     source = os.path.normpath(os.path.join(str(tmp_path), base_rel, weight_map_value))
     if not source.startswith(str(tmp_path) + os.sep) or os.path.isdir(source):
         return None
@@ -94,7 +77,6 @@ def _plant_payload(tmp_path, base_rel, weight_map_value):
 
 
 def _record_copies(monkeypatch):
-    """Every `shutil.copy2` destination the merge asks for."""
     destinations = []
     real_copy2 = shutil.copy2
 
@@ -106,7 +88,6 @@ def _record_copies(monkeypatch):
 
 
 def _record_shard_names(monkeypatch):
-    """Records the resolved shard list at the first module-level call after the branch under test."""
     names = []
     real = saving_utils.is_hf_sharded_safetensors
 
@@ -132,9 +113,8 @@ def test_a_hostile_weight_map_entry_cannot_escape_the_save_directory(
     peft_model = H.attach_lora(model, spec, "full")
 
     base_rel = _shadow_directory(tmp_path, weight_map_value)
-    # The output is deeper than the base directory, so a traversal out of one does not land on the same file as a traversal out of the other.
+    # The output is deeper than the base, so both traversals cannot land on the same file.
     save_directory = os.path.join("out", "deep", "merged")
-    # An existing sibling directory of the output stands in for any directory a traversal could reach on a real machine.
     escaped = os.path.join(str(tmp_path), "out", "escaped")
     os.makedirs(escaped, exist_ok = True)
     _plant_payload(tmp_path, base_rel, weight_map_value)
@@ -154,7 +134,7 @@ def test_a_hostile_weight_map_entry_cannot_escape_the_save_directory(
             push_to_hub     = False,
         )
     except Exception:
-        # A directory whose index names no readable shard cannot merge; failing is fine, escaping is not, and the assertions below check for the escape.
+        # A failed merge is fine; escaping is not.
         pass
 
     inside = os.path.realpath(os.path.join(str(tmp_path), save_directory))
@@ -165,7 +145,6 @@ def test_a_hostile_weight_map_entry_cannot_escape_the_save_directory(
             f"outside {save_directory!r}"
         )
 
-    # Names are checked by resolved path, not character set: one rule covers both separators.
     for name in shard_names:
         joined = os.path.normpath(os.path.join(inside, name))
         assert joined.startswith(inside + os.sep), (
@@ -180,12 +159,10 @@ def test_a_hostile_weight_map_entry_cannot_escape_the_save_directory(
 
 
 def _shadow_directory_for(tmp_path, weight_map_value):
-    """`_shadow_directory` with the index value supplied verbatim."""
     return _shadow_directory(tmp_path, weight_map_value)
 
 
 def _existing_external_shard(tmp_path):
-    """An absolute weight_map entry naming an existing file would be rewritten in place via r+b and mmap."""
     real_base = os.path.join(str(tmp_path), "real_base")
     shards = [f for f in os.listdir(real_base) if f.endswith(".safetensors")]
     assert shards, "the base model produced no safetensors to copy"
@@ -199,7 +176,6 @@ def _existing_external_shard(tmp_path):
 def test_an_absolute_entry_cannot_overwrite_an_existing_file_outside_the_output(
     monkeypatch, tmp_path,
 ):
-    """The overwrite variant, which the missing-target cases cannot reach."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -228,7 +204,6 @@ def test_an_absolute_entry_cannot_overwrite_an_existing_file_outside_the_output(
             push_to_hub     = False,
         )
     except Exception:
-        # As in the parametrised cases, failing to merge is fine but touching a file outside the output directory is not, so the victim's hash is compared.
         pass
 
     after = hashlib.sha256(pathlib.Path(victim).read_bytes()).hexdigest()
@@ -247,7 +222,6 @@ def test_an_absolute_entry_cannot_overwrite_an_existing_file_outside_the_output(
 
 
 def _nested_layout(tmp_path, subdirectories):
-    """Shards only in subdirectories: contained nested names are not traversal and must keep working."""
     from safetensors import safe_open
 
     real_base = os.path.join(str(tmp_path), "real_base")
@@ -264,7 +238,6 @@ def _nested_layout(tmp_path, subdirectories):
     total_size = 0
     for index, shard in enumerate(shards):
         directory = subdirectories[index % len(subdirectories)]
-        # Posix separators, which is what a real index carries on every platform.
         relative = f"{directory}/{shard}"
         destination = os.path.join(nested_root, directory, shard)
         os.makedirs(os.path.dirname(destination), exist_ok = True)
@@ -283,7 +256,6 @@ def _nested_layout(tmp_path, subdirectories):
 
 
 def _flattened(directory, into):
-    """Copies every .safetensors under directory flat, for helpers that read output with os.listdir."""
     os.makedirs(into, exist_ok = True)
     for root, _directories, files in os.walk(directory):
         for name in files:
@@ -294,7 +266,7 @@ def _flattened(directory, into):
 
 @pytest.mark.parametrize("in_place", [False, True], ids = ["out-of-place", "in-place"])
 def test_a_contained_nested_shard_name_still_merges(monkeypatch, tmp_path, in_place):
-    """Contained nested shard names must be kept: collapsing to basenames breaks in-place size discovery."""
+    """Collapsing nested shard names to basenames breaks in-place size discovery."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -323,7 +295,6 @@ def test_a_contained_nested_shard_name_still_merges(monkeypatch, tmp_path, in_pl
         push_to_hub     = False,
     )
 
-    # The name reached the merge as written, rather than as its last component.
     assert set(shard_names) == set(weight_map.values()), (
         f"the nested names did not survive: {shard_names!r}"
     )
@@ -334,7 +305,6 @@ def test_a_contained_nested_shard_name_still_merges(monkeypatch, tmp_path, in_pl
             f"{relative!r} was never written under {output!r}"
         )
 
-    # And the tensors it wrote are the merge, not a copy of the base.
     H.assert_merge_correct(
         family       = FAMILY,
         base_tensors = base_tensors,
@@ -348,14 +318,12 @@ def test_a_contained_nested_shard_name_still_merges(monkeypatch, tmp_path, in_pl
 def test_two_nested_shards_sharing_a_basename_are_not_merged_into_one(
     monkeypatch, tmp_path,
 ):
-    """a/x.safetensors and b/x.safetensors are distinct shards; a basename list merges only one."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
 
     spec = H.make_spec(FAMILY)
     real_base = os.path.join(str(tmp_path), "real_base")
-    # Small enough shards that the base is written as more than one file.
     model = H.build_and_save_base(spec, real_base, max_shard_size = "32KB")
     shards = [f for f in os.listdir(real_base) if f.endswith(".safetensors")]
     if len(shards) < 2:
@@ -364,7 +332,6 @@ def test_two_nested_shards_sharing_a_basename_are_not_merged_into_one(
     peft_model = H.attach_lora(model, spec, "full")
     adapted = H.extract_adapted(peft_model)
 
-    # One shard per parent directory, every parent holding the same file name.
     nested_root = os.path.join(str(tmp_path), "ns", "base")
     os.makedirs(nested_root, exist_ok = True)
     shutil.copy2(
@@ -403,13 +370,12 @@ def test_two_nested_shards_sharing_a_basename_are_not_merged_into_one(
         f"{len(set(weight_map.values()))} distinct shards became {set(shard_names)!r}"
     )
 
-    # Both shards must sit where the index says and really hold the merge, not just the names.
     output = os.path.join(str(tmp_path), base_rel)
     for relative in sorted(set(weight_map.values())):
         assert os.path.exists(os.path.join(output, relative)), (
             f"{relative!r} is missing from {output!r} after the merge"
         )
-    # _flattened cannot be used: shards share one name, so flat copies overwrite; number by parent.
+    # _flattened would overwrite same-named shards, so name flat copies by parent.
     flat = os.path.join(str(tmp_path), "flat")
     os.makedirs(flat, exist_ok = True)
     for relative in sorted(set(weight_map.values())):
@@ -431,7 +397,7 @@ def test_two_nested_shards_sharing_a_basename_are_not_merged_into_one(
 def test_an_unsafe_index_is_refused_on_the_dequant_and_splitting_paths(
     monkeypatch, tmp_path, path,
 ):
-    """The index guard must not depend on the copy block, which MXFP4/FP8 dequant or splitting bypasses."""
+    """The index guard must not depend on the copy block, which dequant or splitting bypasses."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -440,8 +406,7 @@ def test_an_unsafe_index_is_refused_on_the_dequant_and_splitting_paths(
     model = H.build_and_save_base(spec, os.path.join(str(tmp_path), "real_base"))
     peft_model = H.attach_lora(model, spec, "full")
 
-    # A mixed index: one real shard deliberately not HF-sharded-named, so safe_tensor_index_files is empty and
-    # regenerate_index stays false, plus the hostile entry; the shape where nothing else would touch the index.
+    # One non-HF-named shard keeps regenerate_index false, so nothing else touches the index.
     base_rel = _shadow_directory(tmp_path, f"../../escaped/{PAYLOAD}")
     shadow = os.path.join(str(tmp_path), base_rel)
     real_base = os.path.join(str(tmp_path), "real_base")
@@ -480,7 +445,6 @@ def test_an_unsafe_index_is_refused_on_the_dequant_and_splitting_paths(
 
 
 def test_a_mixed_index_is_not_exported_verbatim(monkeypatch, tmp_path):
-    """An index with one escaping entry is refused whole, since filtering still copied it verbatim."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
 
@@ -501,7 +465,6 @@ def test_a_mixed_index_is_not_exported_verbatim(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match = "outside the model directory"):
         saving_utils._reject_unsafe_shard_index(str(index_path))
 
-    # The two contained names, including the nested one, are not what triggered it.
     del index["weight_map"]["c.weight"]
     with open(index_path, "w", encoding = "utf-8") as f:
         json.dump(index, f)
@@ -509,14 +472,12 @@ def test_a_mixed_index_is_not_exported_verbatim(monkeypatch, tmp_path):
 
 
 def test_an_index_that_is_not_valid_utf8_is_still_checked(tmp_path):
-    """Non-UTF-8 index bytes must be checked: transformers reads with the locale encoding, e.g. cp1252."""
+    """transformers may read the index in the locale encoding (cp1252), so check non-UTF-8 bytes too."""
     index_path = tmp_path / "model.safetensors.index.json"
-    # One stray 0xff inside metadata the attacker controls; the entry stays ASCII.
     index_path.write_bytes(
         b'{"metadata": {"n": "\xff"}, "weight_map": {"a": "../../' +
         PAYLOAD.encode() + b'"}}'
     )
-    # The premise: strict UTF-8 cannot read this, cp1252 can.
     with pytest.raises(UnicodeDecodeError):
         index_path.read_text(encoding = "utf-8")
     assert "../../" in json.loads(index_path.read_text(encoding = "cp1252"))["weight_map"]["a"]
@@ -536,12 +497,11 @@ def test_an_index_that_is_not_valid_utf8_is_still_checked(tmp_path):
     ("\x00evil.safetensors", False),
 ])
 def test_containment_is_judged_under_both_path_flavours(name, expected):
-    """Containment is checked under POSIX and Windows path rules, since either host may read the index."""
     assert saving_utils._shard_name_stays_inside(name) is expected
 
 
 def test_the_exported_index_is_the_one_that_was_validated(monkeypatch, tmp_path):
-    """Export the validated bytes: re-reading after validation let a swapped index through unchecked."""
+    """Export the validated bytes; re-reading lets a swapped index through."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -592,7 +552,6 @@ def test_the_exported_index_is_the_one_that_was_validated(monkeypatch, tmp_path)
 
 
 def test_a_lone_nested_shard_keeps_its_index(monkeypatch, tmp_path):
-    """A lone nested shard such as weights/model.safetensors keeps its index; loaders cannot find it."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -605,7 +564,7 @@ def test_a_lone_nested_shard_keeps_its_index(monkeypatch, tmp_path):
         pytest.skip("the tiny base model did not fit in a single shard")
     peft_model = H.attach_lora(model, spec, "full")
 
-    # Deliberately not an HF shard name, so only the nested test can carry the index.
+    # Not an HF shard name, so only the nested test can carry the index.
     relative = "weights/model.safetensors"
     nested_root = os.path.join(str(tmp_path), "ns", "base")
     os.makedirs(os.path.join(nested_root, "weights"), exist_ok = True)
@@ -660,7 +619,6 @@ def test_a_lone_nested_shard_keeps_its_index(monkeypatch, tmp_path):
 def test_a_stale_index_that_is_not_an_object_does_not_abort_the_merge(
     monkeypatch, tmp_path, payload,
 ):
-    """Valid non-object JSON has no weight_map; a stale index must not raise AttributeError mid-merge."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -672,7 +630,6 @@ def test_a_stale_index_that_is_not_an_object_does_not_abort_the_merge(
     peft_model = H.attach_lora(model, spec, "full")
     adapted = H.extract_adapted(peft_model)
 
-    # The shards stay where they are; only the stale index is bogus.
     with open(
         os.path.join(real_base, "model.safetensors.index.json"), "w", encoding = "utf-8",
     ) as f:
@@ -705,7 +662,6 @@ def test_a_stale_index_that_is_not_an_object_does_not_abort_the_merge(
 def test_an_inert_index_beside_usable_shards_does_not_block_the_export(
     monkeypatch, tmp_path,
 ):
-    """An index the export does not use must not veto it; refusing would fail a working export."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -720,7 +676,6 @@ def test_an_inert_index_beside_usable_shards_does_not_block_the_export(
     peft_model = H.attach_lora(model, spec, "full")
     adapted = H.extract_adapted(peft_model)
 
-    # Stale, and as bad as it gets: a traversal and a value that is not even a string.
     with open(
         os.path.join(base_dir, "model.safetensors.index.json"), "w", encoding = "utf-8",
     ) as f:
@@ -730,7 +685,6 @@ def test_an_inert_index_beside_usable_shards_does_not_block_the_export(
     save_directory = os.path.join(str(tmp_path), "merged")
     H.run_merge(peft_model, base_dir, save_directory, save_dtype = torch.float32)
 
-    # It merged, and the hostile index did not travel with it.
     assert not os.path.exists(
         os.path.join(save_directory, "model.safetensors.index.json")
     ), "the inert index was exported after all, so refusing it would have been right"
@@ -743,14 +697,13 @@ def test_an_inert_index_beside_usable_shards_does_not_block_the_export(
 def test_the_exported_index_keeps_the_mode_and_time_copy2_gave_it(
     monkeypatch, tmp_path,
 ):
-    """Validated-byte write must copy mode and times like copy2, or a 0600 index exports world-readable."""
+    """The validated-byte index write must copy mode and times, as copy2 does."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
 
     spec = H.make_spec(FAMILY)
     base_dir = os.path.join(str(tmp_path), "base")
-    # Small shards, so the export is multi-shard and the index is really carried.
     model = H.build_and_save_base(spec, base_dir, max_shard_size = "32KB")
     if len([f for f in os.listdir(base_dir) if f.endswith(".safetensors")]) < 2:
         pytest.skip("the tiny base model did not shard into more than one file")
@@ -779,7 +732,6 @@ def test_the_exported_index_keeps_the_mode_and_time_copy2_gave_it(
 
 
 def _symlinked_model(tmp_path, spec, *, link_the_parent = False):
-    """Symlinked shards out of the model dir, no index, as in HF cache snapshots; found by os.listdir."""
     real_base = os.path.join(str(tmp_path), "real_base")
     shard = sorted(f for f in os.listdir(real_base) if f.endswith(".safetensors"))[0]
 
@@ -794,7 +746,7 @@ def _symlinked_model(tmp_path, spec, *, link_the_parent = False):
         os.path.join(real_base, "config.json"), os.path.join(shadow, "config.json"),
     )
     if link_the_parent:
-        # The shard itself is an ordinary file; the link is a PARENT component, and replacing the file cannot repair a path that escapes through it.
+        # The link is a parent component, so replacing the shard file cannot repair it.
         holder = os.path.join(str(tmp_path), "outside_holder")
         os.makedirs(holder, exist_ok = True)
         shutil.copy2(os.path.join(real_base, shard), os.path.join(holder, "model.safetensors"))
@@ -816,8 +768,7 @@ def _symlinked_model(tmp_path, spec, *, link_the_parent = False):
 
 
 def test_a_symlinked_shard_is_not_written_through(monkeypatch, tmp_path):
-    """In-place merge must not write through a shard symlink (os.path.exists follows it, so r+b hit
-    the target); materialise it: writing through would corrupt a blob other models share."""
+    """Writing through a shard symlink would corrupt a blob other models share."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -839,7 +790,7 @@ def test_a_symlinked_shard_is_not_written_through(monkeypatch, tmp_path):
         get_model_name  = lambda *a, **k: base_rel,
         model           = peft_model,
         tokenizer       = None,
-        save_directory  = base_rel,          # in place: the case that escaped
+        save_directory  = base_rel,
         save_method     = "merged_16bit",
         output_dtype    = torch.float32,
         push_to_hub     = False,
@@ -852,7 +803,6 @@ def test_a_symlinked_shard_is_not_written_through(monkeypatch, tmp_path):
     output = os.path.join(str(tmp_path), base_rel)
     shard = os.path.join(output, "model.safetensors")
     assert not os.path.islink(shard), "the shard is still a link, so the next write escapes"
-    # And it really merged, into its own copy.
     H.assert_merge_correct(
         family = FAMILY, base_tensors = base_tensors, out_dir = output,
         save_dtype = torch.float32, adapted = adapted, base_dir = real_base,
@@ -860,7 +810,6 @@ def test_a_symlinked_shard_is_not_written_through(monkeypatch, tmp_path):
 
 
 def test_a_shard_behind_a_symlinked_parent_is_refused(monkeypatch, tmp_path):
-    """Replacing the file cannot fix a path escaping through a parent link, so the writer refuses rather than materialising or writing outside the export directory."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -892,7 +841,6 @@ def test_a_shard_behind_a_symlinked_parent_is_refused(monkeypatch, tmp_path):
 
 
 def test_a_symlink_that_stays_inside_the_output_is_left_alone(tmp_path):
-    """Only a link OUT is repaired; one that resolves back inside is not touched."""
     output = os.path.join(str(tmp_path), "out")
     os.makedirs(os.path.join(output, "real"), exist_ok = True)
     target = os.path.join(output, "real", "shard.safetensors")
@@ -911,8 +859,7 @@ def test_a_symlink_that_stays_inside_the_output_is_left_alone(tmp_path):
 def test_a_dequantized_nested_singleton_still_gets_an_index(
     monkeypatch, tmp_path, quant_type,
 ):
-    """Dequant export skips the index copy, so regeneration is the only path; regenerate_index
-    skipped a lone nested singleton; from_pretrained reads the root only (transformers 5.17.0)."""
+    """from_pretrained reads only the root (transformers 5.17.0), so a nested singleton needs an index."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -927,7 +874,6 @@ def test_a_dequantized_nested_singleton_still_gets_an_index(
         pytest.skip("the tiny base model did not fit in a single nested shard")
 
     monkeypatch.chdir(tmp_path)
-    # A quantized base, so the export takes the dequant route.
     monkeypatch.setattr(
         saving_utils, "check_hf_model_exists", lambda *a, **k: True, raising = True,
     )
@@ -981,8 +927,7 @@ def test_a_dequantized_nested_singleton_still_gets_an_index(
     ("/tmp",  "/tmpfoo/model.safetensors",   False),
 ])
 def test_containment_holds_at_a_filesystem_root(directory, path, expected):
-    """A root + os.sep prefix check fails at a filesystem root (realpath('/') is '/', so '//'
-    refuses shards after configs are written); /tmpfoo, a name-prefix sibling, stays refused."""
+    """A root + os.sep prefix check fails at a filesystem root ('//')."""
     assert saving_utils._resolves_inside(path, directory) is expected
 
 
@@ -995,14 +940,12 @@ def test_containment_holds_at_a_filesystem_root(directory, path, expected):
     ("a\\b\\model.safetensors",              True),
 ])
 def test_nesting_is_detected_under_both_separator_rules(name, nested):
-    """Names must be contained under both separator rules: checking only the native one lets a
-    backslash-nested name through on POSIX, leaving neither root model.safetensors nor an index."""
+    """Check both separator rules, or POSIX lets a backslash-nested name through."""
     assert saving_utils._shard_name_stays_inside(name) is True
     assert saving_utils._has_directory_component(name) is nested
 
 
 def test_a_backslash_named_singleton_still_gets_an_index(monkeypatch, tmp_path):
-    """End to end for the case above: the export must be loadable, not just consistent."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     if os.name == "nt":
@@ -1017,7 +960,6 @@ def test_a_backslash_named_singleton_still_gets_an_index(monkeypatch, tmp_path):
         pytest.skip("the tiny base model did not fit in a single shard")
     peft_model = H.attach_lora(model, spec, "full")
 
-    # One shard, named with a backslash: an ordinary POSIX filename, no directory.
     relative = "weights\\model.safetensors"
     shadow = os.path.join(str(tmp_path), "ns", "base")
     os.makedirs(shadow, exist_ok = True)
@@ -1061,7 +1003,7 @@ def test_a_backslash_named_singleton_still_gets_an_index(monkeypatch, tmp_path):
             )
 
 
-# Names that leave a directory and re-enter a same-named sibling; a prefix check joined onto a stand-in root accepts them all while the real join lands outside.
+# A prefix check against a stand-in root accepts these, but the real join escapes.
 COLLIDING_NAMES = [
     pytest.param("../unsloth_shard_root/victim.safetensors", id = "re-enter-the-stand-in"),
     pytest.param("..///unsloth_shard_root/victim.safetensors", id = "extra-separators"),
@@ -1072,7 +1014,6 @@ COLLIDING_NAMES = [
 
 @pytest.mark.parametrize("name", COLLIDING_NAMES)
 def test_a_name_that_re_enters_a_same_named_sibling_is_refused(name):
-    """The predicate must not be defeated by knowing the stand-in root's name."""
     assert saving_utils._shard_name_stays_inside(name) is False, (
         f"{name!r} was accepted; joined onto a real output it resolves to "
         f"{os.path.normpath(os.path.join('/tmp/out/merged', name))!r}"
@@ -1081,7 +1022,6 @@ def test_a_name_that_re_enters_a_same_named_sibling_is_refused(name):
 
 @pytest.mark.parametrize("name", COLLIDING_NAMES)
 def test_a_colliding_name_never_reaches_the_filesystem(monkeypatch, tmp_path, name):
-    """Nothing may land outside the output dir: makedirs/copy2 run before the sinks refuse."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -1107,7 +1047,6 @@ def test_a_colliding_name_never_reaches_the_filesystem(monkeypatch, tmp_path, na
             push_to_hub     = False,
         )
     except Exception:
-        # Refusing is fine. Escaping is not, and that is what is asserted below.
         pass
 
     inside = os.path.realpath(os.path.join(str(tmp_path), save_directory))
@@ -1128,12 +1067,12 @@ def test_a_colliding_name_never_reaches_the_filesystem(monkeypatch, tmp_path, na
     pytest.param("Z:..\\victim.safetensors",  id = "other-drive"),
 ])
 def test_a_drive_relative_name_is_refused(name):
-    """Windows: ntpath.isabs is False for 'C:..' names, so the join can escape the output tree."""
+    """Windows: ntpath.isabs is False for 'C:..' names, so the join can escape."""
     assert saving_utils._shard_name_stays_inside(name) is False
 
 
 def test_a_symlinked_output_component_is_refused_before_the_copy(monkeypatch, tmp_path):
-    """makedirs accepts an existing symlinked output component and copy2 writes through it, so the refusal must come before the copy, not in the later write sinks."""
+    """makedirs and copy2 write through a symlinked output component, so refuse before the copy."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -1181,11 +1120,10 @@ def test_a_failed_materialization_leaves_the_input_checkpoint_intact(tmp_path):
     link = os.path.join(output, "model.safetensors")
     os.symlink(target, link)
 
-    # Injected where the staging copy actually happens, so the test cannot silently stop exercising the failure if the copy mechanism changes.
     boom = RuntimeError("no space left on device")
     real_copyfileobj = shutil.copyfileobj
     def failing_copyfileobj(src, dst, *a, **k):
-        dst.write(src.read(4))            # a partial file exists, as it would on ENOSPC
+        dst.write(src.read(4))
         dst.flush()
         raise boom
     shutil.copyfileobj = failing_copyfileobj
@@ -1207,21 +1145,18 @@ def test_a_failed_materialization_leaves_the_input_checkpoint_intact(tmp_path):
     pytest.param(".. \\victim.safetensors",     id = "parent-plus-trailing-space"),
     pytest.param(".. /victim.safetensors",      id = "parent-plus-space-posix-sep"),
     pytest.param("   \\victim.safetensors",     id = "spaces-only-becomes-rooted"),
-    # Windows trims trailing spaces and periods, so strip both or '.. .' still opens as '..'.
+    # Windows trims trailing spaces and periods, so '.. .' still opens as '..'.
     pytest.param(".. .\\victim.safetensors",    id = "parent-space-period"),
     pytest.param(".. ./victim.safetensors",     id = "parent-space-period-posix-sep"),
     pytest.param("...\\victim.safetensors",     id = "three-periods"),
     pytest.param(". .\\victim.safetensors",     id = "period-space-period"),
 ])
 def test_a_dots_and_spaces_component_is_refused(name):
-    """Windows strips trailing spaces and periods at the object manager, so '.. ' opens as '..' while ntpath.normpath
-    keeps the space and misses it; the whole dots-and-spaces family is refused, since no shard uses such a name."""
     assert saving_utils._shard_name_stays_inside(name) is False
 
 
 def test_the_staging_path_is_never_written_through_a_symlink(tmp_path):
-    """The staging file sits in the attacker-supplied shard directory; opening it by name let copy2 follow a planted
-    symlink and overwrite its target, making staging a second write sink."""
+    """Opening the staging file by a fixed name would follow a planted symlink."""
     model_dir = os.path.join(str(tmp_path), "model")
     os.makedirs(model_dir, exist_ok = True)
     outside = os.path.join(str(tmp_path), "outside")
@@ -1233,7 +1168,6 @@ def test_the_staging_path_is_never_written_through_a_symlink(tmp_path):
     shard = os.path.join(model_dir, "model.safetensors")
     os.symlink(shard_target, shard)
 
-    # A second external file, reachable only via the staging pathname that fixed-name staging would have used.
     second = os.path.join(outside, "second_victim.bin")
     with open(second, "wb") as f:
         f.write(b"DO NOT TOUCH ME")
@@ -1249,7 +1183,7 @@ def test_the_staging_path_is_never_written_through_a_symlink(tmp_path):
     assert not os.path.islink(shard)
     with open(shard, "rb") as f:
         assert f.read() == b"REAL SHARD BYTES"
-    # The planted path is left as found: staging picks a name of its own, so nothing there needs clearing, and clearing it would delete someone else's file.
+    # Clearing the planted path would delete someone else's file.
     assert os.path.islink(planted) and os.path.realpath(planted) == os.path.realpath(second)
     leftovers = [
         n for n in os.listdir(model_dir)
@@ -1259,7 +1193,7 @@ def test_the_staging_path_is_never_written_through_a_symlink(tmp_path):
 
 
 def test_a_file_sitting_at_the_old_staging_name_is_not_deleted(tmp_path):
-    """Don't pre-unlink a fixed '<shard>.unsloth-materializing' name: it may be another shard."""
+    """A file at '<shard>.unsloth-materializing' may be another shard; never pre-unlink it."""
     model_dir = os.path.join(str(tmp_path), "model")
     os.makedirs(model_dir, exist_ok = True)
     outside = os.path.join(str(tmp_path), "outside")
@@ -1295,14 +1229,11 @@ def test_a_file_sitting_at_the_old_staging_name_is_not_deleted(tmp_path):
     ". \\victim.safetensors",
 ])
 def test_a_contained_name_is_not_refused_by_the_windows_view(name):
-    """Contained names such as '.' or an interior '..' must pass the Windows view; '...' is refused with the whole
-    two-or-more-dots family, since its periods strip to nothing legal and it cannot be told from '.. .'."""
+    """'...' is refused because Windows stripping makes it indistinguishable from '.. .'."""
     assert saving_utils._shard_name_stays_inside(name) is True
 
 
 def test_a_linked_parent_and_linked_shard_leaves_the_external_directory_alone(tmp_path):
-    """Materialisation must not touch a shard whose parent is an external link: the repair replaced the shard link
-    inside that external directory before the containment check refused, though the victim's bytes survived."""
     save_directory = os.path.join(str(tmp_path), "out", "merged")
     os.makedirs(save_directory, exist_ok = True)
     outside_dir = os.path.join(str(tmp_path), "outside", "dir")
@@ -1330,8 +1261,7 @@ def test_a_linked_parent_and_linked_shard_leaves_the_external_directory_alone(tm
 
 
 def test_an_external_parent_with_a_leaf_pointing_back_inside_is_refused(tmp_path):
-    """A leaf resolving back inside does not make an external parent safe: _resolves_inside followed the leaf and
-    approved it, but os.replace writes a new file into the external directory, so it must be refused."""
+    """os.replace writes into an external parent even if the leaf resolves back inside."""
     save_directory = os.path.join(str(tmp_path), "out", "merged")
     os.makedirs(save_directory, exist_ok = True)
     outside = os.path.join(str(tmp_path), "outside")
@@ -1344,22 +1274,19 @@ def test_an_external_parent_with_a_leaf_pointing_back_inside_is_refused(tmp_path
     os.symlink(real, os.path.join(outside, "model.safetensors"))
 
     file_path = os.path.join(save_directory, "weights", "model.safetensors")
-    # The leaf really does resolve inside; that is the whole trap.
     assert saving_utils._resolves_inside(file_path, save_directory)
-    # Materialisation declines, by design, because the parent is external.
     saving_utils._materialize_shard_that_resolves_outside(file_path, save_directory)
 
     with pytest.raises(RuntimeError, match = "outside the output directory"):
         saving_utils._assert_shard_is_inside(file_path, save_directory)
 
-    # Nothing may have been created in the external directory on the way to refusing.
     assert sorted(os.listdir(outside)) == ["model.safetensors"]
     assert os.path.islink(os.path.join(outside, "model.safetensors"))
 
 
 @pytest.mark.parametrize("length", [200, 223, 230, 250])
 def test_a_long_shard_basename_still_materializes(tmp_path, length):
-    """Staging prefix must be short: mkstemp adds 8 chars; a valid 230-char name hit Errno 36."""
+    """The staging prefix must stay short: long names plus mkstemp's suffix hit Errno 36."""
     output = os.path.join(str(tmp_path), "out")
     os.makedirs(output, exist_ok = True)
     outside = os.path.join(str(tmp_path), "outside")
@@ -1370,7 +1297,6 @@ def test_a_long_shard_basename_still_materializes(tmp_path, length):
 
     suffix = ".safetensors"
     name = ("s" * (length - len(suffix))) + suffix
-    # os.pathconf does not exist on Windows, the same reason the code under test guards it; 255 is the component limit there too.
     try:
         name_max = os.pathconf(output, "PC_NAME_MAX")
     except (AttributeError, OSError, ValueError):
@@ -1381,7 +1307,6 @@ def test_a_long_shard_basename_still_materializes(tmp_path, length):
     try:
         os.symlink(victim, shard)
     except (OSError, NotImplementedError) as error:
-        # Windows needs Developer Mode or admin rights to create a symlink.
         pytest.skip(f"cannot create a symlink here: {error}")
 
     saving_utils._materialize_shard_that_resolves_outside(shard, output)
@@ -1396,7 +1321,6 @@ def test_a_long_shard_basename_still_materializes(tmp_path, length):
 
 
 def test_a_linked_index_in_the_output_is_not_written_through(tmp_path):
-    """Linked index must not be written through: open(wb) and copy2 truncate the link target."""
     output = os.path.join(str(tmp_path), "out")
     os.makedirs(output, exist_ok = True)
     outside = os.path.join(str(tmp_path), "outside")
@@ -1421,7 +1345,7 @@ def test_a_linked_index_in_the_output_is_not_written_through(tmp_path):
     assert not os.path.islink(destination), "the link was left in place of the index"
     with open(destination, "rb") as f:
         assert f.read() == payload
-    # copystat keeps mode from widening; POSIX-only, as Windows chmod only toggles read-only.
+    # Windows chmod only toggles read-only, so check the mode on POSIX.
     if os.name != "nt":
         assert oct(os.stat(destination).st_mode & 0o777) == oct(0o600)
     leftovers = [n for n in os.listdir(output) if n.startswith(".unsloth-index-")]
@@ -1429,7 +1353,6 @@ def test_a_linked_index_in_the_output_is_not_written_through(tmp_path):
 
 
 def test_a_regenerated_index_does_not_follow_a_link_either(tmp_path):
-    """Regenerated index writes must not follow a symlink: open(w) truncated the link target."""
     output = os.path.join(str(tmp_path), "out")
     os.makedirs(output, exist_ok = True)
     outside = os.path.join(str(tmp_path), "outside")
@@ -1450,7 +1373,7 @@ def test_a_regenerated_index_does_not_follow_a_link_either(tmp_path):
     assert not os.path.islink(destination)
     with open(destination, "rb") as f:
         assert json.loads(f.read()) == json.loads(payload)
-    # A regenerated index has no mode source and must not land 0600: open(..., 'w') gave it the umask, which other readers need.
+    # A regenerated index has no mode source and must not land 0600.
     mode = os.stat(destination).st_mode & 0o777
     assert mode & 0o044, f"regenerated index landed unreadable: {oct(mode)}"
     assert [n for n in os.listdir(output) if n.startswith(".unsloth-index-")] == []
@@ -1469,12 +1392,10 @@ def test_a_regenerated_index_takes_the_mode_of_the_shards_beside_it(tmp_path):
     saving_utils._export_index_atomically(
         None, destination, b"{}", mode_from = donor,
     )
-    # POSIX-only: on Windows os.chmod only toggles the read-only flag, so the donor is never really 0o640 and st_mode reads back 0o666.
     if os.name == "nt":
         pytest.skip("Windows has no POSIX mode bits to carry over")
     assert oct(os.stat(destination).st_mode & 0o777) == oct(0o640)
 
-    # A donor that is not there falls back to something readable rather than 0600.
     second = os.path.join(output, "other.index.json")
     saving_utils._export_index_atomically(
         None, second, b"{}", mode_from = os.path.join(output, "missing.safetensors"),

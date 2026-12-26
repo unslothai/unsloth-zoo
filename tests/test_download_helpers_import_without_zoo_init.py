@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Hub download helpers import without unsloth_zoo's package init, and their unsloth_zoo.<module> names stay the same module objects."""
 
 from __future__ import annotations
 
@@ -79,7 +64,7 @@ def test_the_fallback_resolves_its_siblings_inside_the_light_package():
 
 
 def test_the_old_file_still_serves_a_loader_that_executes_it_by_path():
-    """unsloth's _gpu_init loads unsloth_zoo/hf_cache.py by path under another name before package import, to redirect a read-only cache ahead of huggingface_hub."""
+    """unsloth's _gpu_init executes hf_cache.py by path, before package import."""
     path = REPO_ROOT / "unsloth_zoo" / "hf_cache.py"
     spec = importlib.util.spec_from_file_location("unsloth_zoo._early_hf_cache", path)
     module = importlib.util.module_from_spec(spec)
@@ -113,8 +98,7 @@ def _imports_a_package(node, stdlib) -> bool:
 
 
 def test_the_package_init_registers_the_old_names_before_anything_heavy():
-    """A late unsloth_zoo/__init__ failure must still leave unsloth_zoo.hf_cache and unsloth_zoo.hf_xet_tuning in
-    sys.modules, since unsloth's backend and unsloth.dataset_num_proc read them there when the package cannot import."""
+    """unsloth reads these from sys.modules when the package fails to import."""
     stdlib = getattr(sys, "stdlib_module_names", None)
     if stdlib is None:
         pytest.skip("needs sys.stdlib_module_names (Python 3.10+)")
@@ -137,7 +121,7 @@ def test_the_package_init_registers_the_old_names_before_anything_heavy():
 
 
 def test_the_fallback_file_runs_as_the_spawn_childs_main_module():
-    """Spawn child runs the file as __mp_main__ with no parent package; relative imports crash."""
+    """A spawn child runs this file as __mp_main__, where relative imports crash."""
     from unsloth_zoo_downloads import hf_xet_fallback
 
     loaded = _modules_loaded_by(

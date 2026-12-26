@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Decision models on MLX: loading, serving and saving; requests (choice/score/noul) are validated and answered as
-llama.cpp's decision endpoint does, so answers match the model's GGUF; MLXDecisionTrainer is in trainer; Laya or
-Julia-1 results expose the network (logits, set_dtype, module tree)."""
+"""Decision models on MLX; requests are answered as llama.cpp's decision endpoint does, to match the GGUF."""
 
 import copy
 import contextlib
@@ -80,7 +65,7 @@ def _gelu_gate(value, gate):
 
 
 class _Linear(nn.Linear):
-    # Runs in the weight's dtype; residual adds and LayerNorm's float32 weights promote the stream back to float32.
+    # Runs in the weight's dtype; LayerNorm's float32 weights promote the stream back to float32.
     def __call__(self, x):
         return super().__call__(x.astype(self.weight.dtype))
 
@@ -206,7 +191,7 @@ class _HeadLayer(nn.Module):
         self.linear2 = _Linear(4 * dims, dims)
 
     def __call__(self, x, mask, rows = None):
-        # `rows`: queries and feed-forward only at those rows (the scored markers); keys and values span every token.
+        # `rows` limits queries and feed-forward to the scored markers; keys and values span every token.
         attended = self.dropout(self.self_attn(self.norm1(x), mask, rows))
         x = (x if rows is None else _gather_rows(x, rows)) + attended
         return x + self.dropout(self.linear2(self.dropout(nn.relu(self.linear1(self.norm2(x))))))
@@ -219,7 +204,7 @@ class _Head(nn.Module):
 
 
 class DecisionModel(nn.Module):
-    """Upstream `DecisionModel` without the act head. Parameter names follow the checkpoint; `dropout` is the head's and applies only in training."""
+    """Upstream `DecisionModel` without the act head; parameter names follow the checkpoint."""
 
     def __init__(self, encoder_config, head_layers, dropout = 0.1):
         super().__init__()
@@ -234,7 +219,6 @@ class DecisionModel(nn.Module):
         return self.decide(self.encoder(input_ids, keys), keys, marker_pos, marker_mask, qtype)
 
     def decide(self, hidden, keys, marker_pos, marker_mask, qtype):
-        """Decision logits from the encoder's output."""
         h = hidden + self.type_emb(qtype)[:, None, :]
         layers = self.head.layers
         for layer in layers[:-1]:
@@ -245,7 +229,6 @@ class DecisionModel(nn.Module):
         return mx.where(marker_mask, x.squeeze(-1).astype(mx.float32), -1e4)
 
     def logits(self, batch):
-        """Decision logits for a collated batch of numpy or torch arrays, as float32 numpy."""
         arrays = {k: mx.array(np.asarray(batch[k])) for k in ("input_ids", "attention_mask", "marker_pos", "marker_mask", "qtype")}
         out = self(**arrays)
         mx.eval(out)
@@ -257,7 +240,7 @@ def _checkpoint_name(name):
 
 
 def _load_network(folder, compute_dtype):
-    """The Laya / Julia-1 network, whose matmuls and embeddings run in `compute_dtype`; like torch autocast, norms and the residual stream stay float32."""
+    """Matmuls and embeddings run in `compute_dtype`; like torch autocast, norms and residuals stay float32."""
     encoder_config = json.loads((folder / "encoder" / "config.json").read_text())
     # Julia-1 ships the same network with its head settings in julia_config.json.
     julia = (folder / "julia_config.json").is_file()
@@ -285,7 +268,7 @@ def _load_network(folder, compute_dtype):
             module.set_dtype(mx.float32)
     model.eval()
     mx.eval(model.parameters())
-    # Wait for the cast's sources to drop; cache is shared, so drain generation streams first.
+    # The cache is shared, so generation streams are drained before it is cleared.
     from .generate import _drain_generation_streams
 
     _drain_generation_streams(mx)
@@ -295,7 +278,7 @@ def _load_network(folder, compute_dtype):
 
 _TYPES = ("choice", "score", "noul")
 _MAX_IMAGES = 8
-# An image is refused by its size before its pixels are read, which the processor's own limit comes too late for.
+# Checked before the pixels are read, which the processor's own limit comes too late for.
 _MAX_IMAGE_PIXELS = 4096 * 4096
 _MAX_AUDIO = 8
 _AUDIO_RATE = 16000
@@ -334,7 +317,6 @@ def _replace_text(value, search, replace):
 
 
 def _image_urls(state, images):
-    """The images of a request: the `images` array, then the image parts of a chat-message state."""
     if images is not None and not isinstance(images, list):
         raise DecisionRequestError('"images" must be an array')
     found = list(images or [])
@@ -349,13 +331,12 @@ def _image_urls(state, images):
 
 
 def _data_urls(found, kind, most):
-    """`found`, the base64 data URLs of a request's images or audio clips, checked without decoding them."""
+    """Checks the base64 data URLs without decoding them."""
     field, many = ("images", "images") if kind == "image" else (kind, f"{kind} clips")
     if found is not None and not isinstance(found, list):
         raise DecisionRequestError(f'"{field}" must be an array')
     urls = []
     for url in found or []:
-        # "data:<kind>/<type>;base64,<payload>"; the payload itself is only decoded by a model that reads it.
         header, comma, payload = url.partition(",") if isinstance(url, str) else ("", "", "")
         if not (header.startswith(f"data:{kind}/") and header.endswith("base64") and comma and "," not in payload):
             raise DecisionRequestError(f"{field} must be data URLs (data:{kind}/...;base64,...)")
@@ -366,7 +347,6 @@ def _data_urls(found, kind, most):
 
 
 def _decode_audio(urls):
-    """The mono samples of each clip at the rate the models hear, resampled as they are decoded."""
     import base64
     import io
     import itertools
@@ -381,7 +361,10 @@ def _decode_audio(urls):
     clips, total = [], 0
     for url in urls:
         try:
-            with av.open(io.BytesIO(base64.b64decode(url.partition(",")[2], validate = True))) as container:
+            data = io.BytesIO(base64.b64decode(url.partition(",")[2], validate = True))
+            # FFmpeg also reads playlists, which must not open what they name; DASH ignores the protocol list.
+            options = {"protocol_whitelist": "none", "format_whitelist": ",".join(av.formats_available - {"dash"})}
+            with av.open(data, container_options = options) as container:
                 resampler, chunks = av.AudioResampler(format = "flt", layout = "mono", rate = _AUDIO_RATE), []
                 # A last empty frame hands over what the resampler still holds.
                 for frame in itertools.chain(container.decode(audio = 0), (None,)):
@@ -423,7 +406,6 @@ def _decode_images(urls):
 
 
 def _without_image_parts(state):
-    """A chat-message state without its image parts, which are read as images and not as text."""
     wrapped = isinstance(state, dict) and "messages" in state
     messages = state["messages"] if wrapped else state
     if not isinstance(messages, list):
@@ -463,7 +445,6 @@ def _score_confidence(probs):
 
 
 class DecisionPipeline:
-    """A loaded decision model; `answer` takes the `state` and `questions` of a typed-decision request."""
 
     family = ""
     max_options = 255
@@ -474,7 +455,7 @@ class DecisionPipeline:
     temperatures = {}
 
     def answer(self, state, questions, images = None, audio = None):
-        """Answers keyed by question id and the prompt tokens spent; images are refused unless reads_images, and audio (base64 data URLs) unless reads_audio."""
+        """`images` and `audio` hold base64 data URLs, refused unless reads_images / reads_audio."""
         if state is None and not self.null_state:
             raise DecisionRequestError('"state" must be provided')
         parsed = self._parse_questions(questions)
@@ -607,9 +588,16 @@ class _MarkerModel(DecisionPipeline):
         # A folder holding only the network still loads, for callers that build the batches themselves.
         self.tokenizer = None
         if (folder / "tokenizer" / "tokenizer.json").is_file():
-            self.tokenizer = Tokenizer.from_file(str(folder / "tokenizer" / "tokenizer.json"))
-            self.tokenizer.no_truncation()
-            self.tokenizer.no_padding()
+            tokenizer = Tokenizer.from_file(str(folder / "tokenizer" / "tokenizer.json"))
+            if hasattr(tokenizer, "no_truncation"):
+                tokenizer.no_truncation()
+                tokenizer.no_padding()
+            else:
+                # tokenizers 1.x: settings live on the Tokenizer, encoding on its compile().
+                tokenizer.truncation = None
+                tokenizer.padding = None
+                tokenizer = tokenizer.compile()
+            self.tokenizer = tokenizer
             special = json.loads((folder / "tokenizer" / "tokenizer_config.json").read_text())
             self.mask_text = _special_token(special, "mask_token")
             self.cls_id, self.sep_id, self.mask_id = (
@@ -618,7 +606,6 @@ class _MarkerModel(DecisionPipeline):
         self.model = _load_network(folder, dtype or mx.float32)
 
     def __getattr__(self, name):
-        # The network's own interface (`logits`, `set_dtype`, its modules) is reached through the loaded model.
         if name == "model":
             raise AttributeError(name)
         return getattr(self.model, name)
@@ -651,7 +638,7 @@ class _MarkerModel(DecisionPipeline):
             ([self.mask_id] + self._encode(" " + self._option_text(question.type, key, description)))[: self._OPTION_TOKENS + 1]
             for key, description in listed
         ]
-        # Question and options share the head budget the model was trained with: options shrink evenly, then the question.
+        # Options shrink evenly, then the question, to fit the head budget the model was trained with.
         if sum(map(len, options)) + 16 > self.max_head:
             limit = max(4, (self.max_head - min(self.max_head, 16)) // len(options))
             options = [option[:limit] for option in options]
@@ -684,7 +671,7 @@ class _MarkerModel(DecisionPipeline):
         rows = [(question, *self._prompt(state, question)) for question in questions]
         scores, start = [], 0
         while start < len(rows):
-            # A batch costs its longest prompt per row, so a long prompt does not pad many short ones past this.
+            # A batch costs its longest prompt per row, so a long prompt must not pad many short ones.
             end, longest = start + 1, len(rows[start][1])
             while end < len(rows) and (end - start + 1) * max(longest, len(rows[end][1])) <= _MARKER_BATCH_TOKENS:
                 longest = max(longest, len(rows[end][1]))
@@ -722,7 +709,7 @@ _FOREIGN_WEIGHTS = (".gguf", ".onnx", ".tflite", ".mlmodel", ".mlpackage", ".bin
 
 
 def _foreign_format(folder):
-    """Why the weights in a folder cannot be loaded here, or None: only plain and MLX-format safetensors are read."""
+    """Why the folder's weights cannot be loaded, or None; only plain and MLX-format safetensors are read."""
     weights = sorted(folder.glob("*.safetensors"))
     foreign = sorted({item.suffix for item in folder.rglob("*") if item.suffix in _FOREIGN_WEIGHTS})
     if not weights and foreign:
@@ -746,7 +733,6 @@ def _sort_keys(value):
 
 
 def _adapter_base(folder):
-    """The repo and revision an adapter was trained on."""
     config = _read_json(folder / "adapter_config.json")
     revision = (
         config.get("revision")
@@ -770,7 +756,7 @@ def _lora_key(name):
 
 
 def _layers_owner(name):
-    """What holds a path's numbered layers: `encoder` for `apm.encoder.layers.0.fc1`, None without numbered layers."""
+    """`encoder` for `apm.encoder.layers.0.fc1`, None without numbered layers."""
     return name.partition("layers.")[0].rstrip(".").rsplit(".", 1)[-1] if "layers." in name else None
 
 
@@ -785,7 +771,7 @@ def _off_decoder(stem, owners):
 
 
 def _attach_lora(model, folder):
-    """Put a plain LoRA adapter on the modules it names, as adapters of their own, which a quantized base takes too."""
+    """The adapters stay separate modules, which a quantized base takes too."""
     from mlx_lm.tuner.lora import LoRALinear
 
     from .utils import _get_text_model
@@ -796,7 +782,7 @@ def _attach_lora(model, folder):
     # An audio tower numbers its layers as the decoder does, whose adapter this is.
     decoder, wrapped = {id(module) for _, module in _get_text_model(model).named_modules()}, []
     owners = {_layers_owner(path) for path, module in model.named_modules() if id(module) in decoder} - {None}
-    # Keys drop the prefix that says which tower a layer is in: same-numbered layers would collapse or land on the decoder.
+    # Keys drop the tower prefix: same-numbered layers would collapse or land on the decoder.
     if len(stems) != len(named) or any(_off_decoder(stem, owners) for stem in named):
         raise ValueError(f"The adapter in {folder} is on a tower besides the decoder; only the decoder's adapters can be put on a Clef")
     if "lm_head" in stems:
@@ -838,7 +824,7 @@ def _merge_lora(model, folder):
     weights = dict(tree_flatten(decoder.parameters()))
     # PEFT prefixes differ with the class the adapter was trained on; names agree from the layer index on.
     targets = {name[name.index("layers.") :]: name for name in weights if "layers." in name}
-    # Phi-4-multimodal sets its weights back from these for each input's modality, so the adapter is folded into them too.
+    # Phi-4-multimodal resets its weights from these per input modality, so the adapter is folded in too.
     swapped = getattr(model, "_base_weights", None) or {}
     held = {name[name.index("layers.") :]: name for name in swapped if "layers." in name}
     merged = []
@@ -857,7 +843,7 @@ def _merge_lora(model, folder):
 
 
 def _head_scores(model, hidden, token_ids):
-    """float32 output-head scores of `token_ids` for hidden rows [N, H], without the other vocabulary rows where possible."""
+    """float32 scores of `token_ids` for hidden rows [N, H], without other vocabulary rows where possible."""
     from .utils import describe_output_head
 
     head = describe_output_head(model)
@@ -885,12 +871,12 @@ class _QwenModel(DecisionPipeline):
     # Below this many shared tokens a second pass costs more than it saves.
     _MIN_SHARED = 16
     takes_images = takes_audio = False
-    # Where the towers of the architectures read here sit in the model: on it, or on this part of it.
+    # Where each architecture's towers sit: on the model itself, or on this part of it.
     _TOWERS = {"qwen3_5": "", "qwen3_omni_moe": "thinker"}
     _IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
     _AUDIO = "<|audio_start|><|audio_pad|><|audio_end|>"
     _AFTER_IMAGES = ""
-    # The images and audio of a request may not reach this on their own; it is the prompt length Clef's reference serves.
+    # Limit on a request's image and audio tokens; it is the prompt length Clef's reference serves.
     _IMAGE_TOKENS = 16384
 
     @property
@@ -904,7 +890,7 @@ class _QwenModel(DecisionPipeline):
 
     @property
     def _trainer_family(self):
-        """The family of a model whose media the MLX trainer prepares and forwards, as it does when it trains that family."""
+        """The family whose media the MLX trainer prepares and forwards, or None."""
         from .utils import _AUDIO_QUALIFIED_FAMILIES, _audio_family_from_processor
 
         family = _audio_family_from_processor(getattr(self.model, "_processor", None))
@@ -913,7 +899,7 @@ class _QwenModel(DecisionPipeline):
     def _reads(self, tower, part):
         processor = getattr(self.model, "_processor", None)
         if self._architecture in self._TOWERS:
-            # Layouts and forwards follow each architecture's reference; without processor files a model loads with a bare tokenizer in the processor's place.
+            # Without processor files a model loads with a bare tokenizer in the processor's place.
             from .utils import _AUDIO_QUALIFIED_FAMILIES, _installed_mlx_vlm_version
 
             owner = self._TOWERS[self._architecture]
@@ -938,14 +924,14 @@ class _QwenModel(DecisionPipeline):
             sound = self._trainer_text(0, 1)
             if audio_extractor_sampling_rate(processor) != _AUDIO_RATE or not audio_input_capability(self.model, processor, [sound]).capable:
                 return False
-            # A family whose rendering names no place for a clip fails the trainer's checks on its processor's output.
+            # A family whose rendering has no place for a clip raises here.
             self._trainer_media([], [np.zeros(_AUDIO_RATE, np.float32)])
         except (ValueError, RuntimeError):
             return False
         return True
 
     def _trainer_text(self, images, audio):
-        """What the MLX trainer's rendering of a turn adds for this many images, then for this many clips."""
+        """The media text the trainer's rendering adds to a turn, images before audio."""
         from .utils import _render_vlm_messages
 
         processor, mark = self.model._processor, "STATE"
@@ -957,7 +943,7 @@ class _QwenModel(DecisionPipeline):
             before, _, after = turn(parts)
             return before.removeprefix(head) + after.removesuffix(tail)
 
-        # A rendering that adds nothing for a clip, as without a chat template, leaves its place to the token the processor names.
+        # Without a chat template a rendering may add nothing for a clip; use the token the processor names.
         return added([{"type": "image"}] * images) + (added([{"type": "audio"}] * audio) or (getattr(processor, "audio_token", None) or "") * audio)
 
     @property
@@ -972,7 +958,6 @@ class _QwenModel(DecisionPipeline):
         return self._IMAGE * images + self._AFTER_IMAGES
 
     def _trainer_media(self, images, audio):
-        """`encode_media` as the MLX trainer collates a row, with its corrections for the family's processor."""
         from .utils import (
             _AudioClip, _assert_audio_runs_intact, _prepare_vlm_batch_for_compile, _processor_vlm_inputs, _split_audio_past_the_window, _to_mx_vlm_batch,
             audio_merge_patch_needed, install_audio_merge_patch,
@@ -982,21 +967,21 @@ class _QwenModel(DecisionPipeline):
         if audio and audio_merge_patch_needed(self.model.config) and not self._media_checks.get("merge"):
             # Held for good: this model only ever merges audio for the decision engine.
             self._media_checks["merge"] = install_audio_merge_patch(self.model, self.model.config.audio_token_id)
-        # A clip longer than the processor keeps is heard in pieces, as the trainer splits a row's.
+        # A clip longer than the processor keeps is split into pieces, as the trainer does.
         turn = [{"role": "user", "content": [{"type": "audio"}] * len(audio)}]
         audio = _split_audio_past_the_window(turn, [_AudioClip(clip, _AUDIO_RATE) for clip in audio], processor)[1]
         text = self._trainer_text(len(images), len(audio)) + "\n"
         clips = [audio] if audio else None
         inputs = dict(_processor_vlm_inputs(processor, [text], [list(images)], None, truncation = False, all_audio = clips))
         _assert_audio_runs_intact(inputs, [len(audio)], processor, None, truncated = False, clips = clips)
-        # The content half of the trainer's preparation, which may expand placeholders (Phi-4's per-image runs).
+        # The content phase may expand placeholders (Phi-4's per-image runs).
         batch = _prepare_vlm_batch_for_compile(_to_mx_vlm_batch(inputs), self._vlm_config, phase = "content")
         ids = batch.pop("input_ids")[0].tolist()
         # `run` places what the processor aligned to these tokens once they sit in a prompt.
         return ids, {"run": ids, **{name: value for name, value in batch.items() if name != "attention_mask" and not name.startswith("_unsloth_")}}
 
     def encode_media(self, images = (), audio = ()):
-        """The token ids that stand for `images`, then for the `audio` clips, in the prompt, and what the processor made of them."""
+        """Token ids that stand for the images, then the audio clips, and what the processor made of them."""
         for given, reads, name in ((images, self.reads_images, "images"), (audio, self.reads_audio, "audio")):
             if given and not reads:
                 raise DecisionUnsupportedError(f"this model does not support {name}")
@@ -1029,9 +1014,7 @@ class _QwenModel(DecisionPipeline):
         if adapter is not None:
             _merge_lora(self.model, adapter)
         if load_in_4bit:
-            # The loader keeps embeddings, output head and towers in 16-bit for trainers, which decision heads skip
-            # (together as large again as the quantized layers); only towers for read modalities keep precision, the
-            # rest stay unread.
+            # The loader keeps embeddings, head and towers in 16-bit; only towers that are read need that precision.
             from .loader import _OTHER_MODALITY_TOKENS, _VISION_ROLE_TOKENS, _beside_text_decoder, _role_tokens, _text_decoder_paths
 
             read = (_VISION_ROLE_TOKENS if self.reads_images else frozenset()) | (_OTHER_MODALITY_TOKENS if self.reads_audio else frozenset())
@@ -1047,11 +1030,11 @@ class _QwenModel(DecisionPipeline):
                 class_predicate = lambda path, module: not kept(path) and hasattr(module, "to_quantized") and module.weight.shape[-1] % 64 == 0,
             )
         self.model.eval()
-        # What a module keeps outside its parameters (Gemma's audio position scales) is still lazy on this thread's stream, which no other thread can evaluate.
+        # Evaluate arrays outside parameters (Gemma's audio position scales) here: other threads cannot.
         mx.eval(_held_arrays(self.model))
 
     def _load_beside(self, folder, dtype, token, head_prefix, load_in_4bit = False):
-        # The decoder is loaded from a view of the folder without the head's files, which a model loader would read as decoder weights.
+        # A model loader would read the head's files as decoder weights, so the view leaves them out.
         with tempfile.TemporaryDirectory() as view:
             for item in folder.iterdir():
                 if not item.name.startswith(head_prefix):
@@ -1075,7 +1058,7 @@ class _QwenModel(DecisionPipeline):
         if media is None:
             return {}
         merged = self.model.get_input_embeddings(ids, media.get("pixel_values"), **{name: value for name, value in media.items() if name != "pixel_values"})
-        # Qwen3-Omni also adds features of its tower's inner layers to the image tokens after the first decoder layers.
+        # Qwen3-Omni also adds inner tower features to image tokens after the first decoder layers.
         names = ("inputs_embeds", "position_ids", "visual_pos_masks", "deepstack_visual_embeds")
         return {name: getattr(merged, name) for name in names if getattr(merged, name, None) is not None}
 
@@ -1083,7 +1066,7 @@ class _QwenModel(DecisionPipeline):
         from .utils import _VLM_PER_ROW_MEDIA_KEYS, _VLM_RELOCATABLE_SIDECAR_KEYS, _forward_text_hidden_states, _prepare_vlm_batch_for_compile, _vlm_hidden_states
 
         if self._trainer_family and (self.reads_images or self.reads_audio):
-            # Text alone goes the same way, so that the records of one dataset are read alike.
+            # Text alone takes this route too, so that records of one dataset are read alike.
             batch = {"input_ids": mx.array(ids)[None], "attention_mask": mx.ones((1, len(ids)), mx.int32)}
             if media is not None:
                 run, start = media["run"], ids.index(media["run"][0])
@@ -1095,7 +1078,7 @@ class _QwenModel(DecisionPipeline):
                         value = [np.asarray(row) + start for row in value]
                     if name != "run":
                         batch[name] = value
-            # Its positions half sees the whole prompt, as the trainer's sees the padded batch.
+            # The positions phase needs the whole prompt.
             return _vlm_hidden_states(self.model, _prepare_vlm_batch_for_compile(batch, self._vlm_config, phase = "positions"))[0]
         ids = mx.array(ids)[None]
         return _forward_text_hidden_states(self.model, ids, **self._merged(ids, media))[0]
@@ -1114,7 +1097,7 @@ class _QwenModel(DecisionPipeline):
         merged = self._merged(prefix, media)
         head = _forward_text_hidden_states(self.model, prefix, cache = cache, **merged)[0]
         mx.eval(head, [entry.state for entry in cache])
-        # Text continues one position after the other from where the images left the count.
+        # Text positions continue from where the images left the count.
         start = int(merged["position_ids"][0, 0, -1].item()) + 1 if merged else shared
         for ids in prompts:
             # A continuation is not told where it starts unless it is given its positions.
@@ -1140,16 +1123,14 @@ class _QwenModel(DecisionPipeline):
         return scores, sum(len(ids) for variants in prompts for ids in variants)
 
     def _prompts(self, state, questions, question):
-        """The prompt of each variant in which a question is asked."""
         raise NotImplementedError
 
     def _read(self, question, ids, hidden):
-        """The option scores of a question from the hidden states of one of its prompts."""
         raise NotImplementedError
 
 
 class _LabelModel(_QwenModel):
-    """The answer is read from the output-head scores of one label token per option, after the last prompt token."""
+    """Reads the answer from output-head scores of one label token per option after the last prompt token."""
 
     def _set_labels(self, codes):
         self.labels = self._single_tokens(codes, 255)
@@ -1274,7 +1255,6 @@ class _NimbleModel(_LabelModel):
 
 
 class _OpenJevModel(_LabelModel):
-    """A full fine-tune, also published as quantized MLX conversions; options are lettered A-Z then a-z."""
 
     family = "openjev"
     sources = ("openjev/openjev",)
@@ -1283,7 +1263,7 @@ class _OpenJevModel(_LabelModel):
 
     @staticmethod
     def matches(folder):
-        # The source repo ships its reference readout; its 4-bit conversion names the model in a manifest.
+        # The 4-bit conversion lacks the source repo's helper and names the model in a manifest.
         return (folder / "helper" / "shim.py").is_file() or str(_read_json(folder / "MANIFEST.json").get("model")).startswith("OpenJev")
     noul_true_first = True
     # The serving settings its model card documents.
@@ -1318,7 +1298,7 @@ class _OpenJevModel(_LabelModel):
 
 
 def _flatten(value, indent = 0):
-    # JSON as the indented text Kev was trained on, object keys kept as labels.
+    # Kev was trained on this indented text form of JSON.
     pad = "  " * indent
     if value is None:
         return ""
@@ -1340,7 +1320,7 @@ def _flatten(value, indent = 0):
 
 
 def _require_safe_torch_load(torch, path):
-    # torch < 2.6 runs code from a crafted file even with weights_only=True (CVE-2025-32434).
+    # torch < 2.6 runs code from a crafted file even with weights_only=True.
     from packaging.version import Version
 
     if Version(str(torch.__version__)).release < (2, 6):
@@ -1411,7 +1391,7 @@ _TYPE_IDS = ("noul", "choice", "score")
 
 
 class _Attention(nn.Module):
-    # torch.nn.MultiheadAttention: one stacked [query; key; value] input projection, queries and memory may differ.
+    # As torch.nn.MultiheadAttention: one stacked [query; key; value] input projection.
     def __init__(self, dims, heads):
         super().__init__()
         self.heads = heads
@@ -1472,7 +1452,7 @@ def _unit(x):
 
 
 class _JointHead(nn.Module):
-    """Scores every option of every question of a request together. Parameter names follow the checkpoint."""
+    """Parameter names follow the checkpoint."""
 
     def __init__(self, hidden_size, width, routing_layers, layers, heads, feedforward):
         super().__init__()
@@ -1487,7 +1467,7 @@ class _JointHead(nn.Module):
         self.prior_logit_scale = self.joint_logit_scale = self.residual_gate = mx.zeros(())
 
     def __call__(self, hidden, lexical, question_spans, option_spans, types):
-        # hidden [L, H]: decoder output; lexical: output-embedding rows of each option's tokens; spans are (start, end).
+        # hidden [L, H]: decoder output; lexical: output-embedding rows per option; spans are (start, end).
         hidden = self.hidden_norm(hidden)
         memory = self.memory_projection(hidden)
         overall = hidden[-1]
@@ -1532,7 +1512,6 @@ _CLEF_HEAD_CONFIG = "joint_head_config.json"
 
 
 def clef_head_config(hidden_size, width = None):
-    """The shape of a new joint head for a decoder: Clef's own, narrower by default for a small decoder."""
     width = int(width or (1024 if hidden_size >= 3072 else 512))
     return {"hidden_size": int(hidden_size), "width": width, "routing_layers": 2, "layers": 4, "heads": max(1, width // 64), "feedforward": 4 * width}
 
@@ -1565,19 +1544,19 @@ class ClefModel(_QwenModel):
         if self._architecture == "qwen3_omni_moe":
             from .utils import _AudioVersions, _installed_mlx_vlm_version
 
-            # Before 0.6.5 its decoder has no hidden-state output, and the cacheless forward the engine falls back to fails.
+            # Before mlx-vlm 0.6.5 its decoder has no hidden-state output and the fallback forward fails.
             if not _AudioVersions("0.6.5").admits(_installed_mlx_vlm_version()):
                 raise ValueError(f"Unsloth: a Qwen3-Omni Clef needs mlx-vlm 0.6.5 or newer, but {_installed_mlx_vlm_version() or 'an unknown version'} is installed.")
         stacks = [path for path, _ in tree_flatten(self.model.parameters()) if ".switch_mlp." in path]
         stored = _stored_tensors(source) if stacks else ()
-        # A mixture's experts stored apart load as one stack, which then has no tensor of its own to be saved to.
+        # Experts stored apart load as one stack, which has no tensor of its own to be saved to.
         self._experts_apart = any(_decoder_tensor_name(self.model, path, stored) is None for path in stacks)
         if self._architecture == "qwen3_omni_moe" and self.reads_images:
             sizes = self.model._processor.image_processor
             sizes.min_pixels, sizes.max_pixels = self._OMNI_PIXELS
 
     def _media_text(self, images, audio):
-        # Clef Omni was trained with a line break after each image and clip, Clef with one after all its images.
+        # Clef Omni was trained with a line break after each image and clip, Clef with one after all images.
         if self._architecture == "qwen3_omni_moe":
             return (self._IMAGE + "\n") * images + (self._AUDIO + "\n") * audio
         return super()._media_text(images, audio)
@@ -1585,7 +1564,7 @@ class ClefModel(_QwenModel):
     def __init__(self, folder, dtype, base_model, token, load_in_4bit = False):
         decoder = folder
         if (folder / "adapter_config.json").is_file() and not any(folder.glob("model*.safetensors")):
-            # LoRA adapters beside the head stay apart from their base_folder, so they also sit on a quantized base and keep training.
+            # Adapters stay unmerged so they also sit on a quantized base and keep training.
             repo, revision = _adapter_base(folder)
             decoder = Path(base_model or repo)
             if not decoder.is_dir():
@@ -1598,7 +1577,7 @@ class ClefModel(_QwenModel):
             _attach_lora(self.model, folder)
         self.head = _load_joint_head(folder)
         self.head_config = _read_json(folder / _CLEF_HEAD_CONFIG)
-        # A fine-tune's per-type temperatures are relative to head_temperature, which is kept apart only when it could not be folded into the head's weights.
+        # Saved per-type temperatures are relative to head_temperature.
         saved = _read_json(folder / _CLEF_CONFIG)
         scale = float(saved.get("head_temperature", 1.0))
         self.temperatures = {kind: scale * min(max(float(t), 0.5), 5.0) for kind, t in zip(_TYPES, saved.get("temperature", []))}
@@ -1615,7 +1594,7 @@ class ClefModel(_QwenModel):
             raise ValueError(f"Unsloth: head_config reads hidden size {self.head_config['hidden_size']}, but {folder} has hidden size {hidden_size}.")
         mx.random.seed(seed)
         self.head = _JointHead(**self.head_config)
-        # As the reference head starts: unit-variance type embeddings and Xavier-uniform attention input projections.
+        # As the reference head: unit-variance type embeddings, Xavier-uniform attention input projections.
         self.head.type_embedding.weight = mx.random.normal(self.head.type_embedding.weight.shape)
         for _, module in self.head.named_modules():
             if isinstance(module, _Attention):
@@ -1625,7 +1604,7 @@ class ClefModel(_QwenModel):
         return self
 
     def _pieces(self, state, questions):
-        """The prompt as (text, mark) pieces; the model was trained with each piece tokenized on its own."""
+        """The model was trained with each (text, mark) piece tokenized on its own."""
         yield f"<|im_start|>system\n{self._SYSTEM}<|im_end|>\n<|im_start|>user\nSTATE:\n", None
         yield _compact(_sort_keys(state)), None
         yield "\n\nSCHEMA FIELDS:\n", None
@@ -1644,8 +1623,7 @@ class ClefModel(_QwenModel):
         yield "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:", None
 
     def encode(self, state, questions, max_length = None, image_ids = ()):
-        """Token ids of the prompt and the (start, end) spans the head reads; a state too long for max_length loses its
-        end; image_ids go between the prompt's opening and the state."""
+        """A state too long for max_length loses its end; image_ids go between the prompt's opening and the state."""
         pieces = [(self._encode(text), mark) for text, mark in self._pieces(state, questions)]
         pieces[0] = (pieces[0][0] + list(image_ids), None)
         if max_length is not None:
@@ -1676,7 +1654,6 @@ class ClefModel(_QwenModel):
         return output
 
     def logits(self, ids, question_spans, option_spans, types, output = None, media = None):
-        """One logit per option of the prompt, in question order; `types` index `_TYPE_IDS`."""
         output = output or self._output_head()
         hidden = self._hidden(ids, media).astype(mx.float32)
         lexical = [mx.stop_gradient(_output_rows(output, ids[start:end])) for spans in option_spans for start, end in spans]
@@ -1701,7 +1678,6 @@ _D1_PACKAGES = {"lfm2_vl": "d1", "d1_omni": "d1_omni", "lfm3_vl": "d1_lfm3_vl", 
 
 
 class _D1Model(DecisionPipeline):
-    """LiquidAI d1: mlx-vlm's engines read the model and its calibration; requests and answers are this module's."""
 
     family = "d1"
     sources = ("LiquidAI/d1-3B", "LiquidAI/d1-omni-600M", "LiquidAI/d1-2B", "LiquidAI/d1-Omni-2B")
@@ -1752,7 +1728,6 @@ class _D1Model(DecisionPipeline):
         return None
 
     def _read(self, state, questions, images, audio):
-        """Each question's probabilities in the order of its options, and the tokens read."""
         if self._backbone == "d1_omni":
             if images and audio:
                 raise DecisionUnsupportedError("this model reads images or audio in a request, not both")
@@ -1797,8 +1772,7 @@ _VLM_PREPARED = ("decider2", "laya", "clef")
 
 
 class _VlmModel(DecisionPipeline):
-    """A checkpoint prepared for mlx-vlm's own `predict`: Decider, and Laya or Clef with their metadata in config.json.
-    Their source layouts load through `_MarkerModel` and `ClefModel`, which also train."""
+    """Checkpoints prepared for mlx-vlm's own `predict`; source layouts of Laya and Clef load through their own classes."""
 
     family = "mlx_vlm"
     sources = ("nativ-community/decider-2b", "Mapika/decider-2b")
@@ -1853,7 +1827,6 @@ FAMILIES = {"laya": _MarkerModel, "lev": _LevModel, "nimble": _NimbleModel, "ope
 
 
 def detect_family(folder):
-    """The family of the model in `folder`, or None: by the files its loader reads, else by the repo it derives from."""
     for name, family in FAMILIES.items():
         if family.matches(folder):
             return name
@@ -1874,16 +1847,14 @@ def detect_family(folder):
 
 
 def _refuse_untrusted_model_file():
-    """mlx-lm < 0.32 and mlx-vlm exec a config.json `model_file`; decision loads never opt into repository code."""
+    """mlx-lm < 0.32 and mlx-vlm exec a config.json `model_file`; decision loads never run repository code."""
     from .loader import _install_mlx_model_file_guard
 
     _install_mlx_model_file_guard()
 
 
 def load_decision_model(folder, compute_dtype = None, *, family = None, subfolder = None, base_model = None, token = None, load_in_4bit = False):
-    """compute_dtype defaults to float32 for encoders, else the base's; family names the model if
-    identifying files are missing; base_model replaces an adapter's base; load_in_4bit quantizes
-    a Clef's decoder for LoRA, which save_clef_model merges into full-precision weights."""
+    """compute_dtype defaults to float32 for encoders, else the base's; load_in_4bit quantizes a Clef's decoder for LoRA."""
     _refuse_untrusted_model_file()
     source, folder = folder, Path(folder)
     if not folder.is_dir():
@@ -1910,8 +1881,7 @@ def load_decision_model(folder, compute_dtype = None, *, family = None, subfolde
 
 
 def load_language_model_as_clef(path, compute_dtype = None, *, head_width = None, head_config = None, seed = 3407, token = None, load_in_4bit = False):
-    """Plain model plus an untrained joint head: 1024 wide for hidden size 3072+ (else 512) unless
-    head_width or head_config overrides; seed reseeds MLX; load_in_4bit quantizes for LoRA."""
+    """Plain model plus an untrained joint head; seed reseeds MLX; load_in_4bit quantizes for LoRA."""
     _refuse_untrusted_model_file()
     folder = Path(path)
     if not folder.is_dir():
@@ -1933,8 +1903,7 @@ def _as_d1_config(config):
 
 
 def load_language_model_as_d1(path, compute_dtype = None, *, token = None):
-    """Load an LFM3-VL or LFM3-Omni language model to train as a d1, whose answers are its own output embedding at the
-    answer slots under set attention, so no head is added. A d1 checkpoint loads as it is, to go on training."""
+    """Load an LFM3-VL or LFM3-Omni model, or a d1 checkpoint, to train as a d1; no head is added."""
     _refuse_untrusted_model_file()
     folder = Path(path)
     if not folder.is_dir():
@@ -1978,8 +1947,7 @@ def _merged_parameters(model):
 
 
 def save_decision_model(model, folder, source, agent_config = None):
-    """Write `model` as a float16 Laya checkpoint in `folder` with LoRA adapters merged in; `source` supplies the
-    encoder config, tokenizer and tensors the MLX model lacks; `agent_config` replaces its `rl_agent_config.json`."""
+    """Write a float16 Laya checkpoint, LoRA merged; `source` supplies the files and tensors the MLX model lacks."""
     folder, source = Path(folder), Path(source)
     if agent_config is None:
         agent_config = json.loads((source / "rl_agent_config.json").read_text(encoding = "utf-8"))
@@ -1996,7 +1964,7 @@ def save_decision_model(model, folder, source, agent_config = None):
 
     folder.mkdir(parents = True, exist_ok = True)
     (folder / "rl_agent_config.json").unlink(missing_ok = True)
-    # Replaced, not written in place: in a Hugging Face cache the file is a link to a blob other revisions share.
+    # Never write in place: in a Hugging Face cache the file links to a blob other revisions share.
     partial = folder / "model.partial.safetensors"
     precreate_private_temp(partial, folder / "model.safetensors")  # restricted weights stay private while written
     mx.save_safetensors(str(partial), weights)
@@ -2012,7 +1980,7 @@ def save_decision_model(model, folder, source, agent_config = None):
 
 
 def _fold_temperature(head, temperature):
-    """Divide the joint head's logits by `temperature` inside its weights; False when a logit scale would pass its cap."""
+    """Divide the joint head's logits by `temperature` in its weights; False when a logit scale would pass its cap."""
     cap = math.log(100.0)
     scales = {name: min(head[name].item(), cap) - math.log(temperature) for name in ("prior_logit_scale", "joint_logit_scale")}
     if max(scales.values()) > cap:
@@ -2024,7 +1992,6 @@ def _fold_temperature(head, temperature):
 
 
 def _add_in_slices(name, value, terms):
-    """`value` plus the signed `terms`, in float32 and back in its dtype; refuses a result that is not finite."""
     def add(value, *arrays):
         # The terms first: equal ones then cancel exactly and leave `value` as it was.
         total = sum(sign * array.astype(mx.float32) for (sign, _), array in zip(terms, arrays))
@@ -2033,14 +2000,13 @@ def _add_in_slices(name, value, terms):
             raise ValueError(f"Unsloth: {name} has values that are not finite, so the model cannot be saved.")
         return result
 
-    # A slice at a time: one graph over a multi-gigabyte embedding is more than a single GPU command may run.
+    # One graph over a multi-gigabyte embedding is more than a single GPU command may run.
     arrays, step = [array for _, array in terms], max(1, (1 << 25) // max(1, value.size // value.shape[0]))
     parts = [add(value[start : start + step], *(array[start : start + step] for array in arrays)) for start in range(0, value.shape[0], step)]
     return parts[0] if len(parts) == 1 else mx.concatenate(parts)
 
 
 def _stored_tensors(source):
-    """(file, dtype, shape) of each tensor in a checkpoint folder, by name, read from the files' headers."""
     stored = {}
     for shard in sorted(Path(source).glob("model*.safetensors")):
         with open(shard, "rb") as stream:
@@ -2051,8 +2017,7 @@ def _stored_tensors(source):
 
 def _decoder_tensor_name(decoder, path, stored = ()):
     name = path
-    # transformers stores a decoder inside a vision-language or an omni wrapper under other names than it is loaded with.
-    # MiniCPM-o keeps its whole causal LM under `llm.` and Phi-4-multimodal under `model.`; the first name the checkpoint holds wins.
+    # transformers stores a wrapped decoder under other names than it is loaded with; the first stored name wins.
     wrappers = {
         "language_model": (
             ("language_model.model.", "model.language_model."), ("language_model.lm_head.", "lm_head."), ("language_model.", "llm."), ("language_model.model.", "model."),
@@ -2062,24 +2027,24 @@ def _decoder_tensor_name(decoder, path, stored = ()):
     for wrapper, renamed in wrappers.items():
         if wrapper in decoder:
             names = [saved + path[len(prefix) :] for prefix, saved in renamed if path.startswith(prefix)]
-            # Phi-4-multimodal keeps each linear its built-in adapters wrap as `base_layer`, which MLX loads them merged into.
+            # Phi-4-multimodal stores linears wrapped by its built-in adapters as `base_layer`; MLX loads them merged.
             wrapped = [found.removesuffix(".weight") + ".base_layer.weight" for found in names if found.endswith(".weight")]
             name = next((found for found in names + wrapped if found in stored), names[0] if names else None)
     # An MLX conversion keeps the names its weights are loaded with.
     if name not in stored and path in stored:
         return path
-    # transformers stores each expert of a mixture apart, with no one tensor for the stack they are loaded as.
+    # transformers stores each expert of a mixture apart, so the loaded stack has no single tensor.
     return None if name and name not in stored and name.replace(".switch_mlp.", ".experts.0.") in stored else name
 
 
 def _adapter_stem(decoder, path, stored):
-    """The PEFT name of the adapter on the linear at `path`, which names a linear the checkpoint keeps as `base_layer` by the linear itself."""
+    """PEFT names an adapter by the linear itself, also when the checkpoint keeps that linear as `base_layer`."""
     name = _decoder_tensor_name(decoder, f"{path}.weight", stored)
     return None if name is None else "base_model.model." + name.removesuffix(".weight").removesuffix(".base_layer")
 
 
 def _held_arrays(tree):
-    """Every array a module tree holds, with those under a leading underscore that `parameters()` leaves out."""
+    """Includes arrays under a leading underscore, which `parameters()` leaves out."""
     found = []
     for value in tree.values() if isinstance(tree, dict) else tree if isinstance(tree, (list, tuple)) else ():
         if isinstance(value, mx.array):
@@ -2090,7 +2055,7 @@ def _held_arrays(tree):
 
 
 def _require_clef_source(decoder, source):
-    # Saving adds what training changed to the source's own tensors, so each decoder weight needs its counterpart there.
+    # Saving adds training's changes to the source's tensors, so each decoder weight needs its counterpart there.
     stored = _stored_tensors(source)
     weights = tree_flatten(decoder.parameters())
     quantized = {path.rpartition(".")[0] for path, _ in weights if path.endswith(".scales")}
@@ -2110,7 +2075,6 @@ def _require_clef_source(decoder, source):
 
 
 def _clef_decoder_deltas(decoder, source):
-    """What training added to the decoder's weights, by checkpoint tensor name, as signed terms."""
     stored = _stored_tensors(source)
 
     def name(path):
@@ -2127,7 +2091,7 @@ def _clef_decoder_deltas(decoder, source):
         if path.rsplit(".", 1)[-1] not in ("lora_a", "lora_b")
     ]
     if trained:
-        # Weights trained whole: the difference to a fresh load, so whatever the loader converts on the way in cancels out.
+        # Subtracting a fresh load cancels out whatever the loader converts on the way in.
         fresh = ClefModel.__new__(ClefModel)
         fresh._load_beside(source, None, None, "joint_head")
         fresh = dict(tree_flatten(fresh.model.parameters()))
@@ -2147,7 +2111,7 @@ def _apart(folder, source):
 
 
 def _clef_head(pipeline, config, exact = False):
-    """Head tensors; head_temperature folds in if absorbable; exact keeps float32 unfolded."""
+    """head_temperature folds into the head if absorbable; exact keeps float32 unfolded."""
     head = dict(tree_flatten(pipeline.head.parameters()))
     if exact:
         return {name: value.astype(mx.float32) for name, value in head.items()}
@@ -2169,7 +2133,6 @@ _TOKENIZER_FILES = ("tokenizer*", "special_tokens_map.json", "added_tokens.json"
 
 
 def _commit_clef(pipeline, staging, folder, source, head, config, copied = ("*",)):
-    """Finish a Clef folder staged in `staging`: the head, the configs and the source's `copied` files, then move it into place."""
     mx.save_safetensors(str(staging / "joint_head.safetensors"), head, metadata = {"format": "pt"})
     (staging / _CLEF_CONFIG).write_text(json.dumps(config, indent = 2), encoding = "utf-8")
     (staging / _CLEF_HEAD_CONFIG).write_text(json.dumps(pipeline.head_config, indent = 2), encoding = "utf-8")
@@ -2192,18 +2155,16 @@ def _commit_clef(pipeline, staging, folder, source, head, config, copied = ("*",
 
 
 def _write_merged_shards(decoder, source, staging):
-    """The source's weights plus what training added to `decoder`, written to `staging`."""
     deltas, stored, refitted = _clef_decoder_deltas(decoder, source), _stored_tensors(source), {}
     quantization = _read_json(source / "config.json").get("quantization", {})
 
     def refit(stem, leaf, tensors):
-        # A weight the source holds quantized: dequantized, updated and quantized again as it was.
         if stem not in refitted:
             names = [f"{stem}.{part}" for part in ("weight", "scales", "biases") if f"{stem}.{part}" in stored]
             parts = {name.rpartition(".")[2]: (tensors if name in tensors else mx.load(str(stored[name][0])))[name] for name in names}
             delta = sum(sign * array for sign, array in deltas.pop(f"{stem}.weight"))
             group, bits = delta.shape[1] // parts["scales"].shape[1], parts["weight"].shape[1] * 32 // delta.shape[1]
-            # A module quantized another way than the rest has an entry of its own, which MLX reads without the rest's.
+            # A module quantized differently has its own entry, which MLX reads without the global settings.
             own = quantization.get(stem)
             mode = (own if isinstance(own, dict) else quantization).get("mode", "affine")
             weight = mx.dequantize(parts["weight"], parts["scales"], parts.get("biases"), group_size = group, bits = bits, mode = mode)
@@ -2238,13 +2199,7 @@ def _write_merged_shards(decoder, source, staging):
 
 
 def save_clef_model(pipeline, folder, source, config = None):
-    """Write a trained Clef pipeline as a Clef checkpoint in `folder`, in the layout of the released models.
-
-    `source` is the checkpoint it was loaded from. LoRA adapters are merged into the source weights, so a decoder
-    quantized on load still saves at the source precision, and a source that is itself MLX-quantized is requantized as
-    it was; a full fine-tune adds what its weights moved by since loading. `config` becomes
-    `unsloth_decision_config.json`; its `head_temperature` is folded into the head when the head can absorb it.
-    """
+    """Write a merged Clef checkpoint; `source` is the checkpoint it was loaded from, whose precision is kept."""
     folder, source = _apart(folder, source)
     config = {"layout": "clef", "temperature": [1.0, 1.0, 1.0], **(config or {}), "fine_tuned": True}
     head = _clef_head(pipeline, config)
@@ -2259,8 +2214,7 @@ def save_clef_model(pipeline, folder, source, config = None):
 
 
 def save_clef_adapter(pipeline, folder, source, base_model, base_revision = None, config = None, exact = False):
-    """Writes a LoRA Clef as PEFT adapters beside its joint head; source is the decoder checkpoint;
-    base_model is the repo or folder they reload onto; exact keeps head float32, unfolded."""
+    """Write PEFT adapters beside the joint head; base_model is the repo or folder they reload onto."""
     (folder, source), decoder, stored = _apart(folder, source), pipeline.model, _stored_tensors(source)
     adapters = [(path, module) for path, module in decoder.named_modules() if "lora_a" in module]
     whole = [path for path, _ in tree_flatten(decoder.trainable_parameters()) if path.rsplit(".", 1)[-1] not in ("lora_a", "lora_b")]
@@ -2296,7 +2250,6 @@ _ENCODER_LINEARS = ("attn.Wqkv", "attn.Wo", "mlp.Wi", "mlp.Wo")
 
 def load_trainable_decision_model(folder, full_finetuning = False, gradient_checkpointing = True):
     """Full fine-tune trains float32; else float16 encoder frozen, only float32 head trains."""
-    # The trainer works on the network; the loaded pipeline around it only serves requests.
     model = load_decision_model(folder, compute_dtype = mx.float32 if full_finetuning else mx.float16).model
     model.freeze()
     if full_finetuning:
@@ -2327,8 +2280,7 @@ def add_lora_adapters(
     target_modules = "all-linear",
     random_state = 3407,
 ):
-    """Add trainable float32 LoRA adapters to the encoder's linear layers; target_modules selects them as PEFT does:
-    all-linear, a list of names or dotted suffixes such as mlp.Wo, or a regex matching the whole name."""
+    """Add float32 LoRA to the encoder; target_modules is all-linear, names or dotted suffixes, or a full-name regex."""
     from mlx_lm.tuner.lora import LoRALinear
 
     if any(isinstance(module, LoRALinear) for module in model.modules()):
@@ -2351,7 +2303,6 @@ def add_lora_adapters(
 
 
 def collate_decisions(items, pad_token_id):
-    """Pad tokenized decisions (`input_ids`, `markers`, `qtype`, `target`) into one batch of MLX arrays."""
     rows = len(items)
     length = max(len(item["input_ids"]) for item in items)
     options = max(len(item["markers"]) for item in items)
@@ -2439,7 +2390,6 @@ class _LayerwiseStep:
         self.top = wrap(top)
 
     def encode(self, batch, seeds = None):
-        """The last encoder layer's output and each stage's input."""
         from .utils import _mlx_rng_key
 
         encoder = self.model.encoder
@@ -2491,7 +2441,6 @@ def _staged_logits(step, batch):
 
 
 class _MarkerStep:
-    """How the trainer runs a Laya network: padded batches of one decision per row."""
 
     def __init__(self, model, pad_token_id, compiled = False, objective = None):
         self.model, self.pad_token_id, self.objective = model, pad_token_id, objective
@@ -2513,7 +2462,6 @@ class _MarkerStep:
         return self.loss_and_grad(batch)
 
     def losses(self, batch, outputs = False):
-        """Summed loss of a batch and the number of decisions in it; with `outputs`, its logits and targets too."""
         logits = _staged_logits(self.staged, batch)
         losses = _decision_losses(logits, batch["target"], batch["marker_mask"], self.objective)[0]
         return (losses.sum(), batch["target"].shape[0], *((logits, batch["target"]) if outputs else ()))
@@ -2524,7 +2472,7 @@ _CLEF_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in
 
 @contextlib.contextmanager
 def _decoder_training(model, gradient_checkpointing = True):
-    """What `MLXTrainer` sets up around a run for a decoder: differentiable kernels in place of the fused inference ones."""
+    """Sets up what `MLXTrainer` does for a decoder: differentiable kernels in place of the fused inference ones."""
     from unsloth_zoo.gated_delta_vjp import patch_gated_delta, patch_gated_delta_vlm, patch_gated_delta_vlm_shared
     from .compile import model_has_gated_delta_layers, model_has_qwen35_attention_layers
     from .loader import _disable_fused_input_projections, _disable_fused_mrope, _fix_qwen35_attention_cache
@@ -2555,7 +2503,6 @@ def _decoder_training(model, gradient_checkpointing = True):
 
 
 def save_trainable(model, folder):
-    """Write `model`'s trainable parameters to `folder`, for training to resume from."""
     Path(folder).mkdir(parents = True, exist_ok = True)
     mx.save_safetensors(str(Path(folder) / _TRAINABLE), dict(tree_flatten(model.trainable_parameters())))
 
@@ -2569,10 +2516,7 @@ _TRAINABLE = "trainable.safetensors"
 
 
 class ClefNetwork(nn.Module):
-    """The decoder (`encoder`) and joint head as one trainable tree; with `origin` (as
-    save_clef_adapter takes it), a LoRA checkpoint is those adapters and the head, loaded by
-    load_decision_model; without it, or for a full fine-tune, the checkpoint holds the trainable
-    parameters alone."""
+    """The decoder and joint head as one trainable tree; `origin` is as save_clef_adapter takes it."""
 
     def __init__(self, pipeline, gradient_checkpointing = True, origin = None):
         super().__init__()
@@ -2610,7 +2554,7 @@ class ClefNetwork(nn.Module):
         return _ClefStep(self, objective, reference)
 
     def kl_reference(self):
-        """A frozen copy of the head as it is now: with the decoder's adapters off, the model a KL penalty holds on to."""
+        """A frozen copy of the current head; with the decoder's adapters off, it is the KL penalty's reference."""
         whole = [path for path, _ in tree_flatten(self.encoder.trainable_parameters()) if path.rsplit(".", 1)[-1] not in ("lora_a", "lora_b")]
         if whole or not any("lora_a" in module for _, module in self.encoder.named_modules()):
             raise NotImplementedError("Unsloth: kl_weight needs a LoRA Clef model, not full finetuning.")
@@ -2619,7 +2563,6 @@ class ClefNetwork(nn.Module):
         return head
 
     def reference_logits(self, item, head):
-        """`item`'s option logits from the decoder without its adapters and `head`, outside the gradient."""
         pipeline, adapters = self._pipeline, [module for _, module in self.encoder.named_modules() if "lora_a" in module]
         scales, own = [module.scale for module in adapters], pipeline.head
         try:
@@ -2635,7 +2578,7 @@ class ClefNetwork(nn.Module):
         return mx.stop_gradient(logits)
 
     def permuted_item(self, item, rng):
-        """`item` with its questions in an order drawn from `rng` and the prompt encoded again; as it is when it holds no `source`."""
+        """`item` with its questions shuffled by `rng` and the prompt encoded again; unchanged without a `source`."""
         source = item.get("source")
         if source is None:
             return item
@@ -2653,8 +2596,7 @@ class ClefNetwork(nn.Module):
 def clef_training_network(
     pipeline, full_finetuning = False, r = 64, lora_alpha = 64, target_modules = "all-linear", gradient_checkpointing = True, origin = None, **lora
 ):
-    """Returns ClefNetwork; float32 head always trains; decoder whole if full_finetuning, else LoRA;
-    adapter-loaded Clefs ignore r, lora_alpha, target_modules; origin allows adapter saves."""
+    """The head always trains; a Clef loaded from adapters ignores r, lora_alpha and target_modules."""
     _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modules, **lora)
     pipeline.head.unfreeze()
     network = ClefNetwork(pipeline, gradient_checkpointing, origin)
@@ -2671,7 +2613,7 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
     if full_finetuning and getattr(pipeline.model, "_base_weights", None):
         # Phi-4-multimodal sets its decoder weights for each input's modality, over what training changed.
         raise ValueError("Unsloth: this model swaps its decoder weights for each input's modality, so it trains through LoRA adapters only; pass full_finetuning = False.")
-    # Layer-local, as the LoRA resolver matches targets: by leaf, parent, whole name or alias (`gate_proj` -> `gate_up_proj`).
+    # Layer-local names, as the LoRA resolver matches targets.
     stacked = {name for layer in _mlx_language_layers(pipeline.model) for name, module in layer.named_modules() if "SwitchLinear" in type(module).__name__}
 
     def reaches(targets):
@@ -2695,12 +2637,12 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
     else:
         named = [target_modules] if isinstance(target_modules, str) else list(target_modules or ())
         if target_modules is None or "all-linear" in named:
-            # Expanded here as the loader would, without the stacked experts; names given beside it are kept.
+            # Expanded here as the loader would, without the stacked experts.
             defaults = [name for name in _CLEF_LORA_TARGETS if not reaches({name})]
             named = [name for name in named if name != "all-linear"]
             target_modules = defaults + [name for name in named if name not in defaults]
         if hit := reaches(set(named)):
-            # An adapter over the stacked experts of a mixture has no one checkpoint tensor to be merged into, in any layout.
+            # An adapter over a mixture's stacked experts has no one checkpoint tensor to be merged into.
             raise ValueError(f"Unsloth: adapters on the stacked experts of a mixture cannot be saved; target_modules reaches {hit}.")
         # Checkpointing is applied around each run instead, so it is gone again when the model serves.
         FastMLXModel.get_peft_model(
@@ -2737,7 +2679,6 @@ def _clef_score_questions(item):
 
 
 class _ClefStep:
-    """How the trainer runs a Clef: one record (a prompt holding all its questions) at a time, averaged over questions."""
 
     def __init__(self, network, objective = None, reference = None):
         self.network, self.objective = network, objective
@@ -2778,7 +2719,7 @@ class _ClefStep:
         total = sum(_clef_record_loss(self.network, *self._record_arguments(item, scale), capture) for item in items)
         if not outputs:
             return total, count
-        # One row per question, as wide as the batch's largest: -1e4 past a question's options and 0 in its target.
+        # One row per question, padded to the batch's widest: logits with -1e4, targets with 0.
         width = max(len(target) for item in items for target in item["targets"])
         logits, targets = np.full((count, width), -1e4, np.float32), np.zeros((count, width), np.float32)
         row = 0
@@ -2790,7 +2731,6 @@ class _ClefStep:
 
 
 def clef_logits(network, items):
-    """Eval-mode option logits of Clef training items: for each item, one float32 numpy array per question."""
     from .generate import generation_mode
 
     pipeline, out = network._pipeline, []
@@ -2810,13 +2750,11 @@ def clef_logits(network, items):
 
 
 def clef_option_keys(pipeline, question):
-    """The option keys of one Clef question, in the order of its logits."""
     return [key for key, _ in pipeline._parse_questions({"question": question})[0].options]
 
 
 def clef_training_item(pipeline, state, questions, max_length = None, images = None, audio = None):
-    """Tokenizes a record as a Clef item; caller adds clef_option_keys targets; images PIL or data
-    URLs merged with state images; audio data URLs or {array, sampling_rate} at 16 kHz mono."""
+    """The caller adds targets over clef_option_keys; decoded audio must be 16 kHz mono."""
     parsed = pipeline._parse_questions(questions)
     given = list(images or ())
     urls = _image_urls(state, [image for image in given if isinstance(image, str)])
@@ -2859,7 +2797,6 @@ def _clips(audio):
 
 
 class D1Network(nn.Module):
-    """A loaded d1's model as the parameter tree the trainer optimizes; a record trains as `ClefNetwork`'s do."""
 
     def __init__(self, pipeline, gradient_checkpointing = True):
         super().__init__()
@@ -2874,7 +2811,6 @@ class D1Network(nn.Module):
 
 
 def d1_training_network(pipeline, full_finetuning = False, r = 64, lora_alpha = 64, target_modules = "all-linear", gradient_checkpointing = True, **lora):
-    """Prepare a d1 for training: its decoder trains whole under full_finetuning, else via LoRA."""
     if pipeline._backbone not in _D1_TRAINABLE:
         raise ValueError(f"Unsloth: d1 training is for LFM3 checkpoints, not {pipeline._backbone!r}.")
     # The loss reads uncalibrated scores and a save drops the calibration, so answers during training must too.
@@ -2886,8 +2822,7 @@ def d1_training_network(pipeline, full_finetuning = False, r = 64, lora_alpha = 
 
 
 def d1_training_item(pipeline, state, questions, images = None, audio = None):
-    """Tokenize one record for a d1, its questions read in one row as `set` attention trained them; the caller adds
-    targets over clef_option_keys. Images are PIL or data URLs, audio clips data URLs or {array, sampling_rate} at 16 kHz mono."""
+    """The caller adds targets over clef_option_keys; decoded audio must be 16 kHz mono."""
     from mlx_vlm.models.d1_lfm3_vl.d1 import pack_set
     from mlx_vlm.models.d1_lfm3_vl.prompt import prefix_text, question_header, suffix_layout
 
@@ -2920,7 +2855,6 @@ def _d1_media(item):
 
 
 def _d1_logits(pipeline, item):
-    """One logit per option of the record, in question order, as the engine reads them at the answer slots."""
     from mlx_vlm.models.d1_lfm3_vl.prompt import readout_table
 
     model, engine = pipeline.model, pipeline.model.engine
@@ -2936,7 +2870,6 @@ def _d1_logits(pipeline, item):
 
 
 def d1_answer(pipeline, question, probabilities):
-    """A question's answer from its probabilities by option key, as a d1 is served."""
     parsed = pipeline._parse_questions({"question": question})[0]
     return pipeline._format_answer(parsed, [[math.log(max(float(probabilities[key]), 1e-300)) for key, _ in parsed.options]])
 
@@ -2952,7 +2885,7 @@ def save_d1_model(pipeline, folder, source = None, temperatures = None):
             if item.is_file() and not item.name.startswith(".") and item.name not in ("README.md", "calibration.json", "config.json") and not (staging / item.name).exists():
                 shutil.copyfile(item, staging / item.name)
         if temperatures:
-            # Its calibration names a choice by size and a score by its levels; every score is what is left to the default.
+            # d1 calibration names a choice by size; scores fall to the default.
             buckets = {"noul": temperatures["noul"], **{f"choice:{size}": temperatures["choice"] for size in ("small", "mid", "large", "inventory")}}
             (staging / "calibration.json").write_text(json.dumps({"temperatures": buckets, "default": temperatures["score"]}), encoding = "utf-8")
         (staging / "config.json").write_text(json.dumps(_as_d1_config(_read_json(source / "config.json")), indent = 2), encoding = "utf-8")
@@ -2981,7 +2914,6 @@ def _item_logits(pipeline, item, output = None):
 
 
 def decision_logits(model, items, pad_token_id, batch_size = 16):
-    """Eval-mode logits of tokenized decisions: one float32 numpy row per item, as long as its options."""
     step, out = _LayerwiseStep(model), [None] * len(items)
     order = sorted(range(len(items)), key = lambda i: -len(items[i]["input_ids"]))
     was_training = model.training

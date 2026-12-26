@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# GPT-OSS eval / generate runs flex attention with sinks on a BlockMask built from absolute positions.
 from __future__ import annotations
 
 import json
@@ -28,12 +14,12 @@ import torch
 
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason = "flex inference path is CUDA only")
 _CASES = [
-    (13, 0, 0, 13),     # prefill
+    (13, 0, 0, 13),
     (1, 12, 0, 16),     # decode into a static cache: slots 13..15 not written yet
     (1, 20, 16, 5),     # decode on a rolled sliding layer
-    (4, 13, 0, 17),     # multi-token continuation
-    (1, 0, 0, 1),       # fresh one-token prompt
-    (5, 8, 0, 32),      # chunked prefill into a static cache
+    (4, 13, 0, 17),
+    (1, 0, 0, 1),
+    (5, 8, 0, 32),
 ]
 
 
@@ -57,8 +43,7 @@ def _padding(total, device):
 @pytest.mark.parametrize("window", [None, 5])
 @pytest.mark.parametrize("q_len,q_offset,kv_offset,kv_len", _CASES)
 def test_mask_positions_cpu(monkeypatch, form, window, q_len, q_offset, kv_offset, kv_len):
-    # Positions only, on any host: the BlockMask must equal causal & window & padding at absolute positions and not
-    # alias the given offset (StaticLayer passes its live cumulative_length, bumped before attention).
+    # The mask must not alias the offset: StaticLayer bumps its live cumulative_length before attention.
     from torch.nn.attention.flex_attention import create_block_mask, create_mask
     from transformers.masking_utils import causal_mask_function, sliding_window_causal_mask_function
     import unsloth_zoo.flex_attention.utils as U
@@ -90,7 +75,7 @@ def test_mask_positions_cpu(monkeypatch, form, window, q_len, q_offset, kv_offse
 
 
 def test_row_dependent_mask_keeps_per_row_blocks_cpu(monkeypatch):
-    # Packed documents make mask_function row dependent: block layout must be per row even without padding.
+    # Packed documents make mask_function row dependent, so block layout must be per row.
     from torch.nn.attention.flex_attention import create_block_mask, create_mask
     import unsloth_zoo.flex_attention.utils as U
     monkeypatch.setattr(U, "compiled_create_block_mask",
@@ -135,8 +120,7 @@ def _block_layout(block_mask, T):
                                                     (599, 0, 600), (300, 296, 5), (40, 0, 41)])
 @pytest.mark.parametrize("tensor_offset", [True, False])
 def test_decode_lists_only_reachable_blocks_cpu(monkeypatch, window, q_pos, kv_offset, kv_len, tensor_offset):
-    # Decode on a static cache: kv_length is the cache size, but only blocks up to the query's slot can hold visible
-    # keys; listed blocks must cover them all, since mask_mod runs only inside listed blocks.
+    # mask_mod runs only inside listed blocks, so they must cover all visible keys.
     from torch.nn.attention.flex_attention import create_mask
     from transformers.masking_utils import causal_mask_function, sliding_window_causal_mask_function
     import unsloth_zoo.flex_attention.utils as U
@@ -167,7 +151,6 @@ def test_decode_lists_only_reachable_blocks_cpu(monkeypatch, window, q_pos, kv_o
 
 
 def _oracle(q, k, v, allowed, sinks, scale):
-    # fp32 dense reference: softmax over [visible keys, sink], rows with no visible key give 0.
     groups = q.shape[1] // k.shape[1]
     k = k.double().repeat_interleave(groups, 1)
     v = v.double().repeat_interleave(groups, 1)
@@ -183,7 +166,7 @@ class _Attn(torch.nn.Module):
         super().__init__()
         self.num_key_value_groups = heads // kv_heads
         self.scaling = head_dim ** -0.5
-        # Distinct sink per query head, so a sink broadcast over KV heads shows up.
+        # A distinct sink per query head exposes a sink broadcast over KV heads.
         self.sinks = torch.nn.Parameter(torch.linspace(-2.0, 3.0, heads))
 
 
@@ -230,8 +213,7 @@ def test_inference_matches_fp32_sink_oracle(window, q_len, q_offset, kv_offset, 
 
     assert out.shape == (B, q_len, H, D)
     assert torch.isfinite(out).all()
-    # q_len 1 runs flex_decoding (exact fp32); longer queries run the forced flex kernel, which rounds fp32 like TF32
-    # once mask_mod reads a captured tensor (~1e-3 on unit-scale values).
+    # q_len 1 runs exact fp32 flex_decoding; longer queries' flex kernel rounds like TF32 here.
     atol = 2e-5 if q_len == 1 else 4e-3
     torch.testing.assert_close(out.double(), ref, atol = atol, rtol = 1e-4)
     empty = ~allowed.any(-1)
@@ -438,7 +420,7 @@ def test_layers_split_across_two_gpus(runs, two_gpu, cache):
 
 
 def test_inference_gates_cpu(monkeypatch):
-    # torch < 2.6 BlockMasks (no seq_lengths) keep eager inference; transformers >= 5.21 calls .contiguous() on masks.
+    # torch < 2.6 BlockMasks lack seq_lengths; transformers >= 5.21 calls .contiguous() on masks.
     import unsloth_zoo.temporary_patches.gpt_oss as G
     from torch.nn.attention.flex_attention import BlockMask
     monkeypatch.setattr(G, "_GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED", True)
@@ -450,14 +432,14 @@ def test_inference_gates_cpu(monkeypatch):
     block_mask = BlockMask.from_kv_blocks(torch.ones(1, 1, 1, dtype = torch.int32), torch.zeros(1, 1, 1, 1, dtype = torch.int32))
     assert block_mask.contiguous() is block_mask
     assert block_mask.to("cpu").kv_num_blocks.device.type == "cpu"
-    # accelerate moves masks with .to(): GPT-OSS masks rebuild themselves (captured tensors included) per device.
+    # accelerate moves masks with .to(), so GPT-OSS masks rebuild themselves per device.
     from transformers.masking_utils import causal_mask_function
     import unsloth_zoo.flex_attention.utils as U
     monkeypatch.setattr(U, "compiled_create_block_mask", None, raising = False)
     ours = G._gpt_oss_flex_mask(batch_size = 1, q_length = 1, kv_length = 8, q_offset = 7, mask_function = causal_mask_function,
                                 attention_mask = torch.ones(1, 8, dtype = torch.long), device = "cpu")
     assert ours.to("cpu") is ours and ours.to(torch.device("cpu")) is ours
-    # The per-device cache must not keep the mask alive: dropping it frees it without the cyclic collector.
+    # The per-device cache must not keep the mask alive.
     import gc, weakref
     other = ours.to("meta")
     assert other.kv_num_blocks.device.type == "meta" and ours.to("meta") is other
@@ -471,8 +453,7 @@ def test_inference_gates_cpu(monkeypatch):
 
 
 def test_decode_padding_layout_is_stable_as_the_window_rolls_cpu(monkeypatch):
-    # Graph-contract tensors must keep shape and stride as the window rolls, or each step
-    # re-captures.
+    # Graph-contract tensors must keep shape and stride as the window rolls, or steps re-capture.
     from torch.nn.attention.flex_attention import create_block_mask
     from transformers.masking_utils import sliding_window_causal_mask_function
     import unsloth_zoo.flex_attention.utils as U
@@ -481,7 +462,6 @@ def test_decode_padding_layout_is_stable_as_the_window_rolls_cpu(monkeypatch):
                         raising = False)
     import unsloth_zoo.temporary_patches.gpt_oss as G
     from unsloth_zoo.temporary_patches.gpt_oss import _gpt_oss_flex_mask
-    # A graph-planned generate() with flex decode: the builder publishes the graph contract.
     monkeypatch.setattr(G, "_gpt_oss_in_graph_generate", lambda: True)
     monkeypatch.setattr(G, "_gpt_oss_graph_decode_attention", lambda: "flex")
     layouts = []

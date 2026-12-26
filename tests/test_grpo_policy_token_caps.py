@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The GRPO policy pass must keep packing and PrefixGrouper within one padded mini-batch's tokens (a batch over it
-packs in several bins of whole rows), and keep both off when forwards are collective (sharded FSDP2), so every rank
-runs the same forwards."""
 
 import collections
 import importlib.util
@@ -43,7 +26,7 @@ ROWS, L = _IDS.shape
 
 
 class _Model(torch.nn.Module):
-    """Position-local, so packed, grouped and per-row forwards agree; records every forward."""
+    """Position-local, so packed, grouped and per-row forwards agree."""
 
     def __init__(self):
         super().__init__()
@@ -89,13 +72,12 @@ def _env(monkeypatch):
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "1")
-    # grpo_accumulated_loss memoises its PrefixGrouper helpers on itself: start unset, restore after.
+    # grpo_accumulated_loss memoises PrefixGrouper helpers on itself: start unset, restore after.
     monkeypatch.setattr(rr.grpo_accumulated_loss, "_pg_funcs", None, raising = False)
 
 
 def _load_prefix_grouper():
-    """unsloth's PrefixGrouper module from its own file: importing the unsloth package can hit an import cycle on
-    CPU-only hosts, and only the layout builder is needed."""
+    """Load the module from its file: importing unsloth can hit an import cycle on CPU-only hosts."""
     spec = importlib.util.find_spec("unsloth")
     if spec is None or not spec.submodule_search_locations:
         pytest.skip("needs unsloth's PrefixGrouper")
@@ -116,7 +98,6 @@ def _load_prefix_grouper():
 
 
 def _prefix_grouper(monkeypatch):
-    """PrefixGrouper with the real layout builder, no token-ratio gate and no verify (trusted at once)."""
     pg = _load_prefix_grouper()
     build = lambda *a, **k: pg.build_group_layout(*a, apply_tokr_gate = False, **k)
     funcs = (build, lambda model = None: True, lambda: False, pg.tol_ok, pg.TOL_KILL)
@@ -153,7 +134,6 @@ def test_packing_bins_are_whole_rows_within_the_cap():
 
 
 def test_reverify_rows_come_from_multi_row_bins():
-    # lengths [14, 14, 6, 6, 14] under a 14-token cap: only rows 2 and 3 share a forward.
     lengths, counts = [14, 14, 6, 6, 14], [4, 4, 4, 4, 4]
     bins = rr.grpo_packing_bins(lengths, 14)
     assert bins == [(0, 1), (1, 2), (2, 4), (4, 5)]
@@ -165,7 +145,6 @@ def test_reverify_rows_come_from_multi_row_bins():
 
 
 def test_unsafe_length_applies_to_the_longest_bin(monkeypatch):
-    # An unsafe mark above every bin's tokens (but below the whole batch's) keeps packing on.
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     model = _Model()
     model._unsloth_seq_packing_grad_ok = True
@@ -177,16 +156,14 @@ def test_unsafe_length_applies_to_the_longest_bin(monkeypatch):
 
 def test_packing_stays_within_the_mini_batch(monkeypatch):
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
-    # 6 splits: one row per forward. Single-row bins cannot test cross-row isolation, so unverified packing does
-    # not run them: the padded loop does.
+    # Unverified packing does not run single-row bins, which cannot test cross-row isolation.
     calls = _run(mini_batch = ROWS)
     assert all(kind == "padded" for kind, _ in calls), calls
     assert max(n for _, n in calls) <= L, calls
 
 
 def test_single_row_bins_never_widen_the_trusted_envelope(monkeypatch):
-    # Already trusted packing (verified before): single-row bins run packed, but they verify nothing about
-    # cross-row isolation, so a later multi-row bin of the same length is verified again, not trusted.
+    # Single-row bins verify no cross-row isolation, so a later multi-row bin is verified again.
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     model = _Model()
     model._unsloth_seq_packing_grad_ok = True
@@ -197,11 +174,10 @@ def test_single_row_bins_never_widen_the_trusted_envelope(monkeypatch):
     calls = _run(mini_batch = 2, model = model)
     packed = [n for kind, n in calls if kind == "packed"]
     assert packed[:2] == [sum(_REAL[:4]), sum(_REAL[4:])], calls
-    assert any(kind == "padded" for kind, _ in calls), calls  # the per-row verify forwards ran
+    assert any(kind == "padded" for kind, _ in calls), calls
 
 
 def test_a_failing_bin_releases_the_finished_bins(monkeypatch):
-    # An OOM in the second packed bin: the first bin's graph must not stay alive through the padded fallback.
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     import gc
     import weakref
@@ -210,7 +186,6 @@ def test_a_failing_bin_releases_the_finished_bins(monkeypatch):
         pass
 
     class _Keep(torch.autograd.Function):
-        # Identity whose backward context holds a sentinel: it lives exactly as long as the bin's graph.
         @staticmethod
         def forward(ctx, x, sentinel):
             ctx.sentinel = sentinel
@@ -245,8 +220,6 @@ def test_a_failing_bin_releases_the_finished_bins(monkeypatch):
 
 
 def test_batch_over_the_mini_batch_packs_in_bins(monkeypatch):
-    # 2 splits of 3 rows: 36 real tokens over a 24-token mini-batch. Two packed forwards of whole rows
-    # replace the padded loop, with the loss and gradients of one packed forward over the whole batch.
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     assert sum(_REAL) > 3 * L
     binned, whole = {}, {}
@@ -267,7 +240,6 @@ def test_packing_still_runs_when_it_fits(monkeypatch):
 
 
 def test_prefix_grouper_stays_within_the_mini_batch(monkeypatch):
-    # The grouped layout is over the cap, so it is declined; packing then runs one row per forward.
     _prefix_grouper(monkeypatch)
     calls = _run(mini_batch = ROWS)
     assert "grouped" not in [kind for kind, _ in calls], calls
@@ -284,7 +256,6 @@ def _collective(monkeypatch, fsdp2 = True):
     if fsdp2:
         monkeypatch.setattr(rr, "grpo_forwards_are_collective", lambda model: True)
         return
-    # DeepSpeed ZeRO-3 on 2 ranks: a live ZeRO-3 config and an initialised 2-rank group.
     import torch.distributed as dist
     import unsloth_zoo.temporary_patches.utils as tp_utils
     monkeypatch.setattr(tp_utils, "zero3_partitioned_training", lambda: True)
@@ -295,8 +266,7 @@ def _collective(monkeypatch, fsdp2 = True):
 @pytest.mark.parametrize("fsdp2", [True, False], ids = ["fsdp2", "zero3"])
 @pytest.mark.parametrize("prefix_grouper", [True, False], ids = ["pg", "packing"])
 def test_rank_local_forwards_are_off_when_forwards_are_collective(monkeypatch, fsdp2, prefix_grouper):
-    """Sharded FSDP2 / ZeRO-3 forwards all-gather: a rank that packs or groups runs a different
-    forward count, so collectives hang; forward count must equal the split count for any batch."""
+    """Sharded FSDP2 / ZeRO-3 forwards all-gather: unequal forward counts across ranks hang."""
     if prefix_grouper:
         _prefix_grouper(monkeypatch)
     else:

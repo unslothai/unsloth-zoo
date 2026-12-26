@@ -1,15 +1,14 @@
-"""Autodetect template-source tests; skip, never fail, without tokenizer cache or unsloth_zoo."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_shim():
-    # Lets unsloth_zoo.mlx.trainer import on Linux+CUDA (treats itself as Apple).
+    # Lets unsloth_zoo.mlx.trainer import on Linux.
     from mlx_simulation import simulate_mlx_on_torch
     simulate_mlx_on_torch()
 
 
-# ChatML vs Mistral-INST: two templates with unmistakably different markers.
 CHATML = (
     "{%- for m in messages %}"
     "{%- if m['role'] == 'user' %}{{ '<|im_start|>user\n' + m['content'] + '<|im_end|>\n' }}"
@@ -26,7 +25,6 @@ INST = (
 
 
 def _new_tok():
-    """A small tokenizer cached offline, with ChatML-ish specials; None if absent."""
     from transformers import AutoTokenizer
     for repo in ("hf-internal-testing/llama-tokenizer", "Qwen/Qwen2.5-0.5B-Instruct"):
         try:
@@ -48,7 +46,6 @@ def _new_tok_none():
 
 
 def _load():
-    """Import the MLX trainer + shared auto-detect helper, skipping if unavailable."""
     if _new_tok() is None:
         pytest.skip("no tokenizer cached offline")
     try:
@@ -80,7 +77,6 @@ class _Trainer:
 
 
 class _ProcessorOnly:
-    """VLM processor whose chat template lives only on the processor (inner tokenizer has none)."""
     def __init__(self, inner_tok, render_tok):
         self.tokenizer = inner_tok
         self.image_processor = object()
@@ -92,7 +88,6 @@ class _ProcessorOnly:
 
 
 def test_text_override_detects_from_configured_template():
-    """Issue 2: with args.chat_template set, detect markers from the override."""
     T, get_parts = _load()
 
     native = _new_tok(); native.chat_template = CHATML
@@ -115,15 +110,13 @@ def test_text_override_detects_from_configured_template():
 
 
 def test_vlm_processor_only_template_is_used_for_detection():
-    """Issue 1: a processor-only template must drive auto-detection, not the unwrapped inner tokenizer, which would raise 'No chat_template'."""
     T, get_parts = _load()
 
     inner = _new_tok(); inner.chat_template = None
     render = _new_tok(); render.chat_template = INST
     proc = _ProcessorOnly(inner, render)
-    expected = get_parts(proc)  # e.g. ('[INST]', '[/INST]')
+    expected = get_parts(proc)
 
-    # OLD behavior: unwrapping to the inner tokenizer loses the template.
     resolved = T._resolve_response_mask_tokenizer(proc)
     assert resolved is inner
     with pytest.raises(Exception):
@@ -139,7 +132,6 @@ def test_vlm_processor_only_template_is_used_for_detection():
 
 
 def test_vlm_override_aligns_with_who_applies_the_mask():
-    """VLM detection uses the processor that renders the masked batches: the tokenizer= override when return_function=True, else trainer.processor."""
     T, get_parts = _load()
 
     trainer_proc = _ProcessorOnly(_new_tok_none(), _new_tok_with(CHATML))
@@ -150,14 +142,12 @@ def test_vlm_override_aligns_with_who_applies_the_mask():
     detect = T._resolve_autodetect_template_source(tr, override_proc, resolved, return_function=True)
     assert detect is override_proc
 
-    # return_function=False: the trainer renders batches with trainer.processor, so detect from it; otherwise the mask
-    # is built for one template and applied to another.
+    # With return_function=False the trainer renders batches with trainer.processor.
     detect = T._resolve_autodetect_template_source(tr, override_proc, resolved, return_function=False)
     assert detect is trainer_proc
 
 
 def test_explicit_markers_bypass_template_resolution():
-    """Explicit instruction/response parts need no template: the wrapper must not require a chat_template and must still return a working mask function."""
     T, _ = _load()
     inner = _new_tok(); inner.chat_template = None
     proc = _ProcessorOnly(inner, _new_tok())
@@ -178,7 +168,7 @@ MISTRAL = (
 
 
 def test_headerless_template_marker_excludes_eos():
-    """A headerless template (add_generation_prompt is a no-op) must reach the fallback and detect [INST] without gluing the preceding eos into instruction_part."""
+    """add_generation_prompt is a no-op here, so detection must reach the fallback."""
     _, get_parts = _load()
     tok = _new_tok(); tok.chat_template = MISTRAL
     ins, res = get_parts(tok)
@@ -195,8 +185,7 @@ HEADER_EOS = (
 
 
 def test_header_equals_respgap_strips_eos_from_instruction_marker():
-    """When the generation prompt equals the assistant header and only assistant turns carry eos, the instruction marker
-    must not glue that eos on, or non-final assistant eos gets masked."""
+    """Gluing eos onto the instruction marker would mask non-final assistant eos."""
     _, get_parts = _load()
     tok = _new_tok()
     tok.add_special_tokens({"additional_special_tokens": ["<|user|>", "<|assistant|>"]})
@@ -207,7 +196,6 @@ def test_header_equals_respgap_strips_eos_from_instruction_marker():
 
 
 def test_chat_template_override_clears_stale_cached_markers():
-    """A chat_template override must drop markers cached from a prior Unsloth template so the HF helper re-detects instead of masking with the old markers."""
     T, _ = _load()
     tok = _new_tok(); tok.chat_template = CHATML
     tok._unsloth_input_part = "OLD_USER"; tok._unsloth_output_part = "OLD_ASST"
@@ -219,7 +207,6 @@ def test_chat_template_override_clears_stale_cached_markers():
 
 
 def test_unsloth_template_override_preserves_fresh_markers(monkeypatch):
-    """Unsloth template override keeps fresh markers and drops stale ones before it applies."""
     T, _ = _load()
     tok = _new_tok(); tok.chat_template = CHATML
     tok._unsloth_input_part = "STALE_U"; tok._unsloth_output_part = "STALE_A"
@@ -232,16 +219,15 @@ def test_unsloth_template_override_preserves_fresh_markers(monkeypatch):
     tr = _Trainer(tok, _Args(chat_template="some-unsloth-template"))
     resolved = T._resolve_response_mask_tokenizer(tok)
     out = T._resolve_autodetect_template_source(tr, tok, resolved)
-    assert out._unsloth_input_part == "FRESH_U"   # not cleared after the override set it
+    assert out._unsloth_input_part == "FRESH_U"
     assert out._unsloth_output_part == "FRESH_A"
 
 
 def test_processor_template_preferred_over_inner_when_both_present():
-    """When both the processor and its inner tokenizer carry a chat_template, detection must render with the processor's, which is what VLM batching uses."""
     _, get_parts = _load()
     proc = _ProcessorOnly(_new_tok_with(CHATML), _new_tok_with(INST))
-    proc.tokenizer.chat_template = CHATML   # inner tokenizer ALSO has a (different) template
-    assert get_parts(proc) == get_parts(_new_tok_with(INST))  # processor (INST) wins
+    proc.tokenizer.chat_template = CHATML
+    assert get_parts(proc) == get_parts(_new_tok_with(INST))
 
 
 if __name__ == "__main__":

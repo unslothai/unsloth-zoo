@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""grpo_accumulated_loss must not autocast when Unsloth turned autocast off (float32 training on a T4 / V100)."""
 import types
 
 import pytest
@@ -77,13 +63,12 @@ def _autocast_seen(monkeypatch, **trainer_attrs):
 
 
 def test_autocast_off_is_honoured_even_with_a_dtype_set(monkeypatch):
-    # rl_replacements.py _unsloth_grpo_autocast: precision "no" -> _autocast_enabled False, _autocast_dtype bfloat16.
     assert not _autocast_seen(monkeypatch, _autocast_dtype = torch.bfloat16, _autocast_enabled = False)
 
 
 @pytest.mark.parametrize("trainer_attrs", [
     {"_autocast_dtype": torch.bfloat16, "_autocast_enabled": True},
-    {"_autocast_dtype": torch.bfloat16},  # an older unsloth that never sets _autocast_enabled
+    {"_autocast_dtype": torch.bfloat16},  # older unsloth never sets _autocast_enabled
 ])
 def test_autocast_on_still_autocasts(monkeypatch, trainer_attrs):
     assert _autocast_seen(monkeypatch, **trainer_attrs)

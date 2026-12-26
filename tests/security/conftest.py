@@ -1,4 +1,4 @@
-"""Autouse blocker refuses non-loopback socket.connect(); function scope, session broke tests."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 
-# Add the repo root to sys.path so scripts/ imports as a package and tests can grab scanner constants (root is two levels above this file).
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -33,7 +32,6 @@ def _is_loopback(host: str | bytes) -> bool:
 
 
 class _BlockedSocket(socket.socket):
-    """Socket subclass that refuses any non-loopback connect()."""
 
     def connect(self, address):  # type: ignore[override]
         host = None
@@ -61,7 +59,6 @@ class _BlockedSocket(socket.socket):
 
 @pytest.fixture(scope = "function", autouse = True)
 def network_blocker():
-    """Function-scoped: session scope leaked the socket patch into every network-using test."""
     original = socket.socket
     socket.socket = _BlockedSocket  # type: ignore[assignment]
     try:

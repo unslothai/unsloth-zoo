@@ -1,25 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ROCm RDNA GEMM backend choice (rocBLAS vs hipBLASLt).
+"""ROCm RDNA GEMM backend choice; a TORCH_BLAS_PREFER_HIPBLASLT / _CUBLASLT pin always wins."""
 
-UNSLOTH_ROCM_PREFER_ROCBLAS: ``1`` rocBLAS, ``0`` hipBLASLt, unset = rocBLAS at import, then hipBLASLt for training
-only where measured faster (gfx1151, Linux, HIP >= 7.13, 16-bit LoRA; not full finetuning, ROCm 7.12 or Windows).
-A TORCH_BLAS_PREFER_HIPBLASLT / TORCH_BLAS_PREFER_CUBLASLT pin always wins."""
-
+import contextlib
 import os
 import sys
 
@@ -44,6 +28,7 @@ __all__ = [
     "training_backend",
     "set_blas_backend",
     "apply_training_blas_backend",
+    "generation_blas",
     "ROCM_BLAS_STATE",
 ]
 
@@ -55,6 +40,8 @@ RDNA_ARCHES = frozenset({
     "gfx1100", "gfx1101", "gfx1102", "gfx1103",
     "gfx1150", "gfx1151", "gfx1152", "gfx1200", "gfx1201",
 })
+# The graphics part of older Ryzen processors (Vega), often visible beside a Radeon card.
+VEGA_IGPU_ARCHES = frozenset({"gfx902", "gfx909", "gfx90c"})
 # Measured archs only; widen with evidence.
 HIPBLASLT_TRAINING_ARCHES = frozenset({"gfx1151"})
 HIPBLASLT_TRAINING_MIN_HIP = (7, 13)
@@ -63,7 +50,6 @@ ROCM_BLAS_STATE = {}
 
 
 def prefer_rocblas_flag(environ = None):
-    """True / False for an explicit UNSLOTH_ROCM_PREFER_ROCBLAS, None when unset or unrecognised."""
     value = (environ if environ is not None else os.environ).get(ENV)
     if value is None:
         return None
@@ -84,7 +70,7 @@ def _user_pinned(environ):
 
 
 def import_backend(arch, environ = None):
-    """Backend to select when unsloth_zoo is imported: "rocblas", "hipblaslt" or None (leave torch alone)."""
+    """Backend to select at unsloth_zoo import: "rocblas", "hipblaslt" or None (leave torch alone)."""
     environ = environ if environ is not None else os.environ
     if arch not in RDNA_ARCHES or _user_pinned(environ):
         return None
@@ -120,7 +106,7 @@ def training_backend(arch, environ = None, user_pinned = None, hip_version = Non
 
 
 def set_blas_backend(torch_module, backend):
-    """True only if preferred_blas_library() reads the backend back: Windows ROCm torch ignores the setter."""
+    """True only if the backend reads back: Windows ROCm torch ignores the setter."""
     setter = getattr(getattr(torch_module, "backends", None), "cuda", None)
     setter = getattr(setter, "preferred_blas_library", None)
     if not callable(setter):
@@ -147,16 +133,35 @@ def _arch_name(props):
     return str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip()
 
 
-def rocm_arch(torch_module):
-    """Arch for the process-wide BLAS choice over every visible device: "" if any is not RDNA, else an unmeasured
-    arch if any, so the hipBLASLt training default needs every device measured."""
+def _model_cards(model):
+    try:
+        return sorted({p.device.index for p in model.parameters() if p.device.type == "cuda"})
+    except Exception:
+        return []
+
+
+def visible_archs(torch_module):
+    """The chips of all visible cards of a ROCm torch."""
+    try:
+        if not is_rocm_torch(torch_module):
+            return set()
+        cuda = torch_module.cuda
+        return {_arch_name(cuda.get_device_properties(i)) for i in range(int(cuda.device_count()))}
+    except Exception:
+        return set()
+
+
+def rocm_arch(torch_module, cards = None):
+    """"" if any card is not RDNA (an older Ryzen iGPU beside another card is ignored), else an unmeasured arch first."""
     try:
         if not is_rocm_torch(torch_module):
             return ""
         cuda = torch_module.cuda
         count = getattr(cuda, "device_count", None)
         count = max(int(count()), 1) if callable(count) else 1
-        archs = sorted({_arch_name(cuda.get_device_properties(i)) for i in range(count)})
+        archs = sorted({_arch_name(cuda.get_device_properties(i)) for i in cards or range(count)})
+        if not cards:
+            archs = [arch for arch in archs if arch not in VEGA_IGPU_ARCHES] or archs
     except Exception:
         return ""
     if len(archs) == 1:
@@ -181,11 +186,13 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
         torch_module = sys.modules.get("torch")
         if torch_module is None:
             return None
-    if "arch" not in ROCM_BLAS_STATE:
-        ROCM_BLAS_STATE["arch"] = rocm_arch(torch_module)
+    ROCM_BLAS_STATE["arch"] = rocm_arch(torch_module, _model_cards(model))
+    quantized = ROCM_BLAS_STATE["quantized"] = _is_quantized(model)
     backend = training_backend(ROCM_BLAS_STATE["arch"], user_pinned = ROCM_BLAS_STATE.get("user_pinned"),
                                hip_version = rocm_version(torch_module),
-                               full_finetuning = full_finetuning, quantized = _is_quantized(model))
+                               full_finetuning = full_finetuning,
+                               # An older unsloth does not enter generation_blas: its GRPO would generate slower.
+                               quantized = quantized and not generation_blas.wired)
     ROCM_BLAS_STATE["training"] = backend
     if backend is None:
         # The default switch is process-wide: undo it for out-of-scope training.
@@ -202,3 +209,31 @@ def apply_training_blas_backend(torch_module = None, model = None, full_finetuni
         print(f"Unsloth: ROCm {ROCM_BLAS_STATE['arch']} training GEMMs use {backend} "
               f"(set {ENV}=1 for rocBLAS).")
     return backend if applied else None
+
+
+_GENERATING = [0]
+
+
+@contextlib.contextmanager
+def _rocblas_for_generation():
+    torch_module = sys.modules.get("torch")
+    _GENERATING[0] += 1
+    try:
+        if _GENERATING[0] == 1:
+            set_blas_backend(torch_module, "rocblas")
+        yield
+    finally:
+        _GENERATING[0] -= 1
+        if _GENERATING[0] == 0 and ROCM_BLAS_STATE.get("auto_switched"):
+            set_blas_backend(torch_module, "hipblaslt")
+
+
+def generation_blas():
+    """rocBLAS during generate() if our default moved a quantized model to hipBLASLt, else no change."""
+    if _GENERATING[0] or (ROCM_BLAS_STATE.get("auto_switched") and ROCM_BLAS_STATE.get("quantized")):
+        return _rocblas_for_generation()
+    return contextlib.nullcontext()
+
+
+# Set by unsloth when its generate enters the scope.
+generation_blas.wired = False

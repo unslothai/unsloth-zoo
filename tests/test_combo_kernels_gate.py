@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Combo kernels on from torch 2.10 (incompatible gradient sizes on 2.6). CPU Inductor emits C++, so this proves
-the scheduler path and gradient sizes, not the Triton combo kernels."""
+"""CPU Inductor emits C++, so this does not prove the Triton combo kernels."""
 
 import inspect
 
@@ -79,7 +65,7 @@ def test_combo_kernels_forward_backward_matches_eager():
     Scheduler.create_combo_kernel_nodes = counted
     import torch._inductor.config as inductor_config
     try:
-        # A warm FX graph cache (another test compiled this graph) would skip the scheduler entirely.
+        # A warm FX graph cache would skip the scheduler entirely.
         with inductor_config.patch(force_disable_caches = True):
             compiled = torch.compile(block, fullgraph = True, dynamic = False, options = options)
             act = compiled(*inputs)

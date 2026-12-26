@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""transformers 5.x mamba_ssm kernels (package root or kernels hub) stay out of compiled graphs."""
 
 import os
 import sys
@@ -43,7 +28,7 @@ def _torch_reference(x, dt, A, B, C, chunk_size, **kwargs):
 
 @pytest.fixture
 def fake_mamba_ssm(monkeypatch):
-    """A mamba_ssm whose package root exports the kernel (the kernels-community layout)."""
+    """The package root exports the kernel, as in the kernels-community layout."""
     traced = []
 
     def mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size, **kwargs):
@@ -85,7 +70,6 @@ def test_package_root_kernel_is_not_traced(fake_mamba_ssm):
 
 
 def test_unpatched_kernel_is_traced_control(fake_mamba_ssm):
-    # Control: unpatched, Dynamo traces the kernel.
     decorated = _original_decorator()("mamba_chunk_scan_combined", "mamba_ssm")(_torch_reference)
     module = _modeling_module(decorated)
     torch._dynamo.reset()
@@ -95,7 +79,7 @@ def test_unpatched_kernel_is_traced_control(fake_mamba_ssm):
 
 
 def test_torch_reference_stays_compiled(monkeypatch):
-    monkeypatch.setitem(sys.modules, "mamba_ssm", None)  # not installed
+    monkeypatch.setitem(sys.modules, "mamba_ssm", None)
     decorated = _original_decorator()("mamba_chunk_scan_combined", "mamba_ssm")(_torch_reference)
     module = _modeling_module(decorated)
     if isinstance(decorated, torch.nn.Module):
@@ -149,7 +133,7 @@ print("REGEN_DISABLED", bool(found) and all(flag for _, _, flag in found))
 
 
 def test_disable_survives_source_regeneration(tmp_path):
-    # The compiled module re-emits the hub-decorated functions; they must stay disabled.
+    # The compiled module re-emits hub-decorated functions; they must stay disabled.
     pytest.importorskip("transformers.models.bamba.modeling_bamba")
     import subprocess
 

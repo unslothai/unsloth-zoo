@@ -1,6 +1,4 @@
-"""Env gates of GptOssExpertsBnb4bit._grouped_bnb4bit_ready: ON by default, OFF with UNSLOTH_GPTOSS_GROUPED=0, ON with
-UNSLOTH_COMPILE_DISABLE=1/partial; probe stays self-contained (compiler copies its source); no CUDA compute, but
-importing unsloth_zoo needs a torch accelerator."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import os
 from types import SimpleNamespace
 
@@ -28,13 +26,11 @@ _NF4_CODE = torch.linspace(-1, 1, 16)
 
 
 def _fake_expert_linear():
-    """LoRA-free bnb Linear4bit-like expert passing all readiness checks: Params4bit stays unquantized on CPU with a hand-built quant_state, so no GPU dequant runs."""
     w = Params4bit(
         torch.zeros(4, 32, 64, dtype=torch.bfloat16),
         requires_grad=False,
         quant_type="nf4",
     )
-    # Every field a real QuantState carries that the readiness format check reads.
     w.quant_state = SimpleNamespace(
         blocksize=64,
         shape=torch.Size([4, 32, 64]),
@@ -49,7 +45,7 @@ def _fake_expert_linear():
 
 @pytest.fixture
 def experts(monkeypatch):
-    # Hold the hardware/torch capability check True so only the env gates decide.
+    # Force the capability check True so only the env gates decide.
     monkeypatch.setattr(mu, "_check_torch_grouped_mm_supported", lambda: True)
     fe = SimpleNamespace(
         gate_up_projs=[_fake_expert_linear()],

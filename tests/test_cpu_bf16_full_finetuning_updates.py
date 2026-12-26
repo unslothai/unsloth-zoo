@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU full finetuning of bfloat16 weights through transformers' Trainer: an update below half a weight's bfloat16
-spacing still moves it on average (stochastic rounding), where torch's fused AdamW rounds it away. Norm weights at
-1.0 under lr 2e-5 are the extreme case: round to nearest never moves one."""
 
 import subprocess
 import sys
@@ -30,8 +13,7 @@ if not hasattr(torch, "_fused_adamw_"):
 
 
 def _bf16_matmul_runs():
-    """bfloat16 matmuls die with an illegal instruction on some CPUs (Windows x64 torch on AVX2 AMD): probe in a
-    child, as the CPU loader does before it picks bfloat16."""
+    """Some CPUs crash on bfloat16 matmul, so probe in a child process."""
     code = "import torch; a = torch.ones(16, 16, dtype = torch.bfloat16); print(float((a @ a).sum()))"
     try:
         return subprocess.run([sys.executable, "-c", code], capture_output = True, timeout = 300).returncode == 0
@@ -44,8 +26,6 @@ if not _bf16_matmul_runs():
 
 
 def _train(tmp_path, monkeypatch, steps = 20):
-    """Full finetuning of a tiny bfloat16 Llama with the CPU trainer defaults at lr 2e-5; returns (norm weights
-    moved, norm weights, the torch optimizer)."""
     from transformers import LlamaConfig, LlamaForCausalLM, Trainer, TrainingArguments
     from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
     monkeypatch.setenv("UNSLOTH_CPU_SDPA_GQA", "0")
@@ -70,8 +50,7 @@ def _train(tmp_path, monkeypatch, steps = 20):
 
 
 def test_trainer_full_finetuning_moves_bfloat16_norm_weights(tmp_path, monkeypatch):
-    """At lr 2e-5 every norm-weight update is below half the bfloat16 spacing of 1.0: round to nearest leaves all
-    of them at exactly 1.0. About 20 x 2e-5 / 2**-7 = 5% move with stochastic rounding."""
+    """Round to nearest moves no norm weights."""
     moved, total, optimizer = _train(tmp_path, monkeypatch)
     assert moved > 0.01 * total
     assert getattr(optimizer, "_unsloth_cpu_sr_steps", 0) == 20

@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os
 
@@ -249,3 +236,37 @@ def test_gpu_packed_flex_matches_stock_forward_and_backward(patched, monkeypatch
     torch.testing.assert_close(results[mode][0], results["0"][0], atol = atol, rtol = 1e-3 if atol < 1e-3 else 5e-2)
     cos = torch.nn.functional.cosine_similarity(results[mode][1], results["0"][1], dim = 0)
     assert cos > (0.99999 if dtype == torch.float32 else 0.995), cos
+
+
+def test_compiled_doc_flex_attention_keeps_one_graph_across_lengths(patched, monkeypatch):
+    # Graph-break resumes restart from eager values, which need dynamic marks to avoid recompiles.
+    from torch._dynamo.testing import CompileCounter
+
+    monkeypatch.setenv("UNSLOTH_QWEN4_QSA_DOC_FLEX", "force")
+    model = _model(layers = 1)
+    attention = model.model.layers[0].self_attn
+    counter = CompileCounter()
+    torch._dynamo.reset()
+    compiled = torch.compile(attention, backend = counter, dynamic = None)
+    frames = []
+    for lengths in ([20, 7, 13], [25, 9, 30], [11, 33, 6, 17]):
+        docs = _docs(lengths)
+        ids = torch.cat(docs)[None]
+        cu = torch.tensor([0] + lengths).cumsum(0).int()
+        pos = torch.cat([torch.arange(n) for n in lengths]).view(1, 1, -1).expand(3, 1, -1)
+        hidden = model.model.embed_tokens(ids).detach()
+        counts = modeling.create_compression_mask(
+            config = model.config, inputs_embeds = hidden, attention_mask = None, cu_seq_lens_q = cu)
+        rope = model.model.rotary_emb(hidden, pos)
+        # As the block compiler marks a layer's inputs (sequence dims and the counts mask).
+        torch._dynamo.maybe_mark_dynamic(hidden, 1)
+        torch._dynamo.maybe_mark_dynamic(counts, counts.dim() - 1)
+        for t in rope:
+            torch._dynamo.maybe_mark_dynamic(t, t.dim() - 2)
+        stats = dict(zoo.QWEN4_QSA_DOC_FLEX_STATS)
+        with torch.no_grad():
+            compiled(hidden, rope, attention_mask = counts)
+        assert zoo.QWEN4_QSA_DOC_FLEX_STATS["flex"] - stats["flex"] == 1
+        frames.append(counter.frame_count)
+    torch._dynamo.reset()
+    assert frames[1] == frames[0] and frames[2] == frames[0], frames

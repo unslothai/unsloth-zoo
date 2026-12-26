@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""An fp32 lm_head on a 16-bit CUDA head projects with a float32-out GEMM (aten::mm.dtype), never a float32 copy of
-the head: the non-fused scorer and the kept-set scorer route through fp32_out_linear, and its backward matches the
-float32-copy path. The CPU tests stand in for mm.dtype (CUDA / ROCm only); the CUDA test runs the real op."""
 
 import pytest
 import torch
@@ -79,7 +62,6 @@ def test_non_fused_scorer_uses_fp32_out_without_a_head_copy(monkeypatch):
 
 
 def test_non_fused_scorer_copies_the_head_where_fp32_out_is_missing():
-    # CPU has no mm.dtype: one fp32 head copy per call, as before.
     hidden, weight, index = _inputs(1)
     with torch.no_grad(), _CountHeadCopies(weight.shape) as mode:
         out = rr.chunked_hidden_states_selective_log_softmax(
@@ -100,13 +82,11 @@ def test_kept_set_scorer_uses_fp32_out_without_a_head_copy(monkeypatch):
         out[torch.isfinite(out)].sum().backward()
     assert mode.copies == 0 and calls and set(calls) == {torch.bfloat16}
     assert out.dtype == torch.float32
-    # The hidden-state gradient comes back in its 16-bit dtype, from 16-bit GEMMs (no fp32 head in backward either).
     assert hidden.grad.dtype == torch.bfloat16 and torch.isfinite(hidden.grad.float()).all()
 
 
 def test_trainable_and_fp32_heads_keep_their_previous_paths():
-    # A trainable head keeps the fp32 copy (its gradient accumulates over chunks in float32), and a float32 head
-    # never takes the fused shortcut (autocast would round it) nor the unset default.
+    # A trainable head keeps the fp32 copy: its gradient accumulates over chunks in float32.
     weight = torch.zeros(300, 32, dtype = torch.bfloat16)
     assert not cl.fp32_out_linear_ok(weight.requires_grad_(True))
     fp32_head = torch.zeros(300, 32)
@@ -139,7 +119,7 @@ def test_fp32_out_linear_matches_the_fp32_copy_on_cuda(dtype):
 
 
 def test_unset_default_covers_cuda_heads_only(monkeypatch):
-    # fp32_lm_head_cuda (the unset default on CUDA hosts) leaves a CPU head on its 16-bit path, fused route included.
+    # fp32_lm_head_cuda leaves a CPU head on its 16-bit path.
     hidden, weight, index = _inputs(4)
     with torch.no_grad():
         for fused in (True, False):
@@ -165,14 +145,11 @@ def _old_half_logit_grad(grad, dtype):
 @pytest.mark.skipif(not (torch.cuda.is_available() and cl._MM_OUT_DTYPE), reason = "needs CUDA and aten::mm.dtype")
 @pytest.mark.parametrize("rescale", [True, False])
 def test_fp16_small_logit_gradients_survive(monkeypatch, rescale):
-    # A wide vocabulary under a small upstream weight (GRPO's 1 / tokens) puts each non-target logit gradient below
-    # float16's subnormal step while their sum on the hidden state stays representable. The plain cast
-    # (rescale=False) flushes them; the test must catch that against the float32-copy path.
+    # Tiny logit grads fall below float16's subnormal step; rescale=False flushes them, which must fail.
     if not rescale:
         monkeypatch.setattr(cl, "half_logit_grad", _old_half_logit_grad)
     gen = torch.Generator().manual_seed(5)
-    # Large weights and small hidden states (logits ~ N(0, 2.3)) keep the hidden-state gradient in float16's normal
-    # range while upstream * p sits far below its subnormal step.
+    # Large weights and small hidden states keep the hidden grad in float16's normal range.
     weight = (torch.randn(30000, 32, generator = gen) * 40).to("cuda", torch.float16)
     hidden = (torch.randn(2, 9, 32, generator = gen) * 0.01).to("cuda", torch.float16)
     index = torch.randint(0, 30000, (2, 9), generator = gen).cuda()

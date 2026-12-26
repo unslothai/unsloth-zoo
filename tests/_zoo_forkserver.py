@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Runs `python -c CODE` in children forked from a pre-warmed server so unsloth_zoo's import-time
-code runs fresh; children exit via os._exit, so atexit hooks do not run; cases needing HF_HOME,
-torch._dynamo, torch thread vars or torch unimported keep subprocess.run; falls back when fork is
-unavailable, UNSLOTH_TESTS_FORKSERVER=0, or the server dies."""
+"""Forks `python -c` children from a warm server; they exit via os._exit, so atexit hooks do not run."""
 
 from __future__ import annotations
 
@@ -93,7 +90,6 @@ class _Server:
         )
         self.lock = threading.Lock()
         self.seq = 0
-        # A hang at server startup: wait STARTUP_TIMEOUT_S for READY, then kill and fall back.
         ready, _, _ = select.select([self.proc.stdout], [], [], STARTUP_TIMEOUT_S)
         if not ready or self.proc.stdout.readline() != b"READY\n":
             self.proc.kill()
@@ -135,7 +131,6 @@ def _enabled():
 
 
 def run_python(code, *, env, cwd, timeout, preload=PRELOAD_THIRD_PARTY):
-    """Like subprocess.run, but may fork from a server that already imported `preload`."""
     if _enabled():
         import tempfile
         key = (tuple(preload), cwd)
@@ -148,7 +143,7 @@ def run_python(code, *, env, cwd, timeout, preload=PRELOAD_THIRD_PARTY):
         except subprocess.TimeoutExpired:
             raise
         except BaseException as e:
-            # Any other failure, an interrupt included, retires this server: its protocol state is unknown.
+            # Any failure, interrupts included, retires the server: its protocol state is unknown.
             dead = _servers.pop(key, None)
             if dead is not None:
                 dead.proc.kill()

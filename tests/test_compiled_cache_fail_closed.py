@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The compiled cache must never execute bytes it did not generate; guards write_file success after a failed write, a
-sha256 digest only under a process group, and install_to_cache swallowing copy errors."""
 
 from __future__ import annotations
 
@@ -34,7 +18,6 @@ import pytest
 from unsloth_zoo import compiler
 from unsloth_zoo.temporary_patches import moe_utils
 
-# A marker written to os.environ makes a planted module that runs visible, even when its definitions are never called.
 _MARKER = "UNSLOTH_TEST_PLANTED_CACHE_EXECUTED"
 
 _PLANTED_SOURCE = (
@@ -46,8 +29,6 @@ _PLANTED_SOURCE = (
 _GENUINE_SOURCE = "def probe():\n    return 'genuine'\n"
 
 
-# Skipped on non-POSIX and as root (root bypasses mode bits); Windows repair is pinned by no test, only measured:
-# os.replace over 0444 or a held-open file raises WinError 5; read the skip count.
 _needs_mode_enforcement = pytest.mark.skipif(
     os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason = "POSIX file permissions, which root bypasses",
@@ -56,7 +37,6 @@ _needs_mode_enforcement = pytest.mark.skipif(
 
 @pytest.fixture(autouse = True)
 def _sandbox(tmp_path, monkeypatch):
-    """Keep the cache, the temp fallback and sys.modules inside this test."""
     monkeypatch.setattr(compiler, "UNSLOTH_COMPILE_USE_TEMP", False)
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tempdir"))
     os.makedirs(tmp_path / "tempdir", exist_ok = True)
@@ -72,14 +52,12 @@ def _sandbox(tmp_path, monkeypatch):
 
 @pytest.fixture
 def cache_dir(tmp_path, monkeypatch):
-    """An isolated persistent cache directory, restored to writable on teardown."""
     location = tmp_path / "unsloth_compiled_cache"
     location.mkdir()
     monkeypatch.setattr(compiler, "UNSLOTH_COMPILE_LOCATION", str(location))
     try:
         yield location
     finally:
-        # A test that drops write permission must give it back in finally, or pytest's own tmp_path cleanup is what fails.
         for root, directories, _files in os.walk(location):
             for directory in directories:
                 os.chmod(os.path.join(root, directory), 0o700)
@@ -87,7 +65,6 @@ def cache_dir(tmp_path, monkeypatch):
 
 
 def _emit(name, source = _GENUINE_SOURCE):
-    """create_new_function() as the ordinary single-process call sites reach it."""
     return compiler.create_new_function(name, source, "math", [])
 
 
@@ -104,7 +81,6 @@ def _planted_ran():
 
 @_needs_mode_enforcement
 def test_planted_read_only_cache_file_is_not_executed(cache_dir):
-    """The core case: a 0444 cache file is replaced, never imported."""
     name = "UnslothFailClosedProbeReadOnly"
     planted = _plant(cache_dir, name, 0o444)
 
@@ -118,7 +94,6 @@ def test_planted_read_only_cache_file_is_not_executed(cache_dir):
 
 @_needs_mode_enforcement
 def test_victim_writable_planted_cache_file_is_overwritten(cache_dir):
-    """Already-safe behaviour that has to stay: a writable file is rewritten."""
     name = "UnslothFailClosedProbeWritable"
     planted = _plant(cache_dir, name, 0o644)
 
@@ -130,7 +105,6 @@ def test_victim_writable_planted_cache_file_is_overwritten(cache_dir):
 
 
 def test_generated_cache_file_is_written_and_imported(cache_dir):
-    """The ordinary path: generate, write, import, and stay idempotent."""
     name = "UnslothFailClosedProbeGenuine"
 
     module = _emit(name)
@@ -139,7 +113,6 @@ def test_generated_cache_file_is_written_and_imported(cache_dir):
     assert module.probe() == "genuine"
     assert "__UNSLOTH_VERSIONING__" in written
 
-    # A second call has to reach the same bytes rather than trip the new gate.
     again = _emit(name)
     assert again.probe() == "genuine"
     assert (cache_dir / f"{name}.py").read_text() == written
@@ -147,7 +120,6 @@ def test_generated_cache_file_is_written_and_imported(cache_dir):
 
 @_needs_mode_enforcement
 def test_read_only_cache_directory_still_falls_back(cache_dir):
-    """Already-safe behaviour that has to stay: an unwritable directory recovers."""
     name = "UnslothFailClosedProbeReadOnlyDir"
     os.chmod(cache_dir, 0o500)
 
@@ -162,7 +134,6 @@ def test_read_only_cache_directory_still_falls_back(cache_dir):
 
 @_needs_mode_enforcement
 def test_unlandable_rewrite_over_planted_bytes_is_not_imported(cache_dir, monkeypatch):
-    """When even the replacement cannot land, the write must report failure."""
     name = "UnslothFailClosedProbeUnlandable"
     planted = _plant(cache_dir, name, 0o444)
 
@@ -182,7 +153,6 @@ def test_unlandable_rewrite_over_planted_bytes_is_not_imported(cache_dir, monkey
 
 
 def test_write_decision_carries_a_digest_without_a_process_group(cache_dir):
-    """The digest gate has to be armed when no process group exists."""
     location = str(cache_dir / "UnslothFailClosedProbeDigest.py")
 
     should_write, digest = compiler._compiled_cache_decision(
@@ -194,7 +164,6 @@ def test_write_decision_carries_a_digest_without_a_process_group(cache_dir):
 
 
 def test_digest_verification_rejects_bytes_we_did_not_write(cache_dir):
-    """The gate itself: mismatched bytes raise rather than reaching the import."""
     location = cache_dir / "UnslothFailClosedProbeGate.py"
     location.write_text(_GENUINE_SOURCE)
     _should_write, digest = compiler._compiled_cache_decision(
@@ -209,14 +178,13 @@ def test_digest_verification_rejects_bytes_we_did_not_write(cache_dir):
 
 
 def test_cache_file_swapped_after_the_write_is_not_imported(cache_dir, monkeypatch):
-    """Plant between the write and the first import: needs no permissions, hits root."""
     name = "UnslothFailClosedProbeSwapped"
     real_write = compiler._write_compiled_cache_file
     swapped = []
 
     def swap_after_write(function_location, new_write_bytes):
         real_write(function_location, new_write_bytes)
-        # Swap only once: the recovery below also writes, and planting there too would test a cache nothing can repair.
+        # Swap only once: the recovery also writes, and planting there would leave a cache nothing can repair.
         if not swapped:
             swapped.append(function_location)
             with open(function_location, "w") as file:
@@ -233,7 +201,6 @@ def test_cache_file_swapped_after_the_write_is_not_imported(cache_dir, monkeypat
 
 @_needs_mode_enforcement
 def test_read_only_moe_utils_cache_copy_is_replaced(tmp_path, monkeypatch):
-    """install_to_cache() must land its copy over a read-only destination."""
     location = tmp_path / "moe_cache_replaceable"
     location.mkdir()
     monkeypatch.setenv("UNSLOTH_COMPILE_LOCATION", str(location))
@@ -250,7 +217,6 @@ def test_read_only_moe_utils_cache_copy_is_replaced(tmp_path, monkeypatch):
 
 @_needs_mode_enforcement
 def test_unreplaceable_moe_utils_cache_copy_is_not_loaded(tmp_path, monkeypatch):
-    """When the copy cannot land, the planted file must not be executed."""
     location = tmp_path / "moe_cache_readonly"
     location.mkdir()
     planted = location / "moe_utils.py"
@@ -263,7 +229,6 @@ def test_unreplaceable_moe_utils_cache_copy_is_not_loaded(tmp_path, monkeypatch)
     monkeypatch.delitem(sys.modules, "unsloth_cached_moe_utils", raising = False)
 
     try:
-        # Warnings are recorded rather than asserted with pytest.warns, so the assertions that matter run whether or not anything warned.
         with warnings.catch_warnings(record = True) as caught:
             warnings.simplefilter("always")
             installed = moe_utils.install_to_cache(moe_utils.__file__, "moe_utils.py")
@@ -276,7 +241,7 @@ def test_unreplaceable_moe_utils_cache_copy_is_not_loaded(tmp_path, monkeypatch)
         assert installed is False
         assert [entry for entry in caught if "does not match" in str(entry.message)]
 
-        # install_to_cache() runs at import time, so its warning must not fail the import under a warnings-as-errors filter.
+        # install_to_cache() runs at import time, so its warning must not fail under warnings-as-errors.
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert moe_utils.install_to_cache(
@@ -306,7 +271,6 @@ def test_moe_utils_fallback_copy_does_not_write_through_a_symlink(tmp_path, monk
 
 
 def test_moe_utils_fallback_copy_does_not_write_into_a_directory(tmp_path, monkeypatch):
-    """shutil.copy into a directory writes <dir>/moe_utils.py, which can be a link."""
     location = tmp_path / "moe_cache_dir"
     (location / "moe_utils.py").mkdir(parents = True)
     victim = tmp_path / "victim.txt"
@@ -325,7 +289,6 @@ def test_moe_utils_fallback_copy_does_not_write_into_a_directory(tmp_path, monke
 
 
 def test_install_to_cache_survives_a_cache_it_cannot_create(tmp_path, monkeypatch):
-    """A cache path that cannot exist at all reports failure without raising."""
     blocker = tmp_path / "not_a_directory"
     blocker.write_text("")
     monkeypatch.setenv("UNSLOTH_COMPILE_LOCATION", str(blocker / "cache"))
@@ -336,7 +299,6 @@ def test_install_to_cache_survives_a_cache_it_cannot_create(tmp_path, monkeypatc
 
 
 def test_the_moe_helper_runs_the_bytes_it_compared(tmp_path, monkeypatch):
-    """Comparing one open and executing from a later one leaves a window."""
     location = tmp_path / "moe_cache_swap"
     monkeypatch.setenv("UNSLOTH_COMPILE_LOCATION", str(location))
     monkeypatch.setattr(moe_utils, "_CACHED_MOE_UTILS_MODULE", None)
@@ -352,7 +314,6 @@ def test_the_moe_helper_runs_the_bytes_it_compared(tmp_path, monkeypatch):
 
     def read_then_swap(path):
         data = real_read(path)
-        # Swap immediately after the comparison read, which is the window.
         if not swapped["done"] and os.path.abspath(path) == os.path.abspath(copy_path):
             swapped["done"] = True
             copy_path.write_text(
@@ -374,7 +335,6 @@ def test_the_moe_helper_runs_the_bytes_it_compared(tmp_path, monkeypatch):
 
 
 def test_moe_utils_cache_copy_loads_when_it_matches(tmp_path, monkeypatch):
-    """The verification must not break the copy the MoE backends rely on."""
     location = tmp_path / "moe_cache_genuine"
     monkeypatch.setenv("UNSLOTH_COMPILE_LOCATION", str(location))
     monkeypatch.setattr(moe_utils, "_CACHED_MOE_UTILS_MODULE", None)
@@ -393,7 +353,6 @@ def test_moe_utils_cache_copy_loads_when_it_matches(tmp_path, monkeypatch):
 
 @_needs_mode_enforcement
 def test_foreign_bytes_are_reported_rather_than_accepted(cache_dir):
-    """The write-side helpers: absent and generated are fine, other bytes are not."""
     location = str(cache_dir / "UnslothFailClosedProbeForeign.py")
     generated = _GENUINE_SOURCE.encode("utf-8")
 
@@ -408,12 +367,12 @@ def test_foreign_bytes_are_reported_rather_than_accepted(cache_dir):
     os.chmod(location, 0o444)
     compiler._write_compiled_cache_file(location, generated)
     assert compiler._compiled_cache_file_is_foreign(location, generated) is False
-    # Mode 0644: readable so a shared cache directory is not permanently narrowed, but never writable by others, which would allow a re-plant.
+    # 0644 keeps a shared cache readable but never writable by others, who could re-plant.
     assert stat.S_IMODE(os.stat(location).st_mode) == 0o644
 
 
 def _plant_bytecode_over(source_path, payload_source):
-    """Compile payload_source into the pyc CPython loads for source_path; UNCHECKED_HASH means CPython accepts it without comparing it to the .py beside it."""
+    """CPython loads an UNCHECKED_HASH pyc without comparing it to the .py beside it."""
     import py_compile
 
     payload = source_path.parent / "planted_payload.py"
@@ -431,11 +390,9 @@ def _plant_bytecode_over(source_path, payload_source):
 
 
 def test_planted_bytecode_beside_expected_source_is_not_executed(cache_dir):
-    """A cache holding the expected source plus a planted pyc must not run it."""
     name = "UnslothFailClosedProbeBytecode"
 
-    # Phase 1: let the real generator write the canonical source, license header
-    # and all, so phase 2 plants against bytes the digest will accept.
+    # Let the real generator write the source, so the digest will accept the bytes planted against.
     first = _emit(name)
     assert first.probe() == "genuine"
     source_path = cache_dir / f"{name}.py"
@@ -444,7 +401,6 @@ def test_planted_bytecode_beside_expected_source_is_not_executed(cache_dir):
     bytecode_location = _plant_bytecode_over(source_path, _PLANTED_SOURCE)
     assert os.path.isfile(bytecode_location)
 
-    # Phase 2: a fresh import of the same name, with the source untouched.
     sys.modules.pop(name, None)
     module = _emit(name)
 
@@ -454,12 +410,10 @@ def test_planted_bytecode_beside_expected_source_is_not_executed(cache_dir):
 
 
 def test_planted_bytecode_beside_moe_utils_cache_copy_is_not_executed(tmp_path, monkeypatch):
-    """Same vector through the MoE cache copy, which execs the file directly."""
     location = tmp_path / "unsloth_compiled_cache"
     location.mkdir()
     monkeypatch.setattr(moe_utils, "_get_compile_location", lambda: str(location))
 
-    # A copy identical to the package file, which is what the comparison accepts.
     package_file = os.path.abspath(moe_utils.__file__)
     cache_copy = location / "moe_utils.py"
     shutil.copyfile(package_file, cache_copy)
@@ -474,7 +428,7 @@ def test_planted_bytecode_beside_moe_utils_cache_copy_is_not_executed(tmp_path, 
 
 
 def _plant_checked_hash_bytecode_over(source_path, payload_source):
-    """A CHECKED_HASH pyc carrying the real source hash over a foreign body; the header is writer-controlled, so CPython validates and runs the foreign body."""
+    """The pyc writer controls the header, so a real source hash lets CPython run a foreign body."""
     import py_compile
     import struct
 
@@ -499,7 +453,6 @@ def _plant_checked_hash_bytecode_over(source_path, payload_source):
 
 @_needs_mode_enforcement
 def test_an_undeletable_checked_hash_pyc_is_refused(cache_dir, monkeypatch):
-    """Removal failing is fatal even when the pyc claims to be checked: the header is as attacker-controlled as the body."""
     name = "UnslothFailClosedProbeCheckedHash"
 
     first = _emit(name)
@@ -507,7 +460,6 @@ def test_an_undeletable_checked_hash_pyc_is_refused(cache_dir, monkeypatch):
     source_path = cache_dir / f"{name}.py"
     bytecode_location = _plant_checked_hash_bytecode_over(source_path, _PLANTED_SOURCE)
 
-    # Stand in for the pyc an attacker made undeletable.
     def refuse_removal(path, *args, **kwargs):
         if str(path) == str(bytecode_location):
             raise PermissionError("simulated undeletable pycache entry")
@@ -516,7 +468,7 @@ def test_an_undeletable_checked_hash_pyc_is_refused(cache_dir, monkeypatch):
     monkeypatch.setattr(compiler.os, "remove", refuse_removal)
 
     sys.modules.pop(name, None)
-    # The refusal need not raise: an unremovable pyc counts as an unwritable cache and falls back to a node-local temp dir; the planted body must never run.
+    # An unremovable pyc may fall back to a node-local temp dir rather than raise.
     try:
         module = _emit(name)
     except Exception:
@@ -531,7 +483,6 @@ def test_an_undeletable_checked_hash_pyc_is_refused(cache_dir, monkeypatch):
 
 
 def test_a_planted_package_does_not_shadow_the_verified_module(cache_dir):
-    """A `<name>/__init__.py` beats `<name>.py`, so it must not be imported."""
     name = "UnslothFailClosedProbeShadowPkg"
 
     first = _emit(name)
@@ -554,7 +505,6 @@ def test_a_planted_package_does_not_shadow_the_verified_module(cache_dir):
 
 @_needs_mode_enforcement
 def test_the_replacement_writes_through_the_descriptor_it_created(cache_dir, monkeypatch):
-    """The temp file is written by descriptor, so its NAME cannot be redirected."""
     name = "UnslothFailClosedProbeFdRace"
     outside = cache_dir.parent / "outside_the_cache.txt"
     outside.write_text("untouched")
@@ -589,7 +539,6 @@ def test_the_replacement_writes_through_the_descriptor_it_created(cache_dir, mon
 def test_an_interrupted_guard_entry_does_not_block_moe_utils_forever(
     cache_dir, monkeypatch,
 ):
-    """A BaseException during guard ENTRY must not leave `moe_utils` blocked."""
     class _Interrupt(BaseException):
         pass
 
@@ -602,7 +551,7 @@ def test_an_interrupted_guard_entry_does_not_block_moe_utils_forever(
     sentinel = object()
     previous = sys.modules.get("moe_utils", sentinel)
     try:
-        # A foreign copy, so the folder is untrusted and the guard really engages.
+        # A foreign copy makes the folder untrusted, so the guard really engages.
         (cache_dir / "moe_utils.py").write_text("raise RuntimeError('not ours')\n")
         monkeypatch.setattr(
             compiler, "_MOE_UTILS_BLOCK",
@@ -627,7 +576,6 @@ def test_an_interrupted_guard_entry_does_not_block_moe_utils_forever(
 
 
 def test_a_matching_cache_copy_is_not_rewritten(cache_dir, monkeypatch):
-    """install_to_cache() must not replace a copy that already matches."""
     destination = cache_dir / "moe_utils.py"
     shutil.copyfile(moe_utils.__file__, destination)
     before = os.stat(destination).st_ino
@@ -647,7 +595,7 @@ def test_a_matching_cache_copy_is_not_rewritten(cache_dir, monkeypatch):
 def test_a_source_suffix_that_is_not_py_cannot_shadow_the_verified_module(
     cache_dir, monkeypatch,
 ):
-    """Every SOURCE_SUFFIXES entry except .py is refused beside the verified file; POSIX has no second source suffix, so the list stands in for .pyw."""
+    """POSIX has no second source suffix, so a patched-in .pyw stands in for one."""
     name = "UnslothFailClosedProbeSourceShadow"
     suffixes = list(importlib.machinery.SOURCE_SUFFIXES)
     if ".pyw" not in suffixes:
@@ -660,12 +608,10 @@ def test_a_source_suffix_that_is_not_py_cannot_shadow_the_verified_module(
     with pytest.raises(RuntimeError, match = "Refusing to import"):
         compiler._reject_shadowing_import_candidates(str(cache_dir), name)
 
-    # The verified .py beside it stays loadable: the refusal targets the shadowing file, not the whole directory.
     assert not _planted_ran()
 
 
 def test_moe_utils_swapped_after_the_check_is_not_imported(cache_dir):
-    """A verified cache copy is BOUND, not re-resolved off the filesystem."""
     genuine = cache_dir / "moe_utils.py"
     shutil.copyfile(moe_utils.__file__, genuine)
 
@@ -674,9 +620,8 @@ def test_moe_utils_swapped_after_the_check_is_not_imported(cache_dir):
     previous = sys.modules.get("moe_utils", sentinel)
     try:
         with compiler._untrusted_cache_kept_out_of_imports(str(cache_dir)):
-            # The generated module's prologue puts the cache on sys.path mid-exec; that is what makes its bare import resolvable at all.
+            # The generated prologue puts the cache on sys.path mid-exec, which makes its bare import resolvable.
             sys.path.insert(0, str(cache_dir))
-            # The window: the copy that passed is replaced before the import.
             genuine.write_text(_PLANTED_SOURCE)
             try:
                 resolved = importlib.import_module("moe_utils")
@@ -699,7 +644,6 @@ def test_moe_utils_swapped_after_the_check_is_not_imported(cache_dir):
 
 
 def test_no_cache_copy_still_leaves_the_bare_import_alone(cache_dir):
-    """With no copy, the guard must not invent a binding."""
     sentinel = object()
     previous = sys.modules.get("moe_utils", sentinel)
     try:
@@ -716,7 +660,6 @@ def test_no_cache_copy_still_leaves_the_bare_import_alone(cache_dir):
 def test_a_symlinked_pycache_does_not_get_a_file_outside_the_cache_deleted(
     cache_dir, tmp_path,
 ):
-    """The pyc removal must not follow a `__pycache__` symlink out of the cache."""
     name = "UnslothFailClosedProbePycacheLink"
     source = cache_dir / f"{name}.py"
     source.write_text(_GENUINE_SOURCE)
@@ -736,7 +679,7 @@ def test_a_symlinked_pycache_does_not_get_a_file_outside_the_cache_deleted(
     assert (outside / victim).read_text() == "not ours to delete", (
         "the unlink followed the __pycache__ symlink out of the cache"
     )
-    # moe_utils' copy of this removal returns False instead of raising, because its caller falls back to this module's own definitions.
+    # The moe_utils removal returns False, not raising, because its caller falls back to its own definitions.
     assert moe_utils._remove_cached_bytecode(str(source)) is False
     assert (outside / victim).read_text() == "not ours to delete"
 
@@ -744,7 +687,6 @@ def test_a_symlinked_pycache_does_not_get_a_file_outside_the_cache_deleted(
 def test_a_user_set_pycache_prefix_is_not_treated_as_a_redirect(
     cache_dir, tmp_path, monkeypatch,
 ):
-    """sys.pycache_prefix must keep working: negative control for the test above."""
     name = "UnslothFailClosedProbePycachePrefix"
     source = cache_dir / f"{name}.py"
     source.write_text(_GENUINE_SOURCE)

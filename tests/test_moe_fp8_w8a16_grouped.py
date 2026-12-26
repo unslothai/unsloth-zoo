@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Block-FP8 routed experts (transformers FP8Experts) take the W8A16 grouped GEMM on CUDA sm80+: weights decode in
-the GEMM main loop to the values the whole-stack dequant writes, so no bf16 expert stack is built per call.
-UNSLOTH_MOE_FP8_FUSED=0, ROCm and older GPUs keep the dequant path."""
+"""UNSLOTH_MOE_FP8_FUSED=0, ROCm and pre-sm80 GPUs keep the dequant path."""
 
 import copy
 import pickle
@@ -268,6 +253,7 @@ def test_launch_failure_latches_only_its_bucket_and_lora_rank(monkeypatch):
     q, s = _quantize(4, 256, 256)
     counts = torch.tensor([4, 4, 4, 4], dtype = torch.int32)
     monkeypatch.setattr(F, "FAILED_SHAPES", {})
+    monkeypatch.setattr(F, "_on_cuda", lambda x: True)
     monkeypatch.setitem(F._CAPABILITY, None, (12, 0))
     monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
     calls = {"launch": 0, "fallback": 0}

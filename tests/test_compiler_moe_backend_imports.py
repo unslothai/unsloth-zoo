@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import ast
 import builtins
@@ -36,7 +23,7 @@ def _free_names(source, name):
 
 
 def test_compiled_module_imports_every_name_forward_moe_backend_reads():
-    # The compiler copies forward_moe_backend into unsloth_compiled_module_*.py, where only names in its injected from moe_utils import (...) block resolve.
+    # Compiled copies resolve only names in the compiler's injected imports.
     compiler = (ROOT / "unsloth_zoo" / "compiler.py").read_text(encoding = "utf-8")
     block = re.search(r'"    from moe_utils import \(\\n"(.*?)"    \)\\n"', compiler, re.S)
     assert block is not None

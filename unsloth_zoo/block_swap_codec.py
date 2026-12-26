@@ -1,44 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Lossless fixed-width codec for bf16 block swap fetches (fewer PCIe bytes, exact restore).
-
-bf16 = sign | exponent (8) | mantissa (7). Weights use few exponents, so per element we store one byte of
-sign + mantissa and a 4 bit index into a per-group table of the 15 most common exponents (code 15 = escape).
-Escaped exponents go to a side list (position, exponent) patched after the main decode, so the restore is
-bit exact for any 16 bit word. Encoding runs once on the host; the GPU decode is one memory-bound pass per
-transfer chunk on a side stream, overlapped with the next chunk's copy.
-
-Host blob per region of N words (N a multiple of 256):
-    chunk j (CHUNK words each, last one shorter): sign+mantissa bytes [k], then packed codes [k / 2]
-    aux (16 byte aligned): tables [groups * 16], escape positions (int32, int64 past 2**31 words, 8 byte
-    aligned) [E], escape exponents (uint8) [E]
-
-A second format ("huff", HuffRegionCodec) entropy codes the symbols with a per-chunk canonical Huffman code
-(at most HUFF_MAX_LEN bits a symbol): mode "bf16" keeps the sign + mantissa byte plane and codes the exponent
-byte (real weights: about 2.6 bits an exponent, 0.66x raw against 0.75x above), mode "bytes" codes every byte
-(fp8 weights with their scales: about 0.83x raw, where the fixed-width format does not apply). encode_region
-picks it per region when it is smaller. Each chunk (16 byte aligned, never longer than the fixed-width
-format's chunk, so the decoder's staging ring is the same):
-    decode table [2**HUFF_MAX_LEN] int16 (code length << 8 | symbol, indexed by the next HUFF_MAX_LEN bits)
-    lane start offsets [NL] int32 (in 32 bit words), then (16 byte aligned) the byte plane [k] ("bf16" only),
-    then (16 byte aligned) the bit streams: int32 words, lane after lane, plus one zero word.
-Lane l codes symbols l, l + NL, l + 2 NL, ... least significant bit first, so a decode step of all lanes reads
-and writes consecutive symbols.
-"""
+"""Lossless bf16 / byte codec for block swap: sign + mantissa bytes plus 4 bit or Huffman coded exponents."""
 
 import os
 import sys
@@ -58,14 +21,14 @@ __all__ = [
     "self_check",
 ]
 
-# Words per exponent table: 16 bytes per 64K words (0.01%), and tables follow each tensor's scale.
+# Words per exponent table; _encode_chunk and the kernels hardcode it as >> 16.
 GROUP = 1 << 16
-# Words per transfer chunk: 16 MiB raw, 12 MiB on the wire; a multiple of GROUP.
+# Words per transfer chunk; must be a multiple of GROUP.
 CHUNK = 1 << 23
 _ESC = 15
-# Keep a region raw unless the codec saves at least this much (fp16, fp32 and packed 4 bit words do not).
+# Keep a region raw unless its encoded size is at most this fraction of raw.
 MAX_RATIO = 0.9
-# And unless escapes stay rare (real bf16 weights: about 0.02%), which also bounds the card's aux buffer.
+# Keep a region raw if more than this fraction of its words escape; also bounds the card's aux buffer.
 MAX_ESCAPE_FRACTION = 0.005
 _LITTLE = sys.byteorder == "little"
 
@@ -112,7 +75,6 @@ class RegionCodec:
 
     @property
     def body_nbytes(self):
-        """Bytes of the chunk bodies at the blob's start (the aux block follows, 16 byte aligned)."""
         return self.words * 3 // 2
 
 
@@ -126,7 +88,7 @@ def _planes(raw_u8):
 
 
 def _encode_chunk(raw_u8):
-    """One chunk: (sm + packed codes bytes, tables [groups, 16], escape local positions, escape exponents)."""
+    """Returns (sm + packed codes bytes, tables [groups, 16], escape local positions, escape exponents)."""
     sm, exp = _planes(raw_u8)
     k = sm.numel()
     groups = -(-k // GROUP)
@@ -154,17 +116,7 @@ def max_aux_nbytes(raw_nbytes, max_escape_fraction = MAX_ESCAPE_FRACTION):
 
 def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, out = None,
                   max_escape_fraction = MAX_ESCAPE_FRACTION, kind = "bf16", fixed_width = False):
-    """Encode a host region (1-D uint8, length a multiple of 512).
-
-    kind "bf16": 16 bit words, stored in whichever of the fixed-width and the Huffman format is smaller.
-    kind "bytes": any bytes (fp8 weights and their scales), Huffman format only.
-    Returns (parts, codec): parts are (blob offset, CPU uint8 tensor) to write at the region's base, or None
-    when the encoding would not be at least 1 - max_ratio smaller or escapes pass max_escape_fraction. With
-    `out` (a CPU uint8 view at least as long as the region) chunks are written there as they are made and
-    parts holds only the aux pieces; after None, `out` holds partial bytes the caller overwrites. `out` may be
-    `raw_u8` itself: a chunk is always read before its (shorter) encoding is written. `device` runs the
-    encode there. fixed_width (kind "bf16" only): the fixed-width format even when the Huffman one is smaller,
-    for callers that decode it in place on the card."""
+    """Returns (parts, codec) or None (keep raw); after None, `out` holds partial bytes the caller must overwrite."""
     if (not _LITTLE or raw_u8.dtype != torch.uint8 or raw_u8.dim() != 1 or raw_u8.numel() == 0
             or raw_u8.numel() % 512):
         return None
@@ -186,7 +138,7 @@ def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, o
             if plan is not None:
                 return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan, written = written)
         except torch.cuda.OutOfMemoryError:
-            # Retry fixed-width on OOM, unless an in-place encode already overwrote raw_u8 and its input is gone.
+            # Retry fixed-width on OOM, unless an in-place encode already overwrote raw_u8.
             if written and out.untyped_storage().data_ptr() == raw_u8.untyped_storage().data_ptr():
                 raise
     return _encode_v1(raw_u8, chunk, max_ratio, dev, out, max_escape_fraction)
@@ -203,7 +155,6 @@ def _encode_v1(raw_u8, chunk, max_ratio, dev, out, max_escape_fraction):
             src = src.to(dev)
         body, tab, pos, vals = _encode_chunk(src)
         esc_n += pos.numel()
-        # Escapes past the budget: stop early, a raw copy is cheaper.
         if esc_n > max_esc or (s + k) * 3 // 2 + 5 * esc_n > max_ratio * 2 * words:
             return None
         if out is not None:
@@ -230,20 +181,16 @@ def write_parts(blob, parts):
         blob[off:off + t.numel()].copy_(t)
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Huffman format
 HUFF_MAX_LEN = 12
 _HUFF_LUT = 1 << HUFF_MAX_LEN
-# Symbols per lane: the lane offsets and stream padding cost about 0.05 bits a symbol.
+# Symbols per lane: fewer would cost more lane offsets and stream padding.
 HUFF_LANE = 1024
 _CODEC_ENV = "UNSLOTH_BLOCK_SWAP_CODEC"
-# Set by self_check when the Huffman decode does not round trip on a card: every later region stays fixed-width.
+# Set by self_check when the Huffman decode fails on a card: every later region stays fixed-width.
 _HUFF_BROKEN = {}
 
 
 def huff_enabled():
-    """The Huffman format may be chosen (per region, only where it is smaller); UNSLOTH_BLOCK_SWAP_CODEC=v1 keeps
-    every region on the fixed-width format."""
     return os.environ.get(_CODEC_ENV, "auto").strip().lower() in ("huff", "auto", "1", "on") and not _HUFF_BROKEN
 
 
@@ -315,7 +262,7 @@ def _huff_lengths(hist, max_len = HUFF_MAX_LEN):
         heapq.heappush(heap, (c1 + c2, tie, a + b))
         tie += 1
     if max(lengths) > max_len:
-        # Clamp, then lengthen the rarest codes still below the limit until the Kraft sum fits (exact integers).
+        # Clamp, then lengthen the rarest codes still below the limit until the Kraft sum fits.
         for i in syms:
             lengths[i] = min(lengths[i], max_len)
         kraft = sum(1 << (max_len - lengths[i]) for i in syms)
@@ -338,7 +285,7 @@ def _huff_tables(lengths):
         prev = ln
         rev = int(format(code, f"0{ln}b")[::-1], 2)
         codes[i] = rev
-        # Every table index whose low ln bits are this code (read least significant bit first) decodes to i.
+        # Every table index whose low ln bits are this code decodes to i.
         lut[rev::1 << ln] = (ln << 8) | i
         code += 1
     return codes, lut
@@ -357,7 +304,6 @@ def _huff_bound(hist, lengths, n, plane):
 
 
 def _symbols(src, mode):
-    """(symbols as int64, byte plane or None) of one chunk's raw bytes."""
     if mode == "bytes":
         return src.long(), None
     sm, exp = _planes(src)
@@ -395,7 +341,7 @@ def _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction):
 
 
 def _encode_huff_chunk(src, mode, lengths = None):
-    """One chunk's encoded bytes (a uint8 tensor on src's device) and its _HChunk geometry (host_off unset)."""
+    """The returned _HChunk has raw_off and host_off unset; the caller fills them."""
     sym, plane = _symbols(src, mode)
     n = sym.numel()
     dev = src.device
@@ -420,7 +366,7 @@ def _encode_huff_chunk(src, mode, lengths = None):
     shift = pos & 31
     del pos
     stream = torch.zeros(total_words, dtype = torch.int64, device = dev)
-    # Codes never overlap, so adds are exact ORs. Leave the global deterministic flag alone (another thread may train).
+    # Codes never overlap, so adds are exact ORs. Leave the global deterministic flag alone.
     stream.index_add_(0, word, (code << shift) & 0xFFFFFFFF)
     stream.index_add_(0, word + 1, code >> (32 - shift))
     del word, shift, code, ln
@@ -443,8 +389,7 @@ def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None, written 
     n_raw = raw_u8.numel()
     words = n_raw // 2
     stage = min(chunk, words) * 3 // 2
-    # Raw bytes per chunk: a chunk's encoding never passes the staging slot (nor, written over the region in
-    # place, the raw bytes of the next chunk).
+    # A chunk's encoding must fit the staging slot and, in place, not overwrite the next chunk's raw bytes.
     span = 2 * chunk if mode == "bf16" else stage
     parts, chunks, host = [], [], 0
     for j, a in enumerate(range(0, n_raw, span)):
@@ -472,12 +417,12 @@ def _encode_huff(raw_u8, mode, chunk, max_ratio, dev, out, plan = None, written 
     return parts, codec
 
 
-# Words per torch-decode slice: bounds its temporaries (about 20 bytes a word) on a card that is already full.
+# Words per torch-decode slice: bounds its temporaries on a card that is already full.
 _TORCH_SLICE = 1 << 20
 
 
 def _decode_chunk_torch(src, tables, first_word, k, out_u8):
-    """Reference / fallback decode of one chunk into out_u8 (2k bytes), torch ops only (any device)."""
+    """Reference / fallback decode of one chunk into out_u8 (2k bytes), torch ops only."""
     for a in range(0, k, _TORCH_SLICE):
         n = min(_TORCH_SLICE, k - a)
         sm = src[a:a + n]
@@ -500,7 +445,7 @@ def _patch_torch(pos, vals, out_u8):
 
 
 def _aux_views(codec, aux):
-    """(tables, positions, exponents) views of an aux buffer that holds blob[aux_off:]."""
+    """Views of an aux buffer that holds blob[aux_off:]."""
     tables = aux[:codec.tables_bytes]
     base = codec.pos_off - codec.aux_off
     size = 4 if codec.pos_dtype == torch.int32 else 8
@@ -530,7 +475,6 @@ def _huff_views(ch, staged):
 
 
 def _decode_huff_chunk_torch(ch, staged, mode, out_u8):
-    """Reference / fallback decode of one Huffman chunk (its bytes `staged`) into out_u8, torch ops only."""
     lut, offs, stream, plane = _huff_views(ch, staged)
     if staged.device.type == "cpu":
         return _decode_huff_chunk_numpy(ch, lut, offs, stream, plane, mode, out_u8)
@@ -555,8 +499,7 @@ def _decode_huff_chunk_torch(ch, staged, mode, out_u8):
 
 
 def _decode_huff_chunk_numpy(ch, lut, offs, stream, plane, mode, out_u8):
-    # numpy on the host: a decode step is a few small gathers, where torch's intra-op threads cost more than the
-    # work (about 200x slower per step on a 45 core host).
+    # numpy on the host: torch's intra-op threads cost more than these small gathers.
     import numpy as np
     lut = lut.numpy().astype(np.int64)
     st = np.zeros(ch.stream_words + 1, dtype = np.uint64)
@@ -583,7 +526,6 @@ def _decode_huff_chunk_numpy(ch, lut, offs, stream, plane, mode, out_u8):
 
 
 def decode_region_cpu(codec, blob, out = None):
-    """Decode a host blob back to the region's raw bytes (CPU, exact)."""
     if out is None:
         out = torch.empty(codec.raw_nbytes, dtype = torch.uint8)
     _check_buffers(codec, blob, out)
@@ -600,10 +542,7 @@ def decode_region_cpu(codec, blob, out = None):
     return out
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# GPU decode
-# Module level, not inside a function: Triton 3.2 resolves `tl` and other names in a kernel body from the module's
-# globals, not from an enclosing scope.
+# Module level: Triton 3.2 resolves `tl` in a kernel body from module globals, not an enclosing scope.
 try:
     import triton
     import triton.language as tl
@@ -611,7 +550,7 @@ except Exception:
     triton = tl = None
 
 _TRITON = None
-# The card-resident region decode, apart from _TRITON so the per-format kernel tuple keeps its indices.
+# Kept apart from _TRITON so the per-format kernel tuple keeps its indices.
 _TRITON_REGION = None
 if tl is not None:
     try:
@@ -649,8 +588,7 @@ if tl is not None:
                 mask = q < q_n
                 smw = tl.load(sm32 + q, mask = mask, other = 0)
                 nw = tl.load(nib16 + q, mask = mask, other = 0).to(tl.int32)
-                # The tile's 16 entry table, read once as four 32 bit words held in registers (scalar loads), so
-                # each word picks its exponent with selects and a shift instead of a per-lane gather.
+                # The tile's 16 entry table in four 32 bit registers: selects and a shift replace a per-lane gather.
                 gb = tab + ((first_word + b.to(tl.int64) * (BLOCK * 4)) >> 16) * 16
                 t0 = tl.load(gb + 0).to(tl.int32) | (tl.load(gb + 1).to(tl.int32) << 8) | (tl.load(gb + 2).to(tl.int32) << 16) | (tl.load(gb + 3).to(tl.int32) << 24)
                 t1 = tl.load(gb + 4).to(tl.int32) | (tl.load(gb + 5).to(tl.int32) << 8) | (tl.load(gb + 6).to(tl.int32) << 16) | (tl.load(gb + 7).to(tl.int32) << 24)
@@ -745,12 +683,10 @@ def _env_int(name, default):
         return default
 
 
-# Decode stream priority ("high": its tiles are scheduled ahead of the training stream's) and a cap on decode
-# CTAs (0 = one per tile), to trade decode latency against how many SMs it takes from the forward beside it.
+# "high" schedules decode tiles ahead of the training stream's; _MAX_CTAS caps decode CTAs (0 = one per tile).
 _PRIORITY = os.environ.get("UNSLOTH_BLOCK_SWAP_DECODE_PRIORITY", "high").strip().lower()
 _MAX_CTAS = _env_int("UNSLOTH_BLOCK_SWAP_DECODE_CTAS", 0)
-# Staging chunks in flight: the copy engine runs up to this many chunks ahead of a decode that waits for SMs
-# (a long attention or GEMM tile on the training stream), instead of idling.
+# Staging chunks in flight: the copy engine runs ahead of a decode that waits for SMs.
 _RING = max(2, _env_int("UNSLOTH_BLOCK_SWAP_DECODE_RING", 4))
 
 
@@ -803,9 +739,7 @@ def _patch(pos, vals, out_u8, use_triton):
 
 
 def decode_resident(codec, blob, out_u8, stream, done, use_triton = True):
-    """Decode a region whose encoding already sits on the card (`blob`, same device as `out_u8`) straight into
-    `out_u8` on `stream`, chunk by chunk, with no staging copy; `done` is recorded when it is complete. The caller
-    ordered `stream` after the slot's previous user."""
+    """The caller must order `stream` after the slot's previous user; `done` is recorded on completion."""
     if blob.numel() < codec.nbytes or out_u8.numel() < codec.raw_nbytes or blob.device != out_u8.device:
         raise ValueError("decode_resident needs a device blob and output of the region's sizes on one card")
     if getattr(codec, "kind", "v1") != "v1":
@@ -819,7 +753,6 @@ def decode_resident(codec, blob, out_u8, stream, done, use_triton = True):
         n4 = codec.aux_off & ~3
         if (use_triton and _VEC and _ONE_LAUNCH and _TRITON_REGION is not None and codec.chunk % (4 * _BLOCK4) == 0 and codec.words % 4 == 0
                 and blob.data_ptr() % 8 == 0 and out_u8.data_ptr() % 8 == 0 and n4 > 0):
-            # One launch for every chunk instead of one per chunk.
             n_tiles = -(-codec.words // (4 * _BLOCK4))
             grid = min(n_tiles, _MAX_CTAS) if _MAX_CTAS > 0 else n_tiles
             _TRITON_REGION[(grid,)](blob[:n4].view(torch.int32), blob[:n4 & ~1].view(torch.int16), tables,
@@ -834,11 +767,7 @@ def decode_resident(codec, blob, out_u8, stream, done, use_triton = True):
 
 
 class DeviceDecoder:
-    """Per card: a high priority decode stream, a ring of staging buffers and two aux buffers.
-
-    Chunks are copied into the ring on the block's copy stream while earlier ones decode on the decode stream,
-    so the copy engine only waits when the decode falls a whole ring behind. The ring and the aux buffers
-    continue across fetches: the next block's copies start while this block's last chunks still decode."""
+    """The staging ring and aux buffers continue across fetches: copies start while earlier chunks still decode."""
 
     def __init__(self, device, staging_bytes, aux_bytes, use_triton = True, ring = None):
         self.device = torch.device(device)
@@ -855,8 +784,7 @@ class DeviceDecoder:
         ring = max(2, int(_RING if ring is None else ring))
         self.staging = [torch.empty(max(16, staging_bytes), dtype = torch.uint8, device = self.device) for _ in range(ring)]
         self.aux = [torch.empty(max(16, aux_bytes), dtype = torch.uint8, device = self.device) for _ in range(2)]
-        # Staging and aux are written on a copy stream and read on the decode stream: freeing them (teardown) must
-        # wait for both, so record each stream once.
+        # Freeing staging and aux must wait for both copy and decode streams, so record each stream once.
         self._streams_seen = set()
         self._own(self.stream)
         self.copied = [torch.cuda.Event() for _ in range(ring)]
@@ -866,8 +794,7 @@ class DeviceDecoder:
         self._chunk = 0
         self.fetches = 0
         self.failed = None
-        # One submitter at a time: the ring and aux events are re-recorded per fetch (a state_dict decode on
-        # another thread must not interleave with a prefetch).
+        # One submitter at a time: ring and aux events are re-recorded per fetch, possibly from another thread.
         self._lock = threading.Lock()
 
     def _own(self, stream):
@@ -881,8 +808,7 @@ class DeviceDecoder:
         return sum(t.numel() for t in self.staging) + sum(t.numel() for t in self.aux)
 
     def fetch(self, codec, blob, out_u8, copy_stream, done):
-        """Enqueue host blob -> device raw region `out_u8`; `done` is recorded once the region is complete.
-        The caller made `copy_stream` wait for the compute stream (the slot is free)."""
+        """The caller must make `copy_stream` wait for the compute stream; `done` is recorded on completion."""
         if blob.numel() < codec.nbytes or out_u8.numel() < codec.raw_nbytes or out_u8.dtype != torch.uint8:
             raise ValueError("fetch buffers smaller than the region")
         huff = codec.kind == "huff"
@@ -894,8 +820,7 @@ class DeviceDecoder:
             try:
                 (self._fetch_huff if huff else self._fetch)(codec, blob, out_u8, copy_stream, done)
             except BaseException:
-                # A partial submission skipped some release records: release every ring and aux slot after all
-                # work queued so far, so a later fetch never reuses a buffer still in flight.
+                # Release every slot after all queued work, so a later fetch never reuses a buffer still in flight.
                 ds = self.stream
                 ds.wait_stream(copy_stream)
                 for e in self.freed + self.aux_free:
@@ -904,7 +829,7 @@ class DeviceDecoder:
 
     def _fetch(self, codec, blob, out_u8, copy_stream, done):
         ds = self.stream
-        # The decode stream writes the slot: the allocator must not hand its memory out before that is done.
+        # The decode stream writes the slot: the allocator must not reuse its memory before that is done.
         out_u8.record_stream(ds)
         self._own(copy_stream)
         a = self.fetches & 1
@@ -987,7 +912,7 @@ def _self_check_data(words, seed = 0):
 
 
 def _self_check_huff(device, raw, chunk, use_triton):
-    """None when both Huffman modes round trip `raw` (several chunks, a short tail) through the card, else why."""
+    """Returns None when both Huffman modes round trip `raw` through the card, else the reason."""
     try:
         for mode in ("bf16", "bytes"):
             enc = _encode_huff(raw, mode, chunk, 10.0, torch.device("cpu"), None)
@@ -1015,13 +940,12 @@ def _self_check_huff(device, raw, chunk, use_triton):
 
 
 def self_check(device, use_triton = True):
-    """Round trip synthetic words (several chunks, a partial chunk, many escapes) through the device decode.
-    Returns (ok, use_triton, reason). Eager only: call at install, never under capture or tracing."""
+    """Returns (ok, use_triton, reason). Eager only: call at install, never under capture or tracing."""
     try:
         chunk = 4 * GROUP
         words = 2 * chunk + 3 * GROUP + 256
         raw = _self_check_data(words)
-        # The fixed-width format itself (encode_region would pick the Huffman one for this data).
+        # encode_region would pick the Huffman format for this data.
         enc = _encode_v1(raw, chunk, 10.0, raw.device, None, 1.0)
         if enc is None:
             return False, False, "self-check data did not encode"
@@ -1046,7 +970,6 @@ def self_check(device, use_triton = True):
                 if huff_enabled():
                     why = _self_check_huff(device, raw, chunk, dec.use_triton)
                     if why is not None:
-                        # The fixed-width format still works: only the Huffman one is turned off.
                         _HUFF_BROKEN[str(device)] = why
                 return True, dec.use_triton, None
         return False, False, "device round trip mismatch"

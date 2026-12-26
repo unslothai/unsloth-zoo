@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Float32 activations into bf16 experts: the Triton MoE path runs post-gate_up GEMMs in bf16."""
 
 import sys
 import types
@@ -44,7 +29,7 @@ def _triton_like_grouped_gemm(
     is_first_gemm=None,
     **kwargs,
 ):
-    # The Triton kernels: operands rounded to W's dtype, float32 accumulation, output in X's dtype.
+    # Fake kernels: operands in W's dtype, float32 accumulation, output in X's dtype.
     CALLS.append(("gate_up" if is_first_gemm else "down", X.dtype))
     if permute_x:
         X = X[gather_indices // topk]
@@ -100,7 +85,7 @@ def _experts(dtype, num_experts = 4, hidden = 16, intermediate = 16):
     experts.gate_up_proj = nn.Parameter(torch.randn(num_experts, 2 * intermediate, hidden).to(dtype))
     experts.down_proj = nn.Parameter(torch.randn(num_experts, hidden, intermediate).to(dtype))
     experts.act_fn = F.silu
-    # Dims must be multiples of 16, else forward_triton_grouped_gemm routes to the native fallback (ref 2057) and these tests stop reaching the Triton path.
+    # Dims must be multiples of 16, or these tests fall back to native and miss Triton.
     assert moe_utils._triton_grouped_gemm_dims_supported(experts, hidden)
     return experts
 

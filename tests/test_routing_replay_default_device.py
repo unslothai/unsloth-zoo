@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Routing replay host tables stay on the CPU under a non-CPU default device (torch.set_default_device("cuda")
-or `with torch.device(...)` around training). The default device here is "meta", which shows the same misplaced
-allocations on a CPU-only runner."""
+"""The "meta" default device shows misplaced allocations on a CPU-only runner."""
 
 from types import SimpleNamespace
 
@@ -57,7 +42,6 @@ POSITIONS = torch.arange(6).unsqueeze(0)
 
 
 def _record_and_build(replay):
-    # Turn 1, then a turn 2 that reuses turn 1's prefix rows (prompt_starts), then the training-side table.
     replay.record_routed_experts([_capture([1, 2], [3, 4], np.concatenate([_rows(0, 1), _rows(1, 1), _rows(2, 1)]))])
     replay.record_routed_experts([_capture([1, 2, 3, 4, 9], [10], _rows(5, 2))], prompt_starts = [3])
     rows = replay._lookup((1, 2, 3, 4, 9, 10))
@@ -87,7 +71,7 @@ def test_signature_projection_stays_on_the_cpu(replay):
 
 
 def test_r2_store_forward_stays_on_the_cpu(replay):
-    # The forward's own tensors (built outside the default-device scope, like a model's).
+    # Model tensors are built outside the default-device scope.
     ids = torch.tensor([[5, 6, 7]])
     routed = torch.tensor([[0, 1], [2, 3], [4, 5]])
 

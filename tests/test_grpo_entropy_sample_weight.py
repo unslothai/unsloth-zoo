@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Zero-variance exclusion (sample_weight == 0) must drop a completion from the entropy bonus too."""
 import pytest
 import torch
 
@@ -64,7 +50,7 @@ def test_no_sample_weight_is_unchanged():
 
 
 def test_excluded_rows_do_not_set_the_entropy_quantile():
-    # High-entropy excluded completions would otherwise take the top quantile and then be dropped.
+    # High-entropy excluded rows would take the top quantile, then be dropped.
     seen = []
 
     class Trainer:
@@ -83,26 +69,23 @@ def test_excluded_rows_do_not_set_the_entropy_quantile():
 
 @pytest.mark.parametrize("loss_type", ["dapo", "cispo", "vespo"])
 def test_legacy_bonus_of_kept_rows_matches_running_them_alone(loss_type):
-    # TRL 1.8 / 1.9 divide the bonus by the policy normaliser; excluded rows must not dilute it.
+    # TRL 1.8 / 1.9 divide the bonus by the policy normaliser.
     gen = torch.Generator().manual_seed(5)
     mask = torch.ones((2, 6), dtype = torch.long)
     entropies = torch.rand(2, 6, generator = gen, dtype = torch.float64)
-    # sample_weight as _unsloth_grpo_sample_weight builds it: 1 / kept tokens, 0 for excluded rows.
+    # sample_weight as _unsloth_grpo_sample_weight builds it: 1 / kept tokens, 0 if excluded.
     kwargs = _kwargs(torch.tensor([1.0 / 6, 0.0]), loss_type)
     weights = rr.grpo_entropy_bonus_weights(mask, None, 0.2, kwargs, trl_version = "1.8.0")
     alone = dict(_kwargs(None, loss_type), num_items_in_batch = torch.tensor(6.0))
     want = rr.grpo_entropy_bonus_weights(mask[:1], None, 0.2, alone, trl_version = "1.8.0")
     torch.testing.assert_close((weights[:1].double() * entropies[:1]).sum(), (want.double() * entropies[:1]).sum())
     assert (weights[1] == 0).all()
-    # No exclusion: identical to the num_items_in_batch normaliser.
     full = rr.grpo_entropy_bonus_weights(mask, None, 0.2, _kwargs(torch.full((2,), 1.0 / 12), loss_type), trl_version = "1.8.0")
     torch.testing.assert_close(full, rr.grpo_entropy_bonus_weights(mask, None, 0.2, _kwargs(None, loss_type), trl_version = "1.8.0"))
 
 
 def _legacy_oracle(entropies, mask, row_weight, coef, num_processes):
-    # fp64 oracle of TRL 1.8/1.9 cispo/dapo/vespo bonus: (entropies * effective_mask).sum() / (num_items_in_batch /
-    # num_processes), per-row sample_weight in place of 1 / num_items_in_batch; no accumulation or steps_per_generation
-    # factor.
+    # fp64 oracle of the TRL 1.8/1.9 bonus, with per-row sample_weight for 1 / num_items_in_batch.
     return -coef * (entropies.double() * mask.double() * row_weight.double().unsqueeze(-1)).sum() * num_processes
 
 
@@ -110,7 +93,6 @@ def _legacy_oracle(entropies, mask, row_weight, coef, num_processes):
 @pytest.mark.parametrize("num_processes", [1, 2])
 @pytest.mark.parametrize("spg,ga", [(8, 2), (2, 2), (4, 1), (1, 4), (6, 3)])
 def test_legacy_all_kept_equals_no_exclusion_for_any_spg_ga(loss_type, num_processes, spg, ga):
-    # Exclusion on with every group kept must not change the bonus (unequal SPG / GA used to scale it by SPG / GA).
     gen = torch.Generator().manual_seed(spg * 10 + ga)
     rows, length = 16, 6
     mask = (torch.rand(rows, length, generator = gen) > 0.25).long()
@@ -137,7 +119,7 @@ def test_legacy_all_kept_equals_no_exclusion_for_any_spg_ga(loss_type, num_proce
 @pytest.mark.parametrize("prompt_level", [False, True])
 @pytest.mark.parametrize("spg,ga", [(8, 2), (1, 1)])
 def test_legacy_partial_exclusion_matches_fp64_oracle(prompt_level, spg, ga):
-    # Weight: keep/kept tokens, or prompt keep/(group tokens*kept groups); bonus SPG/GA-free.
+    # Weight: keep/kept tokens, or prompt keep/(group tokens*kept groups).
     gen = torch.Generator().manual_seed(11)
     num_generations, groups, length = 2, 4, 5
     rows = num_generations * groups
@@ -160,7 +142,6 @@ def test_legacy_partial_exclusion_matches_fp64_oracle(prompt_level, spg, ga):
     torch.testing.assert_close(got, want, rtol = 1e-6, atol = 0)
     assert (weights[keep == 0] == 0).all()
     if not prompt_level:
-        # Equal to running TRL 1.8 on the kept rows alone with their own token count.
         kept_rows = keep.bool()
         alone = dict(kwargs, sample_weight = None, num_items_in_batch = mask[kept_rows].sum())
         ref = rr.grpo_entropy_bonus_weights(mask[kept_rows], None, 0.2, alone, trl_version = "1.8.0")

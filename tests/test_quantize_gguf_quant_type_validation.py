@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""quant_type must be a bare [a-z0-9_]+ token; shell metacharacters are rejected (shell=True)."""
+"""quant_type must be a bare [a-z0-9_]+ token because the command runs with shell=True."""
 
 from __future__ import annotations
 
@@ -31,7 +18,7 @@ _MODULE = None
 
 
 def _load_llama_cpp_module():
-    """Loads llama_cpp once per session; re-executing it per test churns global torch state and slows the suite for no extra coverage."""
+    """Loaded once: re-executing llama_cpp per test churns global torch state."""
     global _MODULE
     if _MODULE is None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -147,8 +134,7 @@ def test_surrounding_whitespace_is_trimmed_not_rejected(monkeypatch):
 
 @pytest.mark.parametrize("is_windows", [False, True])
 def test_command_is_byte_identical_across_platforms(monkeypatch, is_windows):
-    """The validated token is inserted bare, so cmd.exe and every POSIX shell
-    see exactly the command previous releases produced."""
+    """The token is inserted bare so the command matches what previous releases produced."""
     llama_cpp = _load_llama_cpp_module()
     captured = _install_fake_subprocess_run(monkeypatch, llama_cpp)
     _stub_output_exists(monkeypatch)

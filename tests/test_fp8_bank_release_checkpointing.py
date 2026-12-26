@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Expert banks freed after forward, but not in checkpoint recompute (would re-dequantize)."""
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -54,9 +40,9 @@ def test_plain_forward_releases_and_refills_for_backward(bank):
     x = torch.randn(3, K, dtype = torch.bfloat16, requires_grad = True)
     seen = []
     out = _layer(x, base, quant, seen)
-    assert seen == [0]  # released after forward
+    assert seen == [0]
     out.float().square().sum().backward()
-    assert sum(refills) == E  # the whole bank refilled once for this backward
+    assert sum(refills) == E
     ref_x = x.detach().clone().requires_grad_(True)
     torch.einsum("tk,enk->tn", ref_x, (base.to(torch.bfloat16) * quant)).float().square().sum().backward()
     assert torch.equal(x.grad, ref_x.grad)
@@ -101,7 +87,7 @@ def test_refilled_bank_is_released_when_the_expert_inputs_are_frozen(bank):
     M._release_dequantized_banks_until_backward(out, x, ((dequantized, base, quant, None),))
     out.float().square().sum().backward()
     assert sum(refills) == E and scale.grad is not None
-    assert dequantized.untyped_storage().nbytes() == 0  # freed at the end of backward, not kept with the graph
+    assert dequantized.untyped_storage().nbytes() == 0
 
 
 def test_non_reentrant_checkpoint_does_not_refill_the_discarded_bank(bank):
@@ -124,7 +110,7 @@ def test_bank_is_kept_when_checkpoint_hooks_cannot_be_inspected(bank, monkeypatc
     x = torch.randn(3, K, dtype = torch.bfloat16, requires_grad = True)
     seen = []
     out = _layer(x, base, quant, seen)
-    assert seen == [E * N * K * 2]  # bf16 bank still allocated
+    assert seen == [E * N * K * 2]
     out.float().square().sum().backward()
     assert refills == []
 
@@ -141,7 +127,7 @@ def test_refill_slices_per_expert_2d_scales(scale_shape):
     out = torch.einsum("tk,enk->tn", x, dequantized)
     M._release_dequantized_banks_until_backward(out, x, ((dequantized, base, scale, None),))
     assert dequantized.untyped_storage().nbytes() == 0
-    out.float().square().sum().backward()  # the refill runs here
+    out.float().square().sum().backward()
     ref_x = x.detach().clone().requires_grad_(True)
     torch.einsum("tk,enk->tn", ref_x, want).float().square().sum().backward()
     assert torch.equal(x.grad, ref_x.grad)
@@ -157,7 +143,7 @@ def test_refilled_bank_is_released_when_autograd_prunes_the_input_gradient(bank)
     M._release_dequantized_banks_until_backward(out, x, ((dequantized, base, quant, None),))
     (gr,) = torch.autograd.grad(out.float().square().sum(), [r])
     assert sum(refills) == E and gr is not None
-    assert dequantized.untyped_storage().nbytes() == 0  # released at the end of that backward
+    assert dequantized.untyped_storage().nbytes() == 0
 
 
 def test_create_graph_backward_keeps_the_bank_for_the_second_derivative(bank):

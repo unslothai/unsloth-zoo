@@ -43,12 +43,10 @@ SINKS = ("exec", "eval", "compile")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST_PATH = Path(__file__).resolve().parent / "dynamic_exec_allowlist.json"
 
-# Default scan targets; tests are excluded because they keep the removed exec/eval around as an oracle for the replacement.
 DEFAULT_TARGETS = ("unsloth_zoo", "unsloth_zoo_downloads", "unsloth", "studio", "scripts")
 
 
 def _relative(path: Path) -> str:
-    """Repo-relative where possible, else absolute for self-test temp files; always forward slashes, since a Windows-regenerated allowlist would rewrite every entry."""
     try:
         return path.relative_to(REPO_ROOT).as_posix()
     except ValueError:
@@ -56,7 +54,6 @@ def _relative(path: Path) -> str:
 
 
 def _is_interpolated(node: ast.AST) -> str | None:
-    """Returns why `node` is a built string, or None if it is not one."""
     if isinstance(node, ast.JoinedStr):
         if any(isinstance(v, ast.FormattedValue) for v in node.values):
             return "f-string"
@@ -74,7 +71,6 @@ def _is_interpolated(node: ast.AST) -> str | None:
 
 
 def _sink_name(function: ast.AST) -> str | None:
-    """The sink a call target names, matching both `exec(...)` and `builtins.exec(...)`; matching only ast.Name missed the latter."""
     if isinstance(function, ast.Name) and function.id in SINKS:
         return function.id
     if isinstance(function, ast.Attribute) and function.attr in SINKS:
@@ -84,7 +80,6 @@ def _sink_name(function: ast.AST) -> str | None:
 
 
 def _source_argument(node: ast.Call, sink: str) -> ast.AST | None:
-    """args[0] for exec/eval, source= for compile (args[0] alone missed it); tools.py matches."""
     if node.args:
         return node.args[0]
     if sink.rpartition(".")[2] == "compile":
@@ -99,7 +94,6 @@ class _Visitor(ast.NodeVisitor):
         self.path = path
         self.scope: list[str] = []
         self.findings: list[dict] = []
-        # name -> reason, for locals bound to a built string in the current scope.
         self.tainted: list[dict[str, str]] = [{}]
 
     def _qualname(self) -> str:
@@ -107,7 +101,6 @@ class _Visitor(ast.NodeVisitor):
 
     def _enter(self, node):
         self.scope.append(node.name)
-        # Each scope gets a fresh taint map, since a name built in one function says nothing about the same name in another.
         self.tainted.append({})
         self.generic_visit(node)
         self.tainted.pop()
@@ -118,7 +111,6 @@ class _Visitor(ast.NodeVisitor):
     visit_ClassDef = _enter
 
     def visit_Assign(self, node: ast.Assign):
-        """Tracks a name bound to a built string (e.g. an interpolated f-string) so exec(payload) is caught; rebinding it to a non-built value clears it."""
         reason = _is_interpolated(node.value)
         for target in node.targets:
             if not isinstance(target, ast.Name): continue
@@ -150,12 +142,10 @@ class _Visitor(ast.NodeVisitor):
 
 
 def _call_hash(node: ast.Call) -> str:
-    """Digest of ast.unparse(call), so line drift and reformatting keep a justification valid while changing what is interpolated does not."""
     return hashlib.sha256(ast.unparse(node).encode("utf-8")).hexdigest()[:16]
 
 
 def scan_file(path: Path) -> list[dict]:
-    # A hard CI gate must not fail on unreadable paths: a dangling symlink, a directory named *.py, or a symlink to one raises OSError in read_text.
     try:
         source = path.read_text(encoding = "utf-8", errors = "replace")
     except OSError:
@@ -163,13 +153,11 @@ def scan_file(path: Path) -> list[dict]:
     try:
         tree = ast.parse(source, filename = str(path))
     except (SyntaxError, ValueError):
-        # compileall in the same CI job reports unparseable files; ValueError covers NUL bytes, which ast.parse rejects separately.
         return []
     visitor = _Visitor(path)
     try:
         visitor.visit(tree)
     except RecursionError:
-        # RecursionError on a deep literal: report nothing, compileall still sees the file.
         return []
     return visitor.findings
 
@@ -188,7 +176,6 @@ def collect_paths(targets: list[str]) -> list[Path]:
         if root.is_file() and root.suffix == ".py":
             paths.append(root)
         elif root.is_dir():
-            # Filter rglob hits with is_file(), so a directory named foo.py and a symlink pointing at one are skipped rather than read.
             paths.extend(
                 p for p in root.rglob("*.py")
                 if p.is_file() and "tests" not in p.relative_to(REPO_ROOT).parts
@@ -204,8 +191,6 @@ def load_allowlist() -> dict[str, dict]:
 
 
 def key_of(finding: dict) -> str:
-    """Path, qualname and hash together: the hash alone let one approval cover byte-identical calls elsewhere, including
-    copies placed in functions with attacker-controlled inputs."""
     return f"{finding['path']}::{finding['qualname']}::{finding['hash']}"
 
 
@@ -286,7 +271,6 @@ def self_test() -> int:
         if clean:
             failures.append(f"false positives: {clean}")
 
-        # The hash must ignore reformatting but not a changed interpolation.
         one = Path(directory) / "one.py"
         one.write_text('def f(x):\n    exec(f"import {x}")\n')
         two = Path(directory) / "two.py"
@@ -342,7 +326,6 @@ def main() -> int:
         for entry in allowlist.values()
         if entry.get("reason", "").strip().upper() in ("", "REVIEW ME")
     ]
-    # Staleness is only judged over the whole tree; with --paths the scan is a subset, so every entry outside it would look stale.
     seen = {key_of(f) for f in findings}
     stale = [] if args.paths else [entry for key, entry in allowlist.items() if key not in seen]
 

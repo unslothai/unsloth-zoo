@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Tests execute_with_time_limit on the RL notebooks path (unslothai/notebooks 122): the decorated function looks safe
-so the signal backend is used, and the model-written strategy swallows the TimeoutError; each case runs in a
-subprocess since the bug is a hang."""
+"""Each case runs in a subprocess since the bug is a hang (unslothai/notebooks 122)."""
 
 import os
 import signal
@@ -113,7 +98,7 @@ def strategy(board):
             pass
 """
 
-# Each of these can catch any exception Python raises, so only a killed child stops them.
+# These catch any exception Python raises, so only a killed child stops them.
 CATCH_ALL = {
     "bare_except": """
 def strategy(board):
@@ -223,7 +208,7 @@ def test_catch_all_strategy_does_not_hang(name):
 def test_catch_all_strategy_still_returns_and_raises(tmp_path, monkeypatch):
     from unsloth_zoo.rl_environments import create_locked_down_function
 
-    # Module level, as in the notebooks: an indented source would send it to the process backend.
+    # Must be module level: indented source would be sent to the process backend.
     (tmp_path / "rl_play.py").write_text(textwrap.dedent("""
         from unsloth_zoo.rl_environments import execute_with_time_limit
 
@@ -251,13 +236,13 @@ def test_catch_all_strategy_still_returns_and_raises(tmp_path, monkeypatch):
     import unsloth_zoo.rl_environments as R
 
     R._stop_catch_all_helper()
-    # Starting the helper takes longer than this limit; it is not charged to the strategy.
+    # Helper startup exceeds this limit and must not be charged to the strategy.
     assert play_once(strategy, [[1, 2], [3, 4]]) == "D"
     assert play(strategy, [[1, 2], [3, 4]]) == ["D"] * 200
     helper = R._catch_all_helper[0]
     with pytest.raises(ValueError, match = "negative tile"):
         play(strategy, [[-1, 2], [3, 4]])
-    assert R._catch_all_helper[0] is helper and helper.poll() is None  # reused, not respawned
+    assert R._catch_all_helper[0] is helper and helper.poll() is None
     R._stop_catch_all_helper()
     assert helper.poll() is not None
 
@@ -322,7 +307,7 @@ def test_catch_all_reply_cannot_run_code_in_the_parent(tmp_path, monkeypatch, ca
     monkeypatch.syspath_prepend(str(tmp_path))
     from rl_reply import call
 
-    # __reduce__ in a string key escapes the AST dunder check; unpickling it would call print here.
+    # __reduce__ in a string key escapes the AST dunder check; unpickling it would call print.
     strategy = create_locked_down_function(
         "def strategy():\n"
         "    try:\n"
@@ -334,7 +319,6 @@ def test_catch_all_reply_cannot_run_code_in_the_parent(tmp_path, monkeypatch, ca
     with pytest.raises(RuntimeError, match = "plain data"):
         call(strategy)
     assert "PWNED" not in capfd.readouterr().out
-    # Raw bytes from a helper running full builtins are decoded the same way.
     with pytest.raises(pickle.UnpicklingError):
         _inert_loads(b"cos\nsystem\n(S'echo PWNED'\ntR.")
     assert _inert_loads(pickle.dumps((True, [1, 2.5, "W", {"a": (None, b"x")}, {3}, frozenset()]))) == (
@@ -373,13 +357,11 @@ _RESTORE_TOLERANCE_S = 0.1
 
 
 def _outer_timer():
-    # The timer armed before the test, and when it was read.
     return signal.getitimer(signal.ITIMER_REAL), time.monotonic()
 
 
 def _assert_outer_timer_restored(outer):
-    # time_limit restores the ITIMER_REAL armed before it, minus elapsed time, not (0, 0); pytest-timeout's signal
-    # method arms one per test under PYTEST_TIMEOUT.
+    # pytest-timeout's signal method arms ITIMER_REAL, so time_limit must restore it minus elapsed time.
     (before_remaining, before_interval), read_at = outer
     remaining, interval = signal.getitimer(signal.ITIMER_REAL)
     elapsed = time.monotonic() - read_at
@@ -387,7 +369,6 @@ def _assert_outer_timer_restored(outer):
         assert (remaining, interval) == (0.0, 0.0)
         return
     assert interval == before_interval
-    # Rearming the caller's original duration would leave the timer near before_remaining, extending the caller's deadline by the time spent inside time_limit.
     assert abs(remaining - (before_remaining - elapsed)) < _RESTORE_TOLERANCE_S, (
         remaining, before_remaining, elapsed,
     )
@@ -404,7 +385,7 @@ def test_cleanup_after_timeout_runs_to_completion():
                 while True:
                     pass
             finally:
-                end = time.monotonic() + 0.2  # several re-fire periods
+                end = time.monotonic() + 0.2
                 while time.monotonic() < end:
                     pass
                 done.append(True)
@@ -441,7 +422,6 @@ def test_an_outer_timer_and_handler_survive_a_timeout():
     signal.setitimer(signal.ITIMER_REAL, 100.0, 7.0)
     armed_at = time.monotonic()
     try:
-        # Long enough that leaving out the elapsed time is far outside the tolerance.
         with pytest.raises(TimeoutError):
             with time_limit(0.3):
                 while True:
@@ -453,7 +433,6 @@ def test_an_outer_timer_and_handler_survive_a_timeout():
         assert elapsed >= 0.3
         assert abs(remaining - (100.0 - elapsed)) < _RESTORE_TOLERANCE_S, (remaining, elapsed)
     finally:
-        # Hand pytest-timeout (or whoever armed it) its timer back minus the time this test spent, the same rule time_limit is held to.
         signal.setitimer(signal.ITIMER_REAL, 0.0)
         signal.signal(signal.SIGALRM, saved_handler)
         if (saved_remaining, saved_interval) != (0.0, 0.0):

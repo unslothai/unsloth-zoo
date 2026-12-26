@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib.util
 import json
@@ -98,7 +85,6 @@ def test_installed_triton_signature():
 
 
 def _cached_kernel_fn(tmp_path, monkeypatch, mod, launches):
-    # One exact FLA_CACHE_MODE=strict entry for key N=4 that picks BLOCK=32.
     def kernel(x, N, BLOCK):
         pass
     entry = {"autotune_key": [4], "config": {"kwargs": {"BLOCK": 32}, "num_warps": 4, "num_stages": 2, "num_ctas": 1}}
@@ -113,7 +99,7 @@ def _cached_kernel_fn(tmp_path, monkeypatch, mod, launches):
 
 
 def test_strict_cache_lookup_on_triton_30_autotuner(tmp_path, monkeypatch):
-    # Triton 3.0 has no Autotuner.keys: the first launch used to raise AttributeError before any lookup.
+    # Triton 3.0 has no Autotuner.keys.
     mod = _load(_Triton30Autotuner)
     mod.TRITON_ABOVE_3_4_0 = False
     tuner = _cached_kernel_fn(tmp_path, monkeypatch, mod, [])

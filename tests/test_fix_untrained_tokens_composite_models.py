@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Models whose input embedding is not one matrix; stand-ins copy the shape of 30B+ real ones."""
-
 import datasets
 import pytest
 import torch
@@ -26,7 +24,7 @@ def _config():
 
 @pytest.fixture(scope = "module")
 def tokenizer():
-    """Built locally because a hub tokenizer would raise OSError under HF_HUB_OFFLINE=1 and make the whole file fail instead of testing anything."""
+    """A hub tokenizer raises OSError under HF_HUB_OFFLINE=1."""
     tokenizers = pytest.importorskip("tokenizers")
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
@@ -47,7 +45,6 @@ def dataset():
 
 
 def test_the_base_implementation_really_raises():
-    """Negative control for the premise the whole guard rests on."""
     import inspect
 
     source = inspect.getsource(PreTrainedModel.get_input_embeddings)
@@ -55,7 +52,7 @@ def test_the_base_implementation_really_raises():
 
 
 class _CompositeModel(PreTrainedModel):
-    """Qwen3-Omni's shape: several towers, so the base implementation raises."""
+    """Qwen3-Omni's shape: several towers, so the base method raises."""
 
     config_class = LlamaConfig
 
@@ -93,7 +90,7 @@ class _ReturnsNone(PreTrainedModel):
 
 
 class _OnlyOutputIsNone(PreTrainedModel):
-    """transformers 5 returns None from get_output_embeddings without an lm_head."""
+    """transformers 5 gives None from get_output_embeddings without lm_head."""
 
     config_class = LlamaConfig
 
@@ -109,7 +106,6 @@ class _OnlyOutputIsNone(PreTrainedModel):
 
 
 class _RaisesTypeErrorInsideTheBody(PreTrainedModel):
-    """Accessor that raises TypeError inside its body (e.g. remote code against the wrong transformers) must propagate, not be treated as an uncallable signature."""
 
     config_class = LlamaConfig
 
@@ -132,7 +128,6 @@ def test_the_pass_is_skipped_instead_of_failing_the_run(model_class, tokenizer, 
 
 
 def test_the_shapes_really_are_unanswerable(tokenizer, dataset):
-    """Without this, the tests above could pass for the wrong reason."""
     with pytest.raises(NotImplementedError):
         _CompositeModel(_config()).get_input_embeddings()
     with pytest.raises(TypeError):
@@ -144,7 +139,7 @@ def test_the_shapes_really_are_unanswerable(tokenizer, dataset):
 
 
 class _UnreadableSignature(PreTrainedModel):
-    """Callable whose inspect.signature() raises TypeError, the same exception bind() raises for a required argument."""
+    """inspect.signature() raises TypeError, as bind() does for a required arg."""
 
     config_class = LlamaConfig
 
@@ -164,7 +159,6 @@ _UnreadableSignature.get_input_embeddings.__signature__ = 42
 
 
 def test_an_unreadable_signature_counts_as_callable(tokenizer):
-    """Stated policy, now pinned: unreadable metadata must not mean "skip"."""
     import inspect
 
     model = _UnreadableSignature(_config())
@@ -181,7 +175,6 @@ def test_an_unreadable_signature_counts_as_callable(tokenizer):
 
 
 class _BrokenInputAndUncallableOutput(PreTrainedModel):
-    """Input accessor fails in its body while the output accessor cannot be called; checking either signature against either failure would hide the first error."""
 
     config_class = LlamaConfig
 
@@ -203,14 +196,12 @@ def test_an_uncallable_output_accessor_does_not_mask_a_broken_input_accessor(tok
 
 
 def test_a_type_error_from_inside_the_accessor_still_propagates(tokenizer, dataset):
-    """Catching every TypeError would let a real failure run silently without its NaN guard, the one outcome worse than the crash."""
     model = _RaisesTypeErrorInsideTheBody(_config())
     with pytest.raises(TypeError, match = "something inside the model went wrong"):
         fix_untrained_tokens(model, tokenizer, dataset)
 
 
 def test_the_skip_is_visible_without_opting_into_logging(caplog, tokenizer, dataset):
-    """The logger is at WARNING unless UNSLOTH_ENABLE_LOGGING is set, so the skip must be logged at warning level or the user never sees it."""
     import logging
 
     from unsloth_zoo.log import logger as package_logger
@@ -224,7 +215,6 @@ def test_the_skip_is_visible_without_opting_into_logging(caplog, tokenizer, data
 
 
 def test_an_ordinary_model_is_still_processed(tokenizer, dataset):
-    """The guard must not swallow the models the pass exists for."""
     model = AutoModelForCausalLM.from_config(_config())
     before = model.get_input_embeddings().weight.detach().clone()
     fix_untrained_tokens(model, tokenizer, dataset)
@@ -233,7 +223,6 @@ def test_an_ordinary_model_is_still_processed(tokenizer, dataset):
 
 
 def test_untrained_tokens_really_are_still_reset(tokenizer):
-    """An unchanged embedding also happens when the pass is skipped for every model, so this test uses genuinely untrained rows that must be reset."""
     config = _config()
     config.tie_word_embeddings = False
     model = AutoModelForCausalLM.from_config(config)
@@ -241,7 +230,6 @@ def test_untrained_tokens_really_are_still_reset(tokenizer):
     with torch.no_grad():
         model.get_input_embeddings ().weight[untrained] = 0.0
         model.get_output_embeddings().weight[untrained] = 0.0
-    # An untrained id has to appear in the data for the reset to be triggered.
     dataset = datasets.Dataset.from_dict({"input_ids": [[2, 3, 4, 5]]})
     fix_untrained_tokens(model, tokenizer, dataset)
     assert model.get_input_embeddings ().weight[untrained].abs().sum() > 0

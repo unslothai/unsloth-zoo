@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""XPU mem fallback, XPU native bf16 and Apple MLX bf16, on CPU with spoofed torch.xpu / mlx.core."""
 import ast
 import inspect
 import sys
@@ -78,7 +64,6 @@ def on_xpu(monkeypatch):
         monkeypatch.setattr(dt, "DEVICE_TYPE", "xpu")
         monkeypatch.setattr(torch, "cuda", fake_cuda)
         monkeypatch.setattr(torch, "xpu", xpu, raising = False)
-        # load_vllm asks vLLM's own platform check on XPU: a stub that accepts bf16 keeps this hermetic.
         _fake_vllm_platforms(monkeypatch)
     return install
 
@@ -106,11 +91,11 @@ def test_xpu_bf16_uses_native_conversions(on_xpu, flags, expected):
 @pytest.mark.parametrize(
     "flags, current, expected",
     [
-        ((True, _PROVEN_NO_BF16), 0, True),   # native current XPU: the unused sibling never narrows it
-        ((True, _PROVEN_NO_BF16), 1, False),  # the current XPU itself emulates bf16
+        ((True, _PROVEN_NO_BF16), 0, True),
+        ((True, _PROVEN_NO_BF16), 1, False),
         ((_PROVEN_NO_BF16, True), 0, False),
         ((_PROVEN_NO_BF16, True), 1, True),
-        ((True, False), 0, True),             # aspects unreadable on that device: unproven there
+        ((True, False), 0, True),             # aspects unreadable: unproven there
         ((True, False), 1, True),
         ((False, True), 0, True),
         ((_PROVEN_NO_BF16, False), 0, False),
@@ -131,10 +116,10 @@ def test_xpu_bf16_judges_the_current_device_by_its_own_aspects(on_xpu, flags, cu
         (1, False),
         ("xpu:0", True),
         (torch.device("xpu", 1), False),
-        ("xpu", True),          # no index: the current device (0 here)
-        ([0, 1], False),        # a model split over both reaches the emulating one
+        ("xpu", True),          # no index: current device (0)
+        ([0, 1], False),
         ([0, "xpu:0"], True),
-        ("cpu", True),          # nothing on an XPU: nothing to narrow
+        ("cpu", True),
     ],
 )
 def test_xpu_bf16_judges_the_devices_a_model_uses(on_xpu, device, expected):
@@ -146,20 +131,20 @@ def test_xpu_bf16_judges_the_devices_a_model_uses(on_xpu, device, expected):
 @pytest.mark.parametrize(
     "flags, env, expected",
     [
-        ((True, _PROVEN_NO_BF16), {"LOCAL_WORLD_SIZE": "2", "WORLD_SIZE": "2"}, False),  # every rank agrees
+        ((True, _PROVEN_NO_BF16), {"LOCAL_WORLD_SIZE": "2", "WORLD_SIZE": "2"}, False),
         ((True, True), {"LOCAL_WORLD_SIZE": "2", "WORLD_SIZE": "2"}, True),
         ((True, _PROVEN_NO_BF16), {"LOCAL_WORLD_SIZE": "1", "WORLD_SIZE": "2"}, True),   # one rank per node
         ((True,), {"LOCAL_WORLD_SIZE": "2", "WORLD_SIZE": "2"}, True),                    # one XPU visible per rank
-        ((True, _PROVEN_NO_BF16), {"LOCAL_WORLD_SIZE": "1", "WORLD_SIZE": "1"}, True),   # not a launch
+        ((True, _PROVEN_NO_BF16), {"LOCAL_WORLD_SIZE": "1", "WORLD_SIZE": "1"}, True),
     ],
 )
 def test_xpu_bf16_under_a_launch_judges_every_rank_xpu(on_xpu, monkeypatch, flags, env, expected):
-    # torchrun imports before prepare_device_map selects the rank's XPU: current reads 0 everywhere.
+    # torchrun imports before prepare_device_map selects the rank's XPU, so current reads 0.
     on_xpu(_fake_xpu(flags, current = 0))
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     assert dt._xpu_bf16_supported() is expected
-    assert dt._xpu_bf16_supported(1 if len(flags) > 1 else 0) is (flags[-1] is True)  # an explicit device still wins
+    assert dt._xpu_bf16_supported(1 if len(flags) > 1 else 0) is (flags[-1] is True)
 
 
 @not_on_macos
@@ -230,7 +215,7 @@ def test_gradient_checkpointing_xpu_buffers_follow_native_bf16(monkeypatch):
 
     monkeypatch.delitem(sys.modules, "unsloth.device_type", raising = False)
     monkeypatch.setenv("UNSLOTH_DISABLE_DOUBLE_BUFFER", "1")
-    # The answer is cached on the first init: an earlier test may have cached False.
+    # The answer is cached on first init, so an earlier test may have cached False.
     monkeypatch.setattr(gc, "_double_buffer_disabled", lambda: True)
     monkeypatch.setattr(torch, "empty", empty)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
@@ -259,7 +244,7 @@ def test_gradient_checkpointing_xpu_buffers_follow_native_bf16(monkeypatch):
     assert got[(_MISSING,), None] is torch.bfloat16
     assert got[(False,), None] is torch.bfloat16
     assert got[(_PROVEN_NO_BF16,), None] is torch.float16
-    # One buffer pool spans every visible XPU: any emulating one decides, whichever is current.
+    # One buffer pool spans every visible XPU, so any emulating one decides.
     assert got[(True, _PROVEN_NO_BF16), 0] is torch.float16
     assert got[(True, _PROVEN_NO_BF16), 1] is torch.float16
     assert got[(_PROVEN_NO_BF16, True), 0] is torch.float16
@@ -276,7 +261,7 @@ def vu():
     except ImportError as e:
         pytest.skip(f"vllm_utils does not import here: {e}")
     except RuntimeError as e:
-        # Only bitsandbytes' CUDA-mismatch error is an environment gap; anything else is a regression.
+        # Only bitsandbytes' CUDA-mismatch error is an environment gap.
         if "bitsandbytes" not in traceback.format_exc().lower():
             raise
         pytest.skip(f"bitsandbytes does not load here: {e}")
@@ -316,7 +301,7 @@ def test_vllm_xpu_dtype_asks_native_bf16_and_old_gpu_message_is_actionable(vu):
 
 
 def _xpu_target(index = 0):
-    # vllm_utils.get_target_device on XPU: the engine is always handed xpu:0.
+    # On XPU the vLLM engine is always handed xpu:0.
     return torch.device("xpu", index)
 
 
@@ -333,12 +318,12 @@ def _vllm_dtype_block(vu):
     "flags, current, dtype, expected",
     [
         ((_PROVEN_NO_BF16,), None, None, "float16"),
-        ((_PROVEN_NO_BF16,), None, "bfloat16", "bfloat16"),  # explicit bf16 still runs (emulated)
+        ((_PROVEN_NO_BF16,), None, "bfloat16", "bfloat16"),  # explicit bf16 is emulated
         ((_PROVEN_NO_BF16,), None, "float16", "float16"),
         ((True,), None, None, "bfloat16"),
-        ((True, _PROVEN_NO_BF16), 0, None, "bfloat16"),  # native engine XPU (xpu:0), unused emulating sibling
-        ((True, _PROVEN_NO_BF16), 1, None, "bfloat16"),  # the engine still targets xpu:0, whatever is current
-        ((_PROVEN_NO_BF16, True), 0, None, "float16"),   # the engine XPU emulates bf16
+        ((True, _PROVEN_NO_BF16), 0, None, "bfloat16"),
+        ((True, _PROVEN_NO_BF16), 1, None, "bfloat16"),  # the engine targets xpu:0
+        ((_PROVEN_NO_BF16, True), 0, None, "float16"),
         ((_PROVEN_NO_BF16, True), 1, None, "float16"),
     ],
 )
@@ -355,7 +340,7 @@ def test_vllm_xpu_dtype_keeps_explicit_bf16(on_xpu, vu, flags, current, dtype, e
 @not_on_macos
 @pytest.mark.parametrize("core_keeps, expected", [(True, "bfloat16"), (False, "float16")])
 def test_vllm_xpu_explicit_bf16_follows_the_loading_unsloth(on_xpu, vu, monkeypatch, core_keeps, expected):
-    # An unsloth that downgrades an explicit bf16 load to fp16 shares fp16 weights: vLLM must match.
+    # An unsloth that downgrades explicit bf16 shares fp16 weights, so vLLM must match.
     on_xpu(_fake_xpu((_PROVEN_NO_BF16,)))
     core = types.ModuleType("unsloth.device_type")
     core.xpu_supports_native_bf16 = lambda: False
@@ -373,7 +358,7 @@ def test_vllm_xpu_explicit_bf16_follows_the_loading_unsloth(on_xpu, vu, monkeypa
 
 def _fake_vllm_platforms(monkeypatch, refuses = False, has_check = True, missing = False):
     if missing:
-        monkeypatch.setitem(sys.modules, "vllm.platforms", None)  # import raises ImportError
+        monkeypatch.setitem(sys.modules, "vllm.platforms", None)
         return
 
     class _Platform:
@@ -395,8 +380,8 @@ def _fake_vllm_platforms(monkeypatch, refuses = False, has_check = True, missing
     [
         ({"refuses": True}, True),
         ({"refuses": False}, False),
-        ({"has_check": False}, False),   # older vLLM without the hook
-        ({"missing": True}, False),      # vLLM not importable
+        ({"has_check": False}, False),
+        ({"missing": True}, False),
     ],
 )
 def test_xpu_vllm_refuses_bf16_asks_vllms_own_check(monkeypatch, fake, expected):
@@ -408,9 +393,9 @@ def test_xpu_vllm_refuses_bf16_asks_vllms_own_check(monkeypatch, fake, expected)
 @pytest.mark.parametrize(
     "flags, dtype, refuses, expected",
     [
-        ((_PROVEN_NO_BF16,), "bfloat16", True, "float16"),   # explicit bf16 on an A770: vLLM refuses
-        ((True,), None, True, "float16"),                    # automatic bf16 on an A770 too
-        ((_PROVEN_NO_BF16,), "bfloat16", False, "bfloat16"), # vLLM accepts it: kept
+        ((_PROVEN_NO_BF16,), "bfloat16", True, "float16"),
+        ((True,), None, True, "float16"),
+        ((_PROVEN_NO_BF16,), "bfloat16", False, "bfloat16"),
         ((True,), None, False, "bfloat16"),
         ((True,), "float16", True, "float16"),
     ],
@@ -429,8 +414,7 @@ def test_vllm_xpu_dtype_follows_vllms_bf16_check(on_xpu, vu, monkeypatch, flags,
 @not_on_macos
 @pytest.mark.parametrize("core_has_rule", [True, False])
 def test_vllm_xpu_bf16_refusal_switches_beside_any_unsloth(on_xpu, vu, monkeypatch, core_has_rule):
-    # Released unsloth lacks xpu_vllm_refuses_bf16 and still asks for bf16; vLLM must switch to fp16 anyway or its
-    # engine raises on an A770; convert_vllm_to_huggingface then follows the fp16 weights.
+    # vLLM must use fp16 even beside released unsloth, or its engine raises on A770.
     expected = "float16"
     on_xpu(_fake_xpu((_PROVEN_NO_BF16,)))
     _fake_vllm_platforms(monkeypatch, refuses = True)
@@ -451,7 +435,7 @@ def test_vllm_xpu_bf16_refusal_switches_beside_any_unsloth(on_xpu, vu, monkeypat
 @pytest.mark.parametrize("flags", [(True,), (_PROVEN_NO_BF16,)])
 @pytest.mark.parametrize("dtype", [None, "bfloat16"])
 def test_vllm_xpu_a770_refusal_beside_released_unsloth_main(on_xpu, vu, monkeypatch, flags, dtype):
-    # Issues zoo 1947, 1929, unsloth 14493: explicit/auto bf16 must not reach A770 refusal.
+    # Issues zoo 1947, 1929, unsloth 14493: bf16 must not reach the A770 refusal.
     on_xpu(_fake_xpu(flags))
     _fake_vllm_platforms(monkeypatch, refuses = True)
     core = types.ModuleType("unsloth.device_type")

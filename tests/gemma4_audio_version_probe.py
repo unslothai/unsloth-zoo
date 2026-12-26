@@ -1,60 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Does Gemma 4 audio training work on the installed mlx-vlm?
-
-Re-measures the `gemma4` row of `_AUDIO_QUALIFIED_FAMILIES`, on real Apple
-Silicon against a real checkpoint. That row cannot be reasoned about: the
-0.4.4 it used to carry was correct when written and was invalidated by the
-checkpoint being re-exported on the Hub. A version key cannot express a fact
-about an artefact, so when the answer is in doubt, run this rather than argue.
-
-It deliberately opens the gate for whatever mlx-vlm is installed, because the
-question is what happens behind the gate, not what the gate says.
-
-Loading goes through `FastMLXModel.from_pretrained`, not `mlx_vlm.load`,
-because that is the path a user takes and zoo already repairs things upstream
-gets wrong on the way -- `_ensure_audio_conv_sanitize` undoes mlx-vlm 0.6.4's
-double transpose of the audio convs on pre-converted checkpoints. Probing raw
-mlx-vlm would report failures zoo does not have.
-
-Stage 0 does load raw mlx-vlm anyway, and never counts towards the verdict.
-It is there to separate "upstream is broken here" from "zoo is broken here",
-which is the difference between filing a bug and fixing one.
-
-Each stage reports on its own, and a stage whose prerequisites failed is
-skipped rather than errored, so a red cell names where that version breaks
-without a single early failure hiding everything after it:
-
-  0. mlx-vlm alone loads it       -- diagnostic only, never the verdict
-  1. zoo loads it                 -- processor and weights, through zoo
-  2. the model has an audio tower
-  3. placeholders match the tower -- the invariant the gate protects: a clip's
-                                     placeholder count must equal the positions
-                                     the audio encoder emits, or the merge has
-                                     nothing to put behind the surplus
-  4. audio reaches the loss       -- distinct audio must give distinct losses,
-                                     by more than this platform's own
-                                     run-to-run spread, or the model is
-                                     training on text alone and a drifting
-                                     machine is supplying the difference
-
-Run: python tests/gemma4_audio_version_probe.py [--model REPO]
-Exit code 0 only if every stage that counts passed.
-"""
 
 import argparse
 import json
@@ -68,8 +13,7 @@ RATE = 16000
 
 results = {}
 
-# Margin over platform jitter; on macos-14 (mlx-vlm 0.6.3, mlx 0.32.0) identical-input spread is as
-# large as the tone gap, so no margin rescues it (Inconclusive); Linux: noise 0, signal 0.327.
+# macOS identical-input noise can match the tone gap, so no margin rescues it.
 TWO_TONE_MARGIN = 4.0
 
 TWO_TONE_REASONS = {
@@ -82,13 +26,9 @@ TWO_TONE_REASONS = {
 
 
 def two_tone_verdict(repeats, other):
-    """Did the second tone (other) move the loss beyond the repeats' spread (one tone); split out to
-    test without a model, since the branch only fires where the model is not reproducible."""
     noise = max(repeats) - min(repeats)
-    # Use the mean, not the first sample: the printed figure is what a reader compares against other.
     base = sum(repeats) / len(repeats)
     signal = abs(base - other)
-    # Print repeats: jitter and drift share a spread; the string is the only macOS artifact.
     detail = (f"440Hz={base:.4f} 1760Hz={other:.4f} "
               f"signal={signal:.3g} noise={noise:.3g} "
               f"repeats=[{', '.join(f'{r:.4f}' for r in repeats)}]")
@@ -100,12 +40,10 @@ def two_tone_verdict(repeats, other):
 
 
 class Inconclusive(Exception):
-    """Could not measure, not a pass nor a fail: failing would blame mlx-vlm for the machine."""
+    """Not a pass or fail: failing would blame mlx-vlm for the machine."""
 
 
 def gating_stages(stages):
-    """Returns the stages that gate the exit code: stage 0 and its subchecks and inconclusive stages
-    (stage 4 on Apple Silicon) are excluded; their verdicts still appear in PROBE_RESULT."""
     return {k: v for k, v in stages.items()
             if not k.startswith("0_") and not v.get("inconclusive")}
 
@@ -144,7 +82,6 @@ def tone(seconds, hertz):
 
 
 def resolve(repo):
-    """Download once, so every stage loads from one snapshot."""
     from mlx_vlm.utils import get_model_path
     path = get_model_path(repo)
     return path[0] if isinstance(path, tuple) else path   # 0.6.x returns a pair
@@ -152,7 +89,6 @@ def resolve(repo):
 
 @stage("0_mlx_vlm_alone_loads")
 def load_upstream(path):
-    """Diagnostic, not in the verdict: processor and weights load apart; each can fail alone."""
     from mlx_vlm.utils import load_model, load_processor
     notes = []
     for what, fn in (("processor", load_processor), ("weights", load_model)):
@@ -163,7 +99,6 @@ def load_upstream(path):
         except Exception as exc:
             first = str(exc).strip().splitlines()[0][:120]
             notes.append(f"{what} {type(exc).__name__}: {first}")
-            # A failed subcheck too, so the JSON says so without parsing prose.
             results[f"0_mlx_vlm_alone_loads.{what}"] = {
                 "ok": False, "error": f"{type(exc).__name__}: {first}",
             }
@@ -192,7 +127,6 @@ def check_tower(_repo):
 
 @stage("3_placeholders_match_the_audio_tower")
 def check_alignment(_repo):
-    """Placeholder count vs tower mask (framing changed in 0.5.0); encoder-derived is circular."""
     import mlx.core as mx
     import numpy as np
 
@@ -209,7 +143,6 @@ def check_alignment(_repo):
         raise AssertionError("no audio_tower to measure against")
 
     def tower_positions(wav):
-        """Run the encoder and count the positions it reports as real."""
         features = extractor(
             [np.asarray(wav, dtype=np.float32)],
             sampling_rate=RATE,
@@ -221,7 +154,7 @@ def check_alignment(_repo):
             valid = np.ones(mel.shape[:2], dtype=bool)
         else:
             valid = np.asarray(raw_mask).astype(bool)
-        # Tower takes a PADDING mask, returned in the same polarity: feed ~valid, count False.
+        # The tower takes and returns a PADDING mask: feed ~valid, count False.
         encodings, out_mask = tower(mel, mx.array(~valid))
         mx.eval(encodings, out_mask)
         emitted = int((~np.asarray(out_mask)[0].astype(bool)).sum())
@@ -231,7 +164,7 @@ def check_alignment(_repo):
     for secs in DURATIONS:
         wav = tone(secs, 440.0)
         counted = _gemma4_audio_placeholder_count(processor, wav, RATE)
-        # mlx-vlm's own count: reported, never asserted on, since it runs high.
+        # mlx-vlm's own count runs high: never assert on it.
         native = getattr(processor, "_compute_audio_num_tokens", None)
         try:
             native_count = None if native is None else int(native(wav, RATE))
@@ -251,8 +184,7 @@ def check_alignment(_repo):
 
 @stage("4_audio_reaches_the_loss")
 def check_loss(_repo):
-    """Distinct audio must differ beyond run-to-run noise: identical uncached forwards differ on
-    Apple Silicon, so bare != would pass with disconnected audio; floor 0 where reproducible."""
+    """Identical forwards can differ on Apple Silicon, so bare != is not enough."""
     import numpy as np
 
     from unsloth_zoo.mlx.utils import (
@@ -272,7 +204,7 @@ def check_loss(_repo):
         )
 
         def loss_at(hz):
-            # Uses the decoded-column shape datasets.Audio yields, the only shape collation accepts.
+            # Collation accepts only the decoded-column shape of datasets.Audio.
             clip = {"array": tone(1.0, hz), "sampling_rate": RATE}
             messages = [{"role": "user", "content": [
                 {"type": "audio", "audio": clip},
@@ -288,7 +220,7 @@ def check_loss(_repo):
                 raise AssertionError(f"loss is not finite at {hz} Hz: {loss}")
             return loss
 
-        # Same tone 3 times: platform noise, not audio; a pair can land small by luck.
+        # Three same-tone runs measure noise; a pair can differ little by luck.
         repeats = [loss_at(440.0) for _ in range(3)]
         verdict, detail = two_tone_verdict(repeats, loss_at(1760.0))
         if verdict == "below_noise":
@@ -302,8 +234,6 @@ def check_loss(_repo):
 
 
 def main():
-    # Sets UNSLOTH_ALLOW_CPU and UNSLOTH_IS_PRESENT in main(), not at import, so importing stage helpers leaves the
-    # caller's environment alone; unsloth_zoo reads them when first imported inside the stages.
     os.environ.setdefault("UNSLOTH_ALLOW_CPU", "1")
     os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 

@@ -52,847 +52,981 @@
   "5.16.0",
   "5.16.1",
   "5.17.0",
-  "5.18.0"
+  "5.18.0",
+  "5.19.0",
+  "5.20.0",
+  "5.20.1",
+  "5.20.2",
+  "5.21.0",
+  "5.21.1",
+  "5.22.0",
+  "5.22.1",
+  "5.22.2",
+  "5.23.0",
+  "5.24.0",
+  "5.24.1",
+  "5.25.0",
+  "5.25.1",
+  "5.26.0",
+  "5.27.0",
+  "5.27.1"
  ],
  "fused": {
   "AXK1ForCausalLM": [
-   "5.15.0..5.18.0"
+   "5.15.0..5.27.1"
   ],
   "AXK2ForCausalLM": [
-   "5.15.0..5.18.0"
+   "5.15.0..5.27.1"
   ],
   "AfmoeForCausalLM": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
+  ],
+  "Apertus1p5ForConditionalGeneration": [
+   "5.24.0..5.27.1"
+  ],
+  "Apertus1p5TextForCausalLM": [
+   "5.24.0..5.27.1"
   ],
   "ApertusForCausalLM": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
   ],
   "ArceeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "AriaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "AriaTextForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "AudioFlamingo3ForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "AyaVisionForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "BailingHybridForCausalLM": [
+   "5.20.0..5.27.1"
   ],
   "BambaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BartForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BartForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BigBirdPegasusForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BigBirdPegasusForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BioGptForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BitNetForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BlenderbotForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BlenderbotForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BlenderbotSmallForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BlenderbotSmallForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BloomForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BltForCausalLM": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "CTRLLMHeadModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "CanaryForConditionalGeneration": [
-   "5.17.0..5.18.0"
+   "5.17.0..5.27.1"
   ],
   "ClvpForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "CodeGenForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Cohere2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Cohere2MoeForCausalLM": [
-   "5.9.0..5.18.0"
+   "5.9.0..5.27.1"
   ],
   "Cohere2VisionForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "CohereAsrForConditionalGeneration": [
-   "5.15.0..5.18.0"
+   "5.15.0..5.27.1"
+  ],
+  "CohereAsrV2ForConditionalGeneration": [
+   "5.27.0..5.27.1"
   ],
   "CohereCompassForCausalLM": [
-   "5.16.0..5.18.0"
+   "5.16.0..5.27.1"
   ],
   "CohereCompassForConditionalGeneration": [
-   "5.16.0..5.18.0"
+   "5.16.0..5.27.1"
   ],
   "CohereForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Cosmos3EdgeForConditionalGeneration": [
-   "5.15.0..5.18.0"
+   "5.15.0..5.27.1"
   ],
   "Cosmos3OmniForConditionalGeneration": [
-   "5.11.0..5.18.0"
+   "5.11.0..5.27.1"
   ],
   "CpmAntForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "CwmForCausalLM": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
   ],
   "DbrxForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "DeepseekOcr2ForConditionalGeneration": [
-   "5.10.1..5.18.0"
+   "5.10.1..5.27.1"
   ],
   "DeepseekV2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "DeepseekV32ForCausalLM": [
-   "5.11.0..5.18.0"
+   "5.11.0..5.27.1"
   ],
   "DeepseekV3ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "DeepseekV4ForCausalLM": [
-   "5.8.0..5.18.0"
+   "5.8.0..5.27.1"
   ],
   "DeepseekVLForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "DeepseekVLHybridForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "DiffLlamaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "DogeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Dots1ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "Dots3NoteForCausalLM": [
+   "5.23.0..5.27.1"
+  ],
+  "Dots3NoteForConditionalGeneration": [
+   "5.23.0..5.27.1"
   ],
   "ElectraForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Emu3ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Emu3ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "ErgoForCausalLM": [
+   "5.25.0..5.27.1"
   ],
   "Ernie4_5ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Ernie4_5_MoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Ernie4_5_VLMoeForConditionalGeneration": [
-   "5.3.0..5.18.0"
+   "5.3.0..5.27.1"
   ],
   "Ernie4_5_VL_MoeForConditionalGeneration": [
-   "5.0.0rc2..5.18.0"
+   "5.0.0rc2..5.27.1"
   ],
   "EvollaForProteinText2Text": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Exaone4ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Exaone4_5_ForConditionalGeneration": [
-   "5.8.0..5.18.0"
+   "5.8.0..5.27.1"
   ],
   "ExaoneMoeForCausalLM": [
-   "5.1.0..5.18.0"
+   "5.1.0..5.27.1"
   ],
   "FalconForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "FalconH1ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "FalconMambaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "FastVlmForConditionalGeneration": [
-   "5.0.0rc1..5.18.0"
+   "5.0.0rc1..5.27.1"
   ],
   "FlexOlmoForCausalLM": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
+  ],
+  "FlintForCausalLM": [
+   "5.21.0..5.27.1"
   ],
   "Florence2ForConditionalGeneration": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
   ],
   "FunAsrNanoForConditionalGeneration": [
-   "5.17.0..5.18.0"
+   "5.17.0..5.27.1"
   ],
   "FuyuForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GPT2LMHeadModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GPTBigCodeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GPTJForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GPTNeoForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GPTNeoXForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GPTNeoXJapaneseForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Gemma2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Gemma3ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Gemma3ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Gemma3nForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Gemma3nForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Gemma4ForCausalLM": [
-   "5.5.0..5.18.0"
+   "5.5.0..5.27.1"
   ],
   "Gemma4ForConditionalGeneration": [
-   "5.5.0..5.18.0"
+   "5.5.0..5.27.1"
   ],
   "Gemma4UnifiedForCausalLM": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "Gemma4UnifiedForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "GemmaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Glm46VForConditionalGeneration": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
   ],
   "Glm4ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Glm4MoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Glm4MoeLiteForCausalLM": [
-   "5.0.0rc3..5.18.0"
+   "5.0.0rc3..5.27.1"
   ],
   "Glm4vForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Glm4vMoeForConditionalGeneration": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
   ],
   "Glm5NextForConditionalGeneration": [
-   "5.16.1..5.18.0"
+   "5.16.1..5.27.1"
   ],
   "GlmAsrForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "GlmForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GlmImageForConditionalGeneration": [
-   "5.0.0rc3..5.18.0"
+   "5.0.0rc3..5.27.1"
   ],
   "GlmMoeDsaForCausalLM": [
-   "5.2.0..5.18.0"
+   "5.2.0..5.27.1"
   ],
   "GlmOcrForConditionalGeneration": [
-   "5.1.0..5.18.0"
+   "5.1.0..5.27.1"
   ],
   "GotOcr2ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GptOssForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Granite4VisionForConditionalGeneration": [
-   "5.8.0..5.18.0"
+   "5.8.0..5.27.1"
+  ],
+  "GraniteDoclingForConditionalGeneration": [
+   "5.23.0..5.27.1"
   ],
   "GraniteForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GraniteMoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GraniteMoeHybridForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GraniteMoeSWAForCausalLM": [
-   "5.15.0..5.18.0"
+   "5.15.0..5.27.1"
   ],
   "GraniteMoeSharedForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GraniteSWAForCausalLM": [
-   "5.15.0..5.18.0"
+   "5.15.0..5.27.1"
   ],
   "GraniteSpeechForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "GraniteSpeechPlusForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "HYV3ForCausalLM": [
-   "5.6.0..5.18.0"
+   "5.6.0..5.27.1"
   ],
   "HYV4ForCausalLM": [
-   "5.17.0..5.18.0"
+   "5.17.0..5.27.1"
+  ],
+  "HYV4VLForConditionalGeneration": [
+   "5.24.0..5.27.1"
   ],
   "HeliumForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "HrmTextForCausalLM": [
-   "5.9.0..5.18.0"
+   "5.9.0..5.27.1"
   ],
   "HunYuanDenseV1ForCausalLM": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
   ],
   "HunYuanMoEV1ForCausalLM": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
   ],
   "HunYuanVLForConditionalGeneration": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ],
   "HyperCLOVAXForCausalLM": [
-   "5.9.0..5.18.0"
+   "5.9.0..5.27.1"
   ],
   "HyperCLOVAXVisionV2ForConditionalGeneration": [
-   "5.18.0"
+   "5.18.0..5.27.1"
   ],
   "Idefics2ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Idefics3ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "IdeficsForVisionText2Text": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "ImageGPTForCausalImageModeling": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "Inkling2ForCausalLM": [
+   "5.24.0..5.27.1"
+  ],
+  "Inkling2ForConditionalGeneration": [
+   "5.24.0..5.27.1"
+  ],
+  "Inkling2LoopForCausalLM": [
+   "5.24.0..5.27.1"
+  ],
+  "Inkling2LoopForConditionalGeneration": [
+   "5.24.0..5.27.1"
   ],
   "InternVLForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Jais2ForCausalLM": [
-   "5.0.0rc2..5.18.0"
+   "5.0.0rc2..5.27.1"
   ],
   "JambaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "JanusForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "JetMoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "KimiLinearForCausalLM": [
-   "5.17.0..5.18.0"
+   "5.17.0..5.27.1"
   ],
   "Kimi_K25ForConditionalGeneration": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
+  ],
+  "Kolibri1ForCausalLM": [
+   "5.20.0..5.27.1"
+  ],
+  "Kolibri1_1ForCausalLM": [
+   "5.25.0..5.27.1"
   ],
   "Kosmos2TextForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Kosmos2_5TextForCausalLM": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
   ],
   "KyutaiSpeechToTextForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LEDForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LagunaForCausalLM": [
-   "5.7.0..5.18.0"
+   "5.7.0..5.27.1"
+  ],
+  "LaraMiniForCausalLM": [
+   "5.24.0..5.27.1"
   ],
   "Lfm2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Lfm2MoeForCausalLM": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
   ],
   "Lfm2VlForConditionalGeneration": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
+  ],
+  "Lfm3ForCausalLM": [
+   "5.23.0..5.27.1"
+  ],
+  "Lfm3VlForConditionalGeneration": [
+   "5.23.0..5.27.1"
   ],
   "LightOnOcrForConditionalGeneration": [
-   "5.0.0rc3..5.18.0"
+   "5.0.0rc3..5.27.1"
   ],
   "Llama4ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LlamaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LlavaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LlavaNextForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LlavaNextVideoForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "LlavaOnevision15ForConditionalGeneration": [
+   "5.25.0..5.27.1"
   ],
   "LlavaOnevisionForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LongT5ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "LongcatFlashForCausalLM": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "M2M100ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MBartForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MBartForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MT5ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Mamba2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MambaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MarianForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MarianMTModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MellumForCausalLM": [
-   "5.10.1..5.18.0"
+   "5.10.1..5.27.1"
   ],
   "MiMoV2FlashForCausalLM": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ],
   "MiniCPM3ForCausalLM": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
+  ],
+  "MiniCPM5MoeForCausalLM": [
+   "5.25.0..5.27.1"
+  ],
+  "MiniCPMOcrForConditionalGeneration": [
+   "5.21.0..5.27.1"
   ],
   "MiniCPMV4_6ForConditionalGeneration": [
-   "5.7.0..5.18.0"
+   "5.7.0..5.27.1"
   ],
   "MiniCPMV4_7ForConditionalGeneration": [
-   "5.18.0"
+   "5.18.0..5.27.1"
   ],
   "MiniMaxForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MiniMaxM2ForCausalLM": [
-   "5.0.0rc3..5.18.0"
+   "5.0.0rc3..5.27.1"
   ],
   "MiniMaxM3SparseForConditionalGeneration": [
-   "5.12.0..5.18.0"
+   "5.12.0..5.27.1"
   ],
   "MiniMaxM3VLForCausalLM": [
-   "5.12.0..5.18.0"
+   "5.12.0..5.27.1"
   ],
   "Ministral3ForCausalLM": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
   ],
   "MinistralForCausalLM": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "Mistral3ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Mistral4ForCausalLM": [
-   "5.4.0..5.18.0"
+   "5.4.0..5.27.1"
   ],
   "MistralForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "MistralLarge4ForConditionalGeneration": [
+   "5.22.0..5.27.1"
   ],
   "MixtralForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MllamaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MllamaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "Molmo2ForConditionalGeneration": [
+   "5.20.0..5.27.1"
+  ],
+  "Molmo3ForConditionalGeneration": [
+   "5.26.0..5.27.1"
   ],
   "MoonshineForConditionalGeneration": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ],
   "MoonshineStreamingForConditionalGeneration": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ],
   "MoshiForCausalLM": [
-   "5.17.0..5.18.0"
+   "5.17.0..5.27.1"
+  ],
+  "MossTranscribeDiarizeForConditionalGeneration": [
+   "5.20.0..5.27.1"
   ],
   "MptForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MuseGlimmerForConditionalGeneration": [
-   "5.15.0..5.18.0"
+   "5.15.0..5.27.1"
+  ],
+  "MuseSparkForConditionalGeneration": [
+   "5.20.0..5.27.1"
   ],
   "MusicFlamingoForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "MvpForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MvpForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "NanoChatForCausalLM": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
+  ],
+  "Nemotron3_5TranscribeForConditionalGeneration": [
+   "5.22.0..5.27.1"
   ],
   "NemotronForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "NemotronHForCausalLM": [
-   "5.3.0..5.18.0"
+   "5.3.0..5.27.1"
   ],
   "OPTForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Olmo2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Olmo3ForCausalLM": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "OlmoForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "OlmoHybridForCausalLM": [
-   "5.3.0..5.18.0"
+   "5.3.0..5.27.1"
   ],
   "OlmoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "OmniASRForConditionalGeneration": [
+   "5.24.0..5.27.1"
   ],
   "OpenAIGPTLMHeadModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Ovis2ForConditionalGeneration": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
+  ],
+  "Ovis2_5ForConditionalGeneration": [
+   "5.25.0..5.27.1"
   ],
   "PLBartForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PLBartForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PPFormulaNetForConditionalGeneration": [
-   "5.8.0..5.18.0"
+   "5.8.0..5.27.1"
   ],
   "PaddleOCRVLForConditionalGeneration": [
-   "5.0.0rc1..5.18.0"
+   "5.0.0rc1..5.27.1"
   ],
   "PaliGemmaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PegasusForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PegasusForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PegasusXForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PerceptionLMForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PersimmonForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Phi3ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Phi4MultimodalForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PhiForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "PhimoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Pop2PianoForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "QianfanOCRForConditionalGeneration": [
-   "5.6.0..5.18.0"
+   "5.6.0..5.27.1"
   ],
   "Qwen2AudioForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "Qwen2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Qwen2MoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Qwen2VLForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Qwen2_5OmniThinkerForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Qwen2_5_VLForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Qwen3ASRForConditionalGeneration": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ],
   "Qwen3ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Qwen3MoeForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Qwen3NextForCausalLM": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "Qwen3OmniMoeThinkerForConditionalGeneration": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "Qwen3VLForConditionalGeneration": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "Qwen3VLMoeForConditionalGeneration": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "Qwen3_5ForCausalLM": [
-   "5.2.0..5.18.0"
+   "5.2.0..5.27.1"
   ],
   "Qwen3_5ForConditionalGeneration": [
-   "5.2.0..5.18.0"
+   "5.2.0..5.27.1"
   ],
   "Qwen3_5MoeForCausalLM": [
-   "5.2.0..5.18.0"
+   "5.2.0..5.27.1"
   ],
   "Qwen3_5MoeForConditionalGeneration": [
-   "5.2.0..5.18.0"
+   "5.2.0..5.27.1"
   ],
   "Qwen4ExpForCausalLM": [
-   "5.16.0..5.18.0"
+   "5.16.0..5.27.1"
   ],
   "Qwen4ExpForConditionalGeneration": [
-   "5.16.0..5.18.0"
+   "5.16.0..5.27.1"
+  ],
+  "Qwen4ForCausalLM": [
+   "5.26.0..5.27.1"
+  ],
+  "Qwen4ForConditionalGeneration": [
+   "5.26.0..5.27.1"
+  ],
+  "Qwen4MoeForCausalLM": [
+   "5.26.0..5.27.1"
+  ],
+  "Qwen4MoeForConditionalGeneration": [
+   "5.26.0..5.27.1"
   ],
   "RecurrentGemmaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "RwkvForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4TForSpeechToSpeech": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4TForSpeechToText": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4TForTextToSpeech": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4TForTextToText": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4TModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4TTextToUnitForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4Tv2ForSpeechToSpeech": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4Tv2ForSpeechToText": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4Tv2ForTextToSpeech": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4Tv2ForTextToText": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4Tv2Model": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeamlessM4Tv2TextToUnitForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SeedOssForCausalLM": [
-   "4.56.0..5.18.0"
+   "4.56.0..5.27.1"
   ],
   "SmolLM3ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SmolVLMForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SolarOpenForCausalLM": [
-   "5.0.0..5.18.0"
+   "5.0.0..5.27.1"
   ],
   "Speech2TextForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "StableLmForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Starcoder2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Step3p7ForConditionalGeneration": [
-   "5.16.0..5.18.0"
+   "5.16.0..5.27.1"
   ],
   "T5ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "TrOCRForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "UMT5ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "UdopForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "UnlimitedOcrForConditionalGeneration": [
+   "5.20.0..5.27.1"
   ],
   "VaultGemmaForCausalLM": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "VibeVoiceAsrForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "VibeVoiceForConditionalGeneration": [
-   "5.17.0..5.18.0"
+   "5.17.0..5.27.1"
   ],
   "VideoLlama3ForConditionalGeneration": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
   ],
   "VideoLlavaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "VipLlavaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "VoxtralForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "VoxtralRealtimeForConditionalGeneration": [
-   "5.10.0..5.18.0"
+   "5.10.0..5.27.1"
   ],
   "VoxtralRealtimeTextForCausalLM": [
    "5.2.0..5.9.0"
   ],
   "WhisperForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "WhisperForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "XGLMForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "YoutuForCausalLM": [
-   "5.1.0..5.18.0"
+   "5.1.0..5.27.1"
   ],
   "Zamba2ForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "ZambaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "ZayaForCausalLM": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ]
  },
  "unfused_targets": {
+  "BeamForCausalLM": [
+   "5.20.1..5.27.1"
+  ],
   "BertGenerationDecoder": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BertLMHeadModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BigBirdForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Blip2ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "BlipTextLMHeadModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "CamembertForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "ChameleonForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "CohereAsrForConditionalGeneration": [
    "5.4.0..5.14.1"
   ],
   "Data2VecTextForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "DiaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "DoryForCausalLM": [
+   "5.24.0..5.27.1"
   ],
   "EncoderDecoderModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "ErnieForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "FSMTForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GPT2DoubleHeadsModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "GitForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "GradiumPhononTTSForConditionalGeneration": [
+   "5.21.0..5.27.1"
+  ],
+  "GraniteSpeech5ForCTC": [
+   "5.21.0..5.27.1"
   ],
   "GraniteSpeechForConditionalGeneration": [
    "4.55.0..5.9.0"
@@ -901,31 +1035,40 @@
    "5.8.0..5.9.0"
   ],
   "HiggsAudioV2ForConditionalGeneration": [
-   "5.3.0..5.18.0"
+   "5.3.0..5.27.1"
+  ],
+  "Inkling2ForCausalLM": [
+   "5.23.0"
+  ],
+  "Inkling2ForConditionalGeneration": [
+   "5.23.0"
   ],
   "InklingForCausalLM": [
-   "5.14.0..5.18.0"
+   "5.14.0..5.27.1"
   ],
   "InklingForConditionalGeneration": [
-   "5.14.0..5.18.0"
+   "5.14.0..5.27.1"
   ],
   "InstructBlipForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "InstructBlipVideoForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "LasrForCTC": [
+   "5.21.0..5.27.1"
   ],
   "Llama4ForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MegaForCausalLM": [
    "4.55.0..4.57.6"
   ],
   "MegatronBertForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "ModernBertDecoderForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MoonshineForConditionalGeneration": [
    "4.55.0..5.12.1"
@@ -934,100 +1077,109 @@
    "5.2.0..5.12.1"
   ],
   "MoshiDepthDecoder": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MoshiForCausalLM": [
    "4.55.0..5.16.1"
   ],
   "MusicgenForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "MusicgenMelodyForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Nemotron3_5AsrForRNNT": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ],
   "NemotronAsrStreamingForRNNT": [
-   "5.13.0..5.18.0"
+   "5.13.0..5.27.1"
   ],
   "NemotronH_Omni_Reasoning_V3": [
-   "5.18.0"
+   "5.18.0..5.27.1"
   ],
   "NllbMoeForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
+  ],
+  "OmniASRForCTC": [
+   "5.24.0..5.27.1"
   ],
   "OpenLlamaForCausalLM": [
    "4.55.0..4.57.6"
   ],
+  "ParakeetForCTC": [
+   "5.21.0..5.27.1"
+  ],
   "ParakeetForRNNT": [
-   "5.12.0..5.18.0"
+   "5.12.0..5.27.1"
   ],
   "ParakeetForTDT": [
-   "5.9.0..5.18.0"
+   "5.9.0..5.27.1"
+  ],
+  "PocketTTSForConditionalGeneration": [
+   "5.21.0..5.27.1"
   ],
   "Qwen2AudioForConditionalGeneration": [
    "4.55.0..5.9.0"
   ],
   "Qwen3OmniMoeTalkerCodePredictorModelForConditionalGeneration": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "Qwen3OmniMoeTalkerForConditionalGeneration": [
-   "4.57.0..5.18.0"
+   "4.57.0..5.27.1"
   ],
   "ReformerModelWithLMHead": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "RemBertForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "RoCBertForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "RoFormerForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "RobertaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "RobertaPreLayerNormForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "Speech2Text2ForCausalLM": [
    "4.55.0..4.57.6"
   ],
   "SpeechEncoderDecoderModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SpeechT5ForSpeechToText": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "SwitchTransformersForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "T5Gemma2ForConditionalGeneration": [
-   "5.0.0rc0..5.18.0"
+   "5.0.0rc0..5.27.1"
   ],
   "T5GemmaForConditionalGeneration": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "VisionEncoderDecoderModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "XLMRobertaForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "XLMRobertaXLForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "XLNetLMHeadModel": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "XmodForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ],
   "xLSTMForCausalLM": [
-   "4.55.0..5.18.0"
+   "4.55.0..5.27.1"
   ]
  }
 }

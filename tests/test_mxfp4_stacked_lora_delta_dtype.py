@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The MXFP4 stacked experts' LoRA delta runs in the routed rows' dtype with fp32 adapter masters: no fp32 copy of the
-rows saved for backward, grouped GEMMs in bf16 (the dtype the Triton grouped GEMM gate admits), fp32 grads."""
 
 import torch
 import torch.nn as nn
@@ -50,7 +34,6 @@ def _delta(rows, first, second, ends):
 
 
 def _reference(rows, first, second, counts):
-    """fp64 per-expert (X @ A_e) @ B_e * scaling with its grads."""
     x = rows.detach().double().requires_grad_(True)
     a = first.detach().double().requires_grad_(True)
     b = second.detach().double().requires_grad_(True)
@@ -91,7 +74,7 @@ def test_no_fp32_rows_copy_is_saved_for_backward():
         _delta(rows, first, second, ends)
     row_saves = [s for s in saved if s[0] == tuple(rows.shape)]
     assert row_saves and all(dtype == torch.bfloat16 for _, dtype, _ in row_saves), saved
-    # The rows (the biggest saved tensor) are kept once, in bf16: in all less than the fp32 copy of them alone.
+    # The rows are saved once in bf16, so the total is under one fp32 copy of them.
     total = sum(b for *_, b in saved)
     print("saved bytes", total, "fp32 rows copy", rows.numel() * 4)
     assert total < rows.numel() * 4, saved

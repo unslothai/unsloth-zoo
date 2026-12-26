@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("accelerate")  # TrainingArguments needs it; absent on MLX-only installs
+pytest.importorskip("accelerate")
 import torch
 from transformers import TrainingArguments
 
@@ -34,7 +34,7 @@ def _collate(rows):
 
 
 def _train(monkeypatch, tmp_path, n_rows, **args):
-    # Route the loop's "cuda:0" tensors to CPU so it runs on any host.
+    # Route cuda:0 tensors to CPU.
     monkeypatch.setattr(training_utils, "DEVICE_TYPE", "xpu")
     monkeypatch.setattr(training_utils, "DEVICE_TYPE_TORCH", "cpu", raising = False)
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
@@ -59,6 +59,6 @@ def test_max_grad_norm_zero_disables_clipping_instead_of_zeroing_grads(monkeypat
 
 
 def test_max_steps_stops_before_an_extra_epoch(monkeypatch, tmp_path):
-    # 5 rows, batch 1, GA 2: 3 steps per epoch (2 + 2 + 1 batches); max_steps = 3 gives 2 epochs.
+    # 5 rows, batch 1, GA 2: max_steps = 3 gives 2 epochs.
     model, _ = _train(monkeypatch, tmp_path, 5, max_steps = 3, gradient_accumulation_steps = 2)
     assert model.forward_calls == 5

@@ -1,10 +1,12 @@
-"""Metal-only tests for unsloth-zoo PR 738 (fixes unslothai/unsloth issue 6002): the GatedDeltaNet and fused MRoPE Metal
-kernels have no VJP; skipped when Metal is unavailable."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import pytest
 
 mx = pytest.importorskip("mlx.core", reason="MLX is not installed.")
 import mlx.nn as nn
+from mlx_simulation import mlx_is_simulated
+
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "needs real mlx, not the simulation shim")
 
 try:
     _HAS_METAL = mx.metal.is_available() and mx.default_device() == mx.gpu
@@ -27,7 +29,6 @@ metal_only = pytest.mark.skipif(not _HAS_METAL, reason=_SKIP_REASON)
 
 
 def _tiny_text_config(full_attention_interval=2):
-    """Layer 0 GatedDeltaNet, layer 1 full attention; 128 * 0.25 = 32 = sum([11, 11, 10])."""
     from mlx_vlm.models.qwen3_5.config import TextConfig
 
     return TextConfig(
@@ -68,7 +69,7 @@ def _flatten_grads(grads):
 
 
 def _gdn_inputs(B=2, T=6, Hk=1, Hv=2, Dk=128, Dv=128, seed=0):
-    """Inputs match mlx-vlm gated_delta_update; Dk=128 because the Metal kernel needs Dk a multiple of 32 to be exercised."""
+    """The Metal kernel needs Dk to be a multiple of 32."""
     mx.random.seed(seed)
     dt = mx.bfloat16
     q = mx.random.normal((B, T, Hk, Dk)).astype(dt)
@@ -84,12 +85,11 @@ def _gdn_inputs(B=2, T=6, Hk=1, Hv=2, Dk=128, Dv=128, seed=0):
 
 @metal_only
 def test_gated_delta_kernel_grad_raises_without_patch():
-    """Documents the bug: grad through the Metal gated_delta_kernel with use_kernel=True and state=None raises [Primitive::vjp] CustomKernel."""
     import importlib
 
     import mlx_vlm.models.qwen3_5.gated_delta as vlm_gd
 
-    importlib.reload(vlm_gd)  # ensure pristine (unpatched) module
+    importlib.reload(vlm_gd)
     assert not getattr(vlm_gd, "_unsloth_gated_delta_patched", False)
 
     q, k, v, a, b, A_log, dt_bias = _gdn_inputs()
@@ -99,7 +99,7 @@ def test_gated_delta_kernel_grad_raises_without_patch():
             q_, k_, v_, a, b, A_log, dt_bias,
             state=None, mask=None, use_kernel=True,
         )
-        # The raw Metal kernel path returns a list of outputs; ops paths return a tuple or a bare array.
+        # The raw Metal kernel path returns a list; ops paths return a tuple or array.
         y = out[0] if isinstance(out, (tuple, list)) else out
         return y.astype(mx.float32).sum()
 
@@ -109,7 +109,6 @@ def test_gated_delta_kernel_grad_raises_without_patch():
     assert "vjp" in str(exc.value).lower() or "CustomKernel" in str(exc.value), exc.value
 
 
-# (b) GDN: patch fixes grad; output matches the use_kernel=False reference
 @metal_only
 def test_patch_gated_delta_vlm_fixes_grad_and_matches_reference(monkeypatch):
     import importlib
@@ -119,7 +118,6 @@ def test_patch_gated_delta_vlm_fixes_grad_and_matches_reference(monkeypatch):
 
     importlib.reload(vlm_gd)
     vlm_gd._unsloth_gated_delta_patched = False
-    # Reference forward (differentiable ops path) BEFORE patching.
     q, k, v, a, b, A_log, dt_bias = _gdn_inputs()
     ref_out, _ = vlm_gd.gated_delta_update(
         q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use_kernel=False
@@ -158,13 +156,12 @@ def test_patch_gated_delta_vlm_fixes_grad_and_matches_reference(monkeypatch):
                        rtol=2e-2, atol=2e-2)
 
 
-# (c) MRoPE: the fused apply is non-differentiable; the _disable_fused_mrope flip makes grad work, and fused and fallback forward outputs must match.
 @metal_only
 def test_disable_fused_mrope_fixes_rotary_grad():
     import mlx_vlm.models.qwen3_5.language as qlang
     from unsloth_zoo.mlx.loader import _disable_fused_mrope
 
-    cfg = _tiny_text_config(full_attention_interval=1)  # all attention layers
+    cfg = _tiny_text_config(full_attention_interval=1)
     model = qlang.Qwen3_5Model(cfg)
     mx.eval(model.parameters())
 
@@ -181,11 +178,10 @@ def test_disable_fused_mrope_fixes_rotary_grad():
     pos = mx.tile(mx.expand_dims(mx.arange(L), 0)[None], (3, 1, 1))
     rot = rotaries[0]
 
-    # Fused forward (reference output) before flipping.
     fused_q, fused_k = rot.apply_rotary(q, k, pos, unsqueeze_dim=1)
     mx.eval(fused_q, fused_k)
 
-    # Fused rotary has no VJP before mlx 0.32.0, so only the VJP error message is asserted.
+    # Fused rotary has no VJP before mlx 0.32.0, so only the VJP error is asserted.
     def loss(q_, k_):
         oq, ok = rot.apply_rotary(q_, k_, pos, unsqueeze_dim=1)
         return (oq.astype(mx.float32).sum() + ok.astype(mx.float32).sum())
@@ -214,17 +210,15 @@ def test_disable_fused_mrope_fixes_rotary_grad():
     )
 
 
-# (d) End-to-end: one value_and_grad step on a GDN + attention model
 @metal_only
 def test_end_to_end_training_step_all_patches():
     import mlx_vlm.models.qwen3_5.language as qlang
     from unsloth_zoo.gated_delta_vjp import patch_gated_delta, patch_gated_delta_vlm
     from unsloth_zoo.mlx.loader import _disable_fused_mrope, _fix_qwen35_attention_cache
 
-    cfg = _tiny_text_config(full_attention_interval=2)  # 1 GDN + 1 attention layer
+    cfg = _tiny_text_config(full_attention_interval=2)
     model = qlang.Qwen3_5Model(cfg)
     mx.eval(model.parameters())
-    # `use_kernel=not self.training` asks for the differentiable path.
     model.train()
 
     # Trainer order: patch_gated_delta's sweep warns about an unpatched copy.
@@ -236,8 +230,7 @@ def test_end_to_end_training_step_all_patches():
     # Grads alone prove nothing: upstream's ops path differentiates too.
     assert qlang.gated_delta_update.__name__ == "patched_vlm_gated_delta_update"
 
-    # Inputs longer than 8 tokens (text, preference and GRPO batches are padded to 1 + 32k): from mlx 0.32.4 the
-    # attention VJP refuses a <= 8 row query, which its vector kernel serves without logsumexp for backward.
+    # From mlx 0.32.4 the attention VJP refuses a query of 8 rows or fewer.
     inputs = mx.array([list(range(1, 13))])
 
     def loss_fn(m):
@@ -255,7 +248,6 @@ def test_end_to_end_training_step_all_patches():
 
 
 def test_patched_attention_forwards_positional_position_embeddings():
-    # SenseNova Loop's decoder layer passes position_embeddings positionally.
     import mlx_vlm.models.qwen3_5.language as qlang
     from unsloth_zoo.mlx.loader import _fix_qwen35_attention_cache
 
@@ -267,7 +259,7 @@ def test_patched_attention_forwards_positional_position_embeddings():
     mx.random.seed(0)
     x = mx.random.normal((1, 5, 64))
     ids = mx.tile(mx.arange(5)[None], (3, 1, 1))
-    # Spread, not shifted: RoPE is relative, so only a change in distances moves the output.
+    # RoPE is relative, so only a change in distances moves the output.
     spread = attn.rotary_emb(x, ids * 3)
     positional = attn(x, None, None, ids, spread)
     keyword = attn(x, mask=None, cache=None, position_ids=ids, position_embeddings=spread)
@@ -275,7 +267,7 @@ def test_patched_attention_forwards_positional_position_embeddings():
     assert not mx.allclose(positional, attn(x, None, None, ids), atol=1e-4)
 
 
-# Elementwise bound divides by each entry's own magnitude plus 1% of the tensor's largest, so a small bad entry cannot hide behind a large one.
+# The 1%-of-max bound stops small bad entries hiding behind large ones.
 _Y_TOL = {mx.bfloat16: 5e-3, mx.float16: 5e-4, mx.float32: 5e-6}
 _Y_ELEM_TOL = {mx.bfloat16: 8e-3, mx.float16: 1e-3, mx.float32: 2e-5}
 _STATE_TOL = 1e-6
@@ -329,7 +321,7 @@ def _elem_rel(a, b, floor=0.01):
                         / (mx.abs(b) + floor * mx.max(mx.abs(b)))))
 
 
-# Case tuples are (B, T, Hk, Hv, Dk, Dv, dtype, vectorized); together they cover every thread prefix and segment width, both gatings, all dtypes and a ragged T.
+# (B, T, Hk, Hv, Dk, Dv, dtype, vectorized)
 _CASES = [
     (1, 64, 16, 32, 128, 128, mx.bfloat16, False),
     (2, 77, 16, 32, 128, 128, mx.bfloat16, False),
@@ -419,7 +411,7 @@ def test_every_output_keeps_the_dtype_its_primal_came_in(rest_dtype):
     for out in (gdv.gated_delta_kernel_efficient(q, k, v, g, beta, state)[1],
                 gdv.gated_delta_blocked_forward(q, k, v, g, beta, state)[1]):
         assert out.dtype == rest_dtype and _rel(out, ref) < 5e-3
-    # Not elementwise: bf16 leaves three digits, so cancellation dominates.
+    # Not elementwise: bf16 cancellation dominates.
     for name, a, b, primal in zip(
             "q k v g beta state".split(),
             _grads_of(gdv.gated_delta_kernel_efficient, primals, w, ws)[1],
@@ -431,7 +423,6 @@ def test_every_output_keeps_the_dtype_its_primal_came_in(rest_dtype):
 @metal_only
 @pytest.mark.parametrize("case", _CASES, ids=_case_id)
 def test_gradients_match_autodiff_over_the_same_recurrence(case):
-    """Different accumulation orders, so the elementwise bound exposes a misroute."""
     import unsloth_zoo.gated_delta_vjp as gdv
 
     args = _inputs(*case)
@@ -451,11 +442,10 @@ def test_gradients_match_autodiff_over_the_same_recurrence(case):
 
 @metal_only
 def test_backward_is_causal_and_reaches_non_first_positions():
-    """Backward is causal: dy at a late step changes d_q only there and d_v for earlier steps."""
     import unsloth_zoo.gated_delta_vjp as gdv
 
     q, k, v, g, beta, state = _inputs(1, 40, 4, 8, 128, 128, mx.float32, False)
-    t_p, hv_p, dv_p = 31, 5, 97   # deliberately none of them index 0
+    t_p, hv_p, dv_p = 31, 5, 97
     hq_p = hv_p // (8 // 4)       # d_q is folded back to the 4 key heads
 
     def grads(dy):
@@ -477,7 +467,6 @@ def test_backward_is_causal_and_reaches_non_first_positions():
     assert max(float(mx.max(d_q[:, :t_p])), float(mx.max(d_q[:, t_p + 1:]))) <= floor
     assert max(float(mx.max(d_q[:, t_p, :hq_p])), float(mx.max(d_q[:, t_p, hq_p+1:]))) <= floor
     assert float(mx.max(d_q[:, t_p, hq_p])) > 1e3 * floor
-    # d_v's trail runs the whole way back, not just to the step the scan entered on.
     assert float(mx.max(d_v[:, t_p + 1:])) <= floor, "d_v cannot look ahead"
     assert float(d_v[0, t_p, hv_p, dv_p]) > 1e3 * floor
     assert float(mx.min(d_v[0, :t_p + 1, hv_p, dv_p])) > 10 * floor
@@ -488,7 +477,6 @@ def test_backward_is_causal_and_reaches_non_first_positions():
 
 @metal_only
 def test_the_chunk_length_is_the_longest_affordable_and_never_visible():
-    """A memory decision, so 64 and 512 agree bit for bit; the only seam coverage."""
     import unsloth_zoo.gated_delta_vjp as gdv
 
     bill = lambda B, Hv, Dk, Dv, n: B * Hv * Dv * Dk * 4 * max(0, n - 1)
@@ -548,7 +536,6 @@ def test_backward_checkpoints_block_boundaries_not_steps(T):
 @metal_only
 @pytest.mark.parametrize("stack", ["mlx_lm", "mlx_vlm"])
 def test_a_training_continuation_from_a_given_state_takes_the_kernel(monkeypatch, stack):
-    """Training continuation takes the kernel (d_state checked); stateful inference does not."""
     import importlib
     import unsloth_zoo.gated_delta_vjp as gdv
     from unsloth_zoo.mlx.utils import acquire_mlx_training_patches, release_mlx_training_patches

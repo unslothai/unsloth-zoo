@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM >= 0.29 runs block FP8 linears on FP8 Marlin on sm89 (L4), which repacks the weight training shares into
-int32 tiles, and on DeepGEMM where it is installed (sm90, sm120), which rewrites the block scales. load_vllm pins a
-kernel that keeps the checkpoint layout (CUTLASS block FP8 on sm90+, else Triton), and get_vllm_state_dict refuses a
-rewritten weight with a clear error instead of handing training the wrong tensor."""
+"""Marlin repacks and DeepGEMM rewrites the FP8 weights or scales that training shares."""
 
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -44,8 +28,6 @@ def _kernel(name, supported):
 
 
 def _install_fake_vllm(monkeypatch, kernels, disabled = (), per_quant = True):
-    """The vLLM 0.34 names the selector reads: the CUDA block FP8 kernel list (priority order), the platform,
-    VLLM_DISABLED_KERNELS and KernelConfig."""
     cuda = object()
     linear = types.ModuleType("vllm.model_executor.kernels.linear")
     linear._POSSIBLE_FP8_BLOCK_KERNELS = {cuda: kernels}
@@ -70,8 +52,7 @@ def _install_fake_vllm(monkeypatch, kernels, disabled = (), per_quant = True):
 
 
 def _vllm_034_cuda_list(sm, deep_gemm = False):
-    # vLLM 0.34 _POSSIBLE_FP8_BLOCK_KERNELS[CUDA], with what each kernel's is_supported says per GPU. DeepGEMM needs
-    # the deep_gemm package and VLLM_USE_DEEP_GEMM (load_vllm turns it off on sm100); CUTLASS block FP8 needs sm90+.
+    # Mirrors vLLM 0.34 CUDA block FP8 kernels in priority order; CUTLASS needs sm90+.
     return [
         _kernel("FlashInferFp8DeepGEMMDynamicBlockScaledKernel", deep_gemm and sm == 100),
         _kernel("DeepGemmFp8BlockScaledMMKernel", deep_gemm and sm >= 90),
@@ -93,7 +74,7 @@ def test_sm89_picks_marlin_and_pins_triton_for_block_fp8_only(vu, monkeypatch):
 
 @pytest.mark.parametrize("sm", [90, 120])
 def test_deep_gemm_picks_are_pinned_to_cutlass(vu, monkeypatch, sm):
-    # DeepGEMM rewrites the block scales (RTX PRO 6000: q_proj scale [4096, 2] instead of [32, 8]).
+    # DeepGEMM rewrites the block scales.
     _install_fake_vllm(monkeypatch, _vllm_034_cuda_list(sm, deep_gemm = True))
     assert vu._vllm_fp8_block_auto_kernel(sm) == "DeepGemmFp8BlockScaledMMKernel"
     args, message = vu._vllm_fp8_block_share_backend_args({}, {"kernel_config"}, sm)
@@ -140,7 +121,7 @@ def test_vllm_029_without_per_quant_override_uses_linear_backend(vu, monkeypatch
 
 
 def test_vllm_without_the_kernel_list_is_a_no_op(vu, monkeypatch):
-    # vLLM <= 0.28 picks Marlin only below sm89, and the oldest have no kernels.linear package at all.
+    # vLLM <= 0.28 picks Marlin only below sm89, and the oldest lack kernels.linear.
     monkeypatch.setitem(sys.modules, "vllm.model_executor.kernels.linear", None)
     assert vu._vllm_fp8_block_auto_kernel(89) is None
     assert vu._vllm_fp8_block_share_backend_args({}, {"kernel_config"}, 89) == ({}, None)
@@ -152,12 +133,11 @@ def test_load_vllm_applies_the_pin_only_when_training_shares_the_weights(vu):
     i = source.index("_vllm_fp8_block_share_backend_args(")
     window = source[source.rindex("\n        if ", 0, i): i]
     assert "is_fp8 or native_fp8 is not None" in window and "not (return_args or use_async)" in window
-    # After the FlashInfer autotune default, which skips itself when kernel_config is set, and before the key filter.
+    # Must follow the FlashInfer autotune default, which skips if kernel_config is set, and precede the filter.
     assert source.index('engine_args["enable_flashinfer_autotune"] = False') < i
     assert i < source.index("good_keys = inspect.signature(AsyncEngineArgs if use_async else EngineArgs)")
 
 
-# A vLLM Qwen3 engine model, one layer, as get_vllm_state_dict walks it.
 def _linear(weight, output_sizes = None, quant_method = None, block = None, scale = None):
     module = torch.nn.Module()
     module.weight = torch.nn.Parameter(weight, requires_grad = False)

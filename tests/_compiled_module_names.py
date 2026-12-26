@@ -1,10 +1,5 @@
-"""Globals a compiled module gets from its header, for tests that exec generated code by hand.
-
-The rewriter emits calls to helpers the compiled module's header imports (unsloth_fused_ce_loss,
-unsloth_fsdp_unshard, ...). A test that execs the generated source into a hand-built namespace has to
-supply the same names; listing them by hand misses the next one the header adds, which is how
-unsloth_fsdp_unshard (#1766) turned every such harness into a NameError. Read the header instead.
-"""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Keeps exec namespaces complete."""
 
 from __future__ import annotations
 
@@ -16,8 +11,6 @@ _LOSS_MODULES = ("unsloth_zoo.loss_utils", "unsloth_zoo.fused_losses", "unsloth_
 
 
 def fused_loss_header_names() -> dict:
-    """Every name the compiled header imports from the loss modules, as the real objects. Callers
-    override the ones they fake (unsloth_fused_ce_loss, HAS_CUT_CROSS_ENTROPY, ...) afterwards."""
     from unsloth_zoo import compiler
 
     names = {}

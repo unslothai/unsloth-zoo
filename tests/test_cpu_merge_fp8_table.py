@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """CPU merged save writes FP8Embedding tables (Qwen4 FP8 n-gram) dequantized: the CPU load drops quantization_config."""
 
@@ -184,3 +171,25 @@ def test_auto_dtype_load_reads_the_compute_dtype(tmp_path, monkeypatch):
     line = next((s for s in seen.get("lines", []) if "dtype = " in s), None)
     assert line is not None, seen
     assert "dtype = torch.bfloat16" in line, line
+
+
+@pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float32], ids = ["bf16_scale", "fp32_scale"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids = ["bf16", "fp32"])
+def test_streamed_merge_decodes_a_large_fp8_table_in_blocks(tmp_path, monkeypatch, dtype, scale_dtype):
+    from unsloth_zoo.cpu import loader
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1")
+    monkeypatch.setattr(loader, "_WRITE_CAST_ELEMENTS", 100)
+    model, _ = _model(tmp_path, dtype)
+    live = model.get_base_model().model.ple.ngram_embedding
+    live.weight_scale.data = live.weight_scale.data.to(scale_dtype)
+    expect = loader._dequantized_fp8_table(live.weight, live.weight_scale)
+
+    def whole_table(*args, **kwargs):
+        raise AssertionError("the whole fp8 table was decoded at once")
+
+    monkeypatch.setattr(loader, "_dequantized_fp8_table", whole_table)
+    loader._save_merged(model, str(tmp_path / "merged"), "merged_16bit")
+    tensors = _read(tmp_path / "merged")
+    table = tensors["model.ple.ngram_embedding.weight"]
+    assert "model.ple.ngram_embedding.weight_scale" not in tensors
+    assert torch.equal(table, expect.to(table.dtype))

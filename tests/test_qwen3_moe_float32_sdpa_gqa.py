@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Forced-float32 Qwen3-MoE attention must keep GQA off the SDPA math kernel (CUDA only)."""
 
@@ -70,10 +57,9 @@ def attn(monkeypatch):
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
     monkeypatch.setattr(patch_utils, "UNSLOTH_COMPILE_DISABLE", True)
     monkeypatch.setattr(modeling.Qwen3MoeAttention, "forward", modeling.Qwen3MoeAttention.forward)
-    # The patch binds SDPA when it is installed, so the counter goes in first.
+    # The patch reads SDPA per call: keep the counter installed for the forward (monkeypatch restores it).
     monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", counting_sdpa)
     patches.patch_Qwen3MoeAttention_float32()
-    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", _ORIGINAL_SDPA)
 
     config = modeling.Qwen3MoeConfig(
         vocab_size = 128, hidden_size = HIDDEN, intermediate_size = 256, moe_intermediate_size = 64,

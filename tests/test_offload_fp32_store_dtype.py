@@ -2,8 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""float32 activations offload exactly without autocast (bf16 storage drifted grads), else as
-bfloat16 under autocast (FORCE_FLOAT32 residuals); UNSLOTH_OFFLOAD_FP32=exact|bf16 overrides."""
 import contextlib
 
 import pytest
@@ -91,7 +89,6 @@ def test_bf16_override_always_stores_bf16(mode, env, autocast):
         assert G._offload_store_dtype(_x(torch.float32)) == torch.bfloat16
 
 
-# End to end through UnslothCheckpointFunction on CPU.
 @pytest.fixture
 def offload(monkeypatch):
     monkeypatch.setenv("UNSLOTH_ALLOW_CPU", "1")
@@ -160,7 +157,7 @@ def test_fp32_training_offloads_exactly(offload, env):
     assert all(h.dtype == torch.float32 for h in seen)
     for a, b in zip(ref, got):
         assert torch.equal(a, b), "float32 training without autocast must match no checkpointing bit for bit"
-    # Recomputes (second half of seen) get the forward inputs back unchanged.
+    # The second half of seen holds the recomputes.
     fwd, rec = seen[:L], seen[L:][::-1]
     for i in range(L - 1):  # the last layer is not offloaded after the first pass
         assert torch.equal(fwd[i], rec[i]), i

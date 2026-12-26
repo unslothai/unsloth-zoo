@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Three paths that raise instead of doing their job, checked from source so no GPU or vLLM is needed."""
 
 from __future__ import annotations
 
@@ -39,20 +24,18 @@ def _pushing_code() -> str:
 
 
 def test_the_low_disk_push_template_quotes_its_values():
-    # The template is executed, so `revision = main` raised NameError for any named branch.
+    # The template is executed, so string values must be quoted.
     code = _pushing_code().format(repo_id = "me/model", revision = "main", use_temp_file = False)
     call = next(n for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Call))
     kwargs = {k.arg: k.value for k in call.keywords}
     assert isinstance(kwargs["revision"], ast.Constant) and kwargs["revision"].value == "main"
     assert isinstance(kwargs["repo_id"], ast.Constant) and kwargs["repo_id"].value == "me/model"
-    # No revision still means the default branch.
     code = _pushing_code().format(repo_id = "me/model", revision = None, use_temp_file = False)
     call = next(n for n in ast.walk(ast.parse(code)) if isinstance(n, ast.Call))
     assert {k.arg: k.value for k in call.keywords}["revision"].value is None
 
 
 def test_the_sink_block_mask_call_matches_the_helper_signature():
-    # compiled_create_block_mask(mask_mod, bsz, head, M, N): four positionals raised TypeError.
     helper = next(
         n
         for n in ast.walk(_module("flex_attention/utils.py"))

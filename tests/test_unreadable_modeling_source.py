@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Unreadable source must not fail load: returns early on OSError, never empty full_source."""
 
 import ast
 import inspect
@@ -32,7 +17,6 @@ SRC = COMPILER.read_text(encoding="utf-8")
 
 
 def _require_index(anchor: str, what: str) -> int:
-    """Anchor lookup names the contract on a miss; bare .index did not name it (issue 967)."""
     i = SRC.find(anchor)
     assert i != -1, (
         f"{what}: no `{anchor}` in compiler.py. Either the guard is gone, or "
@@ -41,7 +25,6 @@ def _require_index(anchor: str, what: str) -> int:
 
 
 def _guard_region() -> str:
-    """Modeling-file guard, anchored on the getsource call rather than the except clause."""
     i = _require_index(
         "full_source = inspect.getsource(modeling_file)",
         "the modeling-file guard")
@@ -49,7 +32,6 @@ def _guard_region() -> str:
 
 
 def _caught_names(handler) -> set:
-    """The exception names an `except` clause catches, spelled as they are written."""
     node = handler.type
     if node is None:
         return set()
@@ -58,7 +40,7 @@ def _caught_names(handler) -> set:
 
 
 def _catches(caught: set, name: str) -> bool:
-    """Matches only resolvable spellings; compiler.py imports tokenize, not TokenError."""
+    """Only resolvable spellings match: compiler.py imports tokenize, not TokenError."""
     if name in caught:
         return True
     bare = name.rsplit(".", 1)[-1]
@@ -68,8 +50,6 @@ def _catches(caught: set, name: str) -> bool:
 
 
 def _getsource_guards(call: str) -> list:
-    """What each try whose body calls the given call catches, one union per try, matched on the parse; only the nearest
-    enclosing try counts. Widening to tokenize.TokenError (issue 1149) failed three tests while catching more."""
     matching = [
         node for node in ast.walk(ast.parse(SRC))
         if isinstance(node, ast.Try)
@@ -92,24 +72,21 @@ def test_getsource_is_wrapped():
 
 
 def test_it_catches_what_getsource_actually_raises():
-    """OSError for unreadable source, TypeError for a built-in or C module."""
     guards = _getsource_guards("inspect.getsource(modeling_file)")
     assert guards, "the modeling-file getsource is no longer inside a try"
     for caught in guards:
         assert _catches(caught, "OSError") and _catches(caught, "TypeError"), (
             f"the modeling-file guard stopped catching one of them: {sorted(caught)}")
-    # Widened by #1149: getblock's TokenError subclasses Exception directly.
+    # getblock's TokenError subclasses Exception directly (#1149).
     assert any(_catches(caught, "tokenize.TokenError") for caught in guards)
 
 
 def test_the_real_exception_type_is_oserror():
-    """Guards the premise: if inspect.getsource stopped raising OSError for a built-in module, the except clause would catch nothing."""
     with pytest.raises((OSError, TypeError)):
-        inspect.getsource(sys)          # built-in module, no source file
+        inspect.getsource(sys)
 
 
 def test_it_returns_rather_than_continuing_with_empty_source():
-    """The critical half: continuing with an empty full_source would make every X not in full_source check true, so the handler must return."""
     window = _guard_region()
     assert "\n        return\n" in window, (
         "the handler must return, not fall through to the source-based logic")
@@ -122,7 +99,6 @@ def test_it_warns_so_the_slowdown_is_not_silent():
 
 
 def test_the_logger_name_exists_in_this_module():
-    """compiler.py imports logger from .log; a NameError in a handler masks the failure."""
     import unsloth_zoo.compiler as C
     assert hasattr(C, "logger")
 
@@ -134,7 +110,7 @@ def test_the_warning_says_the_model_still_works():
 
 
 def test_lora_patching_happens_before_the_guard():
-    """An early return is acceptable only because the LoRA forwards are already patched by the time the modeling-file guard runs."""
+    """The early return is acceptable only because LoRA forwards are patched before this guard."""
     lora = _require_index(
         "patch_lora_forwards(torch_compile_options)", "the LoRA forward patch")
     guard = _require_index(
@@ -157,7 +133,6 @@ def test_the_module_still_parses():
 
 
 def test_a_bare_return_is_the_functions_contract():
-    """unsloth_compile_transformers returns None and already has early returns, so a bare return matches the function's contract."""
     tree = ast.parse(SRC)
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef)
@@ -168,7 +143,6 @@ def test_a_bare_return_is_the_functions_contract():
 
 
 def _nn_forward_read() -> tuple:
-    """Returns (name, statement) of forward read; shape-matched so issue 967's renames pass."""
     found = []
     for node in ast.walk(ast.parse(SRC)):
         if not isinstance(node, ast.Assign) or len(node.targets) != 1:
@@ -209,7 +183,6 @@ def _nn_patch_region() -> str:
 
 
 def test_the_forward_source_is_read_from_the_pinned_original():
-    """Read operand: function.forward or a local from it in the same loop (issue 967 pin); idempotent."""
     if NN_FORWARD_NAME == "function":
         pytest.skip("read directly off `function.forward`, nothing to pin")
     pin = f"{NN_FORWARD_NAME} = function.forward"
@@ -221,8 +194,7 @@ def test_the_forward_source_is_read_from_the_pinned_original():
 
 
 def test_the_nn_forward_patch_loop_is_guarded():
-    """Unreadable torch.nn forward raises OSError from FastModel.from_pretrained after another model
-    loads in the same process; trigger not fully known, so this guards the observed state."""
+    """Unreadable torch.nn forward can raise OSError after another model loads in the same process."""
     guards = _getsource_guards(NN_FORWARD_GETSOURCE)
     assert guards, f"`{NN_FORWARD_GETSOURCE}` is no longer inside a try"
     for caught in guards:
@@ -232,9 +204,7 @@ def test_the_nn_forward_patch_loop_is_guarded():
 
 
 def test_an_unreadable_forward_is_skipped_not_fatal():
-    """Handler must continue, not raise, else later modules are skipped; checked on the AST."""
     tree = ast.parse(SRC)
-    # Matches only the try whose body is this assignment; other blocks also call getsource on a forward and their handlers may legitimately do something else.
     target = NN_FORWARD_READ
     handlers = []
     for node in ast.walk(tree):
@@ -256,13 +226,11 @@ def test_an_unreadable_forward_is_skipped_not_fatal():
 
 
 def test_the_compiler_config_check_is_kept():
-    """hasattr get_compiler_config check catches torch.compile wrappers; new guard adds to it."""
     region = _nn_patch_region()
     assert 'hasattr(function.forward, "get_compiler_config")' in region
 
 
 def test_both_getsource_guards_are_present():
-    """Two distinct getsource sites with distinct failures; fixing only the first just moved the crash later, which is exactly what happened."""
     sites = {"inspect.getsource(modeling_file)", NN_FORWARD_GETSOURCE}
     for call in sites:
         guards = _getsource_guards(call)
@@ -272,11 +240,8 @@ def test_both_getsource_guards_are_present():
             f"{call} is unguarded, so an unreadable source is fatal again")
 
 
-# An early return is a degradation, so say which surrounding work it gives up; the three separate questions here do not have the same answer.
-
 
 def _break_getsource(monkeypatch, module):
-    """Makes one module's source unreadable the way the wild failure does: the file is gone as far as inspect and linecache are concerned."""
     import linecache
 
     path = inspect.getfile(module)
@@ -313,7 +278,6 @@ def unreadable_llama(monkeypatch):
 
 
 def test_sdpa_is_reported_unsupported(unreadable_llama):
-    """A silent return keeps SDPA for a model that never claimed it; eager always exists."""
     from unsloth_zoo import compiler
 
     supports_sdpa = [True]
@@ -325,7 +289,6 @@ def test_sdpa_is_reported_unsupported(unreadable_llama):
 
 
 def test_the_answer_survives_a_second_call(unreadable_llama):
-    """__UNSLOTH_PATCHED__ is set before the guard, so later calls read __UNSLOTH_SUPPORTS_SDPA__ instead; unset, that branch keeps the caller's optimistic value."""
     from unsloth_zoo import compiler
 
     compiler.unsloth_compile_transformers(
@@ -341,7 +304,6 @@ def test_the_answer_survives_a_second_call(unreadable_llama):
 
 
 def test_a_supports_sdpa_of_none_is_still_allowed(unreadable_llama):
-    """It is optional; the normal path guards it and so must this one."""
     from unsloth_zoo import compiler
 
     compiler.unsloth_compile_transformers(
@@ -350,7 +312,6 @@ def test_a_supports_sdpa_of_none_is_still_allowed(unreadable_llama):
 
 
 def test_the_torch_dtype_patches_still_run():
-    """Dtype patches use torch's source, so an unreadable model is no reason to skip them."""
     tree = ast.parse(SRC)
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef)
@@ -367,7 +328,7 @@ def test_the_torch_dtype_patches_still_run():
 
 
 def test_gradient_accumulation_needs_that_same_source():
-    """patch_gradient_accumulation re-reads the model's source and gives up on the same failure, so the early return skips nothing there and no fallback is needed."""
+    """patch_gradient_accumulation also gives up on unreadable source, so early return loses nothing there."""
     import transformers.models.llama.modeling_llama as modeling
     from unsloth_zoo.compiler import patch_gradient_accumulation
 
@@ -389,7 +350,6 @@ class _Weighted:
 
 
 def _run(is_conv, disable, input_dtype, weight_dtype):
-    """Returns (dtype the original forward saw, dtype the caller got back)."""
     import torch
 
     from unsloth_zoo.compiler import _dtype_safe_forward
@@ -421,7 +381,7 @@ def test_an_eager_norm_input_is_cast_too():
 
 
 def test_a_compiled_norm_input_is_left_alone():
-    """The source rewrite casts the result only when compiling is on; casting the input as well changes batched numerics."""
+    """Casting the compiled norm input too would change batched numerics."""
     import torch
 
     saw, got = _run(False, False, torch.bfloat16, torch.float32)
@@ -442,7 +402,6 @@ def test_an_affineless_norm_has_no_weight_to_match():
 
 
 def test_the_wrapper_is_marked_so_it_is_not_wrapped_twice():
-    """Loading a second model reruns the loop; without the __unsloth_dtype_wrapped__ marker each load would add another layer of casts."""
     from unsloth_zoo.compiler import _dtype_safe_forward
 
     assert _dtype_safe_forward(lambda self, x: x, True, False).__unsloth_dtype_wrapped__
@@ -470,7 +429,6 @@ def test_the_tensor_may_arrive_by_keyword():
 
 
 def test_a_call_it_cannot_read_is_passed_straight_through():
-    """Better to cast nothing than to guess which argument is the activation."""
     import torch
 
     from unsloth_zoo.compiler import _dtype_safe_forward
@@ -487,7 +445,6 @@ def test_a_call_it_cannot_read_is_passed_straight_through():
 
 
 def test_the_wrapper_records_the_compile_mode_it_was_built_for():
-    """disable decides whether a norm casts its input and is baked into the closure, so a later load with the other setting must be detectable."""
     from unsloth_zoo.compiler import _dtype_safe_forward
 
     def original(self, x):
@@ -500,7 +457,6 @@ def test_the_wrapper_records_the_compile_mode_it_was_built_for():
 
 
 def test_a_rebuild_wraps_the_original_not_the_wrapper():
-    """Otherwise each load in a process adds another layer of casts."""
     from unsloth_zoo.compiler import _dtype_safe_forward
 
     def original(self, x):

@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM LoRA handoff: one clone per expert stack (same keys and bits, detached, disjoint); other state_dicts unchanged."""
 import os
 
 import pytest
@@ -37,7 +23,7 @@ DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
 @pytest.fixture(params = DEVICES)
 def dev(request, monkeypatch):
-    # Host stacks are left unpacked on purpose (allocation cost); pack them here to test the same code on CPU.
+    # Host stacks are deliberately left unpacked; patched so packing is tested on CPU.
     if hasattr(ML, "_UNPACKED_DEVICE_TYPES"):
         monkeypatch.setattr(ML, "_UNPACKED_DEVICE_TYPES", ())
     return request.param
@@ -97,7 +83,7 @@ def test_handoff_one_clone_per_stack_same_keys_and_bits(dev):
     assert list(sd) == list(ref)
     for k, v in ref.items():
         assert sd[k].dtype == v.dtype and sd[k].shape == v.shape and torch.equal(sd[k], v), k
-    assert clones == len(stacks), clones   # base: one per expert (2 * 3 * 2 * E)
+    assert clones == len(stacks), clones
     expert = [k for k in sd if ".experts." in k]
     assert len(expert) == 2 * 3 * 2 * E
     assert len({sd[k].untyped_storage().data_ptr() for k in expert}) == len(stacks)
@@ -110,11 +96,10 @@ def test_handoff_detached_and_slices_disjoint(dev):
     live_ptrs = {p.untyped_storage().data_ptr() for p in stacks}
     expert = [k for k in sd if ".experts." in k]
     assert not any(sd[k].untyped_storage().data_ptr() in live_ptrs for k in expert)
-    with torch.no_grad():   # an optimizer step on the live stacks does not reach the handed-off tensors
+    with torch.no_grad():
         for p in stacks:
             p.add_(1.0)
     assert all(torch.equal(sd[k], snap[k]) for k in sd)
-    # the receiver scaling one expert in place leaves its stack neighbours and the live stacks alone
     live = {k: v.clone() for k, v in VU._lora_state_dict(model).items()}
     k0 = next(k for k in expert if ".experts.0." in k and "lora_A" in k)
     sd[k0].mul_(3.0)
@@ -125,7 +110,7 @@ def test_handoff_detached_and_slices_disjoint(dev):
 
 def test_other_state_dicts_keep_independent_clones(dev):
     model, ref, stacks = _model(dev)
-    _handoff(model)   # leaves no packing behind
+    _handoff(model)
     for sd in (VU._lora_state_dict(model), {k: v for k, v in model.state_dict().items() if "lora_" in k}):
         expert = [k for k in sd if ".experts." in k]
         assert len({sd[k].untyped_storage().data_ptr() for k in expert}) == len(expert)

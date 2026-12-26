@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""fix_untrained_tokens runs in UnslothSFTTrainer.__init__ before TRL tokenizes, so train_dataset is usually raw."""
+"""fix_untrained_tokens runs before TRL tokenizes, so train_dataset is usually raw."""
 
 import os
 import sys
@@ -59,7 +59,6 @@ def test_raw_media_dataset_is_not_decoded_by_the_scans(image_decodes):
 
 
 def test_raw_media_dataset_is_not_decoded_on_the_not_trainable_path(image_decodes):
-    """Untrained token in the template + frozen embeddings: main re-scanned 5000 rows to find nothing."""
     model = _frozen_untrained_model()
     before = model.get_input_embeddings().weight.clone()
     tokenizer_utils.fix_untrained_tokens(model, _Tokenizer(), _image_dataset())
@@ -68,7 +67,6 @@ def test_raw_media_dataset_is_not_decoded_on_the_not_trainable_path(image_decode
 
 
 def test_raw_text_dataset_with_trainable_embeddings_does_not_raise_keyerror():
-    """Untrained token in the template + trainable embed/lm_head: main raised KeyError counting input_ids."""
     model = _untrained_model()
     tokenizer_utils.fix_untrained_tokens(
         model, _Tokenizer(), datasets.Dataset.from_list([{"text" : "hello"}, {"text" : "world"}]),

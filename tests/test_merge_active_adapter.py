@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Merged export follows the active adapter (A/B, scaling, modules_to_save) like PEFT's own merge."""
 
 import copy
 import os
@@ -99,7 +84,6 @@ def test_named_only_adapter_matches_peft(tmp_path):
 
 
 def test_partial_targets_and_missing_saved_module(tmp_path, capsys):
-    # `task` targets only q_proj and saves no lm_head: k_proj and lm_head must stay base.
     adapters = [
         ("default", ["q_proj", "k_proj"], 2, 4, ["lm_head"]),
         ("task", ["q_proj"], 3, 9, None),

@@ -1,27 +1,16 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """flex_attention backward shared-mem OOM: adds configs only when over limit; no-op on torch < 2.10."""
+
+import os
 
 import torch
 
 __all__ = ["patch_flex_attention_bwd_configs"]
 
-# Fixed Triton runtime and buffer overhead; 9728 bytes measured as 140800 actual minus 131072 base.
-_SHMEM_OVERHEAD = 10240  # 10KB, slightly conservative
+# Fixed Triton runtime and buffer overhead in bytes, slightly conservative.
+_SHMEM_OVERHEAD = 10240
 
 
 # Linear term measured on GB10 (sm_121) against Triton's Required; stage-independent there.
@@ -42,16 +31,20 @@ def _staged_dtype_size(dtype):
     return 2 if dtype in (torch.bfloat16, torch.float16) else 4
 
 
+def _linear_shmem(block_size, head_dim, dtype):
+    """Lower bound: a config above the limit here cannot compile."""
+    return _SHMEM_TILE_FACTOR * block_size * head_dim * _dtype_size(dtype)
+
+
 def _estimate_shmem(block_size, num_stages, head_dim, dtype):
     """Max of staged/linear shmem formulas; biased high: an underestimate returns an uncompilable config."""
     tile = block_size * head_dim
     staged = num_stages * tile * _staged_dtype_size(dtype) * 2 + _SHMEM_OVERHEAD
-    linear = _SHMEM_TILE_FACTOR * tile * _dtype_size(dtype)
-    return int(max(staged, linear))
+    return int(max(staged, _linear_shmem(block_size, head_dim, dtype)))
 
 
 def _shmem_limit(device):
-    """Min of per-block opt-in and per-SM smem, since Triton enforces opt-in; tolerates either attr absent"""
+    """Triton enforces the per-block opt-in limit; either attribute may be absent."""
     props = torch.cuda.get_device_properties(device)
     limits = [
         getattr(props, name, None)
@@ -76,19 +69,45 @@ def _generate_safe_configs(FlexBwDConfig, shmem_limit, head_dim, dtype, worst_bl
     return configs
 
 
-def patch_flex_attention_bwd_configs():
-    """Patch flex_attention bwd config selection against shared memory OOM; returns True if applied."""
-    try:
-        from torch._inductor.template_heuristics.triton import FlexBwDConfig
-    except ImportError:
-        return False  # torch < 2.10 -- FlexBwDConfig does not exist
+def _full_search():
+    if os.environ.get("UNSLOTH_FLEX_BWD_FULL_SEARCH", "0").strip().lower() in ("1", "true"):
+        return True
+    import torch._inductor.config as inductor_config
+    return bool(getattr(inductor_config, "max_autotune", False))
 
-    if not torch.cuda.is_available():
+
+def _few_configs(FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_block):
+    keep = [
+        c for c in configs
+        if _linear_shmem(max(c.block_m1, c.block_n1, c.block_m2, c.block_n2), head_dim, dtype) <= shmem_limit
+    ]
+    block = worst_block
+    while block > 16 and _estimate_shmem(block, 1, head_dim, dtype) > shmem_limit:
+        block //= 2
+    if _estimate_shmem(block, 1, head_dim, dtype) > shmem_limit:
+        return None
+    # Past head_dim 128 the smaller block can be the faster one.
+    blocks = [block, block // 2] if keep and block > 16 else [block]
+    for b in blocks:
+        safe = FlexBwDConfig(b, b, b, b, 1, 4)
+        if safe not in keep:
+            keep.append(safe)
+    return keep
+
+
+def patch_flex_attention_bwd_configs():
+    try:
+        # torch 2.16 moved the module; the old path is an alias it will drop.
+        import torch._inductor.heuristics.template.triton as triton_heuristics
+    except ImportError:
+        try:
+            import torch._inductor.template_heuristics.triton as triton_heuristics
+        except ImportError:
+            return False
+    FlexBwDConfig = getattr(triton_heuristics, "FlexBwDConfig", None)
+    if FlexBwDConfig is None or not torch.cuda.is_available():
         return False
 
-    import torch._inductor.template_heuristics.triton as triton_heuristics
-
-    # Find all non-ROCm heuristic classes with get_flex_attn_bwd_configs
     classes_to_patch = []
     for name in dir(triton_heuristics):
         obj = getattr(triton_heuristics, name)
@@ -103,15 +122,14 @@ def patch_flex_attention_bwd_configs():
         original_method = cls.get_flex_attn_bwd_configs
 
         def make_patched(orig):
-            def patched_get_flex_attn_bwd_configs(self, head_dim, dtype):
-                # Per-device limit so heterogeneous multi-GPU setups work.
+            def patched_get_flex_attn_bwd_configs(self, head_dim, dtype, *args, **kwargs):
                 try:
                     shmem_limit = _shmem_limit(torch.cuda.current_device())
                 except Exception:
                     shmem_limit = 0
 
                 try:
-                    configs = list(orig(self, head_dim, dtype))
+                    configs = list(orig(self, head_dim, dtype, *args, **kwargs))
                 except Exception:
                     configs = []
 
@@ -130,6 +148,13 @@ def patch_flex_attention_bwd_configs():
                 if not needs_patch and configs:
                     return configs
 
+                if configs and not _full_search():
+                    few = _few_configs(
+                        FlexBwDConfig, configs, shmem_limit, head_dim, dtype, worst_block,
+                    )
+                    if few is not None:
+                        return few
+
                 safe = _generate_safe_configs(
                     FlexBwDConfig, shmem_limit, head_dim, dtype, worst_block,
                 )
@@ -141,7 +166,6 @@ def patch_flex_attention_bwd_configs():
             patched_get_flex_attn_bwd_configs._unsloth_flex_bwd = True
             return patched_get_flex_attn_bwd_configs
 
-        # Skip already-patched methods; a second wrap would make every later call walk the logic twice.
         if getattr(original_method, "_unsloth_flex_bwd", False):
             continue
         cls.get_flex_attn_bwd_configs = make_patched(original_method)
@@ -149,7 +173,6 @@ def patch_flex_attention_bwd_configs():
     return True
 
 
-# Apply the patch at import time so it is active before any compilation.
 try:
     patch_flex_attention_bwd_configs()
 except Exception:

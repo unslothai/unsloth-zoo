@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM picks FlashInfer GDN prefill by GPU alone, so a flashinfer lacking the keywords vLLM passes must route GDN prefill to Triton, not fail at first prefill."""
+"""vLLM picks FlashInfer GDN prefill by GPU alone; missing keywords must route it to Triton."""
 
 import ast
 import functools
@@ -25,7 +12,7 @@ from unittest import mock
 from unsloth_zoo import vllm_utils
 
 
-# vLLM 0.31's caller, verbatim in shape: the probe reads the keywords from its source.
+# Keep the shape of vLLM 0.31's caller: the probe reads the keywords from its source.
 def fi_chunk_gated_delta_rule(q, k, v, g, beta, initial_state, output_final_state, cu_seqlens = None):
     from flashinfer.gdn_prefill import chunk_gated_delta_rule as chunk_gated_delta_rule_fi
     return chunk_gated_delta_rule_fi(
@@ -46,7 +33,6 @@ def flashinfer_0_7(q, k, v, g = None, beta = None, scale = None, initial_state =
 
 
 def _logged(fn):
-    # flashinfer wraps its API in a *args / **kwargs logger that keeps __wrapped__.
     @functools.wraps(fn)
     def _auto_dump_wrapper(*args, **kwargs):
         return fn(*args, **kwargs)

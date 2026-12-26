@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tests DeepSpeed ZeRO-3 partitioned weights: 1-D empty placeholders with the real shape in ds_shape (unsloth issue
-225); embedding and lm_head rebuilds must not assume 2-D."""
-
 import contextlib
 import enum
 import sys
@@ -24,7 +21,7 @@ class _Status(enum.Enum):
 
 
 def _partition(param):
-    """What deepspeed.zero.Init leaves behind: the full tensor kept aside, data emptied."""
+    """Mimics deepspeed.zero.Init: full tensor kept aside, data emptied."""
     param.ds_shape = param.shape
     param._full = param.data.clone()
     param.data = torch.empty(0, dtype = param.dtype)
@@ -55,7 +52,6 @@ def test_patch_keeps_partitioned_embedding_modules(monkeypatch, tokenizer_len, r
     embed, head = model.model.embed_tokens, model.lm_head
     _partition(embed.weight)
     _partition(head.weight)
-    # transformers' resize_token_embeddings gathers and re-partitions under ZeRO-3; record the call.
     calls = []
     monkeypatch.setattr(model, "resize_token_embeddings", lambda n: calls.append(n))
     tokenizer = _Tokenizer()
@@ -63,7 +59,7 @@ def test_patch_keeps_partitioned_embedding_modules(monkeypatch, tokenizer_len, r
 
     patch_model_and_tokenizer(model, tokenizer, downcast_rope = False)
 
-    # Sized from ds_shape, not the empty placeholder, and only when the tokenizer is longer.
+    # Resized only if the tokenizer is longer, and sized from ds_shape, not the empty placeholder.
     assert calls == resized
     assert model.model.embed_tokens is embed and model.lm_head is head
     assert embed.weight.shape == (0,) and head.weight.shape == (0,)
@@ -106,7 +102,6 @@ def test_fix_untrained_tokens_gathers_partitioned_weights(fake_gather):
         model, _Tokenizer(), [{"input_ids" : [1, 2, 4]}, {"input_ids" : [2, 3, 5]}],
     )
 
-    # One gather of both matrices, rank 0's reset broadcast, placeholders restored.
     assert fake_gather == [(2, 0)]
     for weight in (model.model.embed_tokens.weight, model.lm_head.weight):
         assert weight.shape == (0,)
@@ -124,7 +119,6 @@ def test_fix_untrained_tokens_does_not_gather_unpartitioned_weights(fake_gather)
 
 @pytest.fixture
 def live_zero3(monkeypatch):
-    """Make transformers report a live ZeRO-3 config (or none) the way TrainingArguments does."""
     import weakref
     from transformers.integrations import deepspeed as hf_deepspeed
 
@@ -146,8 +140,7 @@ def live_zero3(monkeypatch):
 
 @pytest.mark.parametrize("factory", ["_eager_during_decode", "eager_under_zero3"])
 def test_compiled_regions_run_eager_under_zero3(live_zero3, factory):
-    """Under torch.compile ZeRO-3's getter returns the empty placeholder, so Unsloth's compiled regions (generated
-    modules, patch_function, temporary patches) run eager."""
+    """Under torch.compile ZeRO-3's getter returns the empty placeholder, so run eager."""
     from unsloth_zoo.temporary_patches import utils
 
     calls = []

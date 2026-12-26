@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU forwards with an int logits_to_keep (generate() prefill, GRPO log-probs) run the bf16 head as one GEMM."""
 
 import pytest
 import torch
@@ -39,7 +24,7 @@ def _tiny(dtype, patched = True):
     config = LlamaConfig(vocab_size = 96, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2,
                          num_attention_heads = 4, num_key_value_heads = 2, tie_word_embeddings = False)
     model = LlamaForCausalLM(config).to(dtype).eval()
-    model.lm_head.weight.requires_grad_(False)  # LoRA: a trainable head makes torch fold into one GEMM anyway
+    model.lm_head.weight.requires_grad_(False)  # A trainable head would fold into one GEMM anyway.
     if patched:
         assert patch_chunked_causal_lm_loss(model)
     return model
@@ -56,16 +41,16 @@ def test_bf16_head_one_gemm_and_identical_logits(keep, grad):
         reference = stock(ids, logits_to_keep = keep).logits
     assert logits.shape == (3, keep, 96)
     assert torch.equal(logits, reference)
-    # torch < 2.14 runs a strided hidden[:, -k:] slice through bmm against the head expanded per row ([B, H, V]).
+    # torch < 2.14 runs a strided hidden slice through per-row bmm.
     assert not [shapes for shapes in seen.ops if shapes[1][-1] == 96], seen.ops
     if grad:
         logits.float().sum().backward()
         reference.float().sum().backward()
         for (name, p), (_, q) in zip(model.named_parameters(), stock.named_parameters()):
-            if q.grad is None:  # the frozen head
+            if q.grad is None:
                 assert p.grad is None, name
                 continue
-            # bf16: mm and bmm round the hidden-state gradient differently (one ulp), which then propagates.
+            # bf16 mm and bmm round gradients differently.
             scale = float(q.grad.float().abs().max()) or 1.0
             assert float((p.grad.float() - q.grad.float()).abs().max()) / scale < 3e-2, name
 
@@ -86,9 +71,9 @@ def test_int_kept_where_index_not_needed_or_unsupported(monkeypatch):
     assert torch.equal(index, torch.arange(4, 7))
     embeds = torch.zeros(2, 7, 32, dtype = torch.bfloat16)
     assert torch.equal(convert(bf16, None, embeds, 1), torch.tensor([6]))
-    assert convert(fp32, ids, None, 3) == 3  # fp32 heads already fold
+    assert convert(fp32, ids, None, 3) == 3
     assert convert(bf16, ids, None, 0) == 0  # 0 = every position
-    assert convert(bf16, ids, None, 7) == 7 and convert(bf16, ids, None, 9) == 9  # nothing to slice
+    assert convert(bf16, ids, None, 7) == 7 and convert(bf16, ids, None, 9) == 9
     tensor = torch.tensor([1, 2])
     assert convert(bf16, ids, None, tensor) is tensor
     assert convert(bf16, None, None, 1) == 1

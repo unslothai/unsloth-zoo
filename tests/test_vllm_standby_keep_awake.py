@@ -1,23 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Standby keep-awake: the GRPO step's sleep / wake_up is skipped once a measured training step fits beside the
-mapped KV, against a fake vllm.LLM and a fake CUDA memory state. Only the owner's rollout-ending sleep is skipped,
-only the default pool's cache counts as free, an out of memory error while awake turns it off, a skipped sleep still
-resets the prefix and encoder caches, and torch.distributed ranks agree."""
 
 import multiprocessing
 import os
@@ -31,8 +13,7 @@ GB = 1 << 30
 
 
 class Mem:
-    """Device memory as torch reports it. vLLM's weights + KV live in a private (cumem) pool that may also cache free
-    blocks; training allocates from the default pool, whose cache empty_cache releases."""
+    """vLLM's private cumem pool may cache free blocks that empty_cache does not release."""
 
     def __init__(self, total = 24 * GB, pool = 18 * GB, private_cached = 0):
         self.total, self.pool, self.private_cached = total, pool, private_cached
@@ -53,12 +34,10 @@ class Mem:
         return self.total - self.reserved
 
     def grow(self, nbytes):
-        # a training step: torch caches what it allocated, so reserved stays up after the step frees it
         self.reserved_default += nbytes
         self.peak = max(self.peak, self.reserved)
 
     def empty_cache(self):
-        # releases the default pool's cache; a private pool that is in use keeps its blocks
         self.reserved_default = self.allocated_default
 
     def stats(self, *a, **k):
@@ -78,13 +57,12 @@ class Mem:
 
 
 class Trainer:
-    """The engine's owner: each method calls generate and the rollout-ending sleep from one call, as TRL does."""
 
     def __init__(self, llm, mem, calls):
         self.llm, self.mem, self.calls = llm, mem, calls
 
     def init_sleep(self, level = 2):
-        self.llm.sleep(level = level)  # TRL's sleep in __init__
+        self.llm.sleep(level = level)
 
     def rollout(self, length = 100, level = 2, during = None):
         self.llm.wake_up(tags = ["weights"])
@@ -94,7 +72,6 @@ class Trainer:
         self.llm.sleep(level = level)
 
     def hooked_step(self, train_bytes):
-        """The generate goes through wrapper functions (Unsloth's generation hooks) before reaching vLLM."""
         del self.calls[:]
         self.llm.wake_up()
         _generation_hook(lambda: self.llm.generate(["p"]))
@@ -185,13 +162,11 @@ def env(monkeypatch):
 
 def test_first_step_sleeps_then_a_fitting_step_stays_awake(env):
     trainer, llm, mem, calls = env()
-    trainer.init_sleep()  # the trainer's sleep at init: no rollout yet, measures nothing
+    trainer.init_sleep()
     assert trainer.step(2 * GB) == ["wake_up", "wake_up", "sleep"]
-    # 2 GB measured; 6 GB free beside the mapped KV clears 1.2 x 2 GB + a 1.2 GB margin. The step after a sleep
-    # still wakes, then stays awake; its training step reuses the 2 GB torch kept cached
+    # 2 GB measured; 6 GB free clears 1.2 x 2 GB + a 1.2 GB margin.
     assert trainer.step(0) == ["wake_up", "wake_up"]
     for _ in range(3):
-        # awake: neither wake_up nor sleep reaches vLLM
         assert trainer.step(0) == []
     stats = vu.standby_keep_awake_stats()
     assert stats["kept_awake"] == 4 and stats["slept"] == 1 and stats["last"]["kept_awake"]
@@ -199,8 +174,6 @@ def test_first_step_sleeps_then_a_fitting_step_stays_awake(env):
 
 
 def test_reused_cache_keeps_the_working_set_in_the_estimate(env):
-    # many kept-awake steps that only reuse cached blocks must not decay the estimate: a 4x longer rollout still
-    # scales the 2 GB working set to 8 GB, which does not fit, so vLLM sleeps
     trainer, llm, mem, calls = env()
     trainer.step(2 * GB)
     for _ in range(vu._STANDBY_KEEP_AWAKE_HISTORY + 4):
@@ -221,7 +194,7 @@ def test_a_longer_rollout_scales_the_need_and_sleeps(env):
     trainer, llm, mem, calls = env()
     trainer.step(2 * GB, length = 100)
     assert trainer.step(0, length = 100) == ["wake_up", "wake_up"]
-    # 4x the padded rollout: the 2 GB step scales to 8 GB, so this step sleeps and frees the KV again
+    # 4x the padded rollout scales the 2 GB step to 8 GB.
     assert trainer.step(0, length = 4 * 120 - 20) == ["sleep"]
     assert trainer.step(0, length = 100) == ["wake_up", "wake_up"]
 
@@ -238,7 +211,6 @@ def test_kill_switch_and_other_devices_always_sleep(env, monkeypatch, case):
 
 
 def test_a_sleep_without_a_rollout_always_sleeps(env):
-    # a user freeing the GPU after training: no rollout since the last wake, so vLLM really sleeps
     trainer, llm, mem, calls = env()
     trainer.step(1 * GB)
     assert trainer.step(0) == ["wake_up", "wake_up"]
@@ -260,7 +232,6 @@ def test_chat_rollouts_count_too(env):
 
 
 def test_measurements_belong_to_their_engine(env):
-    # a second engine (a reload, another trainer) has measured nothing yet: its first rollout-ending sleep runs
     trainer, llm, mem, calls = env()
     trainer.step(1 * GB)
     assert trainer.step(0) == ["wake_up", "wake_up"]
@@ -278,16 +249,11 @@ def test_level_zero_pause_is_always_honoured(env):
     assert calls == [("sleep", 0), ("wake_up", ["scheduling"])]
 
 
-# (a) Free memory counts only the default pool's cache: blocks cached inside vLLM's cumem pool (or the cuBLAS / CUDA
-# graph pools) are reserved but unallocated, and training cannot allocate from them.
 def test_private_pool_cache_is_not_free_memory(env):
     trainer, llm, mem, calls = env()
     trainer.step(2 * GB)
     assert trainer.step(0) == ["wake_up", "wake_up"]
-    # During the next rollout (after its wake_up closed the measurement) vLLM's pool caches 3 GB taken from the
-    # device's free memory. Training can use 1 GB of device memory plus its own 2 GB of default-pool cache:
-    # 3 GB < 1.2 x 2 GB + a 1.2 GB margin, so vLLM must sleep. reserved - allocated would add the 3 GB vLLM pool
-    # cache and call 6 GB free.
+    # The 3 GB cached in vLLM's pool is not free.
     def grow_private_pool():
         mem.private_cached = 3 * GB
     del calls[:]
@@ -298,8 +264,6 @@ def test_private_pool_cache_is_not_free_memory(env):
 
 
 def test_a_static_private_pool_cache_is_not_training_need(env):
-    # 3 GB cached inside vLLM's pool from the start on a 28 GB card: the 2 GB step is measured as 2 GB, not 5 GB,
-    # and 5 GB device free + 2 GB default cache keeps vLLM awake
     trainer, llm, mem, calls = env(total = 28 * GB, private_cached = 3 * GB)
     trainer.step(2 * GB)
     assert trainer.step(0) == ["wake_up", "wake_up"]
@@ -308,8 +272,7 @@ def test_a_static_private_pool_cache_is_not_training_need(env):
 
 
 def test_a_private_pool_cache_released_during_the_step_does_not_shrink_the_estimate(env):
-    # vLLM's pool drops 3 GB of cache while the 2 GB training step runs: reserved stays flat, so the step must still
-    # be measured as 2 GB (3 GB was cached at the start, none at the end: nothing is taken out)
+    # 3 GB of pool cache is released mid-step, so reserved stays flat.
     trainer, llm, mem, calls = env(total = 26 * GB, private_cached = 3 * GB)
     trainer.init_sleep()
     del calls[:]
@@ -320,12 +283,11 @@ def test_a_private_pool_cache_released_during_the_step_does_not_shrink_the_estim
     assert vu.standby_keep_awake_stats()["last"]["need_gb"] >= round(1.2 * 2 * GB / 1e9, 3)
 
 
-# (b) An out of memory error while vLLM was kept awake turns keep-awake off for the rest of the process.
 def test_out_of_memory_while_awake_makes_every_later_sleep_real(env):
     trainer, llm, mem, calls = env()
     trainer.step(1 * GB)
     assert trainer.step(0) == ["wake_up", "wake_up"]
-    mem.num_ooms += 1  # the kept-awake training step ran out of memory (an OOM fallback caught it)
+    mem.num_ooms += 1
     assert trainer.step(0) == ["sleep"]
     for _ in range(3):
         assert trainer.step(0) == ["wake_up", "wake_up", "sleep"]
@@ -340,23 +302,20 @@ def test_out_of_memory_after_a_level_zero_pause_still_counts(env):
     llm.sleep(level = 0)
     llm.wake_up(tags = ["scheduling"])
     mem.num_ooms += 1
-    # the pause's wake_up reached vLLM, so this step's wake_ups do too; its sleep is real
     assert trainer.step(0) == ["wake_up", "wake_up", "sleep"]
     assert vu.standby_keep_awake_stats()["disabled"]
 
 
 def test_out_of_memory_while_asleep_does_not_turn_it_off(env):
     trainer, llm, mem, calls = env()
-    mem.num_ooms += 1  # e.g. a probe before the first rollout, with vLLM asleep
+    mem.num_ooms += 1
     trainer.step(1 * GB)
-    mem.num_ooms += 1  # during a training step vLLM slept through
+    mem.num_ooms += 1
     assert trainer.step(0) == ["wake_up", "wake_up"]
     assert vu.standby_keep_awake_stats()["disabled"] is None
 
 
-# (c) Only the owner's rollout-ending sleep may be skipped; every other sleep reaches vLLM.
 def _resume(trainer):
-    # unsloth's resume path: a module-level helper sleeps the trainer's engine before loading the checkpoint
     trainer.llm.sleep(1)
 
 
@@ -369,7 +328,7 @@ def test_sleeps_that_do_not_end_the_owners_rollout_reach_vllm(env, case):
     trainer, llm, mem, calls = env()
     trainer.step(1 * GB)
     assert trainer.step(0) == ["wake_up", "wake_up"]
-    # an evaluation generate between steps (fast_generate), so tokens are pending at the next sleep
+    # A generate between steps leaves tokens pending at the next sleep.
     _user_generate(llm)
     del calls[:]
     if case == "resume":
@@ -379,7 +338,6 @@ def test_sleeps_that_do_not_end_the_owners_rollout_reach_vllm(env, case):
     elif case == "init":
         Trainer(llm, mem, calls).init_sleep(level = 1)
     else:
-        # a user's own wake / generate / sleep in one function, not a method of the engine's owner
         def user_rollout():
             llm.wake_up()
             llm.generate(["p"])
@@ -396,7 +354,6 @@ def test_wrappers_between_the_owner_and_vllm_are_looked_past(env):
 
 
 def test_a_rollout_sleep_from_another_call_is_not_its_end(env):
-    # generate in one owner call, sleep from a different call of the same owner: not the rollout's end
     trainer, llm, mem, calls = env()
     trainer.step(1 * GB)
     assert trainer.step(0) == ["wake_up", "wake_up"]
@@ -411,7 +368,6 @@ def test_a_rollout_sleep_from_another_call_is_not_its_end(env):
     assert calls == [("sleep", 1)]
 
 
-# (e) A skipped sleep still drops what a sleep drops: the prefix cache and the encoder cache.
 def test_a_kept_awake_step_resets_the_prefix_and_encoder_caches(env):
     trainer, llm, mem, calls = env()
     trainer.step(1 * GB)
@@ -428,7 +384,6 @@ def test_a_failed_prefix_cache_reset_sleeps(env):
     assert vu.standby_keep_awake_stats()["kept_awake"] == 0
 
 
-# (d) Under torch.distributed the ranks agree: keep awake only when every rank fits.
 def _free_port():
     from _rendezvous_port import free_port
 
@@ -454,7 +409,7 @@ def _rank_main(rank, port, private_cached, out):
 def test_ranks_agree_to_keep_vllm_awake_only_when_every_rank_fits():
     ctx = multiprocessing.get_context("fork")
     out, port = ctx.Queue(), _free_port()
-    # rank 1's card has 3 GB cached inside vLLM's pool, so its training step does not fit beside the KV
+    # rank 1 has 3 GB cached in vLLM's pool, so its training step does not fit
     procs = [ctx.Process(target = _rank_main, args = (rank, port, rank * 3 * GB, out)) for rank in range(2)]
     for p in procs: p.start()
     results = dict((r, (steps, last)) for r, steps, last in (out.get(timeout = 60) for _ in procs))

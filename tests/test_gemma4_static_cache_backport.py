@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Static cache drops Gemma's prefill image overlay; clears _supports_static_cache if unguarded."""
 import sys
 import types
 
@@ -26,7 +12,6 @@ from unsloth_zoo.temporary_patches.gemma4 import patch_Gemma4_static_cache_backp
 
 @pytest.fixture
 def fake_gemma(request):
-    """A gemma4_unified-shaped module: one class with the overlay, one without."""
     mod_name = "transformers.models.gemma4_unified.modeling_gemma4_unified"
     saved = sys.modules.get(mod_name)
     module = types.ModuleType(mod_name)
@@ -52,7 +37,6 @@ def fake_gemma(request):
 
 @pytest.fixture
 def fake_vision(request):
-    """Stand in for unsloth.models.vision without importing unsloth."""
     def _install(has_guard):
         module = types.ModuleType("unsloth.models.vision")
         if has_guard:
@@ -81,14 +65,12 @@ def test_current_unsloth_is_left_alone(fake_gemma, fake_vision):
 
 
 def test_classes_without_the_overlay_are_untouched(fake_gemma, fake_vision):
-    """Causal VLMs must keep the static cache path."""
     fake_vision(has_guard=False)
     patch_Gemma4_static_cache_backport(phase="post_compile")
     assert not hasattr(fake_gemma.WithoutOverlay, "_supports_static_cache")
 
 
 def test_unsloth_not_imported_yet_is_a_no_op(fake_gemma, fake_vision):
-    """At init vision is not imported yet, so the version check cannot run and the patch does nothing"""
     sys.modules.pop("unsloth.models.vision", None)
     patch_Gemma4_static_cache_backport(phase="post_compile")
     assert not hasattr(fake_gemma.WithOverlay, "_supports_static_cache")
@@ -102,13 +84,12 @@ def test_only_runs_at_post_compile(fake_gemma, fake_vision, phase):
 
 
 def test_registered_with_a_phase_parameter():
-    """unsloth passes phase only if the patch declares it, so a rename would silently run this at init."""
+    """unsloth passes phase only if declared, so a rename would silently run this at init."""
     import inspect
     assert "phase" in inspect.signature(patch_Gemma4_static_cache_backport).parameters
 
 
 def test_unsloth_vision_reads_the_flag_we_clear():
-    """Unsloth vision must still read _supports_static_cache to select the cache, or the shim is moot."""
     vision = pytest.importorskip("unsloth.models.vision")
     src = inspect_source(vision)
     assert "_supports_static_cache" in src

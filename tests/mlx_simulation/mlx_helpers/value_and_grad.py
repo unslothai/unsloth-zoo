@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""nn.value_and_grad(model, fn) -> functional autograd over a torch model."""
 
 from __future__ import annotations
 
@@ -22,15 +7,9 @@ import torch
 
 
 def nn_value_and_grad(model, fn):
-    """Return a callable (*args) -> (loss, grads_tree).
-
-    Phase 1 implementation: assume model.parameters() returns a flat
-    dict of trainable torch tensors; backward via torch.autograd.grad.
-    Phase 4 will extend to MLX's nested-dict tree structure.
-    """
+    """Assumes model.parameters() returns a flat dict of torch tensors."""
 
     def _wrapped(*args, **kwargs):
-        # Gather params (flat list with name index)
         params_dict = model.parameters() if callable(getattr(model, "parameters", None)) else {}
         if not isinstance(params_dict, dict):
             params_dict = {}

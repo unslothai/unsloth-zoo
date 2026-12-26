@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4 chunked QSA top-k selection returns integer indices: it must build no autograd graph while training."""
 import os
 
 import pytest
@@ -34,7 +20,6 @@ def _select_topk_indices(scores, budget):
 
 
 class _Saved:
-    """Counts tensors autograd saves for backward (what activation offload would copy)."""
 
     def __init__(self):
         self.count = 0
@@ -114,7 +99,6 @@ def test_chunked_indexer_saves_nothing_and_keeps_gradients(monkeypatch):
         return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 
     stock_grads = step()
-    # 64-row scoring blocks: the chunked path.
     monkeypatch.setattr(zoo, "_TOPK_SCORE_BYTES", 1)
     before = zoo.QWEN4_QSA_TOPK_STATS["chunked"]
     with _Saved() as saved:

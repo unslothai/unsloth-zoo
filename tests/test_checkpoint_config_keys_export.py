@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Ling 3.x GGUF export, transformers 5.20 (unslothai/unsloth 14916): built-in save renames
-norm_topk_prob, rewrites head_dim, drops keys llama.cpp reads; converter gets built-in to_dict()."""
 
 from __future__ import annotations
 
@@ -47,7 +31,7 @@ _LING_SOURCE = {
     "vocab_size": 157184,
 }
 
-# What transformers 5.20's BailingHybridConfig.save_pretrained writes for it (measured).
+# What transformers 5.20's BailingHybridConfig.save_pretrained writes for it.
 _LING_NATIVE_SAVE = {
     "architectures": ["BailingMoeV3ForCausalLM"],
     "auto_map": {"AutoConfig": "configuration_bailing_moe_v3.BailingMoeV3Config"},
@@ -98,13 +82,11 @@ def test_ling_export_gets_the_checkpoint_keys_back(tmp_path):
 
 
 def test_carried_window_under_an_alias_goes_back_under_the_checkpoint_spelling(tmp_path):
-    """Window saves as model_max_length; restore must not put the checkpoint's 131072 back."""
     path = _write(tmp_path, {**_LING_NATIVE_SAVE, "model_max_length": 524288})
     assert _restore_checkpoint_config_keys(
         path, json.loads(json.dumps(_LING_SOURCE)), _BailingHybridLikeConfig, carried = ("max_position_embeddings",))
     out = json.loads(path.read_text(encoding = "utf-8"))
     assert out["max_position_embeddings"] == 524288 and "model_max_length" not in out
-    # Not carried: the checkpoint's own window, as before.
     path = _write(tmp_path, {**_LING_NATIVE_SAVE, "model_max_length": 524288})
     assert _restore_checkpoint_config_keys(path, json.loads(json.dumps(_LING_SOURCE)), _BailingHybridLikeConfig)
     assert json.loads(path.read_text(encoding = "utf-8"))["max_position_embeddings"] == 131072
@@ -122,7 +104,6 @@ def test_nested_managed_keys_come_from_the_export(tmp_path):
 @pytest.mark.parametrize("source, written", [
     # Not written for its own code: a built-in checkpoint keeps the built-in save.
     ({"norm_topk_prob": True}, {"moe_renormalize": True}),
-    # Repo code, but nothing lost to an alias (DeepSeek-V3, MiniMax-M2 on their built-in classes).
     ({"auto_map": {}, "moe_renormalize": True, "rope_scaling": None}, {"auto_map": {}, "moe_renormalize": True}),
 ])
 def test_other_exports_are_left_alone(tmp_path, source, written):
@@ -204,7 +185,6 @@ def test_converter_reads_config_json_for_bailingmoe3(llama_cpp, tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(_LING_SOURCE), encoding = "utf-8")
     ns = _run_patched(patched, tmp_path)
     assert ns["main"]() == _LING_SOURCE
-    # Every call site goes through ModelBase.load_hparams, keyword arguments included.
     assert ns["ModelBase"].load_hparams(tmp_path, is_mistral_format = False, guess = False) == _LING_SOURCE
 
 

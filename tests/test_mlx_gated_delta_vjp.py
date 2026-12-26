@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-# Gated-delta VJP tests, including:
-#   * gradient parity vs PLAIN AUTODIFF for the ops and fused-kernel VJP,
-#     B >= 2 (mx `.at[:, t].add` corrupted rows past the first on mlx 0.31,
-#     fixed by ml-explore/mlx#3483). Metal-only.
 
 from __future__ import annotations
 
@@ -91,7 +74,6 @@ def _restore_real_mlx_modules():
 
 @pytest.fixture()
 def fake_mlx_lm(monkeypatch):
-    """Install a minimal fake mlx_lm.models.gated_delta + consumer modules."""
 
     def original_gated_delta_update(*args, **kwargs):
         raise AssertionError("unpatched gated_delta_update must not run")
@@ -153,7 +135,6 @@ def test_sweep_rebinds_stale_consumers_only(fake_mlx_lm):
     assert fake_mlx_lm.gated_delta._unsloth_gated_delta_patched
     for name, module in fake_mlx_lm.consumers.items():
         assert module.gated_delta_update is patched, f"{name} still stale"
-    # Foreign impls (a different function, e.g. mlx-vlm >= 0.6's own module) stay.
     assert fake_mlx_lm.foreign.gated_delta_update is fake_mlx_lm.foreign_fn
 
 
@@ -183,7 +164,6 @@ def test_structural_detection():
             self.dt_bias = object()
 
     class _Mamba2Mixer:
-        """Same parameters, non-delta class name: must NOT match."""
 
         def __init__(self):
             self.A_log = object()
@@ -207,13 +187,13 @@ def test_structural_detection():
 
 
 def test_structural_detection_matches_unnamed_linear_attention(monkeypatch):
-    """GLM-5.x gate pair sits on Glm5NextForgetGate under Glm5NextLinearAttention; unlike an SSM gate with the same parameters, its module binds gated_delta_update."""
+    """GLM-5.x's gate sits on a submodule; unlike SSM gates, its module binds gated_delta_update."""
     from unsloth_zoo.mlx.compile import model_has_gated_delta_layers
 
     class _ForgetGate:
         A_log = dt_bias = object()
 
-    class _SelfAttn: pass       # same module, no gate decay: must NOT match
+    class _SelfAttn: pass
 
     _model = lambda *m: types.SimpleNamespace(named_modules=lambda: list(enumerate(m)))
 
@@ -259,7 +239,7 @@ def _make_case(B, T, Hk, Hv, Dk, Dv, dtype, vectorized=False):
 
 
 CASES = [
-    # Tuple fields are (B, T, Hk, Hv, Dk, Dv, dtype, tol, vectorized); B >= 2 everywhere; vectorized=True exercises kimi_linear-style per-column gating.
+    # Tuple: (B, T, Hk, Hv, Dk, Dv, dtype, tol, vectorized); B >= 2 guards an mlx 0.31 row-corruption bug.
     (2, 96, 2, 4, 64, 32, mx.float32, 5e-4, False),
     (3, 70, 2, 4, 32, 16, mx.float32, 5e-4, False),
     (2, 130, 4, 4, 96, 64, mx.bfloat16, 2e-2, False),
@@ -289,7 +269,6 @@ def test_vjp_matches_plain_autodiff(impl, case):
 
 @requires_metal
 def test_patched_update_routes_training_to_kernel_path(monkeypatch):
-    """A call asking for the differentiable path, or an open training window, takes the kernel VJP; an empty cache alone must not; only the spy proves which ran."""
     import unsloth_zoo.gated_delta_vjp as gv
 
     called = {}
@@ -348,7 +327,7 @@ def test_patched_update_applies_mlx_lm_gating_keywords(keywords):
     a, b = mx.random.normal((B, T, Hv)), mx.random.normal((B, T, Hv))
     A_log, dt_bias = mx.random.normal((Hv,)), mx.random.normal((Hv,))
     state = mx.random.normal((B, Hv, Dv, Dk)) * 0.1
-    for cached in (None, state):   # training branch, then the cached kernel branch
+    for cached in (None, state):
         expected = original(q, k, v, a, b, A_log, dt_bias, state=cached, use_kernel=False, **keywords)
         acquire_mlx_training_patches()
         try:
@@ -369,7 +348,7 @@ def test_patched_update_applies_mlx_lm_gating_keywords(keywords):
         got = mx.grad(lambda *g: loss(gd.gated_delta_update, *g), argnums)(a, b, A_log, dt_bias)
     finally:
         release_mlx_training_patches()
-    for e, g in zip(expected, got):   # the gate transforms stay on the differentiated path
+    for e, g in zip(expected, got):
         assert mx.allclose(e, g, atol=1e-3, rtol=1e-2).item()
 
 
@@ -387,7 +366,7 @@ def test_patched_update_delegates_an_unknown_keyword(fake_mlx_lm):
 def test_vlm_patch_rebinds_both_namespaces_and_sweep_skips_it(
     fake_mlx_lm, monkeypatch,
 ):
-    """patch_gated_delta_vlm also covers mlx_vlm >= 0.6's own module, a distinct function the sweep leaves alone and must treat as owned, not foreign."""
+    """mlx_vlm >= 0.6's own gated_delta is a distinct function that must count as owned, not foreign."""
     calls = {}
 
     def vlm_original(q, k, v, a, b, A_log, dt_bias,
@@ -401,7 +380,6 @@ def test_vlm_patch_rebinds_both_namespaces_and_sweep_skips_it(
     vlm_pkg.gated_delta = vlm_gd
     vlm_pkg.language = fake_mlx_lm.consumers["mlx_vlm.models.qwen3_5.language"]
     vlm_pkg.language.gated_delta_update = vlm_original
-    # The speculative verifier from-imports the same function; qwen4_exp reuses both.
     verifier = types.ModuleType("mlx_vlm.models.qwen3_5.speculative_verifier")
     verifier.gated_delta_update = vlm_original
     monkeypatch.setitem(sys.modules, "mlx_vlm.models.qwen3_5", vlm_pkg)
@@ -424,17 +402,14 @@ def test_vlm_patch_rebinds_both_namespaces_and_sweep_skips_it(
     y, state = patched(*[object()] * 7, state="kv-cache")
     assert (y, state) == ("y", "kv-cache") and calls["inference"] == "kv-cache"
 
-    # The sweep recognizes the sibling patch instead of warning "foreign".
     _patch()
     assert vlm_pkg.language.gated_delta_update is patched
 
 
 def test_vlm_patch_rebinds_language_holding_a_stale_copy(fake_mlx_lm, monkeypatch):
-    """A reload leaves the from-imported copy stale; bind it by name or qwen3_5 loses the VJP."""
     def _update(q, k, v, a, b, A_log, dt_bias, state=None, mask=None, use_kernel=True):
         return "y", state
 
-    # Same source, distinct objects: exactly what importlib.reload produces.
     stale = types.FunctionType(
         _update.__code__, _update.__globals__, "gated_delta_update",
         _update.__defaults__, _update.__closure__,
@@ -464,7 +439,7 @@ def test_vlm_patch_rebinds_language_holding_a_stale_copy(fake_mlx_lm, monkeypatc
 
 @requires_metal
 def test_kernel_dispatch_guards_partial_threadgroup_rows():
-    """Dv % threadgroup rows != 0 needs the ops VJP: partial threadgroups read uninit slots."""
+    """Partial threadgroup rows read uninitialized slots, so such Dv needs the ops VJP."""
     import unsloth_zoo.gated_delta_vjp as gv
 
     q = mx.zeros((1, 8, 2, 32))
@@ -477,7 +452,7 @@ def test_kernel_dispatch_guards_partial_threadgroup_rows():
 
 @pytest.mark.skipif(_HAS_METAL, reason="the off-Metal answer is what is pinned here")
 def test_kernel_support_declines_off_metal_without_touching_the_layout_search():
-    """Off Metal returns False; the layout search needs real mx.Dtype, so the guard runs first."""
+    """The off-Metal guard must run first: the layout search needs a real mx.Dtype."""
     import unsloth_zoo.gated_delta_vjp as gv
 
     q = mx.zeros((1, 8, 2, 64))
@@ -489,12 +464,11 @@ def test_kernel_support_declines_off_metal_without_touching_the_layout_search():
 
 @pytest.mark.skipif(_HAS_METAL, reason="the off-Metal answer is what is pinned here")
 def test_training_call_falls_back_to_ops_vjp_off_metal(monkeypatch):
-    """Covers the whole dispatch, not just the predicate: an open training window off Metal must reach gated_delta_ops_efficient."""
     import types
 
     import unsloth_zoo.gated_delta_vjp as gv
 
-    # patch_gated_delta does from mlx_lm.models import gated_delta, which reads the package attribute, so sys.modules alone is not enough to redirect it.
+    # The from-import reads the package attribute, so patching sys.modules alone would not redirect it.
     package = types.ModuleType("mlx_lm")
     models = types.ModuleType("mlx_lm.models")
     module = types.ModuleType("mlx_lm.models.gated_delta")
@@ -540,13 +514,10 @@ def index_stop():
 
 
 def test_window_depth_accounting():
-    """Trainer runs overlap and the patches are global: an inner window must not unpatch an outer one, and a pause must refuse while others hold it."""
     originals = {name: getattr(mx, name) for name in _MLX_INDEX_OP_NAMES}
     assert not mlx_training_patches_active()
     acquire_mlx_training_patches()
     acquire_mlx_training_patches()
-    # The outer run still needs the patches so removal is refused, but the pausing evaluation must still not read as
-    # training, or nesting silently routes it down training paths.
     assert pause_mlx_training_patches() is False
     assert not mlx_training_patches_active()
     assert mx.take_along_axis._unsloth_index_stop_gradient
@@ -566,7 +537,6 @@ def test_window_depth_accounting():
 
 
 def test_pause_stops_evaluation_reading_as_training_at_any_depth():
-    """_is_training_call consults the window, so an evaluation that cannot remove the process-wide patches must still not be counted as training."""
     for depth in (1, 2, 3):
         for _ in range(depth):
             acquire_mlx_training_patches()
@@ -583,8 +553,7 @@ def test_pause_stops_evaluation_reading_as_training_at_any_depth():
 
 
 def test_one_trainers_evaluation_leaves_another_threads_flag_alone():
-    """The flag routes backward passes, so clearing it globally is a crash, not a slowdown: a call site like GLM-5.x's
-    passes no use_kernel, and read as inference its backward would reach the fused kernel, which has no VJP."""
+    """GLM-5.x passes no use_kernel, so a cleared flag sends its backward to the fused kernel, which has no VJP."""
     import threading
 
     b_holds, a_paused = threading.Event(), threading.Event()
@@ -620,16 +589,16 @@ def test_one_trainers_evaluation_leaves_another_threads_flag_alone():
 
 
 def test_resume_keeps_its_reference_when_another_run_acquired_mid_pause():
-    """If resume assigns the depth instead of incrementing it, A's reference is lost and B's release unpatches mlx.core while A is still differentiating."""
-    acquire_mlx_training_patches()                      # A trains
+    """Resume must increment the depth, not assign it, or another run's release unpatches mlx.core mid-training."""
+    acquire_mlx_training_patches()
     try:
-        paused = pause_mlx_training_patches()           # A evaluates, sole holder
+        paused = pause_mlx_training_patches()
         assert paused is True
-        acquire_mlx_training_patches()                  # B trains during A's eval
+        acquire_mlx_training_patches()
         try:
-            resume_mlx_training_patches(paused)         # A back to training
+            resume_mlx_training_patches(paused)
         finally:
-            release_mlx_training_patches()              # B finishes first
+            release_mlx_training_patches()
         assert mx.take_along_axis._unsloth_index_stop_gradient, (
             "B's release unpatched mlx.core while A was still training")
     finally:
@@ -638,7 +607,6 @@ def test_resume_keeps_its_reference_when_another_run_acquired_mid_pause():
 
 
 def test_detaching_preserves_container_types():
-    """mx.checkpoint hands the layer its own arguments back, so rebuilding a NamedTuple as a plain tuple turns payload.ids into an AttributeError."""
     import collections
 
     Payload = collections.namedtuple("Payload", "ids hidden")
@@ -658,7 +626,6 @@ def test_detaching_preserves_container_types():
 
 
 def test_patch_gated_delta_survives_an_mlx_lm_without_the_module(monkeypatch):
-    """Layers are matched structurally, so an mlx-vlm-defined gated-delta mixer routes here even where mlx_lm ships no models/gated_delta."""
     from unsloth_zoo import gated_delta_vjp
 
     class _Block:
@@ -703,7 +670,6 @@ def test_checkpointed_layer_detaches_integer_arguments():
 
 @requires_real_mlx
 def test_router_gradient_matches_detached_reference(index_stop):
-    """Top-k routing in the shape every MoE block uses; an all-zero grad would mean the score path was severed with the index path, leaving it untrained."""
     x, w = mx.random.normal((4, 8)), mx.random.normal((8, 6))
     raw = mx.argpartition._unsloth_index_original
 
@@ -720,13 +686,11 @@ def test_router_gradient_matches_detached_reference(index_stop):
 
 
 def _gather_sort_loss(w):
-    """SwitchGLU's `x[argsort(indices)]` produces the index inside __getitem__."""
     h = mx.random.normal((8, 4)) @ w
     return h[mx.argsort(h[:, 0])].sum()
 
 
 def _sparse_mask_loss(w):
-    """GLM-5.x's mask index never passes through an arg* op at all."""
     h = mx.random.normal((2, 6)) @ w
     safe = mx.where(h[:, :2] > 0, mx.array([[0, 2], [1, 3]]), 3)
     scattered = mx.put_along_axis(mx.zeros_like(h), safe, mx.array(1.0), axis=-1)
@@ -752,7 +716,6 @@ def test_only_the_index_argument_is_detached(index_stop):
     mx.eval(grad)
     assert grad.tolist() == [[2, 0], [0, 2]]
 
-    # SwitchGLU's quantized path passes lhs_indices=None, which must not detach.
     a, b = mx.random.normal((4, 3, 5)), mx.random.normal((4, 5, 2))
     rhs = mx.array([0, 2, 1, 3], dtype=mx.uint32)
     assert mx.gather_mm(a, b, None, rhs).shape == (4, 3, 2)
@@ -780,7 +743,6 @@ def test_shared_patch_rebinds_consumers_and_forwards_lower_bound(shared_name, mo
     shared.gated_delta_update = consumer.gated_delta_update = original
     models_pkg.gated_delta = shared
     monkeypatch.setitem(sys.modules, "mlx_vlm.models", models_pkg)
-    # Mutually exclusive layouts: hide whichever one is not under test.
     for _name in _SHARED_GATED_DELTA:
         monkeypatch.delitem(sys.modules, _name, raising=False)
     monkeypatch.setitem(sys.modules, shared_name, shared)
@@ -799,10 +761,8 @@ def test_shared_patch_rebinds_consumers_and_forwards_lower_bound(shared_name, mo
 
     # Prefill is uncached too, so an empty state is not a training signal.
     assert patched(*[object()] * 7) == ("cached", None)
-    # mlx-vlm had no `lower_bound` here before 0.6.9; do not invent one for it.
     assert seen["kw"] == {}
 
-    # Inside a window the training branch must gate through compute_g_safe: GLM-5.x clamps the decay and qwen3_5 does not.
     import unsloth_zoo.gated_delta_vjp as gv
     shared.compute_g = lambda *a: pytest.fail("bounded gate took the plain path")
     shared.compute_g_safe = lambda A_log, a, dt, lb: seen.setdefault("bound", lb)
@@ -817,8 +777,6 @@ def test_shared_patch_rebinds_consumers_and_forwards_lower_bound(shared_name, mo
     assert seen["bound"] == -5.0
 
 
-# mlx-vlm 0.7.1 gave recurrent-state cache ownership to gated_delta_update, and qwen3_5/glm5_next
-# pass cache= on every call; tests pin the wrapper's half without an installed mlx-vlm.
 def _cache_aware_upstream(seen):
     def upstream(q, k, v, a, b, A_log, dt_bias, state=None, mask=None,
                  use_kernel=True, lower_bound=None, state_steps=None,
@@ -863,7 +821,6 @@ def _install_qwen35(monkeypatch, upstream, fake_mlx_lm):
     return vlm_gd.gated_delta_update
 
 
-# Both wrappers grew the same keyword-drift tolerance, so both must be proven; the qwen3_5 copy is where the 0.7.1 cache= TypeError actually fired.
 @pytest.fixture(params=["shared", "qwen3_5"])
 def install_vlm_patch(request, monkeypatch, fake_mlx_lm):
     if request.param == "shared":
@@ -874,7 +831,6 @@ def install_vlm_patch(request, monkeypatch, fake_mlx_lm):
 def test_cache_owned_calls_delegate_with_their_keywords_intact(
     install_vlm_patch, monkeypatch,
 ):
-    """Cache-owned calls are never training: keywords verbatim, upstream's variable arity."""
     seen = []
     patched = install_vlm_patch(_cache_aware_upstream(seen))
 
@@ -885,14 +841,12 @@ def test_cache_owned_calls_delegate_with_their_keywords_intact(
         assert seen[-1]["cache"] == "prompt-cache"
         assert seen[-1]["cache_index"] == 3
 
-        # state_steps asks for per-step states and upstream answers with a triple; with no state, only the history rule can delegate this call.
         assert patched(*[object()] * 7, use_kernel=False,
                        state_steps=2) == ("cached", None, "history")
         assert seen[-1]["state_steps"] == 2
     finally:
         release_mlx_training_patches()
 
-    # An explicit cache=None is what every 0.7.1 call site passes when training, and it must still reach the memory-efficient VJP.
     import unsloth_zoo.gated_delta_vjp as gv
     monkeypatch.setattr(gv, "gated_delta_kernel_supported", lambda *a: False)
     monkeypatch.setattr(gv, "gated_delta_ops_efficient", lambda *a: "vjp")
@@ -906,7 +860,6 @@ def test_cache_owned_calls_delegate_with_their_keywords_intact(
 def test_unrecognized_keyword_delegates_instead_of_being_dropped(
     install_vlm_patch, monkeypatch, capsys,
 ):
-    """The training branch recomputes the gate from its own inputs, so an unrecognized keyword would be silently dropped rather than raise; delegate instead."""
     seen = []
 
     def upstream(q, k, v, a, b, A_log, dt_bias, state=None, mask=None,
@@ -928,7 +881,6 @@ def test_unrecognized_keyword_delegates_instead_of_being_dropped(
         assert patched(*[z] * 7, use_kernel=False, decay_floor=0.5) == ("cached", None)
         assert seen[-1] == {"decay_floor": 0.5}
         assert "decay_floor" in capsys.readouterr().out
-        # The warning names a keyword, not a call: it must not repeat per step.
         assert patched(*[z] * 7, use_kernel=False, decay_floor=0.5)
         assert "decay_floor" not in capsys.readouterr().out
     finally:
@@ -936,7 +888,6 @@ def test_unrecognized_keyword_delegates_instead_of_being_dropped(
 
 
 def test_pre_0_6_9_upstream_is_never_handed_a_keyword_it_lacks(monkeypatch):
-    """Backward compatibility: older mlx-vlm (pre-0.6.9 here) lacks these parameters, and the wrapper must not invent one to pass along."""
     seen = []
 
     def old_upstream(q, k, v, a, b, A_log, dt_bias,
@@ -951,7 +902,6 @@ def test_pre_0_6_9_upstream_is_never_handed_a_keyword_it_lacks(monkeypatch):
 
 @requires_real_mlx
 def test_patched_wrappers_accept_every_keyword_the_installed_mlx_vlm_declares():
-    """Upstream keyword adds in 0.6.9 and 0.7.1 outpace this patch; fail here, not in training."""
     pytest.importorskip("mlx_vlm")
     import inspect
 
@@ -1006,19 +956,17 @@ def test_qwen35_attention_detection_follows_the_mro():
     (_disable_fused_mrope, "fused_apply", {}),
 ])
 def test_disabling_a_fusion_targets_only_fused_modules(disable, flag, extra):
-    """The returned modules are what the trainer re-fuses once training is over."""
     fused = types.SimpleNamespace(**{flag: True}, **extra)
     plain = types.SimpleNamespace()
     assert disable(_FakeModel(fused, plain)) == [fused]
     assert getattr(fused, flag) is False
     assert not hasattr(plain, flag)
-    # The projection fusion also drops the concatenation it cached.
     assert not extra or fused._fused_ready is False
     assert disable(_FakeModel(fused, plain)) == []
 
 
 def _has_glm5_next() -> bool:
-    """find_spec imports mlx_vlm and can raise on torch/mlx-vlm skew, so the except is needed."""
+    """find_spec imports mlx_vlm and can raise on torch/mlx-vlm version skew."""
     try:
         return importlib.util.find_spec("mlx_vlm.models.glm5_next") is not None
     except Exception:
@@ -1027,7 +975,6 @@ def _has_glm5_next() -> bool:
 
 @pytest.mark.parametrize("raised", [ModuleNotFoundError("no mlx_vlm"), ImportError("skew")])
 def test_the_glm5_next_probe_answers_instead_of_raising(monkeypatch, raised):
-    """Non-vacuity check: both exception shapes reach this file at module level, where any escape is a collection error for every test in it."""
     def _raise(name):
         raise raised
 
@@ -1048,7 +995,7 @@ def test_unfused_projection_matches_the_fused_one():
     import inspect
 
     if "_fused_ready" not in inspect.getsource(Glm5NextLinearAttention):
-        # mlx-vlm 0.7.1 projects q, k and v through one weight, so there is no concatenated copy and _disable_fused_input_projections finds nothing.
+        # mlx-vlm 0.7.1 projects q, k, v through one weight, so nothing is cached.
         pytest.skip("mlx-vlm does not cache fused input projections")
 
     config = TextConfig(
@@ -1070,7 +1017,6 @@ def test_unfused_projection_matches_the_fused_one():
     fused = module(x)
     mx.eval(fused)
 
-    # A zero-initialized adapter leaves the output unchanged, but the fusion reads .weight off the projection and LoRALinear has none.
     from mlx_lm.tuner.lora import LoRALinear
     module.update_modules({"q_proj": LoRALinear.from_base(module.q_proj, r=4)})
     module._fused_ready = False

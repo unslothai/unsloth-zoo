@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# CVE-2026-66007 (GHSA-379c-qx7v-6h59): datasets < 5.0.1 joins a folder dataset's
-# metadata `file_name` to the dataset directory unchecked, so "../../x" or an absolute
-# path makes imagefolder/audiofolder read any local file, and save_to_disk/push_to_hub
-# then embed its bytes. Same refusal as the upstream fix (huggingface/datasets f989ef9),
-# applied to the metadata tables before any path is built. Installed on 5.0.1+ too: the
-# upstream check runs before "\" becomes "/", so "sub\..\..\x" still escapes there.
+# datasets < 5.0.1 allows file_name path escapes (fixed in f989ef9); 5.0.1+ still misses "sub\..\..\x".
 
 import functools
 import os
@@ -37,9 +19,9 @@ _CANDIDATE_REGEX = r"://|\.\.|^[/\\]|^[A-Za-z]:"
 def _file_name_escapes(value):
     if "://" in value:
         return True
-    # Convert backslashes to slashes first: datasets does so before joining, so normpath of the raw value would miss dot-dot paths written with backslashes.
+    # datasets turns backslashes into slashes before joining, so normalise them first.
     relpath = posixpath.normpath(value.replace("\\", "/"))
-    # py3.13 isabs() ignores root-relative /x; C:x is drive-relative, so check root and drive.
+    # On Windows, Python 3.13 isabs() ignores root-relative /x, and C:x is drive-relative.
     return (
         os.path.isabs(value)
         or relpath.startswith("/")
@@ -59,7 +41,7 @@ def _is_path_key(name, list_depth):
 
 
 def _file_name_arrays(name, array, list_depth = 0):
-    # Keys resolve at any depth; Parquet may wrap them (dictionary or list), so unwrap by type.
+    # Keys resolve at any depth, and Parquet may wrap them in dictionaries or lists.
     import pyarrow as pa
 
     def is_any(kind, *checks):

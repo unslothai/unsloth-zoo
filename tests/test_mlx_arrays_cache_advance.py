@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""ArraysCache.advance patch decision logic (body matcher, install latch, retry policy, deferred arithmetic, adoption of
-pre-install caches) is plain Python needing no mlx, Metal or Apple Silicon; Metal-only checks stay in
-tests/test_mlx_generate_metal.py."""
-
 import importlib.util
 import sys
 import types
@@ -19,7 +15,6 @@ import unsloth_zoo.mlx.generate as engine  # noqa: E402
 
 
 def stock_bodied_cache():
-    """A class carrying mlx-lm 0.31.3's advance, byte for byte."""
 
     class ArraysCache:
         lengths = left_padding = None
@@ -35,7 +30,6 @@ def stock_bodied_cache():
 
 @pytest.fixture
 def fresh(monkeypatch):
-    """Un-latch the installer and let a test aim it at a class it owns."""
 
     monkeypatch.setattr(engine, "_ARRAYS_CACHE_ADVANCE_RESOLVED", False)
     monkeypatch.setattr(engine, "_VLM_ARRAYS_CACHE_ADVANCE_RESOLVED", False)
@@ -169,7 +163,7 @@ def test_a_failed_attempt_is_not_a_decision(fresh, monkeypatch):
     engine._install_arrays_cache_advance_fix()
     assert not engine._ARRAYS_CACHE_ADVANCE_RESOLVED
 
-    # Not undo(): it also reverts the injected module, so the retry could not tell 'declined to latch' from 'nothing to look at'.
+    # Not undo(): it also reverts the injected module, hiding whether latching was declined.
     monkeypatch.setattr(engine, "_has_replaceable_advance", real_matcher)
     engine._install_arrays_cache_advance_fix()
     assert engine._ARRAYS_CACHE_ADVANCE_RESOLVED
@@ -177,14 +171,13 @@ def test_a_failed_attempt_is_not_a_decision(fresh, monkeypatch):
 
 
 def test_a_missing_mlx_lm_is_inert(fresh, monkeypatch):
-    # Every non-Apple platform: mlx-lm cannot be imported and nothing may raise.
     monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", None)
     engine._install_arrays_cache_advance_fix()
     assert not engine._ARRAYS_CACHE_ADVANCE_RESOLVED
 
 
 def test_mlx_vlm_vendored_cache_is_patched_too(fresh):
-    # mlx-vlm vendors its own copy of this body from 0.6.4, which patching mlx-lm alone never reaches.
+    # mlx-vlm 0.6.4+ vendors its own copy, which patching mlx-lm never reaches.
     text_cache = fresh(stock_bodied_cache())
     vision_cache = fresh(stock_bodied_cache(), "mlx_vlm.models.cache")
     sys.modules.setdefault("mlx_vlm", types.ModuleType("mlx_vlm"))
@@ -217,7 +210,6 @@ def test_advance_defers_and_folds_on_read(fresh):
     assert cache._lengths_pending == 10
     assert cache.lengths == 0
     assert cache.left_padding == -6
-    # Folding is a one-off: reading again must not subtract twice.
     assert (cache.lengths, cache.left_padding) == (0, -6)
 
 

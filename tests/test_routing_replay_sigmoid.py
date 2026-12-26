@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Routing replay for sigmoid routers with a score correction bias (DeepSeek-V3, GLM-4 MoE): the weights over
-forced experts are the sigmoid scores (not the biased choice scores), renormalised, times routed_scaling_factor.
-CPU only."""
 
 import inspect
 from types import SimpleNamespace
@@ -66,7 +49,7 @@ def _router(norm = True, scale = 2.5, seed = 0):
     if not hasattr(router, "e_score_correction_bias"):
         pytest.skip("this transformers' DeepSeek-V3 router has no score correction bias")
     router.weight.data.normal_(0, 0.5)
-    # A bias large enough to change which experts win: the weights must still come from the unbiased scores.
+    # This bias changes which experts win; weights must still come from unbiased scores.
     router.e_score_correction_bias.data.copy_(torch.linspace(-1.0, 1.0, NUM_EXPERTS))
     output = router(torch.randn(3, 32))
     if not (isinstance(output, tuple) and len(output) == 3):
@@ -108,7 +91,7 @@ def test_natural_ids_reproduce_the_router_weights_exactly(replay):
 
 
 def test_scaled_sigmoid_weights_are_not_read_as_softmax(replay):
-    # Near-zero logits make every renormalised formula give about 1/k: the scale and the bias tell them apart.
+    # With near-zero logits renormalised weights are all about 1/k; scale and bias tell them apart.
     router = _router()
     router.weight.data.mul_(1e-3)
     hidden = torch.randn(4, 32)
@@ -161,7 +144,6 @@ def test_deepseek_v3_model_replays_rollout_routes_with_grad(replay):
     ref_grad = model.model.layers[0].mlp.gate.weight.grad.clone()
 
     assert rr.install_routing_replay(model, None, SimpleNamespace(pad_token_id = PAD)) == NUM_LAYERS
-    # Same routes as the natural forward: identical logits and router gradient.
     rr.record_routed_experts([_request(prompt, completion, natural.numpy())])
     model.zero_grad()
     out = model(input_ids = torch.tensor([ids])).logits
@@ -171,7 +153,6 @@ def test_deepseek_v3_model_replays_rollout_routes_with_grad(replay):
     stats = rr.routing_replay_stats()
     assert stats["router_calls_replayed"] == NUM_LAYERS and stats["changed_selections"] == 0
 
-    # Other routes: the forced experts are used and the router still gets a gradient.
     rr.reset_routing_replay()
     other = (natural + 1) % NUM_EXPERTS
     rr.record_routed_experts([_request(prompt, completion, other.numpy())])
@@ -258,8 +239,7 @@ def test_bias_routers_of_other_families_replay(replay, model_type):
 
 
 def test_lfm2_forced_low_score_experts_keep_the_router_epsilon(replay):
-    # LFM2-MoE renormalises with sum + 1e-6. On forced experts whose sigmoid scores are ~1e-7 that epsilon decides
-    # the weights; replay must give what the router itself gives for that selection.
+    # LFM2-MoE renormalises with sum + 1e-6, which decides the weights of ~1e-7 scores.
     model, routers = _bias_router_model("lfm2_moe")
     router = routers[0]
     name, bias = _bias_of(model, router)
@@ -273,12 +253,11 @@ def test_lfm2_forced_low_score_experts_keep_the_router_epsilon(replay):
     natural = router(hidden, zero)
     forced = torch.tensor([[6, 7]] * 4)
     assert not torch.equal(natural[2].sort(-1).values, forced)
-    # The router's own weights for that selection: a bias that makes it pick experts 6 and 7.
+    # This bias makes the router itself pick experts 6 and 7.
     pick = zero.clone()
     pick[6:8] = 10.0
     own = router(hidden, pick)
     assert torch.equal(own[2].sort(-1).values, forced)
-    # Prime the formula on a natural call, then replay the forced selection.
     rr._STATE.current = natural[2][:, None, :].clone()
     rr._router_hook(0)(router, (hidden, zero), natural)
     assert router._unsloth_replay_formula == "sigmoid_renorm"
@@ -292,7 +271,7 @@ def test_lfm2_forced_low_score_experts_keep_the_router_epsilon(replay):
 
 
 def test_router_epsilon_comes_from_the_family_not_the_forward_source(monkeypatch):
-    # A compiled, wrapped or patched forward has no readable source (or other text): the epsilon must not change.
+    # A compiled or patched forward may have no readable source; the epsilon must not change.
     def no_source(obj):
         raise AssertionError("read the router's source")
 
@@ -316,8 +295,7 @@ def test_router_epsilon_comes_from_the_family_not_the_forward_source(monkeypatch
 
 
 def test_scaled_rollout_weights_reach_a_scaled_router(replay, monkeypatch):
-    # DeepSeek-V3 weights sum to routed_scaling_factor (2.5): rollout weights on that scale, close to the trainer's,
-    # must be ingested and used, not dropped for summing past 1.
+    # DeepSeek-V3 weights sum to routed_scaling_factor (2.5), so they must not be dropped for exceeding 1.
     _router()  # skips on a transformers whose router has another layout
     monkeypatch.setattr(rr, "_VLLM_WEIGHTS_PACKED", True)
     monkeypatch.setattr(rr, "_PACKED_TOP_K", TOP_K)

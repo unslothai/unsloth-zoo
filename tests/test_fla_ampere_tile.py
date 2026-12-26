@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A100-class 128-wide chunk_o backward tiles for 16-bit inputs (fla PR 1514); fp32 stays at 64 and other tiers are
-unchanged; tiers are simulated with Triton kernels swapped for recorders."""
+"""fla PR 1514."""
 
 import os
 
@@ -53,7 +39,7 @@ def _load_vendored_fla():
     return chunk_o
 
 
-# Shared-memory tiers as fla's Backend enum defines them (bytes).
+# Shared-memory bytes per fla Backend tier.
 _TIERS = {
     "hopper": 232448,  # H100 / B200
     "a100": 166912,    # A100 / A800
@@ -126,7 +112,7 @@ def test_a100_16bit_takes_128_wide_tiles(dtype_name, monkeypatch):
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_a100_fp32_keeps_64_wide_tiles(monkeypatch):
-    """fp32 inputs need ~196-229 KB at 128-wide tiles, more than an A100 has."""
+    """fp32 at 128-wide needs more shared memory than an A100 has."""
     import torch
 
     chunk_o = _load_vendored_fla()
@@ -136,7 +122,7 @@ def test_a100_fp32_keeps_64_wide_tiles(monkeypatch):
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_a100_fp32_states_keep_dqkwg_at_64(monkeypatch):
-    """Simple GLA keeps fp32 h and dh in backward: dqkwg loads them and stays at 64, while the two dv kernels (which do not load h) take 128."""
+    """Simple GLA keeps fp32 h and dh in backward, so dqkwg, which loads them, stays 64."""
     import torch
 
     chunk_o = _load_vendored_fla()
@@ -160,7 +146,6 @@ def test_other_tiers_unchanged(tier, expected, dtype_name, monkeypatch):
 
 @pytest.mark.skipif(not _cuda_available(), reason="needs CUDA")
 def test_gdn_fwd_bwd_matches_fp32_recurrence_with_128_tiles(monkeypatch):
-    """End to end through the real kernels with the A100 tier forced; the GDN backward must match an fp32 naive recurrence within bf16 rounding."""
     import torch
     import torch.nn.functional as F
 

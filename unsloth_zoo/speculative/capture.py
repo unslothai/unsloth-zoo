@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import contextlib
 import weakref
@@ -63,8 +50,7 @@ _DELTA_BLOCK_BYTES = 64 << 20
 
 
 def _check_no_head_bias(lm_head, base_layer):
-    """Speculative losses project with the head weight only, so a PEFT head whose base has a nonzero bias (folded
-    lora_bias or biased head) is refused; checked once per bias version and merge state to avoid per-step syncs."""
+    """Speculative losses use the head weight only, so a nonzero bias is refused."""
     bias = getattr(base_layer, "bias", None)
     if bias is None:
         return
@@ -81,8 +67,7 @@ def _check_no_head_bias(lm_head, base_layer):
 
 
 def effective_lm_head_weight(lm_head):
-    """[V, H] weight: lm_head.weight if plain/merged/disabled, else base + scaled LoRA deltas,
-    cached until weight/adapter/merge changes; DoRA/lora_bias/nonzero bias/quantized base raise."""
+    """[V, H] head weight including active LoRA deltas."""
     lora_A = getattr(lm_head, "lora_A", None)
     get_base_layer = getattr(lm_head, "get_base_layer", None)
     if not isinstance(lora_A, torch.nn.ModuleDict) or not callable(get_base_layer):

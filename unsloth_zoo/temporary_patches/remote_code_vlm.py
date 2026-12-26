@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Repairs trust_remote_code classes as get_class_in_module loads them: legacy hybrid caches without get_query_offset
-(transformers 5 masking calls it), InternVL forwards (in-place image merge breaks training; ragged pixel_values),
-RADIO summary_idxs unset on meta load."""
 
 import functools
 import inspect
@@ -216,8 +199,7 @@ def _restore_summary_idxs(model):
 
 
 def repair_radio_summary_idxs(cls):
-    # summary_idxs is built in __init__ and not stored, so meta-device loads leave garbage (4-bit: out-of-range index,
-    # device-side assert); recompute it on the first forward.
+    # summary_idxs is not stored, so meta-device loads leave garbage: recompute on the first forward.
     if getattr(cls, "__name__", "") != "RADIOModel":
         return False
     original = cls.__dict__.get("forward")

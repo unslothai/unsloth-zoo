@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Rollout logps as pi_old (UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD=1) vs float64 verl bypass ppo_clip,
-no IS weight, dual clip c=3.0 (TRL delta when unset); k1, k3, ESS use current logp as old."""
 
 import collections
 import types
@@ -28,7 +12,7 @@ import unsloth_zoo.rl_replacements as rr
 
 @pytest.fixture(autouse = True)
 def _log_prob_route(monkeypatch):
-    # These stub UnslothEfficientGRPO, the log-prob route; test_grpo_fused_route.py covers the forward-gradient one.
+    # These stub UnslothEfficientGRPO, the log-prob route.
     import unsloth_zoo.fused_losses.fused_grpo as _fused_grpo
     monkeypatch.setattr(_fused_grpo, "GRPO_FWD_GRAD", False)
 
@@ -54,7 +38,7 @@ def _agg(per_token, mask, loss_type):
     mask = mask.to(per_token.dtype)
     if loss_type == "grpo":  # verl seq-mean-token-mean
         return ((per_token * mask).sum(-1) / mask.sum(-1).clamp(min = 1)).mean()
-    return (per_token * mask).sum() / mask.sum().clamp(min = 1)  # verl token-mean
+    return (per_token * mask).sum() / mask.sum().clamp(min = 1)
 
 
 def _zoo(new, rollout, advantages, mask, loss_type, delta, sampling = "dropped"):
@@ -78,10 +62,10 @@ def _data(d, rows = 5, cols = 7, seed = 0, dtype = torch.float64):
     signs = torch.where(torch.rand(rows, cols, generator = gen) > 0.5, 1.0, -1.0).double()
     new = (rollout + d * signs).to(dtype).requires_grad_(True)
     mask = (torch.rand(rows, cols, generator = gen) > 0.2).long()
-    mask[0] = 0  # fully masked row
-    mask[1, 1:] = 0  # one token
-    mask[2, :3] = 0  # left padding
-    mask[3, -3:] = 0  # right padding
+    mask[0] = 0
+    mask[1, 1:] = 0
+    mask[2, :3] = 0
+    mask[3, -3:] = 0
     advantages = torch.randn(rows, generator = gen, dtype = torch.float64).to(dtype)
     return new, rollout.to(torch.float32), advantages, mask
 
@@ -95,7 +79,7 @@ DS = [0.0, 1e-8, -1e-8, 1e-4, -1e-4, 1.0, -1.0, 20.0, -20.0, 88.0, -88.0]
 def test_loss_matches_verl_bypass_ppo_clip(d, loss_type, delta):
     new, rollout, advantages, mask = _data(d)
     got = _zoo(new, rollout, advantages, mask, loss_type, delta)[0]
-    # Both clamp the log ratio to [-20, 20], so they agree at every gap, 88 nats included.
+    # Both clamp the log ratio to [-20, 20], so they agree at every gap.
     want = _agg(_verl_bypass_ppo_clip(new.detach(), rollout.double(), advantages, mask, delta), mask, loss_type)
     torch.testing.assert_close(got.detach(), want, rtol = 1e-9, atol = 1e-12)
     assert torch.isfinite(got)
@@ -113,7 +97,7 @@ def test_float32_error_stays_at_float32_level(d):
 def test_rollout_as_old_drops_the_is_weight():
     new, rollout, advantages, mask = _data(0.3)
     dropped = _zoo(new, rollout, advantages, mask, "dapo", 3.0)
-    assert dropped[3] is not None and dropped[3].numel() == 0  # no vLLM IS block ran
+    assert dropped[3] is not None and dropped[3].numel() == 0
     old, sampling = rr.grpo_rollout_logps_as_old(rollout)
     assert sampling is None and old.dtype == torch.float32
     torch.testing.assert_close(old, rollout)
@@ -142,7 +126,7 @@ def test_gradcheck_float64():
 @pytest.mark.parametrize("d", [30.0, 89.0, 100.0, 300.0])
 @pytest.mark.parametrize("delta", [None, 3.0])
 def test_large_rollout_gap_keeps_float32_grads_finite(d, delta):
-    # exp(new - rollout) overflows float32 past ~88.7 nats; the clipped branch's backward is then 0 * inf.
+    # exp(new - rollout) overflows float32 past ~88.7 nats and the clipped backward is then 0 * inf.
     new64, rollout, advantages, mask = _data(d)
     new = new64.detach().float().requires_grad_(True)
     loss = _zoo(new, rollout, advantages.float(), mask, "dapo", delta)[0]
@@ -175,7 +159,7 @@ def test_default_path_is_not_clamped():
         steps_per_generation = 1, num_processes = 1, importance_sampling_level = "token",
     )
     got = rr.grpo_compute_loss(None, new, old, None, torch.zeros_like(mask), mask, 0.0, advantages, **kwargs)
-    coef = (new.detach() - old).exp()  # unclamped
+    coef = (new.detach() - old).exp()
     a = advantages.unsqueeze(1)
     per_token = -torch.min(coef.clamp(max = 3.0) * a, coef.clamp(1 - EPS_LOW, 1 + EPS_HIGH) * a)
     want = (per_token * mask).sum() / mask.sum()
@@ -321,7 +305,7 @@ def test_accumulated_loss_without_the_marker_is_unchanged(monkeypatch):
 
 
 def test_correction_flag_without_vllm_drops_the_sampling_logps(monkeypatch):
-    # TRL defaults vllm_importance_sampling_correction to True with use_vllm False (e.g. a custom rollout_func).
+    # TRL defaults vllm_importance_sampling_correction to True even with use_vllm False.
     seen, _, _, _ = _drive(monkeypatch, False, use_vllm = False, correction = True)
     assert seen["sampling"] is None
     seen, sampling, _, _ = _drive(monkeypatch, False, use_vllm = False, correction = True, mask_threshold = 0.5)
@@ -329,7 +313,7 @@ def test_correction_flag_without_vllm_drops_the_sampling_logps(monkeypatch):
 
 
 def test_accumulated_loss_reports_the_clipped_ratio(monkeypatch):
-    # ESS uses clamped coef_1; |log r| and k1/k3 use raw new - rollout, so gaps aren't hidden.
+    # ESS uses clamped coef_1, while |log r| and k1/k3 use raw new - rollout.
     values = torch.tensor([1.5, 0.5, 1.0, 2.0, 1.0, 0.25, 1.1, 7.0, 9.0, 3.0, 0.1, 4.0, 2.5, 1.25, 0.75])
 
     def coef_of(mask):
@@ -354,7 +338,7 @@ def test_accumulated_loss_reports_the_clipped_ratio(monkeypatch):
 def test_accumulated_loss_metrics_stay_finite_on_an_overflowed_ratio(monkeypatch):
     def coef_of(mask):
         c = torch.full(mask.shape, 2.0)
-        c[~mask.bool()] = float("inf")  # overflowed on padding: must not reach the sums
+        c[~mask.bool()] = float("inf")
         c[1, -1] = float("inf") if mask[1, -1] else c[1, -1]
         return c
 
@@ -396,8 +380,6 @@ def test_marker_with_trainer_old_logps_is_refused(monkeypatch):
         _drive(monkeypatch, True, old_logps = torch.zeros(3, 3))
 
 
-# The keep mask grpo_compute_loss applies must also zero reported IS weights on the rollout-as-old path (so
-# rejected_frac and ESS see rejections) and the entropy bonus weights on both paths, as verl's response_mask does.
 from test_grpo_rollout_rejection_exclusion import _oracle_keep  # noqa: E402
 
 
@@ -420,8 +402,7 @@ def _capture_entropy_weights(monkeypatch):
     return captured
 
 
-# Toy logps sit 0.9 to 2.6 nats below rollout: token_k1 [0.01, 5.5] keeps gaps up to log 5.5 = 1.70 and rejects the
-# rest; on the vLLM IS path [0.01, 3] rejects gaps of 1.4 and 2.0.
+# token_k1 [0.01, 5.5] keeps gaps up to log 5.5; [0.01, 3] rejects gaps of 1.4 and 2.0.
 _BOUNDS = {True: "0.01_5.5", False: "0.01_3"}
 
 
@@ -437,7 +418,7 @@ def test_bypass_rejection_reaches_is_weights_and_metrics(monkeypatch):
     assert torch.all(ratio[rejected] == 0) and torch.all(ratio[keep & mask.bool()] == 1)
     frac = metrics["train"]["sampling/importance_sampling_rejected_frac"]
     assert frac == [pytest.approx(rejected.sum().item() / mask.sum().item())]
-    # Unit weights on the k survivors, 0 on the rest, as the vLLM IS path reports: ESS = k^2 / (N k) = k / N.
+    # ESS = k^2 / (N k) = k / N with unit weights on the k survivors.
     n, k = mask.sum().item(), (keep & mask.bool()).sum().item()
     assert metrics["train"]["sampling/importance_sampling_ess"] == [pytest.approx(k / n)]
 
@@ -447,7 +428,6 @@ def test_rejected_tokens_leave_the_entropy_bonus(monkeypatch, as_old):
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS", "token_k1")
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD", _BOUNDS[as_old])
     captured = _capture_entropy_weights(monkeypatch)
-    # vLLM IS path: trainer-scored old logps (already completion aligned) against the rollout.
     old = None if as_old else torch.tensor([[-1.5, -0.2, -0.3], [-0.4, -2.5, -0.6], [-0.7, -0.8, -0.9]])
     seen, _, _, _ = _drive(monkeypatch, as_old, old_logps = old, entropy_coef = 0.1, metrics_on = False)
     mask = seen["mask"]
@@ -460,7 +440,7 @@ def test_rejected_tokens_leave_the_entropy_bonus(monkeypatch, as_old):
     assert 0 < int(rejected.sum()) < int(mask.sum()), "the bounds should reject some tokens, not all"
     w = captured["weights"]
     assert torch.all(w[rejected] == 0)
-    # Survivors keep TRL's weight -coef / (all completion tokens): the normaliser is unchanged.
+    # TRL's entropy normaliser over all completion tokens is unchanged.
     want = torch.full_like(w, -0.1 / mask.sum().item())
     torch.testing.assert_close(w[keep & mask.bool()], want[keep & mask.bool()])
 

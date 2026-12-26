@@ -1,5 +1,4 @@
-"""keep_newest_blackwell_ptxas: pin Triton's bundled ptxas-blackwell only when flashinfer would swap in an older
-system ptxas. CPU only: find_spec, torch.version, get_ptxas, shutil.which and subprocess are mocked."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import importlib.util
 import os
@@ -26,7 +25,6 @@ class _Tool:
 
 
 def _flashinfer_rule():
-    """What importing flashinfer does: system ptxas whenever it is CUDA 13+ and the variable is unset."""
     if os.environ.get(ENV):
         return
     ptxas = shutil.which("ptxas")
@@ -46,8 +44,7 @@ def host(monkeypatch, tmp_path):
     system.write_text("")
     state = {"bundled": str(bundled), "bundled_ver": "13.3", "system": str(system), "system_ver": "13.1",
              "flashinfer": True, "hip": None, "cuda": "13.0", "get_ptxas": True, "calls": 0}
-    # setenv first so monkeypatch records the variable's original state: a bare delenv of an unset name records
-    # nothing, and the pin written straight to os.environ below would leak into later tests in the worker.
+    # setenv before delenv, or monkeypatch records nothing and the pin leaks into later tests.
     monkeypatch.setenv(ENV, "")
     monkeypatch.delenv(ENV)
 
@@ -100,7 +97,6 @@ def _run(host, pin):
 
 
 def test_flip_older_system_ptxas(host):
-    # Without the pin flashinfer swaps to the older system ptxas; with it Triton keeps the bundled one.
     _, without = _run(host, pin = False)
     assert without == host["system"]
     os.environ.pop(ENV)

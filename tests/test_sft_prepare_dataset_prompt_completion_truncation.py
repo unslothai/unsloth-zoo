@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Prompt/completion rows cut like TRL (truncation_mode picks side); max_length=None: no limit."""
 
 import pytest
 from datasets import Dataset
@@ -57,13 +42,17 @@ class Trainer:
     completion_only_loss = True
 
 
-def prepare(max_length, **overrides):
-    rows = [{"prompt": PROMPT + " ", "completion": COMPLETION}] * 2
-    dataset = sft_prepare_dataset(
-        Trainer(), Dataset.from_list(rows), Tokenizer(), Args(max_length, **overrides), False, None, "train",
+def run(rows, max_length, **overrides):
+    trainer = Trainer()
+    trainer.completion_only_loss = overrides.get("completion_only_loss", True)
+    return sft_prepare_dataset(
+        trainer, rows, Tokenizer(), Args(max_length, **overrides), False, None, "train",
     )
-    row = dataset[0]
-    # TRL >= 1.7 folds completion_mask into labels; older TRL keeps the column for its collator.
+
+
+def prepare(max_length, **overrides):
+    row = run(Dataset.from_list([{"prompt": PROMPT + " ", "completion": COMPLETION}] * 2), max_length, **overrides)[0]
+    # TRL >= 1.7 folds completion_mask into labels; older TRL keeps the column.
     keep = row["labels"] if "labels" in row else row["completion_mask"]
     trained = [t for t, k in zip(row["input_ids"], keep) if k not in (0, -100)]
     return list(row["input_ids"]), trained
@@ -88,7 +77,29 @@ def test_no_max_length_keeps_the_whole_row():
     assert trained == COMPLETION_IDS
 
 
+MIXED = [
+    {"prompt": "p1 p2 ", "completion": "c1 c2"},
+    {"prompt": PROMPT + " p1 ", "completion": COMPLETION},
+]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_rows_without_a_completion_token_are_dropped(streaming):
+    rows = Dataset.from_list(MIXED)
+    out = list(run(rows.to_iterable_dataset() if streaming else rows, 7))
+    assert [len(row["input_ids"]) for row in out] == [4]
+
+
+def test_full_sequence_loss_keeps_prompt_only_rows():
+    out = run(Dataset.from_list(MIXED), 7, completion_only_loss = False)
+    assert [len(row["input_ids"]) for row in out] == [4, 7]
+
+
+def test_split_with_no_row_left_is_empty():
+    assert len(run(Dataset.from_list(MIXED[1:]), 7)) == 0
+
+
 def test_unsloth_truncation_guard_anchor_is_kept():
-    # unsloth's sft_trainer_prepare_dataset _require_replace()s this line; losing it fails every patched SFTTrainer.
+    # unsloth's SFTTrainer patch _require_replace()s this line.
     import inspect
     assert inspect.getsource(sft_prepare_dataset).count("if do_truncation and max_seq_length > 0:") == 1

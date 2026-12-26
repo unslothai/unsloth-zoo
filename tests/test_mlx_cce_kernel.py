@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""End-to-end MLX CCE kernel tests through the simulation shim; each test builds inputs and runs one critical CCE code path."""
 
 from __future__ import annotations
 
@@ -30,7 +15,6 @@ def _install_shim():
 
 
 def _ce_reference(hidden, weight, targets, ignore_index=-100, softcap=0.0):
-    """Numpy/torch reference for cross_entropy with optional logit softcap."""
     logits = hidden @ weight.T
     if softcap > 0:
         logits = softcap * torch.tanh(logits / softcap)
@@ -42,7 +26,6 @@ def _ce_reference(hidden, weight, targets, ignore_index=-100, softcap=0.0):
 
 
 def test_cce_forward_pure_python_matches_reference():
-    """The kernel-less branch of _forward_chunked_fused_finalize."""
     from unsloth_zoo.mlx.cce.runtime_cce import _forward_chunked_fused_finalize
 
     torch.manual_seed(0)
@@ -62,7 +45,6 @@ def test_cce_forward_pure_python_matches_reference():
 
 
 def test_cce_with_softcap():
-    """Softcap path matches reference too."""
     from unsloth_zoo.mlx.cce.runtime_cce import _forward_chunked_fused_finalize
 
     torch.manual_seed(0)
@@ -83,7 +65,6 @@ def test_cce_with_softcap():
 
 
 def test_cce_with_ignore_index():
-    """Ignore-index zeros out loss for those positions."""
     from unsloth_zoo.mlx.cce.runtime_cce import _forward_chunked_fused_finalize
 
     torch.manual_seed(0)
@@ -104,7 +85,6 @@ def test_cce_with_ignore_index():
 
 
 def test_cce_chunked_matches_unchunked():
-    """Chunked online LSE must equal a single-shot computation."""
     from unsloth_zoo.mlx.cce.runtime_cce import _forward_chunked_fused_finalize
 
     torch.manual_seed(0)
@@ -127,10 +107,9 @@ def test_cce_chunked_matches_unchunked():
 
 
 def test_dequantize_affine_roundtrip():
-    """Construct a known-good packed weight and verify dequant."""
     from mlx_simulation.mlx_helpers.quant import dequantize_affine
 
-    # 4-bit affine, group_size 8: values 0..7 are packed 4 bits each into one uint32, element 0 in the lowest bits.
+    # 4-bit affine, group_size 8: eight 4-bit values per uint32, element 0 in the lowest bits.
     bits = 4
     group_size = 8
     elements_per_word = 32 // bits
@@ -149,7 +128,6 @@ def test_dequantize_affine_roundtrip():
 
 
 def test_dequantize_unsupported_mode_raises():
-    """Non-affine modes raise NotImplementedError with a clear message."""
     from mlx_simulation.mlx_helpers.quant import dequantize_affine
     import mlx.core as mx
     with pytest.raises(NotImplementedError, match="mxfp4"):
@@ -163,7 +141,6 @@ def test_dequantize_unsupported_mode_raises():
 
 
 def test_custom_function_forward_and_backward():
-    """Define a simple square op with custom VJP; verify autograd traverses it."""
     import mlx.core as mx
 
     @mx.custom_function
@@ -207,7 +184,6 @@ def test_tensor_expand_dims():
 
 
 def test_tensor_at_add_functional_update():
-    """t.at[idx].add(v) returns a new tensor with t[idx] += v, original unchanged."""
     t = torch.tensor([1.0, 2.0, 3.0, 4.0])
     out = t.at[1].add(10.0)
     torch.testing.assert_close(out, torch.tensor([1.0, 12.0, 3.0, 4.0]))
@@ -228,7 +204,6 @@ def test_transpose_multi_axis_is_permute():
 
 
 def test_transpose_two_args_unchanged():
-    """torch's standard 2-axis swap behavior is preserved."""
     t = torch.zeros(2, 3, 4)
     out = t.transpose(0, 1)
     assert out.shape == (3, 2, 4)
@@ -256,9 +231,9 @@ def _stub_model(where=None, value=None):
         ("args", 0.0625, (0.0625, False)),     # mlx-lm cohere / cohere2_moe
         ("config", 0.0625, (0.0625, False)),   # mlx-vlm aya_vision
         ("args", 0.0, (0.0, False)),           # honored: matches model forward
-        ("args", 1.0, (None, False)),          # identity -> no-op path
-        ("args", True, (None, True)),          # bool is not a scale
-        ("args", 8.0, (None, True)),           # above supported range
+        ("args", 1.0, (None, False)),
+        ("args", True, (None, True)),
+        ("args", 8.0, (None, True)),
     ],
 )
 def test_get_logit_scale_normalization(where, value, expected):
@@ -277,7 +252,7 @@ def _knobbed(_where="args", **attrs):
     "attrs,status,expected",
     [
         # Each row mirrors its consuming forward's arithmetic and branch.
-        (dict(logits_scaling=4.0), "untied", (0.25, None)),  # granite divide
+        (dict(logits_scaling=4.0), "untied", (0.25, None)),
         (dict(lm_head_multiplier=2.0, embedding_multiplier=1.0), "tied", (2.0, None)),
         (dict(lm_head_multiplier=0.0390625, embedding_multiplier=5.656854249492381),
          "tied", "outside the range"),  # Falcon-H1 defaults ~x0.0069 -> fallback
@@ -290,7 +265,7 @@ def _knobbed(_where="args", **attrs):
          (0.19611613513818404, None)),
         (dict(output_multiplier=0.19611613513818404), "tied",
          (0.19611613513818404, None)),
-        (dict(output_multiplier=1.0), "untied", (None, None)),  # identity -> no-op
+        (dict(output_multiplier=1.0), "untied", (None, None)),
         (dict(output_multiplier=None), "untied", "present but None"),
         (dict(output_multiplier=0.001), "untied", "outside the supported range"),
         (dict(output_multiplier=0.5, logits_scaling=4.0), "untied",
@@ -308,7 +283,6 @@ def test_detect_head_transform_rows(attrs, status, expected):
 
 
 def test_output_multiplier_is_read_from_the_module_attribute():
-    """Muse Glimmer's forward reads the constructor copy, so `attr` counts."""
     from unsloth_zoo.mlx.utils import _detect_head_transform
 
     class _LanguageModel:
@@ -362,7 +336,7 @@ def test_dead_tie_flag_fails_closed_to_unknown():
         _lm(nn, args_flag=True, head=head(), call_src="calls_lm_head"))
     assert desc.status == "unknown" and desc.candidate_path == "lm_head"
     assert U._cce_head_ineligibility(desc) is not None
-    # A referenced flag keeps tied (flag_ref pins the `not references_flag` conjunct).
+    # flag_ref pins the `not references_flag` conjunct.
     for src in ("flag_guarded", "flag_ref_calls_lm_head"):
         d = U.describe_output_head(_lm(nn, args_flag=True, head=head(), call_src=src))
         assert d.status == "tied" and d.path == "model.embed_tokens"
@@ -370,8 +344,7 @@ def test_dead_tie_flag_fails_closed_to_unknown():
         _lm(nn, args_flag=False, head=head(), call_src="calls_lm_head")).status == "untied"
     assert U.describe_output_head(
         _lm(nn, args_flag=True, emb_name="tok_embeddings")).status == "tied"
-    # from_dict does not coerce, so a non-bool tie flag is read by truthiness like the forward: 1 and 'true' are tied,
-    # empty string stays untied, never falling through.
+    # from_dict does not coerce, so a non-bool tie flag is read by truthiness, like the forward.
     for truthy in (1, "true"):
         assert U.describe_output_head(
             _lm(nn, args_flag=truthy, head=head(), call_src="flag_guarded")).status == "tied"
@@ -386,11 +359,10 @@ def test_is_lm_head_trainable_follows_descriptor_path():
     from unsloth_zoo.mlx import utils as U
 
     nn = U.nn
-    # Alt-named tied embedding (InternLM2 tok_embeddings) must keep the head trainable under full fine-tuning; name
-    # segments once missed it and dropped the head gradient.
+    # Alt-named tied embedding (InternLM2 tok_embeddings) must keep the head trainable.
     assert U._is_lm_head_trainable(
         _lm(nn, tied_flag=True, emb_name="tok_embeddings")) is True
-    # Property-backed wrapper: language_model returns self, so the access path is not a registered prefix and module identity must find the head.
+    # language_model returns self, so module identity must find the head.
     class _PropWrapped(nn.Module):
         def __init__(self):
             super().__init__()
@@ -407,7 +379,6 @@ def test_is_lm_head_trainable_follows_descriptor_path():
 
 
 def test_backboneless_text_model_selects_baseline_fallback(capsys):
-    # nanochat (.transformer, no .model): biased head fails eligibility; pin topology at init.
     from unsloth_zoo.mlx import utils as U
 
     nn = U.nn
@@ -462,7 +433,6 @@ def test_stack_named_backbone_beside_the_head_yields_hidden_states():
             return None
 
     assert U.make_vlm_cce_loss_fn(_VLM())._unsloth_cce_backend != "baseline-fallback"
-    # A tied stack has no lm_head to split from; a bare container runs nothing.
     for other in (_LM(_Stack(), head=False), _LM(nn.Module())):
         assert U._get_text_backbone(other) is None
 
@@ -513,7 +483,7 @@ def test_vlm_cce_fallbacks_are_marked(case):
     else:
         model.language_model = _stub_model("args", 0.0625)
         if case != "no_backbone":
-            model.language_model.model = object()  # separable backbone present
+            model.language_model.model = object()
     if case != "no_embeddings":
         model.get_input_embeddings = lambda: None
     warns = case in ("no_embeddings", "no_backbone")
@@ -583,12 +553,11 @@ def test_describe_output_head_evidence_ladder():
     nn = U.nn
     rows = [
         (_lm(nn, head=nn.Linear(32, 96, bias=False)), "untied", "lm_head", None),
-        # Helium-style dead lm_head + True flag -> tied via embedding
         (_lm(nn, args_flag=True, head=nn.Linear(32, 96, bias=False)),
          "tied", "model.embed_tokens", None),
         (_lm(nn, tied_flag=False, alt="output", call_src="as_linear"),
          "unknown", None, "model.output"),
-        # Conflicting flags fail closed; the head surfaces as an exclusion candidate (identity, not proof of tying)
+        # The head surfaces as an exclusion candidate by identity, not proof of tying.
         (_lm(nn, tied_flag=True, args_flag=False, head=nn.Linear(32, 96, bias=False)),
          "unknown", None, "lm_head"),
         (_lm(nn, call_src="as_linear"), "tied", "model.embed_tokens", None),

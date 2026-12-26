@@ -1,23 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Tiled Triton transpose for input-major MoE expert banks ([E, K, N]) on the unsloth_triton backend.
-
-ATen's strided transpose(-2, -1).contiguous() reaches ~27 GB/s on gfx1151, about half the MoE block's fwd + bwd.
-Bit identical to it. Default on ROCm only; UNSLOTH_MOE_TRITON_TRANSPOSE=1 / 0 forces it on / off.
-"""
+"""Tiled Triton transpose, bit identical to ATen's; on by default on ROCm only."""
 
 __all__ = [
     "transpose_expert_bank",
@@ -27,6 +10,7 @@ __all__ = [
 import os
 
 import torch
+from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
@@ -96,7 +80,7 @@ def _env_choice():
 
 
 def _triton_transpose_applies(w) -> bool:
-    if triton is None or type(w) not in (torch.Tensor, torch.nn.Parameter):
+    if triton is None or type(w) not in (torch.Tensor, torch.nn.Parameter) or is_cpp_fake_tensor(w):
         return False
     if w.device.type != "cuda" or w.dim() != 3 or w.dtype not in _DTYPES or w.numel() == 0:
         return False

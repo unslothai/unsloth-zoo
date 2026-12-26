@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU regression: fused-3D MoE LoRA merge applies the delta on narrow layouts (2*intermediate <
-hidden) that the shape heuristic mislabels; LoRA dims beat a wrong is_transposed=True hint."""
 
 from __future__ import annotations
 
@@ -32,7 +16,6 @@ from unsloth_zoo.saving_utils import (
 
 SEED = 5410
 NUM_EXPERTS, RANK, ALPHA = 4, 2, 8.0
-# Narrow-expert ratios (2*intermediate < hidden), scaled down from real models.
 GEOMS = {"gemma4_26B_A4B": (16, 3), "qwen3_5_35B_A3B": (18, 4)}  # (hidden, intermediate)
 
 
@@ -40,9 +23,8 @@ def _build(hidden, intermediate, dtype=torch.float32):
     torch.manual_seed(SEED)
     TR = NUM_EXPERTS * RANK
     twoI = 2 * intermediate
-    gate_up_W = torch.randn(NUM_EXPERTS, twoI, hidden, dtype=dtype)          # (E, 2I, H)
-    down_W    = torch.randn(NUM_EXPERTS, hidden, intermediate, dtype=dtype)  # (E, H, I)
-    # standard PEFT fused: lora_A=(E*r, in), lora_B=(out, E*r)
+    gate_up_W = torch.randn(NUM_EXPERTS, twoI, hidden, dtype=dtype)
+    down_W    = torch.randn(NUM_EXPERTS, hidden, intermediate, dtype=dtype)
     A_gu = torch.randn(TR, hidden, dtype=dtype) * 0.05
     B_gu = torch.randn(twoI, TR, dtype=dtype) * 0.05
     A_dn = torch.randn(TR, intermediate, dtype=dtype) * 0.05
@@ -51,7 +33,7 @@ def _build(hidden, intermediate, dtype=torch.float32):
 
 
 def _reference(W, A, B, alpha):
-    """Independent PEFT packing, not the helper: lora_A expert-slowest, lora_B expert-fastest."""
+    """PEFT packing: lora_A expert-slowest, lora_B expert-fastest."""
     out = W.clone().to(torch.float64)
     for e in range(NUM_EXPERTS):
         b_e = B.reshape(B.shape[0], RANK, NUM_EXPERTS)[:, :, e].to(torch.float64)
@@ -60,7 +42,6 @@ def _reference(W, A, B, alpha):
     return out
 
 
-# is_transposed=True is the wrong value the magnitude heuristic produces for these.
 @pytest.mark.parametrize("model", sorted(GEOMS))
 @pytest.mark.parametrize("hint", [None, True])
 def test_fused_narrow_expert_merge_applies_delta(model, hint):

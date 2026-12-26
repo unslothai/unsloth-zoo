@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Speculative training must project through the target's effective lm_head, unmerged LoRA included."""
 
 import copy
 from types import SimpleNamespace
@@ -58,7 +43,6 @@ def _lora_target(head_bias = False, dtype = None, **lora_kwargs):
         target = target.to(dtype)
     model = get_peft_model(target, config).eval()
     with torch.no_grad():
-        # A large delta so the adapter visibly changes the argmax.
         for name, p in model.named_parameters():
             if "lora_B" in name:
                 p.mul_(20.0)
@@ -113,7 +97,6 @@ def test_dora_head_is_refused():
 
 
 class _FakeDraft:
-    """One MTP step whose drafted hidden is fixed, so the loss depends only on the head matrices."""
 
     def __init__(self, hidden, labels):
         self.hidden, self.labels = hidden, labels
@@ -183,7 +166,7 @@ def test_dspark_copies_and_scores_with_the_effective_head(tmp_path, monkeypatch)
 
 
 def test_inference_mode_target_seeds_and_trains_a_dspark_drafter(tmp_path):
-    # A target built under torch.inference_mode() holds inference tensors, which have no version counter.
+    # torch.inference_mode() tensors have no version counter.
     from datasets import Dataset
     from unsloth_zoo.speculative.dspark import DSparkTrainingArguments, Qwen3DSparkDrafter, UnslothDSparkTrainer
     from unsloth_zoo.speculative.trainer import MTPDataCollator
@@ -240,11 +223,11 @@ def test_effective_weight_accumulates_in_place_in_the_base_dtype(monkeypatch):
     fp32_full = []
     merged = copy.deepcopy(model)
     _head(merged).merge()
-    # Same representation as PEFT's merge: the delta added into the base dtype.
+    # PEFT's merge adds the delta in the base dtype.
     torch.testing.assert_close(effective_lm_head_weight(head), _head(merged).get_base_layer().weight,
                                atol = 0, rtol = 0)
     with torch.no_grad():
-        head.lora_B["default"].weight.mul_(1.5)  # invalidate the cache
+        head.lora_B["default"].weight.mul_(1.5)
 
     def delta(name):
         return (head.lora_B[name].weight.float() @ head.lora_A[name].weight.float()) * head.scaling[name]
@@ -260,7 +243,7 @@ def test_effective_weight_accumulates_in_place_in_the_base_dtype(monkeypatch):
     monkeypatch.setattr(capture, "_DELTA_BLOCK_BYTES", 16 * 64 * 4)  # 16-row delta blocks
     with Watch():
         w = effective_lm_head_weight(head)
-    # No full-size fp32 temporaries (the old path held a base copy, the delta, its cast and the sum).
+    # No full-size fp32 temporaries may be allocated.
     assert fp32_full == []
     assert w.dtype == torch.bfloat16
     with torch.no_grad():
@@ -284,7 +267,6 @@ def test_merged_head_with_a_bias_is_checked():
     model = _lora_target(head_bias = True)
     head = _head(model)
     head.merge()
-    # A zero bias changes nothing: the merged weight is the whole head.
     assert effective_lm_head_weight(head) is head.get_base_layer().weight
     with torch.no_grad():
         head.get_base_layer().bias.fill_(0.5)

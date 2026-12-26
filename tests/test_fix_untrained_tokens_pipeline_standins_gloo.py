@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Per-stage fix_untrained_tokens matches a one-process run without copying lm_head to host."""
-
 import multiprocessing
 import os
 
@@ -51,9 +49,9 @@ def _weights():
     g = torch.Generator().manual_seed(0)
     embed = torch.randn(VOCAB, HIDDEN, generator = g)
     head = torch.randn(VOCAB, HIDDEN, generator = g)
-    embed[[5, 6, 7]] = 0.0  # untrained in the embedding
-    head[6] = head[5]  # 5, 6 repeat in the lm_head: untrained; 7 does not
-    head[9] = head[5]  # repeats too, but its embedding row is trained: never reset
+    embed[[5, 6, 7]] = 0.0
+    head[6] = head[5]  # 5, 6 repeat in lm_head: untrained; 7 does not
+    head[9] = head[5]  # repeats, but its embedding is trained: never reset
     return embed, head
 
 
@@ -62,8 +60,8 @@ def _standin(t):
 
 
 DATA = [{"input_ids": [1, 5, 2]}, {"input_ids": [6, 9, 3]}]
-MARK = "_unsloth_pp_preload"  # set by the per-stage pipeline loader on every rank's model
-# rank -> (holds the embedding, holds the lm_head): split across ranks, or colocated on rank 0 (tied / pinned).
+MARK = "_unsloth_pp_preload"
+# rank -> (holds the embedding, holds the lm_head)
 LAYOUTS = {"split": ((True, False), (False, True)), "colocated": ((True, True), (False, False))}
 
 
@@ -86,7 +84,7 @@ def _worker(rank, init_file, out):
         os.environ.setdefault("UNSLOTH_ZOO_DISABLE_GPU_INIT", "1")
     from unsloth_zoo import tokenizer_utils
 
-    # A rank entering a collective the other skips fails in seconds instead of hanging the suite.
+    # A collective the other rank skips fails fast, not hangs.
     dist.init_process_group(
         "gloo", init_method = "file://" + init_file, rank = rank, world_size = 2,
         timeout = datetime.timedelta(seconds = 30),
@@ -110,7 +108,7 @@ def _worker(rank, init_file, out):
             try:
                 tokenizer_utils.fix_untrained_tokens(model, _Tokenizer(), DATA)
                 res = {"error": None}
-            except Exception as e:  # asserted in the parent
+            except Exception as e:
                 res = {"error": repr(e)}
             res["host_peak"] = tracemalloc.get_traced_memory()[1]
             tracemalloc.stop()
@@ -119,7 +117,6 @@ def _worker(rank, init_file, out):
             res["embed"] = model.embed_tokens.weight.detach().clone()
             res["head"] = model.lm_head.weight.detach().clone()
             results[layout] = res
-        # No per-stage mark (DDP / FSDP2 replicas, one process): never a collective, even in a process group.
         if rank == 0:
             del calls[:]
             embed, head = _weights()
@@ -165,9 +162,9 @@ def test_pipeline_ranks_reset_the_rows_one_process_resets(ranks, layout):
     for rank, res in enumerate(ranks):
         res = res[layout]
         assert res["error"] is None, (rank, res["error"])
-        assert res["collectives"] == 2, (rank, res["collectives"])  # every rank, whatever it holds
+        assert res["collectives"] == 2, (rank, res["collectives"])
         held = LAYOUTS[layout][rank]
-        assert res["free"] == [not held[0], not held[1]], (rank, res["free"])  # stand-ins stay stand-ins
+        assert res["free"] == [not held[0], not held[1]], (rank, res["free"])
         if held[0]:
             torch.testing.assert_close(res["embed"], full_embed, rtol = 0, atol = 0)
         if held[1]:
@@ -179,14 +176,13 @@ def test_unmarked_runs_never_enter_a_collective(ranks):
     res = ranks[0]["unmarked"]
     assert res["collectives"] == 0
     torch.testing.assert_close(res["embed"], full_embed, rtol = 0, atol = 0)
-    # Holding only the lm_head with no pipeline group to judge the rest: skipped, untouched.
     _, head = _weights()
     res = ranks[0]["unmarked_standin"]
     assert res["collectives"] == 0 and torch.equal(res["head"], head)
 
 
 def test_pipeline_rank_with_the_lm_head_copies_only_candidate_rows(ranks):
-    # One float32 copy of the whole lm_head is VOCAB * HIDDEN * 4 = 1 MiB here (4.7 GiB on Qwen3.8-27B).
+    # A float32 copy of the whole lm_head is VOCAB * HIDDEN * 4 bytes.
     for rank, layout in ((1, "split"), (0, "colocated")):
         peak = ranks[rank][layout]["host_peak"]
         assert peak < VOCAB * HIDDEN * 4 // 4, (rank, layout, peak)

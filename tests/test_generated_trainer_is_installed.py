@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Asserts the generated trainer is installed, since `_patch_trl_rl_trainers` and `patch_trl_rl_trainers` swallow errors and silently fall back to trl SFTTrainer."""
 
 import os
 import subprocess
@@ -28,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _have_unsloth():
-    """importlib rather than a sibling-checkout path, so this runs anywhere."""
     import importlib.util
     try:
         return importlib.util.find_spec("unsloth") is not None
@@ -37,20 +21,19 @@ def _have_unsloth():
 
 
 def _run(body: str, timeout: int = 900):
-    """Runs in a subprocess because unsloth patches trl at import, and that decision is cached in sys.modules for the life of the process."""
+    """Subprocess: unsloth patches trl at import and caches that in sys.modules."""
     script = textwrap.dedent(f"""
         import os, sys
         sys.path.insert(0, {str(ROOT)!r})
         {body}
     """)
     env = dict(os.environ)
-    # NOT /tmp: writes are blocked here and an unwritable cache fails generation.
     cache = Path(os.environ.get("UNSLOTH_WORKSPACE", ROOT.parent)) / "temp" / "gen_test_cache"
     cache.mkdir(parents=True, exist_ok=True)
     env["UNSLOTH_COMPILE_LOCATION"] = str(cache)
-    # conftest's UNSLOTH_ALLOW_CPU=1 makes PatchFastRL return early, leaving plain SFTTrainer.
+    # conftest's UNSLOTH_ALLOW_CPU=1 would leave plain SFTTrainer.
     env.pop("UNSLOTH_ALLOW_CPU", None)
-    # CPU fallback skips generated class; UNSLOTH_DISABLE_CPU_FALLBACK=1 keeps GPU or aborts.
+    # CPU fallback would skip the generated class.
     env["UNSLOTH_DISABLE_CPU_FALLBACK"] = "1"
     return subprocess.run([sys.executable, "-c", script], capture_output=True,
                           text=True, timeout=timeout, env=env)
@@ -71,7 +54,6 @@ def installed():
 
 
 def test_the_generated_sft_trainer_is_what_trl_hands_out(installed):
-    """This is the whole file. Everything else is detail."""
     installed, r = installed
     assert installed == "UnslothSFTTrainer", (
         f"\nSTDOUT:\n{r.stdout[-2500:]}\nSTDERR:\n{r.stderr[-2500:]}\n"
@@ -82,7 +64,6 @@ def test_the_generated_sft_trainer_is_what_trl_hands_out(installed):
 
 
 def test_generation_raises_loudly_when_called_directly():
-    """The swallow is deliberate because TRL 1.x renames classes; a direct call must still raise, the only way to debug this."""
     if not _have_unsloth():
         pytest.skip("unsloth is not installed")
     r = _run("""
@@ -90,16 +71,12 @@ def test_generation_raises_loudly_when_called_directly():
         from unsloth.models import rl
         print("HAS_IMPL " + str(hasattr(rl, "_patch_trl_rl_trainers_impl")))
     """)
-    # _run drops UNSLOTH_ALLOW_CPU, so a CPU-only host aborts before printing.
     if "HAS_IMPL" not in r.stdout:
         pytest.skip(f"probe did not run: {r.stdout[-800:]} {r.stderr[-1500:]}")
     assert "HAS_IMPL True" in r.stdout, (r.stdout[-600:], r.stderr[-1200:])
 
 
-# ---- the specific shape that broke, so it cannot come back ---------------
-
 def test_every_name_in_a_copied_decorator_is_importable_by_the_generator():
-    """Each decorator on a function whose source is copied into generated code needs a matching import rule in compiler.py, or NameError at import."""
     import ast
 
     src = (ROOT / "unsloth_zoo" / "rl_replacements.py").read_text(encoding="utf-8")
@@ -116,7 +93,6 @@ def test_every_name_in_a_copied_decorator_is_importable_by_the_generator():
             if isinstance(call, ast.Name):
                 names.add(call.id)
 
-    # `torch` is in the generator's preamble; builtins need no import at all.
     names.discard("torch")
     names -= set(dir(__builtins__)) if isinstance(__builtins__, dict) is False \
         else set(__builtins__)

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Prompt-completion token type ids: Gemma 3n token_type_ids and Gemma 4 mm_token_type_ids must follow input_ids, not
-stay a stale prompt-width copy; CPU-only stub processor."""
 
 from __future__ import annotations
 
@@ -87,7 +71,7 @@ def make_collator(tt_key, max_seq_length=None):
     return collator
 
 
-# Skewed lengths so both pad sides appear and the flush genuinely moves tokens
+# Skewed lengths make both pad sides appear.
 EXAMPLES = [
     {"prompt": "<img> a b", "completion": "x"},
     {"prompt": "a", "completion": "x y z w"},
@@ -98,7 +82,6 @@ def test_mm_token_type_ids_routed_through_pc_path():
     out = make_collator("mm_token_type_ids")(EXAMPLES)
     assert "token_type_ids" not in out
     mm = out["mm_token_type_ids"]
-    # Pre-fix the stale copy kept the prompt-only width (2, 3)
     assert mm.shape == out["input_ids"].shape
     assert torch.equal(mm, (out["input_ids"] == IMG_ID).long())
 
@@ -200,7 +183,7 @@ class _ChatProcessor(_FakeProcessor):
     "<img> a",
 ])
 def test_top_level_images_reach_processor(prompt):
-    # TRL vision rows: images column + bare markers or plain text; both used to drop the images.
+    # TRL vision rows keep images in a top-level column.
     from PIL import Image
 
     collator = make_collator(None)
@@ -277,7 +260,7 @@ def _image_collator(max_seq_length):
 
 @pytest.mark.parametrize("marker", ["<img>", "<img-200>", "<patch>"])
 def test_truncation_that_cuts_an_image_placeholder_raises(marker):
-    # <img-200> is a negative sentinel in input_ids (Phi-4-reasoning-vision); <patch> is only declared by the processor as image_token_id (Step-3.7 <im_patch>).
+    # <img-200> is a negative sentinel; <patch> is declared only as the processor's image_token_id.
     from PIL import Image
     collator = _image_collator(2)
     collator.processor.image_token_id = VOCAB["<patch>"]
@@ -292,7 +275,7 @@ def test_truncation_that_keeps_every_image_placeholder_passes():
 
 
 def test_cut_media_delimiter_alone_passes_when_the_model_names_its_feature_tokens():
-    # <end> is a known media token but not a feature slot: the model forward still aligns.
+    # <end> is a media token but not a feature slot, so the model forward still aligns.
     from PIL import Image
     batch = [{"images": [Image.new("RGB", (32, 32))], "prompt": "a <img> <end>", "completion": "x"}]
     collator = _image_collator(2)

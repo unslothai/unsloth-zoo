@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Dequantizing compressed-tensors shards via <shard>.unsloth_tmp: the temp used the umask default,
-so a re-export of chmod 600 weights was published 0644; T4 split pieces are private too."""
 
 import ast, os, stat
 from pathlib import Path
@@ -41,7 +25,7 @@ def umask022():
 
 def _extract(names, **namespace):
     from unsloth_zoo import private_staging
-    assert Path(private_staging.__file__).resolve().parent == ROOT  # this arm's own tree
+    assert Path(private_staging.__file__).resolve().parent == ROOT
     tree = ast.parse((ROOT / "saving_utils.py").read_text(encoding = "utf-8"))
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert {n.name for n in nodes} == set(names)
@@ -60,22 +44,23 @@ def _save_file_at_umask(seen):
     return save_file_
 
 
-def test_int_packed_rewrite_keeps_restricted_mode(tmp_path, umask022):
-    seen = []
-    ns = _extract(
-        ["_rewrite_compressed_int_shard"],
-        save_file = _save_file_at_umask(seen),
-        _active_merge_device = lambda: "cpu",
-        _INT_PACKED_SUFFIXES = ("weight_packed", "weight_scale"),
-        _decompress_int_packed = lambda state, scheme: torch.zeros(4),
-    )
+def test_int_packed_rewrite_keeps_restricted_mode(tmp_path, umask022, monkeypatch):
+    from unsloth_zoo import saving_utils as saving
+    assert Path(saving.__file__).resolve().parent == ROOT
+    seen, write = [], saving._ShardOnDisk.__setitem__
+    def spy(self, name, tensor):
+        write(self, name, tensor)
+        seen.append(_mode(self.path))
+    monkeypatch.setattr(saving._ShardOnDisk, "__setitem__", spy)
+    monkeypatch.setattr(saving, "_active_merge_device", lambda: "cpu")
+    monkeypatch.setattr(saving, "_decompress_int_packed", lambda state, scheme: torch.zeros(4))
     shard = tmp_path / "model.safetensors"
     save_file({"l.weight_packed": torch.zeros(4, dtype = torch.int32), "l.weight_scale": torch.ones(1)}, str(shard))
     os.chmod(shard, 0o600)
     plan = {"bases": {"l": None}, "elsewhere": {}, "logical": {"l": [4]}}
-    ns["_rewrite_compressed_int_shard"](str(tmp_path), "model.safetensors", plan)
+    saving._rewrite_compressed_int_shard(str(tmp_path), "model.safetensors", plan)
     with safe_open(str(shard), "pt") as f:
-        assert "l.weight" in f.keys()  # the rewrite ran
+        assert "l.weight" in f.keys()
     assert seen == [0o600], "dequantized shard was written readable to others"
     assert _mode(shard) == 0o600, "compressed re-export published a 0600 shard at 0644"
     assert not (tmp_path / "model.safetensors.unsloth_tmp").exists()

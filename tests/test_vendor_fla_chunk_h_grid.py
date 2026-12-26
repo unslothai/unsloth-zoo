@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Vendored fla chunk_h (simple_gla / GLA state kernels) launch on a 1-D grid.
-
-CUDA caps grid y / z at 65535, so the old (K / BK, V / BV, N * H) grid failed to launch for packed
-varlen batches with more than 65535 sequence-heads. The kernels now unflatten one program id.
-The CPU tests run the kernels under TRITON_INTERPRET=1 in a child process with the vendored
-package importable as `fla`; the CUDA test launches N * H > 65535 for real."""
+"""CUDA caps grid y / z at 65535, so vendored fla chunk_h state kernels launch on a 1-D grid."""
 
 import json
 import os

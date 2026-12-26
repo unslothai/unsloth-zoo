@@ -1,4 +1,4 @@
-"""Dense models skip the grouped_mm probe; any MoE signal still reaches it. CPU only."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import types
 
 import pytest
@@ -50,13 +50,13 @@ def test_dense_vlm_text_config_skips_probe(probe):
 
 
 @pytest.mark.parametrize("cfg", [
-    _Cfg(num_experts=8),                                        # Qwen2/3-MoE, OLMoE
-    _Cfg(num_local_experts=8),                                  # Mixtral, gpt-oss
-    _Cfg(n_routed_experts=8),                                   # DeepSeek, GLM4-MoE
-    _Cfg(moe_num_experts=8),                                    # Ernie 4.5
-    _Cfg(text_config=_Cfg(num_experts=8)),                      # Qwen3-VL-MoE, Llama 4
-    _Cfg(ffn_config=_Cfg(moe_num_experts=8)),                   # DBRX
-    _Cfg(text_config={"num_local_experts": 8}),                 # sub-config kept as a dict
+    _Cfg(num_experts=8),
+    _Cfg(num_local_experts=8),
+    _Cfg(n_routed_experts=8),
+    _Cfg(moe_num_experts=8),
+    _Cfg(text_config=_Cfg(num_experts=8)),
+    _Cfg(ffn_config=_Cfg(moe_num_experts=8)),
+    _Cfg(text_config={"num_local_experts": 8}),
 ])
 def test_moe_config_still_probes(probe, cfg):
     assert ML.enable_grouped_moe(_Model(cfg), verbose=False) == 0
@@ -72,14 +72,13 @@ def test_moe_structure_without_config_still_probes(probe):
     block_cls = type(next(iter(ML._BLOCK_SPECS)), (nn.Module,), {})
     ML.enable_grouped_moe(_Model(_Cfg(), nn.Sequential(block_cls())), verbose=False)
     holder = nn.Module()
-    holder.experts = nn.ModuleList([nn.Linear(4, 4)])   # fused / stacked experts module
+    holder.experts = nn.ModuleList([nn.Linear(4, 4)])
     ML.enable_grouped_moe(_Model(None, nn.Sequential(holder)), verbose=False)
-    ML.enable_grouped_moe(nn.Sequential(holder), verbose=False)   # no config attribute at all
+    ML.enable_grouped_moe(nn.Sequential(holder), verbose=False)
     assert probe == [1, 1, 1]
 
 
 def test_previous_grouped_patch_still_reaches_restore(probe, monkeypatch):
-    """A block carrying our patch keeps the old path, so a now-ineligible block is restored after the probe."""
     lin = nn.Linear(4, 4)
     original = lin.forward
     lin._orig_moe_forward = original

@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# The shared routed MoE path's eager branch (prepare_stacked_nf4, pointer tables, direct Triton launches) must stay
-# out of Dynamo when a compiled frame is skipped (SkipFrame, e.g. bfloat16 on a T4: the frame then runs eagerly while
-# Dynamo still converts its nested frames). CPU only.
+# Eager branches must stay out of Dynamo when a compiled frame is skipped.
 import os
 import types
 
@@ -41,7 +26,7 @@ def test_stacked_table_check_runs_eagerly_when_the_compiled_frame_is_skipped():
     from unsloth_zoo.temporary_patches import moe_routed as MR
 
     experts = _Experts()
-    # A state built on an earlier eager call: revalidating it compares data pointers, which Dynamo cannot trace.
+    # Revalidating cached state compares data pointers, which Dynamo cannot trace.
     experts.__dict__["_unsloth_routed_moe"] = {"key": MR._stacked_key(experts), "sem": MR._semantics(experts)}
     graphs = []
 
@@ -65,7 +50,7 @@ def test_stacked_table_check_runs_eagerly_when_the_compiled_frame_is_skipped():
     finally:
         torch._dynamo.reset()
     assert torch.equal(out, torch.full((2,), 2.0))
-    assert len(graphs) >= 2  # the nested frame was compiled after the outer one was skipped
+    assert len(graphs) >= 2
 
 
 def test_routed_entry_points_run_their_eager_branch_without_dynamo():
@@ -74,8 +59,7 @@ def test_routed_entry_points_run_their_eager_branch_without_dynamo():
 
     assert GR._eager_out_of_dynamo is MR._eager_out_of_dynamo
     for fn in (MR.routed_moe_forward, MR.routed_bf16_moe):
-        assert fn.__wrapped__ is not None  # wrapped with _eager_out_of_dynamo
-    # Below the wrapper, a compiled trace still inlines the forward: CPU inputs take its early None.
+        assert fn.__wrapped__ is not None
     experts, idx, w = _Experts(), torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)
     out = torch.compile(lambda h: MR.routed_moe_forward(experts, h, idx, w), backend = "eager", fullgraph = True)(
         torch.ones(2, 4))
@@ -83,8 +67,6 @@ def test_routed_entry_points_run_their_eager_branch_without_dynamo():
 
 
 def _skip_all_but(name):
-    # Inductor declining every graph but one (bfloat16 below sm80): skipped frames run eagerly while Dynamo still
-    # converts their nested frames, so the run fails if an eager-only branch is reached under Dynamo.
     from torch._dynamo.exc import SkipFrame
 
     def backend(gm, example_inputs):
@@ -112,7 +94,7 @@ def _run_skipped(step, *args):
 def _untraceable(t):
     import sys
 
-    sys._getframe()  # Dynamo cannot trace this: reached only on an eager branch
+    sys._getframe()  # Dynamo cannot trace this.
     return t + 1
 
 
@@ -135,7 +117,7 @@ def test_bf16_moe_eager_branch_survives_a_skipped_frame(monkeypatch):
         return _tail(MR.routed_bf16_moe(x, idx, rw, w_gu, w_dn, None, None, MR.ACT_GPTOSS, True))
 
     out = _run_skipped(step, torch.ones(T, H))
-    assert calls == [1]  # the eager branch ran
+    assert calls == [1]
     assert torch.equal(out, torch.full((T, 4), 3.25))
 
 
@@ -151,7 +133,7 @@ def test_moe_forward_eager_branch_survives_a_skipped_frame():
 
         @property
         def training(self):
-            # Read first on routed_moe_forward's eager branch; a tensor op keeps the traced frame non-empty.
+            # A tensor op keeps the traced frame non-empty.
             if torch.compiler.is_compiling():
                 self.t.add(0)
             else:
@@ -171,5 +153,5 @@ def test_moe_forward_eager_branch_survives_a_skipped_frame():
         return _tail(h) if out is None else out
 
     out = _run_skipped(step, torch.ones(2, 4))
-    assert eager_calls == [1]  # CPU inputs: the eager branch returns None after reading experts.training
+    assert eager_calls == [1]
     assert torch.equal(out, torch.full((2, 4), 3.25))

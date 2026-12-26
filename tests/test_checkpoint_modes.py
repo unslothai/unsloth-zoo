@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Only use_gradient_checkpointing=True defers pack/unpack (non-reentrant); torch 2.6.0-2.12.0"""
 
 import torch
 import torch.utils.checkpoint as C
@@ -22,7 +8,6 @@ from unsloth_zoo.temporary_patches.utils import _in_non_reentrant_checkpoint
 
 
 class _UnslothShapedCheckpointer(torch.autograd.Function):
-    """Mirrors Unsloth_Offloaded_Gradient_Checkpointer: saves the input, recomputes under enable_grad, and runs a fresh backward over the new graph."""
 
     @staticmethod
     def forward(ctx, forward_function, hidden_states):
@@ -60,7 +45,6 @@ def _probe_inside(use_reentrant):
 
 
 def test_unsloth_checkpointing_is_not_a_deferring_region():
-    """It re-derives rather than unpacks, so there is nothing to strand."""
     _RESULTS.clear()
     x = torch.randn(4, 4, requires_grad = True)
     _UnslothShapedCheckpointer.apply(lambda t: t * 2, x)
@@ -68,7 +52,6 @@ def test_unsloth_checkpointing_is_not_a_deferring_region():
 
 
 def test_gradient_checkpointing_true_is_a_deferring_region():
-    """Non-reentrant checkpointing packs in forward and unpacks in backward; this is the region the mode-switch deferral exists for."""
     assert _probe_inside(use_reentrant = False) is True
 
 
@@ -81,7 +64,7 @@ def test_gradient_checkpointing_false_is_not_a_deferring_region():
 
 
 def test_the_unsloth_checkpointer_still_re_derives():
-    """The unsloth checkpointer is exempt only while its backward re-runs autograd.backward over a fresh recomputed graph; this test fails first if that changes."""
+    """Exempt only while its backward recomputes a fresh graph."""
     import inspect
 
     from unsloth_zoo.gradient_checkpointing import (
@@ -95,7 +78,7 @@ def test_the_unsloth_checkpointer_still_re_derives():
 
 
 def test_the_three_accepted_values_are_still_the_three_we_cover():
-    """training_utils asserts on this set of three; a fourth value needs its own answer here, so the test fails rather than letting it default."""
+    """training_utils accepts these values; a fourth needs its own answer here."""
     import inspect
 
     from unsloth_zoo import training_utils

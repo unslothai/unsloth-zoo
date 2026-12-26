@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Score centering's refusal hints must lead to a run it accepts: the env vars a refusal names are applied and the
-same decision (engine logprobs mode, kept-set scoring, IS correction / bypass) is replayed."""
 
 import os
 import re
@@ -41,13 +25,12 @@ def _trainer():
 
 
 def _decide(monkeypatch, env):
-    """grpo_score_centering_k as the GRPO loss calls it for one colocated-vLLM batch with the IS correction on."""
     for name in ENVS:
         monkeypatch.delenv(name, raising = False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     trainer = _trainer()
-    # The generate hook: untruncated logprobs for colocated vLLM with the IS correction unless =0.
+    # Mimics the generate hook: untruncated logprobs are on unless the env var is 0.
     on = os.environ.get("UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS", "1") != "0"
     monkeypatch.setitem(vu.UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS, "on", on)
     monkeypatch.setitem(vu.UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS, "installed", True)
@@ -87,7 +70,6 @@ def test_following_the_refusal_hints_turns_score_centering_on(monkeypatch):
         "UNSLOTH_GRPO_TRUNCATED_SUPPORT": "0",
         "UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD": "1",
     }
-    # One refusal names everything the run needs.
     assert len(hints) == 1, hints
 
 

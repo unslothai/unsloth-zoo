@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A raise inside grpo_accumulated_loss must restore the caller's UNSLOTH_RETURN_HIDDEN_STATES."""
 
 import os
 import sys
@@ -30,7 +15,6 @@ FLAG = "UNSLOTH_RETURN_HIDDEN_STATES"
 
 
 def _run_until(monkeypatch, exc, prior):
-    """Raise `exc` inside grpo_accumulated_loss after the flag is set; return the flag seen there."""
     torch = pytest.importorskip("torch")
     from unsloth_zoo import rl_replacements as rr
 

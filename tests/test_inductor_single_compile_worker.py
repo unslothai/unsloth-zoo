@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""unsloth/_gpu_init.py forces TORCHINDUCTOR_COMPILE_THREADS=1 plus UNSLOTH_FORCE_SINGLE_COMPILE_WORKER on cgroup pinned
-GPUs, as compile workers cannot enumerate one; patch_torch_compile and the options dict must not undo it; CPU only."""
-
 from __future__ import annotations
 
 import os
@@ -15,7 +12,7 @@ from unsloth_zoo.temporary_patches.common import determine_compile_threads
 
 @pytest.fixture(autouse = True)
 def _clean_env(monkeypatch):
-    """Both variables are process global, so they are cleared per test; determine_compile_threads is lru_cached and must have its cache cleared to observe them."""
+    """determine_compile_threads is lru_cached, so clear its cache."""
     monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising = False)
     monkeypatch.delenv("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", raising = False)
     determine_compile_threads.cache_clear()
@@ -70,7 +67,6 @@ def test_determine_compile_threads_unchanged_when_unset(monkeypatch):
 
 
 def test_determine_compile_threads_ignores_other_values(monkeypatch):
-    """A request for 4 still gets the auto detected value; do not widen that."""
     import sys
     monkeypatch.setenv("TORCHINDUCTOR_COMPILE_THREADS", "4")
     threads = determine_compile_threads()
@@ -81,8 +77,7 @@ def test_determine_compile_threads_ignores_other_values(monkeypatch):
 
 
 def test_the_env_var_alone_does_not_force_a_single_worker(monkeypatch):
-    """Gated on UNSLOTH_FORCE_SINGLE_COMPILE_WORKER, not TORCHINDUCTOR_COMPILE_THREADS, which vLLM sets to 1 at import
-    (vllm/env_override.py) and would silently cut ordinary hosts to one worker."""
+    """vLLM sets TORCHINDUCTOR_COMPILE_THREADS=1 at import, so it alone must not force one worker."""
     import sys
     monkeypatch.setenv("TORCHINDUCTOR_COMPILE_THREADS", "1")
     monkeypatch.delenv("UNSLOTH_FORCE_SINGLE_COMPILE_WORKER", raising = False)
@@ -97,7 +92,6 @@ def test_the_env_var_alone_does_not_force_a_single_worker(monkeypatch):
 
 
 def test_vllm_really_does_set_the_variable_unconditionally():
-    """Pin the premise against the installed vLLM rather than trusting it."""
     import importlib.util, pathlib
     spec = importlib.util.find_spec("vllm")
     if spec is None or not spec.origin:
@@ -112,7 +106,6 @@ def test_vllm_really_does_set_the_variable_unconditionally():
 
 @pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason = "no CPU affinity on this platform")
 def test_determine_compile_threads_follows_cpu_affinity_not_the_host_total(monkeypatch):
-    """A taskset / cpuset / Slurm / k8s limited process gets workers for its own CPUs, not os.cpu_count()."""
     monkeypatch.setattr(os, "cpu_count", lambda: 192)
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(6)))
     assert determine_compile_threads() == 6

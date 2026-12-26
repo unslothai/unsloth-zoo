@@ -1,5 +1,4 @@
-"""Pointer-table NF4 stacks for the transformers<5 ModuleList grouped MoE path, built with one Triton launch per
-projection kind; must be bitwise equal to the bitsandbytes per-expert builders and fall back to them otherwise."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 import torch
 import torch.nn as nn
@@ -63,7 +62,7 @@ def test_fp32_quant_state_rounds_once(nested):
 
 
 def test_fp16_quant_state_falls_back():
-    # bnb dequantizes to fp16 then rounds to bf16: two roundings, so the kernel declines.
+    # bnb rounds twice (fp16, then bf16), so the kernel declines.
     _check(_experts(3, 128, 64, QWEN, qdtype=torch.float16), QWEN, expect_stacked=False)
 
 
@@ -100,12 +99,12 @@ def test_table_rebuilt_after_weight_swap():
     experts = _experts(3, 128, 64, QWEN, seed=1)
     _check(experts, QWEN)
     donor = _experts(1, 128, 64, QWEN, seed=99)
-    experts[1].up_proj = donor[0].up_proj      # new weight, new addresses
+    experts[1].up_proj = donor[0].up_proj
     experts[2].down_proj.weight.quant_state.absmax.mul_(2)   # in-place edit, same address
     _check(experts, QWEN)
 
 
 def test_mixed_shapes_fall_back():
     experts = _experts(2, 128, 64, QWEN)
-    experts[1].gate_proj = _lin4(128, 64, False, torch.bfloat16, 5)   # nested differs
+    experts[1].gate_proj = _lin4(128, 64, False, torch.bfloat16, 5)
     _check(experts, QWEN, expect_stacked=1)   # gate_up falls back, down still stacks

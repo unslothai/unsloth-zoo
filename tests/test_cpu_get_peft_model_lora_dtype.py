@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """CPU get_peft_model(lora_dtype = ...): the GPU keyword never reaches LoraConfig (a TypeError there)."""
 
@@ -25,6 +12,17 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _tiny_qwen3 import tiny_snapshot  # noqa: E402
+
+
+@pytest.fixture(autouse = True)
+def _native_bf16_cpu(monkeypatch):
+    # Since #3667, CPUs without AMX/AVX512-BF16 load bf16 as float32, so pin native bf16 for host-independent tests.
+    from unsloth_zoo.cpu import runtime
+
+    monkeypatch.setenv("UNSLOTH_CPU_BF16", "1")
+    runtime.cpu_bf16_supported.cache_clear()
+    yield
+    runtime.cpu_bf16_supported.cache_clear()
 
 
 def _load():
@@ -71,6 +69,30 @@ def test_bfloat16_adapters_on_a_bfloat16_model(lora_dtype, monkeypatch):
     peft_model = FastCPUModel.get_peft_model(model, r = 4, lora_alpha = 4, lora_dtype = lora_dtype)
     adapters = _adapters(peft_model)
     assert adapters and all(p.dtype == torch.bfloat16 for p in adapters)
+
+
+def test_reopened_adapter_honors_explicit_bfloat16_without_reinitializing(tmp_path, monkeypatch):
+    monkeypatch.delenv("UNSLOTH_BF16_STOCHASTIC_ROUNDING", raising = False)
+    FastCPUModel, base = _load_bf16()
+    original = FastCPUModel.get_peft_model(base, r = 4, lora_alpha = 4, lora_dtype = "bf16", random_state = 7)
+    expected = [p.detach().clone() for p in _adapters(original)]
+    original.save_pretrained(tmp_path)
+    reopened, _ = FastCPUModel.from_pretrained(
+        str(tmp_path), tokenizer_name = tiny_snapshot(), load_in_4bit = False, dtype = torch.bfloat16,
+    )
+    before = _adapters(reopened)
+    assert before and len(before) == len(expected)
+    assert FastCPUModel.get_peft_model(reopened) is reopened
+    assert all(p.dtype == torch.float32 for p in before), "PEFT reopens the adapters in float32"
+    assert FastCPUModel.get_peft_model(reopened, lora_dtype = "bf16") is reopened
+    after = _adapters(reopened)
+    assert len(after) == len(before)
+    dtypes = sorted({str(p.dtype) for p in after})
+    assert dtypes == ["torch.bfloat16"], f"{len(after)} reopened adapters have dtypes {dtypes} after lora_dtype = bf16"
+    assert getattr(reopened, "_unsloth_cpu_lora_dtype", None) == torch.bfloat16, "no stochastic rounding marker"
+    for old, new, saved in zip(before, after, expected):
+        assert new is old, "the adapter Parameter was replaced"
+        assert torch.equal(new, saved), f"saved adapter changed by {float((new.float() - saved.float()).abs().max())}"
 
 
 @pytest.mark.parametrize("value", ["0", "false"])

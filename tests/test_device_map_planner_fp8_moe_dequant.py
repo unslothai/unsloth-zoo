@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Every card holding an FP8 MoE layer keeps that layer's bf16 dequant free (Mistral-Large-3 peaked 28 GiB over)."""
 import pytest
 import torch
 import torch.nn as nn
@@ -71,7 +57,7 @@ def _moe_devices(plan):
 
 
 def test_every_card_with_an_fp8_moe_layer_keeps_its_bf16_dequant_free():
-    # Unequal cards: the balanced reserve alone packs a layer where its dequant does not fit.
+    # Unequal cards: balanced reserve alone packs a layer where its dequant does not fit.
     budgets = [int(_FP8_LAYER * 1.5), _FP8_LAYER * 4, int(_FP8_LAYER * 5.25)]
     plan = _plan(_meta(), budgets)
     left = _left(plan)
@@ -99,7 +85,7 @@ def test_bf16_experts_are_not_floored():
 
 
 def test_a_real_fine_grained_fp8_mixtral_is_detected(monkeypatch, tmp_path):
-    # Without a GPU the quantiser would dequantize on load; skip that to see the FP8Experts a GPU host gets.
+    # Skip the quantiser's GPU check, else it dequantizes on load without a GPU.
     qf = pytest.importorskip("transformers.quantizers.quantizer_finegrained_fp8")
     from transformers import MixtralConfig
     from unsloth_zoo.device_map_planner import (
@@ -114,7 +100,7 @@ def test_a_real_fine_grained_fp8_mixtral_is_detected(monkeypatch, tmp_path):
     config.quantization_config = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
     config.save_pretrained(tmp_path)
     model, quantizer, _ = build_meta_model(str(tmp_path))
-    # transformers 4.x builds per-expert FP8Linear modules that dequantize one expert at a time with no fused stack; the planner only budgets 3D FP8 stacks.
+    # transformers 4.x builds per-expert FP8Linear; the planner only budgets 3D FP8 stacks.
     if not any(p.dim() == 3 and p.dtype == torch.float8_e4m3fn for p in model.parameters()):
         pytest.skip("this transformers does not build FP8 fused experts")
     units = _split_units(model, resolve_no_split_classes(model), _compute_module_sizes(model, quantizer))
@@ -123,7 +109,7 @@ def test_a_real_fine_grained_fp8_mixtral_is_detected(monkeypatch, tmp_path):
 
 
 def test_a_packing_that_breaks_the_floor_is_repacked_not_refused():
-    # cuda:0 fits a layer's weights but not its dequant; the in-order walk puts one there first.
+    # cuda:0 fits a layer's weights but not its dequant.
     budgets = [_FP8_LAYER * 10 // 4, _FP8_LAYER * 25 // 4]
     plan = _plan(_meta(), budgets)
     assert _moe_devices(plan) == {1}
@@ -131,9 +117,9 @@ def test_a_packing_that_breaks_the_floor_is_repacked_not_refused():
 
 
 @pytest.mark.parametrize("gate_up_scale, down_scale, copies", [
-    ((_E, 4, 1), (_E, 1, 2), 1),   # 64 x 64 blocks: Triton block kernel, one bf16 copy per stack
-    ((_E, 1, 1), (_E, 1, 1), 2),   # per-expert scale: vectorized `weight.to(bf16) * scale`
-    ((_E, 4, 4), (_E, 4, 4), 3),   # non-square blocks: vectorized, scale expanded to full size too
+    ((_E, 4, 1), (_E, 1, 2), 1),
+    ((_E, 1, 1), (_E, 1, 1), 2),
+    ((_E, 4, 4), (_E, 4, 4), 3),
 ])
 def test_dequant_peak_follows_the_scale_layout(gate_up_scale, down_scale, copies):
     from unsloth_zoo.device_map_planner import _moe_dequant_transient_by_unit
@@ -171,7 +157,7 @@ def test_a_partial_scale_block_adds_one_expert_for_the_per_expert_triton_loop():
     model = _meta()
     with torch.device("meta"):
         for block in model.layers:
-            # down: 64 x 128 in 22 x 22 blocks, 3 x 6 of them, the last row of blocks partial (66 > 64).
+            # 22 x 22 blocks leave the last row of blocks partial (66 > 64).
             block.experts.gate_up_proj_scale_inv = nn.Parameter(torch.empty(_E, 4, 1), requires_grad = False)
             block.experts.down_proj_scale_inv = nn.Parameter(torch.empty(_E, 3, 6), requires_grad = False)
     gate_up, down = 2 * _E * 2 * _I * _H, 2 * _E * _H * _I
@@ -181,7 +167,6 @@ def test_a_partial_scale_block_adds_one_expert_for_the_per_expert_triton_loop():
 
 
 def test_an_fp8_layer_pinned_with_the_head_keeps_its_dequant_free():
-    # An MTP-style last block owning the head: the whole block is pinned to the head's card.
     class HeadBlock(Block):
         def __init__(self, dtype):
             super().__init__(dtype)
@@ -198,7 +183,7 @@ def test_an_fp8_layer_pinned_with_the_head_keeps_its_dequant_free():
 
     with torch.device("meta"):
         model = WithHeadBlock(torch.float8_e4m3fn)
-    # cuda:3, tried first as the head's card, fits the pinned block's weights but not its dequant.
+    # cuda:3 fits the pinned block's weights but not its dequant.
     budgets = [_FP8_LAYER * 16 // 5] * 3 + [_FP8_LAYER * 3 // 2]
     try:
         plan = plan_device_map(

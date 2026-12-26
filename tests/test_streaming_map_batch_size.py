@@ -1,4 +1,4 @@
-"""Fresh streaming datasets lack batch_size until mapped, so reads default to 1000 via getattr."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import sys
 from pathlib import Path
@@ -11,10 +11,8 @@ sys.path.insert(0, str(ROOT))
 from unsloth_zoo.dataset_utils import _iterable_batch_size  # noqa: E402
 
 
-# ---- the shapes datasets actually produces --------------------------------
-
 def test_a_fresh_streaming_dataset_has_no_batch_size():
-    """If datasets starts shipping a batch_size on fresh streaming datasets, the getattr fix is moot and the reasoning must be revisited, not the test deleted."""
+    """If fresh datasets gain batch_size, revisit the getattr fix; don't delete the test."""
     datasets = pytest.importorskip("datasets")
     ds = datasets.Dataset.from_dict({"a": [1, 2, 3]}).to_iterable_dataset()
     assert not hasattr(ds._ex_iterable, "batch_size"), (
@@ -29,7 +27,6 @@ def test_the_helper_answers_for_one_anyway():
 
 
 def test_an_already_mapped_dataset_keeps_its_own():
-    """The behaviour the original code was reaching for, preserved."""
     datasets = pytest.importorskip("datasets")
     ds = (datasets.Dataset.from_dict({"a": [1, 2, 3]})
           .to_iterable_dataset()
@@ -38,7 +35,6 @@ def test_an_already_mapped_dataset_keeps_its_own():
 
 
 def test_mapping_a_fresh_streaming_dataset_no_longer_raises():
-    """End to end: the call that used to raise."""
     datasets = pytest.importorskip("datasets")
     ds = datasets.Dataset.from_dict({"a": [1, 2, 3]}).to_iterable_dataset()
     mapped = ds.map(lambda b: b, batched = True,
@@ -46,10 +42,7 @@ def test_mapping_a_fresh_streaming_dataset_no_longer_raises():
     assert [row["a"] for row in mapped] == [1, 2, 3]
 
 
-# ---- the helper on its own -------------------------------------------------
-
 def test_the_default_matches_datasets_own():
-    """A different default would silently change batching for every streaming user, so the fallback must stay datasets' own default (1000)."""
     datasets = pytest.importorskip("datasets")
     import inspect
     assert (inspect.signature(datasets.IterableDataset.map)
@@ -62,7 +55,6 @@ def test_anything_without_the_attribute_gets_the_default(dataset):
 
 
 def test_a_zero_or_none_batch_size_falls_back():
-    """batch_size = None means "one batch" to datasets but only reaches here from a dataset that never set one, so it falls back to the default."""
     class _Ex:
         batch_size = None
 
@@ -79,10 +71,7 @@ def test_the_default_is_overridable():
     assert _iterable_batch_size(_DS(), default = 32) == 32
 
 
-# ---- no raw reads left -----------------------------------------------------
-
 def test_no_call_site_reads_the_attribute_directly():
-    """Four sites shared this bug. A fifth added later would reintroduce it."""
     src = (ROOT / "unsloth_zoo" / "dataset_utils.py").read_text(encoding="utf-8")
     assert "._ex_iterable.batch_size" not in src
 

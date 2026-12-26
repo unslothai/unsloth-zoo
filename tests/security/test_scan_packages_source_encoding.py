@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Python honours a PEP 263 coding cookie, so the scanner must read `.py` members in that encoding: a
-`# coding: utf-7` module read as UTF-8 runs `os.system` while every pattern sees `+AG8AcwAu-...`."""
-
 from __future__ import annotations
 
 import base64
@@ -20,7 +17,7 @@ PAYLOAD = "import base64, os\nos.system(base64.b64decode('aWQ=').decode())\n"
 
 
 def _utf7_shifted(text: str) -> bytes:
-    # UTF-7 may base64 any character, letters included; Python's encoder only shifts the ones it must.
+    # Python's UTF-7 encoder only shifts what it must, so shift by hand.
     out = b""
     for line in text.splitlines(keepends = True):
         body = line.rstrip("\n")

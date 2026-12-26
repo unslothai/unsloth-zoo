@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Offline env cross-sync: any of HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE or HF_DATASETS_OFFLINE sets
-all three; without the last, load_dataset() hits the network (ConnectionError)."""
-
 from __future__ import annotations
 
 import importlib
@@ -13,7 +10,7 @@ import sys
 import pytest
 
 
-# Packages the reload disturbs; matched by prefix, so submodules like unsloth_zoo.vision_utils and bitsandbytes.functional travel with their parent.
+# Matched by prefix, so submodules travel with their parent.
 _RELOAD_DISTURBS = ("unsloth_zoo", "bitsandbytes")
 
 
@@ -26,7 +23,6 @@ def _is_guarded(name: str) -> bool:
 
 @pytest.fixture
 def reload_zoo(monkeypatch):
-    """Strips offline env vars and reloads unsloth_zoo; teardown restores sys.modules as found."""
     for v in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         monkeypatch.delenv(v, raising = False)
 
@@ -77,7 +73,6 @@ class TestOfflineCrossSync:
         assert os.environ.get("HF_DATASETS_OFFLINE") == "1"
 
     def test_truthy_spellings_trigger_cross_sync_and_normalize(self, monkeypatch, reload_zoo):
-        # Truthy spellings (1/true/yes/on, any case) set all three vars to 1 (_OFFLINE_TRUE).
         for spelling in ("true", "yes", "on", "TRUE", "Yes", "On"):
             monkeypatch.setenv("HF_HUB_OFFLINE", spelling)
             reload_zoo()

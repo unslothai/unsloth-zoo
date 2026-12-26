@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Non-reentrant offloader lifecycle: gradients match plain checkpointing bit for bit and finished or abandoned graphs
-release their records. "fake" runs the real bookkeeping on CPU; "cuda" needs a GPU."""
 import contextlib
 import copy
 import gc
@@ -144,7 +129,6 @@ class _Block(torch.nn.Module):
 
 
 class _Stack(torch.nn.Module):
-    """A model whose checkpoints offload through `hooks()` (None = plain non-reentrant checkpoint)."""
     def __init__(self, d = 16, n = 4, seed = 0):
         super().__init__()
         torch.manual_seed(seed)
@@ -182,8 +166,7 @@ def _input(device, *shape, seed = 1):
 
 
 class _Spy:
-    """Labels every record pack() returns with the current phase, and checks on every unpack that the prefetches it
-    issued only target records of the same forward as the record being unpacked."""
+    """Checks that each unpack only prefetches records of its own forward."""
     def __init__(self, offloader, phase = None):
         self.phase, self.records, self.violations = phase, {}, []
         self.labels = weakref.WeakKeyDictionary()
@@ -225,13 +208,11 @@ def _settle(env):
 
 
 def _owned_hooks(env, model):
-    """Wire `model` to its own offloader (forward identity from its forward pre-hook)."""
     G = env["G"]
     model.hooks = lambda: G.non_reentrant_offload_hooks(model)
     return G.activation_offloader_for(model)
 
 
-# 1. forward -> backward, every mode, three steps (the later ones reuse the cached state).
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_forward_backward_matches_plain_checkpoint(env):
     model = _Stack().to(env["device"])
@@ -249,7 +230,6 @@ def test_forward_backward_matches_plain_checkpoint(env):
         assert offloader.host_refs and not _live(offloader.host_refs)
 
 
-# 2. two forwards, then one combined backward, or two separate backwards in either order.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 @pytest.mark.parametrize("schedule", ["combined", "in_order", "reversed"])
 def test_two_forwards_then_backward(env, schedule):
@@ -275,8 +255,7 @@ def test_two_forwards_then_backward(env, schedule):
     assert env["G"]._test_ledger["live"] == 0
 
 
-# 2b. pipelined microbatches on one offloader: fwd 1, fwd 2, bwd 1, fwd 3, bwd 2, bwd 3. The forward that starts
-# after a backward must not hand microbatch 2's backward a prefetch order that points into microbatch 3.
+# The forward after a backward must not point microbatch 2's prefetch order into microbatch 3.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_pipelined_microbatches(env):
     model = _Stack(n = 5).to(env["device"])
@@ -303,7 +282,6 @@ def test_pipelined_microbatches(env):
     assert env["G"]._test_ledger["live"] == 0
 
 
-# 3. interleaved models (policy and reference both with grad): fwd A, fwd B, bwd in both orders.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 @pytest.mark.parametrize("order", ["AB", "BA"])
 def test_interleaved_models_do_not_touch_each_other(env, order):
@@ -333,7 +311,6 @@ def test_interleaved_models_do_not_touch_each_other(env, order):
     assert env["G"]._test_ledger["live"] == 0
 
 
-# 4. abandoned graphs: records, host copies and pinned charge are released, and metadata stays bounded.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_abandoned_graphs_release_everything(env):
     model = _Stack().to(env["device"])
@@ -358,7 +335,6 @@ def test_abandoned_graphs_release_everything(env):
     _assert_same(_grads(model, x), ref)
 
 
-# 5. an evaluation or generation forward between a training forward and its backward.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 @pytest.mark.parametrize("eval_mode", ["no_grad", "grad_enabled", "inference_mode"])
 def test_eval_forward_between_forward_and_backward(env, eval_mode):
@@ -382,7 +358,6 @@ def test_eval_forward_between_forward_and_backward(env, eval_mode):
     assert env["G"]._test_ledger["live"] == 0
 
 
-# 6. retain_graph: two backward passes through the same graph.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_retain_graph_double_backward(env):
     model = _Stack().to(env["device"])
@@ -403,7 +378,6 @@ def test_retain_graph_double_backward(env):
     assert env["G"]._test_ledger["live"] == 0
 
 
-# 7. torch.autograd.grad instead of backward, including a partial request.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_autograd_grad(env):
     model = _Stack().to(env["device"])
@@ -422,7 +396,6 @@ def test_autograd_grad(env):
 
 
 class _Nested(torch.nn.Module):
-    """An outer checkpoint whose function checkpoints two inner blocks, each through `hooks`."""
     def __init__(self, d = 16):
         super().__init__()
         self.inner = torch.nn.ModuleList([_Block(d), _Block(d)])
@@ -438,7 +411,6 @@ class _Nested(torch.nn.Module):
         return h
 
 
-# 8. nested checkpoints: the outer recompute re-enters the inner checkpoints during backward.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_nested_checkpoints(env):
     torch.manual_seed(0)
@@ -487,7 +459,6 @@ class _TwoInput(torch.nn.Module):
         return torch.tanh(self.a(h) + self.b(g)), g * 1.5
 
 
-# 9. checkpoints with several saved inputs.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_multi_input_checkpoints(env):
     torch.manual_seed(0)
@@ -518,7 +489,6 @@ class _Boom(RuntimeError):
     pass
 
 
-# 10. an exception in the middle of a forward: partial state is released and the next step is exact.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_exception_mid_forward(env):
     model = _Stack(n = 5).to(env["device"])
@@ -547,7 +517,6 @@ def test_exception_mid_forward(env):
     _assert_same(_grads(model, x), ref)
 
 
-# 11. varying shapes step to step.
 @pytest.mark.parametrize("env", _params(), indirect = True)
 def test_varying_shapes(env):
     model = _Stack().to(env["device"])
@@ -564,8 +533,6 @@ def test_varying_shapes(env):
     assert env["G"]._test_ledger["live"] == 0
 
 
-# ---- Eligibility, counters, ownership.
-
 @pytest.fixture
 def fake(G, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_MAX_INFLIGHT_COPIES", "0")
@@ -576,7 +543,7 @@ def test_size_floor_is_off_by_default(G, fake, monkeypatch):
     monkeypatch.delenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", raising = False)
     offloader = fake(stream_mode = False)
     assert offloader.min_bytes == 0
-    record = offloader.pack(torch.randn(1000, requires_grad = True))  # 4 KB still offloaded
+    record = offloader.pack(torch.randn(1000, requires_grad = True))
     assert type(record) is not tuple and record.host is not None
     assert offloader.stats["kept_small"] == 0 and offloader.stats["offloaded"] == 1
 
@@ -585,7 +552,7 @@ def test_small_tensors_stay_on_device_with_a_floor(G, fake, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", str(1 << 20))
     offloader = fake(stream_mode = False)
     assert offloader.min_bytes == 1 << 20
-    small = torch.randn(1000, requires_grad = True)                  # 4 KB
+    small = torch.randn(1000, requires_grad = True)
     packed = offloader.pack(small)
     assert type(packed) is tuple and packed[0] is None and torch.equal(packed[1], small.detach())
     assert packed[1].grad_fn is None and not packed[1].requires_grad
@@ -603,7 +570,7 @@ def test_min_bytes_env_override(G, fake, monkeypatch):
     assert fake(stream_mode = False).min_bytes == 0
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", "4096")
     offloader = fake(stream_mode = False)
-    assert type(offloader.pack(torch.randn(1024, requires_grad = True))) is not tuple  # 4096 bytes: offloaded
+    assert type(offloader.pack(torch.randn(1024, requires_grad = True))) is not tuple
     assert type(offloader.pack(torch.randn(1023, requires_grad = True))) is tuple
     monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", "not a number")
     assert fake(stream_mode = False).min_bytes == 0
@@ -611,7 +578,7 @@ def test_min_bytes_env_override(G, fake, monkeypatch):
 
 @pytest.mark.parametrize("kind", ["transposed", "strided_slice", "prefix_view", "offset_view"])
 def test_views_and_non_contiguous_tensors_are_still_offloaded(G, fake, kind):
-    # Keeping a view on the device can pin a much larger allocation it is the last owner of: offloaded, as before.
+    # A kept view could pin a larger allocation it solely owns, so views are offloaded.
     offloader = fake(stream_mode = False)
     base = torch.randn(64, 64, requires_grad = True)
     x = {
@@ -684,7 +651,7 @@ def test_byte_counters_balance_over_a_step(G, fake, monkeypatch, stream):
         assert stats["prefetched_bytes"] == 4 * per_input
     total = G.get_activation_offload_stats(reset = True)
     assert total["offloaded_bytes"] >= 5 * per_input
-    assert offloader.stats["offloaded_bytes"] == 0  # reset
+    assert offloader.stats["offloaded_bytes"] == 0
 
 
 def test_each_owner_gets_its_own_offloader_and_the_default_is_shared(G, fake, monkeypatch):
@@ -730,7 +697,7 @@ def test_owner_forward_pre_hook_separates_pending_forwards(G, fake, monkeypatch)
 
 def test_forward_counter_counts_every_forward(G, fake, monkeypatch):
     monkeypatch.setenv("UNSLOTH_GC_STREAM_KEEP_LAST", "0")
-    for min_bytes in ("0", str(1 << 30)):  # offloaded, then every saved input kept by the size floor
+    for min_bytes in ("0", str(1 << 30)):
         monkeypatch.setenv("UNSLOTH_GC_OFFLOAD_MIN_BYTES", min_bytes)
         monkeypatch.setattr(G, "_new_activation_offloader", lambda: fake(stream_mode = True))
         model = _Stack(n = 4)
@@ -804,8 +771,6 @@ def test_stats_reset_zeroes_every_counter(G, fake):
     assert all(v == 0 for v in offloader.stats.values())
 
 
-# ---- One host copy of a tensor several checkpoints save (cross-attention states, encoder outputs, shared KV).
-
 class _CrossLayer(torch.nn.Module):
     def __init__(self, d = 16):
         super().__init__()
@@ -858,26 +823,24 @@ def test_a_tensor_saved_by_every_checkpoint_is_copied_to_the_host_once(env):
 
 
 def test_only_the_same_bytes_are_shared(G, fake):
-    """Same storage, view and version only: an in-place change, another view or another tensor copies again."""
     offloader = fake()
     offloader.begin_forward()
     x = _input("cpu", 4, 16, seed = 1) * 1.0
     first = offloader.pack(x)
-    assert offloader.pack(x).host is first.host  # the same tensor again: shared
-    assert offloader.pack(x.view(16, 4)).host is not first.host  # another view of the storage
+    assert offloader.pack(x).host is first.host
+    assert offloader.pack(x.view(16, 4)).host is not first.host
     assert offloader.pack(x[:2]).host is not first.host
-    assert offloader.pack(x * 1.0).host is not first.host  # equal values, other storage
+    assert offloader.pack(x * 1.0).host is not first.host
     with torch.no_grad():
-        x.add_(0)  # a new version
+        x.add_(0)
     bumped = offloader.pack(x)
     assert bumped.host is not first.host
     assert offloader.pack(x).host is bumped.host
     assert offloader.stats["shared"] == 2, offloader.stats
-    offloader.begin_forward()  # a new forward never reuses the last one's copies
+    offloader.begin_forward()
     record = offloader.pack(x)
     assert record.host is not bumped.host and offloader.stats["shared"] == 2
-    # Parameters stay on the device; copied (UNSLOTH_GC_OFFLOAD_PARAMS=1) they never share: FSDP2 frees and refills
-    # their storage without a version bump.
+    # Copied parameters never share: FSDP2 frees and refills their storage without a version bump.
     weight = torch.nn.Parameter(torch.randn(4, 16))
     kept = offloader.pack(weight)
     assert kept.resident and kept.host is None and offloader.stats["kept_param"] == 1

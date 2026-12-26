@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM's captured CUDA graphs bake in the cuBLAS workspace address; torch._C._cuda_clearCublasWorkspaces (Inductor
-CUDA graph trees, e.g. Unsloth's block CUDA graphs in training) frees it, and the next decode replay writes split-K
-partials into memory the trainer reuses or empty_cache unmapped (cudaErrorIllegalAddress). The capture-time
-workspace must live in a private pool that outlives any clear, on V1 and V2 model runners alike."""
+"""vLLM's CUDA graphs bake in the cuBLAS workspace address, so it must survive a workspace clear."""
 
 import contextlib
 import importlib.util
@@ -77,7 +61,6 @@ def test_both_model_runners_capture_inside_the_workspace_hold(monkeypatch):
     assert v1().capture_model() == "v1"
     assert calls == ["hold", "capture_v1", "release_cache"]
     calls.clear()
-    # Model Runner V2 (vLLM's CUDA default) captured with the bare cuBLAS workspace before.
     assert v2().capture_model() == "v2"
     assert calls == ["hold", "capture_v2", "release_cache"]
 
@@ -279,8 +262,6 @@ def test_no_mem_pool_api_is_a_no_op(monkeypatch):
 
 
 def _graph_writes_freed_workspace(pin):
-    """Like vLLM: capture a decode-shaped GEMM on a fresh stream, replay on another; clear the cuBLAS workspaces, refill
-    the freed memory with a sentinel, replay: True when the replay overwrote the sentinel."""
     device = torch.device("cuda", torch.cuda.current_device())
     replay_stream = torch.cuda.Stream(device = device)
     size = max(int(getattr(torch._C, "_cuda_getCublasWorkspaceSize", lambda: 0)()), 1 << 20)

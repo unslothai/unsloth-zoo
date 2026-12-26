@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""train_on_responses_only must not train on a tool result rendered inside the model turn (Gemma 4,
-FunctionGemma). The model stops on the opening marker; the result and closing marker come from the tool."""
 
 import re
 
@@ -35,7 +19,6 @@ class _AddedToken:
 
 
 class _Tokenizer:
-    """One id per marker, one id per other character."""
 
     bos_token_id = eos_token_id = None
     all_special_ids = ()
@@ -58,7 +41,6 @@ class _Tokenizer:
 
 
 def _trained(family, text):
-    """The conversation with every untrained token dropped."""
     markers = FAMILIES[family]
     tokenizer = _Tokenizer(markers)
     turn = markers[0]
@@ -107,7 +89,7 @@ def test_cached_tokenizer_tool_conversation(repo, opener):
     transformers = pytest.importorskip("transformers")
     try:
         tokenizer = transformers.AutoTokenizer.from_pretrained(repo)
-    except Exception as e:  # offline runner without the cached tokenizer: the fake-tokenizer tests above still run
+    except Exception as e:  # Offline runners may lack the cached tokenizer.
         pytest.skip(f"cannot load {repo}: {e}")
     call = {"type": "function", "function": {"name": "multiply", "arguments": {"a": 77, "b": 88}}}
     messages = [

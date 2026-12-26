@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""DeepSeek-V4 flex attention above a measured key length; sink exact via logsumexp; eager failures
-latch per shape; UNSLOTH_SPARSE_ATTN_FLEX=0 forces eager, 1 adds sm80+ with 160 KB+ smem."""
+"""DeepSeek-V4 flex attention; UNSLOTH_SPARSE_ATTN_FLEX=0 forces eager, 1 adds sm80+ GPUs with 160 KB+ smem."""
 
 __all__ = ["patch_deepseek_v4_sparse_flex", "DEEPSEEK_V4_FLEX_STATS"]
 
@@ -30,9 +16,9 @@ from .utils import logger
 DEEPSEEK_V4_FLEX_STATS = {"flex": 0, "eager": 0}
 
 _BLOCK = 128
-# Decode (one query) never benefits; chunked prefill of a few queries over a long cache does.
+# Decode (one query) never benefits; chunked prefill over a long cache does.
 _MIN_Q_LEN = 16
-# Tuned for head_dim 512: 32x32 tiles, 8 warps, 1 stage; 64-wide tiles fault with a misaligned address at this head dim.
+# Tuned for head_dim 512, where 64-wide tiles fault with a misaligned address.
 _KERNEL_OPTIONS = {
     "BLOCK_M": 32,
     "BLOCK_N": 32,
@@ -42,14 +28,11 @@ _KERNEL_OPTIONS = {
     "BLOCK_N2": 32,
     "num_warps": 8,
     "num_stages": 1,
-    # torch 2.10 sends queries under 128 to the decoding kernel, which asserts S * groups <= BLOCK_M (32).
+    # torch 2.10 sends queries under 128 to the decoding kernel, which asserts S * groups <= BLOCK_M.
     "FORCE_USE_FLEX_ATTENTION": True,
 }
-# Stride-0 expansion of the single KV head: grouped-query packing (64:1) took 180-210 ms.
 _CSA = "compressed_sparse_attention"
-# Minimum key length (sliding + compressed) per GPU for flex: H100 and B200 4096 for every layer type; A100 4096 for
-# HCA/sliding, 8192 for CSA (flex is slower below); ~101 KB shared-memory cards, T4 and ROCm stay eager;
-# UNSLOTH_SPARSE_ATTN_FLEX_MIN_KEYS=N replaces every threshold.
+# Minimum key length (sliding + compressed) per CUDA major; UNSLOTH_SPARSE_ATTN_FLEX_MIN_KEYS=N overrides all.
 _MIN_KEYS = {
     9: {None: 4096},
     10: {None: 4096},
@@ -60,14 +43,13 @@ _MIN_SHARED_MEMORY = 160 * 1024
 
 _FLEX = None
 _DEVICE_OK = {}
-# _failure_key -> error for shape classes whose flex call or backward probe failed.
 _FAILED = {}
-# Looked up once: find_spec is skipped by dynamo, and the first call can come from inside a compiled graph.
+# Looked up at import: dynamo skips find_spec inside a compiled graph.
 _HAS_TRITON = importlib.util.find_spec("triton") is not None
 
 
 def _transformers_tested():
-    """Checked on transformers 5.17 to 5.20; the V4 attention and compressor contract is newer than the first DeepSeek-V4 release, so gate on version 5.17 or later."""
+    """The V4 attention contract is newer than the first DeepSeek-V4 release."""
     try:
         import transformers
         from packaging.version import Version
@@ -77,7 +59,7 @@ def _transformers_tested():
 
 
 def _torch_tested():
-    """Measured on torch 2.10-2.14; older releases lack `BlockMask.from_kv_blocks(seq_lengths=)`."""
+    """Older torch lacks BlockMask.from_kv_blocks(seq_lengths=)."""
     try:
         import inspect
         from torch.nn.attention.flex_attention import BlockMask
@@ -97,22 +79,21 @@ def _count(key):
 
 
 def _compiled_flex():
-    # Built at install: set lazily inside a trace, the `_FLEX is None` guard recompiled the next call.
+    # Build at install: setting _FLEX inside a trace recompiles the next call.
     global _FLEX
     if _FLEX is None:
         from torch.nn.attention.flex_attention import flex_attention
-        # dynamic=None: static kernel for fixed lengths (faster); varying lengths turn dynamic.
         from unsloth_zoo.rocm_flex_static import rocm_static_flex
 
         def rocm_static_entry(query, key, value, *args, **kwargs):
             return flex_attention(query, key, value, *args, **kwargs)
-        # ROCm: calls whose backward will run get a static compile (symbolic lengths gave NaN grads on gfx1151).
+        # ROCm needs a static compile for backward: symbolic lengths gave NaN grads on gfx1151.
         _FLEX = rocm_static_flex(torch.compile(flex_attention), rocm_static_entry)
     return _FLEX
 
 
 def _device_thresholds(device, forced):
-    """{layer_type or None: minimum key length} for this device, or None when flex is off there."""
+    """Maps layer_type or None to the minimum key length; None when flex is off."""
     index = device.index if device.index is not None else torch.cuda.current_device()
     key = (index, forced)
     if key not in _DEVICE_OK:
@@ -121,14 +102,14 @@ def _device_thresholds(device, forced):
             if torch.version.hip is None and _HAS_TRITON:
                 props = torch.cuda.get_device_properties(index)
                 smem = getattr(props, "shared_memory_per_block_optin", 0)
-                # sm86 / sm89 report major 8 but have ~101 KB: the shared memory check keeps them out.
+                # sm86 / sm89 report major 8 but have ~101 KB, so this check keeps them out.
                 if smem >= _MIN_SHARED_MEMORY:
                     thresholds = _MIN_KEYS.get(props.major)
                     if thresholds is None and forced and props.major >= 8:
                         thresholds = {None: _FORCED_MIN_KEYS}
         except Exception:
             thresholds = None
-        # Cached from eager calls only: filled inside a trace, the dict guard recompiled the next call.
+        # Filling the cache inside a trace would recompile the next call.
         if torch.compiler.is_compiling():
             return thresholds
         _DEVICE_OK[key] = thresholds
@@ -147,8 +128,7 @@ def _min_keys(module, device, forced):
 
 def _flex_applies(module, query, key, value, attention_mask, dropout, kwargs):
     setting = _flex_setting()
-    # Uncompiled flex materialises every score, worse than eager; transformers records attention weights when
-    # config.output_attentions is set even without passing the kwarg.
+    # transformers records attention weights from config.output_attentions even without the kwarg.
     output_attentions = kwargs.get("output_attentions")
     if output_attentions is None:
         output_attentions = getattr(getattr(module, "config", None), "output_attentions", False)
@@ -156,7 +136,7 @@ def _flex_applies(module, query, key, value, attention_mask, dropout, kwargs):
         return False
     if key is not value or dropout:
         return False
-    # Flex under no_grad inside an enclosing compiled graph fails to lower (torch 2.14); eager is correct there.
+    # Flex under no_grad inside a compiled graph fails to lower (torch 2.14).
     if torch.compiler.is_compiling() and not torch.is_grad_enabled():
         return False
     if not (query.is_cuda and query.dtype in (torch.bfloat16, torch.float16)):
@@ -182,7 +162,7 @@ def _flex_applies(module, query, key, value, attention_mask, dropout, kwargs):
 
 
 def _pack(selected, num_blocks):
-    """Ascending block indices of `selected` [B, nq, nk] -> (count [B,1,nq], indices [B,1,nq,nk])."""
+    """Returns count [B,1,nq] and ascending indices [B,1,nq,nk]."""
     count = selected.sum(dim = -1, dtype = torch.int32)
     order = torch.arange(num_blocks, device = selected.device)
     indices = torch.where(selected, order, num_blocks).argsort(dim = -1, stable = True).to(torch.int32)
@@ -190,8 +170,7 @@ def _pack(selected, num_blocks):
 
 
 def deepseek_v4_block_mask(attention_mask, batch):
-    """Returns (BlockMask, bias or None) for additive [B|1,1,S,KV] mask: entries <= half the dtype
-    min (or -inf) hard-masked; others added as in eager; empty 128x128 tiles skipped."""
+    """Entries <= half the dtype min are hard-masked; others are added as bias."""
     from torch.nn.attention.flex_attention import BlockMask
     from unsloth_zoo.flex_attention.sparse import additive_bias_present
 
@@ -201,7 +180,6 @@ def deepseek_v4_block_mask(attention_mask, batch):
     visible = attention_mask[:, 0] > torch.finfo(attention_mask.dtype).min / 2
     table = attention_mask.new_zeros((attention_mask.shape[0], nq * _BLOCK, nk * _BLOCK), dtype = torch.bool)
     table[:, :q_len, :kv_len] = visible
-    # Masks are 0 / min only; per-score bias is slow, so add only when present or compiling.
     bias = None
     if torch.compiler.is_compiling() or additive_bias_present(attention_mask[:, 0], visible, "deepseek_v4"):
         bias = attention_mask.new_zeros((attention_mask.shape[0], nq * _BLOCK, nk * _BLOCK))
@@ -264,7 +242,7 @@ def _failure_key(query):
 
 
 def _flex_or_none(module, query, key, attention_mask, scaling):
-    """Flex output, or None after a (latched) failure so the caller runs eager. Not caught while traced."""
+    """None after a latched failure, so the caller runs eager; not caught while traced."""
     args = (module, query, key, attention_mask, scaling)
     if torch.compiler.is_compiling():
         return deepseek_v4_flex_attention(*args)
@@ -309,8 +287,6 @@ def patch_deepseek_v4_sparse_flex():
     original = getattr(modeling, "eager_attention_forward", None)
     if original is None or getattr(original, "_unsloth_deepseek_v4_flex", False):
         return
-    # DeepseekV4Attention resolves the module global per call, so the dispatcher sees every call that
-    # transformers would have sent to eager.
     modeling.eager_attention_forward = _make_attention_forward(original)
     _compiled_flex()
     if UNSLOTH_ENABLE_LOGGING:

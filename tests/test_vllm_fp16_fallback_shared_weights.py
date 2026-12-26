@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""FORCE_FLOAT32 family on a GPU without bf16: the loader asks for bf16, vLLM runs fp16, and the rebuilt
-model must keep vLLM's fp16 tensors instead of a second, unshared copy."""
 
 import os
 import sys
@@ -63,7 +47,7 @@ def test_bf16_request_over_vllm_fp16_keeps_every_weight_shared(monkeypatch):
         for name in ("gate_up_proj", "down_proj"):
             shared = quant_state_dict[f"model.layers.1.mlp.experts.{name}"]
             assert getattr(experts, name).data_ptr() == shared.data_ptr(), name
-    # transformers 4.x keeps per-expert Linears; vLLM never hands those keys over, so they are not checked.
+    # transformers 4.x keeps per-expert Linears; vLLM never hands those keys over.
     copied = [
         name for name, param in model.named_parameters()
         if name in quant_state_dict and param.data_ptr() != quant_state_dict[name].data_ptr()

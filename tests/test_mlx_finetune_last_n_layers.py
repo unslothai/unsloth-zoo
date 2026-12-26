@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""finetune_last_n_layers opts into mlx-lm's last-N LoRA; default None keeps LoRA on all layers."""
 
 from __future__ import annotations
 
@@ -33,7 +18,6 @@ def _install_shim():
 
 
 def test_get_peft_model_has_finetune_last_n_layers_param():
-    """The parameter exists and defaults to None (= all layers)."""
     from unsloth_zoo.mlx.loader import FastMLXModel
     sig = inspect.signature(FastMLXModel.get_peft_model)
     assert "finetune_last_n_layers" in sig.parameters
@@ -41,7 +25,6 @@ def test_get_peft_model_has_finetune_last_n_layers_param():
 
 
 def test_get_peft_model_passes_finetune_last_n_layers_through(monkeypatch):
-    """linear_to_lora_layers is patched to record the num_layers it gets; the test asserts that value."""
     import unsloth_zoo.mlx.loader as loader_mod
 
     class FakeLayer: pass
@@ -53,7 +36,7 @@ def test_get_peft_model_passes_finetune_last_n_layers_through(monkeypatch):
         _is_vlm_model = False
         def freeze(self): pass
         def unfreeze(self, **kwargs): pass
-        # The trainable-parameter summary at the end of get_peft_model walks these; empty trees keep the count at 0 without touching the asserts.
+        # get_peft_model's parameter summary walks these.
         def parameters(self): return {}
         def trainable_parameters(self): return {}
 
@@ -71,7 +54,6 @@ def test_get_peft_model_passes_finetune_last_n_layers_through(monkeypatch):
     monkeypatch.setattr(L, "_apply_mlx_lora_initialization", lambda m, init: None)
     monkeypatch.setattr(L, "linear_to_lora_layers", fake_linear_to_lora_layers)
 
-    # Case 1: default (None) -> all 8 layers
     captured["calls"].clear()
     loader_mod.FastMLXModel.get_peft_model(
         FakeModel(),
@@ -84,7 +66,6 @@ def test_get_peft_model_passes_finetune_last_n_layers_through(monkeypatch):
     )
     assert captured["calls"] == [8]
 
-    # Case 2: finetune_last_n_layers=5 -> 5 layers
     captured["calls"].clear()
     loader_mod.FastMLXModel.get_peft_model(
         FakeModel(),
@@ -98,7 +79,6 @@ def test_get_peft_model_passes_finetune_last_n_layers_through(monkeypatch):
     )
     assert captured["calls"] == [5]
 
-    # Case 3: finetune_last_n_layers > actual layer count -> clamp to total
     captured["calls"].clear()
     loader_mod.FastMLXModel.get_peft_model(
         FakeModel(),
@@ -107,12 +87,11 @@ def test_get_peft_model_passes_finetune_last_n_layers_through(monkeypatch):
         finetune_language_layers=True,
         finetune_attention_modules=True,
         finetune_mlp_modules=True,
-        finetune_last_n_layers=999,  # exceeds layer count
+        finetune_last_n_layers=999,
         use_gradient_checkpointing=False,
     )
     assert captured["calls"] == [8]
 
-    # Case 4: finetune_last_n_layers=0 or negative -> clamp to 1
     captured["calls"].clear()
     loader_mod.FastMLXModel.get_peft_model(
         FakeModel(),

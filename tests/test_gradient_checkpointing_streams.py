@@ -1,26 +1,11 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Smart GC offload on non-default streams (incl. UNSLOTH_GC_PREFETCH=1) must match a non-checkpointed stack; torch.cuda._sleep per layer exposes unordered copies."""
 
 import pytest
 import torch
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
-# Pre-Ampere GPUs have no BF16 compute; the production initializer falls back to FP16 the same way.
+# Pre-Ampere GPUs have no BF16 compute, so use FP16.
 DTYPE = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
 
 HIDDEN = 1024
@@ -152,7 +137,7 @@ def test_prefetch_engages_and_is_consumed_once(smart_gc):
     _run([None] * n_steps, _inputs(n_steps), checkpointed = True, sleep = False)
     stats = smart_gc.GC_PREFETCH_STATS
     assert smart_gc.USE_DOUBLE_BUFFER, "double buffering did not turn on"
-    # Steps 1..3 offload N_LAYERS - 1 inputs (last layer stays resident); every backward but the lowest prefetches the next, so N_LAYERS - 2 per step.
+    # N_LAYERS - 2 prefetches per step: the last input stays resident, the lowest backward issues none.
     assert stats["issued"] == (n_steps - 1) * (N_LAYERS - 2), stats
     assert stats["consumed"] == stats["issued"], stats
     assert stats["dropped"] == 0, stats

@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""GLM-5.3-Flash's bounded KDA gates use the fla safe_gate path (upstream fla 1242 and 1554 backported); Kimi-Linear,
-unbounded configs and unsupported hosts keep safe_gate=False."""
+"""GLM-5.3-Flash's bounded KDA gates use fla safe_gate; Kimi-Linear and unbounded configs do not."""
 
 import importlib.util
 import os
@@ -32,7 +31,7 @@ def _gpu_ok():
     import triton
     from packaging.version import Version
     if getattr(torch.version, "hip", None) is not None:
-        return False  # fla_vendor withholds fla.ops.kda on ROCm and never routes safe_gate there
+        return False
     return torch.cuda.get_device_capability() >= (8, 0) and Version(triton.__version__) >= Version("3.6.0")
 
 
@@ -41,8 +40,7 @@ _GPU = pytest.mark.skipif(not _gpu_ok(), reason = "safe_gate needs the vendored 
 
 def test_fla_1242_and_1554_are_backported():
     code = (VENDORED / "ops" / "kda" / "chunk_intra.py").read_text()
-    # 1242: the diagonal anchor is the block's first gate minus a fixed shift, never a later token.
-    # Forward sub-chunk kernel + the backward safe_gate kernel (one shared diagonal since fla #1869).
+    # fla 1242: the anchor is the first gate minus a fixed shift; one diagonal each in forward and backward.
     assert code.count("b_gn = b_gn - 0.5 * (BC - 1) * GATE_SHIFT") == 2
     assert "min(BC//2, T - i_ti - 1)" not in code and "min(BC // 2, T - i_ti - 1)" not in code
     assert code.count("GATE_SHIFT=(-lower_bound if lower_bound is not None else 2.) * RCP_LN2") == 1
@@ -53,7 +51,7 @@ def test_fla_1242_and_1554_are_backported():
 
 
 def _fake_glm5(monkeypatch, hardware = True):
-    """Fake glm5_next module whose chunk_kimi_delta_attention closes over `implementation` like transformers' kernel-hub fallback wrapper."""
+    """Fake glm5_next wrapper closing over `implementation` like transformers' kernel-hub fallback."""
     import types
     seen = []
 
@@ -107,7 +105,7 @@ def test_mixed_bounds_kill_switch_and_hardware_disable(monkeypatch):
 def test_explicit_safe_gate_and_torch_fallback_untouched(monkeypatch):
     module, _, seen = _fake_glm5(monkeypatch)
     fla_vendor._glm5_record_kda_bound(-5.0)
-    module.chunk_kimi_delta_attention(1, safe_gate = False)  # an explicit caller choice wins
+    module.chunk_kimi_delta_attention(1, safe_gate = False)
     assert seen == [(False, -5.0)]
     module, _, seen = _fake_glm5(monkeypatch)
     cell = fla_vendor._hub_implementation_cell(module.chunk_kimi_delta_attention)

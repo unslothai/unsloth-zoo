@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Kaggle detection, GGUF disk sizing and the /tmp redirect, run without torch or GPU; IS_KAGGLE_ENVIRONMENT must not
-fire on Kaggle CLI credentials; GGUF peak is merge plus intermediate plus quants; KAGGLE_TMP and KAGGLE_WORKING point
-at a scratch tree."""
 
 import importlib.util
 import os
@@ -30,7 +13,6 @@ GB = 1024**3
 
 
 def _load_disk_utils():
-    """Fresh module object per test, so monkeypatched globals never leak."""
     spec = importlib.util.spec_from_file_location("_unsloth_disk_utils_under_test", _MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -44,7 +26,6 @@ def disk_utils():
 
 @pytest.fixture
 def kaggle_tree(tmp_path, disk_utils, monkeypatch):
-    """A fake Kaggle filesystem: /kaggle/working and /tmp, both under tmp_path."""
     working = tmp_path / "kaggle" / "working"
     tmp = tmp_path / "tmp"
     working.mkdir(parents = True)
@@ -59,7 +40,7 @@ def kaggle_tree(tmp_path, disk_utils, monkeypatch):
 
 
 def _fake_free(disk_utils, monkeypatch, sizes):
-    """Reports sizes[path] as free bytes, falling through to the real answer; the longest matching prefix wins, so a subdirectory inherits its parent's free space."""
+    """The longest matching path prefix wins, so a subdirectory inherits its parent's free space."""
     real = disk_utils.free_bytes
 
     def fake(path):
@@ -83,7 +64,6 @@ class TestKaggleDetection:
         assert disk_utils.is_kaggle_environment() is True
 
     def test_kaggle_cli_credentials_are_not_a_kernel(self, disk_utils, kaggle_tree, monkeypatch):
-        """The old check's false positive: a laptop with Kaggle CLI credentials (KAGGLE_USERNAME, KAGGLE_KEY) and no KAGGLE_KERNEL_RUN_TYPE was detected as Kaggle."""
         monkeypatch.delenv("KAGGLE_KERNEL_RUN_TYPE", raising = False)
         monkeypatch.setenv("KAGGLE_USERNAME", "datadinosaur")
         monkeypatch.setenv("KAGGLE_KEY", "0" * 32)
@@ -93,14 +73,12 @@ class TestKaggleDetection:
     def test_kernel_run_type_without_kaggle_dir_is_not_a_kernel(
         self, disk_utils, tmp_path, monkeypatch
     ):
-        """Half the signal is not the signal. Guards against a stray export."""
         monkeypatch.setenv("KAGGLE_KERNEL_RUN_TYPE", "Batch")
         monkeypatch.setattr(disk_utils, "KAGGLE_WORKING", str(tmp_path / "absent"))
         monkeypatch.delenv("UNSLOTH_IS_KAGGLE", raising = False)
         assert disk_utils.is_kaggle_environment() is False
 
     def test_kaggle_dir_without_run_type_is_not_a_kernel(self, disk_utils, tmp_path, monkeypatch):
-        """The other half. A /kaggle/working left behind by a docker mount."""
         working = tmp_path / "kaggle" / "working"
         working.mkdir(parents = True)
         monkeypatch.setattr(disk_utils, "KAGGLE_WORKING", str(working))
@@ -133,7 +111,6 @@ class TestKaggleDetection:
         assert disk_utils.is_kaggle_environment() is False
 
     def test_colab_is_not_kaggle_even_with_a_kaggle_dir(self, disk_utils, kaggle_tree, monkeypatch):
-        """Colab notebooks that pip install kaggle and export credentials."""
         monkeypatch.delenv("KAGGLE_KERNEL_RUN_TYPE", raising = False)
         monkeypatch.setenv("COLAB_GPU", "1")
         monkeypatch.setenv("KAGGLE_USERNAME", "someone")
@@ -211,11 +188,10 @@ class TestLogicalSize:
         model = _FakeModel(
             [_FakeParam(1_000_000, quantized = True), _FakeParam(100_000, quantized = False)]
         )
-        # The bug: sum(p.numel()) would be 600_000, giving 1.2MB not 2.2MB.
         assert disk_utils.model_16bit_bytes(model) == 2 * 1_100_000
 
     def test_mxfp4_blocks_are_worth_twice_their_bytes(self, disk_utils):
-        """gpt-oss MXFP4 has no quant_state, so numel() is half the truth; blocks count twice."""
+        """gpt-oss MXFP4 has no quant_state, so numel() counts only half of each block."""
         blocks = _MXFP4Param(90_000_000)
         assert (
             disk_utils.logical_numel(blocks, "model.layers.0.mlp.experts.gate_up_proj_blocks")
@@ -224,7 +200,6 @@ class TestLogicalSize:
         assert (
             disk_utils.logical_numel(_MXFP4Param(5_625_000), "…experts.gate_up_proj_scales") == 0
         )
-        # Nameless (the plain `parameters()` fallback) must not double anything.
         assert disk_utils.logical_numel(blocks) == 90_000_000
 
     def test_a_packed_mxfp4_model_is_not_under_counted_by_half(self, disk_utils):
@@ -235,7 +210,6 @@ class TestLogicalSize:
                 "model.layers.0.self_attn.q_proj.weight": _FakeParam(4_000_000, quantized = False),
             }
         )
-        # Believing numel() gives 99.6M and sizes the merge at half the disk.
         assert disk_utils.model_logical_numel(model) == 184_000_000
 
     def test_a_model_without_named_parameters_still_measures(self, disk_utils):
@@ -252,8 +226,7 @@ class TestLogicalSize:
 
 class TestGGUFEstimate:
     def test_peak_is_merge_plus_intermediate_plus_quants(self, disk_utils):
-        """Under-estimate: a 7B to q4_k_m writes a 14GB merge, a 14GB f16 GGUF and a ~4.3GB quant, and the first two are
-        not deleted first; two copies (28GB) is below the 32GB floor."""
+        """The merge and f16 GGUF are not deleted before the quant is written."""
         n = 7_000_000_000
         need = disk_utils.estimate_gguf_export_bytes(
             n_parameters = n, quantization_methods = ["q4_k_m"], first_conversion = "f16"
@@ -264,7 +237,6 @@ class TestGGUFEstimate:
         assert need == expected
 
     def test_single_pass_export_skips_the_intermediate(self, disk_utils):
-        """q8_0 alone converts straight through, so there is no f16 middle."""
         n = 1_000_000_000
         need = disk_utils.estimate_gguf_export_bytes(
             n_parameters = n, quantization_methods = ["q8_0"], first_conversion = "q8_0"
@@ -282,7 +254,7 @@ class TestGGUFEstimate:
         assert two - one == int(n * 5.7 / 8)
 
     def test_a_convert_only_export_still_counts_the_file_it_writes(self, disk_utils):
-        """A GGUF must be written before it can be deleted, so no export peaks below merge plus first conversion."""
+        """A GGUF must be written before it can be deleted."""
         n = 1_000_000_000
         need = disk_utils.estimate_gguf_export_bytes(
             n_parameters = n, quantization_methods = [], first_conversion = "f16"
@@ -314,7 +286,6 @@ class TestGGUFEstimate:
         )
 
     def test_unknown_quant_is_sized_high_not_low(self, disk_utils):
-        """Guessing small is the failure this module exists to prevent."""
         assert disk_utils.gguf_bits_per_weight("q4_k_xxl_2027") == disk_utils.gguf_bits_per_weight("q8_0")
 
     def test_unmeasurable_returns_zero(self, disk_utils):
@@ -335,7 +306,6 @@ class TestGGUFEstimate:
         assert with_cache - without == n * 2
 
     def test_the_three_failing_rows_are_now_caught(self, disk_utils):
-        """Gemma4 31B export failed on 174GB: 62GB pre-warm + 62GB merge; pre-warm now dropped."""
         n = 31_000_000_000
         free = 174 * GB
         old_style = 2 * n * 2 + 2 * GB
@@ -351,7 +321,6 @@ class TestGGUFEstimate:
         assert old_style < free, "the old estimate let this through, which is the bug"
         assert three < free, "three copies still let it through"
         assert four > free, "the full peak has to be caught"
-        # The export does fit without the pre-warm, so refusing outright is wrong.
         assert three < free
 
 
@@ -372,7 +341,6 @@ class TestKaggleTmpRedirect:
     def test_message_says_where_and_that_tmp_is_not_saved(
         self, disk_utils, kaggle_tree, monkeypatch
     ):
-        """/tmp is scratch on Kaggle. A user who is told nothing loses the model."""
         working, tmp = kaggle_tree
         _fake_free(disk_utils, monkeypatch, {working: 19 * GB, tmp: 1000 * GB})
         target, message = disk_utils.kaggle_tmp_redirect("model", need_bytes = 34 * GB)
@@ -380,7 +348,6 @@ class TestKaggleTmpRedirect:
         assert "not saved as kernel output" in message.lower()
 
     def test_absolute_path_is_never_moved(self, disk_utils, kaggle_tree, monkeypatch):
-        """A caller who named a directory gets that directory, full stop."""
         working, tmp = kaggle_tree
         _fake_free(disk_utils, monkeypatch, {working: 19 * GB, tmp: 1000 * GB})
         explicit = str(working / "my_export")
@@ -408,7 +375,6 @@ class TestKaggleTmpRedirect:
     def test_tmp_cannot_hold_it_either_so_nothing_moves(
         self, disk_utils, kaggle_tree, monkeypatch
     ):
-        """Moving files somewhere that fails just the same helps nobody."""
         working, tmp = kaggle_tree
         _fake_free(disk_utils, monkeypatch, {working: 19 * GB, tmp: 20 * GB})
         target, message = disk_utils.kaggle_tmp_redirect("model", need_bytes = 500 * GB)
@@ -442,7 +408,6 @@ class TestKaggleTmpRedirect:
         assert os.path.abspath(target).startswith(os.path.abspath(str(tmp)))
 
     def test_no_need_and_no_force_means_no_move(self, disk_utils, kaggle_tree, monkeypatch):
-        """Without a size to compare against there is nothing to justify a move."""
         working, tmp = kaggle_tree
         _fake_free(disk_utils, monkeypatch, {working: 19 * GB, tmp: 1000 * GB})
         target, message = disk_utils.kaggle_tmp_redirect("model", need_bytes = 0)

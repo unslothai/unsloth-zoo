@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UnslothCheckpointFunction (UCF) only runs on the reentrant path. Relies on torch treating use_reentrant=None
-as reentrant (warning, not error) and looking CheckpointFunction up at call time (torch 2.15 `_checkpoint_impl`),
-and on unsloth_checkpoint forcing reentrant since transformers 5.x passes use_reentrant=False."""
+"""UCF runs only on the reentrant path; use_reentrant=None must mean reentrant."""
 
 import warnings
 
@@ -27,7 +12,6 @@ import torch.utils.checkpoint as torch_checkpoint
 
 @pytest.fixture
 def counted(monkeypatch):
-    """Stand-in for UCF: torch's reentrant Function, counting how often the reentrant path takes it."""
     calls = []
     original = torch_checkpoint.CheckpointFunction
 
@@ -85,7 +69,7 @@ def test_gradient_checkpointing_enable_default_and_the_unsloth_checkpoint_swap(c
     model.gradient_checkpointing_enable()
     _step(model)
     major = int(transformers.__version__.split(".")[0])
-    # transformers 5.x defaults to use_reentrant=False (bypasses UCF); 4.57 to True.
+    # transformers 5.x defaults to use_reentrant=False, bypassing UCF.
     assert (len(counted) > 0) == (major < 5), (transformers.__version__, counted)
 
     counted.clear()

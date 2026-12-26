@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """TORCHELASTIC_USE_AGENT_STORE makes the tcp:// rendezvous hang, so load_vllm uses external_launcher."""
 
@@ -38,7 +25,7 @@ def test_launch_info_needs_every_torchrun_variable():
         assert vu._torchrun_launch_info(partial) is None, key
     assert vu._torchrun_launch_info({**_TORCHRUN_ENV, "RANK": "x"}) is None
     assert vu._torchrun_launch_info({}) is None
-    # A hand-set single process (no torchrun) keeps vLLM's executor; torchrun --nproc-per-node 1 does not.
+    # A hand-set single process keeps vLLM's executor; torchrun --nproc-per-node 1 does not.
     single = {**_TORCHRUN_ENV, "RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}
     assert vu._torchrun_launch_info(single) is None
     assert vu._torchrun_launch_info({**single, "TORCHELASTIC_RUN_ID": "abc"}) == (0, 0, 1)
@@ -90,7 +77,6 @@ def test_scoped_environ_restores_set_and_absent_keys(monkeypatch):
 
 
 def test_load_vllm_wires_the_helper_before_the_engine():
-    """Source check: the helper runs before the EngineArgs filter, and LLM() sits in the scoped env."""
     src = (_ROOT / "unsloth_zoo" / "vllm_utils.py").read_text(encoding = "utf-8")
     body = src[src.index("def load_vllm("):]
     body = body[: body.index("\ndef ", 10)]
@@ -119,7 +105,7 @@ def _torchrun(tmp_path, code, nproc = 2, timeout = 180):
 
 
 def test_external_launcher_joins_the_torchrun_group_under_gloo(tmp_path):
-    """Two torchrun ranks: one world of 2 (not two worlds of 1), agent-store flag untouched, seeds offset."""
+    """One world of 2, not two worlds of 1."""
     r = _torchrun(tmp_path, """
         import json, os, sys
         import torch.distributed as dist
@@ -190,7 +176,6 @@ def test_save_lora_under_ddp_writes_through_a_private_folder(tmp_path, monkeypat
     assert os.path.exists(os.path.join(target, "adapter_config.json"))
     assert sorted(os.listdir(tmp_path)) == ["grpo_saved_lora"]
 
-    # A push still goes out from whichever rank the user calls it on, under the real path.
     vu.save_lora(FakeModel(), target, push_to_hub = True)
     assert calls[-1][0] == target and calls[-1][1] is True
 

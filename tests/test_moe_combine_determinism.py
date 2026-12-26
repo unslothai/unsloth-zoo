@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MoE top_k combine is reproducible (CUDA atomics), equals a float64 sum, and casts after."""
 
 import pytest
 import torch
@@ -31,7 +16,6 @@ def _make_case(num_tokens, top_k, hidden, num_experts, dtype, device, seed = 0):
 
 
 def _index_add_reference(permuted, sorted_indices, num_tokens, top_k, hidden, dtype):
-    """The original spelling, kept here as the thing we must agree with."""
     token_indices = sorted_indices // top_k
     out = torch.zeros((num_tokens, hidden), dtype = dtype, device = permuted.device)
     out.index_add_(0, token_indices, permuted.to(dtype))
@@ -52,13 +36,13 @@ def test_combine_matches_index_add_exactly_in_float64(top_k):
         permuted, sorted_indices, num_tokens, top_k, hidden, torch.float64,
     )
     assert got.shape == want.shape == (num_tokens, hidden)
-    # float64 with a few addends makes both orderings exact, so require equality rather than a tolerance that would accept a wrong-but-close reduction.
+    # float64 sums of so few addends are exact.
     torch.testing.assert_close(got, want, rtol = 0, atol = 1e-12)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "atomics are a CUDA property")
 def test_combine_is_bitwise_reproducible_in_bf16():
-    # Large hidden dim and top_k > 1 so many threads contend for the same output rows, the contention that made the old index_add_ drift.
+    # Large hidden and top_k > 1 make threads contend for output rows.
     num_tokens, top_k, hidden, num_experts = 4096, 4, 1024, 128
     sorted_indices, permuted = _make_case(
         num_tokens, top_k, hidden, num_experts, torch.bfloat16, "cuda",
@@ -74,7 +58,7 @@ def test_combine_is_bitwise_reproducible_in_bf16():
 
 
 def test_combine_covers_every_slot_exactly_once():
-    """Combine assumes a permutation; one that dropped or doubled slots would look plausible on random data, so a counting case pins it."""
+    """A non-permutation looks plausible on random data, so count with ones."""
     num_tokens, top_k, hidden, num_experts = 32, 4, 8, 7
     device = "cuda" if torch.cuda.is_available() else "cpu"
     sorted_indices, _ = _make_case(
@@ -96,7 +80,6 @@ def _inverse_permutation(sorted_indices):
 
 
 def test_combine_casts_to_out_dtype_after_the_sum_not_before():
-    """fp32 summands, bf16 output: cast after the sum, rounding once as transformers' grouped_mm does."""
     num_tokens, top_k, hidden, num_experts = 512, 4, 64, 16
     device = "cuda" if torch.cuda.is_available() else "cpu"
     sorted_indices, permuted = _make_case(
@@ -126,7 +109,7 @@ def test_combine_casts_to_out_dtype_after_the_sum_not_before():
 
 
 def test_combine_rejects_a_non_permutation():
-    """ValueError, not assert: python -O strips asserts; short sorted_indices reads wrong rows."""
+    """ValueError, not assert: python -O strips asserts."""
     num_tokens, top_k, hidden, num_experts = 32, 4, 8, 7
     device = "cuda" if torch.cuda.is_available() else "cpu"
     sorted_indices, permuted = _make_case(
@@ -139,14 +122,12 @@ def test_combine_rejects_a_non_permutation():
 
 
 def test_combine_gradient_matches_the_index_add_form():
-    """Forward match is not enough: grads must equal index_add_ exactly in every dtype."""
     num_tokens, top_k, hidden, num_experts = 512, 4, 64, 16
     device = "cuda" if torch.cuda.is_available() else "cpu"
     for dtype in (torch.float64, torch.float32, torch.bfloat16):
         sorted_indices, permuted = _make_case(
             num_tokens, top_k, hidden, num_experts, dtype, device,
         )
-        # One upstream gradient shared by both arms, or the comparison is meaningless.
         upstream = torch.randn(num_tokens, hidden, dtype = dtype, device = device)
 
         ours = permuted.clone().requires_grad_(True)

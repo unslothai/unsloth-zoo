@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Regression guards for upstream-pinned MLX/Apple-Silicon/accelerator symbols; CPU-runnable."""
 
 from __future__ import annotations
 
@@ -29,13 +14,9 @@ import torch
 
 
 def test_xpu_partial_build_all_three_helpers_silent_no_op():
-    """The three device_type helpers must no-op, not raise AttributeError, on a partial torch.xpu
-    lacking synchronize/empty_cache/is_bf16_supported (e08c1df, 35dc451, d631837)."""
     from unsloth_zoo import device_type as dt
 
     class PartialXpu:
-        """Mimics the upstream IPEX dev build where torch.xpu.is_available is True but synchronize / empty_cache /
-        is_bf16_supported are missing; pre-fix this raised AttributeError mid-GGUF-export."""
         def is_available(self):
             return True
 
@@ -50,11 +31,7 @@ def test_xpu_partial_build_all_three_helpers_silent_no_op():
         assert dt.device_is_bf16_supported() is False
 
 
-# _active_merge_device() takes no args and cascades cuda, xpu, mps, cpu; pre-fix _active_merge_device(W) silently
-# dropped MPS and leaked W.device.index across families (fd58aa1, 70b93ad).
-
 def test_active_merge_device_mps_branch_pinned():
-    """_active_merge_device() must return 'mps' on Apple Silicon with no cuda or xpu; routing through DEVICE_TYPE_TORCH broke the MLX on-host LoRA merge."""
     from unsloth_zoo.saving_utils import _active_merge_device
 
     _active_merge_device.cache_clear()
@@ -98,12 +75,8 @@ class _NullCtx:
     def __exit__(self, *a): return False
 
 
-# Pre-fix the five MoE expert helpers fell back to CPU on XPU via hardcoded .to('cuda', ...); 2564f39 introduced the routing and fd58aa1 made the helper no-arg.
-
 def test_moe_expert_merges_call_active_merge_device():
-    """Five MoE expert merge helpers must route .to() through _active_merge_device(); hardcoded cuda or
-    DEVICE_TYPE_TORCH drops MPS/XPU (2564f39); after unsloth-zoo 647 gate/up delegate to
-    _merge_moe_gate_or_up_expert, so the check also follows the sibling _merge_moe_* helpers they forward to."""
+    """Also follows forwarded _merge_moe_* helpers: gate/up delegate after unsloth-zoo 647."""
     import inspect
     import re
     import unsloth_zoo.saving_utils as su
@@ -118,7 +91,6 @@ def test_moe_expert_merges_call_active_merge_device():
     _helper_call_re = re.compile(r"\b(_merge_moe_[A-Za-z0-9_]+)\(")
 
     def _effective_source(name: str, seen: set) -> str:
-        """Entry point source plus sibling _merge_moe_* helpers; one level, zoo never chains."""
         if name in seen:
             return ""
         seen.add(name)
@@ -151,17 +123,16 @@ def test_moe_expert_merges_call_active_merge_device():
         )
 
 
-# Deprecated mx.metal.set_* forms warn each run (70b93ad); shim exposes both, so pin source.
+# The shim exposes both mx.set_* and mx.metal.set_* forms, so pin the source.
 
 def test_mlx_trainer_uses_modern_memory_apis_only():
-    """Use mx.set_* APIs; deprecated mx.metal.set_* forms re-add a warning fixed in 70b93ad."""
     import importlib.util
     import pathlib
 
     pkg_root = pathlib.Path(
         importlib.util.find_spec("unsloth_zoo").submodule_search_locations[0]
     )
-    # MLX trainer moved from flat mlx_trainer.py to mlx/trainer.py in e6d8f7f; accept either layout so the test survives the rename.
+    # Accept either MLX trainer layout: mlx_trainer.py moved to mlx/trainer.py in e6d8f7f.
     candidates = [pkg_root / "mlx" / "trainer.py", pkg_root / "mlx_trainer.py"]
     mlx_trainer_path = next((c for c in candidates if c.is_file()), None)
     assert mlx_trainer_path is not None, (
@@ -184,11 +155,7 @@ def test_mlx_trainer_uses_modern_memory_apis_only():
         assert modern in src, f"Expected modern API {modern} missing from {mlx_trainer_path.name}"
 
 
-# Commit 2053539: inverted gate, wrong install_*_stub name, _Noop.__call__ returned None.
-
 def test_apple_silicon_stub_injection_entrypoints_pinned():
-    """Commit 2053539 sub-bugs (a) and (b): init must gate stub injection on 'if _SKIP_GPU_INIT:' (not the negated form)
-    and call inject_into_sys_modules, not install_*_stub."""
     import importlib.util
     import pathlib
 
@@ -211,8 +178,6 @@ def test_apple_silicon_stub_injection_entrypoints_pinned():
 
 
 def test_stub_noop_call_raises_not_returns_none():
-    """Commit 2053539 sub-bug (c): _Noop.__call__ must raise NotImplementedError, not return None, so a stray bnb call
-    crashes loudly; __bool__ and hasattr must still work."""
     from unsloth_zoo.stubs import triton_stub, bitsandbytes_stub
 
     for mod in (triton_stub, bitsandbytes_stub):
@@ -226,7 +191,7 @@ def test_stub_noop_call_raises_not_returns_none():
             sub()
 
 
-# Reads sys.modules, not imports: both stubs seed sys.modules, so importing would surface the regression as an ImportError instead of a wrong verdict.
+# Reads sys.modules: importing a seeded stub would raise ImportError and not give a wrong verdict.
 _GATE_PROBE = """
 import json, sys
 if {hide_bitsandbytes}:
@@ -252,8 +217,6 @@ print(json.dumps({{
 def test_the_stub_gate_shadows_no_real_bitsandbytes_but_always_stubs_triton(
     tmp_path, bitsandbytes_installed,
 ):
-    """Runs the real gate in a fresh interpreter: shadowing a real bitsandbytes makes bnb-quantized checkpoints
-    unloadable; triton is always stubbed (no macOS wheel)."""
     import json
     import os
     import pathlib
@@ -262,7 +225,7 @@ def test_the_stub_gate_shadows_no_real_bitsandbytes_but_always_stubs_triton(
     import unsloth_zoo
 
     env = dict(os.environ)
-    # Forces the skip-GPU-init branch on a non-MLX host too, so this runs everywhere.
+    # Forces the skip-GPU-init branch on a non-MLX host too.
     env["UNSLOTH_ZOO_DISABLE_GPU_INIT"] = "1"
     path = [str(pathlib.Path(unsloth_zoo.__file__).parent.parent)]
     if bitsandbytes_installed:
@@ -277,7 +240,7 @@ def test_the_stub_gate_shadows_no_real_bitsandbytes_but_always_stubs_triton(
          _GATE_PROBE.format(hide_bitsandbytes = not bitsandbytes_installed)],
         capture_output = True, text = True, env = env, timeout = 300,
     )
-    # No skip on failure: the gate runs during import unsloth_zoo, so a crash in the code under test and a broken environment look the same.
+    # No skip on failure: a crash in the code under test looks like a broken environment.
     assert run.returncode == 0, f"gate probe failed:\n{run.stderr[-2000:]}"
     result = json.loads(run.stdout.strip().splitlines()[-1])
 
@@ -304,17 +267,15 @@ def test_real_bitsandbytes_available_distinguishes_a_stub_from_a_real_module():
 
 @pytest.mark.parametrize("installed", [True, False])
 def test_real_bitsandbytes_available_locates_without_importing(installed):
-    """Detection must not import bitsandbytes: importing it pulls in torch, on hosts that skip GPU init precisely to avoid that."""
     import builtins
 
     from unsloth_zoo.stubs import bitsandbytes_stub
 
-    # A real distribution has a loader-bearing spec; a loaderless spec means a namespace package, which is not an install.
+    # A loaderless spec means a namespace package, which is not an install.
     spec = types.SimpleNamespace(loader = object()) if installed else None
     real_import = builtins.__import__
 
     def guarded_import(name, *a, **kw):
-        # Catches a plain `import bitsandbytes` too, not just importlib.import_module.
         assert not name.startswith("bitsandbytes"), f"must not import {name}"
         return real_import(name, *a, **kw)
 
@@ -335,14 +296,13 @@ def test_real_bitsandbytes_available_locates_without_importing(installed):
 
 
 def test_a_namespace_bitsandbytes_directory_is_not_a_real_install(tmp_path):
-    """A bare bitsandbytes/ dir with no __init__.py gives a loaderless namespace spec, not an install; treating it as found leaves neither wheel nor stub."""
     from unsloth_zoo.stubs import bitsandbytes_stub
 
     (tmp_path / "bitsandbytes").mkdir()
     saved = {k: v for k, v in sys.modules.items() if k.startswith("bitsandbytes")}
     for k in saved:
         del sys.modules[k]
-    # A regular package later on sys.path beats a namespace portion, so an installed wheel on this runner would mask the case under test.
+    # A regular package later on sys.path beats a namespace portion and would mask this case.
     saved_path = list(sys.path)
     sys.path[:] = [str(tmp_path)] + [p for p in sys.path if "site-packages" not in p]
     try:
@@ -357,7 +317,6 @@ def test_a_namespace_bitsandbytes_directory_is_not_a_real_install(tmp_path):
 
 
 def _mlx_loader():
-    """Returns the MLX loader or skips: importing it pulls in mlx.core, and this file also runs in the Linux upstream lane, which installs no mlx."""
     pytest.importorskip("mlx")
     from unsloth_zoo.mlx import loader
 
@@ -384,7 +343,6 @@ def test_bitsandbytes_is_stubbed_only_reports_the_unsloth_stub():
 
 @contextlib.contextmanager
 def _bnb_modules(entries):
-    """Run with exactly ``entries`` as the resident bitsandbytes modules."""
     loader = _mlx_loader()
 
     saved = {k: v for k, v in sys.modules.items() if k.startswith("bitsandbytes")}
@@ -404,7 +362,6 @@ def _bnb_modules(entries):
 
 
 def test_lifting_the_bnb_stub_exposes_the_real_wheel_then_puts_the_stub_back():
-    """The swap must lift the stub, cache what the block imported, and restore."""
     loader = _mlx_loader()
 
     stub = types.ModuleType("bitsandbytes")
@@ -427,12 +384,12 @@ def test_lifting_the_bnb_stub_exposes_the_real_wheel_then_puts_the_stub_back():
                 "the stub's finder still serves bitsandbytes submodules, so the real "
                 "wheel would come back half stubbed"
             )
-            sys.modules["bitsandbytes"] = real          # stands in for the real import
-            sys.modules["bitsandbytes._ops"] = real_ops  # ... and its operator module
+            sys.modules["bitsandbytes"] = real
+            sys.modules["bitsandbytes._ops"] = real_ops
         assert sys.modules["bitsandbytes"] is stub, "the stub was not put back"
         assert "bitsandbytes.nn" in sys.modules, "a stub submodule was not put back"
         assert finder in sys.meta_path, "the stub's finder was not put back"
-        # Cache every bitsandbytes submodule, not just the root: re-importing one re-registers its torch operators and raises.
+        # Re-importing a bitsandbytes submodule re-registers its torch operators and raises.
         assert loader._REAL_BITSANDBYTES_MODULES["bitsandbytes"] is real
         assert loader._REAL_BITSANDBYTES_MODULES["bitsandbytes._ops"] is real_ops
 
@@ -443,7 +400,6 @@ def test_lifting_the_bnb_stub_exposes_the_real_wheel_then_puts_the_stub_back():
 
 
 def test_lifting_the_bnb_stub_is_a_no_op_when_no_stub_is_resident():
-    """Evicting a resident real bitsandbytes wheel makes the next import re-register its torch operators, which raises."""
     loader = _mlx_loader()
 
     real = types.ModuleType("bitsandbytes")
@@ -460,7 +416,7 @@ def test_lifting_the_bnb_stub_is_a_no_op_when_no_stub_is_resident():
             assert sys.meta_path == before_meta, (
                 "meta_path was disturbed with no stub to lift"
             )
-            # A dequant runs for minutes, so another thread may install a finder or finish a submodule import meanwhile; the lift must not drop those.
+            # Another thread may add a finder or submodule during a long dequant; the lift must keep them.
             sys.meta_path.insert(0, late_finder)
             sys.modules["bitsandbytes.functional"] = late_submodule
         assert sys.modules["bitsandbytes"] is real, "the real wheel was evicted on exit"
@@ -476,7 +432,6 @@ def test_lifting_the_bnb_stub_is_a_no_op_when_no_stub_is_resident():
 
 
 def test_lifting_the_bnb_stub_keeps_a_wheel_first_imported_inside_the_block():
-    """Cold path: detection never imports, so a dequant can be the first consumer; a restore that runs anyway would drop the wheel the block just imported."""
     loader = _mlx_loader()
 
     real = types.ModuleType("bitsandbytes")
@@ -485,7 +440,7 @@ def test_lifting_the_bnb_stub_keeps_a_wheel_first_imported_inside_the_block():
     with _bnb_modules({}):
         assert not [k for k in sys.modules if k.startswith("bitsandbytes")]
         with loader._lifted_bitsandbytes_stub():
-            sys.modules["bitsandbytes"] = real      # stands in for the first real import
+            sys.modules["bitsandbytes"] = real
             sys.modules["bitsandbytes._ops"] = ops
         assert sys.modules.get("bitsandbytes") is real, (
             "the wheel imported inside the block was evicted on exit"
@@ -494,7 +449,6 @@ def test_lifting_the_bnb_stub_keeps_a_wheel_first_imported_inside_the_block():
 
 
 def test_the_dequant_sees_the_real_wheel_not_the_stub(monkeypatch, tmp_path):
-    """The dequant must run inside the lift, not just have one available; otherwise it imports whatever is resident, which on a stubbed host is the stub."""
     import transformers
 
     loader = _mlx_loader()
@@ -516,7 +470,6 @@ def test_the_dequant_sees_the_real_wheel_not_the_stub(monkeypatch, tmp_path):
     class _FakeModelLoader:
         @staticmethod
         def from_pretrained(*a, **k):
-            # Dequantization gets its own key, since it is this call; a later tokenizer load seeing the real module must not stand in for it.
             seen["model_load"] = sys.modules.get("bitsandbytes")
             return _FakeModel()
 
@@ -528,8 +481,7 @@ def test_the_dequant_sees_the_real_wheel_not_the_stub(monkeypatch, tmp_path):
 
     monkeypatch.setattr(transformers, "AutoModelForCausalLM", _FakeModelLoader)
     monkeypatch.setattr(transformers, "AutoTokenizer", _FakeTokenizerLoader)
-    # The dequant saves its tokenizer through _load_mlx_tokenizer, which reads tokenizer_config.json with
-    # get_tokenizer_config before AutoTokenizer: unstubbed, "some/repo" goes to the Hub and fails online.
+    # Unstubbed, _load_mlx_tokenizer's get_tokenizer_config would send "some/repo" to the Hub.
     monkeypatch.setattr(loader, "_load_mlx_tokenizer", lambda *a, **k: _FakeTokenizerLoader.from_pretrained(*a, **k))
     monkeypatch.setattr(loader.tempfile, "mkdtemp", lambda **k: str(tmp_path))
 
@@ -560,7 +512,6 @@ def test_lifting_the_bnb_stub_restores_after_the_block_raises():
 
 
 def test_lifting_the_bnb_stub_keeps_a_finder_installed_while_the_block_ran():
-    """Leave sys.meta_path alone except the stub's own finder: restoring an entry snapshot would silently drop finders other threads install during the dequant."""
     loader = _mlx_loader()
 
     stub = types.ModuleType("bitsandbytes")
@@ -577,17 +528,12 @@ def test_lifting_the_bnb_stub_keeps_a_finder_installed_while_the_block_ran():
         sys.meta_path.insert(0, stub_finder)
         with loader._lifted_bitsandbytes_stub():
             assert stub_finder not in sys.meta_path, "the stub finder was not lifted"
-            sys.meta_path.insert(0, late_finder)   # another thread, mid-dequant
+            sys.meta_path.insert(0, late_finder)
         assert late_finder in sys.meta_path, "a concurrently installed finder was dropped"
         assert stub_finder in sys.meta_path, "the stub finder was not put back"
 
 
-# mlx_loader rejects full_finetuning on pre-quantized repos (7d2bb95); else CCE zeroes grads.
-
 def test_get_existing_mlx_quantization_detects_both_keys():
-    """Must detect both 'quantization' (MLX native) and 'quantization_config' (HF style) keys; checking only one
-    re-enables the full_finetuning foot-gun closed by 7d2bb95."""
-    # Reads the file to skip heavy mlx_loader import; layout moved to mlx/loader.py (e6d8f7f).
     import importlib.util
     import pathlib
     pkg_loc = pathlib.Path(
@@ -602,7 +548,6 @@ def test_get_existing_mlx_quantization_detects_both_keys():
     )
     src = loader_path.read_text()
 
-    # The function must check both key names, or repos saved by mlx-lm ('quantization') or HF transformers ('quantization_config') slip past the guard.
     assert "config_data.get(\"quantization\"" in src, (
         "_get_existing_mlx_quantization no longer checks 'quantization' "
         "key — regresses commit 7d2bb95."
@@ -613,29 +558,24 @@ def test_get_existing_mlx_quantization_detects_both_keys():
     )
 
 
-# all-linear must collect all nn.Linear names (7f8b0ca); pre-fix dropped GatedDelta in_proj_*.
-
 def test_collect_all_linear_target_names_finds_qkv_and_moe():
-    """Must find fused-QKV, GatedDelta, vision tower and MoE linears, not only the canonical 7."""
-    # Needs mlx and mlx_lm: missing mlx_lm makes the helper return [], faking a regression.
+    # Without mlx_lm the helper returns [], which would fake a regression.
     pytest.importorskip("mlx")
     pytest.importorskip("mlx_lm")
     from unsloth_zoo.mlx_loader import _collect_all_linear_target_names, _is_mlx_lora_base
     import mlx.nn as nn
 
-    # If a plain Linear is not a LoRA base the helper returns [] regardless: a broken env, not a regression.
+    # If plain Linear is not a LoRA base, the helper returns [] because the env is broken.
     try:
         linear_is_base = _is_mlx_lora_base(nn.Linear(4, 4))
     except Exception as exc:  # noqa: BLE001 - mirrors the helper's own blanket catch
         pytest.skip(f"MLX LoRA base types unavailable ({exc!r}); the helper would return [] "
                     f"for a reason unrelated to all-linear targeting")
-    # Skip, not fail: a stubbed MLX says nothing about all-linear targeting (the bug this guard had).
     if not linear_is_base:
         pytest.skip("mlx.nn.Linear is not a LoRA base here; a stand-in MLX left in "
                     "sys.modules by another test cannot exercise the walk")
 
     class FakeQwen3p5:
-        """Minimal model whose named_modules() exposes the leaves that triggered the pre-fix silent collapse; real mlx.nn.Linear is needed for the isinstance check."""
         def named_modules(self):
             yield ("model.layers.0.self_attn.q_proj", nn.Linear(4, 4))
             yield ("model.layers.0.self_attn.k_proj", nn.Linear(4, 4))
@@ -644,11 +584,9 @@ def test_collect_all_linear_target_names_finds_qkv_and_moe():
             yield ("model.layers.0.mlp.gate_proj", nn.Linear(4, 4))
             yield ("model.layers.0.mlp.up_proj",   nn.Linear(4, 4))
             yield ("model.layers.0.mlp.down_proj", nn.Linear(4, 4))
-            # GatedDelta projections — the exact 7f8b0ca regression class.
             yield ("model.layers.0.gated_delta.in_proj_qkv", nn.Linear(4, 4))
             yield ("model.layers.0.gated_delta.in_proj_z",   nn.Linear(4, 4))
             yield ("model.layers.0.gated_delta.out_proj",    nn.Linear(4, 4))
-            # MoE router and expert, fused QKV and vision tower leaves; numeric path segments are skipped and the suffix name is what gets returned.
             yield ("model.layers.0.moe.router", nn.Linear(4, 4))
             yield ("model.layers.0.moe.experts.0.w1", nn.Linear(4, 4))
             yield ("vision_tower.layers.0.attn.qkv", nn.Linear(4, 4))
@@ -670,17 +608,12 @@ def test_collect_all_linear_target_names_finds_qkv_and_moe():
     )
 
 
-# Covers 46866ce: pre-fix patched_gated_delta_update fell through to gated_delta_kernel on Metal (default use_kernel=True), leaving the custom VJP dead code.
-
 def test_patch_gated_delta_routes_training_through_efficient_path():
-    """patch_gated_delta must call gated_delta_ops_efficient when state is None (training entry), even with
-    use_kernel=True on Metal; pre-fix the kernel branch shadowed the custom VJP."""
     import importlib.util
     import pathlib
     pkg_loc = importlib.util.find_spec("unsloth_zoo").submodule_search_locations[0]
     src = (pathlib.Path(pkg_loc) / "gated_delta_vjp.py").read_text()
 
-    # Needs is_training_call and the unconditional early return before the kernel branch.
     assert "is_training_call" in src, (
         "patch_gated_delta dropped the is_training_call gate; "
         "regresses commit 46866ce — custom VJP becomes dead code under "

@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Inkling 2's softcapped SwiGLU on the fused MoE SwiGLU kernel: the eager references match transformers' module bit
-for bit (CPU), only an untouched stock activation is routed there, and on CUDA the kernel reproduces the eager
-_apply_own_gate path bit for bit, forward and backward."""
 
 import pytest
 import torch
@@ -28,6 +11,28 @@ from unsloth_zoo.temporary_patches import moe_utils  # noqa: E402
 from unsloth_zoo.temporary_patches.inkling2 import patch_inkling2_moe_experts  # noqa: E402
 
 GATE_CAP, UP_CAP = 4.0, 25.0
+
+
+def _layout():
+    """transformers 5.28 uses shared SiTU/softcap activations; before, Inkling 2 had its own SwiGLU."""
+    from transformers.models.inkling2_loop import modeling_inkling2_loop as modeling
+
+    if hasattr(modeling, "Inkling2LoopSoftcappedSwiGLU"):
+        return modeling.Inkling2LoopSoftcappedSwiGLU, modeling.Inkling2LoopSoftcap, "softcap"
+    from transformers.activations import SiTUActivation, SoftcapActivation
+
+    return SiTUActivation, SoftcapActivation, "beta"
+
+
+def _caps(experts):
+    act = experts.act_fn
+    return getattr(act, "gate_softcap", act), getattr(act, "up_softcap", None) or experts.up_softcap
+
+
+SHARED_ACTIVATIONS = _layout()[2] == "beta"
+own_classes = pytest.mark.skipif(
+    SHARED_ACTIVATIONS, reason = "the compiled cache does not copy transformers' shared activation classes"
+)
 
 
 def _experts(loop, dtype = torch.float32, inter = 48):
@@ -47,7 +52,7 @@ def _bits_equal(a, b):
 
 
 def _eager_own_gate(experts, gate_up):
-    # What _apply_own_gate ran before: fp32-reference experts call _apply_gate on fp32 and round once.
+    # fp32-reference experts call _apply_gate on fp32 and round once.
     return experts._apply_gate(gate_up.float()).to(gate_up.dtype)
 
 
@@ -96,7 +101,7 @@ def test_caps_declined_when_activation_is_changed():
     experts = _experts(True)
     act = experts.act_fn
 
-    act.forward = lambda gate, up: gate * up
+    act.forward = lambda *args: args[0]
     assert moe_utils._inkling2_softcap_caps(experts) is None
     del act.forward
 
@@ -104,7 +109,7 @@ def test_caps_declined_when_activation_is_changed():
     assert moe_utils._inkling2_softcap_caps(experts) is None
     handle.remove()
 
-    handle = act.gate_softcap.register_forward_pre_hook(lambda m, i: None)
+    handle = _caps(experts)[0].register_forward_pre_hook(lambda m, i: None)
     assert moe_utils._inkling2_softcap_caps(experts) is None
     handle.remove()
 
@@ -138,7 +143,7 @@ def test_caps_declined_with_backward_hooks_or_non_finite_cap():
     experts = _experts(True)
     act = experts.act_fn
 
-    handle = act.up_softcap.register_full_backward_hook(lambda m, gi, go: None)
+    handle = _caps(experts)[1].register_full_backward_hook(lambda m, gi, go: None)
     assert moe_utils._inkling2_softcap_caps(experts) is None
     handle.remove()
 
@@ -152,24 +157,23 @@ def test_caps_declined_with_backward_hooks_or_non_finite_cap():
     finally:
         handle.remove()
 
-    act.gate_softcap.softcap = float("nan")
+    setattr(_caps(experts)[0], _layout()[2], float("nan"))
     assert moe_utils._inkling2_softcap_caps(experts) is None
-    act.gate_softcap.softcap = GATE_CAP
+    setattr(_caps(experts)[0], _layout()[2], GATE_CAP)
     assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_gate_probe_rejects_a_changed_formula(dtype, monkeypatch):
-    # A class level patch keeps the class identity (the source check passes): the output probe catches it.
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap
-
+    # A class-level patch passes the source check, so the output probe must catch it.
+    _, Softcap, cap_attr = _layout()
     experts = _experts(True)
     x = _gate_up(dtype)
     moe_utils._INKLING2_PROBE.clear()
     assert moe_utils._inkling2_gate_probe(experts, x, (GATE_CAP, UP_CAP))
 
     # No cache clear: patching after warmup must still be seen.
-    monkeypatch.setattr(Inkling2LoopSoftcap, "forward", lambda self, h: torch.tanh(h) * self.softcap)
+    monkeypatch.setattr(Softcap, "forward", lambda self, h: torch.tanh(h) * getattr(self, cap_attr))
     try:
         assert not moe_utils._inkling2_gate_probe(experts, x, (GATE_CAP, UP_CAP))
     finally:
@@ -302,9 +306,10 @@ def _cache_module(tmp_path, name, tweak = "", softcap_decorator = "@torch_compil
     return module
 
 
+@own_classes
 @pytest.mark.parametrize("tweak, routed", [("", True), (" * 2", False)])
 def test_compiled_cache_copy_is_recognised_only_when_unchanged(tmp_path, tweak, routed):
-    # Unsloth's compiled module cache re-emits the classes; forward delegates to `<Class>_forward` of the same source.
+    # The compiled cache re-emits the classes; forward delegates to `<Class>_forward`.
     module = _cache_module(tmp_path, f"unsloth_compiled_module_inkling2_loop_test_{int(routed)}", tweak)
     experts = _experts(True)
     experts.act_fn = module.Inkling2LoopSoftcappedSwiGLU(GATE_CAP, UP_CAP)
@@ -314,8 +319,9 @@ def test_compiled_cache_copy_is_recognised_only_when_unchanged(tmp_path, tweak, 
         assert _bits_equal(experts._apply_gate(x), sw.moe_swiglu_reference(x, sw.ACT_INKLING_SOFTCAP, False, GATE_CAP, UP_CAP))
 
 
+@own_classes
 def test_gate_probe_runs_a_compiled_cache_act_fn_eagerly(tmp_path):
-    # The cache wraps act_fn pieces in torch.compile: the probe must compare their eager body, without compiling.
+    # The cache wraps act_fn pieces in torch.compile; the probe must compare their eager body.
     module = _cache_module(
         tmp_path, "unsloth_compiled_module_inkling2_loop_test_compiled",
         softcap_decorator = "@torch_compile_with_fallback(fullgraph = True, dynamic = True)",
@@ -335,7 +341,7 @@ def test_gate_probe_runs_a_compiled_cache_act_fn_eagerly(tmp_path):
 
 
 def test_gate_probe_from_the_standalone_cache_copy(tmp_path):
-    # unsloth_compiled_cache loads moe_utils.py as a top-level module, so relative imports there fail.
+    # unsloth_compiled_cache loads moe_utils.py as a top-level module, so relative imports fail.
     import importlib.util
     import shutil
     import sys
@@ -380,24 +386,24 @@ def test_fx_tracing_and_compiled_frames_keep_the_eager_activation():
 
 
 def test_in_place_class_patch_from_another_file_is_declined(monkeypatch):
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcappedSwiGLU
-
+    Activation = _layout()[0]
     experts = _experts(True)
     assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
-    original = Inkling2LoopSoftcappedSwiGLU.forward
+    original = Activation.forward
 
-    def detached_gate(self, gate, up):
-        return original(self, gate.detach(), up)
+    def detached_gate(self, gate, *up):
+        return original(self, gate.detach(), *up)
 
-    monkeypatch.setattr(Inkling2LoopSoftcappedSwiGLU, "forward", detached_gate)
+    monkeypatch.setattr(Activation, "forward", detached_gate)
     assert moe_utils._inkling2_softcap_caps(experts) is None
 
 
+@own_classes
 @pytest.mark.parametrize(
     "decorator", ["@torch_compiler_disable_unless_decode", "@torch_compile_with_fallback(fullgraph = True, dynamic = True)"],
 )
 def test_installed_cache_classes_accepted_and_replaced_helper_declined(tmp_path, monkeypatch, decorator):
-    # unsloth_compile_transformers installs the cache classes into the transformers module, so they are "stock".
+    # unsloth_compile_transformers installs the cache classes into transformers, so they are "stock".
     from transformers.models.inkling2_loop import modeling_inkling2_loop as modeling
 
     tag = "a" if decorator.startswith("@torch_compiler") else "b"
@@ -443,11 +449,10 @@ def test_batched_grads_take_the_reference_backward():
 
 
 def test_grad_mode_decorated_override_is_declined(monkeypatch):
-    from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSoftcap
-
+    Softcap = _layout()[1]
     experts = _experts(True)
     assert moe_utils._inkling2_softcap_caps(experts) == (GATE_CAP, UP_CAP)
-    monkeypatch.setattr(Inkling2LoopSoftcap, "forward", torch.no_grad()(Inkling2LoopSoftcap.forward))
+    monkeypatch.setattr(Softcap, "forward", torch.no_grad()(Softcap.forward))
     assert moe_utils._inkling2_softcap_caps(experts) is None
 
 
@@ -466,6 +471,7 @@ def test_is_grads_batched_keeps_fusion_enabled():
     assert not sw._STATE["failed"]
 
 
+@own_classes
 def test_grad_mode_wrapped_cache_delegate_is_declined(tmp_path, monkeypatch):
     module = _cache_module(tmp_path, "unsloth_compiled_module_inkling2_loop_test_nograd")
     experts = _experts(True)
@@ -475,6 +481,7 @@ def test_grad_mode_wrapped_cache_delegate_is_declined(tmp_path, monkeypatch):
     assert moe_utils._inkling2_softcap_caps(experts) is None
 
 
+@pytest.mark.skipif(not hasattr(torch.jit, "trace"), reason = "torch 2.16 removed torch.jit.trace")
 def test_jit_tracing_keeps_the_eager_activation(monkeypatch):
     patch_inkling2_moe_experts()
     experts = _experts(True)
@@ -506,7 +513,7 @@ def test_selective_checkpoint_keeps_the_eager_activation(monkeypatch):
 
 
 def test_backward_traced_by_make_fx_uses_the_reference(monkeypatch):
-    # Forward ran eagerly; make_fx tracing only the backward must not record the raw kernel's empty output.
+    # make_fx tracing only the backward must not record the raw kernel's empty output.
     from torch.fx.experimental.proxy_tensor import make_fx
 
     monkeypatch.setattr(sw, "_fwd_impl", lambda gu, *cfg: sw.moe_swiglu_reference(gu, *cfg).contiguous())
@@ -575,14 +582,14 @@ def test_fx_symbolic_trace_keeps_the_eager_activation():
 
 
 def _routed_experts(monkeypatch):
-    # CPU stand-in for the launch: a marker output shows whether the fused route was taken.
+    # CPU stand-in for the launch: a marker output shows the fused route was taken.
     patch_inkling2_moe_experts()
     experts = _experts(True)
     monkeypatch.setattr(sw, "fused_swiglu_supported", lambda g: True)
     monkeypatch.setattr(sw, "fused_swiglu_self_check", lambda *a: True)
     monkeypatch.setattr(sw, "moe_fused_swiglu", lambda gu, *a: torch.full((*gu.shape[:-1], gu.shape[-1] // 2), 7.0))
     x = torch.ones(3, 96)
-    assert (moe_utils._apply_own_gate(experts, x) == 7).all()  # warmed and routed
+    assert (moe_utils._apply_own_gate(experts, x) == 7).all()
     return experts, x
 
 

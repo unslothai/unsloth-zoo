@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Slices expert re-quantize in merge_and_unload; bitsandbytes aborts at csrc/ops.cu line 74."""
+"""bitsandbytes aborts at csrc/ops.cu line 74 unless the expert re-quantize is sliced."""
 
 from __future__ import annotations
 
@@ -50,7 +37,7 @@ class _ToyExperts(nn.Module):
 
 
 class _ToyMoE(nn.Module):
-    """PEFT refuses an nn.Parameter on the top-level module and real GPT-OSS holds it at ...mlp.experts.gate_up_proj, so the toy nests it one level."""
+    """PEFT refuses an nn.Parameter on the top-level module, so the toy nests it one level."""
 
     num_experts = NUM_EXPERTS
 
@@ -78,7 +65,7 @@ requires_target_parameters = pytest.mark.skipif(
 
 
 def _live_param(peft_model):
-    """The live Params4bit: PEFT swaps the attribute for a ParamWrapper module, so reading it off the original module returns the wrapper and hides every merge."""
+    """PEFT's ParamWrapper replaces the attribute; reading it off the original module hides every merge."""
     for _, module in peft_model.named_modules():
         if type(module).__name__ == "ParamWrapper":
             assert getattr(type(module).merge, "_unsloth_4bit_moe_patched", False), (
@@ -91,7 +78,6 @@ def _live_param(peft_model):
 
 @pytest.fixture
 def quantize_spy(monkeypatch):
-    """Record the element count of every bitsandbytes 4-bit quantize call."""
     seen = []
     real = bnb.functional.quantize_4bit
 
@@ -109,7 +95,6 @@ def test_merge_never_hands_bitsandbytes_an_uncountable_stack(monkeypatch, quanti
     base = _ToyMoE().cuda()
     value = base.experts.gate_up_proj.data.clone()
 
-    # One slice per two experts, so merge must split rather than issue one call.
     threshold = 2 * TWO_INTER * HIDDEN
     monkeypatch.setattr(M, "_BNB_MAX_QUANTIZE_NUMEL", threshold)
 
@@ -144,7 +129,6 @@ def test_merge_never_hands_bitsandbytes_an_uncountable_stack(monkeypatch, quanti
 
 @requires_target_parameters
 def test_merged_weights_are_the_adapter_delta_added_to_the_base(monkeypatch, quantize_spy):
-    """The sliced re-quantize must actually re-quantize rather than discard the stack: merging a zeroed adapter must leave the stack unchanged."""
     torch.manual_seed(0)
     base = _ToyMoE().cuda()
     value = base.experts.gate_up_proj.data.clone()
@@ -162,7 +146,6 @@ def test_merged_weights_are_the_adapter_delta_added_to_the_base(monkeypatch, qua
         r=RANK, lora_alpha=RANK * 2, lora_dropout=0.0, bias="none",
         target_parameters=["experts.gate_up_proj"],
     ))
-    # lora_B is zero-initialised, so the delta is exactly zero.
     model.merge_adapter()
 
     after = M._dequantize_bnb4bit_expert_weights(_live_param(model), torch.bfloat16)
@@ -174,7 +157,6 @@ def test_merged_weights_are_the_adapter_delta_added_to_the_base(monkeypatch, qua
 
 
 def test_small_stacks_still_take_the_single_call_merge_path(monkeypatch, quantize_spy):
-    """Below the threshold the merge path is unchanged, including double quantization, which the sliced path has to turn off."""
     torch.manual_seed(0)
     value = torch.empty(NUM_EXPERTS, TWO_INTER, HIDDEN, dtype=torch.bfloat16, device="cuda").normal_()
     monkeypatch.setattr(M, "_BNB_MAX_QUANTIZE_NUMEL", 2 ** 31)
@@ -191,7 +173,6 @@ def test_small_stacks_still_take_the_single_call_merge_path(monkeypatch, quantiz
 @requires_target_parameters
 @pytest.mark.parametrize("quant_storage", [torch.uint8, torch.bfloat16])
 def test_merge_keeps_the_configured_quant_storage(monkeypatch, quantize_spy, quant_storage):
-    """The sliced merge must not quietly downgrade storage to uint8 either."""
     torch.manual_seed(0)
     base = _ToyMoE().cuda()
     value = base.experts.gate_up_proj.data.clone()

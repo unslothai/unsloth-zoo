@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Rejection must not leave SiglipVisionModel._init_weights patched; arch check runs before patching."""
-
 from __future__ import annotations
 
 import pytest
@@ -36,7 +34,6 @@ def test_a_rejected_architecture_leaves_init_weights_untouched():
 
 
 def test_the_check_precedes_the_patch_in_the_source():
-    """Pins the check-before-patch ordering; moving the guard below the patch reintroduces the leak."""
     import inspect
     from unsloth_zoo import empty_model
 
@@ -48,7 +45,7 @@ def test_the_check_precedes_the_patch_in_the_source():
 
 
 def test_cancelling_mid_load_still_restores_init_weights(monkeypatch):
-    """KeyboardInterrupt mid-load must not leave the patch installed; needs finally, not except Exception."""
+    """Needs finally: except Exception would miss KeyboardInterrupt and leave the patch installed."""
     import transformers
     from unsloth_zoo import empty_model
 
@@ -75,7 +72,6 @@ def test_cancelling_mid_load_still_restores_init_weights(monkeypatch):
 
 
 def test_a_nested_call_does_not_restore_the_outer_patch():
-    """Only the call that installed the patch may remove it."""
     import inspect
     from unsloth_zoo import empty_model
 

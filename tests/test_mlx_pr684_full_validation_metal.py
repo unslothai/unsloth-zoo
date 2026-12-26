@@ -1,5 +1,4 @@
-"""Metal end-to-end checks for the PR 684 trainer rework: resume matches fresh-run losses (#751), exact epoch step
-counts (pins the double-count fix), SGD weight decay, and real VLM LoRA training."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import gc
 import glob
@@ -20,12 +19,12 @@ if not _METAL:
 metal_only = pytest.mark.skipif(not _METAL, reason="requires Apple Silicon Metal")
 
 TEXT_MODEL = "mlx-community/SmolLM-135M-Instruct-4bit"
-# Qwen2-VL is the smallest VLM whose processor resolves under current transformers; SmolVLM-256M's preprocessor config cannot be mapped by AutoImageProcessor.
+# Smallest VLM whose processor resolves under current transformers; SmolVLM-256M's does not.
 VLM_MODEL = "mlx-community/Qwen2-VL-2B-Instruct-4bit"
 
 
 def _chat_dataset(n=12):
-    # ChatML matches SmolLM-Instruct's template so response masking can anchor on the literal role markers.
+    # ChatML matches SmolLM-Instruct, so response masking can anchor on the role markers.
     return [
         {
             "text": (
@@ -42,7 +41,8 @@ def _make_text_trainer(tmp_path, dataset, **config_overrides):
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     model, tokenizer = FastMLXModel.from_pretrained(TEXT_MODEL, max_seq_length=256)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    # Pinned: an omitted random_state draws a new adapter per call (#3872).
+    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0, random_state=3407)
     config = dict(
         per_device_train_batch_size=2,
         gradient_accumulation_steps=1,
@@ -71,7 +71,6 @@ def _assert_finite(hist):
 
 @metal_only
 def test_resume_from_checkpoint_matches_fresh_run(tmp_path):
-    """Stop+resume reproduces the fresh run's losses step for step."""
     fresh_dir = tmp_path / "fresh"
     resume_dir = tmp_path / "resume"
 
@@ -91,7 +90,6 @@ def test_resume_from_checkpoint_matches_fresh_run(tmp_path):
         saved_state = json.load(f)
     assert saved_state["global_step"] == 3
 
-    # Fresh process state: new base model, same seeds, resume from step 3.
     resumed = _make_text_trainer(
         resume_dir, _chat_dataset(), max_steps=6, save_steps=0,
     )
@@ -100,7 +98,7 @@ def test_resume_from_checkpoint_matches_fresh_run(tmp_path):
     assert len(resumed_hist) == 6, f"resumed run logged {len(resumed_hist)} losses"
     _assert_finite(resumed_hist)
 
-    # Restored prefix is checkpointed history; post-resume losses must track the fresh run, since same seeds and restored Adam moments leave only float noise.
+    # Same seeds and restored Adam moments leave only float noise.
     for i, (a, b) in enumerate(zip(fresh_hist, resumed_hist), start=1):
         assert abs(a - b) <= 1e-5 * max(1.0, abs(a)), (
             f"step {i}: fresh={a!r} resumed={b!r}\n"
@@ -110,7 +108,6 @@ def test_resume_from_checkpoint_matches_fresh_run(tmp_path):
 
 @metal_only
 def test_train_on_responses_only_epoch_step_count(tmp_path):
-    """Completion-only 3-epoch run executes exactly 3 epochs of steps."""
     from unsloth_zoo.mlx.trainer import train_on_responses_only
 
     trainer = _make_text_trainer(
@@ -123,14 +120,13 @@ def test_train_on_responses_only_epoch_step_count(tmp_path):
     )
     trainer.train()
     hist = trainer._train_loss_history
-    # 12 samples at batch size 2 is 6 batches per epoch, so 3 epochs must give 18 steps; an epoch double-count bug once produced 54.
+    # Exactly 18 steps: guards against an epoch double-count bug.
     assert len(hist) == 18, f"expected 18 steps, got {len(hist)}"
     _assert_finite(hist)
 
 
 @metal_only
 def test_epoch_based_unlabeled_step_count(tmp_path):
-    """num_train_epochs drives total steps when max_steps is disabled."""
     trainer = _make_text_trainer(
         tmp_path, _chat_dataset(12), max_steps=0, num_train_epochs=2,
     )
@@ -142,7 +138,6 @@ def test_epoch_based_unlabeled_step_count(tmp_path):
 
 @metal_only
 def test_sgd_coupled_weight_decay_e2e(tmp_path):
-    """SGD path trains with momentum and gradient-coupled weight decay."""
     trainer = _make_text_trainer(
         tmp_path, _chat_dataset(), max_steps=4,
         optim="sgd", weight_decay=0.01, learning_rate=1e-3,
@@ -156,7 +151,6 @@ def test_sgd_coupled_weight_decay_e2e(tmp_path):
 @metal_only
 @pytest.mark.parametrize("optim_name", ["adam", "adam_8bit"])
 def test_adam_weight_decay_moves_weights_e2e(tmp_path, optim_name):
-    """wd > 0 must move LoRA weights well past a repeated wd = 0 run (noise floor)."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
@@ -180,12 +174,12 @@ def test_adam_weight_decay_moves_weights_e2e(tmp_path, optim_name):
     noise = _max_diff(base, _final_lora("wd0_again", 0.0))
     decayed = _max_diff(base, _final_lora("wd", 0.1))
     assert base, "no LoRA parameters were trained"
+    # Large noise means the wd = 0 runs differed in starting adapter or data order.
     assert decayed > max(10 * noise, 1e-6), (optim_name, decayed, noise)
 
 
 @metal_only
 def test_vlm_lora_training_e2e(tmp_path):
-    """Real VLM LoRA fit: collation, label masking, CCE, save."""
     from PIL import Image
 
     from unsloth_zoo.mlx.loader import FastMLXModel
@@ -240,7 +234,6 @@ def test_vlm_lora_training_e2e(tmp_path):
 
 
 def _color_square_dataset(colors):
-    """Synthetic VLM dataset: one solid-color 64x64 square per message."""
     from PIL import Image
     return [
         {
@@ -268,7 +261,7 @@ def _make_vlm_trainer(tmp_path, dataset, **config_overrides):
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
     model, processor = FastMLXModel.from_pretrained(VLM_MODEL, max_seq_length=512)
-    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0)
+    model = FastMLXModel.get_peft_model(model, r=8, lora_alpha=16, lora_dropout=0, random_state=3407)
     config = dict(
         per_device_train_batch_size=1,
         gradient_accumulation_steps=1,
@@ -291,7 +284,6 @@ def _make_vlm_trainer(tmp_path, dataset, **config_overrides):
 
 @metal_only
 def test_vlm_resume_from_checkpoint_matches_fresh_run(tmp_path):
-    """VLM stop+resume must match the fresh run's losses, covering optimizer restore, batch fast-forward and LR offset through the multimodal collator."""
     fresh_dir = tmp_path / "fresh"
     resume_dir = tmp_path / "resume"
 
@@ -316,11 +308,10 @@ def test_vlm_resume_from_checkpoint_matches_fresh_run(tmp_path):
     assert saved_state["global_step"] == 3
     ckpt = str(ckpt_dir)
 
-    # Free the fresh trainer before loading the second 2B model (memory-tight runners).
+    # Free the first trainer before loading a second 2B model (memory-tight runners).
     del trainer
     gc.collect()
 
-    # Fresh process state: new base model, same seeds, resume from step 3.
     resumed = _make_vlm_trainer(
         resume_dir, _color_square_dataset(colors), max_steps=6, save_steps=0,
     )
@@ -329,7 +320,6 @@ def test_vlm_resume_from_checkpoint_matches_fresh_run(tmp_path):
     assert len(resumed_hist) == 6, f"resumed run logged {len(resumed_hist)} losses"
     _assert_finite(resumed_hist)
 
-    # Restored prefix is checkpointed history; post-resume losses must track the fresh run, since same seeds and restored Adam moments leave only float noise.
     for i, (a, b) in enumerate(zip(fresh_hist, resumed_hist), start=1):
         assert abs(a - b) <= 1e-5 * max(1.0, abs(a)), (
             f"step {i}: fresh={a!r} resumed={b!r}\n"

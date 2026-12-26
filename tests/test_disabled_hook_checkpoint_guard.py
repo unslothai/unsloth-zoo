@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Simulation suite for unsloth-zoo PR 1145: the disabled-hook arm routes through
-_give_up_at_compile_time; before/after (IS_FIX) pairs check the shared path."""
 
 import sys
 from pathlib import Path
@@ -47,7 +31,7 @@ OLD_DISABLE_MSG = (
 
 @pytest.fixture(autouse=True)
 def _clean_label_state():
-    """The latch is process-global and keyed by label; without clearing it, the first fallback makes every later test start already eager."""
+    """The eager latch is process-global and keyed by label, so clear it between tests."""
     sets = (U._LATCHED_EAGER_LABELS, U._PENDING_EAGER_LABELS,
             U._RECENT_EAGER_LABELS, U._COMPILED_OK_LABELS)
     for s in sets:
@@ -85,35 +69,28 @@ def _raiser(msg=DISABLE_MSG):
     return compiled
 
 
-# R1: the common case must not change. This is the regression that would hurt.
-
 def test_disabled_hook_outside_any_checkpoint_still_falls_back_to_eager():
-    """The common case: no checkpoint in sight. Both trees return eager, no raise."""
     assert _wrap(_raiser())() == "eager"
 
 
 def test_first_call_refusal_inside_checkpoint_still_falls_back():
-    """Nothing compiled was packed under this label, so eager pack and eager recompute agree; raising would break every first-call user of a checkpointed region."""
-    U._PACKED_COMPILED_IN_CHECKPOINT = True   # a region is live
-    assert LABEL not in U._COMPILED_OK_LABELS  # but WE never compiled ok
+    """Nothing compiled was packed under this label, so eager pack and recompute agree."""
+    U._PACKED_COMPILED_IN_CHECKPOINT = True
+    assert LABEL not in U._COMPILED_OK_LABELS
     assert _wrap(_raiser())() == "eager"
 
 
 def test_old_torch_message_signature_also_falls_back():
-    """torch < 2.7 phrased it differently; miss a spelling and it escapes hard."""
+    """torch < 2.7 words this message differently."""
     assert _wrap(_raiser(OLD_DISABLE_MSG))() == "eager"
 
 
 def test_an_unrelated_graph_break_still_raises():
-    """The narrow match is this arm's safety property: over-catching hides bugs."""
     with pytest.raises(Exception):
         _wrap(_raiser("Unsupported: something else entirely"))()
 
 
-# R2: the new behaviour, only on the fix tree.
-
 def test_refusal_after_compiling_ok_inside_a_live_region():
-    """Compiled-ok label flipped to eager mid-region desyncs pack and recompute; fix raises."""
     U._COMPILED_OK_LABELS.add(LABEL)
     U._PACKED_COMPILED_IN_CHECKPOINT = True
     w = _wrap(_raiser())
@@ -127,7 +104,6 @@ def test_refusal_after_compiling_ok_inside_a_live_region():
 
 
 def test_fix_records_the_latch_in_the_global_label_sets():
-    """main records nothing, so captures after this arm fired show an empty latched list; the fix records the latch in both label sets."""
     _wrap(_raiser())()
     if IS_FIX:
         assert LABEL in U._LATCHED_EAGER_LABELS
@@ -137,7 +113,6 @@ def test_fix_records_the_latch_in_the_global_label_sets():
 
 
 def test_a_new_wrapper_with_a_latched_label_starts_eager():
-    """Recording the latch means a rebuilt wrapper inherits it, as the codegen arm does; intended, though more un-compilation than before, so pinned."""
     _wrap(_raiser())()
     second = _wrap(lambda *a, **k: "compiled-should-not-run")
     if IS_FIX:
@@ -148,7 +123,6 @@ def test_a_new_wrapper_with_a_latched_label_starts_eager():
 
 
 def test_only_this_label_latches_not_every_borrower():
-    """Budget exhaustion is process wide and takes other borrowers down; a compile-time refusal is one region's, so unrelated labels keep compiling."""
     other = "SimOther"
     for s in (U._LATCHED_EAGER_LABELS, U._RECENT_EAGER_LABELS):
         s.discard(other)
@@ -165,7 +139,6 @@ def test_only_this_label_latches_not_every_borrower():
 
 
 def test_marker_is_restored_to_what_it_was():
-    """The arm captures the marker before the compiled call and restores it; left set, a later wrapper would see a compiled pack outstanding and end a fine step."""
     U._PACKED_COMPILED_IN_CHECKPOINT = False
     _wrap(_raiser())()
     assert U._PACKED_COMPILED_IN_CHECKPOINT is False
@@ -173,15 +146,11 @@ def test_marker_is_restored_to_what_it_was():
 
 def test_marker_true_is_preserved_when_no_raise_happens():
     U._PACKED_COMPILED_IN_CHECKPOINT = True
-    # label not in _COMPILED_OK_LABELS, so no raise; marker must survive.
     _wrap(_raiser())()
     assert U._PACKED_COMPILED_IN_CHECKPOINT is True
 
 
-# R5: the codegen arm this now shares a body with must be unchanged.
-
 def test_backend_refusal_arm_still_behaves():
-    """`_give_up_on_backend` was refactored, not redefined: still falls back."""
     import torch
 
     class _BackendFail(Exception):
@@ -212,9 +181,8 @@ def test_changed_path_has_no_platform_or_device_branch():
 
 
 def test_conservative_when_another_region_packed_compiled_this_step():
-    """A compiled-ok label raises on any compiled pack this step; wrong gradients cost more."""
-    U._COMPILED_OK_LABELS.add(LABEL)          # compiled fine earlier
-    U._PACKED_COMPILED_IN_CHECKPOINT = True   # some region packed compiled
+    U._COMPILED_OK_LABELS.add(LABEL)
+    U._PACKED_COMPILED_IN_CHECKPOINT = True
     w = _wrap(_raiser())
     if IS_FIX:
         with pytest.raises(Exception):

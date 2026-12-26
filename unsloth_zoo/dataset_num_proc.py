@@ -1,37 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Single source of truth for the ``dataset_num_proc`` used by ``Dataset.map()``.
-
-Four drifted copies of this heuristic exist (three in ``dataset_utils``, one in
-the trainer source ``unsloth/models/rl.py`` generates) and all share the two
-defects behind https://github.com/unslothai/unsloth/issues/2693:
-
-1. They ask ``multiprocessing.get_start_method()`` whether forking is available,
-   but ``Dataset.map`` pools come from ``multiprocess`` (the dill fork), which
-   keeps its own independent default context.
-
-2. They use ``1`` as the "disable multiprocessing" sentinel, yet ``datasets``
-   >= 4.1 pools for any ``num_proc >= 1``; only ``None`` is in-process on every
-   supported version.
-
-It lives here rather than in ``unsloth`` so the generated trainer source can
-import it without importing back into ``unsloth`` itself. ``dataset_utils`` now
-sizes its auto paths through it as well.
-"""
+"""Sizes Dataset.map() worker pools; background in https://github.com/unslothai/unsloth/issues/2693"""
 
 from __future__ import annotations
 
@@ -54,31 +24,22 @@ __all__ = [
     "resolve_responses_only_num_proc",
 ]
 
-# Escape hatch: a positive integer forces that count verbatim (no cap, no start-method veto); 0 or none forces in-process tokenization.
+# A positive integer forces that count, uncapped and unvetoed; 0 or none means in-process.
 NUM_PROC_ENV_VAR = "UNSLOTH_DATASET_NUM_PROC"
 
-# Auto count cap, raised via NUM_PROC_ENV_VAR; more workers were slower than none at any size.
 AUTO_NUM_PROC_CAP = 8
 
-# ~680 MB peak RSS per worker on that run, flat across counts; 1 GB for headroom.
 WORKER_MEMORY_BUDGET_GB = 1.0
 
-# Share of RAM tokenization may use; OOM-killed workers hide the real cause (issue 2693).
 MEMORY_BUDGET_FRACTION = 0.5
 
-# Mirrors _MIN_ROWS_FOR_MULTIPROC, a local inside
-# dataset_utils.train_on_responses_only (hence not importable): below it that
-# helper maps a split in-process, unless handed an explicit count.
-# resolve_responses_only_num_proc needs the threshold to keep that guard; a
-# canary in tests/test_dataset_num_proc.py catches drift.
+# Keep in sync with _MIN_ROWS_FOR_MULTIPROC, a local inside dataset_utils.train_on_responses_only.
 ZOO_MIN_ROWS_FOR_MULTIPROC = 5_000
 
-# Warn at most once per process per distinct reason.
 _WARNED: set = set()
 
 
 def reset_warning_state() -> None:
-    """Clear the once-per-process warning memo. Intended for tests."""
     _WARNED.clear()
 
 
@@ -90,8 +51,7 @@ def _warn_once(key: str, message: str) -> None:
 
 
 def _unpinned_default_start_method(module) -> Optional[str]:
-    """Read the name of the default context itself, since multiprocess lists spawn first yet its Pool forks; unlike
-    get_context() it does not assign _actual_context; private attributes, hence a fallback."""
+    """Avoids get_context(), which assigns _actual_context; multiprocess lists spawn first yet its Pool forks."""
     try:
         methods = module.get_all_start_methods()
     except Exception:
@@ -108,8 +68,7 @@ def _unpinned_default_start_method(module) -> Optional[str]:
 
 
 def _module_start_method(module_name: str) -> Optional[str]:
-    """Raises if the module cannot be read; observing must not call get_start_method(allow_none = False), which pins
-    _actual_context and makes a later set_start_method() raise."""
+    """Never call get_start_method(allow_none = False): it pins the context and breaks a later set_start_method()."""
     module = __import__(module_name)
     method = module.get_start_method(allow_none = True)
     if method is None:
@@ -128,9 +87,7 @@ def multiprocessing_start_method() -> Optional[str]:
 
 
 def _workers_unusable_reason() -> Optional[str]:
-    """Non-fork workers cannot re-import the dynamically generated trainer module; macOS stays in-process by stated
-    policy, not as a probe side effect, since fork can crash there (CPython moved its default to spawn in 3.8,
-    bpo-33725; multiprocess never copied that); a live offload_layers host tier stays in-process too."""
+    """Non-fork workers cannot re-import the dynamically generated trainer module."""
     start_method = multiprocessing_start_method()
     if start_method != "fork":
         return f"this process uses the {start_method!r} start method"
@@ -140,8 +97,7 @@ def _workers_unusable_reason() -> Optional[str]:
 
 
 def _offload_reason() -> Optional[str]:
-    """offload_layers keeps layers page-locked in host RAM, which Linux copies into every forked worker at fork time
-    (not copy-on-write): a 120 GB host tier and 6 workers stalled map at 0 rows. Read only if block_swap is loaded."""
+    """Page-locked host RAM is copied into every forked worker at fork time, not copy-on-write."""
     module = sys.modules.get("unsloth_zoo.block_swap")
     probe = getattr(module, "offload_active", None)
     if probe is None:
@@ -156,7 +112,6 @@ def _offload_reason() -> Optional[str]:
 
 
 def _cgroup_cpu_quota() -> Optional[float]:
-    """cgroup CPU limit in cores or None; reuses hf_xet_tuning's v1/v2 reader, imported lazily."""
     try:
         from unsloth_zoo.hf_xet_tuning import cgroup_cpu_limit
         return cgroup_cpu_limit()
@@ -164,13 +119,11 @@ def _cgroup_cpu_quota() -> Optional[float]:
         return None
 
 
-# Module constant so tests can point the unaided reader at a fixture tree.
 CGROUP_ROOT = "/sys/fs/cgroup"
 
 
 def _cgroup_first_line(path: str) -> Optional[str]:
     try:
-        # Explicit utf-8: Windows locale reads crash or mojibake; CI checks every read/write.
         with open(path, "r", encoding = "utf-8") as f:
             return f.readline().strip()
     except OSError:
@@ -187,7 +140,6 @@ def _cgroup_int(raw: Optional[str]) -> Optional[int]:
 
 
 def _cgroup_limit(raw: Optional[str]) -> Optional[int]:
-    """``"max"`` (or an unparseable value) means unlimited."""
     value = _cgroup_int(raw)
     if value is None:
         return None
@@ -196,7 +148,7 @@ def _cgroup_limit(raw: Optional[str]) -> Optional[int]:
 
 
 def _cgroup_dirs(root: str, rel: Optional[str]) -> list:
-    """root/rel and every ancestor up to root, innermost first; a parent slice's limit binds this process just as its own does."""
+    """Includes every ancestor up to root, since a parent slice's limit binds this process too."""
     dirs = []
     if rel and rel != "/":
         current = os.path.normpath(os.path.join(root, rel.lstrip("/")))
@@ -212,17 +164,17 @@ def _proc_self_cgroup() -> list:
         with open("/proc/self/cgroup", "r", encoding = "utf-8") as f:
             return [line.strip() for line in f if line.strip()]
     except OSError:
-        return []  # not Linux, or procfs is hidden
+        return []
 
 
 def _cgroup_free_bytes_unaided() -> Optional[int]:
-    """Fallback for old unsloth_zoo without private helpers; a public limit is last resort."""
+    """Fallback for an older unsloth_zoo without the private cgroup helpers."""
     lines = _proc_self_cgroup()
     free = []
 
     if os.path.isdir(CGROUP_ROOT):
         rel = None
-        # The v2 line starts with 0::<path>; under systemd hybrid mode v1 lines share the file, so scan for it rather than taking the first line.
+        # Under systemd hybrid mode v1 lines share the file, so the v2 line may not be first.
         for line in lines:
             if line.startswith("0::"):
                 rel = line[3:].strip()
@@ -262,7 +214,6 @@ def _cgroup_free_bytes_unaided() -> Optional[int]:
 
 
 def _cgroup_free_bytes() -> Optional[int]:
-    """Binding limit's free bytes or None; usage per limit, never root (counts siblings)."""
     try:
         from unsloth_zoo.hf_xet_tuning import (
             _cgroup_v1_dirs,
@@ -271,7 +222,6 @@ def _cgroup_free_bytes() -> Optional[int]:
             _read_first_line,
         )
     except Exception:
-        # Without them, pair the limit with usage: 8GB limit, 6GB resident: 2GB free, not 8GB.
         return _cgroup_free_bytes_unaided()
 
     def _used(path):
@@ -300,7 +250,7 @@ def _cgroup_free_bytes() -> Optional[int]:
 
 
 def _available_memory_gb() -> Optional[float]:
-    """Free RAM usable by this process, or None; psutil's virtual_memory().available reports the host inside a container, so a 2GB pod on a 512GB box got OOM-killed."""
+    """Inside a container psutil reports the host's free RAM, so the cgroup limit is applied too."""
     try:
         import psutil
         available_gb = psutil.virtual_memory().available / (1024**3)
@@ -314,7 +264,7 @@ def _available_memory_gb() -> Optional[float]:
 
 
 def _usable_cpus() -> Optional[int]:
-    """Usable CPUs or None: cpu_count() is the host's, not taskset, Slurm or K8s quota limits."""
+    """cpu_count() is the host's and ignores affinity masks and cgroup quotas."""
     try:
         import psutil
         cpus = psutil.cpu_count()
@@ -326,7 +276,7 @@ def _usable_cpus() -> Optional[int]:
     try:
         cpus = min(cpus, len(os.sched_getaffinity(0)))
     except (AttributeError, OSError):
-        pass  # not Linux, or the call is unavailable: the host count stands
+        pass
 
     quota = _cgroup_cpu_quota()
     if quota is not None and quota > 0:
@@ -336,7 +286,7 @@ def _usable_cpus() -> Optional[int]:
 
 
 def _ranks_on_this_host() -> int:
-    """Ranks of this run on this host, which map at once from the same free RAM and CPUs; WORLD_SIZE over-counts across nodes (safe side)."""
+    """Ranks share RAM and CPUs; WORLD_SIZE over-counts across nodes, which is the safe side."""
     for name in ("LOCAL_WORLD_SIZE", "WORLD_SIZE"):
         try:
             value = int(os.environ.get(name, ""))
@@ -348,7 +298,6 @@ def _ranks_on_this_host() -> int:
 
 
 def _affordable_workers() -> Optional[int]:
-    """How many workers this rank's share of free RAM can cover, or None when it cannot be read."""
     available_gb = _available_memory_gb()
     if available_gb is None:
         return None
@@ -357,10 +306,8 @@ def _affordable_workers() -> Optional[int]:
 
 
 def _clamp_by_memory(num_proc: int) -> Optional[int]:
-    """Bound worker counts by RAM, explicit ones too (callers may OOM); None means no workers."""
     affordable = _affordable_workers()
     if affordable is None:
-        # Without a memory reading, honour the requested count rather than serialise a machine that may be perfectly capable.
         return num_proc
 
     if affordable < 2:
@@ -384,11 +331,9 @@ def _clamp_by_memory(num_proc: int) -> Optional[int]:
 
 
 def _auto_num_proc() -> Optional[int]:
-    """Worker count to use when the caller did not ask for a specific one."""
     try:
         import psutil  # noqa: F401  the memory clamp below needs it to mean anything
     except Exception:
-        # No psutil means no memory reading; stay conservative.
         return None
 
     cpus = _usable_cpus()
@@ -396,34 +341,19 @@ def _auto_num_proc() -> Optional[int]:
         return None
     cpus //= _ranks_on_this_host()
     if cpus <= 1:
-        # Workers would only contend for the single core they are pinned to.
         return None
 
     return _clamp_by_memory(min(max(cpus // 2, 2), AUTO_NUM_PROC_CAP))
 
 
 def _serial(serial_as_none: bool) -> Optional[int]:
-    """The value meaning "run in-process", encoded for the calling layer.
-
-    At a ``map()`` call site that is ``None``, the only value ``datasets`` runs
-    in-process on every supported release. At the *config* layer it is ``1``,
-    because a config ``None`` is read downstream as "auto-size me" and would
-    inflate a serial request; the call site turns that ``1`` back into ``None``.
-
-    That only holds while workers are usable, hence the veto check. Where they
-    are not, nothing can inflate a config ``None`` -- every auto-sizer that reads
-    it vetoes too -- while ``1`` is unsafe, since only the SFT map site is
-    rewritten by ``rl_replacements.py``: TRL's DPO, KTO, CPO, ORPO, Reward and
-    PRM trainers hand ``args.dataset_num_proc`` straight to ``Dataset.map``,
-    whose ``Pool(1)`` child re-imports the user's ``__main__`` (#3211 / #3397).
-    """
+    """Configs use 1 because None is auto-sized downstream; if workers are unusable, 1 is unsafe (Pool(1))."""
     if serial_as_none:
         return None
     return None if _workers_unusable_reason() is not None else 1
 
 
 def _from_environment() -> "tuple[bool, Optional[int]]":
-    """Read NUM_PROC_ENV_VAR. Returns (was_set_and_valid, value)."""
     raw = os.environ.get(NUM_PROC_ENV_VAR)
     if raw is None:
         return False, None
@@ -453,24 +383,18 @@ def _from_environment() -> "tuple[bool, Optional[int]]":
 
 
 def environment_override() -> "tuple[bool, Optional[int]]":
-    """Returns (was_set_and_valid, value); None value means in-process; NUM_PROC_ENV_VAR is
-    uncapped, so callers use this; unparseable or negative values are ignored with a warning."""
     return _from_environment()
 
 
 def get_dataset_num_proc(
     desired: Optional[int] = None, *, serial_as_none: bool = True
 ) -> Optional[int]:
-    """None is in-process, the only no-pool value on all supported datasets (4.x pools for num_proc
-    >= 1); returns >= 2 or None; memory-bounded except NUM_PROC_ENV_VAR; serial_as_none=False
-    gives 1 for configs."""
-    # 1. The environment override wins over everything, uncapped and unvetoed, so a user who knows their workload is fork-safe is never downgraded.
+    # The environment override is deliberately uncapped and skips the start-method veto.
     env_set, env_value = _from_environment()
     if env_set:
         # Encode in-process here too, or UNSLOTH_DATASET_NUM_PROC=0 would inflate configs.
         return _serial(serial_as_none) if env_value is None else env_value
 
-    # 2. Workers are unusable whatever was requested; see _workers_unusable_reason for the refusals.
     unusable = _workers_unusable_reason()
     if unusable is not None:
         if isinstance(desired, int) and not isinstance(desired, bool) and desired > 1:
@@ -482,11 +406,11 @@ def get_dataset_num_proc(
             )
         return _serial(serial_as_none)
 
-    # 3. Normalise no-multiprocessing requests: 1 is the trap, since callers pass it to mean serial but datasets >= 4.1 hands them a Pool(1).
+    # Callers pass 1 to mean serial, but datasets >= 4.1 builds a Pool(1) for it.
     if isinstance(desired, int) and not isinstance(desired, bool) and desired <= 1:
         return _serial(serial_as_none)
 
-    # 4. Auto-size when no usable request was made, then bound by memory; a non-int, or a bool (an int subclass), is not a request.
+    # A bool is an int subclass but not a worker count, so it is auto-sized.
     if desired is None or not isinstance(desired, int) or isinstance(desired, bool):
         num_proc = _auto_num_proc()
     else:
@@ -497,13 +421,11 @@ def get_dataset_num_proc(
     return num_proc
 
 
-# Raised when a worker dies, exit status unread: OOM kill looks like an exception (issue 2693).
 _WORKER_DIED = "subprocesses has abruptly died"
 
 
 @contextlib.contextmanager
 def map_failure_diagnostics(num_proc: Optional[int]) -> "Iterator[None]":
-    """Re-raise a dead-worker error from Dataset.map naming the start method and worker count, which the original message drops; the cause is chained."""
     try:
         yield
     except RuntimeError as exception:
@@ -531,8 +453,6 @@ def map_failure_diagnostics(num_proc: Optional[int]) -> "Iterator[None]":
 
 
 def _largest_split_rows(trainer) -> Optional[int]:
-    """Rows in the largest sized split train_on_responses_only maps over, or None if no split has a readable length;
-    unsized splits are skipped so they cannot hide a sized sibling; eval_dataset may be a dict."""
     if trainer is None:
         return None
 
@@ -549,7 +469,6 @@ def _largest_split_rows(trainer) -> Optional[int]:
             try:
                 rows = len(split)
             except Exception:
-                # Skip rather than let it mask a sized sibling.
                 continue
             measured = True
             largest = max(largest, rows)
@@ -557,8 +476,7 @@ def _largest_split_rows(trainer) -> Optional[int]:
 
 
 def _zoo_auto_sizer_forks() -> bool:
-    """Whether train_on_responses_only auto-sizes a bare None, judged by stdlib multiprocessing, not
-    multiprocess; where they disagree, datasets builds its pool on the non-fork context."""
+    """train_on_responses_only checks stdlib multiprocessing, not multiprocess, when it auto-sizes None."""
     try:
         return _module_start_method("multiprocessing") == "fork"
     except Exception:
@@ -566,8 +484,7 @@ def _zoo_auto_sizer_forks() -> bool:
 
 
 def _serial_for_the_zoo(value: Optional[int]) -> Optional[int]:
-    """Serial is None only while train_on_responses_only's own check refuses workers, else 1: in-process on newer
-    releases, a Pool(1) (not cpu_count + 4) on older ones."""
+    """train_on_responses_only would auto-size None when stdlib multiprocessing forks, so pass 1 there."""
     if value is not None or not _zoo_auto_sizer_forks():
         return value
     _warn_once(
@@ -581,9 +498,7 @@ def _serial_for_the_zoo(value: Optional[int]) -> Optional[int]:
 
 
 def resolve_responses_only_num_proc(trainer, num_proc):
-    """Caps the auto worker count (issue 2693); serial is 1 on fork, None on spawn: a Pool(1) child
-    re-imports __main__ (issues 3211, 3397); explicit counts skip the small-split guard."""
-    # Mirrors that helper's own test so explicit means the same on both sides; it treats bools as auto, since type(True) is not int.
+    # Mirrors train_on_responses_only's own test, which treats bools as auto.
     was_auto = num_proc is None or type(num_proc) is not int
     rows = _largest_split_rows(trainer)
     small = rows is None or rows < ZOO_MIN_ROWS_FOR_MULTIPROC
@@ -591,17 +506,15 @@ def resolve_responses_only_num_proc(trainer, num_proc):
     if not was_auto:
         resolved = get_dataset_num_proc(num_proc, serial_as_none = False)
         if resolved == 1 and small:
-            # Serial with every split under the threshold: the helper's guard runs them in-process, but an older
-            # unsloth_zoo would not run that 1 in-process, so UNSLOTH_DATASET_NUM_PROC=0 would still build a Pool(1).
+            # Return None because older releases would still build a Pool(1) when given 1 # unsloth_zoo
             return None
         return _serial_for_the_zoo(resolved)
 
     if small:
-        # The escape hatch must win here too.
         env_set, env_value = _from_environment()
         if env_set and env_value is not None:
             return env_value
-        # Otherwise its guard yields None, more in-process than the 1 expressible here; safe on any start method since every split is under the per-split guard.
+        # train_on_responses_only maps splits this small in-process unless given an explicit count.
         return num_proc
 
     return _serial_for_the_zoo(get_dataset_num_proc(None, serial_as_none = False))

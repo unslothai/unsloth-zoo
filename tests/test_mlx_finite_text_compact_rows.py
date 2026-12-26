@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Finite MLX text plans store rows as int32 arrays; batches and consumers must match the tuple rows exactly."""
 
 import pickle
 import types
@@ -98,7 +83,7 @@ def test_compact_token_row_matches_int_coercion():
     assert _compact_token_row([1.9, True, np.int64(7)]).tolist() == [1, 1, 7]
     assert _compact_token_row(np.arange(4, dtype=np.int64)).dtype == np.int32
     assert _compact_token_row([]).shape == (0,)
-    # Outside int32, non integer arrays and one-shot iterables keep the historical tuple form.
+    # Outside int32, non-integer arrays and one-shot iterables stay tuples.
     assert _compact_token_row([2 ** 31]) == (2 ** 31,)
     assert _compact_token_row([2 ** 70]) == (2 ** 70,)
     assert _compact_token_row(np.array([1.5, 2.0])) == (1, 2)
@@ -219,5 +204,5 @@ def test_compact_plan_memory_is_four_bytes_per_token():
     retained = tracemalloc.get_traced_memory()[0] - before
     tracemalloc.stop()
     assert sum(row.input_ids.nbytes for row in rows) == 4 * tokens
-    # Row objects and array headers only add a small per-row constant; tuples cost 8 bytes per token in pointers.
+    # Rows add a small constant each; tuples would cost 8 bytes per token in pointers.
     assert retained < 4 * tokens + 400 * len(rows)

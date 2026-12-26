@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""torch >= 2.12: reentrant checkpoint recompute (and its compiles) on autograd's device thread must see main-thread config."""
 
 import threading
 import uuid
@@ -162,7 +147,7 @@ def test_compile_on_another_thread_uses_the_values():
 
 
 def test_checkpoint_recompute_on_device_thread_compiles_with_the_values(monkeypatch):
-    # On CUDA checkpoint backward runs on autograd's device thread; emulate it on CPU with a fresh thread.
+    # Emulate CUDA's device-thread checkpoint backward with a fresh CPU thread.
     original = checkpoint_module.CheckpointFunction.backward
 
     def device_thread_backward(ctx, *grads):
@@ -238,7 +223,7 @@ def test_publish_existing_value_and_unknown_keys():
 
 
 def test_config_hash_matches_across_threads():
-    # FX graph cache keys on save_config_portable(); get_hash() reprs objects by address, so not compared.
+    # get_hash() reprs objects by address, so compare save_config_portable().
     set_torch_config(inductor_config, "memory_planning", True)
     set_torch_config(dynamo_config, _LIMIT, 1031)
     main = inductor_config.save_config_portable() if hasattr(inductor_config, "save_config_portable") else None

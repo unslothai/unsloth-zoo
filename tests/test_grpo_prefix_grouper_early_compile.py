@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Early PrefixGrouper compile in grpo_accumulated_loss, on CPU with CUDA-like ids and stub layout builder and model."""
 
 import contextlib
 import inspect
@@ -61,10 +46,12 @@ class _Model(torch.nn.Module):
         return SimpleNamespace(logits = torch.zeros(1, input_ids.shape[-1], 2))
 
 
-def _builder(calls):
+def _builder(calls, real_masks = None):
     def build(input_ids, logits_to_keep, pad_id, num_generations, left_pad, *, apply_tokr_gate = True,
-              max_segment_cap = None):
+              max_segment_cap = None, **kwargs):
         calls.append(apply_tokr_gate)
+        if real_masks is not None:
+            real_masks.append(kwargs.get("real_mask"))
         if apply_tokr_gate:
             return None
         T = P + int((input_ids[:, -logits_to_keep:] != pad_id).sum())
@@ -94,7 +81,7 @@ def _run(model, build_calls, min_saved = 0, **overrides):
         "pixel_values": None, "token_type_ids": None, "mm_token_type_ids": None,
         "input_ids": ids, "logits_to_keep": KEEP, "max_left_pad": 0, "batch_size": G,
         "left_pad_tokens_per_prompt": torch.zeros(G, dtype = torch.long),
-        "_pg_warm_src": (ids, torch.zeros(G, dtype = torch.long), G * ids.shape[1]),
+        "_pg_warm_src": (ids, torch.zeros(G, dtype = torch.long), G * ids.shape[1], None),
         "autocaster": contextlib.nullcontext(), "UNSLOTH_ENABLE_LOGGING": False,
     }
     ns.update(overrides)
@@ -130,7 +117,7 @@ def test_first_not_worth_it_batch_runs_one_no_grad_prefix_grouper_forward():
 
 
 def test_early_forward_runs_even_when_this_batch_saves_too_little(monkeypatch):
-    # Short early prompts never meet min_saved; a later long-prompt batch would then compile PG mid-run.
+    # Short early prompts never meet min_saved, so a later batch would compile PG mid-run.
     model, calls = _Model(), []
     _run(model, calls, min_saved = 10 ** 9)
     assert model.pg_calls == [("SEG", False, (1, P + G * R))]
@@ -177,9 +164,41 @@ def test_warmed_only_once_a_prefix_grouper_forward_ran():
     exec(_grad_forward_source(), ns)
     ns["_pg_grad_forward"]()
     assert model._unsloth_prefix_grouper_warmed is True
-    # A later batch that does not engage PG must not pay a redundant early forward.
     _run(model, calls)
     assert len(model.pg_calls) == 1 and model.pg_calls[0][1] is True
+
+
+def _stance_seen_by_the_early_forward(claim):
+    import torch._dynamo.eval_frame as eval_frame
+    from unsloth_zoo.temporary_patches.utils import UNSLOTH_EAGER_STANCE_OWNED, unsloth_claim_eager_stance
+
+    model, calls, seen = _Model(), [], []
+
+    def forward(input_ids = None, prefix_seg_info = None, **kwargs):
+        seen.append(eval_frame._stance.stance)
+        return SimpleNamespace(logits = torch.zeros(1, input_ids.shape[-1], 2))
+    model.forward = forward
+    previous = eval_frame._stance
+    torch.compiler.set_stance("eager_on_recompile")
+    if claim:
+        unsloth_claim_eager_stance(eval_frame._stance, previous)
+    try:
+        _run(model, calls, unwrapped_model = model)
+        return seen, eval_frame._stance.stance
+    finally:
+        UNSLOTH_EAGER_STANCE_OWNED.clear()
+        torch.compiler.set_stance("default")
+
+
+@pytest.mark.skipif(not hasattr(torch.compiler, "set_stance"), reason = "torch < 2.6 has no Dynamo stance")
+def test_early_forward_compiles_after_an_inference_forward_left_the_eager_stance():
+    # Under eager_on_recompile Dynamo compiles nothing new, so the kernels' compile check would pass eagerly.
+    assert _stance_seen_by_the_early_forward(claim = True) == (["default"], "default")
+
+
+@pytest.mark.skipif(not hasattr(torch.compiler, "set_stance"), reason = "torch < 2.6 has no Dynamo stance")
+def test_early_forward_leaves_a_user_stance_alone():
+    assert _stance_seen_by_the_early_forward(claim = False) == (["eager_on_recompile"], "eager_on_recompile")
 
 
 def test_early_forward_keeps_the_rng_stream():
@@ -194,3 +213,14 @@ def test_early_forward_keeps_the_rng_stream():
     model.forward = forward
     _run(model, calls, unwrapped_model = model)
     torch.testing.assert_close(torch.rand(3), want)
+
+
+def test_early_forward_layout_keeps_real_pad_id_tokens():
+    model, calls, masks = _Model(), [], []
+    ids = _ids()
+    real = torch.ones(ids.shape, dtype = torch.bool)
+    _run(model, calls, _pg_funcs = (_builder(calls, masks), lambda model = None: True, lambda: True, lambda: 0.7, 5.0),
+         _pg_warm_src = (ids, torch.zeros(G, dtype = torch.long), G * ids.shape[1], real))
+    assert len(masks) == 2 and masks[0] is None
+    assert masks[1] is real
+    assert len(model.pg_calls) == 1

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fused_linear_jsd with a -inf head bias: masked columns add 0 to the loss and get 0 gradient, not NaN."""
 
 import math
 
@@ -58,7 +43,7 @@ def _inputs(case, peaked, device):
 
 
 def _oracle_rows(zs, zt, beta, temperature):
-    """fp64 per-row generalized JSD; a -inf logit as -1e4 has probability exactly 0 in fp64, so 0 log 0 = 0."""
+    """A -inf logit as -1e4 has probability exactly 0 in fp64, so 0 log 0 = 0."""
     zs = torch.where(torch.isneginf(zs), -1e4, zs) / temperature
     zt = torch.where(torch.isneginf(zt), -1e4, zt) / temperature
     ls, lt = torch.log_softmax(zs, -1), torch.log_softmax(zt, -1)
@@ -97,7 +82,7 @@ def _route(path, monkeypatch):
     return "cuda"
 
 
-# (case, beta) where the weighting distribution has mass on a masked column: the divergence is genuinely infinite.
+# Weight on a masked column makes the divergence genuinely infinite.
 _INFINITE = {("teacher", 1.0), ("student", 0.0)}
 
 
@@ -128,7 +113,6 @@ def test_masked_vocab_rows_add_zero(case, beta, peaked, path, monkeypatch):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0, 0.995])
 def test_body_masked_columns_zero_gradient(beta, dtype):
-    """The fused body (compiled on CUDA, eager fallback): masked columns get exactly 0 dz, rows match fp64."""
     h, w, ht, wt, sb, tb = _inputs("both", False, "cpu")
     s = (h @ w.t() + sb).to(dtype)
     t = (ht @ wt.t() + tb).to(dtype)
@@ -142,7 +126,6 @@ def test_body_masked_columns_zero_gradient(beta, dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "CUDA")
 @pytest.mark.parametrize("beta", [0.0, 0.3, 1.0, 0.995])
 def test_triton_masked_block_matches_body(beta):
-    """_jsd_triton against the fp64 body on raw logits with a wholly masked vocab block, both heads."""
     if not fl._use_triton(torch.device("cuda")):
         pytest.skip("Triton unavailable")
     h, w, ht, wt, sb, tb = _inputs("both", True, "cpu")

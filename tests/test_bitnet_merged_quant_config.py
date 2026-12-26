@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""unslothai/unsloth issue 2390: keep BitNet quantization_config or the model reloads dense."""
+"""Issue 2390: dropping BitNet quantization_config makes the model reload dense."""
 import json
 
 import pytest
@@ -44,10 +31,9 @@ def test_bitnet_online_quantization_config_is_kept(tmp_path):
     {"quant_method": "compressed-tensors", "format": "pack-quantized"},
     {"quant_method": "mxfp4"},
     {"quant_method": "torchao", "quant_type": {"default": {}}},
-    # Packed BitNet weights are unpacked on merge, so the offline config must still go.
     {"quant_method": "bitnet", "linear_class": "autobitlinear", "quantization_mode": "offline"},
     {"quant_method": "bitnet", "linear_class": "bitlinear"},
-    # Only AutoBitLinear quantizes online; BitLinear (the default class) expects packed weights.
+    # Only AutoBitLinear quantizes online; BitLinear (the default) expects packed weights.
     {"quant_method": "bitnet", "linear_class": "bitlinear", "quantization_mode": "online"},
     {"quant_method": "bitnet", "quantization_mode": "online"},
 ])

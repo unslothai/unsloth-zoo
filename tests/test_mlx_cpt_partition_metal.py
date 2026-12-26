@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CUDA-parity CPT end to end on real MLX; covers get_peft_model, save routing and reload."""
 
 from __future__ import annotations
 
@@ -32,7 +17,7 @@ import mlx.utils as mu
 
 @pytest.fixture(autouse=True)
 def _require_real_metal():
-    # Re-import: the shim may have swapped mlx.core in sys.modules since import.
+    # Re-import: the shim may have swapped mlx.core in sys.modules.
     import mlx.core as _mx
     if not (getattr(_mx, "metal", None) and _mx.metal.is_available()
             and _mx.default_device() == _mx.gpu):
@@ -108,18 +93,15 @@ def test_tied_trains_shared_matrix_and_rejects_lm_head():
 
 
 def test_set_valued_target_modules_are_not_silently_emptied():
-    # A set/frozenset selection must be honored, not dropped to keys=None.
     m = _tiny()
     _peft(m, target_modules={"q_proj", "embed_tokens"})
     assert m._unsloth_cpt_full_module_weight_keys == {"model.embed_tokens.weight"}
-    # A bare-string modules_to_save must not iterate characters.
     ms = _tiny()
     _peft(ms, target_modules=["q_proj"], modules_to_save="embed_tokens")
     assert ms._unsloth_cpt_full_module_weight_keys == {"model.embed_tokens.weight"}
 
 
 def test_all_linear_sentinel_accepts_set_form():
-    # {"all-linear"} must expand like the string sentinel, not be a literal name.
     m = _tiny()
     _peft(m, target_modules={"all-linear"})
     trn = set(dict(mu.tree_flatten(m.trainable_parameters())))
@@ -136,7 +118,6 @@ def test_all_linear_expands_inside_a_mixed_cpt_target_list():
         assert any(k.endswith(f"{leaf}.lora_a") for k in trn), leaf
     assert m._unsloth_cpt_full_module_weight_keys == {"model.embed_tokens.weight"}
 
-    # The head entry survives the PEFT-parity exclusion of the output layer.
     h = _tiny()
     _peft(h, target_modules=["all-linear", "lm_head"])
     trn = set(dict(mu.tree_flatten(h.trainable_parameters())))
@@ -151,8 +132,7 @@ def test_all_linear_expands_inside_a_mixed_cpt_target_list():
 
 
 def test_full_module_only_checkpoint_reloads_without_unfreezing_the_base():
-    # No-LoRA artifacts (fine_tune_type=full) reload pathless; mlx-lm load_adapters never freezes,
-    # so without a selective freeze base tensors stayed trainable and scoped-LR keys were lost.
+    # mlx-lm load_adapters never freezes, so a pathless reload must selectively freeze the base.
     import json
 
     from unsloth_zoo.mlx.loader import (
@@ -219,7 +199,6 @@ def test_set_target_modules_respects_finetune_filters():
 
 
 class _AltHead(nn.Module):
-    """No lm_head and no tie flag: the head descriptor stays unresolved."""
 
     def __init__(s):
         super().__init__()
@@ -237,7 +216,6 @@ class _AltHead(nn.Module):
 
 
 def test_unusable_lm_head_keeps_the_other_lora_targets():
-    # An untrainable lm_head must warn and be dropped rather than abort, so the other targets keep the pre-CPT behaviour
     m = _tiny(tied=True)
     with pytest.warns(UserWarning, match="tied"):
         _peft(m, target_modules=["q_proj", "lm_head"])
@@ -253,7 +231,6 @@ def test_unusable_lm_head_keeps_the_other_lora_targets():
 
 
 class _WrappedHead(nn.Module):
-    """Phixtral's OutputHead shape: a LayerNorm+Linear module, not a Linear."""
 
     def __init__(s, d=32, v=64):
         super().__init__()
@@ -277,7 +254,7 @@ def test_lm_head_wrapper_mlx_lm_cannot_lora_is_dropped_not_fatal():
 
 
 def test_wrapper_head_records_its_real_weight_keys_for_the_scoped_lr():
-    # A wrapper head owns no .weight, so lm_head.weight named nothing live and embedding_learning_rate never reached the head
+    # A wrapper head owns no .weight, so scoped LR needs its real weight keys.
     m = _tiny(); m.lm_head = _WrappedHead()
     _peft(m, target_modules=["q_proj"], modules_to_save=["lm_head"])
     keys = m._unsloth_cpt_full_module_weight_keys
@@ -293,7 +270,7 @@ def test_wrapper_head_records_its_real_weight_keys_for_the_scoped_lr():
 
 
 def test_quantized_child_of_a_wrapper_head_is_rejected():
-    # A wrapper head carries scales on a descendant, which a leaf-only check missed until MLX raised at the first backward
+    # A wrapper head carries scales on a descendant, which a leaf-only check misses.
     m = _tiny(); m.lm_head = _WrappedHead()
     m.lm_head.linear = nn.QuantizedLinear.from_linear(
         m.lm_head.linear, group_size=32, bits=4)
@@ -320,7 +297,6 @@ def test_unusable_lm_head_still_raises_when_nothing_else_trains():
 
 
 class _VlmCore(nn.Module):
-    """VLM wrapper: the head is a root module of the language stack."""
 
     def __init__(s):
         super().__init__()
@@ -336,7 +312,6 @@ class _VlmCore(nn.Module):
 
 
 def test_root_lm_head_lora_is_attached_outside_the_layer_walk():
-    # The head is a root module, so a layer-only walk never reaches it.
     head_only = _tiny()
     _peft(head_only, target_modules=["lm_head"])
     assert {"lm_head.lora_a", "lm_head.lora_b"} <= set(
@@ -363,7 +338,6 @@ def test_root_lm_head_lora_is_attached_outside_the_layer_walk():
 
 
 def test_reloaded_cpt_adapter_rebuilds_the_scoped_lr_keys():
-    # Reload restores trainability, so scoped-LR keys must be rebuilt too or embedding_learning_rate falls back to the main LR for alt-named embeddings
     import json
 
     from unsloth_zoo.mlx.loader import (
@@ -392,3 +366,58 @@ def test_reloaded_cpt_adapter_rebuilds_the_scoped_lr_keys():
         dict(mu.tree_flatten(r.trainable_parameters())))
     assert getattr(r, "_unsloth_cpt_full_module_weight_keys", set()) == {
         "model.tok_embeddings.weight"}
+
+
+def test_float16_full_modules_train_in_float32():
+    import mlx.optimizers as optim
+
+    m = _tiny()
+    m.apply(lambda p: p.astype(mx.float16))
+    _peft(m, target_modules=["q_proj", "embed_tokens"], modules_to_save=["lm_head"])
+    weights = lambda: (m.model.embed_tokens.weight, m.lm_head.weight)
+    assert {w.dtype for w in weights()} == {mx.float32}
+    ids = mx.array([[1, 2, 3, 4]])  # most embedding rows get a zero gradient
+    assert m.model.embed_tokens(ids).dtype == mx.float16  # decoder stays float16, as on CUDA
+    grads = nn.value_and_grad(m, lambda m: nn.losses.cross_entropy(m(ids), ids, reduction="mean"))(m)[1]
+    optim.AdamW(learning_rate=1e-3).update(m, grads)
+    mx.eval(m.parameters())
+    assert not any(mx.isnan(w).any().item() for w in weights())
+    d = tempfile.mkdtemp()
+    from unsloth_zoo.mlx.utils import save_merged_model
+    save_merged_model(m, type("Tok", (), {"save_pretrained": lambda self, d: None})(), d)
+    saved = mx.load(os.path.join(d, "model.safetensors"))
+    assert saved["model.embed_tokens.weight"].dtype == mx.float16
+    assert saved["lm_head.weight"].dtype == mx.float16
+    assert {w.dtype for w in weights()} == {mx.float32}
+
+
+@pytest.mark.parametrize("saved", [mx.float32, mx.float16])
+def test_reloaded_float16_cpt_embedding_trains_in_float32_and_outputs_float16(saved):
+    # float16 = an adapter saved before float32 masters, which would nan on the next step.
+    from unsloth_zoo.mlx.loader import _unfreeze_saved_mlx_non_adapter_parameters
+
+    d = tempfile.mkdtemp()
+    weights = os.path.join(d, "adapters.safetensors")
+    r = _tiny()
+    r.apply(lambda p: p.astype(mx.float16))
+    mx.save_safetensors(weights, {"model.embed_tokens.weight": r.model.embed_tokens.weight.astype(saved)})
+    r.freeze()
+    r.load_weights(weights, strict=False)
+    _unfreeze_saved_mlx_non_adapter_parameters(r, weights)
+    assert r.model.embed_tokens.weight.dtype == mx.float32
+    assert r.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
+
+
+def test_float16_tied_cpt_embedding_keeps_its_exact_type_for_head_resolution():
+    # Head lookups match exact types; a subclass would make the tied head "unknown".
+    from unsloth_zoo.mlx.utils import describe_output_head
+
+    m = _tiny(tied=True)
+    m.apply(lambda p: p.astype(mx.float16))
+    before = describe_output_head(m)
+    _peft(m, target_modules=["embed_tokens"], finetune_language_layers=False)
+    assert type(m.model.embed_tokens) is nn.Embedding
+    after = describe_output_head(m)
+    assert (after.status, after.raw) == (before.status, before.raw) == ("tied", True)
+    assert m.model.embed_tokens(mx.array([[1, 2]])).dtype == mx.float16
+    assert nn.Embedding(4, 2)(mx.array([1])).dtype == mx.float32

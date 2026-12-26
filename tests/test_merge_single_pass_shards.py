@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """A plain merged_16bit export writes each shard once from its source, byte-identical to copy-then-overwrite."""
 
@@ -183,14 +170,19 @@ def _shard_bytes(tmp_path, tensors):
     return path
 
 
+@pytest.mark.parametrize("early", [1, 1 << 40])
 @pytest.mark.parametrize("kernel_copy", [
     pytest.param(True, marks = pytest.mark.skipif(not hasattr(os, "copy_file_range"), reason = "os.copy_file_range is Linux only")),
     False,
 ])
-def test_writer_matches_copy_then_overwrite_in_any_write_order(tmp_path, kernel_copy):
+def test_writer_matches_copy_then_overwrite_in_any_write_order(tmp_path, monkeypatch, kernel_copy, early):
     import json
     import mmap
+    from unsloth_zoo import saving_utils as S
     from unsloth_zoo.saving_utils import _SinglePassShardWriter
+
+    monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", early)
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: True)
 
     torch.manual_seed(0)
     tensors = {f"t{i}": torch.randn(3 + i, 5, dtype = torch.bfloat16) for i in range(6)}
@@ -218,11 +210,106 @@ def test_writer_matches_copy_then_overwrite_in_any_write_order(tmp_path, kernel_
         writer[8 + n + a: 8 + n + b] = memoryview(value.reshape(-1).view(torch.uint8).numpy())
     with pytest.raises(IndexError):
         writer[8 + n: 8 + n + 1] = memoryview(b"\x00\x00")
+    assert (writer._syncing is not None) == (early == 1 and hasattr(os, "fdatasync"))
     writer.commit()
     writer.close()
     assert open(out, "rb").read() == open(expected, "rb").read()
     assert os.stat(out).st_mode & 0o200
     assert sorted(os.listdir(tmp_path)) == ["expected.safetensors", "out.safetensors", "src.safetensors"]
+
+
+LINUX = pytest.mark.skipif(not hasattr(os, "fdatasync"), reason = "early writes to disk are Linux only")
+
+
+@LINUX
+@pytest.mark.parametrize("ends", ["commit", "next write"])
+def test_a_failed_early_write_to_disk_is_never_published(tmp_path, monkeypatch, ends):
+    """The kernel tells a failed write to one sync only, so the later sync in `commit` would pass."""
+    from unsloth_zoo import saving_utils as S
+    from unsloth_zoo.saving_utils import _SinglePassShardWriter
+
+    src = _shard_bytes(tmp_path, {"a": torch.zeros(4), "b": torch.ones(4)})
+    out, size = tmp_path / "out.safetensors", os.path.getsize(src)
+    out.write_bytes(b"previous")
+    real, told = os.fdatasync, []
+
+    def full_disk(fd):
+        if told: return real(fd)
+        told.append(fd)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fdatasync", full_disk)
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: True)
+    monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", 1)
+    writer = _SinglePassShardWriter(src, str(out))
+    writer[size - 32: size - 16] = b"1" * 16
+    writer._disk.submit(int).result()
+    if ends == "next write":
+        with pytest.raises(OSError, match = "No space"):
+            writer[size - 16: size] = b"2" * 16
+    with pytest.raises(OSError, match = "No space"):
+        writer.commit()
+    writer.close()
+    assert told and out.read_bytes() == b"previous"
+    assert sorted(os.listdir(tmp_path)) == ["out.safetensors", "src.safetensors"]
+
+
+@LINUX
+def test_close_waits_for_the_sync_that_still_runs(tmp_path, monkeypatch):
+    import threading
+    from unsloth_zoo import saving_utils as S
+    from unsloth_zoo.saving_utils import _SinglePassShardWriter
+
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: True)
+
+    src = _shard_bytes(tmp_path, {"a": torch.zeros(4)})
+    size, go, state = os.path.getsize(src), threading.Event(), []
+    monkeypatch.setattr(os, "fdatasync", lambda fd: (go.wait(10), state.append(writer._out.closed)))
+    monkeypatch.setattr(_SinglePassShardWriter, "_EARLY", 1)
+    writer = _SinglePassShardWriter(src, str(tmp_path / "out.safetensors"))
+    writer[size - 16: size] = b"1" * 16
+    threading.Timer(0.2, go.set).start()
+    writer.close()
+    assert state == [False]
+    assert os.listdir(tmp_path) == ["src.safetensors"]
+
+
+@LINUX
+@pytest.mark.parametrize("ssd, cached, early", [(True, False, True), (False, True, True), (False, False, False)])
+def test_early_writes_never_compete_with_reads_for_a_hard_disk(tmp_path, monkeypatch, ssd, cached, early):
+    from unsloth_zoo import saving_utils as S
+
+    src = _shard_bytes(tmp_path, {"a": torch.zeros(4), "b": torch.ones(4)})
+    size, asked = os.path.getsize(src), []
+    monkeypatch.setattr(S, "_on_an_ssd", lambda fd: ssd)
+    monkeypatch.setattr(S, "_in_page_cache", lambda fd, start, length: asked.append((start, length)) or cached)
+    monkeypatch.setattr(S._SinglePassShardWriter, "_EARLY", 16)
+    writer = S._SinglePassShardWriter(src, str(tmp_path / "out.safetensors"))
+    writer[size - 32: size - 16] = b"1" * 16
+    assert (writer._syncing is not None) == early
+    assert asked == ([] if ssd else [(size - 16, 16)])
+    writer[size - 16: size] = b"2" * 16
+    writer.commit()
+    writer.close()
+    assert open(tmp_path / "out.safetensors", "rb").read() == open(src, "rb").read()[:-32] + b"1" * 16 + b"2" * 16
+
+
+@LINUX
+def test_the_page_cache_is_asked_not_guessed(tmp_path):
+    from unsloth_zoo.saving_utils import _in_page_cache, _on_an_ssd
+
+    path, size = tmp_path / "f", 8 << 20
+    path.write_bytes(os.urandom(size))
+    with open(path, "r+b") as f:
+        os.fsync(f.fileno())
+        assert _in_page_cache(f.fileno(), 5000, size)
+        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        if _in_page_cache(f.fileno(), 0, size): pytest.skip(reason = "this file system keeps its files in RAM")
+        assert _in_page_cache(f.fileno(), size, size)  # nothing left to read
+        f.read()
+        assert _in_page_cache(f.fileno(), 0, size)
+        assert _on_an_ssd(f.fileno()) in (True, False)
+    assert not _in_page_cache(10 ** 6, 0, size) and not _on_an_ssd(10 ** 6)
 
 
 def test_writer_close_without_commit_leaves_destination(tmp_path):
@@ -235,3 +322,180 @@ def test_writer_close_without_commit_leaves_destination(tmp_path):
     writer.close()
     assert out.read_bytes() == b"previous"
     assert sorted(os.listdir(tmp_path)) == ["out.safetensors", "src.safetensors"]
+
+
+def _moe(tmp_path, family, shard_size):
+    """A tiny MoE with LoRA on its experts, attention, router and lm_head, whichever way this transformers names them."""
+    import transformers as T
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    if not H.family_available(family):
+        pytest.skip(reason = f"installed transformers has no {family}")
+    if family == "mixtral":
+        config = T.MixtralConfig(**H._common(num_local_experts = 12, num_experts_per_tok = 2))
+    elif family == "lfm2_moe":
+        config = T.Lfm2MoeConfig(**H._common(moe_intermediate_size = 48, num_experts = 12, num_experts_per_tok = 2,
+                                             num_dense_layers = 0, layer_types = ["full_attention"] * 2))
+    else:
+        config = H.make_spec(family).config
+        if hasattr(config, "num_experts"): config.num_experts = 12   # 10 sorts before 2 in the shard
+    base = str(tmp_path / "base")
+    torch.manual_seed(H.SEED)
+    T.AutoModelForCausalLM.from_config(config).to(torch.bfloat16).save_pretrained(
+        base, safe_serialization = True, max_shard_size = shard_size)
+    model = T.AutoModelForCausalLM.from_pretrained(base, dtype = torch.float32)
+    model.config._name_or_path = base
+    linear = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)]
+    stacks = [n for n, p in model.named_parameters() if p.dim() == 3 and n.endswith(("gate_up_proj", "down_proj"))]
+    if not stacks and not any(".experts." in n for n in linear):
+        pytest.skip(reason = f"this transformers has no expert LoRA for {family}")
+    router = [n for n, p in model.named_parameters() if n.endswith((".gate.weight", ".router.weight"))
+              and n[: -len(".weight")] not in linear] if stacks else []
+    peft_model = get_peft_model(model, LoraConfig(
+        r = 4, lora_alpha = 8, bias = "none", target_modules = linear, target_parameters = (stacks + router) or None))
+    H.seed_lora(peft_model)
+    return base, peft_model
+
+
+@pytest.mark.parametrize("shard_size", ["5GB", "20KB"])
+@pytest.mark.parametrize("family", ["qwen3_moe", "mixtral", "lfm2_moe", "granitemoe", "gpt_oss"])
+def test_moe_shards_are_written_once_and_match_the_copy_path(tmp_path, monkeypatch, family, shard_size):
+    from unsloth_zoo import saving_utils as S
+
+    base, peft_model = _moe(tmp_path, family, shard_size)
+    copied, single = str(tmp_path / "copied"), str(tmp_path / "single")
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "0")
+    H.run_merge(peft_model, base, copied, save_dtype = None)
+
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "1")
+    copies, late, real_experts = _count_shard_copies(monkeypatch), [], S._merge_moe_experts_file
+    def _experts(mm, *args, **kwargs):
+        if not isinstance(mm, S._SinglePassShardWriter): return real_experts(mm, *args, **kwargs)
+        real_write = type(mm).__setitem__
+        def _write(self, index, data):
+            if index.start < self._cursor: late.append(index)
+            return real_write(self, index, data)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(mm), "__setitem__", _write)
+            return real_experts(mm, *args, **kwargs)
+    monkeypatch.setattr(S, "_merge_moe_experts_file", _experts)
+    H.run_merge(peft_model, base, single, save_dtype = None)
+    assert copies == []
+    assert late == []   # an expert behind the cursor means its base bytes were already written
+    assert _digests(single) == _digests(copied)
+    before, after = H.read_safetensors_dir(base), H.read_safetensors_dir(single)
+    experts = [k for k in before if (".experts." in k or "sparse_moe." in k) and before[k].dim() >= 2]
+    assert experts and all(not torch.equal(before[k], after[k]) for k in experts if not k.endswith("bias"))
+    expected = _digests(copied)
+    H.run_merge(peft_model, base, copied, save_dtype = None)   # over an earlier export
+    assert copies == [] and _digests(copied) == expected
+
+
+def _expert_shard(tmp_path, fused, roles, dtype = torch.float32):
+    """One shard and one LoRA per role, all keyed on the same experts module."""
+    from collections import defaultdict
+    from unsloth_zoo.saving_utils import LoraStats
+
+    torch.manual_seed(0)
+    E, r, I, D = 12, 2, 6, 4
+    prefix = "model.layers.0.mlp.experts"
+    if fused:
+        tensors = {f"{prefix}.down_proj": torch.randn(E, D, I), f"{prefix}.gate_up_proj": torch.randn(E, 2 * I, D)}
+    else:
+        tensors = {f"{prefix}.{e}.{name}.weight": torch.randn(*((D, I) if name == "down_proj" else (I, D)))
+                   for e in range(E) for name in ("down_proj", "gate_proj", "up_proj")}
+    tensors["model.norm.weight"] = torch.ones(D)
+    tensors = {k: v.to(dtype) for k, v in tensors.items()}
+    src = _shard_bytes(tmp_path, tensors)
+    lora = defaultdict(lambda: None)
+    for depth, role in enumerate(roles):
+        rows, cols = (D, I) if role == "down_proj" else (2 * I, D)
+        lora[prefix + ".base_layer" * depth] = LoraStats(
+            None, torch.randn(E * r, cols), torch.randn(rows, E * r), 0.5, parameter_name = role)
+    return src, tensors, lora
+
+
+def _merge_one(directory, lora, source = None):
+    from unsloth_zoo import saving_utils as S
+
+    S._merge_and_overwrite_lora(
+        save_directory = str(directory), filename = "model.safetensors", lora_weights = lora,
+        output_dtype = None, model_class_name = "Qwen3MoeForCausalLM", source_path = source)
+    return (directory / "model.safetensors").read_bytes()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("roles", [("down_proj", "down_proj"), ("gate_up_proj", "down_proj", "gate_up_proj")])
+def test_two_loras_on_one_expert_tensor_both_reach_the_file(tmp_path, fused, roles, dtype):
+    from safetensors.torch import load_file
+
+    src, tensors, lora = _expert_shard(tmp_path, fused, roles, dtype)
+    source_bytes = open(src, "rb").read()
+    folders = [tmp_path / name for name in ("copied", "single", "first")]
+    for folder in folders: folder.mkdir()
+    shutil.copyfile(src, folders[0] / "model.safetensors")
+    shutil.copyfile(src, folders[2] / "model.safetensors")
+    copied = _merge_one(folders[0], lora)
+    assert _merge_one(folders[1], lora, source = src) == copied
+    assert open(src, "rb").read() == source_bytes
+
+    # And it is a sum: leaving out the last LoRA changes the tensors it shares with an earlier one.
+    last = lora.pop(list(lora)[-1])
+    _merge_one(folders[2], lora)
+    both, one = (load_file(str(folder / "model.safetensors")) for folder in folders[1:])
+    shared = [k for k in tensors if ("down_proj" in k) == (last.parameter_name == "down_proj") and "experts" in k]
+    assert shared and all(not torch.equal(both[k], one[k]) and not torch.equal(one[k], tensors[k]) for k in shared)
+
+
+def test_a_failed_expert_write_never_publishes_the_shard(tmp_path, monkeypatch):
+    from unsloth_zoo import saving_utils as S
+
+    src, _, lora = _expert_shard(tmp_path, False, ("gate_up_proj", "down_proj"))
+    out = tmp_path / "out"
+    out.mkdir()
+    calls, real = [], S._SinglePassShardWriter._copy_to
+    def _full_disk_once(self, end):
+        calls.append(end)
+        if len(calls) == 5: raise OSError(28, "No space left on device")
+        return real(self, end)
+    monkeypatch.setattr(S._SinglePassShardWriter, "_copy_to", _full_disk_once)
+    with pytest.raises(RuntimeError, match = "No space left"):
+        _merge_one(out, lora, source = src)
+    assert os.listdir(out) == []
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("single", [False, True])
+def test_an_expert_that_cannot_be_written_stops_the_export(tmp_path, monkeypatch, fused, single):
+    from unsloth_zoo import saving_utils as S
+
+    src, _, lora = _expert_shard(tmp_path, fused, ("gate_up_proj", "down_proj"))
+    out = tmp_path / "out"
+    out.mkdir()
+    if not single: shutil.copyfile(src, out / "model.safetensors")
+    def _no_memory(data): raise MemoryError("no memory for the merged tensor")
+    monkeypatch.setattr(S, "memoryview", _no_memory, raising = False)   # fails before the shard sees the write
+    with pytest.raises(RuntimeError, match = "no memory for the merged tensor"):
+        _merge_one(out, lora, source = src if single else None)
+    if single: assert os.listdir(out) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "POSIX file modes")
+@pytest.mark.parametrize("mode", [0o600, 0o644])
+def test_a_shard_that_gains_a_trained_head_keeps_the_base_shard_mode(tmp_path, mode):
+    from transformers import AutoModelForSequenceClassification
+    from peft import LoraConfig, get_peft_model
+
+    base, _ = _build(tmp_path)
+    shard = os.path.join(base, "model.safetensors")
+    os.chmod(shard, mode)
+    model = AutoModelForSequenceClassification.from_pretrained(base, num_labels = 3, dtype = torch.float32)
+    model.config._name_or_path = base
+    peft_model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj"], task_type = "SEQ_CLS"))
+    out, old_umask = str(tmp_path / "out"), os.umask(0o022)
+    try: H.run_merge(peft_model, base, out, save_dtype = torch.bfloat16)
+    finally: os.umask(old_umask)
+    assert "score.weight" in H.read_safetensors_dir(out)
+    assert os.stat(os.path.join(out, "model.safetensors")).st_mode & 0o777 == mode

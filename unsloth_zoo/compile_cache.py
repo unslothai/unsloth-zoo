@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Mega-cache of torch.compile artifacts (torch >= 2.7), exact torch/Triton/CUDA/GPU/transformers match only; loads
-never raise; UNSLOTH_MEGA_CACHE 0 disables, unset is on for POSIX (untrusted refused, fails closed), opt-in elsewhere
-as artifacts are executable; UNSLOTH_MEGA_CACHE_DIR sets root"""
+"""Bundles are executable torch.compile artifacts, reused only on an exact environment and source match."""
 
 __all__ = [
     "megacache_is_enabled",
@@ -44,7 +29,7 @@ _LOCK_NAME = ".lock"
 # Bounded so a wedged writer cannot hang interpreter exit; on timeout the save is skipped.
 _LOCK_TIMEOUT = 60
 
-# The key is the SET of models loaded in this process, not the call order: torch's entries are content-addressed, so order would only mint keys that never hit.
+# The key is the set of models loaded in this process, not the call order.
 _STATE = {
     "armed": False,
     "loaded_key": None,
@@ -62,8 +47,7 @@ pass
 
 
 def megacache_is_enabled():
-    # Bundles are executable torch.compile artifacts: on by default on POSIX, where owner, mode and symlink checks
-    # refuse untrusted caches (fail closed); non-POSIX needs opt-in; 0 disables.
+    # On by default only on POSIX, where owner, mode and symlink checks refuse untrusted executable caches.
     value = os.environ.get("UNSLOTH_MEGA_CACHE", "").strip().lower()
     if value in ("0", "off", "false", "no"):
         return False
@@ -77,7 +61,7 @@ def _cache_root():
     root = os.path.expanduser(os.environ.get("UNSLOTH_MEGA_CACHE_DIR", ""))
     if root == "":
         home = os.path.expanduser("~")
-        # Restricted containers can have no resolvable home; disable rather than write a literal ~ directory into the CWD.
+        # Without a resolvable home, disable rather than write a literal ~ directory into the CWD.
         if home == "~" or not os.path.isdir(home):
             return None
         root = os.path.join(home, ".cache", "unsloth", "mega_cache")
@@ -87,8 +71,7 @@ pass
 
 
 def _is_trusted_directory(path, *, allow_missing = True):
-    """Safe to load: on POSIX, no symlinks, foreign-owned or group/other-writable dirs (checksums
-    only catch corruption); missing dirs are allowed; non-POSIX relies on opt-in."""
+    """Checksums only catch corruption, so POSIX dirs must also pass owner, mode and symlink checks."""
     if path is None:
         return True
     try:
@@ -134,8 +117,7 @@ pass
 
 
 def _ensure_private_directory(path):
-    """Missing dirs get explicit 0700 (umask-proof, unlike makedirs which sets only the leaf);
-    existing dirs untouched; a root must pass _is_trusted_directory; no umask change."""
+    """Create each missing dir as 0700, since makedirs applies the mode only to the leaf."""
     try:
         target = os.path.abspath(os.fspath(path))
         if os.name != "posix":
@@ -173,7 +155,6 @@ pass
 
 
 def _environment_fingerprint():
-    """Hard portability dimensions - any difference invalidates a bundle."""
     fingerprint = {
         "format": _FORMAT_VERSION,
         "torch": None,
@@ -194,7 +175,7 @@ def _environment_fingerprint():
         fingerprint["cuda"] = str(torch.version.cuda)
         fingerprint["hip"] = str(getattr(torch.version, "hip", None))
         if torch.cuda.is_available():
-            # Query the bound device, not device 0: on mixed-arch hosts one GPU's kernels must not be saved under another GPU's key.
+            # Query the bound device, not device 0: mixed-arch hosts need a key per GPU type.
             device = torch.cuda.current_device()
             fingerprint["gpu_name"] = torch.cuda.get_device_name(device)
             capability = torch.cuda.get_device_capability(device)
@@ -223,18 +204,104 @@ def _environment_fingerprint():
         fingerprint["unsloth_zoo"] = str(zoo_version)
     except Exception:
         pass
+    # Versions alone miss git / source installs that change code but keep the version string.
+    fingerprint["unsloth_source"] = _package_source_fingerprint("unsloth")
+    fingerprint["unsloth_zoo_source"] = _package_source_fingerprint("unsloth_zoo")
     return fingerprint
 pass
 
 
-def _model_key(model_type, compile_kwargs, torch_compile_options):
-    """One model's contribution to the bundle key.
+_SOURCE_FINGERPRINTS = {}
 
-    ``compile_kwargs`` are the unsloth_compile_transformers arguments that
-    change the GENERATED SOURCE (and therefore the traced graphs);
-    ``torch_compile_options`` is the Inductor options dict baked into the
-    generated ``@torch.compile`` decorators.
-    """
+
+def _package_source_fingerprint(package):
+    if package not in _SOURCE_FINGERPRINTS:
+        try:
+            _SOURCE_FINGERPRINTS[package] = _compute_package_source_fingerprint(package)
+        except Exception:
+            _SOURCE_FINGERPRINTS[package] = None
+    return _SOURCE_FINGERPRINTS[package]
+pass
+
+
+def _package_directory(package):
+    module = sys.modules.get(package)
+    origin = getattr(module, "__file__", None) if module is not None else None
+    if origin is None:
+        # find_spec on a top-level name locates the package without importing it.
+        import importlib.util
+        spec = importlib.util.find_spec(package)
+        origin = getattr(spec, "origin", None) if spec is not None else None
+    if not origin or not os.path.isfile(origin):
+        return None
+    return os.path.dirname(os.path.realpath(origin))
+pass
+
+
+def _record_source_digest(package, directory):
+    """Digest of RECORD hashes plus mtimes, since a same-size edit in place leaves the RECORD hash stale."""
+    from importlib import metadata
+    distribution = metadata.distribution(package)
+    located = os.path.realpath(str(distribution.locate_file(f"{package}/__init__.py")))
+    if located != os.path.join(directory, "__init__.py"):
+        return None, None
+    record = distribution.read_text("RECORD") or ""
+    prefix = package + "/"
+    site = os.path.dirname(directory)
+    entries = []
+    for line in record.splitlines():
+        parts = line.rsplit(",", 2)
+        if len(parts) != 3 or not parts[0].startswith(prefix) or not parts[0].endswith(".py") or not parts[1]:
+            continue
+        try:
+            file_stat = os.stat(os.path.join(site, parts[0]))
+            if file_stat.st_size != int(parts[2]):
+                return distribution.version, None
+        except (OSError, ValueError):
+            return distribution.version, None
+        entries.append(f"{parts[0]},{parts[1]},{file_stat.st_mtime_ns}")
+    if not entries:
+        return distribution.version, None
+    return distribution.version, hashlib.sha256("\n".join(sorted(entries)).encode("utf-8")).hexdigest()[:32]
+pass
+
+
+def _walk_source_digest(directory):
+    """Stats every .py, not contents, to avoid reading every source at model load."""
+    digest = hashlib.sha256()
+    for current, directories, files in os.walk(directory):
+        directories[:] = sorted(d for d in directories if d != "__pycache__" and not d.startswith("."))
+        for name in sorted(files):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(current, name)
+            try:
+                file_stat = os.stat(path)
+            except OSError:
+                continue
+            relative = os.path.relpath(path, directory).replace(os.sep, "/")
+            digest.update(f"{relative}\0{file_stat.st_size}\0{file_stat.st_mtime_ns}\n".encode("utf-8"))
+    return digest.hexdigest()[:32]
+pass
+
+
+def _compute_package_source_fingerprint(package):
+    directory = _package_directory(package)
+    if directory is None:
+        return None
+    version, source = None, None
+    try:
+        version, source = _record_source_digest(package, directory)
+    except Exception:
+        pass
+    if source is None:
+        source = _walk_source_digest(directory)
+    return {"version": version, "source": source}
+pass
+
+
+def _model_key(model_type, compile_kwargs, torch_compile_options):
+    """compile_kwargs must hold the arguments that change the generated source and so the traced graphs."""
     payload = {
         "model_type": str(model_type),
         "compile_kwargs": {k: compile_kwargs[k] for k in sorted(compile_kwargs)},
@@ -245,7 +312,6 @@ pass
 
 
 def _register_model_key(entry):
-    """Add a model entry to the order-free key set; returns whether it changed."""
     if entry in _STATE["model_keys"]:
         return False
     _STATE["model_keys"] = sorted(
@@ -270,7 +336,7 @@ def _bundle_paths(key):
     if root is None:
         return None, None
     directory = os.path.join(root, key)
-    # Validate the per-key dir: its walk also vets the root as an ancestor (sticky root-owned /tmp is fine); the key dir itself must be owned by us.
+    # Validating the key dir also vets the root as an ancestor, so a sticky root-owned /tmp is fine.
     if not _is_trusted_directory(directory):
         _log("cache directory is not trusted; skipping")
         return None, None
@@ -279,8 +345,7 @@ pass
 
 
 def _read_trusted_file(path, *, binary = False):
-    """Read a cache file only if it is not a symlink, foreign-owned, or group/other-writable (directory trust does not
-    stop in-place rewrites); returns None if missing or untrusted; never blocks on a FIFO or device."""
+    """Directory trust does not stop in-place rewrites, so the file itself is checked too."""
     mode = "rb" if binary else "r"
     if os.name != "posix":
         try:
@@ -288,7 +353,7 @@ def _read_trusted_file(path, *, binary = False):
                 return file.read()
         except OSError:
             return None
-    # O_NOFOLLOW rejects a symlinked file; O_NONBLOCK stops a stray FIFO or device blocking the open so the S_ISREG check can reject it.
+    # O_NONBLOCK stops a stray FIFO or device blocking the open before the S_ISREG check.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
@@ -310,11 +375,7 @@ pass
 
 
 def _read_disk_bundle(directory, manifest_path):
-    """Read the (manifest, bundle bytes) pair for a key, returning
-    ``(None, None)`` unless both files pass ``_read_trusted_file`` and the
-    manifest checksum matches the bundle file it points at. The caller must
-    establish directory trust first: this checksum detects corruption but does
-    not authenticate a bundle against a writer who can also replace both."""
+    """The caller must establish directory trust first: the checksum does not authenticate a bundle."""
     try:
         manifest_text = _read_trusted_file(manifest_path)
         if manifest_text is None:
@@ -332,12 +393,12 @@ def _read_disk_bundle(directory, manifest_path):
 pass
 
 
-# Single-file kinds merge by key (this run wins); Inductor/AOTAutograd keep entries by content.
+# These kinds merge by key, so this run wins; Inductor/AOTAutograd keep entries by content.
 _SINGLE_ENTRY_KINDS = frozenset((
     "AutotuneCacheArtifact", "PGOCacheArtifact", "PrecompileCacheArtifact",
     "AUTOTUNE", "PGO",  # torch 2.7: one CacheArtifact class with a type enum
 ))
-# Only re-timed autotune entries are interchangeable; a changed PGO profile or precompile package is a real update and still counts as new when saving.
+# Only re-timed autotune entries are interchangeable; a changed PGO or precompile entry counts as new.
 _RETIMED_KINDS = frozenset(("AutotuneCacheArtifact", "AUTOTUNE"))
 
 
@@ -359,9 +420,7 @@ pass
 
 
 def _merge_recorded_artifacts(data):
-    """Re-records the on-disk bundle so saves write the union with this run's artifacts (torch records only what a run
-    hits or compiles, else a subset run drops the rest); one copy per identity, this run's wins; returns disk
-    identities (None if unreadable); best-effort: a failure may narrow the bundle."""
+    """torch records only what a run hits or compiles, so without this merge a subset run drops the rest."""
     try:
         from torch.compiler._cache import CacheArtifactManager
         artifacts = CacheArtifactManager.deserialize(data)
@@ -391,8 +450,7 @@ pass
 
 @contextlib.contextmanager
 def _compile_lock(timeout = 30.0):
-    """Dynamo's compile lock, so artifacts recorded mid-compile cannot fall between the requeue and serialize.
-    Bounded: at exit a daemon thread may hold it forever, and then the save runs unlocked as before."""
+    """Bounded: at exit a daemon thread may hold Dynamo's lock forever, and then the save runs unlocked."""
     try:
         from torch._dynamo.convert_frame import compile_lock
     except Exception:
@@ -407,7 +465,7 @@ pass
 
 
 def _requeue_every_recorded_artifact():
-    """Deserialize keeps only the last batch per kind, so a second save would drop the first's artifacts: re-queue them all."""
+    """Deserialize keeps only the last batch per kind, so a second save would drop earlier artifacts."""
     try:
         from torch.compiler._cache import CacheArtifactManager
         recorded = list(CacheArtifactManager._seen_artifacts)
@@ -425,7 +483,6 @@ pass
 
 
 def _recorded_identities():
-    """Identities torch's artifact manager holds now, or None."""
     try:
         from torch.compiler._cache import CacheArtifactManager
         return {
@@ -438,7 +495,7 @@ pass
 
 
 def _prepare_lock_file(path):
-    """Create the lock file owner-only; refuse anything but a single-link regular file we own, so it cannot be redirected via a symlink or hard link."""
+    """Refuse anything but a single-link regular file we own, so links cannot redirect the lock."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags, 0o600)
@@ -459,7 +516,7 @@ pass
 
 
 def _platform_lock(path):
-    """Use the OS lock, never SoftFileLock: a killed writer's existence lock would block every later save; older filelock lacks fallback_to_soft and mode."""
+    """Never SoftFileLock: a killed writer's lock file would block every later save."""
     import filelock
     lock_class = filelock.WindowsFileLock if os.name == "nt" else filelock.UnixFileLock
     for kwargs in ({"mode": 0o600, "fallback_to_soft": False}, {"mode": 0o600}, {}):
@@ -497,8 +554,7 @@ pass
 
 @contextlib.contextmanager
 def _key_lock(directory):
-    """Serialize cross-process savers of one key (else concurrent unions drop artifacts); may_save
-    is False on timeout or untrusted lock file, True unlocked where locking unsupported."""
+    """Concurrent savers of one key would drop artifacts; yields True unlocked where locking is unsupported."""
     lock = None
     may_save = True
     try:
@@ -531,7 +587,7 @@ pass
 
 
 def megacache_load(model_type, compile_kwargs = None, torch_compile_options = None):
-    """Pre-load artifacts before @torch.compile runs; never raises, a miss compiles locally."""
+    """Call before @torch.compile runs; never raises, and a miss compiles locally."""
     if not megacache_is_enabled():
         return False
     if not _mega_cache_supported():
@@ -543,7 +599,7 @@ def megacache_load(model_type, compile_kwargs = None, torch_compile_options = No
         _model_key(model_type, compile_kwargs or {}, torch_compile_options or {})
     )
     key = _bundle_key()
-    # Publish under the pre-extension key first: a restart running model A before B registers looks up that key.
+    # Publish under the previous key first: a restart looks up that key before the next model registers.
     if previous_key is not None and previous_key != key and _recorded_identities():
         _save_key(previous_key, _STATE["loaded_model_keys"])
     _STATE["loaded_model_keys"] = list(_STATE["model_keys"])
@@ -554,7 +610,7 @@ def megacache_load(model_type, compile_kwargs = None, torch_compile_options = No
 
     _STATE["armed"] = True
     _STATE["loaded_key"] = key
-    # A hit on an earlier cumulative key does not cover this one: reset the hit flag so a miss here still saves the extended bundle at exit.
+    # A hit on an earlier cumulative key does not cover this one.
     _STATE["hit"] = False
     if not _STATE["atexit_registered"]:
         atexit.register(megacache_save)
@@ -589,7 +645,7 @@ pass
 
 
 def megacache_save():
-    """Save at exit/on demand: union with the on-disk bundle, skip if unchanged; never raises."""
+    """Union with the on-disk bundle, skipped if unchanged; never raises."""
     if not (_STATE["armed"] and megacache_is_enabled() and _mega_cache_supported()):
         return False
     key = _STATE["loaded_key"]
@@ -615,8 +671,7 @@ def _save_key(key, model_keys):
         directory, manifest_path = _bundle_paths(key)
         if manifest_path is None:
             return False
-        # Create the owned 0700 key dir before reading or deserializing any prior bundle (closes the save-path race); a
-        # pre-existing sticky shared root is left as-is and only vetted as an ancestor.
+        # Create the owned 0700 key dir before reading any prior bundle, which closes the save-path race.
         if not _ensure_private_directory(directory):
             _log("cache directory is not trusted; skipping save")
             return False
@@ -631,8 +686,7 @@ pass
 
 
 def _save_locked(torch, key, directory, manifest_path, model_keys):
-    """Body of ``megacache_save`` run under the per-key lock."""
-    # Fold the on-disk bundle into the manager before serializing so a partial run cannot narrow it (union semantics; see _merge_recorded_artifacts).
+    """The caller must hold the per-key lock."""
     _, existing = _read_disk_bundle(directory, manifest_path)
     with _compile_lock():
         disk_ids = _merge_recorded_artifacts(existing) if existing is not None else None
@@ -644,7 +698,7 @@ def _save_locked(torch, key, directory, manifest_path, model_keys):
         return False
     data = result[0]
     new_sha = hashlib.sha256(data).hexdigest()
-    # Skip a no-op rewrite; bytes alone miss it (recording order, re-timed autotune entries), so identities are compared too.
+    # Bytes alone miss no-op rewrites (recording order, re-timed autotune), so identities are compared too.
     if existing is not None and hashlib.sha256(existing).hexdigest() == new_sha:
         _log("bundle unchanged; skipping save")
         return False
@@ -653,10 +707,10 @@ def _save_locked(torch, key, directory, manifest_path, model_keys):
         if recorded is not None and recorded <= disk_ids:
             _log("bundle already holds every recorded artifact; skipping save")
             return False
-    # Content-addressed bundle plus atomic manifest replace keep the pair consistent even for an unlocked (fallback) writer.
+    # Content-addressed bundle plus atomic manifest replace stay consistent even for an unlocked writer.
     bundle_name = f"megacache-{new_sha[:16]}.bin"
     bundle_path = os.path.join(directory, bundle_name)
-    # A same-named leftover may be group-writable (every load would reject it), so rewrite unless it passes the trusted-file checks.
+    # A leftover with this name may be group-writable, which every load would reject, so rewrite it.
     if _read_trusted_file(bundle_path, binary = True) is None:
         temporary_path = f"{bundle_path}.tmp.{os.getpid()}"
         with open(temporary_path, "wb") as file:
@@ -682,7 +736,7 @@ def _save_locked(torch, key, directory, manifest_path, model_keys):
         os.chmod(temporary_manifest, 0o600)
     os.replace(temporary_manifest, manifest_path)
     _log(f"saved bundle for key {key} ({len(data)} bytes)")
-    # Best-effort GC of old bundles; readers keep open handles; Windows won't unlink held ones.
+    # Best-effort: Windows will not unlink bundles that readers hold open.
     try:
         names = os.listdir(directory)
     except Exception:
@@ -703,7 +757,6 @@ pass
 
 
 def megacache_status():
-    """Introspection helper for tests and debugging."""
     return {
         "enabled": megacache_is_enabled(),
         "supported": _mega_cache_supported(),

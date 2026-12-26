@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fast_inference on Qwen3.8-Flash-Next (qwen4_exp): vLLM's Qwen4Exp module tree (vllm/models/qwen4_exp) maps back
-onto the transformers names, every tensor aliasing vLLM's storage (hyper-connections, PLE, QSA indexer, GDN, MoE),
-the rebuilt model computes what the transformers reference computes, and what cannot be shared is refused."""
 
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -41,7 +24,7 @@ def _norm(weight):
 
 
 def _gated_residual(sd, p, config, use_combine = True, pad = 12):
-    """vLLM's GatedResidual: [input_mix_weight_down | block_inject_weight | pad] in one merged linear."""
+    """vLLM merges [input_mix_weight_down | block_inject_weight | pad] into one linear."""
     hc = torch.nn.Module()
     hc.hc_lowrank, hc.hc_count = config.hc_lowrank, config.hc_count
     hc.hc_norm = _norm(sd[f"{p}.hc_norm.weight"])
@@ -57,7 +40,7 @@ def _gated_residual(sd, p, config, use_combine = True, pad = 12):
 
 
 def _vllm_qwen4_exp_from_hf(hf, extra_table_rows = 64, table_dtype = None, fuse_indexer = False, tp_table = 1):
-    """Mirrors vLLM 0.34's Qwen4ExpForCausalLM at TP = 1 (enable_lora keeps index_qk_proj apart)."""
+    """Mirrors vLLM 0.34 Qwen4ExpForCausalLM at TP = 1; enable_lora keeps index_qk_proj apart."""
     sd = hf.state_dict()
     config = hf.config
     root = torch.nn.Module()
@@ -172,7 +155,7 @@ def _tiny(monkeypatch):
     torch.manual_seed(0)
     hf = cls_model(config).float().eval()
     with torch.no_grad():
-        # Random norms / A_log / dt_bias / PLE table: an unshared or misplaced tensor changes the logits.
+        # Random params make an unshared or misplaced tensor change the logits.
         for param in hf.parameters():
             param.normal_(0, 0.2)
     return hf, config
@@ -192,7 +175,6 @@ def test_qwen4_exp_state_dict_matches_hf_and_aliases_vllm(monkeypatch):
             got = got[: value.shape[0]]
         assert torch.equal(got.to(value.dtype), value), key
         assert quant_state_dict[key].untyped_storage().data_ptr() in storages, key
-    # The pad rows of the hyper-connection GEMM are never handed out.
     fused = root.model.layers[0].attn_hyper_connection.input_mix_weight_down_block_inject.weight
     inject = quant_state_dict["model.layers.0.attn_hyper_connection.block_inject_weight.weight"]
     assert inject.data_ptr() == fused[config.hc_lowrank:].data_ptr()
@@ -217,7 +199,6 @@ def test_qwen4_exp_rebuilt_model_matches_reference_and_shares(monkeypatch):
     llm, root = _vllm_qwen4_exp_from_hf(hf)
     _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
     rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
-    # Every language-model tensor is vLLM's storage: A_log stays float32, the PLE table is vLLM's (row-sliced).
     storages = {t.untyped_storage().data_ptr() for t in list(root.parameters()) + list(root.buffers())}
     for name, param in rebuilt.named_parameters():
         assert param.untyped_storage().data_ptr() in storages, name
@@ -229,7 +210,6 @@ def test_qwen4_exp_rebuilt_model_matches_reference_and_shares(monkeypatch):
 
 
 def test_qwen4_exp_rebuild_detects_a_wrong_ple_table(monkeypatch):
-    # Positive control for the parity test above: a stale PLE table moves the logits.
     from unsloth_zoo import vllm_utils
     hf, config = _tiny(monkeypatch)
     monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
@@ -304,10 +284,10 @@ def _fake_gated_residual(pad, upstream_padding = False):
 def test_hc_padding_patch_drops_the_pad_shard_and_zeroes_it():
     from unsloth_zoo.vllm_qwen4_exp import _patch_gated_residual_padding
     cls = _fake_gated_residual(12)
-    # Unpatched: the pad is a third shard no checkpoint fills (vLLM 0.34.0's weight tracking then fails).
+    # Unpatched, no checkpoint fills the pad shard and vLLM 0.34.0's weight tracking fails.
     assert cls().input_mix_weight_down_block_inject.shard_ids == (0, 1, 2)
     assert _patch_gated_residual_padding(cls) is True
-    assert _patch_gated_residual_padding(cls) is False  # idempotent
+    assert _patch_gated_residual_padding(cls) is False
     linear = cls().input_mix_weight_down_block_inject
     assert linear.shard_ids == (0, 1)
     assert torch.count_nonzero(linear.weight[-12:]) == 0
@@ -340,7 +320,7 @@ def test_vllm_without_qwen4_exp_is_refused_before_loading():
 
 
 def test_qwen4_exp_marked_as_3d_moe_lora_model():
-    # transformers stacks Qwen4Exp's experts, so vLLM must serve the adapter with FusedMoE3DWithLoRA.
+    # transformers stacks Qwen4Exp's experts, so vLLM needs FusedMoE3DWithLoRA for adapters.
     from unsloth_zoo.vllm_qwen4_exp import _mark_stacked_moe_lora
     module = types.ModuleType("fake_vllm_qwen4_exp")
     module.Qwen4ExpForCausalLM = type("Qwen4ExpForCausalLM", (), {})
@@ -353,8 +333,7 @@ def test_qwen4_exp_marked_as_3d_moe_lora_model():
 
 @pytest.mark.parametrize("vision_type", ["qwen4_exp", "qwen4_exp_vision"])
 def test_qwen4_exp_vision_tower_keeps_fused_qkv(vision_type):
-    # HF's Qwen4Exp vision attention keeps blocks.N.attn.qkv merged, like Qwen3-VL; splitting it into three shards
-    # under one name keeps only the last shard.
+    # HF keeps Qwen4Exp vision qkv merged; splitting it into three shards keeps only the last.
     from unsloth_zoo.empty_model import QWEN_VL_MERGED_QKV_TYPES, get_model_type
     config = types.SimpleNamespace(model_type = "qwen4_exp", vision_config = types.SimpleNamespace(model_type = vision_type))
     assert get_model_type(config) in QWEN_VL_MERGED_QKV_TYPES
@@ -378,8 +357,7 @@ def _fake_hc_with_fused_kernel(wrapped):
 
 @pytest.mark.parametrize("wrapped,env,expected", [(True, None, "module"), (False, None, "fused"), (True, "0", "fused")])
 def test_hc_fused_down_kernel_skipped_under_lora(monkeypatch, wrapped, env, expected):
-    # The fused CuTeDSL kernel reads the base weight, so a LoRA-wrapped down / inject projection must take the
-    # module path (which runs the adapter); without LoRA, or with the kill switch, the fused kernel stays.
+    # The fused CuTeDSL kernel reads base weights, so LoRA-wrapped projections need the module path.
     from unsloth_zoo.vllm_qwen4_exp import _patch_gated_residual_lora
     if env is None: monkeypatch.delenv("UNSLOTH_QWEN4_EXP_HC_LORA_FALLBACK", raising = False)
     else: monkeypatch.setenv("UNSLOTH_QWEN4_EXP_HC_LORA_FALLBACK", env)

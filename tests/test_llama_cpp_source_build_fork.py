@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The llama.cpp source build (no prebuilt installed) and the chat.cpp check use unslothai/llama.cpp only: the source
-archive of the release the prebuilt resolution chose, else a clone of the fork's default branch. Every network call
-and subprocess is stubbed."""
 
 import hashlib
 import io
@@ -52,7 +35,6 @@ class _Response:
 
 @pytest.fixture
 def net(monkeypatch, tmp_path):
-    """A fork release TAG with a source archive and its published sha256; records every URL asked for."""
     for name in ("UNSLOTH_LLAMA_TAG", "UNSLOTH_LLAMA_FORCE_COMPILE", "UNSLOTH_AUTO_INSTALL"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(llama_cpp, "_PREBUILT_RESOLVED_RELEASE", {}, raising = False)
@@ -87,7 +69,6 @@ def net(monkeypatch, tmp_path):
 
 @pytest.fixture
 def build(monkeypatch, tmp_path):
-    """install_llama_cpp's system probes, pip and shell steps recorded; stops right after the source is in place."""
     calls = []
     monkeypatch.chdir(tmp_path)
 
@@ -125,11 +106,11 @@ def test_the_release_source_archive_is_the_source_tree(net, build, tmp_path):
     assert _clones(build) == []
     assert all(os.path.isfile(os.path.join(folder, d, "stub.c")) for d in ("src", "ggml", "common"))
     assert net.urls and all(u.startswith(FORK_GIT + "/releases/download/" + TAG + "/") for u in net.urls), net.urls
-    assert not [n for n in os.listdir(tmp_path) if n.startswith(".llama_cpp_source_")]  # staging cleaned
+    assert not [n for n in os.listdir(tmp_path) if n.startswith(".llama_cpp_source_")]
 
 
 def test_the_same_release_the_prebuilt_resolution_chose(net, monkeypatch, tmp_path):
-    # the prebuilt path resolved TAG and then failed to install a bundle: the source build compiles TAG, no re-resolve
+    # The prebuilt path resolves TAG but installs no bundle; the source build must not re-resolve.
     with monkeypatch.context() as m:
         m.setattr(llama_cpp, "_fetch_release_json_asset", lambda assets, name: {})
         m.setattr(llama_cpp, "_detect_gpu_target", lambda: None)

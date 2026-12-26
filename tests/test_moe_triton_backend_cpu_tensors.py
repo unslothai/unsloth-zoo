@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The unsloth_triton MoE backend is picked once per process (a host whose grouped_mm probe fails, or
-UNSLOTH_MOE_BACKEND=unsloth_triton), but a call's tensors can still be on the CPU: those must run the eager loop,
-never the CUDA-only Triton kernel ("X and W must be on CUDA"). CPU only."""
 
 import pytest
 import torch
@@ -69,7 +52,7 @@ def test_triton_forward_on_cpu_tensors_runs_the_eager_loop():
 
 
 def test_unsloth_triton_backend_dispatch_with_cpu_tensors(monkeypatch):
-    # Forced as on a host whose grouped_mm probe failed: the process-wide choice must not reach the CUDA kernel.
+    # The process-wide Triton choice must not send CPU tensors to the CUDA kernel.
     monkeypatch.setattr(mu, "select_moe_backend", lambda *a, **k: "unsloth_triton")
     experts, hidden, index, weights = _experts_and_routing(seed = 3)
     want = _run(mu.forward_native_moe_loop, experts, hidden, index, weights)

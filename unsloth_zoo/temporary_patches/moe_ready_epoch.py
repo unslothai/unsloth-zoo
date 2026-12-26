@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """Stamp skips MoE/NF4 scans; accelerate/FSDP2 subtrees uncached; UNSLOTH_MOE_FAST_READY=0 off."""
 import functools
 import os
@@ -29,7 +16,6 @@ _TRACKED = "_unsloth_moe_ready_tracked"
 VALID = "_unsloth_moe_ready_valid"   # experts.__dict__: (stamp, gen) storage verified at stamp
 # Set by unsloth (models/fsdp2_qlora.py) on a weight FSDP2 all-gathered: its address moves per call.
 FSDP2_GATHERED = "_unsloth_fsdp2_gathered"
-# Engagement counters: full checks, step re-validations (lean key), cheap hits, table hits / rebuilds.
 COUNTS = {"full": 0, "lean": 0, "cheap": 0, "table_full": 0, "table_cheap": 0}
 _PEFT_METHODS = (
     "set_adapter", "merge", "unmerge", "enable_adapters", "delete_adapter", "update_layer",
@@ -39,17 +25,20 @@ _PEFT_METHODS = (
 _WRAPPED = "_unsloth_moe_ready_wrapped"
 # Pointer-table caches whose held storages a move must release (rebuilt on the next call).
 _TABLES = ("_unsloth_nf4_stack_tables", "_unsloth_routed_nf4")
-# Tracked module -> weakref to its experts container, so a move of one expert or projection releases the ancestor's tables; kept off the module so it pickles.
+# Tracked module -> weakref to its experts container; kept off the module so it pickles.
 _OWNER = weakref.WeakKeyDictionary()
 
 
 def bump(*args, **kwargs):
-    """Invalidate every cached readiness verdict and table (full re-check on the next call)."""
     _EPOCH[0] += 1
 
 
 def _step_hook(*args, **kwargs):
     _EPOCH[1] += 1
+
+
+# A pure counter that never touches weights, grads or optimizer state, so Muon distributed_ns may still split.
+_step_hook._unsloth_step_observer = True
 
 
 def stamp():
@@ -79,7 +68,7 @@ def _wrap_bumping(owner, name):
 
 
 def wrap_peft():
-    """Wraps PEFT state methods and subclasses so far, lazy ones on re-call; False w/o PEFT."""
+    """Re-call after lazy PEFT imports: only subclasses that exist so far are wrapped."""
     try:
         from peft.tuners.tuners_utils import BaseTunerLayer
     except Exception:
@@ -98,7 +87,6 @@ def wrap_peft():
 
 
 def install():
-    """Register the hooks once; False when this torch lacks the global registration hooks."""
     if _INSTALLED[0] is not None:
         return _INSTALLED[0]
     _INSTALLED[0] = False
@@ -150,7 +138,7 @@ def track(modules):
 
 
 def scan(root):
-    """Track every module under `root`, itself included; returns (accelerate hook seen, the non-Identity dropout modules)."""
+    """Tracks every module under root; returns (accelerate hook seen, the non-Identity dropout modules)."""
     hooked = False
     drops = []
     dropout = torch.nn.modules.dropout._DropoutNd
@@ -182,7 +170,6 @@ _get_parameters = itemgetter("_parameters")
 
 
 def _compute_dtypes(d):
-    """Instance-level compute dtypes of a base projection (bnb Linear4bit / unsloth's loader)."""
     return (d.get("compute_dtype"), d.get("_pre_set_compute_dtype"))
 
 
@@ -195,7 +182,7 @@ def _qs_key(qs):
 
 
 def _qs_ptrs(qs):
-    """NF4 tables embed absmax, code, nested state2, offset addresses; hook-less swaps re-key."""
+    """NF4 tables embed these addresses, so a swap that fires no hook must change the key."""
     key = (_ptr(qs.absmax), _ptr(qs.code))
     if getattr(qs, "nested", False):
         s2, off = qs.state2, qs.offset
@@ -204,7 +191,7 @@ def _qs_ptrs(qs):
 
 
 class Lean:
-    """Lean base-projection view, re-read per block per step, catching hook-less .data swaps."""
+    """Re-read per block per step to catch .data swaps that fire no hook."""
     __slots__ = ("dicts", "params", "cds", "ws", "wptrs", "rgs", "qss", "aptrs", "bs", "brgs")
 
     def __init__(self, dicts):
@@ -243,7 +230,7 @@ class Lean:
 
 
 class Record:
-    """Full-check snapshot; NF4 table tokens re-key per expert-state change, not per step."""
+    """gen re-keys NF4 tables per full check, not per step."""
     __slots__ = ("stamp", "ctx", "spot", "lean", "drops", "drop_state", "gen", "refs")
 
     def __init__(self, ctx, spot, dicts, drops, refs):
@@ -262,7 +249,7 @@ def drop_state(drops):
 
 
 def valid(rec, ctx, spot_fn):
-    """True (and the record re-stamped) while `rec` still describes the experts; see Record."""
+    """Re-stamps `rec` when it still describes the experts."""
     if rec is None or rec.ctx != ctx:
         return False
     cur = (_EPOCH[0], _EPOCH[1])
@@ -282,12 +269,11 @@ def valid(rec, ctx, spot_fn):
 
 
 def mark_valid(experts, rec):
-    """Readiness verified the experts' storage (rec.lean) at the current stamp: tables may trust it."""
+    """Call only after readiness verified the storage at the current stamp: tables trust it."""
     experts.__dict__[VALID] = (rec.stamp, rec.gen)
 
 
 def current_gen(experts):
-    """The storage generation verified at the current stamp, else None."""
     v = experts.__dict__.get(VALID)
     if v is None or v[0] != (_EPOCH[0], _EPOCH[1]):
         return None

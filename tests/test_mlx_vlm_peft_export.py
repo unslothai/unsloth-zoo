@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MLX -> PEFT export of mlx-vlm adapters: the text decoder maps to the transformers module path, towers refuse."""
 
 from __future__ import annotations
 
@@ -72,7 +57,7 @@ def _write_mlx_adapter(path, tensors, scale=2.0):
 
 
 def _fake_mlx_tensors(model, hf_text_prefix, mlx_text_prefix, num_layers=2):
-    """lora_a (in, r) / lora_b (r, out) per targeted text-decoder linear, named the mlx-lm / mlx-vlm way."""
+    """lora_a is (in, r) and lora_b is (r, out), named the mlx-lm / mlx-vlm way."""
     by_name = dict(model.named_modules())
     tensors, expected = {}, {}
     for i in range(num_layers):
@@ -92,7 +77,7 @@ def _fake_mlx_tensors(model, hf_text_prefix, mlx_text_prefix, num_layers=2):
 
 
 def _peft_lora_keys(model, module_paths):
-    """Keys get_peft_model would save for exactly these modules (adapter name stripped, as saved files are)."""
+    """The adapter name is stripped from these keys, as in saved files."""
     pattern = "^(" + "|".join(p.replace(".", "\\.") for p in module_paths) + ")$"
     cfg = peft.LoraConfig(r=RANK, lora_alpha=2 * RANK, target_modules=pattern)
     wrapped = peft.get_peft_model(model, cfg)
@@ -170,7 +155,7 @@ def test_text_only_model_paths_unchanged(tmp_path):
     model, expected, dst = _text_only_case(tmp_path)
     out = safetensors_torch.load_file(os.path.join(dst, "adapter_model.safetensors"))
     assert {k: tuple(v.shape) for k, v in out.items()} == _peft_lora_keys(model, sorted(expected))
-    # model_type only renames an mlx-vlm text decoder; a text-only artifact is byte-identical with or without it.
+    # model_type only renames an mlx-vlm text decoder, so a text-only artifact is byte-identical.
     _, _, dst_typed = _text_only_case(tmp_path, model_type="qwen3")
     for name in ("adapter_model.safetensors", "adapter_config.json"):
         with open(os.path.join(dst, name), "rb") as f1, open(os.path.join(dst_typed, name), "rb") as f2:

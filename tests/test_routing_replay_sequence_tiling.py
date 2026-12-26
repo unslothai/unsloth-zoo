@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""Routing replay under sequence tiling: a tiled MoE block calls its router once per row tile, so the replay,
-the R2 capture and the checkpoint records must follow the tile's rows. CPU only."""
 
 from types import SimpleNamespace
 
@@ -65,7 +49,6 @@ def _install(model):
 
 
 class _Calls:
-    """Expert ids of every router call, in call order, per layer."""
 
     def __init__(self, model):
         self.calls = {i: [] for i in range(NUM_LAYERS)}
@@ -144,7 +127,7 @@ def test_r3_tiled_forward_and_grad_match_untiled(r3, checkpointing):
         routed = calls.forward_ids()
         calls.clear()
         logits.float().pow(2).mean().backward()
-        # Every recompute (the decoder checkpoint and the tiles' own) routes like the forward did.
+        # Every recompute, the tiles' own included, must route like the forward.
         for i in range(NUM_LAYERS):
             for ids_call in calls.calls[i]:
                 n = ids_call.shape[0]
@@ -166,7 +149,7 @@ def test_r3_tiled_forward_and_grad_match_untiled(r3, checkpointing):
 
 
 def test_r3_tiled_no_decoder_checkpointing_survives_interleaved_forward(r3):
-    # A no-grad forward between the forward and its backward must not change the tiles' recompute.
+    # A no-grad forward before backward must not change the tiles' recompute.
     prompt, completion = [5, 6, 7], [30, 31, 32, 33]
     ids = prompt + completion
     natural = _natural_ids(_model(), ids)

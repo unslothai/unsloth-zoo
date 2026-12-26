@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Inkling 2 softcap module: the fused LM-head CE takes it as logit_softcapping, not declining."""
 
 import importlib
 import inspect
@@ -36,7 +21,6 @@ _INKLING = {
 }
 _STATEMENT = "logits = torch.tanh(logits / self.logit_softcap.softcap) * self.logit_softcap.softcap"
 _MODULE_CALL = "logits = self.logit_softcap(logits)"
-# transformers 5.23: `logits = logits[..., : self.config.unpadded_vocab_size]` (`text_config.` on the VLM).
 _VOCAB_SLICE = re.compile(r"logits = logits\[\.\.\., *: *[\w.]*unpadded_vocab_size\]")
 
 
@@ -56,34 +40,36 @@ def test_inkling_forwards_fuse_with_the_module_softcap(entry):
     if entry is None:
         pytest.skip("transformers has no Inkling 2 (needs >= 5.23)")
     mod, cls = entry
+    # transformers 5.28 ACT2CLS["softcap"] replaces the model's own softcap module.
+    cap = "softcap" if any(name.endswith("Softcap") for name in vars(mod)) else "beta"
+    statement = _STATEMENT.replace(".softcap", f".{cap}")
     src = inspect.getsource(cls.forward)
     if _VOCAB_SLICE.search(src):
-        # transformers 5.23 slices padded logits; fusing would softmax padding; stay unfused.
+        # Fusing padded logits would softmax over the padding.
         assert "unsloth_fused_lm_head_loss(" not in src
         new, route, _ = compiler.fused_lm_head_forward(cls.__name__, cls, mod.__name__, src)
         assert route is None, route
         assert "unsloth_fused_lm_head_loss(" not in new and _VOCAB_SLICE.search(new)
-        assert _STATEMENT not in new and _MODULE_CALL in new
+        assert statement not in new and _MODULE_CALL in new
         return
     if "unsloth_fused_lm_head_loss(" in src:
-        # The import hook already installed the fused forward (*ForCausalLM once unsloth_zoo is imported).
+        # The import hook may already have installed the fused forward.
         assert forward_install.audit()["patched"][cls.__qualname__]["head_attr"] == "lm_head"
         fused = next(line for line in src.splitlines() if "unsloth_fused_lm_head_loss(" in line)
-        assert "logit_softcapping=self.logit_softcap.softcap" in fused and "vocab_size=None" in fused
-        assert _STATEMENT not in src and src.count(_MODULE_CALL) == 2
+        assert f"logit_softcapping=self.logit_softcap.{cap}" in fused and "vocab_size=None" in fused
+        assert statement not in src and src.count(_MODULE_CALL) == 2
         return
-    assert "self.logit_softcap(logits)" in src   # the upstream form this handles
+    assert "self.logit_softcap(logits)" in src
     inlined = inline_softcap_modules(src, cls)
-    assert _STATEMENT in inlined and "self.logit_softcap(logits)" not in inlined
+    assert statement in inlined and "self.logit_softcap(logits)" not in inlined
     new, route, _ = compiler.fused_lm_head_forward(cls.__name__, cls, mod.__name__, src)
     assert route == "ast", route
     fused = next(line for line in new.splitlines() if "unsloth_fused_lm_head_loss(" in line)
-    assert "logit_softcapping=self.logit_softcap.softcap" in fused
+    assert f"logit_softcapping=self.logit_softcap.{cap}" in fused
     # `vocab_size=logits.shape[-1]` would read logits the fused branch never binds.
     assert "vocab_size=None" in fused and "logits.shape" not in fused
-    # Generation (no labels) and the custom-loss path call the softcap module as upstream does (hooks run).
-    assert _STATEMENT not in new and new.count(_MODULE_CALL) == 2
-    assert "isinstance(self.logit_softcap.softcap, (int, float))" in new
+    assert statement not in new and new.count(_MODULE_CALL) == 2
+    assert f"isinstance(self.logit_softcap.{cap}, (int, float))" in new
 
 
 class _Softcap(nn.Module):
@@ -96,7 +82,6 @@ class _Softcap(nn.Module):
 
 
 class _ShiftedSoftcap(nn.Module):
-    """Looks alike but is not a plain softcap: must not be inlined."""
 
     def __init__(self, softcap):
         super().__init__()
@@ -121,7 +106,7 @@ def _make_class(name, cap_cls):
             self.body = nn.Linear(16, 16)
             self.lm_head = nn.Linear(16, 300, bias = False)
             with torch.no_grad():
-                self.lm_head.weight.mul_(40)   # logits well past the cap, so the softcap matters
+                self.lm_head.weight.mul_(40)   # Large logits make the softcap matter.
             self.logit_softcap = cap_cls(30.0)
             self.loss_function = ForCausalLMLoss
 
@@ -139,7 +124,6 @@ def _make_class(name, cap_cls):
 
 
 class PaddedHeadToyForCausalLM(nn.Module):
-    """transformers 5.23's Inkling 2 shape: lm_head over a padded vocab, then the logits sliced to the real one."""
 
     def __init__(self):
         super().__init__()
@@ -160,7 +144,6 @@ class PaddedHeadToyForCausalLM(nn.Module):
 
 
 def test_a_padded_head_with_a_vocab_slice_is_not_fused():
-    """The kernel takes the vocab from lm_head.weight, so fusing would softmax over the 20 padding columns."""
     cls = PaddedHeadToyForCausalLM
     src = inspect.getsource(cls.forward)
     assert _VOCAB_SLICE.search(src)
@@ -184,8 +167,8 @@ def test_fused_loss_and_grads_match_the_materialised_softcap(monkeypatch):
     model = cls()
     x = torch.randn(2, 12, 16)
     labels = torch.randint(0, 300, (2, 12))
-    labels[0, :4] = -100      # prompt mask
-    labels[1, 9:] = -100      # right padding
+    labels[0, :4] = -100
+    labels[1, 9:] = -100
     params = [model.body.weight, model.body.bias, model.lm_head.weight]
     for n_items in (None, torch.tensor(2 * int((labels[:, 1:] != -100).sum()))):
         kw = {} if n_items is None else {"num_items_in_batch": n_items}
@@ -205,7 +188,7 @@ def test_fused_loss_and_grads_match_the_materialised_softcap(monkeypatch):
 
 
 def test_zero_softcap_takes_the_exact_path(monkeypatch):
-    """The kernel reads a zero cap as "no softcap"; the module's tanh(x / 0) * 0 zeroes the logits (loss log V)."""
+    """The kernel reads cap 0 as "no softcap", but the module's tanh(x / 0) * 0 zeroes the logits."""
     cls = _make_class("ZeroCapToyForCausalLM", _Softcap)
     model = cls()
     model.logit_softcap.softcap = 0.0
@@ -220,7 +203,7 @@ def test_zero_softcap_takes_the_exact_path(monkeypatch):
 
 
 def _lora_head(base):
-    """PEFT 0.18 takes r, lora_alpha, init_lora_weights as kwargs; newer PEFT needs LoraConfig."""
+    """PEFT 0.18 takes r and lora_alpha as kwargs; newer PEFT needs LoraConfig."""
     peft = pytest.importorskip("peft")
     from peft.tuners.lora.layer import Linear as LoraLinear
 
@@ -233,8 +216,6 @@ def _lora_head(base):
 
 
 def test_unmerged_peft_adapter_on_the_head_still_trains(monkeypatch):
-    """A PEFT LoRA head adds its adapter in forward; the fused loss runs the head's own forward (no logits returned)
-    and its adapter gets the gradient UNSLOTH_RETURN_LOGITS=1 gives. Disabled and unmerged: the kernel on the weight."""
     cls = _make_class("AdapterHeadToyForCausalLM", _Softcap)
     assert forward_install.install_for_class(cls)
     torch.manual_seed(0)
@@ -250,12 +231,12 @@ def test_unmerged_peft_adapter_on_the_head_still_trains(monkeypatch):
         out.loss.backward()
         grads.append(model.lm_head.lora_B["default"].weight.grad)
         losses.append(out.loss.detach())
-        assert (out.logits.numel() == 0) == (mode == "0")   # live adapter: fused, not the materialized path
+        assert (out.logits.numel() == 0) == (mode == "0")
     assert grads[1] is not None
     torch.testing.assert_close(grads[1], grads[0])
     torch.testing.assert_close(losses[1], losses[0])
     with _disabled(model.lm_head):
-        assert model(x = x, labels = labels).logits.numel() == 0   # adapter off: the fused kernel engages again
+        assert model(x = x, labels = labels).logits.numel() == 0
 
 
 class _disabled:
@@ -270,9 +251,7 @@ class _disabled:
 
 
 def test_merged_then_disabled_peft_head_takes_the_exact_path(monkeypatch):
-    """PEFT unmerges a merged head in its forward when adapters are disabled; the fused kernel would
-    read the merged weight and leave it merged, so the loss calls the head's own forward
-    (lm_head_needs_module_forward); merged and enabled stays fused."""
+    """PEFT unmerges a disabled merged head in its forward, so the loss must call it."""
     cls = _make_class("MergedHeadToyForCausalLM", _Softcap)
     assert forward_install.install_for_class(cls)
     torch.manual_seed(0)
@@ -285,18 +264,17 @@ def test_merged_then_disabled_peft_head_takes_the_exact_path(monkeypatch):
     want_base = model(x = x, labels = labels).loss.detach()
     head.enable_adapters(True)
     want_adapter = model(x = x, labels = labels).loss.detach()
-    assert not torch.allclose(want_base, want_adapter)   # the adapter changes the loss
+    assert not torch.allclose(want_base, want_adapter)
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
     head.merge()
     out = model(x = x, labels = labels)
-    assert out.logits.numel() == 0   # merged and enabled: fused, on the merged weight
+    assert out.logits.numel() == 0
     torch.testing.assert_close(out.loss.detach(), want_adapter)
     head.enable_adapters(False)
     out = model(x = x, labels = labels)
-    # The base loss, and the head's own forward ran (it unmerged); logits stay empty under UNSLOTH_RETURN_LOGITS=0.
     assert out.logits.numel() == 0 and not head.merged
     torch.testing.assert_close(out.loss.detach(), want_base)
-    assert model(x = x, labels = labels).logits.numel() == 0   # unmerged and disabled: fused again
+    assert model(x = x, labels = labels).logits.numel() == 0
 
 
 def _compiles_fullgraph(model, x, labels):
@@ -307,8 +285,7 @@ def _compiles_fullgraph(model, x, labels):
 
 
 def test_tensor_softcap_keeps_its_gradient_and_fullgraph(monkeypatch):
-    """The kernel takes the cap as a Python float: a trainable cap (nn.Parameter) takes the exact path, keeping its
-    gradient, and the guard is a trace-time isinstance (no data-dependent branch under fullgraph)."""
+    """A trainable cap needs the exact path to keep its gradient."""
     cls = _make_class("ParamCapToyForCausalLM", _Softcap)
     torch.manual_seed(0)
     model = cls()
@@ -331,8 +308,6 @@ def test_tensor_softcap_keeps_its_gradient_and_fullgraph(monkeypatch):
 
 
 def test_softcap_module_hooks_run_in_the_materialised_branches(monkeypatch):
-    """Generation, the no-label call and UNSLOTH_RETURN_LOGITS=1 call the softcap module as upstream does, so its
-    forward hooks run there; only the fused branch takes the scalar cap."""
     cls = _make_class("HookedCapToyForCausalLM", _Softcap)
     torch.manual_seed(0)
     model = cls()
@@ -353,7 +328,6 @@ def test_softcap_module_hooks_run_in_the_materialised_branches(monkeypatch):
 
 
 def test_fused_linear_kill_switch_keeps_the_stock_forward(monkeypatch):
-    """UNSLOTH_FUSED_LINEAR=0: fused CE is behind torch.compiler.disable; forward stays stock."""
     from unsloth_zoo.fused_losses import chunked_logprob
 
     x = torch.randn(2, 8, 16)

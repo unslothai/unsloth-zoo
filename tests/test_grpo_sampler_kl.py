@@ -1,23 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""grpo_compute_loss against float64 oracles for two opt-in pieces:
-- the StableReinforce sampler KL (Tinker stable_reinforce: coef * sum_t k(q, p_theta), k1 = log q - log p,
-  k3 = r - 1 - log r with r = p / q), added next to the reference KL and not IS-weighted;
-- per-token (B, T) advantages, as on-policy distillation adds A_t = -coef * (log q - log p_teacher)."""
 
 import types
 
@@ -51,7 +33,6 @@ def _agg(per_token, mask, loss_type):
 
 
 def _oracle(new, sampler, adv, mask, loss_type, coef, estimator, is_ratio = None):
-    """On-policy (old = None): the policy term is -A_t * exp(new - new.detach()) [* IS], clipping inactive."""
     adv = adv.unsqueeze(1) if adv.dim() == 1 else adv
     ratio = torch.exp(new - new.detach())
     policy = -adv * ratio
@@ -69,9 +50,9 @@ def _data(d, rows = 4, cols = 6, seed = 0, dtype = torch.float64):
     new = (sampler + d * signs).to(dtype).requires_grad_(True)
     adv = torch.randn(rows, generator = gen, dtype = torch.float64).to(dtype)
     mask = torch.ones(rows, cols, dtype = torch.int64)
-    mask[0, 4:] = 0  # right padding
-    mask[1, :2] = 0  # left padding
-    mask[2, 1:] = 0  # one token
+    mask[0, 4:] = 0
+    mask[1, :2] = 0
+    mask[2, 1:] = 0
     return new, sampler.to(dtype), adv, mask
 
 
@@ -93,7 +74,6 @@ def test_sampler_kl_matches_fp64_oracle(loss_type, estimator, d):
     (want_grad,) = torch.autograd.grad(want, new64)
     torch.testing.assert_close(loss, want, rtol = 1e-12, atol = 1e-12)
     torch.testing.assert_close(grad, want_grad, rtol = 1e-12, atol = 1e-12)
-    # Masked tokens get no gradient.
     assert torch.all(grad[mask == 0] == 0)
 
 
@@ -120,7 +100,7 @@ def test_coef_zero_is_bitwise_unchanged(loss_type):
 
 @pytest.mark.parametrize("estimator", ("k1", "k3"))
 def test_saturated_log_ratio_stays_finite(estimator):
-    # |log p - log q| past 20 is clamped (expm1 would overflow float32 near 88): finite loss, no gradient there.
+    # |log p - log q| is clamped at 20 (expm1 overflows float32 near 88), with no gradient there.
     for d in (88.0, -88.0):
         new, sampler, adv, mask = _data(d, dtype = torch.float32)
         loss = _zoo(new, sampler, torch.zeros_like(adv), mask, "dapo", 1.0, estimator)
@@ -137,7 +117,7 @@ def test_sampler_falls_back_to_old_then_policy():
     with_old = rr.grpo_compute_loss(None, new, sampler, None, torch.zeros_like(mask), mask, 0.0, zero_adv, **kw)[0]
     want = _oracle(new.detach().clone().requires_grad_(True), sampler, zero_adv, mask, "dapo", 1.0, "k3")
     torch.testing.assert_close(with_old, want, rtol = 1e-12, atol = 1e-12)
-    # Neither: the policy sampled its own tokens, so k3 is 0 with no gradient and k1 is 0 with gradient -coef.
+    # With neither, pi_old is the policy: k3 has zero gradient, k1 has gradient -coef.
     k3 = rr.grpo_compute_loss(None, new, None, None, torch.zeros_like(mask), mask, 0.0, zero_adv, **kw)[0]
     (g3,) = torch.autograd.grad(k3, new)
     assert k3.item() == 0.0 and torch.all(g3 == 0)
@@ -164,12 +144,10 @@ def test_unscored_sampler_tokens_add_nothing(estimator):
     (want_grad,) = torch.autograd.grad(want, new64)
     torch.testing.assert_close(loss, want, rtol = 1e-12, atol = 1e-12)
     torch.testing.assert_close(grad, want_grad, rtol = 1e-12, atol = 1e-12)
-    # No value and no gradient there, for k1 too (whose derivative does not vanish at a zero log ratio).
     assert grad[3, 2] == 0 and torch.isfinite(grad).all()
 
 
 def test_zero_advantage_rows_keep_a_sampler_kl_gradient():
-    # Why grpo_accumulated_loss must not drop zero-advantage rows while the sampler KL is on.
     new, sampler, adv, mask = _data(0.5)
     adv[1] = 0.0
     loss = _zoo(new, sampler, adv, mask, "dapo", 0.01, "k1")
@@ -197,12 +175,11 @@ def test_sampler_kl_with_reference_kl_adds():
     both = _zoo(new, sampler, adv, mask, "dapo", 0.1, "k1", beta = 0.04, ref = ref)
     ref_only = _zoo(new, sampler, adv, mask, "dapo", 0.0, "k1", beta = 0.04, ref = ref)
     kl_only = _zoo(new, sampler, torch.zeros_like(adv), mask, "dapo", 0.1, "k1")
-    # Every term shares the dapo normaliser, so the sampler KL adds on top of the reference KL unchanged.
     torch.testing.assert_close(both - ref_only, kl_only, rtol = 1e-10, atol = 1e-12)
 
 
 def test_sampler_kl_not_is_weighted():
-    # The vLLM IS ratio scales the policy term only: the sampler KL is an expectation under the sampler already.
+    # The IS ratio scales only the policy term: the sampler KL is already under the sampler.
     _, sampler, adv, mask = _data(0.0)
     old = sampler + 0.05
     new = (old + 0.01).requires_grad_(True)  # inside the PPO clip range
@@ -225,7 +202,6 @@ def test_sampler_kl_gradcheck(estimator):
     _, sampler, adv, mask = _data(0.3)
     gen = torch.Generator().manual_seed(1)
     new = (sampler + 0.3 * torch.randn(sampler.shape, generator = gen, dtype = torch.float64)).requires_grad_(True)
-    # With pi_old given (no detach trick) the whole loss is a smooth function of new inside the clip range.
     old = new.detach() + 0.01
     kw = _kwargs(mask, "dapo", sampler_kl_coef = 0.3, sampler_kl_estimator = estimator, use_vllm = True)
     assert torch.autograd.gradcheck(
@@ -233,8 +209,6 @@ def test_sampler_kl_gradcheck(estimator):
         (new,), eps = 1e-6, atol = 1e-8,
     )
 
-
-# Per-token advantages (on-policy distillation).
 
 def _opd_advantages(sampler, teacher, mask, coef = 1.0):
     return -coef * (sampler - teacher) * mask
@@ -255,7 +229,6 @@ def test_token_advantages_match_fp64_oracle(loss_type):
     (want_grad,) = torch.autograd.grad(want, new64)
     torch.testing.assert_close(loss, want, rtol = 1e-12, atol = 1e-12)
     torch.testing.assert_close(grad, want_grad, rtol = 1e-12, atol = 1e-12)
-    # On policy, the gradient is the per-token reverse-KL gradient: -A_t * grad log p / normaliser.
     norm = {"grpo": None, "bnpo": mask.sum(), "dapo": mask.sum(), "dr_grpo": mask.numel()}[loss_type]
     if norm is not None:
         torch.testing.assert_close(grad, -token_adv * mask / norm, rtol = 1e-12, atol = 1e-12)
@@ -294,7 +267,6 @@ def test_token_advantages_with_vllm_is_ratio():
 def test_zero_advantage_keep_keeps_rows_with_token_signal():
     adv = torch.zeros(4, 5)
     adv[1, 3] = 0.25
-    # A row whose environment advantage is 0 but whose distillation advantage is not must still be scored.
     assert 1 in rr.grpo_zero_advantage_keep(adv, 4).tolist()
 
 
@@ -316,8 +288,6 @@ def test_accumulated_loss_rejects_bad_config(bad):
 
 
 def test_token_advantages_follow_the_left_packed_layout():
-    # grpo_accumulated_loss left-packs every row and scores the last C + max_left_pad columns; (B, C) per-token
-    # advantages must land on the same tokens there, exactly as vLLM's sampling logprobs do.
     pad = 0
     prompts = torch.tensor([[pad, pad, 11, 12], [pad, 21, 22, 23], [31, 32, 33, 34]])
     completions = torch.tensor([[101, 102, 103, pad], [201, 202, pad, pad], [301, 302, 303, 304]])
@@ -327,7 +297,7 @@ def test_token_advantages_follow_the_left_packed_layout():
     max_left_pad = int(left_pad.max())
     packed = rr.left_pack_padding(input_ids, pad)[:, -(C + max_left_pad):]
     mask = rr.create_completion_attention_mask(packed, left_pad, max_left_pad, pad).to(torch.long)
-    tags = completions.to(torch.float32)  # one advantage per completion token, equal to its token id
+    tags = completions.to(torch.float32)
     aligned = rr.align_logprobs_with_mask(tags, mask)
     keep = mask.bool()
     assert aligned.shape == mask.shape
@@ -337,8 +307,6 @@ def test_token_advantages_follow_the_left_packed_layout():
 
 @pytest.mark.parametrize("estimator", ("k1", "k3"))
 def test_rollout_logps_as_old_skips_unscored_tokens(estimator):
-    # UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD: pi_old is the rollout with unscored (nan) tokens filled by the policy
-    # itself; grpo_accumulated_loss passes the rollout with its nan marks so the sampler KL skips those tokens.
     new, rollout, adv, mask = _data(0.5)
     rollout = rollout.clone()
     rollout[3, 2] = float("nan")
@@ -358,14 +326,12 @@ def test_rollout_logps_as_old_skips_unscored_tokens(estimator):
     torch.testing.assert_close(loss, want, rtol = 1e-12, atol = 1e-12)
     torch.testing.assert_close(grad, want_grad, rtol = 1e-12, atol = 1e-12)
     assert grad[3, 2] == 0
-    # The marks reach only the sampler KL: with the KL off the loss is the plain rollout-as-old loss.
     off = _kwargs(mask, "dapo", rollout_logps_as_old = True)
     a = rr.grpo_compute_loss(None, new, old, marks, torch.zeros_like(mask), mask, 0.0, adv, **off)[0]
     b = rr.grpo_compute_loss(None, new, old, None, torch.zeros_like(mask), mask, 0.0, adv, **off)[0]
     assert torch.equal(a, b)
     on = dict(off, sampler_kl_coef = 0.3)
     c = rr.grpo_compute_loss(None, new, old, marks, torch.zeros_like(mask), mask, 0.0, adv, **on)
-    # Same policy term and metrics; only the unscored token's KL differs (0 there with the marks).
     assert c[3].numel() == 0 and c[4].numel() == 0
     import inspect
 

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Architecture discovery must AST-parse the converter downloaded from llama.cpp master at runtime; importing it would run that code in the training process."""
+"""AST-parse the downloaded converter: importing it would run that code in the training process."""
 
 from __future__ import annotations
 
@@ -27,7 +14,7 @@ _MODULE = None
 
 
 def _load_llama_cpp_module():
-    """Loads llama_cpp once per session, since re-executing it per test churns global torch state and adds no coverage."""
+    """Loaded once: re-executing it churns global torch state."""
     global _MODULE
     if _MODULE is None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -73,7 +60,6 @@ def test_registered_archs_are_extracted_statically():
     text, vision = llama_cpp._extract_archs_from_monolith_source(MONOLITH.encode())
 
     assert text == {"LlamaForCausalLM", "MistralForCausalLM", "Qwen2ForCausalLM"}
-    # Direct, keyword-tagged and transitively-inherited mmproj classes all count.
     assert vision == {
         "Gemma3ForConditionalGeneration",
         "WhisperForConditionalGeneration",
@@ -124,7 +110,6 @@ class ModelBase:
 
 
 def test_statically_initialized_registries_are_harvested():
-    """Some converters seed _model_classes with literal entries instead of decorators; the AST parser must harvest those too."""
     llama_cpp = _load_llama_cpp_module()
     text, vision = llama_cpp._extract_archs_from_monolith_source(STATIC_REGISTRY.encode())
 
@@ -143,7 +128,6 @@ def test_static_and_decorated_registries_combine():
 
 
 def test_the_repo_monolith_fixture_still_yields_its_arch():
-    """tests/test_convert_hf_to_gguf_patcher.py models a converter of this shape; the parser must not regress to an empty allowlist for it."""
     llama_cpp = _load_llama_cpp_module()
     fixture = Path(__file__).with_name("test_convert_hf_to_gguf_patcher.py").read_text()
     start = fixture.index('_MONOLITH = b"""\\\n') + len('_MONOLITH = b"""\\\n')

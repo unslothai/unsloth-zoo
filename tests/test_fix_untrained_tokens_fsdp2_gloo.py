@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Checks fix_untrained_tokens on FSDP2 (DTensor) embeddings, e.g. a second Trainer on a sharded model, which raised
-'Cannot set version_counter for inference tensor'; Gloo CPU world of 2."""
-
 import multiprocessing
 import os
 
@@ -56,9 +53,7 @@ def _worker(rank, init_file, out):
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
 
-    # A spawned rank imports the real unsloth_zoo/__init__, which refuses to import without unsloth unless
-    # UNSLOTH_ZOO_DISABLE_GPU_INIT is set; tokenizer_utils needs none of it. Set it inside the rank, not at module
-    # scope, or collection would apply it to every xdist test.
+    # Set inside the spawned rank: at module scope, collection would apply it to every xdist test.
     import importlib.util
 
     if importlib.util.find_spec("unsloth") is None:
@@ -80,7 +75,7 @@ def _worker(rank, init_file, out):
                 tokenizer_utils.fix_untrained_tokens(
                     model, _Tokenizer(), [{"input_ids" : [1, 2, 4]}, {"input_ids" : [2, 3, 5]}],
                 )
-            except Exception as e:  # asserted in the parent
+            except Exception as e:
                 res[tied] = repr(e)
                 continue
             same = all(a is b for a, b in zip(before, [model.embed_tokens.weight, model.lm_head.weight]))

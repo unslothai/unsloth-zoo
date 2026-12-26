@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Patched Gemma3Processor.__call__ must return text_replacement_offsets when asked; transformers >=
-5.18 (issue 48793) needs them or assistant_only_loss trains on image tokens."""
+"""transformers >= 5.18 needs text_replacement_offsets, or assistant_only_loss trains on image tokens."""
 import pytest
 
 transformers = pytest.importorskip("transformers")
@@ -27,7 +13,6 @@ if Version(transformers.__version__.split("+")[0]) < Version("5.18.0.dev0"):
 
 TINY = "trl-internal-testing/tiny-Gemma3ForConditionalGeneration"
 
-# Gemma3's turn layout with generation markers around each assistant reply.
 TEMPLATE = (
     "{{ bos_token }}{% for message in messages %}"
     "{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}"
@@ -89,7 +74,6 @@ def test_replacement_offsets_point_at_the_expansion(pan_and_scan):
     proc = _processor()
     full = proc.full_image_sequence
     prompt = f"<start_of_turn>user\n{proc.boi_token} and {proc.boi_token}?<end_of_turn>\n"
-    # A wide image is what Pan-and-Scan crops; the second stays uncropped.
     wide, small = Image.new("RGB", (1024, 256), (0, 0, 255)), Image.new("RGB", (32, 32), (0, 0, 255))
     kw = dict(add_special_tokens = False, do_pan_and_scan = pan_and_scan, pan_and_scan_min_crop_size = 16,
               pan_and_scan_max_num_crops = 2, pan_and_scan_min_ratio_to_activate = 1.2)
@@ -108,5 +92,5 @@ def test_replacement_offsets_point_at_the_expansion(pan_and_scan):
     if pan_and_scan:
         assert offsets[0]["replacement"].startswith(f"Here is the original image {full}")
     assert proc.tokenizer.decode(out["input_ids"][0]) == expanded
-    # Not requested: not returned (it would reach the model as an unexpected kwarg).
+    # Unrequested offsets would reach the model as an unexpected kwarg.
     assert "text_replacement_offsets" not in proc(text = [prompt], images = [[wide, small]], **kw)

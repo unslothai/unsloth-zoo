@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Loader hook must patch dequantize (4.x) and dequantize_convertops (5.0+) to restore GPT-OSS layout."""
 
 import os
 import subprocess
@@ -24,7 +9,7 @@ import textwrap
 import pytest
 
 
-# Golden is captured before the patch in the same process and input, so it compares zoo to the installed transformers, not a hardcoded version-gated shape.
+# Golden is captured before the patch, so it follows the installed transformers.
 _PROBE = textwrap.dedent(
     """
     import inspect
@@ -88,10 +73,8 @@ _PROBE = textwrap.dedent(
 def test_mxfp4_load_path_layout_matches_stock_transformers():
     pytest.importorskip("transformers.integrations.mxfp4")
     env = dict(os.environ)
-    # The subprocess misses conftest's GPU-free harness, and importing unsloth_zoo calls get_device_type() at import time.
     env["UNSLOTH_ALLOW_CPU"] = "1"
-    # UNSLOTH_ZOO_DISABLE_GPU_INIT skips unsloth requirement (transient git failure turns 5.x red);
-    # UNSLOTH_IS_PRESENT does not cover it; UNSLOTH_ALLOW_CPU stops get_device_type() raising.
+    # UNSLOTH_ZOO_DISABLE_GPU_INIT skips the unsloth requirement; UNSLOTH_ALLOW_CPU allows no GPU.
     env["UNSLOTH_ZOO_DISABLE_GPU_INIT"] = "1"
     r = subprocess.run(
         [sys.executable, "-c", _PROBE], capture_output=True, text=True, env=env,

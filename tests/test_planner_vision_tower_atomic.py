@@ -110,10 +110,11 @@ def test_a_tower_larger_than_a_card_keeps_its_embeddings_with_its_first_block():
     budget = int(sizes[""] * 0.55)
     assert sizes["model.visual"] > budget
     plan = _plan(model, 0.55)
+    # transformers 5.27 renames the vision rotary rotary_pos_emb -> rotary_emb.
+    rotary = "model.visual.rotary_emb" if hasattr(model.model.visual, "rotary_emb") else "model.visual.rotary_pos_emb"
     loose = {
         plan.device_map[k] for k in (
-            "model.visual.patch_embed.proj", "model.visual.pos_embed",
-            "model.visual.rotary_pos_emb", "model.visual.blocks.0",
+            "model.visual.patch_embed.proj", "model.visual.pos_embed", rotary, "model.visual.blocks.0",
         )
     }
     assert len(loose) == 1, plan.device_map

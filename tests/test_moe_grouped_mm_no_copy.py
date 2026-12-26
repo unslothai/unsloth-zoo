@@ -1,5 +1,4 @@
-"""Copy elimination in _grouped_mm_with_backward_fix: frozen base stack as a transposed view if the
-view-safety probe passes (else a copy); probe must leave RNG untouched; view is bit-exact."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 import torch
 
@@ -23,13 +22,12 @@ def _grouped_mm_ok():
 
 @pytest.fixture(autouse=True)
 def _pretend_the_kernel_is_supported(monkeypatch):
-    """Pins behaviour at the kernel itself, so the capability gate in front must be forced true, or a CPU runner would route the call away first"""
+    """Force the capability gate true, or a CPU runner routes the call away before the kernel."""
     from unsloth_zoo.temporary_patches import moe_utils
     monkeypatch.setattr(moe_utils, "_check_torch_grouped_mm_supported", lambda: True)
 
 
 def test_no_forced_copy_on_happy_path(monkeypatch):
-    """Probe-safe stack: weight kept as a non-contiguous view in one attempt; unproven: copied."""
     from unsloth_zoo.temporary_patches.moe_utils import (
         _grouped_mm_with_backward_fix, _transposed_view_grouped_mm_is_safe,
     )
@@ -49,12 +47,11 @@ def test_no_forced_copy_on_happy_path(monkeypatch):
     monkeypatch.setattr(torch, "_grouped_mm", spy, raising=False)
     _grouped_mm_with_backward_fix(inputs, weight_view, offsets)
 
-    expected = [False] if safe else [True]  # safe -> view kept; unproven -> contiguous copy
+    expected = [False] if safe else [True]
     assert seen == expected, f"probe safe={safe}: expected {expected}, got {seen}"
 
 
 def test_probe_gates_the_forced_copy(monkeypatch):
-    """The transposed-view gate: probe unsafe -> weight made contiguous; safe -> view passed as-is."""
     from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
 
     inputs = torch.randn(5, 4)
@@ -77,7 +74,6 @@ def test_probe_gates_the_forced_copy(monkeypatch):
 
 
 def test_probe_does_not_perturb_global_rng(monkeypatch):
-    """The probe uses a local generator, so it leaves the process-wide RNG untouched."""
     from unsloth_zoo.temporary_patches.moe_utils import _transposed_view_grouped_mm_is_safe
 
     monkeypatch.setattr(
@@ -103,8 +99,8 @@ def test_view_matches_copy_forward():
     E, K, N, T = 3, 64, 128, 40
     inputs = torch.randn(T, K, device=DEVICE_TYPE_TORCH, dtype=torch.bfloat16)
     base = torch.randn(E, N, K, device=DEVICE_TYPE_TORCH, dtype=torch.bfloat16)  # (E, out, in) as stored
-    weight_view = base.transpose(1, 2)          # (E, K, N) non-contiguous view (what the fix keeps)
-    weight_copy = weight_view.contiguous()      # what the old path forced
+    weight_view = base.transpose(1, 2)          # (E, K, N)
+    weight_copy = weight_view.contiguous()
     offsets = torch.tensor([16, 28, 40], dtype=torch.int32, device=DEVICE_TYPE_TORCH)
 
     out_view = _grouped_mm_with_backward_fix(inputs, weight_view, offsets)
@@ -143,7 +139,7 @@ if __name__ == "__main__":
 
 
 def test_the_routing_signature_sees_a_same_sum_swap():
-    """A plain row sum ignores where values sit, so a same-sum swap across an expert boundary passed the signature guard and replayed another routing's gradients"""
+    """A plain row sum misses a same-sum swap across an expert boundary."""
     from unsloth_zoo.temporary_patches.moe_utils import _routing_signature
 
     offsets = torch.tensor([2], dtype = torch.int32)
@@ -152,7 +148,6 @@ def test_the_routing_signature_sees_a_same_sum_swap():
 
 
 def test_the_routing_signature_is_stable_for_the_same_rows():
-    """A false positive here turns a healthy step into a hard error."""
     from unsloth_zoo.temporary_patches.moe_utils import _routing_signature
 
     offsets = torch.tensor([8], dtype = torch.int32)
@@ -172,7 +167,6 @@ def test_the_routing_signature_sees_an_arbitrary_permutation():
 
 
 def test_the_routing_signature_does_not_upcast_the_whole_input():
-    """No whole-input upcast in the routing signature: 512MB transient at 32K x 4096."""
     import inspect
 
     from unsloth_zoo.temporary_patches.moe_utils import _routing_signature

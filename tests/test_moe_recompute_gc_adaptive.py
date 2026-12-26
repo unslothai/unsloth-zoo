@@ -1,4 +1,4 @@
-"""Adaptive: pin bf16 expert stack only during GC recompute; UNSLOTH_MOE_RECOMPUTE overrides."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import os
 
@@ -19,21 +19,19 @@ def test_marker_idempotent_nesting_and_exception_safe():
     assert in_gradient_checkpoint_recompute() is False
     with _gradient_checkpoint_recompute_marker():
         assert in_gradient_checkpoint_recompute() is True
-        with _gradient_checkpoint_recompute_marker():        # nested
+        with _gradient_checkpoint_recompute_marker():
             assert in_gradient_checkpoint_recompute() is True
-        assert in_gradient_checkpoint_recompute() is True    # restored to outer
-    assert in_gradient_checkpoint_recompute() is False       # restored to base
+        assert in_gradient_checkpoint_recompute() is True
+    assert in_gradient_checkpoint_recompute() is False
 
     with pytest.raises(ValueError):
         with _gradient_checkpoint_recompute_marker():
             assert in_gradient_checkpoint_recompute() is True
             raise ValueError("boom")
-    # The finally clause must clear the flag even when the body raised.
     assert in_gradient_checkpoint_recompute() is False
 
 
 def test_marker_true_only_during_gc_recompute():
-    # Marker True only in backward recompute; cleared after; other checkpoint runs untouched.
     seen = []
 
     def fn(x, *args):
@@ -42,32 +40,30 @@ def test_marker_true_only_during_gc_recompute():
 
     x = torch.randn(4, requires_grad=True)
     (out,) = Unsloth_Gradient_Checkpointer.apply(fn, x)
-    assert seen == [False], seen                    # original forward
+    assert seen == [False], seen
     out.sum().backward()
-    assert seen == [False, True], seen              # + recompute pass
+    assert seen == [False, True], seen
     assert in_gradient_checkpoint_recompute() is False
-    # Backward still produced the correct gradient (d(2x)/dx = 2).
     assert torch.allclose(x.grad, torch.full_like(x, 2.0))
 
 
 def test_recompute_policy_adaptive_and_overrides(monkeypatch):
-    # Stub _base_is_recomputable to isolate the policy layer, since the real guard needs CUDA and torch._grouped_mm support.
+    # The real _base_is_recomputable guard needs CUDA and torch._grouped_mm.
     monkeypatch.setattr(mu, "_base_is_recomputable", lambda src: True)
     src = object()
 
     monkeypatch.delenv("UNSLOTH_MOE_RECOMPUTE", raising=False)
-    assert mu._moe_recompute_enabled(src) is True                 # non-GC -> recompute
+    assert mu._moe_recompute_enabled(src) is True
     with _gradient_checkpoint_recompute_marker():
-        assert mu._moe_recompute_enabled(src) is False            # GC recompute -> pin
+        assert mu._moe_recompute_enabled(src) is False
 
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "1")
     with _gradient_checkpoint_recompute_marker():
-        assert mu._moe_recompute_enabled(src) is True             # force recompute
+        assert mu._moe_recompute_enabled(src) is True
 
     monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", "0")
-    assert mu._moe_recompute_enabled(src) is False                # force pin
+    assert mu._moe_recompute_enabled(src) is False
 
-    # A trainable / unsupported base can never recompute -> pinned eager path.
     monkeypatch.delenv("UNSLOTH_MOE_RECOMPUTE", raising=False)
     monkeypatch.setattr(mu, "_base_is_recomputable", lambda src: False)
     assert mu._moe_recompute_enabled(src) is False

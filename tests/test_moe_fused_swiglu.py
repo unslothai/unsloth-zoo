@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""moe_fused_swiglu against the eager expression it replaces (GPU only; bitwise includes sign bits)."""
 
 import importlib
 import os
@@ -50,7 +36,7 @@ def _act(name):
 
 
 def eager_expr(gate_up, act, interleaved, alpha = 1.702, limit = 7.0):
-    """Verbatim the zoo eager expressions (moe_utils.forward_native_grouped_mm / _silu_and_mul)."""
+    """Verbatim copy of the zoo eager expressions in moe_utils; keep in sync."""
     if interleaved:
         gate = gate_up[..., ::2]
         up = gate_up[..., 1::2]
@@ -188,7 +174,7 @@ def _fp64_err(dtype, act, interleaved, eager_rounding, M = 512, N = 1024):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("act", ACTS)
 def test_fp64_reference(dtype, act):
-    # eager_rounding=True is the eager expression (bitwise above); round-once must be no worse than it.
+    # eager_rounding=True is the eager expression; round-once must be no worse than it.
     for interleaved in (False, True):
         fe, be, fmax, bmax = _fp64_err(dtype, act, interleaved, True)
         fo, bo, _, _ = _fp64_err(dtype, act, interleaved, False)
@@ -254,7 +240,7 @@ def test_compile_fullgraph_no_breaks(dynamic, act, layout):
         gx_e, gw_e = torch.autograd.grad(y_e, (x, w), go)
         assert bitwise(y_c, y_e)
         assert bitwise(gx_c, gx_e) and bitwise(gw_c, gw_e)
-    # the compiled graph ran the custom op (impl bumps the counter), not a traced eager expression
+    # The impl bumps the counter, proving the compiled graph ran the custom op.
     assert sw.FUSED_SWIGLU_CALLS[0] >= calls + 6
     assert sum(counters["graph_break"].values()) == 0, dict(counters["graph_break"])
 
@@ -315,7 +301,7 @@ def test_self_check(monkeypatch, act, layout):
     dtype = DTYPES[0]
     interleaved = layout == "interleaved"
     assert sw.fused_swiglu_self_check(torch.device(DEV, torch.cuda.current_device()), dtype, _act(act), interleaved)
-    # A kernel that drifts by one rounding step must fail the probe (negative control), uncached key.
+    # Negative control: a one-rounding-step drift must fail the probe, on an uncached key.
     real = sw._launch_fwd
     monkeypatch.setattr(sw, "_launch_fwd", lambda *a: real(*a) * (1 + 2 ** -7))
     with warnings.catch_warnings(record = True):
@@ -330,13 +316,12 @@ def test_clamp_boundary_probe_matches_autograd():
     assert (x.grad[0] != 0) == u_max and (x.grad[1] != 0) == u_min and x.grad[2] == 1
 
 
-# ---- gpt-oss formula traps: clamp the INPUTS (gate max, up +-limit), not the sigmoid argument -----------------
+# gpt-oss clamps the inputs (gate max, up +-limit), not the sigmoid argument.
 ALPHA, LIMIT = 1.702, 7.0
 
 
 def _gptoss_fp64(gate, up, alpha = ALPHA, limit = LIMIT):
-    """Independent fp64 reference with no torch.clamp or autograd, giving value and analytic d/dgate, d/dup per unit
-    grad; boundary ties follow the running torch clamp gradient (inclusive <= 2.13, exclusive on 2.14)"""
+    """Boundary ties follow the running torch clamp gradient: inclusive <= 2.13, exclusive on 2.14."""
     g, u = gate.double(), up.double()
     gc = torch.where(g > limit, torch.full_like(g, limit), g)
     uc = torch.where(u > limit, torch.full_like(u, limit), torch.where(u < -limit, torch.full_like(u, -limit), u))
@@ -379,7 +364,7 @@ def test_gptoss_forward_then_grads_vs_independent_fp64(dtype, layout):
     gu = _pack(gate, up, interleaved).requires_grad_()
     y = sw.moe_fused_swiglu(gu, sw.ACT_GPTOSS, interleaved)
     y_ref, dg_ref, du_ref = _gptoss_fp64(gate, up)
-    # Bound = per-op rounding x conditioning of sigmoid(alpha * gate), which eager itself only meets.
+    # Bound is per-op rounding times the conditioning of sigmoid(alpha * gate).
     eps = torch.finfo(dtype).eps
     gc = torch.where(gate.double() > LIMIT, torch.full_like(gate.double(), LIMIT), gate.double())
     uc = up.double().clamp(-LIMIT, LIMIT)
@@ -410,7 +395,7 @@ def test_gptoss_forward_then_grads_vs_independent_fp64(dtype, layout):
 
 
 def test_fp16_eager_overflow_large_negative_gate():
-    # Documents an eager fp16 hazard the default (bit-identical) mode inherits and round-once mode avoids.
+    # Eager fp16 hazard that the default bit-identical mode inherits and round-once avoids.
     gate = torch.tensor([[-30000.0, -9000.0, -5000.0]], device = DEV)
     up = torch.tensor([[7.0, 7.0, 7.0]], device = DEV)
     gu = _pack(gate, up, True).half()
@@ -428,7 +413,6 @@ def test_fp16_eager_overflow_large_negative_gate():
 
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_gptoss_not_sigmoid_argument_clamp(layout):
-    # Saturated gate / up: clamping the sigmoid argument instead of the inputs is off by hundreds here.
     interleaved = layout == "interleaved"
     gate = torch.tensor([[20.0, 9.0, -20.0]], device = DEV)
     up = torch.tensor([[20.0, -9.0, 9.0]], device = DEV)
@@ -463,7 +447,6 @@ def test_gptoss_matches_transformers_apply_gate():
 @pytest.mark.parametrize("act", ACTS)
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_fp16_extremes_gradscaler(act, layout):
-    # GradScaler-sized grads and fp16 extremes must match eager bits, inf / nan included.
     interleaved = layout == "interleaved"
     dtype = torch.float16
     gu = make_gate_up(64, 96, dtype, scale = 6.0, seed = 31)
@@ -513,7 +496,7 @@ sys.exit(0 if ok else 1)
 
 
 def test_silu_backward_without_libdevice_fma(tmp_path):
-    # Triton main removed libdevice.fma / fma_rn: the fused SiLU backward must still compile and launch.
+    # Triton main removed libdevice.fma / fma_rn; the fused SiLU backward must still compile.
     import subprocess
     import sys
 

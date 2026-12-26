@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A compile worker count the user set is kept: UNSLOTH_COMPILE_THREADS, or TORCHINDUCTOR_COMPILE_THREADS set before
-Unsloth Zoo is imported. patch_torch_compile used to pop the variable and the options dict to override it with up to
-32 workers, so TORCHINDUCTOR_COMPILE_THREADS=1 (a single in-process worker, to debug a stuck compile) never applied.
-vLLM's own import-time "1" is still not honoured. Fresh interpreters: the value is read at import; CPU only."""
+"""A user-set compile thread count is kept, but vLLM's import-time "1" is not honoured."""
 
 import json
 import os

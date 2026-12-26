@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Pad rows must be trainable: a resize under inference_mode broke training and torch.compile."""
+"""A resize under inference_mode broke training and torch.compile."""
 
 import pytest
 
@@ -25,7 +12,6 @@ from unsloth_zoo.pad_token import fix_pad_token
 
 
 class _Tokenizer:
-    """pad == eos and no reserved / pad-named token, so fix_pad_token must add one."""
 
     def __init__(self, n):
         self._vocab = {f"tok{i}": i for i in range(n)}
@@ -73,7 +59,7 @@ def test_pad_token_resize_under_inference_mode_is_trainable():
         try:
             fix_pad_token(tokenizer, model = model, model_config = model.config)
         except RuntimeError:
-            pass  # the new id needed a resize; the rows are still grown first
+            pass  # the rows are grown before this raises
     embed = model.get_input_embeddings().weight
     assert embed.shape[0] > vocab
     assert not embed.is_inference()

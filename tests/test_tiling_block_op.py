@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tiled dense MLP inside Unsloth's compiled block: the tile loop is one opaque op, so the block keeps one graph."""
 
 import copy
 import sys
@@ -30,7 +15,6 @@ H, I = 32, 96
 
 
 class _LoraMLP(torch.nn.Module):
-    """Frozen base projections plus trainable low-rank adapters, like a PEFT LoRA MLP."""
 
     def __init__(self, dropout = 0.0):
         super().__init__()
@@ -45,7 +29,7 @@ class _LoraMLP(torch.nn.Module):
         return self.d(F.silu(self.g(x) + (self.drop(x) @ self.A) @ self.B) * self.u(x))
 
 
-# Library classes may skip the RNG replay (see needs_rng_replay); a test class defined here would always replay.
+# Posing as a library class may skip RNG replay; a test class would always replay.
 _LoraMLP.__module__ = "transformers.models.foo.modeling_foo"
 _LoraMLP.__name__ = _LoraMLP.__qualname__ = "FooMLP"
 
@@ -63,7 +47,6 @@ class _Block(torch.nn.Module):
 
 @pytest.fixture
 def in_unsloth_block(monkeypatch):
-    """Unsloth's compiled-region flag, as unsloth.models._block_compile sets it while its block runs."""
     fake = types.ModuleType("unsloth.models._block_compile")
     fake._IN_COMPILED_REGION = [True]
     monkeypatch.setitem(sys.modules, "unsloth.models._block_compile", fake)
@@ -147,7 +130,7 @@ def test_the_op_saves_only_its_input(in_unsloth_block):
         return t
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
         y = R._run_tiled_op(state, x, params, 8)
-    assert saved == [x.numel(), 1]  # the input and the one-element module token
+    assert saved == [x.numel(), 1]
     y.sum().backward()
     xr = x.detach().clone().requires_grad_()
     mlp.zero_grad(set_to_none = True)
@@ -155,8 +138,7 @@ def test_the_op_saves_only_its_input(in_unsloth_block):
 
 
 def test_autocast_matches_eager_tiles(in_unsloth_block, monkeypatch):
-    # Tiling changes bf16 rounding (per-tile weight-grad partials), so the reference is the same tiles run eagerly.
-    # bf16 activations under bf16 autocast (Unsloth's 16-bit LoRA): the op keeps the activation dtype.
+    # Tiling changes bf16 rounding, so the reference is the same tiles run eagerly.
     torch.manual_seed(0)
     block = _Block(_LoraMLP()).to(torch.bfloat16)
     ref = copy.deepcopy(block)
@@ -174,10 +156,10 @@ def test_autocast_matches_eager_tiles(in_unsloth_block, monkeypatch):
     with torch.autocast("cpu", dtype = torch.bfloat16):
         y, breaks = _run(block, x)
         yr = _ref(ref, xr)
-    # Compiled graphs run with autocast off; the tile body must still see the caller's autocast.
+    # Compiled graphs run autocast-off; the tile body must see the caller's autocast.
     assert seen and all(seen)
     assert breaks == 0 and y.dtype == yr.dtype
-    # Fused tile body rounds once in bf16, weights are bf16: allow a few ulps (eps 7.8e-3).
+    # Allow a few bf16 ulps (eps 7.8e-3).
     for a, b in zip([y] + _grads(block, x), [yr] + _grads(ref, xr)):
         assert (a - b).abs().max() <= 2e-2 * b.abs().max()
 
@@ -222,8 +204,6 @@ def test_auto_inside_the_block_tiles_only_when_it_pays(in_unsloth_block, monkeyp
 
 
 def test_shared_adapters_over_different_weights_keep_the_tile_frame_route(in_unsloth_block):
-    # Two MLPs sharing their adapters but not their frozen weights must not resolve to one module (one would run the
-    # other's forward). Neither takes the op; a fully tied copy still does.
     torch.manual_seed(0)
     a, b = _LoraMLP(), _LoraMLP()
     b.A, b.B = a.A, a.B
@@ -234,7 +214,7 @@ def test_shared_adapters_over_different_weights_keep_the_tile_frame_route(in_uns
     for mlp in (a, b):
         got = torch.compile(mlp, backend = "aot_eager", dynamic = True)(x)
         torch.testing.assert_close(got, type(mlp).forward(mlp, x))
-    # Distinct instances sharing every tensor can still differ in settings (activation, scaling): also declined.
+    # Instances sharing every tensor can still differ in settings, so they are declined too.
     tied = _LoraMLP()
     tied.g, tied.u, tied.d, tied.A, tied.B = a.g, a.u, a.d, a.A, a.B
     c = _LoraMLP()
@@ -266,7 +246,7 @@ def test_parameter_hooks_run_once(in_unsloth_block):
 
 
 def test_autocast_to_another_dtype_keeps_the_mlp_output_dtype(in_unsloth_block, monkeypatch):
-    # The op allocates its output like x, so a float32 input under bf16 autocast must keep the per-tile route.
+    # The op allocates its output like x, so this case must stay per-tile.
     torch.manual_seed(0)
     mlp = _LoraMLP()
     R.install_module(mlp, "rows:8")
@@ -276,7 +256,7 @@ def test_autocast_to_another_dtype_keeps_the_mlp_output_dtype(in_unsloth_block, 
         want = type(mlp).forward(mlp, x)
         got = torch.compile(mlp, backend = "aot_eager", dynamic = True)(x)
     assert got.dtype == want.dtype == torch.bfloat16, (got.dtype, want.dtype)
-    assert not seen  # the per-tile route, not the op
+    assert not seen
 
 
 def test_a_width_changing_mlp_keeps_the_tile_frame_route(in_unsloth_block, monkeypatch):
@@ -302,7 +282,6 @@ def test_a_width_changing_mlp_keeps_the_tile_frame_route(in_unsloth_block, monke
 
 
 class _TransposedGradMatmul(torch.autograd.Function):
-    """x @ w whose weight gradient comes back transposed in memory, as some mm backwards (fused LoRA) return it."""
 
     @staticmethod
     def forward(ctx, x, w):
@@ -335,7 +314,7 @@ def test_a_transposed_parameter_gradient_is_laid_out_like_the_parameter(in_unslo
 
 
 def test_a_deepcopy_of_an_installed_mlp_runs_compiled(in_unsloth_block):
-    # The copy carries op_ok but was never registered with the op, so it must not take it.
+    # The copy carries op_ok but was never registered with the op.
     torch.manual_seed(0)
     mlp = _LoraMLP()
     R.install_module(mlp, "rows:8")
@@ -356,7 +335,6 @@ _PartlyUsedMLP.__name__ = _PartlyUsedMLP.__qualname__ = "FooPartlyUsedMLP"
 
 
 def test_an_unused_parameter_keeps_the_tile_frame_route(in_unsloth_block):
-    # The op would return zeros for an unused parameter; the probe keeps the module per-tile.
     torch.manual_seed(0)
     mlp = _PartlyUsedMLP()
     R.install_module(mlp, "rows:8")
@@ -366,13 +344,12 @@ def test_an_unused_parameter_keeps_the_tile_frame_route(in_unsloth_block):
 
 
 def test_saved_tensor_hooks_that_copy_keep_the_module(in_unsloth_block):
-    # save_on_cpu hands back the saved parameters in new storage, so backward must not find its module by storage.
+    # save_on_cpu returns new storage, so backward must not find its module by storage.
     torch.manual_seed(0)
     mlp = _LoraMLP()
     ref = copy.deepcopy(mlp)
     R.install_module(mlp, "rows:4")
     x = torch.randn(64, H)
-    # As save_on_cpu on a GPU: the saved tensors come back as copies.
     with torch.autograd.graph.saved_tensors_hooks(lambda t: t.clone(), lambda t: t):
         torch.compile(mlp, backend = "aot_eager", dynamic = True)(x).pow(2).sum().backward()
     type(ref).forward(ref, x).pow(2).sum().backward()
@@ -380,7 +357,6 @@ def test_saved_tensor_hooks_that_copy_keep_the_module(in_unsloth_block):
 
 
 def test_an_uninstalled_mlp_leaves_the_op_registry(in_unsloth_block):
-    # An uninstalled module leaves the registry, so a later install sharing its adapters is not declined against it.
     torch.manual_seed(0)
     a = _LoraMLP()
     R.install_module(a, "rows:8")
@@ -389,7 +365,6 @@ def test_an_uninstalled_mlp_leaves_the_op_registry(in_unsloth_block):
 
 
 def test_an_installed_mlp_pickles(in_unsloth_block):
-    # The op's owner weakref must not make the tiling state unpicklable (cloudpickle / torch.save of a model).
     import pickle
 
     torch.manual_seed(0)
@@ -400,7 +375,7 @@ def test_an_installed_mlp_pickles(in_unsloth_block):
 
 
 def test_the_install_probe_leaves_buffers_alone(in_unsloth_block):
-    # The install probe runs the MLP on zeros, which would reset QAT observer ranges to (0, 0).
+    # The install probe runs on zeros, which would reset QAT observer ranges.
     torch.manual_seed(0)
     mlp = _LoraMLP()
     mlp.register_buffer("seen", torch.zeros(1))
@@ -415,7 +390,7 @@ def test_the_install_probe_leaves_buffers_alone(in_unsloth_block):
 
 
 def test_functional_call_keeps_the_tile_frame_route(in_unsloth_block):
-    # The op reads live weights after functional_call restores them; replacements are ignored.
+    # The op reads live weights after functional_call restores them.
     torch.manual_seed(0)
     mlp = _LoraMLP()
     R.install_module(mlp, "rows:8")
@@ -444,7 +419,6 @@ _ScaledMLP.__name__ = _ScaledMLP.__qualname__ = "FooScaledMLP"
 
 @pytest.mark.parametrize("kind", ["frozen_parameter", "all_parameters", "buffer_only"])
 def test_functional_call_substitutions_keep_the_tile_frame_route(in_unsloth_block, kind):
-    # Replacing a parameter or buffer breaks the op: wrong output or RuntimeError.
     torch.manual_seed(0)
     mlp = _ScaledMLP() if kind == "buffer_only" else _LoraMLP()
     R.install_module(mlp, "rows:8")
@@ -473,7 +447,6 @@ def test_an_unchanged_mlp_still_takes_the_op(in_unsloth_block, monkeypatch):
 
 
 def test_a_stochastic_child_added_after_install_replays_rng(in_unsloth_block, monkeypatch):
-    # Cached no-RNG verdict is per tree version: a later RReLU needs RNG replay, not supported.
     torch.manual_seed(0)
     mlp = _LoraMLP()
     R.install_module(mlp, "rows:8")
@@ -498,7 +471,7 @@ def test_a_stochastic_inner_forward_patched_after_install_replays_rng(in_unsloth
 
 
 def test_blocks_of_one_class_share_a_graph(in_unsloth_block, monkeypatch):
-    # Comparing id(module) while tracing would add an identity guard per MLP: every layer would compile its own graph.
+    # Comparing id(module) while tracing would compile one graph per layer.
     from torch._dynamo.testing import CompileCounter
     torch.manual_seed(0)
     blocks = [_Block(_LoraMLP()) for _ in range(6)]
@@ -513,8 +486,7 @@ def test_blocks_of_one_class_share_a_graph(in_unsloth_block, monkeypatch):
 
 
 def test_a_buffer_updated_between_calls_is_read_in_order(in_unsloth_block):
-    # The op's inputs are x and the trainable parameters: a buffer it reads from the live module has no tensor
-    # dependency, so the compiler may order it against an in-place update. Buffered MLPs keep the per-tile route.
+    # A live-module buffer read is unordered against in-place updates.
     torch.manual_seed(0)
     mlp = _ScaledMLP()
     R.install_module(mlp, "rows:8")
@@ -532,7 +504,7 @@ def test_a_buffer_updated_between_calls_is_read_in_order(in_unsloth_block):
 
 
 def test_the_install_probe_feeds_tiles_as_the_op_does(in_unsloth_block):
-    # Unsloth's fused LoRA MLP takes 3-D input only, so the probe must feed a 3-D row or the op is declined.
+    # Unsloth's fused LoRA MLP takes 3-D input only, so the probe must feed 3-D.
     torch.manual_seed(0)
     mlp = _LoraMLP()
 
@@ -545,7 +517,6 @@ def test_the_install_probe_feeds_tiles_as_the_op_does(in_unsloth_block):
 
 
 def test_backward_recompute_holds_the_module_lock(in_unsloth_block, monkeypatch):
-    # Two threads backpropagating through one MLP would interleave the proxy swaps: the recompute holds a module lock.
     torch.manual_seed(0)
     mlp = _LoraMLP()
     R.install_module(mlp, "rows:8")

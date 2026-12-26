@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# Whole-repo Python source-lint gate. Adapted from unsloth's lint-ci.yml:
-# Python (compileall + narrow ruff) + YAML/JSON round-trip. Dropped vs unsloth:
-# shell lint (zoo has no committed *.sh), TypeScript/Rust (Unsloth/Tauri are unsloth-side).
-
 name: Lint CI
 
 on:
@@ -14,9 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Latest-only on branches, never on main. Pushes to main land in bursts, so
-  # cancelling superseded runs there throws away the run that would have
-  # reported a regression, and the run that writes the shared caches.
+  # Never cancel main: superseded runs may report regressions and write caches.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -29,7 +23,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
         with:
           egress-policy: audit
 
@@ -41,8 +35,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      # This workflow file is its own key-file: the ruff and pyyaml pins are on
-      # the install line below, so nothing else describes what this job downloads.
       - id: pip-cache
         uses: ./.github/actions/pip-cache-restore
         with:
@@ -59,22 +51,13 @@ jobs:
           cache-hit: ${{ steps.pip-cache.outputs.cache-hit }}
 
       - name: Python AST/syntax check (every committed .py must compile)
-        # This runs on 3.12, so it cannot see syntax that is merely newer than the
-        # declared floor. tests/test_python39_compatibility.py is what pins that.
+        # tests/test_python39_compatibility.py pins the syntax floor.
         continue-on-error: true
         run: |
           python -m compileall -q -j 0 unsloth_zoo unsloth_zoo_downloads tests scripts
 
       - name: Python ruff check (narrow gate)
-        # E9 / F63 / F7 / F82: syntax errors, broken comparisons, undefined names.
-        # The 13 findings that kept this on continue-on-error are cleared, so it gates.
-        # Two of them were real: rl_replacements called nullcontext() without importing
-        # it, and peft_utils listed two names in __all__ that had moved to saving_utils.
-        # The rest are names an exec(source, globals()) defines a line earlier, and carry
-        # an inline noqa saying so.
-        #
-        # Leaving it non-gating was not free. It still annotated every run red, which is
-        # what a real failure on a PR then had to be picked out of.
+        # E9/F63/F7/F82: syntax errors, broken comparisons, undefined names.
         run: |
           ruff check --select E9,F63,F7,F82 unsloth_zoo unsloth_zoo_downloads tests scripts
 
@@ -88,32 +71,20 @@ jobs:
         run: python scripts/lint_dynamic_exec.py --self-test
 
       - name: No exec/eval/compile of an interpolated string
-        # PR #1083: a model_type off a downloaded config.json was interpolated into an
-        # exec'd import. Bare exec(inspect.getsource(...)) is normal here and is not
-        # flagged; a built string is, unless it carries a written justification in
-        # scripts/dynamic_exec_allowlist.json.
+        # A built string needs a justification in scripts/dynamic_exec_allowlist.json.
         run: python scripts/lint_dynamic_exec.py
 
       - name: Risky-loader gate self-test
         run: python scripts/lint_risky_loaders.py --self-test
 
-      # Dynamic imports, trust_remote_code turned on in code, unpinned code fetches and
-      # unsafe deserialization. Existing sites live in scripts/risky_loaders_baseline.json.
       - name: No new risky loader call sites
         run: python scripts/lint_risky_loaders.py
 
       - name: Workflow triggers (pull_request_target / cache-poisoning)
-        # Also a job in security-audit.yml, but that workflow's pull_request paths do not
-        # list .github/workflows/**, so the one change this most needs to see -- a workflow
-        # being added or edited -- was the one change that did not run it. #1192 edited two
-        # workflow files and no trigger lint ran at all. Here it runs on every PR, for the
-        # cost of one more python3 call in a job that already has PyYAML and the checkout.
+        # security-audit.yml's pull_request paths omit .github/workflows/**.
         run: python3 scripts/lint_workflow_triggers.py
 
       - name: No leftover debugger / pdb / breakpoint calls
-        # Catches `import pdb`, `pdb.set_trace()`, `breakpoint()`, `import ipdb`.
-        # continue-on-error during bootstrap: rl_replacements.py has a
-        # `#breakpoint()` comment the regex matches (# is [^A-Za-z_]).
         continue-on-error: true
         run: |
           set -e
@@ -169,7 +140,7 @@ jobs:
           PY
 
       - name: enforce kwargs spacing
-        # Style rule mirrored from unsloth: kwargs use `name = value` not `name=value`.
+        # Style mirrored from unsloth: `name = value`.
         continue-on-error: true
         run: |
           python3 scripts/enforce_kwargs_spacing.py unsloth_zoo unsloth_zoo_downloads

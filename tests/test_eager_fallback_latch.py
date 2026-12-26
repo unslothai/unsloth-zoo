@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fullgraph=True makes recompile-cache exhaustion raise; the fallback must latch and be announceable, since a mode flip
-between pack and recompute aborts backward; force_eager_fallback() closes the mixed step; non-latching wrappers do
-not fix it"""
 
 import sys
 from pathlib import Path
@@ -34,11 +17,11 @@ class Boom(Exception):
 
 @pytest.fixture(autouse=True)
 def _isolate_registry(monkeypatch):
-    """Per-test registry: leaked wrappers make force_eager_fallback()'s count order-dependent."""
+    """Leaked wrappers make force_eager_fallback()'s count order-dependent."""
     monkeypatch.setattr(U, "_EAGER_FALLBACK_WRAPPERS", [])
     monkeypatch.setattr(U, "_recompile_limit_errors", lambda: (Boom,))
     monkeypatch.setattr(U, "_disabled_hook_graph_break_error", lambda: ())
-    # Give-up is keyed by label so it survives rebuilds, and tests all reuse M.forward / M.f, so these label sets are reset per test.
+    # Give-up is keyed by label and tests reuse labels.
     monkeypatch.setattr(U, "_LATCHED_EAGER_LABELS", set())
     monkeypatch.setattr(U, "_PENDING_EAGER_LABELS", set())
     monkeypatch.setattr(U, "_RECENT_EAGER_LABELS", set())
@@ -46,7 +29,6 @@ def _isolate_registry(monkeypatch):
 
 
 def _pair(fail_after=0):
-    """A compiled func that raises from call `fail_after` on, and its eager twin."""
     calls = {"compiled": 0, "eager": 0}
 
     def compiled(x):
@@ -76,12 +58,11 @@ def test_it_falls_back_on_cache_exhaustion():
 
 
 def test_the_fallback_latches():
-    """After the first failure the compiler is never consulted again, so every later pack and recompute agree on the mode."""
     compiled, eager, calls = _pair(fail_after=2)
     w = U._fall_back_to_eager_on_recompile_limit(compiled, eager, "M.forward")
     modes = [w(i)[0] for i in range(6)]
     assert modes == ["compiled", "compiled", "eager", "eager", "eager", "eager"]
-    # 4 compiled attempts: two that worked, the one that raised, and the single bumped retry before giving up; never compiled again after that
+    # 4 compiled calls: two worked, one raised, then one bumped retry.
     assert calls["compiled"] == 4
 
 
@@ -106,7 +87,7 @@ def test_an_unrelated_exception_still_propagates():
 
 
 def test_no_wrapper_at_all_when_torch_has_no_such_errors(monkeypatch):
-    """Empty tuples mean no wrapper; both are stubbed, since codegen errors are also caught."""
+    """Both are stubbed because codegen errors are also caught."""
     monkeypatch.setattr(U, "_recompile_limit_errors", lambda: ())
     monkeypatch.setattr(U, "_backend_compile_errors", lambda: ())
     compiled, eager, _ = _pair()
@@ -156,7 +137,6 @@ def test_someone_elses_graph_break_still_raises(monkeypatch):
 
 
 def test_force_does_nothing_when_nothing_ever_fell_back():
-    """force_eager_fallback() returning 0 means no mode flip caused the checkpoint assertion, so the caller must re-raise instead of retrying."""
     compiled, eager, _ = _pair(fail_after=100)
     w = U._fall_back_to_eager_on_recompile_limit(compiled, eager, "M.f")
     w(1)
@@ -165,8 +145,8 @@ def test_force_does_nothing_when_nothing_ever_fell_back():
 
 
 def test_force_switches_the_others_once_one_has_fallen_back():
-    a_c, a_e, a_calls = _pair(fail_after=0)     # this one exhausts its cache
-    b_c, b_e, b_calls = _pair(fail_after=100)   # this one is still fine
+    a_c, a_e, a_calls = _pair(fail_after=0)
+    b_c, b_e, b_calls = _pair(fail_after=100)
     a = U._fall_back_to_eager_on_recompile_limit(a_c, a_e, "A.f")
     b = U._fall_back_to_eager_on_recompile_limit(b_c, b_e, "B.f")
     a(1)
@@ -176,9 +156,8 @@ def test_force_switches_the_others_once_one_has_fallen_back():
 
 
 def test_force_counts_wrappers_not_changes():
-    """force_eager_fallback() counts wrappers, not changes: the wrapper that caused the trouble has already latched, so a changes count can read 0 when it matters."""
     compiled, eager, _ = _pair(fail_after=0)
-    # Keep the wrapper bound: the registry holds wrappers weakly, so an unbound one is collected before force_eager_fallback() can see it.
+    # Keep the wrapper bound: the registry holds wrappers weakly.
     w = U._fall_back_to_eager_on_recompile_limit(compiled, eager, "A.f")
     w(1)
     assert U.force_eager_fallback() == 1
@@ -199,7 +178,6 @@ def test_force_is_idempotent():
 
 
 def test_force_settles_a_deferral_whose_wrapper_is_already_gone():
-    """Deferring wrapper is gone before backward, so the pending label is the only evidence."""
     U._PENDING_EAGER_LABELS.add("chunk.f")
 
     assert U.force_eager_fallback() > 0, "the deferral was not seen"
@@ -213,7 +191,6 @@ def test_force_settles_a_deferral_whose_wrapper_is_already_gone():
 
 
 def test_force_sees_a_latch_whose_wrapper_is_already_gone():
-    """Uses the real give-up; _LATCHED_EAGER_LABELS is permanent, so not evidence alone."""
     compiled, eager, _ = _pair(fail_after = 0)
     w = U._fall_back_to_eager_on_recompile_limit(compiled, eager, "chunk.f")
     w(1)
@@ -225,7 +202,6 @@ def test_force_sees_a_latch_whose_wrapper_is_already_gone():
 
 
 def test_the_registry_does_not_keep_dead_wrappers_alive():
-    """The registry holds wrappers weakly, so a discarded patched model is not counted as a live compiled forward and cannot inflate the count."""
     import gc
     compiled, eager, _ = _pair()
     w = U._fall_back_to_eager_on_recompile_limit(compiled, eager, "gone.f")
@@ -246,7 +222,7 @@ def test_state_reports_each_label():
 
 
 def test_the_recovery_hook_is_importable_from_the_package():
-    """unsloth calls this from its activation-checkpoint retry path via the unsloth_zoo.temporary_patches facade, not the submodule."""
+    """unsloth imports these from the temporary_patches facade."""
     from unsloth_zoo.temporary_patches import (
         eager_fallback_state,
         force_eager_fallback,
@@ -256,7 +232,6 @@ def test_the_recovery_hook_is_importable_from_the_package():
 
 
 def test_the_recovery_hook_is_declared_public():
-    """from ... import * honours __all__, so a name missing from it is not public however it is re-exported."""
     assert "force_eager_fallback" in U.__all__
     assert "eager_fallback_state" in U.__all__
 
@@ -266,16 +241,14 @@ if __name__ == "__main__":
 
 
 def test_a_previous_models_latch_is_not_evidence_for_the_next():
-    """_LATCHED_EAGER_LABELS is permanent: old model's labels faked a mode flip for the next."""
-    U._LATCHED_EAGER_LABELS.add("model_a.SomeNorm.forward")   # discarded model
+    U._LATCHED_EAGER_LABELS.add("model_a.SomeNorm.forward")
     assert U.force_eager_fallback(only_if_already_triggered = True) == 0
 
-    U._RECENT_EAGER_LABELS.add("model_b.SomeNorm.forward")    # this step
+    U._RECENT_EAGER_LABELS.add("model_b.SomeNorm.forward")
     assert U.force_eager_fallback(only_if_already_triggered = True) > 0
 
 
 def test_the_settle_clears_the_recent_labels():
-    """One flip is evidence for its own step, not for every step after it."""
     U._RECENT_EAGER_LABELS.add("x.forward")
     U.force_eager_fallback(only_if_already_triggered = True)
     assert U._RECENT_EAGER_LABELS == set()
@@ -283,9 +256,8 @@ def test_the_settle_clears_the_recent_labels():
 
 
 def test_a_boundary_with_nothing_pending_still_expires_the_recent_labels():
-    """Give-up outside a checkpoint never expired its label; later failures read as mode flips."""
     U._RECENT_EAGER_LABELS.add("gave_up_outside_a_checkpoint.forward")
-    # Nothing pending: no wrapper was registered, so this is the early return.
+    # No wrapper was registered, so this takes the early return.
     assert U.force_eager_fallback() == 0
     assert U._RECENT_EAGER_LABELS == set(), \
         "the label survived a step boundary it should not have"
@@ -293,7 +265,6 @@ def test_a_boundary_with_nothing_pending_still_expires_the_recent_labels():
 
 
 def test_the_boundary_does_not_discard_a_pending_flip():
-    """Clearing on the empty path must not discard a pending flip: the recent labels are what _LATCHED_EAGER_LABELS is updated from."""
     U._PENDING_EAGER_LABELS.add("real.forward")
     U._RECENT_EAGER_LABELS.add("real.forward")
     U.force_eager_fallback()
@@ -301,13 +272,11 @@ def test_the_boundary_does_not_discard_a_pending_flip():
 
 
 def test_the_wrapper_registry_does_not_grow_without_bound():
-    """GRPO re-wraps accumulate_chunk each backward; dead weakrefs must not pile up unbounded."""
     def build(n):
         for i in range(n):
             compiled, eager, _ = _pair(fail_after = 100)
             U._fall_back_to_eager_on_recompile_limit(compiled, eager, f"chunk{i}.f")
 
-    # Control: with _EAGER_FALLBACK_PRUNE_AT out of reach every dead reference stays, reproducing the unbounded growth that pruning prevents in long GRPO runs.
     U._EAGER_FALLBACK_PRUNE_AT = 10 ** 9
     build(500)
     assert len(U._EAGER_FALLBACK_WRAPPERS) == 500

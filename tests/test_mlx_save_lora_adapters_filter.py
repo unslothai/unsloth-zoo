@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Adapter save tests: module-anchored lora_a/lora_b only; no name-substring leaks; trainables kept."""
 
 from __future__ import annotations
 
@@ -121,7 +106,6 @@ def test_save_lora_adapters_raises_when_no_lora_modules(tmp_path):
 
 
 def test_save_trainable_adapters_preserves_external_trainables_and_lora(tmp_path):
-    # External trainables survive; leaked base weights inside LoRA modules are dropped to stay loadable.
     from unsloth_zoo.mlx.utils import save_trainable_adapters
 
     model = _make_model({
@@ -138,7 +122,7 @@ def test_save_trainable_adapters_preserves_external_trainables_and_lora(tmp_path
 
 
 class _MockLoRALinearUpper:
-    # Uppercase lora_A/lora_B: mlx-lm reload recreates only lowercase wrappers, so they are skipped.
+    # mlx-lm reload recreates only lowercase lora_a/lora_b wrappers.
     def __init__(self, in_features, out_features, rank, scale, dropout):
         self.weight = torch.zeros(out_features, in_features)
         self.lora_A = torch.zeros(in_features, rank)
@@ -148,7 +132,6 @@ class _MockLoRALinearUpper:
 
 
 class _MockHalfLoRA:
-    # A half-built LoRA pair (one side only) must be dropped; saving it gives unreloadable adapters.
     def __init__(self, in_features, rank):
         self.weight = torch.zeros(in_features, in_features)
         self.lora_a = torch.zeros(in_features, rank)
@@ -231,7 +214,6 @@ def test_iter_mlx_lora_modules_yields_only_lowercase_pairs():
 
 
 def test_enrich_adapter_config_skips_uppercase_only_modules():
-    # mlx-lm cannot reload uppercase tensors, so enrich must not advertise uppercase-only modules.
     from unsloth_zoo.mlx.utils import _enrich_mlx_adapter_config
 
     model = _make_model_with_named_modules({
@@ -242,7 +224,7 @@ def test_enrich_adapter_config_skips_uppercase_only_modules():
 
 
 def test_collect_lora_helper_finds_adapters_after_reload():
-    # After reload LoRA tensors may be absent from trainable_parameters(); detect them by module anchor.
+    # After reload, LoRA tensors may be missing from trainable_parameters().
     from unsloth_zoo.mlx.utils import collect_mlx_lora_adapter_tensors
 
     real = _MockLoRALinear(8, 16, 4, 1.0, _MockDropoutKeepProb(0.0))
@@ -306,7 +288,6 @@ def test_collect_lora_helper_finds_linear_backed_adapter_factors():
 
 
 def test_ensure_lora_frozen_freezes_norm_when_lora_is_actively_trained():
-    # Active LoRA: module-anchored detection makes the NaN safeguard freeze an accidental trainable norm.
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     lora = _MockLoRALinear(8, 16, 4, 1.0, _MockDropoutKeepProb(0.0))
@@ -348,7 +329,6 @@ def test_ensure_lora_frozen_freezes_norm_when_lora_is_actively_trained():
 
 
 def test_ensure_lora_frozen_skips_when_lora_tensors_present_but_not_trainable():
-    # Norm-only fine-tune: LoRA tensors present but untrainable, so the safeguard must not freeze norm.
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     lora = _MockLoRALinear(8, 16, 4, 1.0, _MockDropoutKeepProb(0.0))
@@ -414,7 +394,7 @@ def test_ensure_lora_frozen_skips_when_no_lora_modules_present():
 
 
 def test_save_trainable_adapters_omits_lora_metadata_for_full_checkpoint(tmp_path):
-    # No-LoRA full fine-tunes must not stamp fine_tune_type='lora' or lora_parameters; mlx-lm would inject LoRA wrappers before binding the full weights.
+    # A lora stamp on a full fine-tune makes mlx-lm wrap layers before binding the full weights.
     from unsloth_zoo.mlx.utils import save_trainable_adapters
     import json
 
@@ -433,7 +413,6 @@ def test_save_trainable_adapters_omits_lora_metadata_for_full_checkpoint(tmp_pat
 
 
 def test_save_pretrained_merged_lora_method_raises_when_no_adapter_tensors(tmp_path):
-    # Gate on collect_mlx_lora_adapter_tensors so the user-facing "no LoRA layers" error fires instead of the lower-level one hasattr(m, "fuse") lets through.
     from unsloth_zoo.mlx.utils import save_pretrained_merged
 
     plain = _MockPlainLinear(16, 32)
@@ -466,7 +445,6 @@ def test_save_pretrained_merged_lora_method_raises_when_no_adapter_tensors(tmp_p
 
 
 def test_save_pretrained_merged_lora_mixed_external_drops_inside_lora_base(tmp_path):
-    # save_method='lora' keeps user-trainable tensors outside LoRA modules (embed_tokens) but drops reload-leaked base weights inside them (q_proj.weight).
     import torch
     from unsloth_zoo.mlx.utils import save_pretrained_merged
 
@@ -581,15 +559,14 @@ def test_save_pretrained_merged_merged_methods_skip_lora_collection(tmp_path, mo
 
     assert collect_calls == [], collect_calls
     assert len(merged_calls) == 2
-    assert merged_calls[0][1] is True   # merged_16bit dequantizes
-    assert merged_calls[1][1] is False  # merged_4bit keeps quantization
-    # Only merged_4bit opts into quantizing an unquantized merge; the flag is not inferred from dequantize=False, which push_to_hub_merged also uses.
+    assert merged_calls[0][1] is True
+    assert merged_calls[1][1] is False
+    # push_to_hub_merged also passes dequantize=False, so quantizing needs its own flag.
     assert merged_calls[0][2] is False
     assert merged_calls[1][2] is True
 
 
 def test_save_trainable_adapters_raises_when_no_trainable_params(tmp_path):
-    # A fully frozen model has no trainable tensors, so the checkpoint would lack adapters.safetensors; raise explicitly as save_lora_adapters() does.
     from unsloth_zoo.mlx.utils import save_trainable_adapters
 
     class _FrozenModel:
@@ -616,7 +593,6 @@ def test_save_trainable_adapters_raises_when_no_trainable_params(tmp_path):
 
 
 def test_ensure_lora_frozen_freezes_norm_whose_name_contains_lora_substring():
-    # Anchor LoRA detection on modules, not the "lora" substring, so a norm inside a module named lora_router is still frozen when accidentally trainable.
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     lora = _MockLoRALinear(8, 16, 4, 1.0, _MockDropoutKeepProb(0.0))
@@ -660,7 +636,6 @@ def test_ensure_lora_frozen_freezes_norm_whose_name_contains_lora_substring():
 def test_save_pretrained_merged_lora_method_preserves_external_trainables(
     tmp_path, monkeypatch
 ):
-    # save_method='lora' keeps intentional trainable non-LoRA tensors (embed_tokens, lm_head, projector, vision, norm) but not base weights inside LoRA modules.
     from unsloth_zoo.mlx import utils as mlx_utils
 
     lora = _MockLoRALinear(8, 16, 4, 1.0, _MockDropoutKeepProb(0.0))
@@ -809,7 +784,6 @@ def test_save_trainable_adapters_preserves_frozen_lora_alongside_trainable_norm(
 
 
 def test_save_pretrained_merged_lora_writes_complete_adapter_config(tmp_path):
-    # save_pretrained_merged lora output must write lora_parameters (rank/scale/dropout) to adapter_config.json so mlx-lm load_adapters can recreate wrappers.
     import json
     from unsloth_zoo.mlx.utils import save_pretrained_merged
 
@@ -855,7 +829,7 @@ def test_save_pretrained_merged_lora_writes_complete_adapter_config(tmp_path):
 def test_push_lora_adapters_routes_commit_metadata_through_upload_folder(
     tmp_path, monkeypatch,
 ):
-    # huggingface_hub>=0.34 upload_large_folder() cannot land commit_message, commit_description, create_pr or revision on the commit, so use upload_folder.
+    # huggingface_hub>=0.34 upload_large_folder() drops commit message, description, create_pr and revision.
     import huggingface_hub
     from unsloth_zoo.mlx.utils import _push_lora_adapters_to_hub
 
@@ -892,11 +866,10 @@ def test_push_lora_adapters_routes_commit_metadata_through_upload_folder(
         revision="main",
     )
 
-    # upload_folder is the primary path with kwargs threaded through; upload_large_folder would commit under the default "Upload N LFS files" message.
     assert len(calls["folder"]) == 1, calls
     assert calls["large"] == [], calls
     sent = calls["folder"][0]
-    # Commit messages get a " (Trained with Unsloth)" suffix per Unsloth convention; the assertions check substrings to tolerate it.
+    # Commit messages get a " (Trained with Unsloth)" suffix, hence substring checks.
     assert "Release v1" in sent["commit_message"], sent
     assert "Custom desc" in sent["commit_description"], sent
     assert sent["create_pr"] is True
@@ -905,7 +878,7 @@ def test_push_lora_adapters_routes_commit_metadata_through_upload_folder(
 
 
 def test_save_trainable_adapters_drops_quantized_base_scales_biases(tmp_path):
-    # Reload-leaked mlx-lm QuantizedLinear state includes .scales and .biases alongside .weight; the filter must drop all three under LoRA prefixes.
+    # A reloaded mlx-lm QuantizedLinear also leaks .scales and .biases.
     from unsloth_zoo.mlx.utils import save_trainable_adapters
     import torch as _t
     from safetensors.torch import load_file
@@ -917,7 +890,7 @@ def test_save_trainable_adapters_drops_quantized_base_scales_biases(tmp_path):
             self.weight = _t.zeros(8, 8)
             self.scales = _t.zeros(8)
             self.biases = _t.zeros(8)
-            self.bias = _t.zeros(8)  # legitimate Linear bias (preserved)
+            self.bias = _t.zeros(8)
 
     class _Model:
         def __init__(self):
@@ -949,7 +922,7 @@ def test_save_trainable_adapters_drops_quantized_base_scales_biases(tmp_path):
 
 
 def test_enrich_overrides_caller_full_when_lora_modules_present(tmp_path):
-    # A caller-supplied fine_tune_type of full is overridden to lora when LoRA modules exist, since mlx-lm reload would skip wrapping and drop the adapter.
+    # mlx-lm reload skips LoRA wrapping under fine_tune_type full, dropping the adapter.
     from unsloth_zoo.mlx.utils import _enrich_mlx_adapter_config
     import torch as _t
 
@@ -974,7 +947,6 @@ def test_enrich_overrides_caller_full_when_lora_modules_present(tmp_path):
 
 
 def test_enrich_strips_stale_lora_fields_on_full_finetune():
-    # A no-LoRA save reusing a config from a prior LoRA save must strip stale peft_type, lora_parameters, rank before stamping fine_tune_type=full.
     from unsloth_zoo.mlx.utils import _enrich_mlx_adapter_config
 
     class _Model:
@@ -1004,7 +976,7 @@ def test_enrich_strips_stale_lora_fields_on_full_finetune():
 def test_push_lora_adapters_create_pr_failure_raises_instead_of_silent_main(
     tmp_path, monkeypatch,
 ):
-    # If upload_folder fails on a create_pr=True request, do not fall back to upload_large_folder, which would silently push to main; raise RuntimeError.
+    # Falling back to upload_large_folder would silently push a create_pr request to main.
     import pytest as _pytest
     import huggingface_hub
     from unsloth_zoo.mlx.utils import _push_lora_adapters_to_hub
@@ -1030,7 +1002,6 @@ def test_push_lora_adapters_create_pr_failure_raises_instead_of_silent_main(
 
 
 def test_save_trainable_adapters_preserves_bias_under_lora_wrapped_linear(tmp_path):
-    # lora_module_prefixes drops only the wrapped base .weight (a reload leak with a V x H gradient); other trainable params such as q_proj.bias must survive.
     from unsloth_zoo.mlx.utils import save_trainable_adapters
     import torch as _t
     from safetensors.torch import load_file
@@ -1074,12 +1045,11 @@ def test_save_trainable_adapters_preserves_bias_under_lora_wrapped_linear(tmp_pa
 
 
 def test_enrich_stamps_fine_tune_type_full_when_no_lora_modules(tmp_path):
-    # No-LoRA checkpoints must stamp fine_tune_type full, since mlx-lm load_adapters() defaults a missing one to lora and then needs num_layers/lora_parameters.
     from unsloth_zoo.mlx.utils import _enrich_mlx_adapter_config
 
     class _Model:
         def named_modules(self):
-            return iter(())  # no LoRA modules
+            return iter(())
         def parameters(self):
             return {}
 
@@ -1089,7 +1059,7 @@ def test_enrich_stamps_fine_tune_type_full_when_no_lora_modules(tmp_path):
 
 
 def test_enrich_stamps_fine_tune_type_dora_when_dora_modules_present():
-    # mlx-lm recreates DoRA wrappers only when fine_tune_type is "dora"; without that stamp the saved q_proj.m magnitudes cannot bind on reload.
+    # mlx-lm recreates DoRA wrappers only when fine_tune_type is "dora".
     from unsloth_zoo.mlx.utils import _enrich_mlx_adapter_config
     import torch as _t
 
@@ -1098,7 +1068,6 @@ def test_enrich_stamps_fine_tune_type_dora_when_dora_modules_present():
             self.lora_a = _t.zeros(8, 4)
             self.lora_b = _t.zeros(4, 8)
             self.m = _t.zeros(8)
-        # mlx-lm names the DoRA magnitude attribute m; the dora stamp is triggered by the gate on type(module).__name__.
 
     class _DoRAModel:
         def __init__(self):
@@ -1119,7 +1088,6 @@ def test_enrich_stamps_fine_tune_type_dora_when_dora_modules_present():
 
 
 def test_is_lm_head_trainable_skips_base_weight_under_lora_wrapped_lm_head(monkeypatch):
-    # After reload mlx-lm may leak a LoRA-wrapped lm_head's base .weight as trainable; that defeats the CCE memory guard with a V x H gradient per chunk.
     from unsloth_zoo.mlx.utils import _is_lm_head_trainable
     import torch as _t
 
@@ -1127,7 +1095,7 @@ def test_is_lm_head_trainable_skips_base_weight_under_lora_wrapped_lm_head(monke
         def __init__(self):
             self.lora_a = _t.zeros(4, 1024)
             self.lora_b = _t.zeros(1024, 4)
-            self.weight = _t.zeros(1024, 1024)  # leaked base
+            self.weight = _t.zeros(1024, 1024)
 
     class _Model:
         def __init__(self):
@@ -1145,7 +1113,7 @@ def test_is_lm_head_trainable_skips_base_weight_under_lora_wrapped_lm_head(monke
         def named_modules(self):
             yield "lm_head", self._lm
 
-    # Trainable must be False for LoRA-only training; stub the descriptor to resolve the head, else an unresolved head returns False before the leak filter.
+    # Stub the head descriptor: an unresolved head returns False before the leak filter.
     import unsloth_zoo.mlx.utils as _U
 
     model = _Model()
@@ -1159,7 +1127,6 @@ def test_is_lm_head_trainable_skips_base_weight_under_lora_wrapped_lm_head(monke
 def test_push_lora_adapters_uses_allow_patterns_to_avoid_stale_uploads(
     tmp_path, monkeypatch,
 ):
-    # The LoRA push must not upload stale full-model files left in save_directory by a prior merged_16bit save; public repos would expose merged weights.
     import huggingface_hub
     from unsloth_zoo.mlx.utils import _push_lora_adapters_to_hub
 
@@ -1201,7 +1168,6 @@ def test_push_lora_adapters_uses_allow_patterns_to_avoid_stale_uploads(
 
 
 def test_collect_lora_includes_m_on_real_dora_class():
-    # Classes named DoRA* (DoRALinear, DoRAEmbedding) must keep their m magnitude in collect_mlx_lora_adapter_tensors; a typo would drop it from every export.
     from unsloth_zoo.mlx.utils import collect_mlx_lora_adapter_tensors
     import torch as _t
 
@@ -1232,7 +1198,6 @@ def test_collect_lora_includes_m_on_real_dora_class():
 
 
 def test_collect_lora_skips_unrelated_m_attribute_on_non_dora_module():
-    # m is a generic attribute name, so gate DoRA magnitudes on the class name starting with DoRA; a non-DoRA self.m must not ship under DoRA semantics.
     from unsloth_zoo.mlx.utils import collect_mlx_lora_adapter_tensors
     import torch as _t
 
@@ -1240,7 +1205,7 @@ def test_collect_lora_skips_unrelated_m_attribute_on_non_dora_module():
         def __init__(self):
             self.lora_a = _t.zeros(8, 4)
             self.lora_b = _t.zeros(4, 8)
-            self.m = _t.zeros(1)  # unrelated; not a DoRA magnitude
+            self.m = _t.zeros(1)
 
     class _Model:
         def parameters(self):
@@ -1262,7 +1227,6 @@ def test_collect_lora_skips_unrelated_m_attribute_on_non_dora_module():
 
 
 def test_save_adapter_artifacts_rejects_empty_tensors():
-    # Empty tensors={} must raise a clear error, not write an adapter_config.json without weights beside it.
     import pytest as _pytest
     from unsloth_zoo.mlx.utils import _save_adapter_artifacts
 
@@ -1279,11 +1243,10 @@ def test_save_adapter_artifacts_rejects_empty_tensors():
 def test_push_to_hub_merged_honors_create_pr_via_upload_folder(
     tmp_path, monkeypatch,
 ):
-    # Regression for the upload_large_folder kwarg drop on the merged-save path: create_pr=True or a custom commit_message must route through upload_folder.
     import huggingface_hub
     from unsloth_zoo.mlx.utils import push_to_hub_merged
 
-    # Pretend the model was already saved so push_to_hub_merged skips the merge step and only runs the upload path under test.
+    # A saved index makes push_to_hub_merged skip the merge and only upload.
     (tmp_path / "model.safetensors.index.json").write_text("{}")
 
     calls = {"folder": [], "large": []}
@@ -1325,8 +1288,6 @@ def test_push_to_hub_merged_honors_create_pr_via_upload_folder(
 def test_push_to_hub_merged_revision_alone_keeps_large_folder_route(
     tmp_path, monkeypatch,
 ):
-    # upload_large_folder natively supports revision, so revision-only pushes stay resumable; commit_message,
-    # commit_description or create_pr force upload_folder.
     import huggingface_hub
     from unsloth_zoo.mlx.utils import push_to_hub_merged
 
@@ -1441,7 +1402,7 @@ def test_push_lora_adapters_falls_back_to_large_folder_when_unavailable(
 
 
 def test_save_lora_adapters_method_ignores_a_fully_unfrozen_tree(tmp_path):
-    # load_adapters() never freezes, so every base weight reads trainable, which is not CPT state; keep the LoRA-only writer.
+    # load_adapters() never freezes, so every base weight reads trainable; that is not CPT state.
     from unsloth_zoo.mlx.loader import _mlx_save_lora_adapters
 
     model = _make_model({
@@ -1456,7 +1417,6 @@ def test_save_lora_adapters_method_ignores_a_fully_unfrozen_tree(tmp_path):
 
 
 def test_save_lora_adapters_method_raises_when_no_lora_modules(tmp_path):
-    # A base model must still error, not write a whole-model "adapter".
     from unsloth_zoo.mlx.loader import _mlx_save_lora_adapters
 
     model = _make_model({"up_proj": _MockPlainLinear(16, 32)})
@@ -1465,7 +1425,6 @@ def test_save_lora_adapters_method_raises_when_no_lora_modules(tmp_path):
 
 
 def test_save_lora_adapters_method_keeps_continued_pretraining_tensors(tmp_path):
-    # Real CPT state: embed_tokens.weight trainable, the rest frozen.
     from unsloth_zoo.mlx.loader import _mlx_save_lora_adapters
 
     model = _make_model({

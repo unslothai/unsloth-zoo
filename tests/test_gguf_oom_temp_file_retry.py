@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""An OOM-killed GGUF conversion is retried onto disk with `--use-temp-file`, dropping the split options since llama.cpp refuses temp files when splitting."""
 
 import sys
 from pathlib import Path
@@ -47,7 +32,6 @@ def test_sigkill_from_the_returncode(code):
 
 
 def test_an_ordinary_failure_is_not_a_kill():
-    """A converter that fails for its own reasons must not be run twice."""
     assert not _converter_was_oom_killed(
         RuntimeError("NotImplementedError: Unknown tensor audio_tower.x"))
 
@@ -66,7 +50,6 @@ BASE = ["/usr/bin/python3", "/root/.unsloth/llama.cpp/unsloth_convert_hf_to_gguf
 
 
 def test_the_split_option_is_removed():
-    """llama.cpp exits 1 when --use-temp-file is combined with splitting, so keeping --split-max-size only swaps one failure for another."""
     out = _retry_with_temp_file(BASE)
     assert "--split-max-size" not in out
     assert "50G" not in out
@@ -79,7 +62,6 @@ def test_split_max_tensors_is_removed_too():
 
 
 def test_a_valueless_split_flag_does_not_eat_the_next_option():
-    """Defensive: skipping "the token after" would drop an unrelated flag."""
     cmd = ["/usr/bin/python3", "conv.py", "--split-max-size", "--outtype", "f16",
            "/tmp/model_dir"]
     out = _retry_with_temp_file(cmd)
@@ -92,7 +74,6 @@ def test_the_flag_is_added():
 
 
 def test_the_model_path_stays_last():
-    """It is positional; anything after it is parsed as another positional."""
     assert _retry_with_temp_file(BASE)[-1] == "/tmp/model_dir"
 
 
@@ -103,7 +84,6 @@ def test_everything_else_survives():
 
 
 def test_it_refuses_to_retry_twice():
-    """Otherwise the loop re-issues the same command forever on a small machine."""
     once = _retry_with_temp_file(BASE)
     assert _retry_with_temp_file(once) is None
 
@@ -132,13 +112,11 @@ def test_the_retry_happens_at_most_once():
 
 
 def test_it_says_what_it_is_doing():
-    """A silent retry hides a real capacity problem."""
     body = _loop_src()
     assert "--use-temp-file" in body and "host RAM" in body
 
 
 def test_the_dependency_repair_retry_is_independent():
-    """Two retries share one loop; one must not consume the other's chance."""
     body = _loop_src()
     assert body.index("attempted_repair") < body.index("attempted_temp_file = True")
 
@@ -151,7 +129,7 @@ def _touch(directory, name, data = b"GGUF"):
 
 
 def test_the_shards_of_a_killed_split_run_are_removed(tmp_path):
-    """The writer opens every shard with `wb` before any tensor byte, so a SIGKILL leaves stub shards that would ship beside the retry's unsharded file."""
+    """A SIGKILL leaves stub shards, as the writer opens them all first."""
     out = str(tmp_path / "model.BF16.gguf")
     shards = [_touch(tmp_path, f"model.BF16-{i:05d}-of-00003.gguf") for i in (1, 2, 3)]
     _remove_gguf_outputs(out)
@@ -165,7 +143,6 @@ def test_a_partial_output_file_is_removed(tmp_path):
 
 
 def test_unrelated_ggufs_are_left_alone(tmp_path):
-    """Only this run's own name and its shards, never a sibling export."""
     keep = [_touch(tmp_path, "model.BF16.gguf"),
             _touch(tmp_path, "other.BF16-00001-of-00002.gguf"),
             _touch(tmp_path, "model.Q4_K_M.gguf")]
@@ -174,7 +151,7 @@ def test_unrelated_ggufs_are_left_alone(tmp_path):
 
 
 def test_a_neighbour_whose_name_ends_with_ours_is_left_alone(tmp_path):
-    """Match the whole filename: these are os.remove'd, so an unanchored match would also take neighbours like old-model.BF16-00001-of-00002."""
+    """Removed with os.remove, so match whole names."""
     keep = [_touch(tmp_path, "old-model.BF16-00001-of-00002.gguf"),
             _touch(tmp_path, "my-model.BF16-00002-of-00002.gguf")]
     mine = _touch(tmp_path, "model.BF16-00001-of-00002.gguf")
@@ -197,15 +174,14 @@ def test_the_paths_include_the_file_and_its_shards(tmp_path):
 
 
 def test_the_retry_clears_the_old_output_first():
-    # Anchor on the OOM branch: a bare index() finds a second command = retry (for converters rejecting --no-mtp) first;
-    # only the OOM retry drops --split-max-size and can leave the killed run's shards behind.
+    # A bare index() finds the --no-mtp retry first, so anchor on the OOM branch.
     body = _loop_src()
     oom = body.index("_converter_was_oom_killed(e)")
     assert body.index("_remove_gguf_outputs(output_file)", oom) < body.index("command = retry", oom)
 
 
 def test_a_failed_projector_is_removed_and_stops_claiming_vlm():
-    """The converter truncates its --outfile at header time, so a failed run leaves a partial projector that would upload as valid; it must be removed."""
+    """A failed run's partial projector would upload as valid."""
     src = (ROOT / "unsloth_zoo" / "llama_cpp.py").read_text(encoding="utf-8")
     i = src.index("if not required:")
     body = src[i:src.index("if optional_failed:", i)]

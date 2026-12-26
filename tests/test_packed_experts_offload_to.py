@@ -2,9 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A packed expert stack offload_layers evicted (its data an empty placeholder, its bytes in the swapper's host copy)
-must survive a device move: HF Trainer calls model.to(torch.device("cuda")), which compares unequal to cuda:0, so
-the stack's .to() took the rebuild path and the constructor refused the placeholder."""
+"""model.to("cuda") is unequal to cuda:0; evicted packed stacks must survive it."""
 import pytest
 import torch
 import torch.nn as nn
@@ -24,7 +22,7 @@ def test_evicted_stack_stays_in_place_on_a_device_move(quantize):
     p = _stack(quantize)
     resident = p.data
     shape = p._original_shape
-    # What BlockSwap's evict leaves: an empty placeholder on the card the slot lives on.
+    # Mimics BlockSwap's evict.
     p.data = torch.empty(0, dtype = resident.dtype, device = resident.device)
     assert p.to(torch.device("meta")) is p
     if isinstance(p, pe._PackedExpertParam):
@@ -33,7 +31,6 @@ def test_evicted_stack_stays_in_place_on_a_device_move(quantize):
     m.w = p
     m.to(torch.device("meta"))
     assert m.w is p and p.numel() == 0 and p._original_shape == shape
-    # Fetched back, it moves like any stack.
     p.data = resident
     moved = p.to(torch.device("meta"))
     assert type(moved) is type(p) and moved.device.type == "meta" and moved._original_shape == shape
@@ -64,7 +61,7 @@ def test_offloaded_stack_survives_model_to_bare_cuda(quantize):
     sw = BlockSwap(layers, [1, 2, 3], prefetch_depth = 1, device = "cuda")
     try:
         assert any(layer.w.numel() == 0 for layer in layers), "nothing evicted: the test proves nothing"
-        layers.to(torch.device("cuda"))   # Trainer's model.to(args.device)
+        layers.to(torch.device("cuda"))
         with torch.no_grad():
             got = x
             for layer in layers:

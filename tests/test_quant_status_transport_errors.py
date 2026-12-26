@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A Hub failure fetching config.json must raise, not return (False, None) as unquantized, which skipped the nf4/fp4 16bit merge refusal; the tests mock the Hub."""
+"""A Hub failure on config.json must raise, or the nf4/fp4 16bit merge refusal is skipped."""
 
 import json
 import os
@@ -37,7 +24,6 @@ _REPO = "ns/base-bnb-4bit"
 
 
 def _patch_ls_present(monkeypatch):
-    """The existence probe succeeds; everything here is about the round trip after."""
     def fake_ls(self, path, detail = True, **kwargs):
         return [{"name": f"{path}/model.safetensors"}]
     monkeypatch.setattr(saving_utils.HfFileSystem, "ls", fake_ls, raising = True)
@@ -61,7 +47,6 @@ def _make_local_model(directory, quant_config = None):
 
 
 class _StubResponse:
-    """The attributes `HfHubHTTPError.__init__` actually reads on 1.x."""
     status_code = 429
     reason      = "Too Many Requests"
     url         = "https://huggingface.co/api/models/test"
@@ -72,8 +57,7 @@ class _StubResponse:
 
 
 def _hub_http_error(message):
-    """Builds a real HfHubHTTPError by signature, not version: 0.x takes a bare message, while 1.0+ requires a
-    keyword-only response; pyproject allows huggingface_hub>=0.34.0."""
+    """huggingface_hub 0.x takes a bare message, 1.0+ requires a response."""
     try:
         return HfHubHTTPError(message)
     except TypeError:
@@ -81,7 +65,6 @@ def _hub_http_error(message):
 
 
 def _hub_error(cls, message):
-    """Need response on 1.x: RepositoryNotFoundError, GatedRepoError; not EntryNotFoundError."""
     try:
         return cls(message)
     except TypeError:
@@ -121,7 +104,6 @@ def test_transport_failure_on_the_config_fetch_raises(monkeypatch, make_error):
 
 
 def test_the_error_says_it_is_not_a_statement_about_quantization(monkeypatch):
-    """RuntimeError must say it is not about quantization, not just 'not a missing model'."""
     _patch_ls_present(monkeypatch)
     _patch_config_fetch(monkeypatch, _RateLimited())
 
@@ -135,7 +117,6 @@ def test_the_error_says_it_is_not_a_statement_about_quantization(monkeypatch):
 
 @pytest.mark.parametrize("make_error", _TRANSPORT_ERRORS)
 def test_transport_failure_does_not_return_false(monkeypatch, make_error):
-    """A rate-limited config fetch must never come back as 'this model is not quantized': that answer caused the wrong merge."""
     _patch_ls_present(monkeypatch)
     _patch_config_fetch(monkeypatch, make_error())
 
@@ -144,18 +125,15 @@ def test_transport_failure_does_not_return_false(monkeypatch, make_error):
         pytest.fail(f"answered {result!r} for an unreachable Hub instead of raising")
 
 
-# The absent cases must keep answering (False, None).
-
 _ABSENT_ERRORS = [
     pytest.param(lambda: _hub_error(EntryNotFoundError, "config.json not found"), id = "no-config-in-repo"),
     pytest.param(lambda: _hub_error(RepositoryNotFoundError, "404 repo not found"), id = "repo-absent"),
     pytest.param(lambda: FileNotFoundError("config.json"), id = "fsspec-file-not-found"),
-    # Bare ValueError is not in the absent set: a mangling proxy must not answer unquantized.
+    # Bare ValueError is not absent: a mangling proxy must not answer unquantized.
 ]
 
 
 def test_a_mangled_proxy_response_on_the_download_raises(monkeypatch):
-    """Both JSONDecodeError classes subclass ValueError, so one except would hide corruption."""
     _patch_ls_present(monkeypatch)
     _patch_config_fetch(
         monkeypatch,
@@ -171,7 +149,6 @@ def test_a_mangled_proxy_response_on_the_download_raises(monkeypatch):
     pytest.param("<html>proxy error</html>",  "proxy-page", id = "proxy-error-page"),
 ])
 def test_a_config_that_cannot_be_parsed_raises(monkeypatch, tmp_path, body, label):
-    """Unparseable config must raise: (False, None) skips the nf4/fp4 guard and merges 16bit."""
     blob = tmp_path / "config.json"
     blob.write_text(body, encoding = "utf-8")
     _patch_ls_present(monkeypatch)
@@ -185,7 +162,7 @@ def test_a_config_that_cannot_be_parsed_raises(monkeypatch, tmp_path, body, labe
 
 
 def test_an_offline_cache_miss_on_the_config_raises(monkeypatch):
-    """Order matters: LocalEntryNotFoundError subclasses EntryNotFoundError, so check it first."""
+    """LocalEntryNotFoundError subclasses EntryNotFoundError: check it first."""
     from huggingface_hub.errors import LocalEntryNotFoundError
     assert issubclass(LocalEntryNotFoundError, EntryNotFoundError), "premise of the ordering"
     _patch_ls_present(monkeypatch)
@@ -196,14 +173,12 @@ def test_an_offline_cache_miss_on_the_config_raises(monkeypatch):
 
 @pytest.mark.parametrize("make_error", _ABSENT_ERRORS)
 def test_absent_or_malformed_config_still_reports_unquantized(monkeypatch, make_error):
-    """Absent-config errors still return (False, None): nothing readable says the weights are quantized and none of these errors is transient."""
     _patch_ls_present(monkeypatch)
     _patch_config_fetch(monkeypatch, make_error())
     assert saving_utils.check_model_quantization_status(_REPO) == (False, None)
 
 
 def test_a_reachable_hub_still_detects_quantization(monkeypatch, tmp_path):
-    """The success path is untouched: a real config.json still classifies."""
     config = _make_local_model(
         tmp_path / "cached",
         quant_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"},
@@ -215,10 +190,7 @@ def test_a_reachable_hub_still_detects_quantization(monkeypatch, tmp_path):
     assert saving_utils.check_model_quantization_status(_REPO) == (True, "nf4")
 
 
-# A malformed *local* config.json takes the same path as a downloaded one.
-
 def test_malformed_local_config_raises(tmp_path):
-    """A local config.json that exists but cannot be parsed must raise: unknown quantization must not be reported as not quantized."""
     directory = tmp_path / "base"
     directory.mkdir()
     (directory / "model.safetensors").write_bytes(b"")
@@ -228,21 +200,19 @@ def test_malformed_local_config_raises(tmp_path):
 
 
 def test_an_absent_local_config_still_reports_unquantized(tmp_path):
-    """An absent local config still returns (False, None), unlike an unreadable one: an empty directory says nothing, and the parse is never reached."""
     directory = tmp_path / "base"
     directory.mkdir()
     (directory / "model.safetensors").write_bytes(b"")
     assert saving_utils.check_model_quantization_status(str(directory)) == (False, None)
 
 
-# Offline fallbacks apply: config fetch runs only if os.path.exists misses a case-only copy.
+# The config fetch runs here only if os.path.exists misses a case-differing copy.
 
 _REQUESTED = "Outputs/MyModel"
 _ON_DISK = ("outputs", "mymodel")
 
 
 def _require_a_case_sensitive_filesystem(tmp_path):
-    """Skips on case-insensitive disks (APFS, NTFS): these tests would test nothing there."""
     probe = tmp_path / "case_probe"
     probe.mkdir(exist_ok = True)
     if os.path.exists(str(tmp_path / "CASE_PROBE")):
@@ -257,7 +227,6 @@ def _require_a_case_sensitive_filesystem(tmp_path):
 def test_local_4bit_still_resolves_when_only_the_config_fetch_fails(
     monkeypatch, tmp_path, save_method,
 ):
-    """A failed config fetch must fall back like an outage; 4bit merges fold LoRA in memory."""
     directory = _make_local_model(
         tmp_path.joinpath(*_ON_DISK),
         quant_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"},
@@ -275,7 +244,6 @@ def test_local_4bit_still_resolves_when_only_the_config_fetch_fails(
 
 
 def test_local_4bit_plus_16bit_merge_still_raises(monkeypatch, tmp_path):
-    """merged_16bit from an nf4 base cannot complete from local weights, so the fallback does not apply and the outage propagates."""
     _make_local_model(
         tmp_path.joinpath(*_ON_DISK),
         quant_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"},
@@ -290,7 +258,6 @@ def test_local_4bit_plus_16bit_merge_still_raises(monkeypatch, tmp_path):
 
 
 def test_local_fp8_resolves_for_a_16bit_merge(monkeypatch, tmp_path):
-    """FP8 keeps its fallback: the 16bit merge dequantizes the local FP8 weights."""
     directory = _make_local_model(
         tmp_path.joinpath(*_ON_DISK),
         quant_config = {"quant_method": "fp8"},
@@ -307,7 +274,6 @@ def test_local_fp8_resolves_for_a_16bit_merge(monkeypatch, tmp_path):
 
 
 def test_no_local_copy_propagates(monkeypatch, tmp_path):
-    """With no local copy the outage must propagate, not return (None, ...), which would silently write no files."""
     _require_a_case_sensitive_filesystem(tmp_path)
     monkeypatch.chdir(tmp_path)
     _patch_ls_present(monkeypatch)
@@ -320,7 +286,6 @@ def test_no_local_copy_propagates(monkeypatch, tmp_path):
 def test_an_exactly_named_local_directory_never_reaches_the_config_fetch(
     monkeypatch, tmp_path,
 ):
-    """When the requested name is the local directory itself, quantization is read from disk and the config fetch is never attempted."""
     _make_local_model(
         tmp_path.joinpath(*_ON_DISK),
         quant_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"},
@@ -341,13 +306,13 @@ def test_an_exactly_named_local_directory_never_reaches_the_config_fetch(
 
 
 def test_a_disabled_repo_is_not_announced_as_a_connectivity_problem(monkeypatch):
-    """DisabledRepoError does not subclass RepositoryNotFoundError, so unless named it hits the catch-all and is reported as connectivity; retrying cannot help."""
+    """DisabledRepoError does not subclass RepositoryNotFoundError, so name it."""
     from huggingface_hub.errors import DisabledRepoError, RepositoryNotFoundError
     assert not issubclass(DisabledRepoError, RepositoryNotFoundError), (
         "premise: this is why it needs naming rather than inheriting its way in"
     )
 
-    # Use _hub_error: bare DisabledRepoError raises TypeError on hub 1.0, which mimics the bug.
+    # A bare DisabledRepoError raises TypeError on hub 1.0, which mimics the bug.
     error = _hub_error(DisabledRepoError, "403 disabled")
 
     def fake_ls(self, path, detail = True, **kwargs):
@@ -366,12 +331,11 @@ def test_a_disabled_repo_is_not_announced_as_a_connectivity_problem(monkeypatch)
 def test_the_download_is_addressed_as_a_repo_and_a_revision(
     monkeypatch, given, expected_repo, expected_revision,
 ):
-    """hf_hub_download's HFValidationError reads as unquantized; pass repo_id and revision."""
+    """hf_hub_download's HFValidationError reads as unquantized."""
     seen = {}
 
     def fake_download(*args, **kwargs):
         seen.update(kwargs)
-        # Built through the helper: `response` is required on 1.x for some of these classes.
         raise _hub_error(EntryNotFoundError, "no config.json")
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download, raising = True)
 
@@ -381,14 +345,12 @@ def test_the_download_is_addressed_as_a_repo_and_a_revision(
 
 
 def test_a_quantized_base_behind_a_uri_is_not_reported_unquantized(monkeypatch, tmp_path):
-    """The consequence, end to end at this function: the address must not decide the answer."""
     config = tmp_path / "config.json"
     config.write_text(
         json.dumps({"quantization_config": {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"}}),
         encoding = "utf-8",
     )
     def fake_download(*args, **kwargs):
-        # What the real one does with anything that is not a bare repo id.
         validate_repo_id(kwargs["repo_id"])
         return str(config)
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download, raising = True)

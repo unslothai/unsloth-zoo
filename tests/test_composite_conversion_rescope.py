@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests the conversion_mapping_rescope repair for transformers 5.4.0 (PR 44300) to before the 5.6.0 fix (PR 45567),
-where leaked renames drop bnb quant_state sidecars; CPU only, meta-device models."""
 
 from __future__ import annotations
 
@@ -33,7 +17,7 @@ from unsloth_zoo.temporary_patches.common import RESCOPE_PATCH_FLAG, WRAPPER_INN
 
 def _core_model_loading():
     core = pytest.importorskip("transformers.core_model_loading")
-    # transformers 4.x unsloth stand-in: renames do nothing and __file__ is not on disk; skip.
+    # The transformers 4.x unsloth stand-in is not on disk and its renames do nothing.
     if not os.path.isfile(getattr(core, "__file__", None) or ""):
         pytest.skip(
             f"transformers.core_model_loading is a stand-in ({getattr(core, '__file__', None)!r}), "
@@ -50,7 +34,6 @@ def _renaming(source, target):
 
 
 def _requires_submodule_extraction():
-    """Needs extract_weight_conversions_for_model, first present in 5.4.0; earlier releases have no submodule recursion to correct, so these tests skip."""
     conversion_mapping = pytest.importorskip("transformers.conversion_mapping")
     if not hasattr(conversion_mapping, "extract_weight_conversions_for_model"):
         pytest.skip("this transformers has no per-submodule conversion extraction")
@@ -58,7 +41,6 @@ def _requires_submodule_extraction():
 
 
 def _meta_model(model_type, factory_name, **config_kwargs):
-    """A real model of `model_type`, on the meta device, with the layers shrunk to nothing."""
     from transformers import CONFIG_MAPPING
     if model_type not in CONFIG_MAPPING:
         pytest.skip(f"this transformers has no {model_type}")
@@ -94,8 +76,6 @@ def composite_model():
     return model
 
 
-# ---------------------------------------------------------------- pattern helpers
-
 
 def test_prefixed_pattern_keeps_an_anchor_anchored():
     assert rescope._prefixed_pattern("^model.", "model.language_model") == \
@@ -114,14 +94,11 @@ def test_renaming_signature_compares_by_value_not_identity():
 
 
 def test_patterns_survive_a_release_without_the_original_fields():
-    """transformers 5.4.0 has no `_original_source_patterns`; 5.5.x does. Both must work."""
     renaming = _renaming("^model.language_model.", "^model.")
     source, target = rescope._patterns(renaming)
     assert source and target
     assert isinstance(source, list) and isinstance(target, list)
 
-
-# ---------------------------------------------------------------- the discriminator
 
 
 def test_a_renaming_that_lands_off_the_map_is_destructive():
@@ -138,22 +115,18 @@ def test_a_renaming_that_matches_nothing_is_not_destructive():
 
 
 def test_one_rename_onto_a_real_key_outvotes_the_rest():
-    """A mapping doing its job is never destructive, however much other evidence there is."""
     renaming = _renaming("^model.language_model.", "^model.")
     sample = [
         "model.language_model.layers.0.self_attn.q_proj.weight",
         "model.language_model.embed_tokens.weight",
     ]
-    # The model really has the SHORT name, i.e. this renaming is doing what it was written for.
     model_keys = set(sample) | {"model.layers.0.self_attn.q_proj.weight"}
     assert rescope._renaming_destroys_keys(renaming, sample, model_keys) is False
 
 
-# ---------------------------------------------------------------- re-scoping
-
 
 def test_rescoped_renaming_reproduces_the_doubled_prefix():
-    # Spelled the way a real prefix strip is: the SOURCE is anchored, the target is not.
+    # Like a real prefix strip: the source is anchored, the target is not.
     renaming = _renaming("^model.language_model.", "model.")
     sample = ["model.language_model.layers.0.self_attn.q_proj.weight"]
     model_keys = set(sample)
@@ -168,17 +141,13 @@ def test_rescoped_renaming_reproduces_the_doubled_prefix():
 
 
 def test_rescoped_renaming_refuses_an_unanchored_pattern():
-    """Pushing a prefix in front of "wherever this appears" means neither thing."""
     renaming = _renaming(r"\.gate\.", ".router.")
     sample = ["model.language_model.layers.0.gate.weight"]
     assert rescope._rescoped_renaming(renaming, "model.language_model", sample, set(sample)) is None
 
 
-# ---------------------------------------------------------------- install gate
-
 
 def test_on_a_fixed_transformers_the_rescope_changes_nothing(composite_model):
-    """On fixed transformers, scope_prefix skips the leaked entry; the caller's list returns."""
     conversion_mapping = _requires_submodule_extraction()
     if not rescope._transformers_rescopes_submodule_prefix_renamings():
         pytest.skip("this transformers is inside the defect window; see the real-checkpoint matrix")
@@ -192,8 +161,7 @@ def test_on_a_fixed_transformers_the_rescope_changes_nothing(composite_model):
 
 
 def test_the_leaked_entry_is_the_language_model_prefix_strip(composite_model):
-    """Pins the detector target so a silent retarget fails; the leak exists only on 5.4/5.5 (entry handed over
-    unscoped); 5.6-5.9 rewrite at extraction, 5.10+ set scope_prefix, which is skipped downstream."""
+    """The leak exists only on transformers 5.4 and 5.5."""
     _requires_submodule_extraction()
     leaked, _ = rescope._leaked_submodule_prefix_renamings(composite_model)
     if not leaked:
@@ -206,7 +174,6 @@ def test_the_leaked_entry_is_the_language_model_prefix_strip(composite_model):
 
 
 def test_a_non_composite_model_gets_its_own_list_back():
-    """Measurably untouched, not merely equal."""
     _requires_submodule_extraction()
     model = _meta_model("llama", "AutoModelForCausalLM", **{"num_hidden_layers": 1})
     sentinel = [_renaming("^nothing.", "^also_nothing.")]
@@ -214,7 +181,6 @@ def test_a_non_composite_model_gets_its_own_list_back():
 
 
 def _base_mapping_fn(conversion_mapping):
-    """Unwraps the wrappers TEMPORARY_PATCHES leave, so a test installs onto a clean function."""
     function = conversion_mapping.get_model_conversion_mapping
     for _ in range(8):
         following = (
@@ -236,7 +202,6 @@ def test_install_is_idempotent_and_undoable():
         rescope.patch_transformers_composite_prefix_renaming()
         after = conversion_mapping.get_model_conversion_mapping
         if rescope._transformers_rescopes_submodule_prefix_renamings():
-            # This build carries the upstream fix, so the patch must have declined.
             assert after is before
             return
         assert getattr(after, RESCOPE_PATCH_FLAG, False) is True
@@ -275,8 +240,7 @@ def test_repair_detection_sees_both_packages_marks():
 
 
 def test_the_moe_wrapper_does_not_hide_the_repair_from_either_probe():
-    """Regression: MoE wrapper hid the repair from the probes on transformers 5.5.4."""
-    # Use importorskip: transformers 4.x (4.57.6) has no conversion_mapping; bare import fails.
+    # Use importorskip: transformers 4.x has no conversion_mapping.
     cm = pytest.importorskip("transformers.conversion_mapping")
     moe = pytest.importorskip("unsloth_zoo.temporary_patches.moe_utils_bnb4bit")
     patch_bnb4bit_model_conversion_mapping = moe.patch_bnb4bit_model_conversion_mapping
@@ -308,8 +272,6 @@ def test_repair_detection_cannot_spin_on_a_cycle():
     assert rescope._repair_already_installed(a) is False
 
 
-# ---------------------------------------------------------------- the guard message
-
 
 @pytest.mark.parametrize(
     "version,expected",
@@ -321,14 +283,14 @@ def test_repair_detection_cannot_spin_on_a_cycle():
         ("5.6.0", False),
         ("5.17.0", False),
         ("4.57.6", False),
-        # A prerelease sorts with its release line: without the .dev0 bounds, 5.6.0.dev0 sorts below 5.6.0 and would accuse a build that carries the fix.
+        # Without the .dev0 bounds, 5.6.0.dev0 sorts below 5.6.0 despite having the fix.
         ("5.6.0.dev0", False),
         ("5.6.0rc1", False),
         ("5.4.0.dev0", True),
     ],
 )
 def test_defect_window_bounds_including_prereleases(monkeypatch, version, expected):
-    # Raw importlib.metadata string on purpose: unsloth_zoo.utils.Version reads '5.6.0.dev0' as 5.6.0.1, which sorts it after the release it precedes.
+    # Raw version string: unsloth_zoo.utils.Version sorts 5.6.0.dev0 after 5.6.0.
     monkeypatch.setattr(bnb_patch, "_installed_transformers_version", lambda: version)
     assert bnb_patch._transformers_drops_prequantized_quant_state() is expected
 
@@ -357,7 +319,6 @@ def test_message_stops_blaming_the_version_once_the_repair_is_installed(monkeypa
     message = bnb_patch._packed_weight_without_quant_state_error(_FakeLinear4bit())
     assert "not the explanation here" in message
     assert "#45567" not in message
-    # and specifically not the advice to downgrade or re-quantize
     assert "regenerating anything" not in message
 
 
@@ -382,7 +343,7 @@ def test_repair_probe_never_raises_without_transformers(monkeypatch):
 
 
 def test_the_sweep_leaves_a_wrapper_it_does_not_supersede(monkeypatch):
-    """Sweep must not overwrite third-party wrappers in from-import aliases (silently dropped)."""
+    """The sweep must not overwrite third-party wrappers in from-import aliases."""
     conversion_mapping = _requires_submodule_extraction()
     if rescope._transformers_rescopes_submodule_prefix_renamings():
         pytest.skip("this transformers carries the upstream fix; the re-scope declines")
@@ -403,7 +364,6 @@ def test_the_sweep_leaves_a_wrapper_it_does_not_supersede(monkeypatch):
 
 
 def test_the_sweep_still_rebinds_a_plain_alias(monkeypatch):
-    """The other half: an alias holding exactly what we wrapped must be moved onto ours."""
     conversion_mapping = _requires_submodule_extraction()
     if rescope._transformers_rescopes_submodule_prefix_renamings():
         pytest.skip("this transformers carries the upstream fix; the re-scope declines")
@@ -421,7 +381,7 @@ def test_the_sweep_still_rebinds_a_plain_alias(monkeypatch):
 
 
 def test_a_third_party_wrapper_on_the_module_attribute_survives(monkeypatch):
-    """Installing must not unwrap __wrapped__ before wrapping: that replaced a third-party functools.wraps wrapper on the module attribute and dropped its behaviour."""
+    """Installing must not unwrap __wrapped__: that drops third-party functools.wraps wrappers."""
     conversion_mapping = _requires_submodule_extraction()
     if rescope._transformers_rescopes_submodule_prefix_renamings():
         pytest.skip("this transformers carries the upstream fix; the re-scope declines")

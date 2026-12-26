@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-# Triton 3.9 removed block pointers; torch 2.6 - 2.12's flex_decoding template still builds them. Its compile then fails
-# on the first decode, Dynamo skips flex_attention for the rest of the process and every later GPT-OSS prefill builds the
-# full score matrix (AMD Windows, triton-windows 3.9: 4k prefill 105 MiB -> 6.7 GB). One-token decode must take the
-# main flex kernel there instead.
+# Triton 3.9 removed block pointers, breaking flex_decoding on torch 2.6-2.12.
 from __future__ import annotations
 
 import importlib
@@ -69,8 +53,7 @@ def _templates(decode, **overrides):
     return files
 
 
-# 2.6-2.8 keep block pointers in kernel/flex_attention.py; 2.9-2.12 use templates, only flex_decode
-# keeps block pointers; a missing 2.12 main template reads None, never as block-pointer-free.
+# 2.9-2.12 keep block pointers only in flex_decode; a missing 2.12 main template reads None.
 _TORCH_LAYOUTS = {
     "2.7": ({"_inductor/kernel/flex_attention.py": _BLOCK_PTR, "_inductor/kernel/flex_decoding.py": _BLOCK_PTR},
             True, True),
@@ -130,7 +113,7 @@ def _working(base, shape, strides, offsets, block_shape, order, _semantic = None
 @pytest.mark.parametrize("public, core_fn, removed", [
     (_removed, _removed, True),
     (_working, _working, False),
-    # A shim (SGLang) restores only the public name, which is what generated kernels call.
+    # A shim (SGLang) restores only the public name, which generated kernels call.
     (_working, _removed, False),
     (_removed, _working, True),
 ])
@@ -149,7 +132,7 @@ def test_triton_without_make_block_ptr_counts_as_removed(monkeypatch):
 
 
 def test_installed_triton_and_torch_agree_with_the_flag():
-    # Forcing the main kernel only helps when the main kernel is known to have no block pointers (torch 2.9+).
+    # Forcing the main kernel helps only if it has no block pointers (torch 2.9+).
     removed = bool(U.HAS_FLEX_ATTENTION) and U._triton_block_ptr_removed()
     assert U.FLEX_DECODING_UNAVAILABLE == U._flex_decoding_unavailable(
         removed, U._flex_decode_template_uses_block_ptr(), U._flex_main_template_uses_block_ptr()
@@ -169,7 +152,6 @@ def _recording_call(seen):
 
 @pytest.mark.parametrize("requested, expected", [
     (None, {"BLOCK_M": 32, "FORCE_USE_FLEX_ATTENTION": True}),
-    # An explicit dict replaces the presets, as the compiled call's functools.partial does without the guard.
     ({}, {"FORCE_USE_FLEX_ATTENTION": True}),
     ({"BLOCK_M": 16}, {"BLOCK_M": 16, "FORCE_USE_FLEX_ATTENTION": True}),
     ({"FORCE_USE_FLEX_ATTENTION": False}, {"FORCE_USE_FLEX_ATTENTION": False}),
@@ -188,7 +170,6 @@ def test_generic_flex_attention_takes_the_main_kernel_when_flex_decoding_cannot_
 
 
 def _strict_flex(seen):
-    # torch's own signature, so a kernel_options given twice fails as it would there.
     def fake_flex(query, key, value, score_mod = None, block_mask = None, scale = None, enable_gqa = False,
                   return_lse = False, kernel_options = None, *, return_aux = None):
         seen.append((scale, kernel_options))
@@ -222,12 +203,11 @@ def test_kernel_options_position_matches_installed_torch():
 
 
 def _select_torch_2_9(options):
-    # torch 2.9 lowering: no BACKEND; flex_decoding unless FORCE_USE_FLEX_ATTENTION.
+    # torch 2.9: no BACKEND; flex_decoding unless FORCE_USE_FLEX_ATTENTION.
     return "main" if options.get("FORCE_USE_FLEX_ATTENTION", False) else "decode"
 
 
 def _select_torch_2_12(options):
-    # torch 2.10 - 2.12: BACKEND plus the legacy knob is rejected; AUTO picks flex_decoding unless forced.
     if "BACKEND" in options and options.get("FORCE_USE_FLEX_ATTENTION", False):
         raise ValueError("BACKEND cannot be combined with legacy FORCE_USE_FLEX_ATTENTION")
     backend = options.get("BACKEND", "AUTO")
@@ -242,7 +222,7 @@ def _select_torch_2_12(options):
     ({"BACKEND": "AUTO", "BLOCK_M": 16}, {"BLOCK_M": 16, "FORCE_USE_FLEX_ATTENTION": True}),
 ])
 def test_explicit_auto_backend_takes_the_main_kernel_on_every_torch(select, requested, expected):
-    # torch 2.9 ignores BACKEND="TRITON" when choosing flex_decoding, so AUTO is dropped for the legacy knob instead.
+    # torch 2.9 flex_decoding ignores BACKEND="TRITON", so AUTO becomes the legacy knob.
     seen = []
     guarded = U._main_kernel_for_short_queries(_strict_flex(seen), {"BLOCK_M": 32, "FORCE_USE_FLEX_ATTENTION": True})
     q = torch.randn(1, 2, 1, 8)
@@ -259,7 +239,6 @@ def test_explicit_auto_backend_takes_the_main_kernel_on_every_torch(select, requ
     ({"BACKEND": "TRITON", "FORCE_USE_FLEX_ATTENTION": False}, {"FORCE_USE_FLEX_ATTENTION": True}),
 ])
 def test_named_triton_backend_takes_the_main_kernel_on_every_torch(select, requested, expected):
-    # torch 2.9 has no BACKEND, so a named TRITON would leave short queries on flex_decoding there.
     seen = []
     guarded = U._main_kernel_for_short_queries(_strict_flex(seen), {"BLOCK_M": 32, "FORCE_USE_FLEX_ATTENTION": True})
     q = torch.randn(1, 2, 1, 8)
@@ -279,7 +258,7 @@ def test_named_backend_is_left_alone(requested):
 
 
 def test_partial_backward_tile_override_is_not_mixed_with_preset_tiles():
-    # Caller's BLOCK_M1=64 + preset BLOCK_N1=32 is rejected by backward; guard keeps presets.
+    # Backward rejects caller BLOCK_M1=64 with preset BLOCK_N1=32.
     seen = []
     forced = {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_M1": 32, "BLOCK_N1": 32, "BLOCK_M2": 32, "BLOCK_N2": 32,
               "FORCE_USE_FLEX_ATTENTION": True}
@@ -326,7 +305,6 @@ def test_triton_probe_does_not_follow_a_working_shim_to_the_removed_stub(monkeyp
     monkeypatch.setattr(tl, "make_block_ptr", shim)
     assert U._triton_block_ptr_removed() is False
     if hasattr(core, "builtin"):
-        # Triton's own @builtin wrapper around the removed stub still counts as removed.
         monkeypatch.setattr(tl, "make_block_ptr", core.builtin(_removed))
         assert U._triton_block_ptr_removed() is True
         monkeypatch.setattr(tl, "make_block_ptr", functools.wraps(core.builtin(_removed))(shim))
@@ -334,12 +312,12 @@ def test_triton_probe_does_not_follow_a_working_shim_to_the_removed_stub(monkeyp
 
 
 def _fresh_attention_sink(monkeypatch):
-    # attention_sink on any host: CPU-only hosts leave the CUDA-sized flex utils undefined, so stub the missing names.
+    # Stub names that CPU-only hosts lack in the flex utils.
     stub = types.ModuleType(U.__name__)
     stub.__dict__.update(U.__dict__)
     stub.__getattr__ = lambda name: None
     monkeypatch.setitem(sys.modules, U.__name__, stub)
-    # setitem/setattr record absent names, delitem(raising=False) does not; undo restores both.
+    # delitem(raising=False) records no absent name for undo; setitem/setattr do.
     name = "unsloth_zoo.flex_attention.attention_sink"
     monkeypatch.setattr(sys.modules["unsloth_zoo.flex_attention"], "attention_sink", None, raising = False)
     monkeypatch.setitem(sys.modules, name, None)
@@ -356,7 +334,6 @@ def S(monkeypatch):
 
 @pytest.mark.parametrize("imported", [True, False])
 def test_the_fresh_attention_sink_import_is_undone(imported):
-    # The re-import rebinds the package attribute as well as sys.modules; undo must restore both, absence included.
     parent = sys.modules["unsloth_zoo.flex_attention"]
     name = "unsloth_zoo.flex_attention.attention_sink"
     missing = object()
@@ -386,7 +363,6 @@ class _Attn(torch.nn.Module):
 
 
 def _block_mask(q_len, kv_len):
-    # The routing only reads seq_lengths; a stub keeps these tests off BlockMask constructor differences across torch.
     return types.SimpleNamespace(seq_lengths = (q_len, kv_len))
 
 
@@ -401,7 +377,7 @@ def _recording_flex(seen):
 @pytest.mark.parametrize("q_len", [1, 5])
 def test_decode_takes_the_main_kernel_only_when_flex_decoding_cannot_compile(S, monkeypatch, unavailable, q_len):
     S, stub = S
-    # decode_kernel_options reads its own module, the real utils.
+    # decode_kernel_options reads the real utils module.
     forced_options = {"FORCE_USE_FLEX_ATTENTION": True}
     monkeypatch.setattr(U, "PREFILL_KERNEL_OPTIONS", forced_options)
     monkeypatch.setattr(S, "PREFILL_KERNEL_OPTIONS", forced_options)
@@ -428,7 +404,7 @@ def test_sink_decoding_keeps_inherited_tile_options_unless_flex_decoding_cannot_
     attn._flex_attention_cache = lambda key: _block_mask(1, key.shape[-2])
     q, k = torch.randn(2, 8, 1, 16), torch.randn(2, 4, 128, 16)
     S.flex_attention_with_sink_decoding(attn, q, k, k.clone())
-    # "inherited": no kernel_options kwarg, so the compiled flex_attention keeps its memory-sized tile options.
+    # "inherited" means no kernel_options kwarg, keeping compiled tile options.
     assert seen == [forced_options if unavailable else "inherited"], seen
 
 
@@ -446,7 +422,6 @@ def test_sparse_flex_takes_the_main_kernel_only_when_flex_decoding_cannot_compil
 
 
 def test_both_exported_callables_take_the_main_kernel():
-    # The raw _flex_attention export (the uncompiled path in attention_sink) gets the same guard as flex_attention.
     seen_compiled, seen_raw = [], []
     forced = {"BLOCK_M": 32, "FORCE_USE_FLEX_ATTENTION": True}
     compiled, raw = U._guarded_exports(_strict_flex(seen_compiled), _strict_flex(seen_raw), forced)

@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A distributed LoRA save stages each rank's adapters in a sibling folder. A predictable sibling name let anyone who
-can write the parent (a shared output dir, sticky /tmp) pre-create it (or a symlink) so exist_ok accepted it: the
-private adapters were written into a folder they own, and files they swapped in were then published as ours."""
+"""A predictable staging sibling could be pre-created by others, exposing private LoRA adapters."""
 
 import ast, os, shutil, stat
 from pathlib import Path
@@ -62,11 +47,11 @@ def test_staging_is_owner_only_and_cleaned(tmp_path):
     out, seen = tmp_path / "lora", []
 
     def save_fn(d):
-        os.makedirs(d, exist_ok = True)  # as PEFT save_pretrained does
+        os.makedirs(d, exist_ok = True)
         seen.append(stat.S_IMODE(os.stat(d).st_mode))
         Path(d, "adapter_config.json").write_text("{}")
 
     save(save_fn, str(out), 0)
-    save(save_fn, str(out) + os.sep, 0)  # idempotent, trailing separator
+    save(save_fn, str(out) + os.sep, 0)
     assert seen == [0o700, 0o700]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["lora"]

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fused_linear_jsd (two-head generalized JSD for GKD) against TRL's GKDTrainer.generalized_jsd_loss in float64."""
 
 import math
 
@@ -154,7 +139,7 @@ def test_jsd_fp32_and_chunking(beta):
 
 @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])
 def test_peaked_rows_match_fp64(beta):
-    """Top logit leading the rest by 20..80 (Liger #1555: fp32 softmax rounds to 1 past ~16.6): still exact in fp32."""
+    """Liger #1555: fp32 softmax rounds to 1 once the top logit leads by ~16.6."""
     g = torch.Generator().manual_seed(11)
     n = 12
     ws = torch.eye(V)  # logits == hidden
@@ -163,8 +148,7 @@ def test_peaked_rows_match_fp64(beta):
     lead = torch.tensor([20.0, 40.0, 80.0]).repeat(n // 3)
     peak = torch.randint(0, V, (n,), generator = g)
     hs[torch.arange(n), peak] += lead
-    # Teacher is mildly peaked on the student's token on odd rows and sharply on another token on even rows, so the true
-    # gradient is O(1); both collapsed onto one token leaves only rounding noise.
+    # The teacher's peaks keep the true gradient O(1), not rounding noise.
     ht[torch.arange(1, n, 2), peak[1::2]] += 3.0
     ht[torch.arange(0, n, 2), (peak[::2] + 1) % V] += lead[::2]
     labels = torch.randint(0, V, (n,), generator = g)
@@ -173,17 +157,15 @@ def test_peaked_rows_match_fp64(beta):
     loss = fl.fused_linear_jsd(h, ws, ht, ws, labels = labels, beta = beta)
     loss.backward()
     torch.testing.assert_close(loss.double(), ref, rtol = 1e-5, atol = 1e-6)
-    # Peaked rows have exponentially small true gradients for beta > 0, so compare at the fp32 noise floor of O(1)
-    # logits; beta = 0 rows keep O(0.1) gradients and must match tightly.
+    # Peaked rows have exponentially small true gradients for beta > 0, hence the noise-floor tolerance.
     err = (h.grad.double() - gh).norm(dim = -1)
     assert torch.isfinite(h.grad).all()
     assert (err <= 1e-6 + 1e-5 * gh.norm(dim = -1)).all(), err
-    # The collapse symptom: with W = I the hidden gradient is d loss / d logits, which must sum to zero per row.
+    # With W = I the hidden gradient is d loss / d logits, which must sum to zero per row.
     assert h.grad.double().sum(-1).abs().max().item() < 1e-6
 
 
 def _confident_same_token(dtype):
-    """Student and teacher both put all but e^-17 .. e^-50 of the mass on the same token (fp32 softmax rounds it to 1)."""
     g = torch.Generator().manual_seed(13)
     margins = (17.0, 20.0, 30.0, 50.0)
     pairs = [(a, b) for a in margins for b in margins if a != b]
@@ -196,7 +178,7 @@ def _confident_same_token(dtype):
         return z
 
     zs, zt = logits([a for a, _ in pairs]), logits([b for _, b in pairs])
-    # A top logit of exactly 0 makes x_j - lse exactly 0 on some devices; shifted rows round it to an ulp instead.
+    # A top logit of 0 can make x_j - lse exactly 0; shifted rows round it to an ulp.
     shift = (torch.rand(n, 1, generator = g) * 10 - 5).round(decimals = 2)
     rows = [(zs.to(dtype), zt.to(dtype)), ((zs + shift).to(dtype), (zt + shift).to(dtype))]
     rows.append((torch.tensor([[0.0, -20.0]], dtype = dtype), torch.tensor([[0.0, -30.0]], dtype = dtype)))
@@ -220,7 +202,7 @@ def _jsd_route(path, monkeypatch):
 
 
 def _exact_jsd(s_row, t_row, beta):
-    """80-digit loss and dz of TRL's generalized_jsd_loss; fp64 collapses past margin ~37, so it cannot referee e^-50."""
+    """80 digits because fp64 collapses past margin ~37 and cannot referee e^-50."""
     import mpmath  # a torch dependency (through sympy)
     mp = mpmath.mp.clone()
     mp.dps = 80
@@ -250,7 +232,6 @@ def _exact_jsd(s_row, t_row, beta):
 
 @pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
 def test_exact_jsd_oracle_is_trls_loss(beta):
-    """The 80-digit oracle against TRL's formula in fp64 where fp64 still resolves the rows (margin <= 20)."""
     zs, zt = _confident_same_token(torch.float64)[1]
     for i in range(zs.shape[0]):
         if max(-zs[i].topk(2).values[1].item(), -zt[i].topk(2).values[1].item()) > 23:
@@ -267,7 +248,6 @@ def test_exact_jsd_oracle_is_trls_loss(beta):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
 def test_confident_same_token_rows_match_exact(beta, dtype, path, monkeypatch):
-    """Both heads confident on one token: fp32 x_j - lse rounds to 0, which collapsed KL / JSD and the top-token dz."""
     device = _jsd_route(path, monkeypatch)
     for zs, zt in _confident_same_token(dtype):
         w = torch.eye(zs.shape[1], dtype = dtype, device = device)  # logits == hidden
@@ -284,7 +264,6 @@ def test_confident_same_token_rows_match_exact(beta, dtype, path, monkeypatch):
 
 @pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
 def test_confident_same_token_body_matches_exact(beta):
-    """_jsd_body (the compiled CUDA form, run eagerly here) on the same rows, fp32 logits."""
     for zs, zt in _confident_same_token(torch.float32):
         row, dz = fl._jsd_body(zs, zt, torch.tensor(1.0), beta, 1.0, 1.0, 0.0, 1.0, 0.0, True, torch.float32)
         for i in range(zs.shape[0]):
@@ -295,7 +274,7 @@ def test_confident_same_token_body_matches_exact(beta):
 
 @pytest.mark.parametrize("path", ["body", "chunk", "triton"])
 def test_diffuse_rows_keep_the_direct_beta0_gradient(path):
-    """beta 0 top-token dz = q_o - p_o only on confident rows; on diffuse rows both are near 1 and cancel."""
+    """The q_o - p_o form suits only confident rows; on diffuse rows both are near 1 and cancel."""
     torch.manual_seed(123)
     s = torch.randn(2, 150000)
     t = s + 0.001 * torch.randn_like(s)
@@ -316,10 +295,7 @@ def test_diffuse_rows_keep_the_direct_beta0_gradient(path):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("beta", [0.0, 0.1, 0.5, 0.9, 1.0])
 def test_identical_student_and_teacher_give_exactly_zero(beta, dtype, path, monkeypatch):
-    """Student == teacher (a fresh LoRA scored against its adapter-off base): loss and gradient are exactly 0.
-
-    The mixture log-prob from logaddexp(ls + log(1 - b), lt + log(b)) is an ulp of |ls| off ls, so the interior
-    beta gave a ~1e-8 gradient there that Adam normalises into full-size LoRA steps away from the teacher."""
+    """An ulp of error in the mixture log-prob gives gradients that Adam turns into full-size LoRA steps."""
     device = _jsd_route(path, monkeypatch)
     g = torch.Generator().manual_seed(7)
     V = 9000  # > one 4096 Triton vocab block
@@ -346,7 +322,6 @@ def test_identical_rows_body_and_chunk_are_exactly_zero(beta):
 
 @pytest.mark.parametrize("beta", [0.1, 0.5, 0.9])
 def test_log_mix_matches_logaddexp(beta):
-    """_jsd_log_mix(delta) == log((1 - b) + b exp(delta)) in fp64 across the range, incl. overflowing exp."""
     d = torch.cat([torch.linspace(-200, 200, 4001, dtype = torch.float64),
                    torch.tensor([0.0, 1e-12, -1e-12, 1e-6, -1e-6], dtype = torch.float64)])
     ref = torch.logaddexp(torch.full_like(d, math.log1p(-beta)), d + math.log(beta))
@@ -357,7 +332,7 @@ def test_log_mix_matches_logaddexp(beta):
 @pytest.mark.parametrize("beta", [1e-8, 1.0 - 1e-8])
 @pytest.mark.parametrize("path", ["body", "chunk", "triton"])
 def test_beta_near_endpoints_stays_finite(beta, path):
-    """Large |lt - ls| with beta within 1e-8 of 0 or 1: 1 + u underflows to 0 in log1p form; the sum stays finite."""
+    """In log1p form 1 + u underflows to 0; the sum must stay finite."""
     s = torch.tensor([[0.0, -25.0], [-25.0, 0.0]])
     t = torch.tensor([[-25.0, 0.0], [0.0, -25.0]])
     one = torch.tensor(1.0)
@@ -379,7 +354,7 @@ def test_beta_near_endpoints_stays_finite(beta, path):
 
 @pytest.mark.parametrize("path", ["body", "chunk", "triton"])
 def test_beta_near_one_shared_top_token_keeps_small_mixture_mass(path):
-    """beta = 1 - 1e-8 with a shared top token: the (1 - b) p_o share of the off-top mass must survive (loss > 0)."""
+    """The (1 - b) p_o share of the off-top mass must survive."""
     beta = 1.0 - 1e-8
     s, t = torch.tensor([[0.0, -1.0]]), torch.tensor([[0.0, -4.0]])
     one = torch.tensor(1.0)
@@ -397,7 +372,7 @@ def test_beta_near_one_shared_top_token_keeps_small_mixture_mass(path):
 
 @pytest.mark.parametrize("beta", [1e-18, 1.0 - 1e-16])
 def test_beta_with_unrepresentable_complement_does_not_raise(beta):
-    """1 - (1 - b) is 0 for b = 1e-18: the mirrored log-mix takes both weights, not a reconstructed one."""
+    """1 - (1 - b) is 0 for b = 1e-18, so the log-mix must take both weights."""
     s = torch.randn(3, 50, generator = torch.Generator().manual_seed(5))
     one = torch.tensor(1.0)
     for row, dz in (fl._jsd_body(s, s + 0.1, one, beta, 1.0, 1.0, 0.0, 1.0, 0.0, True, torch.float32),
@@ -474,7 +449,6 @@ def test_rejects_bad_temperature(temperature):
 @pytest.mark.parametrize("tf", [(1.0, 0.0, 1.0, 0.0), (1.3, 4.0, 0.8, 3.0)])
 @pytest.mark.parametrize("beta", [0.0, 0.3, 1.0])
 def test_triton_body_matches_compiled_math(beta, tf):
-    """_jsd_triton against _jsd_body (fp64) on peaked and plain rows, odd vocab."""
     if not fl._use_triton(torch.device("cuda")):
         pytest.skip("Triton unavailable")
     g = torch.Generator().manual_seed(4)
@@ -492,7 +466,6 @@ def test_triton_body_matches_compiled_math(beta, tf):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "CUDA")
 def test_triton_chunk_respects_row_cap(monkeypatch):
-    """A negative rows_per_chunk caps the Triton chunk too, not only the eager / compiled one."""
     if not fl._use_triton(torch.device("cuda")):
         pytest.skip("Triton unavailable")
     seen = []
@@ -513,7 +486,6 @@ def test_triton_chunk_respects_row_cap(monkeypatch):
 
 
 def test_fused_body_matches_eager_chunk():
-    """_jsd_body (the compiled CUDA form) and _jsd_chunk (eager, in place) are the same math."""
     g = torch.Generator().manual_seed(9)
     for beta in (0.0, 0.3, 1.0):
         s = torch.randn(6, V, generator = g, dtype = torch.float64) * 3
@@ -576,7 +548,6 @@ def test_bf16_error_not_worse_than_trl_bf16(beta, temperature, compiled, monkeyp
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "two CUDA devices")
 @pytest.mark.parametrize("teacher_device", ["cuda:1", "cuda:0"])
 def test_triton_runs_on_the_operand_device_not_the_current_one(teacher_device):
-    """Student head on cuda:1 while cuda:0 is current: Triton must launch there, not fall back to eager."""
     import warnings
     dev = torch.device("cuda:1")
     if not fl._use_triton(dev):
@@ -602,3 +573,47 @@ def test_triton_runs_on_the_operand_device_not_the_current_one(teacher_device):
     assert torch.cuda.current_device() == 0
     torch.testing.assert_close(loss.detach(), ref.detach())
     torch.testing.assert_close(hx.grad, hr.grad)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("labels_kind", ["sparse", "dense", "empty"])
+def test_shifted_multi_example_states_are_not_copied(monkeypatch, dtype, labels_kind):
+    # Reshaping GKD's [B, T - 1, H] views to rows would copy both full windows.
+    B, T, H, Ht, V = 3, 9, 16, 24, 40
+    g = torch.Generator().manual_seed(4)
+    full_s = (torch.randn(B, T, H, generator = g) * 0.6).to(dtype)
+    full_t = (torch.randn(B, T, Ht, generator = g) * 0.6).to(dtype)
+    ws = (torch.randn(V, H, generator = g) * 0.4).to(dtype)
+    wt = (torch.randn(V, Ht, generator = g) * 0.4).to(dtype)
+    labels = torch.randint(0, V, (B, T - 1), generator = g)
+    if labels_kind == "sparse":
+        labels[0, :4] = -100
+        labels[2, 1::2] = -100
+    elif labels_kind == "empty":
+        labels[:] = -100
+    seen = []
+    impl = fl._OPS["jsd_impl"]
+
+    def spy(hidden, weight, bias, t_hidden, *rest):
+        seen.append((hidden.untyped_storage().data_ptr(), t_hidden.untyped_storage().data_ptr()))
+        return impl(hidden, weight, bias, t_hidden, *rest)
+
+    def run(shifted):
+        src = full_s.detach().clone().requires_grad_(True)
+        w = ws.detach().clone().requires_grad_(True)
+        h, t = (src[:, :-1], full_t[:, :-1]) if shifted else (src[:, :-1].contiguous(), full_t[:, :-1].contiguous())
+        loss = fl.fused_linear_jsd(h, w, t, wt, labels = labels, beta = 0.4)
+        loss.backward()
+        return src, loss.detach(), src.grad, w.grad
+
+    monkeypatch.setitem(fl._OPS, "jsd_impl", spy)
+    src, *got = run(True)
+    assert seen[-1] == (src.untyped_storage().data_ptr(), full_t.untyped_storage().data_ptr())
+    _, *want = run(False)
+    for a, b in zip(got, want):
+        assert torch.equal(a, b)
+    if labels_kind == "empty":
+        assert got[0] == 0 and not got[1].any()
+        return
+    ref = _oracle(full_s[:, :-1], ws, None, full_t[:, :-1], wt, None, labels, 0.4, 1.0)[0]
+    torch.testing.assert_close(got[0].double(), ref, rtol = 2e-2 if dtype == torch.bfloat16 else 2e-5, atol = 1e-5)

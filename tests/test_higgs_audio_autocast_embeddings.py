@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Higgs Audio v2 under CUDA autocast: the summed codebook embeddings must keep the embedding dtype."""
 
 import pytest
 
@@ -45,7 +30,7 @@ def test_patch_is_idempotent():
 
 @needs_cuda
 def test_autocast_sum_is_float32_without_the_patch():
-    """Without this the next test would prove nothing on a torch whose autocast keeps sum() in bfloat16."""
+    """Guards the next test against a torch whose autocast keeps sum() in bfloat16."""
     emb = _embeddings("cuda")
     ids = torch.randint(0, 8, (2, 5, 4), device = "cuda")
     with torch.autocast("cuda", dtype = torch.bfloat16):

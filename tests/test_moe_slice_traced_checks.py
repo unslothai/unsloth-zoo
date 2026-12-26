@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Planned MoE slices under torch.compile and MXFP4 availability with an int device index (CPU only)."""
 from types import SimpleNamespace
 
 import pytest
@@ -33,7 +19,6 @@ def _cuda_slice_operands():
 
 
 def test_traced_slice_gate_never_runs_the_self_check_in_the_trace(monkeypatch):
-    # Cold traced call: triton_grouped_available would trace the self-check's Generator / .item() / kernel launches.
     def traced_self_check(device):
         raise AssertionError("triton_grouped_available traced inside the compiled graph")
 
@@ -50,7 +35,6 @@ def test_traced_slice_gate_never_runs_the_self_check_in_the_trace(monkeypatch):
 
 @pytest.mark.skipif(not hasattr(torch, "compile"), reason = "needs torch.compile")
 def test_constant_self_check_holds_fullgraph(monkeypatch):
-    # The wrapper the traced gate uses keeps a cold, graph-breaking self-check out of a fullgraph trace.
     def cold_self_check(device):
         g = torch.Generator(device = "cpu").manual_seed(0)
         return bool(torch.rand(2, generator = g).sum().item() >= 0)
@@ -67,7 +51,7 @@ def test_constant_self_check_holds_fullgraph(monkeypatch):
 
 @pytest.mark.parametrize("declines", [False, True])
 def test_traced_slice_copies_the_weight_when_the_op_body_declines(monkeypatch, declines):
-    # Eager: a declined slice copies before the loop; traced, the gate passes and the op body takes the loop.
+    # Traced, the gate passes and the op body takes the loop, so nothing is copied first.
     monkeypatch.setattr(MU, "_slice_takes_triton", lambda inputs, weight, plan: True)
     monkeypatch.setattr(MU, "_triton_grouped_mm_layout_declines", lambda device, weight: declines)
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Sibling lookup must be anonymous, never token = None (which reads ambient HF_TOKEN); gated/private siblings are
-dropped so caller tokens cannot widen what they reach."""
 
 import json
 import warnings
@@ -32,7 +16,7 @@ SERVICE_TOKEN  = "SERVICE_TOKEN"
 
 
 def _gated_repo_error(message):
-    """hf_hub 1.x needs response= (.headers, .request); 0.x defaults None. We support >=0.34.0."""
+    """hf_hub 1.x requires response= for GatedRepoError; 0.x defaults it to None."""
     response = SimpleNamespace(headers = {}, request = None)
     try:
         return GatedRepoError(message, response = response)
@@ -41,12 +25,12 @@ def _gated_repo_error(message):
 
 
 def _repo_not_found(path):
-    """For an anonymous reader a private repo is absent, not forbidden: fsspec raises FileNotFoundError."""
+    """A private repo looks absent to anonymous readers."""
     return FileNotFoundError(f"{path} (repository not found)")
 
 
 def _hub(monkeypatch, tmp_path, *, anonymous_head, listed = True):
-    """anonymous_head None = public, else HEAD error; downloads succeed anon (cache fallback)."""
+    """anonymous_head None means public, else the HEAD error."""
     seen = SimpleNamespace(list_tokens = [], download_tokens = [], head_tokens = [])
 
     def fake_ls(self, path, detail = True, **kwargs):
@@ -78,7 +62,6 @@ def _hub(monkeypatch, tmp_path, *, anonymous_head, listed = True):
 
 
 def _resolve(monkeypatch, tmp_path):
-    """No local copy of anything, so only the Hub branch can answer."""
     monkeypatch.chdir(tmp_path)
     with warnings.catch_warnings(record = True) as caught:
         warnings.simplefilter("always")
@@ -94,7 +77,6 @@ def _no_opt_in(monkeypatch):
 
 
 def test_a_public_sibling_still_resolves(monkeypatch, tmp_path):
-    """Public sibling (unsloth/GLM-5.2-FP8 to unsloth/GLM-5.2) resolves silently as the merge base."""
     _hub(monkeypatch, tmp_path, anonymous_head = None)
 
     sibling, messages = _resolve(monkeypatch, tmp_path)
@@ -104,7 +86,6 @@ def test_a_public_sibling_still_resolves(monkeypatch, tmp_path):
 
 
 def test_a_gated_sibling_is_not_merged_onto(monkeypatch, tmp_path):
-    """A gated repo lists publicly, but only the token has accepted its terms; merging would expose it."""
     _hub(monkeypatch, tmp_path, anonymous_head = lambda url: _gated_repo_error(f"403 {url}"))
 
     sibling, messages = _resolve(monkeypatch, tmp_path)
@@ -115,7 +96,6 @@ def test_a_gated_sibling_is_not_merged_onto(monkeypatch, tmp_path):
 
 
 def test_a_private_sibling_is_not_merged_onto(monkeypatch, tmp_path):
-    """Private repos are absent to anonymous readers, so the lookup says no sibling without the token."""
     seen = _hub(monkeypatch, tmp_path, anonymous_head = _repo_not_found, listed = False)
 
     sibling, _ = _resolve(monkeypatch, tmp_path)
@@ -125,7 +105,6 @@ def test_a_private_sibling_is_not_merged_onto(monkeypatch, tmp_path):
 
 
 def test_a_restricted_sibling_resolves_when_explicitly_opted_in(monkeypatch, tmp_path):
-    """Callers with access to both opt in via RESTRICTED_ENV; only then is the token used on the rewrite."""
     seen = _hub(monkeypatch, tmp_path, anonymous_head = _repo_not_found)
     monkeypatch.setenv(RESTRICTED_ENV, "1")
 
@@ -137,7 +116,6 @@ def test_a_restricted_sibling_resolves_when_explicitly_opted_in(monkeypatch, tmp
 
 
 def test_the_lookup_never_spends_the_callers_token_on_the_rewritten_name(monkeypatch, tmp_path):
-    """No request for unsloth/GLM-5.2 carries the token, so the rewrite cannot reveal its existence or cache its config."""
     seen = _hub(monkeypatch, tmp_path, anonymous_head = None)
 
     sibling, _ = _resolve(monkeypatch, tmp_path)
@@ -148,7 +126,6 @@ def test_the_lookup_never_spends_the_callers_token_on_the_rewritten_name(monkeyp
 
 
 def test_an_unreachable_hub_is_not_reported_as_a_restricted_sibling(monkeypatch, tmp_path):
-    """A 429 or proxy error on anonymous read says nothing about access; never report it as gated/private."""
     _hub(monkeypatch, tmp_path,
          anonymous_head = lambda url: TimeoutError(f"read timed out for {url}"))
 
@@ -160,7 +137,7 @@ def test_an_unreachable_hub_is_not_reported_as_a_restricted_sibling(monkeypatch,
 
 
 def test_a_warm_cache_cannot_make_a_gated_sibling_look_public(monkeypatch, tmp_path):
-    """Gated check must use HEAD, not download: hf_hub_download falls back to the cache when HEAD fails."""
+    """HEAD, not download: hf_hub_download falls back to cache when HEAD fails."""
     seen = _hub(monkeypatch, tmp_path,
                 anonymous_head = lambda url: _gated_repo_error(f"403 {url}"))
 
@@ -172,7 +149,6 @@ def test_a_warm_cache_cannot_make_a_gated_sibling_look_public(monkeypatch, tmp_p
 
 
 def test_a_sibling_that_ships_no_config_json_still_resolves(monkeypatch, tmp_path):
-    """A 404 on config.json still proves anonymous read access; a missing config reads as unquantized."""
     _hub(monkeypatch, tmp_path,
          anonymous_head = lambda url: EntryNotFoundError(f"404 no config.json at {url}"))
 

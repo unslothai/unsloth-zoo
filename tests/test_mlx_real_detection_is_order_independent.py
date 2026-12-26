@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Real-MLX gates must ask mlx_is_simulated(), not find_spec('mlx'): the process-wide shim makes find_spec see mlx for
-every module collected after one installs it; these tests pin the trap and check that no module falls into it."""
-
 from __future__ import annotations
 
 import ast
+import importlib.util
+import inspect
 import re
 from pathlib import Path
 
@@ -14,9 +13,11 @@ import pytest
 
 _TESTS = Path(__file__).resolve().parent
 
+# The shim needs torch, which the zoo does not install on Apple Silicon.
+_needs_the_shim = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason = "the mlx shim needs torch")
+
 
 def _find_spec_mlx_calls(tree: ast.AST) -> list[ast.Call]:
-    """Every ``find_spec("mlx")`` call in the module, however it is spelled."""
     calls = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -32,7 +33,7 @@ def _find_spec_mlx_calls(tree: ast.AST) -> list[ast.Call]:
 
 
 def _is_install_guard(tree: ast.AST, call: ast.Call) -> bool:
-    """Install guard 'if find_spec('mlx') is None' is safe since re-installing is a no-op; the negated 'is not None' spelling is the dangerous one, read as real mlx."""
+    """'is None' safely guards a re-install; 'is not None' would read the shim as real."""
     for node in ast.walk(tree):
         if not isinstance(node, ast.If):
             continue
@@ -76,8 +77,7 @@ def test_real_mlx_is_not_decided_by_find_spec_alone(path: Path):
 
 
 def _in_a_shimmed_process(body: str):
-    """Runs body in a subprocess, since the shim is process-wide and permanent and would displace real mlx on Apple
-    Silicon; mlx-vlm's atexit mx.clear_streams then hits a _Noop."""
+    """Subprocess: the shim is process-wide and permanent and would displace real mlx."""
     import subprocess
     import sys as _sys
 
@@ -95,8 +95,8 @@ def _in_a_shimmed_process(body: str):
     return result.stdout
 
 
+@_needs_the_shim
 def test_the_shim_makes_find_spec_lie():
-    """Pins the find_spec trap itself; if find_spec stops seeing the shim the guard is obsolete and should be reconsidered, not silenced."""
     _in_a_shimmed_process(
         "import importlib.util\n"
         "assert importlib.util.find_spec('mlx') is not None, (\n"
@@ -107,8 +107,8 @@ def test_the_shim_makes_find_spec_lie():
     )
 
 
+@_needs_the_shim
 def test_the_shim_does_not_implement_the_ops_the_gate_protects():
-    """An order-dependent gate is a real failure: these are the symbols the five gated-delta VJP tests reached, and _Noop raises on call, not on attribute access."""
     _in_a_shimmed_process(
         "import mlx.core as mx\n"
         "for symbol in ('argpartition', 'put_along_axis'):\n"
@@ -123,12 +123,9 @@ def test_the_shim_does_not_implement_the_ops_the_gate_protects():
     )
 
 
-# Source checks are syntactic, so each gate is also evaluated with the shim already up; 'find_spec('mlx') is not None or
-# not mlx_is_simulated()' passes the source rule yet is still True under the shim.
+# Syntactic checks miss compound gates, so evaluate gates too.
 
 def _gate_assignments(tree: ast.AST) -> set:
-    """Module-level names built from a real-mlx probe (find_spec('mlx'), mlx_is_simulated(), or 'mlx_simulation' in
-    mx.__file__) count as gates whatever they are named."""
     def _is_probe(value) -> bool:
         for node in ast.walk(value):
             if isinstance(node, ast.Call):
@@ -156,6 +153,30 @@ def _gate_assignments(tree: ast.AST) -> set:
     return names
 
 
+def _gate_lets_tests_run(value, name = None) -> bool:
+    """A MarkDecorator is always truthy, so judge skip/skipif marks by their condition."""
+    if name == "pytestmark" and (value is None or (isinstance(value, (list, tuple)) and not value)):
+        return True  # pytest attaches no marks, so every test runs
+    marks = value if isinstance(value, (list, tuple)) else [value]
+    if not marks or not all(hasattr(getattr(m, "mark", m), "name") and hasattr(getattr(m, "mark", m), "args")
+                            for m in marks):
+        return bool(value)
+    for m in marks:
+        mark = getattr(m, "mark", m)
+        if mark.name == "skip":
+            return False
+        if mark.name == "skipif":
+            # Mirrors pytest: condition= replaces args, and no condition means skip.
+            conditions = [mark.kwargs["condition"]] if "condition" in mark.kwargs else list(mark.args)
+            if not conditions:
+                return False
+            if any(isinstance(c, str) for c in conditions):
+                raise AssertionError(f"string skipif condition {conditions!r}: use a boolean so the probe can read it")
+            if any(conditions):
+                return False
+    return True
+
+
 _EVAL_PROBE = """
 import sys
 sys.path.insert(0, {tests_dir!r})
@@ -163,10 +184,26 @@ from mlx_simulation import simulate_mlx_on_torch, mlx_is_simulated
 simulate_mlx_on_torch()
 assert mlx_is_simulated(), "shim did not install; this probe would prove nothing"
 import importlib
+{helper}
 module = importlib.import_module({module!r})
 for name in {names!r}:
-    print("GATE", name, bool(getattr(module, name)))
+    print("GATE", name, _gate_lets_tests_run(getattr(module, name), name))
 """
+
+
+def test_gate_verdict_reads_skip_marks_by_their_condition():
+    assert _gate_lets_tests_run(True) and not _gate_lets_tests_run(False) and not _gate_lets_tests_run(None)
+    assert not _gate_lets_tests_run(pytest.mark.skipif(True, reason = "shim"))
+    assert _gate_lets_tests_run(pytest.mark.skipif(False, reason = "real"))
+    assert not _gate_lets_tests_run([pytest.mark.filterwarnings("default"), pytest.mark.skipif(True, reason = "shim")])
+    assert _gate_lets_tests_run([pytest.mark.filterwarnings("default"), pytest.mark.skipif(False, reason = "real")])
+    assert not _gate_lets_tests_run(pytest.mark.skip(reason = "never"))
+    assert not _gate_lets_tests_run(pytest.mark.skipif(reason = "unconditional"))
+    assert _gate_lets_tests_run([], "pytestmark") and _gate_lets_tests_run(None, "pytestmark")
+    assert not _gate_lets_tests_run([], "HAS_REAL_MLX")
+    assert _gate_lets_tests_run(pytest.mark.skipif(condition = False, reason = "real"))
+    with pytest.raises(AssertionError, match = "string skipif"):
+        _gate_lets_tests_run(pytest.mark.skipif("sys.platform == 'darwin'", reason = "str"))
 
 
 def _modules_with_gates():
@@ -178,6 +215,7 @@ def _modules_with_gates():
             yield path, sorted(names)
 
 
+@_needs_the_shim
 @pytest.mark.parametrize("path, names", list(_modules_with_gates()), ids=lambda a: getattr(a, "name", ""))
 def test_a_gate_evaluates_to_false_under_the_shim(path: Path, names: list):
     import subprocess
@@ -185,7 +223,8 @@ def test_a_gate_evaluates_to_false_under_the_shim(path: Path, names: list):
 
     result = subprocess.run(
         [_sys.executable, "-c",
-         _EVAL_PROBE.format(tests_dir=str(_TESTS), module=path.stem, names=names)],
+         _EVAL_PROBE.format(tests_dir=str(_TESTS), module=path.stem, names=names,
+                            helper=inspect.getsource(_gate_lets_tests_run))],
         capture_output=True, text=True, cwd=str(_TESTS.parent), timeout=300,
     )
     assert result.returncode == 0, (
@@ -207,16 +246,14 @@ def test_a_gate_evaluates_to_false_under_the_shim(path: Path, names: list):
     )
 
 
-# importorskip('mlx.core') passes on the shim too, so flag only modules calling an op the shim refuses (12 of the 14
-# such modules are fine); the refused set is read off the shim.
+# importorskip('mlx.core') passes on the shim too.
 
 
-# Matches importorskip of mlx or its submodules only; mlx_vlm is a different package, and a bare prefix match once read it as an mlx gate (issue 1329).
+# A bare prefix match would read mlx_vlm as an mlx gate (issue 1329).
 _MLX_IMPORTORSKIP = re.compile(r"""importorskip\(\s*["']mlx(?:["']|\.)""")
 
 
 def _shim_refused_ops() -> set:
-    """Public ``mx.*`` names whose shim body raises NotImplementedError."""
     stub = _TESTS / "mlx_simulation" / "mlx_stub.py"
     tree = ast.parse(stub.read_text(encoding="utf-8"))
     refused = set()
@@ -235,7 +272,6 @@ def _shim_refused_ops() -> set:
 
 
 def _consults_the_simulation(source: str) -> bool:
-    """Either mlx_is_simulated() or an open-coded mx.__file__ check answers the order-independent question; test_mlx_quantized_optimizer_state.py uses the latter."""
     return "mlx_is_simulated" in source or "mlx_simulation" in source
 
 

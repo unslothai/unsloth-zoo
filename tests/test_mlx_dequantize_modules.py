@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests _dequantize_selected_mlx_modules: QuantizedLinear becomes nn.Linear with dequantized weight."""
 
 from __future__ import annotations
 
@@ -29,7 +14,7 @@ def _install_shim():
 
 
 def _make_packed_4bit(values, group_size=8, bits=4):
-    """Pack 4-bit ints into uint32 words; returns int32 packed (1, n_words), scales, biases (1, n_groups)."""
+    """Returns int32 packed (1, n_words), scales and biases (1, n_groups)."""
     elements_per_word = 32 // bits
     n = len(values)
     assert n % elements_per_word == 0, "values must align to packing boundary"
@@ -45,13 +30,12 @@ def _make_packed_4bit(values, group_size=8, bits=4):
 
     return (
         torch.tensor([packed], dtype=torch.int32),
-        torch.ones((1, n_groups), dtype=torch.float32),  # scale = 1
-        torch.zeros((1, n_groups), dtype=torch.float32),  # bias  = 0
+        torch.ones((1, n_groups), dtype=torch.float32),
+        torch.zeros((1, n_groups), dtype=torch.float32),
     )
 
 
 def test_dequantize_selected_mlx_modules_swap():
-    """Build a Module with a QuantizedLinear, dequant-replace, verify swap."""
     import mlx.core as mx
     import mlx.nn as nn
     from unsloth_zoo.mlx.loader import _dequantize_selected_mlx_modules
@@ -99,7 +83,6 @@ def test_dequantize_selected_mlx_modules_swap():
 
 
 def test_dequantize_predicate_filters():
-    """Predicate should let some QuantizedLinear modules through unchanged."""
     import mlx.nn as nn
     from unsloth_zoo.mlx.loader import _dequantize_selected_mlx_modules
 
@@ -128,7 +111,7 @@ def test_dequantize_no_match_returns_zero():
     class Empty(nn.Module):
         def __init__(self):
             super().__init__()
-            self.lin = nn.Linear(4, 4)  # NOT quantized
+            self.lin = nn.Linear(4, 4)
 
     n = _dequantize_selected_mlx_modules(Empty(), predicate=lambda p, m: True)
     assert n == 0

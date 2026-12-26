@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# model_type set on the config instance, not the class (Ling-2.6-flash). CPU only.
+# model_type is set on the config instance, not the class (Ling-2.6-flash).
 
 import pytest
 
@@ -45,7 +45,7 @@ def test_instance_only_model_type_resolves():
 
 def test_unknown_remote_type_is_not_prefix_truncated():
     import transformers.models
-    # Not bailing_hybrid: transformers 5.20 ships that one natively.
+    # transformers 5.20 ships bailing_hybrid natively.
     remote_type = "unsloth_remote_hybrid"
     assert remote_type not in set(dir(transformers.models))
 
@@ -71,7 +71,7 @@ def test_nested_sub_config_instance_attribute_is_reached():
 
 def test_sub_config_inside_a_list_is_reached():
     config = _EmptyEverywhereConfig()
-    # Not `sub_configs`: transformers 5.20 made that a read-only PretrainedConfig property.
+    # transformers 5.20 made `sub_configs` a read-only property.
     config.decoder_configs = [_SubConfig(model_type = "some_remote_type")]
 
     assert get_transformers_model_type(config) == ["some_remote_type"]
@@ -132,7 +132,6 @@ def test_non_config_attributes_are_not_walked():
         model_type = "definitely_not_the_model"
 
     class _Holder:
-        """Plain object so `str()` in the error message does not JSON-dump the helper."""
         def __init__(self):
             self.some_helper = _NotAConfig()
         def to_dict(self):

@@ -1,24 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""ROCm: flex_attention calls whose backward runs are compiled with static shapes. transformers' default compile
-recompiles with a symbolic sequence length at the second length, and that kernel returned inf / NaN gradients on
-gfx1151 (tiny Gemma-3 trained at 24 tokens after a 32 token step). No-grad calls (decode) keep the stock compile.
-Runs on CPU with HIP simulated: real Dynamo with a recording backend, flex replaced by a math attention (CPU flex has
-no backward), the ROCm device check widened to CPU tensors where a test needs it."""
 
 import inspect
 import os
@@ -31,7 +12,6 @@ import torch
 flex_module = pytest.importorskip("transformers.integrations.flex_attention")
 pytest.importorskip("torch.nn.attention.flex_attention")
 
-# The rocm fixture records torch.compile; torch 2.13+ takes a per-call recompile_limit.
 _REAL_TORCH_COMPILE = torch.compile
 
 
@@ -54,12 +34,11 @@ def math_flex(query, key, value, score_mod = None, block_mask = None, scale = No
 
 @pytest.fixture
 def rocm(monkeypatch):
-    """Return (graphs, install). install(hip, cpu_is_rocm_gpu = True) installs the ROCm patch on fresh transformers
-    globals; graphs lists (compiled function name, compile kwargs, symbolic placeholder names) per captured graph."""
+    """graphs lists (compiled function name, compile kwargs, symbolic placeholder names) per captured graph."""
     from unsloth_zoo.temporary_patches import misc
     try:
         from unsloth_zoo import rocm_flex_static
-    except ImportError:  # older Zoo: the device check below does not exist
+    except ImportError:
         rocm_flex_static = None
 
     graphs = []
@@ -119,7 +98,6 @@ def test_training_calls_compile_static_per_length(rocm):
 
 
 def test_no_grad_decode_keeps_the_stock_compile(rocm):
-    # Growing-KV decode: one query row against 5..12 keys must not compile a graph per length.
     graphs, install = rocm
     fn = install()
     with torch.no_grad():
@@ -177,8 +155,7 @@ def _batched_layer():
 
 
 def test_enclosing_graph_keeps_a_dynamic_batch_symbolic(rocm):
-    # Block compile marks the block batch maybe_mark_dynamic (#15106): only the sequence length may be specialized,
-    # else every batch size is a new block graph and eats the block's isolate_recompiles budget.
+    # Block compile marks the batch maybe_mark_dynamic (#15106): specialize only the sequence length.
     graphs, install = rocm
     install()
     compiled = _batched_layer()
@@ -202,7 +179,6 @@ def test_enclosing_graph_compiles_once_per_length_not_per_batch_and_length(rocm)
 
 
 def test_strictly_dynamic_batch_still_specializes_the_length(rocm):
-    # mark_dynamic on the batch only: the length is not derived from it, so it is still made static.
     graphs, install = rocm
     install()
     compiled = _batched_layer()
@@ -231,7 +207,7 @@ def test_engagement_counters(rocm, stats):
     for length in (32, 24, 40):
         compiled(torch.randn(2, length, 8)).sum().backward()
     counts = stats.ROCM_FLEX_STATIC_STATS
-    # The first trace is static already (nothing to specialize); the next two carry a symbolic length.
+    # The first trace is already static, so only the next two need specializing.
     assert counts["specialized"] == 2 and counts["failed"] == 0 and counts["left_dynamic"] == 0, counts
 
 
@@ -248,7 +224,6 @@ def test_strictly_dynamic_length_is_counted_and_warned(rocm, stats):
 
 
 def test_warnings_as_errors_do_not_fail_the_trace(rocm, stats):
-    # -W error::RuntimeWarning: the trace-time diagnostic is logged instead of raising inside Dynamo.
     import warnings
 
     graphs, install = rocm
@@ -276,7 +251,6 @@ def test_moved_dynamo_internals_warn_once_instead_of_failing_silently(rocm, stat
         for length in (32, 24, 40):
             compiled(torch.randn(1, length, 8)).sum().backward()
     assert len([w for w in record if "could not make" in str(w.message)]) == 1
-    # The symbolic length is kept (one graph serves 24 and 40), as on a torch whose internals moved.
     assert stats.ROCM_FLEX_STATIC_STATS["failed"] == 1 and stats.ROCM_FLEX_STATIC_STATS["specialized"] == 0
     assert len(graphs) == 2 and graphs[-1][2], graphs
 
@@ -299,7 +273,7 @@ def test_helper_imported_before_the_patch_is_covered(rocm):
 
 
 def test_helper_object_and_its_wrappers_stay_installed(rocm, monkeypatch):
-    # transformers 4.52 / 4.53 wrap the helper in a nonrecursive compiler.disable; saved attention wraps it too.
+    # transformers 4.52 / 4.53 wrap the helper in a nonrecursive compiler.disable.
     from unsloth_zoo.saved_attention import _wrap_flex_kernel
 
     graphs, install = rocm
@@ -321,8 +295,7 @@ def test_padding_mask_width_is_not_marked_dynamic_on_rocm(rocm, monkeypatch):
     import inspect
     if "q_length" not in inspect.signature(original).parameters:
         pytest.skip("the padding mask_mod patch covers the transformers 5.x mask API only")
-    # The patch also registers its wrapper in the class-level mask registry; monkeypatch only restores the
-    # module attribute, so restore the registry too or later files see a registry / attribute mismatch.
+    # The patch also writes the class-level mask registry, so restore that too.
     mapping = type(masking_utils.ALL_MASK_ATTENTION_FUNCTIONS)._global_mapping
     monkeypatch.setitem(mapping, "flex_attention", mapping["flex_attention"])
 
@@ -365,7 +338,6 @@ def test_static_compile_has_room_for_many_lengths(rocm):
             fn(*_qkv(length), training = True)
         assert len(_static(graphs)) == 12, "every length compiled, none fell back to eager"
         if "recompile_limit" in inspect.signature(_REAL_TORCH_COMPILE).parameters:
-            # The static compile has its own limit and the process-wide one is left alone.
             assert getattr(config, name) == 8
             assert all(kwargs.get("recompile_limit") == 1024 for _, kwargs, _ in _static(graphs))
         else:
@@ -396,7 +368,6 @@ def test_static_compile_keeps_a_higher_configured_limit(rocm):
 
 
 def test_static_compile_budget_is_never_below_the_configured_one(monkeypatch):
-    # Real Dynamo with the floor scaled down to 2: a configured limit of 4 must still compile 4 lengths.
     from torch._dynamo.testing import CompileCounter
     from unsloth_zoo import rocm_flex_static
 
@@ -486,7 +457,7 @@ def test_torch_2_6_training_keeps_the_max_autotune_mode(rocm, monkeypatch):
     monkeypatch.setattr(torch, "__version__", "2.6.0+rocm6.2")
     fn = install()
     fn(*_qkv(8), training = True)
-    fn(*_qkv(8), training = False)  # grad-bearing call with the flag off (Doge passes no flag)
+    fn(*_qkv(8), training = False)
     assert [kwargs.get("mode") for _, kwargs, _ in _static(graphs)] == ["max-autotune-no-cudagraphs", None]
 
 
@@ -517,7 +488,6 @@ def test_patch_is_idempotent(rocm):
 
 
 def test_zoo_flex_wrapper_dispatch(monkeypatch):
-    # unsloth_zoo.flex_attention.utils, sparse_attention and deepseek_v4_sparse_flex wrap their compiles with this.
     from unsloth_zoo import rocm_flex_static
 
     calls, compiled = [], []
@@ -556,7 +526,7 @@ def test_sparse_attention_compile_gets_the_static_variant(monkeypatch):
 
 
 def test_shared_flex_compile_gets_the_static_variant():
-    # unsloth_zoo.flex_attention.utils builds its compile at import, reading GPU properties.
+    # flex_attention.utils builds its compile at import, reading GPU properties.
     code = (
         "import types, torch, unsloth_zoo\n"
         "torch.version.hip = '7.13.0'\n"
@@ -567,8 +537,7 @@ def test_shared_flex_compile_gets_the_static_variant():
         "print(bool(getattr(u.flex_attention, '_unsloth_rocm_static', False)))\n"
     )
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    # No pytest-session switches (UNSLOTH_PYTEST_NO_GPU and friends would change the import path); the rest of the
-    # environment stays (Windows needs SYSTEMROOT and friends to import torch).
+    # Drop pytest switches that change the import path; Windows needs SYSTEMROOT to import torch.
     env = {name: value for name, value in os.environ.items() if not name.startswith(("UNSLOTH_", "PYTEST_"))}
     env.update(CUDA_VISIBLE_DEVICES = "", PYTHONPATH = root, UNSLOTH_IS_PRESENT = "1")
     out = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True, env = env, cwd = root)
@@ -577,8 +546,7 @@ def test_shared_flex_compile_gets_the_static_variant():
 
 
 def test_the_short_query_guard_keeps_the_rocm_static_marker():
-    """Triton without block pointers (torch 2.10 with Triton 3.9) re-wraps the exported flex for short queries; the
-    static variant is still inside, and the marker must say so or rocm_static_flex would wrap the call site again."""
+    """The short-query re-wrapper must keep the marker, or rocm_static_flex wraps the call site again."""
     from unsloth_zoo.flex_attention import utils
 
     def static(*args, **kwargs):

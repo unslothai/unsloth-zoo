@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A trainable bf16 lm_head bias gradient summed over many chunks must not drift from fp64."""
 import torch
 
 import unsloth_zoo.fused_losses.cross_entropy_loss as ce
@@ -62,7 +48,6 @@ def test_bias_grad_chunked_matches_single_chunk_precision():
     _, b1 = _fused_grads(hidden, weight, bias, labels, n_chunks = 1)
     _, b64 = _fused_grads(hidden, weight, bias, labels, n_chunks = 64)
     err1, err64 = _rel(b1, ref_b), _rel(b64, ref_b)
-    # bf16 running sum over 64 chunks was ~4x the single chunk error here.
     assert err64 < 2 * err1 + 1e-3, (err1, err64)
 
 

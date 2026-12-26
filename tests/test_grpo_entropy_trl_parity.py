@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Entropy mask and bonus must match unmodified TRL _compute_loss in float64 (losses, grads)."""
 import inspect
 from collections import defaultdict
 from types import SimpleNamespace
@@ -85,7 +71,7 @@ def _inputs(rows, cols, seed):
     ref = logps.detach() + torch.randn(rows, cols, generator = gen, dtype = torch.float64) * 0.1
     entropies = (torch.rand(rows, cols, generator = gen, dtype = torch.float64) * 4).round(decimals = 1).requires_grad_(True)
     mask = (torch.rand(rows, cols, generator = gen) > 0.25).long()
-    mask[0] = 0  # a fully masked row
+    mask[0] = 0
     advantages = torch.randn(rows, generator = gen, dtype = torch.float64)
     return logps, old, ref, entropies, mask, advantages
 
@@ -169,8 +155,7 @@ def test_entropy_bonus_matches_trl(case, seed):
 
 @pytest.mark.parametrize("loss_type", ["grpo", "dapo", "cispo", "bnpo"])
 def test_bonus_weights_follow_trl_1_8_and_1_9_for_token_sum_losses(loss_type):
-    # TRL 1.8.0 / 1.9.0 _compute_loss transcribed: cispo / dapo / vespo divide the entropy sum by the policy normalizer;
-    # the rest take the masked mean over GA steps.
+    # TRL 1.8.0/1.9.0 _compute_loss: cispo/dapo/vespo use the policy normaliser, others a masked mean.
     gen = torch.Generator().manual_seed(11)
     mask = (torch.rand(4, 6, generator = gen) > 0.3).long()
     entropy_mask = torch.rand(4, 6, generator = gen) > 0.5
@@ -200,7 +185,7 @@ def test_bonus_weights_follow_trl_1_8_and_1_9_for_token_sum_losses(loss_type):
 @pytest.mark.parametrize("version", ["1.9.1", "1.9.2"])
 @pytest.mark.parametrize("excluded", [False, True])
 def test_bonus_weights_follow_trl_1_9_1_window_rescale(loss_type, ga, spg, version, excluded):
-    # TRL 1.9.1 / 1.9.2 (trl#6024) _compute_loss transcribed: entropy sum / the window-rescaled policy normalizer.
+    # TRL 1.9.1/1.9.2 (trl#6024): entropy sum / the window-rescaled policy normaliser.
     gen = torch.Generator().manual_seed(11)
     mask = (torch.rand(4, 6, generator = gen) > 0.3).long()
     entropies = torch.rand(4, 6, generator = gen, dtype = torch.float64)

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Pinned host memory exhaustion must degrade, not kill the run: WSL2 caps it near 1-2GB and refuses allocations past a
-few MB; resize_ on a pinned buffer is the load-bearing call (unslothai/unsloth 338, 1552, 1744, 1797)."""
 
 import pytest
 import torch
@@ -54,7 +38,6 @@ def test_host_oom_is_recognised(message):
     "cannot resize variables that require grad",
 ])
 def test_unrelated_errors_are_not_swallowed(message):
-    """A fallback that eats every RuntimeError would hide real corruption."""
     assert not gc._is_host_alloc_oom(RuntimeError(message))
 
 
@@ -79,7 +62,7 @@ def test_new_host_buffer_falls_back_to_pageable(monkeypatch):
     assert not buffer.is_pinned()
     assert buffer.numel() == 1024
     assert buffer.dtype == torch.float16
-    # Latched off, so the next 32 layers do not each pay for a failed alloc.
+    # Latched off so later layers do not each pay for a failed alloc.
     assert gc.PINNED_MEMORY_AVAILABLE is False
 
 
@@ -95,8 +78,8 @@ def test_new_host_buffer_reraises_unrelated_errors(monkeypatch):
 
 @requires_cuda
 def test_grow_host_buffer_falls_back_when_pinned_resize_refuses(monkeypatch):
-    """Issues 1744 and 1797 bisected here: growing a pinned buffer re-pins, and WSL refuses."""
-    # Marked like every CPU_BUFFERS slot: an unmarked buffer counts as pageable and is replaced.
+    """Growing a pinned buffer re-pins it, and WSL refuses (issues 1744, 1797)."""
+    # An unmarked buffer counts as pageable and is replaced.
     buffer = gc._mark_host_buffer(torch.empty(128 * 1024, dtype = torch.float16, device = "cpu", pin_memory = True))
     real_resize = torch.Tensor.resize_
 
@@ -142,7 +125,6 @@ def test_env_var_skips_pinning_entirely(monkeypatch):
 
 @requires_cuda
 def test_initialisation_survives_a_platform_that_refuses_all_pinning(monkeypatch):
-    """Startup buffers were allocated outside any try, so a host that refuses pinning outright never reached the first training step."""
     real_empty = torch.empty
 
     def refuse_pinned(*args, **kwargs):
@@ -158,7 +140,6 @@ def test_initialisation_survives_a_platform_that_refuses_all_pinning(monkeypatch
 
 @requires_cuda
 def test_checkpointed_block_survives_pinned_exhaustion_and_keeps_gradients():
-    """The step completes with the gradients it would have had, pinning fully refused."""
     import unittest.mock as mock
 
     device = "cuda"
@@ -168,7 +149,7 @@ def test_checkpointed_block_survives_pinned_exhaustion_and_keeps_gradients():
 
     def run(use_checkpoint, refuse_pinning):
         torch.manual_seed(3407)
-        # 2048 x 1024 float16 = 4MB, comfortably over the 2MB offload threshold.
+        # 4MB, over the 2MB offload threshold.
         x = torch.randn(2048, 1024, device = device, dtype = dtype, requires_grad = True)
         ctx = []
         if refuse_pinning:
@@ -207,7 +188,6 @@ def test_checkpointed_block_survives_pinned_exhaustion_and_keeps_gradients():
 
 @requires_cuda
 def test_checkpointed_block_survives_a_per_allocation_pinned_cap():
-    """WSL's shape: small pinned allocations succeed and large ones fail, so only the growth path saves the run."""
     import unittest.mock as mock
 
     CAP = 1 << 20  # 1MB, between the 128KB startup buffers and the 4MB activation
@@ -249,7 +229,6 @@ def test_checkpointed_block_survives_a_per_allocation_pinned_cap():
 
 @requires_cuda
 def test_pageable_buffers_are_not_copied_with_a_non_blocking_claim(monkeypatch):
-    """non_blocking must follow the buffer: async into pageable memory is really sync."""
     seen = {}
     real_copy = torch.Tensor.copy_
 
@@ -317,7 +296,7 @@ def test_new_and_grown_buffers_carry_a_truthful_pinned_flag():
 
 @requires_cuda
 def test_the_cached_flag_is_a_bool_not_a_bound_method():
-    """x.is_pinned without the call is a bound method, always truthy, which would make non_blocking unconditionally True and silently undo the whole fallback."""
+    """An uncalled x.is_pinned is always truthy and would force non_blocking=True."""
     buffer = gc._new_host_buffer(1024, torch.float16)
     assert type(getattr(buffer, gc.HOST_PINNED_ATTR)) is bool
 
@@ -340,7 +319,6 @@ def test_pageable_buffers_carry_a_false_flag(monkeypatch):
 
 @requires_cuda
 def test_cached_flag_stays_in_step_with_every_slot_across_a_real_step():
-    """The end-to-end guard: run the offload path for real and re-derive every flag."""
     dtype = torch.float16
     gc.initialize_unsloth_gradient_checkpointing(dtype = dtype)
     _assert_flags_match_reality("straight after initialisation")
@@ -356,7 +334,6 @@ def test_cached_flag_stays_in_step_with_every_slot_across_a_real_step():
 
 @requires_cuda
 def test_a_stale_flag_is_caught(monkeypatch):
-    """Mutation control for the guard above: a hand-desynced slot must fail it."""
     gc.initialize_unsloth_gradient_checkpointing(dtype = torch.float16)
     setattr(gc.CPU_BUFFERS[0], gc.HOST_PINNED_ATTR, not gc.CPU_BUFFERS[0].is_pinned())
     with pytest.raises(AssertionError, match = "CPU_BUFFERS\\[0\\] cached pinned"):
@@ -365,7 +342,6 @@ def test_a_stale_flag_is_caught(monkeypatch):
 
 @requires_cuda
 def test_mid_run_fallback_to_pageable_flips_the_cached_flag(monkeypatch):
-    """Growth can return a new pageable tensor in place of a pinned one, so the cached pinned flag must flip too or the next copy runs async from pageable memory."""
     seen = {}
     real_copy, real_resize = torch.Tensor.copy_, torch.Tensor.resize_
 
@@ -399,7 +375,7 @@ def test_mid_run_fallback_to_pageable_flips_the_cached_flag(monkeypatch):
 
 @requires_cuda
 def test_the_hot_path_asks_the_driver_nothing_once_the_buffers_are_warm():
-    """Warm buffers must not call is_pinned(), a cudaPointerGetAttributes query run per layer."""
+    """is_pinned() is a cudaPointerGetAttributes driver query."""
     dtype = torch.float16
     gc.initialize_unsloth_gradient_checkpointing(dtype = dtype)
     block = torch.nn.Linear(1024, 1024, device = "cuda", dtype = dtype)
@@ -423,7 +399,7 @@ def test_the_hot_path_asks_the_driver_nothing_once_the_buffers_are_warm():
 
 @requires_cuda
 def test_a_second_model_in_the_same_process_still_warns(capsys):
-    """PINNED_MEMORY_AVAILABLE is re-probed per model, so the warning latch must be cleared with it or a second model falls back silently."""
+    """PINNED_MEMORY_AVAILABLE is re-probed per model, so the warning latch must reset too."""
     gc.PINNED_MEMORY_AVAILABLE = True
     gc._WARNED_ABOUT_PINNED_MEMORY = False
     gc._warn_pinned_unavailable("first model")

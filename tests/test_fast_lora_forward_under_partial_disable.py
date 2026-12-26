@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""`UNSLOTH_COMPILE_DISABLE=partial` must keep the fast LoRA forward; it does not need torch.compile."""
 import inspect
 import json
 import os
@@ -50,7 +36,7 @@ print("RESULT " + json.dumps([Linear4bit.forward.__name__, Linear4bit.forward.__
 @pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="needs a GPU to load a 4-bit model")
 def test_partial_disable_still_patches_lora_forward(tmp_path):
     pytest.importorskip("transformers.models.gemma4")
-    # Child process: importing unsloth patches classes and env for good, breaking later tests in the session.
+    # Child process: importing unsloth patches classes and env for good.
     script = tmp_path / "child.py"
     script.write_text(_CHILD)
     env = dict(os.environ, UNSLOTH_COMPILE_DISABLE="partial", UNSLOTH_IS_PRESENT="1")

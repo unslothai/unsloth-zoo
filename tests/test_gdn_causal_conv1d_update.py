@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Triton GatedDeltaNet `causal_conv1d_update` (cached decode) vs the transformers torch fallback."""
 
 import inspect
 import os
@@ -60,7 +45,7 @@ def _rel(a, ref):
 @pytest.mark.parametrize("act", ["silu", None])
 def test_matches_reference(B, D, T, W, L, dtype, bias, act):
     x, state, w, b = _inputs(B, D, T, W, L, dtype, bias)
-    state_before = state.clone()  # both updates below advance their cache in place
+    state_before = state.clone()  # Both updates advance their cache in place.
     ref_state = state.clone()
     ref = gcc.causal_conv1d_update_reference(x, ref_state, w, b, act)
     ours = gcc.triton_causal_conv1d_update(x, state, w, b, act)
@@ -69,19 +54,18 @@ def test_matches_reference(B, D, T, W, L, dtype, bias, act):
     if dtype == torch.float32:
         torch.testing.assert_close(ours, ref, rtol = 1e-5, atol = 1e-5)
     else:
-        # Both accumulate in fp32 and round once, but summation order and the SiLU formula differ by an ulp, so both are judged against an fp64 oracle.
+        # Summation order and the SiLU formula differ by an ulp, so both are judged against fp64.
         oracle = gcc.causal_conv1d_update_reference(_to64(x), _to64(state_before), _to64(w), _to64(b), act)
         assert _rel(ref, oracle) < 5e-3
         assert _rel(ours, ref) < 5e-3
         assert _rel(ours, oracle) <= max(1.25 * _rel(ref, oracle), 1e-3)
         if torch.version.hip is None:
-            # Bitwise agreement with CUDA torch's rounding order; ROCm is judged by the fp64 bounds only.
+            # Bitwise agreement relies on CUDA torch's rounding order; ROCm gets only the fp64 bounds.
             assert (ours == ref).float().mean().item() > 0.7
 
 
 @requires_cuda
 def test_non_contiguous_state_view():
-    # The cache hands a view of a larger buffer; strides must be honoured.
     x, _, w, b = _inputs(2, 256, 1, 4, 4, torch.bfloat16, True)
     big = torch.randn(2, 256, 9, device = "cuda").to(torch.bfloat16)
     ref_big = big.clone()
@@ -121,11 +105,11 @@ def test_dispatch_fallbacks_and_kill_switch(monkeypatch):
     before = dict(gcc.GDN_CAUSAL_CONV1D_STATS)
     fn(x, state, w, b, "silu")
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_update"] == before["triton_update"] + 1 and not calls
-    fn(x.float().cpu(), state.float().cpu(), w.float().cpu(), b.float().cpu(), "silu")  # CPU
-    fn(x, state, w.float(), b.float(), "silu")                                          # dtype mix
-    fn(x, state, w, b, "gelu")                                                          # activation
+    fn(x.float().cpu(), state.float().cpu(), w.float().cpu(), b.float().cpu(), "silu")
+    fn(x, state, w.float(), b.float(), "silu")
+    fn(x, state, w, b, "gelu")
     long_x = torch.randn(1, 64, gcc._MAX_UPDATE_T + 1, device = "cuda", dtype = torch.bfloat16)
-    fn(long_x, state, w, b, "silu")                                                     # long T
+    fn(long_x, state, w, b, "silu")
     assert len(calls) == 4
     monkeypatch.setenv(gcc._KILL_SWITCH, "1")
     gcc._refresh_kill_switch()  # read once, not per call
@@ -140,7 +124,6 @@ def test_dispatch_fallbacks_and_kill_switch(monkeypatch):
 @requires_cuda
 @pytest.mark.parametrize("which", ["x", "state", "weight", "bias"])
 def test_grad_tracked_inputs_take_the_torch_path(monkeypatch, which):
-    """The raw launch has no backward, so a grad-tracked decode step must keep autograd's graph."""
     monkeypatch.setattr(gcc, "_update_broken", False)
     monkeypatch.setattr(gcc, "_update_disabled", False)
     x, state, w, b = _inputs(1, 64, 1, 4, 4, torch.float32, True)
@@ -148,13 +131,12 @@ def test_grad_tracked_inputs_take_the_torch_path(monkeypatch, which):
     args = {"x": x, "state": state, "weight": w, "bias": b, which: leaf}
     fn = gcc._make_update_dispatch(gcc.causal_conv1d_update_reference)
     before = dict(gcc.GDN_CAUSAL_CONV1D_STATS)
-    # A grad-tracked cache is a non-leaf (an earlier step's output); clone keeps it one.
+    # A grad-tracked cache is a non-leaf; clone keeps it one.
     out = fn(args["x"], args["state"].clone(), args["weight"], args["bias"], "silu")
     assert out.requires_grad
     out.sum().backward()
     assert leaf.grad is not None and leaf.grad.abs().sum() > 0
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_update"] == before["triton_update"]
-    # Same tensors under no_grad: the Triton path is back.
     with torch.no_grad():
         fn(args["x"], args["state"].clone(), args["weight"], args["bias"], "silu")
     assert gcc.GDN_CAUSAL_CONV1D_STATS["triton_update"] == before["triton_update"] + 1
@@ -163,7 +145,6 @@ def test_grad_tracked_inputs_take_the_torch_path(monkeypatch, which):
 @requires_cuda
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_cached_launch_matches_reference_over_many_steps(monkeypatch, dtype):
-    # Decode steps after the first go through the cached launcher; every one must match torch.
     monkeypatch.setattr(gcc, "_update_plans", {})
     monkeypatch.setattr(gcc, "_fast_launch_mode", None)
     monkeypatch.setattr(gcc, "_update_broken", False)
@@ -189,7 +170,7 @@ def test_cached_launch_matches_reference_over_many_steps(monkeypatch, dtype):
 
 @requires_cuda
 def test_update_plan_cache_stays_bounded_over_batch_sizes(monkeypatch):
-    # Batch size and length are in the plan key: a long-running server must not grow it forever.
+    # Batch size and length are in the plan key, so the plan cache must stay bounded.
     monkeypatch.setattr(gcc, "_update_plans", {})
     monkeypatch.setattr(gcc, "_fast_launch_mode", None)
     monkeypatch.setattr(gcc, "_update_broken", False)
@@ -219,7 +200,7 @@ def test_unaligned_and_uncached_paths(monkeypatch):
         ref = gcc.causal_conv1d_update_reference(x, ref_state, w, b, "silu")
         assert _rel(gcc._try_fast_update(x, state, w, b, "silu"), ref) < 5e-3
         assert torch.equal(state, ref_state)
-    # A 2-byte offset view: not 16-byte aligned, so never served from the cached plan.
+    # A 2-byte offset view is not 16-byte aligned, so it gets no cached plan.
     buf = torch.randn(1, 256 * 2 + 1, device = "cuda").to(torch.bfloat16)
     xu = buf[:, 1:257].unsqueeze(-1)
     monkeypatch.setattr(gcc, "_fast_launch_mode", None)
@@ -228,7 +209,7 @@ def test_unaligned_and_uncached_paths(monkeypatch):
         ref = gcc.causal_conv1d_update_reference(xu, ref_state, w, b, "silu")
         assert _rel(gcc._try_fast_update(xu, state, w, b, "silu"), ref) < 5e-3
         assert torch.equal(state, ref_state)
-    assert gcc._fast_launch_mode is None  # the unaligned input never reached the cached launcher
+    assert gcc._fast_launch_mode is None
 
 
 def test_non_tensor_arguments_fall_back_without_disabling(monkeypatch):
@@ -269,7 +250,7 @@ def test_counters_untouched_while_tracing(monkeypatch):
 
 
 def test_legacy_module_globals_rebound():
-    # 4.57.6 qwen3_next: module global is None unless imported; layer copies it at __init__.
+    # transformers 4.57.6 qwen3_next layers copy the module global at __init__.
     legacy = types.ModuleType("transformers.models.qwen3_next.modeling_qwen3_next")
     legacy.causal_conv1d_fn = None
     legacy.causal_conv1d_update = None
@@ -286,7 +267,6 @@ def test_legacy_module_globals_rebound():
     first = legacy.causal_conv1d_update
     gcc._rebind_module(legacy, None)
     assert legacy.causal_conv1d_update is first
-    # CPU tensors: the dispatch falls back to the module's own torch update.
     x, state, w = torch.randn(1, 8, 1), torch.randn(1, 8, 4), torch.randn(8, 4)
     legacy.causal_conv1d_update(x, state, w, None, "silu")
     assert seen == [1]
@@ -340,7 +320,6 @@ def test_patch_rebinds_real_update_and_package_wins(hub_kernels, monkeypatch):
     monkeypatch.delenv(gcc._KILL_SWITCH)
     gcc.patch_gdn_causal_conv1d()
     assert gcc._is_marked(modeling.causal_conv1d_update)
-    # CPU call through the real hub wrapper reaches the torch fallback, unchanged.
     x, state, w = torch.randn(1, 8, 1), torch.randn(1, 8, 4), torch.randn(8, 4)
     ref_state = state.clone()
     out = modeling.causal_conv1d_update(x, state, w, None, "silu")
@@ -349,7 +328,6 @@ def test_patch_rebinds_real_update_and_package_wins(hub_kernels, monkeypatch):
 
 
 def _preserve_gdn_modules(monkeypatch):
-    """Restore every imported GDN modeling module afterwards: the patch rebinds all of them."""
     import sys
     names = [f"transformers.models.{p}.modeling_{p}" for p in gcc._GDN_MODELING]
     for module in [sys.modules[n] for n in names if n in sys.modules]:
@@ -405,7 +383,7 @@ def test_tiny_qwen3_5_cached_decode_matches_full_forward(hub_kernels, monkeypatc
 
 @requires_cuda
 def test_tiny_qwen3_next_cached_decode_matches_full_forward(monkeypatch):
-    # Qwen3-Next on any transformers: 4.57.6 rebinds the module global the layer copies at __init__; 5.x goes through the hub decorator.
+    # 4.57.6 layers copy the module global at __init__; 5.x goes through the hub decorator.
     pytest.importorskip("triton")
     modeling = pytest.importorskip("transformers.models.qwen3_next.modeling_qwen3_next")
     from transformers import Qwen3NextConfig, Qwen3NextForCausalLM
@@ -450,8 +428,7 @@ def test_tiny_qwen3_next_cached_decode_matches_full_forward(monkeypatch):
 
 @requires_cuda
 def test_cuda_graph_capture_after_one_warmup(monkeypatch):
-    # One eager decode step builds the plan; the captured step must take the full launch, since its self-check would
-    # sync the host and break capture; the check moves to the next eager step.
+    # The captured step takes the full launch: the self-check would sync the host and break capture.
     if not gcc._triton_launcher_verified():
         pytest.skip("cached launcher needs Triton 3.6+")
     monkeypatch.setattr(gcc, "_update_plans", {})
@@ -478,7 +455,7 @@ def test_cuda_graph_capture_after_one_warmup(monkeypatch):
         ref_state = state0.clone()
         full = gcc.triton_causal_conv1d_update(x, ref_state, w, b, "silu")
         assert torch.equal(y, full) and torch.equal(state, ref_state)
-        assert gcc._fast_launch_mode is None  # no verdict recorded while capturing
+        assert gcc._fast_launch_mode is None
 
         state.copy_(state0)
         assert torch.equal(gcc._try_fast_update(x, state, w, b, "silu"), full)

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Packed expert stacks of a format this module does not know (Unsloth's GGUF stacks) trace through torch.compile
-without a graph break, and never read expert offsets on the host inside a CUDA graph capture or a decode step planned
-for one. CPU, plus CUDA graph captures where a GPU is present."""
 
 import pytest
 import torch
@@ -26,15 +10,12 @@ from unsloth_zoo.decode_graph_state import graph_decode_step, graph_generate
 from unsloth_zoo.mxfp4_stacked_experts import _grouped_mm
 
 _CUDA = torch.cuda.is_available() and torch.version.hip is None
-# Dynamo before 2.10 (checked: 2.6) traces a Parameter subclass held outside a module as a plain object, so the call
-# graph-breaks there as it did before the op (same results); 2.10, 2.11 and 2.14 trace it whole.
+# Dynamo before 2.10 graph-breaks on a Parameter subclass held outside a module.
 _TRACES_PARAM_SUBCLASS = tuple(int(v) for v in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 10)
 needs_tracing = pytest.mark.skipif(not _TRACES_PARAM_SUBCLASS, reason = "Dynamo before torch 2.10")
 
 
 class _ToyExpertParam(pe._PackedExpertParam):
-    """int8 codes (E, N, K) times one fp32 scale per row (`packed_scales`, (E, N)), plus two plain constructor
-    arguments of its own, as a GGUF stack has (ggml type, column count)."""
 
     packed_format = "toy_own_op"
 
@@ -58,7 +39,6 @@ class _ToyExpertParam(pe._PackedExpertParam):
 
 
 class _ToyOwnGemm(_ToyExpertParam):
-    """Brings its own grouped GEMM over the dequantized stack (device offsets only)."""
 
     def packed_grouped_mm(self, x, counts, transpose_b):
         dense = self.dequantize(x.dtype, transpose = False)
@@ -176,7 +156,7 @@ def _no_tolist(monkeypatch):
 @pytest.mark.skipif(not hasattr(torch, "_grouped_mm"), reason = "torch without _grouped_mm")
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_multi_chunk_in_a_graph_decode_step_reads_no_host_offsets(monkeypatch, transpose_b):
-    # The grouped GEMM itself on device offsets (on CPU the zoo's falls back to a per-expert loop with host bounds).
+    # On CPU the zoo's grouped GEMM falls back to a per-expert loop with host bounds.
     monkeypatch.setattr(mse, "_grouped_mm", lambda inputs, weight, offsets: torch._grouped_mm(inputs, weight, offs = offsets))
     param = _toy()
     counts = torch.tensor([2, 3, 0, 4])
@@ -281,7 +261,7 @@ def test_own_format_under_inductor_cuda_graphs():
 
 
 def test_multi_chunk_in_a_graph_decode_step_with_the_loop_fallback():
-    # On CPU the zoo's grouped GEMM is the per-expert loop, whose output stops at the last offset it is given.
+    # On CPU the per-expert loop's output stops at the last offset it is given.
     param = _toy()
     counts = torch.tensor([2, 3, 0, 4])
     x = torch.randn(9, 64)
@@ -325,8 +305,7 @@ def test_float32_inputs_under_autocast_match_eager_when_compiled(backend):
 @pytest.mark.parametrize("multi_chunk", [False, True])
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_graph_decode_step_avoids_host_sync_grouped_gemm_fallbacks(monkeypatch, multi_chunk, transpose_b):
-    # On CPU (as for float32 CUDA rows) the zoo's grouped GEMM is the per-expert loop, which reads its offsets on
-    # the host: a capture must not reach it, with one chunk or several.
+    # A capture must not reach the per-expert loop, which reads offsets on the host.
     param = _toy()
     counts = torch.tensor([2, 3, 0, 4])
     x = torch.randn(9, 64 if transpose_b else 32)
@@ -340,7 +319,6 @@ def test_graph_decode_step_avoids_host_sync_grouped_gemm_fallbacks(monkeypatch, 
 
 
 class _FakeCuda:
-    """Operand stand-in on a CUDA device (CPU host): only what the dispatch predicates read."""
 
     def __init__(self, shape, dtype = torch.bfloat16, stride = None):
         self.shape = torch.Size(shape)
@@ -369,8 +347,7 @@ def _dispatch(monkeypatch, wanted = False, triton_ok = True, supported = True, t
     monkeypatch.setattr(moe_utils, "_torch_grouped_mm_takes_fallback", lambda *args: torch_loop)
 
 
-# (Triton wanted, Triton self-check passed, torch._grouped_mm supported and not latched off, torch serves it with its
-# own per-expert loop) -> capture-safe. Ampere bf16: torch's loop; a failed Triton self-check falls back to it.
+# (Triton wanted, Triton check ok, torch supported, torch uses own loop) -> capture-safe
 @pytest.mark.parametrize("wanted,triton_ok,supported,torch_loop,safe", [
     (True, True, True, True, True),
     (True, False, True, True, False),
@@ -386,7 +363,7 @@ def test_capture_safety_follows_the_backend_that_runs(monkeypatch, wanted, trito
 
 
 def test_capture_safety_needs_16_byte_rows_for_torch_grouped_mm(monkeypatch):
-    # An unaligned row makes torch._grouped_mm raise on its strides, and the zoo then takes the per-expert loop.
+    # An unaligned row makes torch._grouped_mm raise on its strides.
     _dispatch(monkeypatch)
     assert mse._grouped_mm_capture_safe(_FakeCuda((9, 64)), _FakeCuda((4, 64, 32)))
     assert not mse._grouped_mm_capture_safe(_FakeCuda((9, 60)), _FakeCuda((4, 60, 32)))
@@ -398,7 +375,7 @@ def test_capture_reuses_the_warm_up_verdict_and_probes_nothing(monkeypatch):
 
     _dispatch(monkeypatch)
     inputs, weight = _FakeCuda((9, 64)), _FakeCuda((4, 64, 32))
-    assert mse._grouped_mm_capture_safe(inputs, weight)  # warm-up: verdict taken and kept
+    assert mse._grouped_mm_capture_safe(inputs, weight)
 
     def probe(*args):
         raise AssertionError("dispatch probed inside a capture")
@@ -432,7 +409,6 @@ def test_low_precision_inputs_take_a_different_autocast_dtype(dtype, autocast_dt
 
 
 def test_graph_decode_warm_up_halves_a_chunk_that_does_not_fit(monkeypatch):
-    # Eager warm-up of a graph decode step: a chunk over free memory is halved and retried, as on the host path.
     param = _toy()
     counts = torch.tensor([2, 3, 0, 4])
     x = torch.randn(9, 64)
@@ -471,8 +447,7 @@ def test_an_oom_inside_a_real_capture_still_raises(monkeypatch):
 @needs_tracing
 @pytest.mark.skipif(not _CUDA, reason = "needs an NVIDIA CUDA device")
 def test_compiled_first_call_moves_left_behind_companions_onto_the_stack():
-    # Accelerate rebuilds a stack on the GPU but leaves its companions on the CPU; a compiled first call must move
-    # them on the stack itself, not on the op's temporary rebuild (which would copy them on every call).
+    # A compiled first call must move companions on the stack, not on the op's temporary rebuild.
     param = _toy(device = "cuda")
     param.packed_scales = param.packed_scales.cpu()
     counts = torch.tensor([2, 3, 0, 4], device = "cuda")
@@ -492,7 +467,6 @@ def test_compiled_first_call_moves_left_behind_companions_onto_the_stack():
 
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_own_op_passes_opcheck(transpose_b):
-    # Schema, fake (meta) impl, autograd registration and aliasing, on a plain uint8 operand as a trace passes it.
     if not hasattr(torch.library, "opcheck"):
         pytest.skip("torch.library.opcheck needs torch >= 2.4")
     param = _toy()
@@ -552,7 +526,6 @@ def test_cpu_fallback_dequantizes_only_experts_with_rows(monkeypatch, transpose_
 @pytest.mark.parametrize("transpose_b", [True, False])
 @pytest.mark.parametrize("rows_per_expert", [[2, 1, 3, 4], [0, 2, 3, 0]])
 def test_cpu_fallback_one_window_returns_the_gemm_output(monkeypatch, transpose_b, rows_per_expert):
-    # Every row in one window of active experts: no output buffer and copy, as before the active-expert scan.
     E, N, K = 4, 32, 64
     param = _toy(E = E, N = N, K = K)
     counts = torch.tensor(rows_per_expert, dtype = torch.int64)
@@ -572,7 +545,6 @@ def test_cpu_fallback_one_window_returns_the_gemm_output(monkeypatch, transpose_
 
 
 class _ToyCachingGemm(_ToyOwnGemm):
-    """Caches on the stack across calls, like a GGUF stack's fp16 lift bounds."""
 
     def packed_grouped_mm(self, x, counts, transpose_b):
         cache = self.__dict__.setdefault("_toy_cache", {})

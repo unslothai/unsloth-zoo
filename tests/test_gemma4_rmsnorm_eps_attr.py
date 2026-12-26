@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Forced float32 Gemma4RMSNorm must read the epsilon under both transformers spellings (`eps`, `variance_epsilon` >= 5.25)."""
+"""transformers >= 5.25 spells eps as variance_epsilon."""
 
 import json
 import os
@@ -73,5 +60,5 @@ def test_forced_float32_gemma4_rmsnorm_reads_both_epsilon_spellings(tmp_path):
         import pytest
         pytest.skip(res["skip"])
     for key, err in res.items():
-        # eps = 0.5 makes a dropped or default (1e-6) epsilon miss the reference by far more than fp16 rounding.
+        # eps = 0.5 makes a dropped or 1e-6 epsilon miss by far more than fp16 rounding.
         assert isinstance(err, float) and err < 1e-2, (key, err)

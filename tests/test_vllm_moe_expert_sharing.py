@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""fast_inference MoE: training model must alias vLLM experts; generation never reads HF module."""
 import sys, os, types
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -64,14 +50,13 @@ def test_qwen_style_block_aliases_experts_and_keeps_router_weight(runner):
                        config = types.SimpleNamespace(num_experts = E, moe_intermediate_size = I, hidden_size = H))
     assert sd["model.layers.0.mlp.experts.gate_up_proj"].data_ptr() == routed.w13_weight.data_ptr()
     assert sd["model.layers.0.mlp.experts.down_proj"].data_ptr() == routed.w2_weight.data_ptr()
-    # The router is stored as its WEIGHT so the assignment loop keeps the HF router class.
     assert "model.layers.0.mlp.gate.weight" in sd and "model.layers.0.mlp.gate" not in sd
     assert sd["model.layers.0.mlp.gate.weight"].data_ptr() == block.gate.weight.data_ptr()
 
 
 @pytest.mark.parametrize("wrapped_in_moe", [True, False])
 def test_gemma4_style_router_and_per_expert_scale(wrapped_in_moe):
-    # vLLM 0.19 - 0.30: layer.moe holds experts + per_expert_scale; 0.31: both on the layer / router.
+    # vLLM 0.19 - 0.30: layer.moe holds experts and per_expert_scale; 0.31 moves both out.
     router = torch.nn.Module()
     router.proj = _linear(E, H)
     router.scale = torch.nn.Parameter(torch.randn(H), requires_grad = False)
@@ -192,7 +177,6 @@ def test_gemma4_lora_keys_are_renamed_onto_moe_experts(monkeypatch):
         "base_model.model.model.language_model.layers.0.moe.experts.lora_B.weight",
         "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
     }
-    # vLLM 0.31 names the module layers.N.experts itself: nothing to rename.
     names.clear(); names.update({"language_model.model.layers.0.experts"})
     assert vu._remap_moe_expert_lora_keys(object(), sd) == sd
 
@@ -211,7 +195,6 @@ def _fake_vllm_targets(monkeypatch, vu, names):
 
 
 def _load_lora_from_disk(monkeypatch, tmp_path, names):
-    """Run load_lora's default path branch on a real adapter; capture the LoRARequest and checked keys."""
     import unsloth_zoo.vllm_utils as vu
     from safetensors.torch import save_file
     _fake_vllm_targets(monkeypatch, vu, names)
@@ -233,19 +216,17 @@ def _load_lora_from_disk(monkeypatch, tmp_path, names):
     fake = types.ModuleType("vllm.lora.request")
     fake.LoRARequest = FakeLoRARequest
     monkeypatch.setitem(sys.modules, "vllm.lora.request", fake)
-    monkeypatch.setattr(vu, "LORA_REQUEST_ID", 7, raising = False)  # created on first load_lora
+    monkeypatch.setattr(vu, "LORA_REQUEST_ID", 7, raising = False)
     return vu.load_lora(object(), str(tmp_path)), checked["keys"]
 
 
 def test_a_saved_gemma4_adapter_is_remapped_on_the_default_path(monkeypatch, tmp_path):
-    # load_tensors = False is what `model.load_lora(dir)` after `model.save_lora(dir)` uses.
     names = {"language_model.model.layers.0.moe.experts", "language_model.model.layers.0.self_attn.q_proj"}
     request, checked = _load_lora_from_disk(monkeypatch, tmp_path, names)
     expected = {
         "base_model.model.model.language_model.layers.0.moe.experts.base_layer.lora_A.weight",
         "base_model.model.model.language_model.layers.0.moe.experts.lora_B.weight",
         "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
-        # Embedding LoRA is not renamed, but must not be dropped from the request either.
         "base_model.model.model.language_model.embed_tokens.lora_embedding_A",
         "base_model.model.model.language_model.embed_tokens.lora_embedding_B",
     }
@@ -281,7 +262,7 @@ def test_qwen3_5_moe_vision_qkv_stays_merged():
 
 
 def test_the_untiled_moe_patch_is_unconditional():
-    # vllm_moe_expert_weights refuses the tiled TRT-LLM layout, so an opt-out would only abort fast_inference.
+    # An opt-out would only abort fast_inference, which refuses the tiled TRT-LLM layout.
     import ast, inspect
     import unsloth_zoo.vllm_utils as vu
     tree = ast.parse(inspect.getsource(vu.patch_vllm))
@@ -296,7 +277,7 @@ def test_the_untiled_moe_patch_is_unconditional():
 
 
 def test_a_router_rebuilt_without_the_meta_model_gets_its_real_hidden_dim():
-    # copy_attributes, which restores hidden_dim, is skipped when the meta model cannot be built.
+    # copy_attributes, which restores hidden_dim, is skipped without a meta model.
     import torch.nn.functional as F
     import unsloth_zoo.vllm_utils as vu
 
@@ -325,7 +306,6 @@ def test_a_router_rebuilt_without_the_meta_model_gets_its_real_hidden_dim():
 
 
 def test_text_only_gemma4_config_builds_an_empty_causal_lm():
-    # Gemma-4's per-layer head_dim made a plain global read raise AmbiguousGlobalPerLayerAttributeError.
     transformers = pytest.importorskip("transformers")
     Gemma4TextConfig = getattr(transformers, "Gemma4TextConfig", None)
     if Gemma4TextConfig is None: pytest.skip("transformers has no Gemma 4")
@@ -355,14 +335,14 @@ def test_memory_estimate_counts_shared_and_dense_mlp_adapters_on_moe(monkeypatch
         return kv(False) - kv(True)
 
     experts_only = lora_gb()
-    assert lora_gb(shared_expert_intermediate_size = 32) > experts_only  # Qwen3.5 MoE shared expert
-    assert lora_gb(enable_moe_block = True, intermediate_size = 32) > experts_only  # Gemma-4 dense MLP
+    assert lora_gb(shared_expert_intermediate_size = 32) > experts_only
+    assert lora_gb(enable_moe_block = True, intermediate_size = 32) > experts_only
     # Qwen3-MoE's leftover dense intermediate_size builds no MLP, so it adds no adapter.
     assert lora_gb(intermediate_size = 32) == experts_only
 
 
 def test_memory_estimate_counts_stacked_expert_lora_at_its_saved_shapes(monkeypatch):
-    # Saved gemma-4-26B-A4B adapter shapes: experts add E*r*(2H + 3I) elements per layer.
+    # Saved gemma-4-26B-A4B shapes: experts add E*r*(2H + 3I) elements per layer.
     import unsloth_zoo.vllm_utils as vu
     monkeypatch.setattr(vu, "get_mem_info", lambda: (80 * 1024**3, 80 * 1024**3))
     E_, H_, I_, r, layers = 8, 64, 16, 4, 2
@@ -371,14 +351,14 @@ def test_memory_estimate_counts_stacked_expert_lora_at_its_saved_shapes(monkeypa
         num_key_value_heads = 4, num_attention_heads = 4, num_experts = E_, moe_intermediate_size = I_,
         tie_word_embeddings = True,
     )
-    # The layout is pinned: unpinned, it is read off the installed vLLM (#3395), and this config names no model.
+    # Pin the layout: unpinned, it is read off the installed vLLM (#3395).
     kv = lambda lora, layout = (True, True): vu.approximate_vllm_memory_usage(
         config, max_seq_length = 512, enable_lora = lora, max_lora_rank = r, moe_lora_layout = layout,
     )[3] * 1024**3
     qkvo = H_ * r * 4 + r * (H_ * 4)  # kv_size == hidden here
     experts = E_ * r * (2 * H_ + 3 * I_)
-    expected = (qkvo + experts) * layers * 2  # 2 bytes per element
+    expected = (qkvo + experts) * layers * 2
     assert abs((kv(False) - kv(True)) - expected) < 1e-3 * expected
-    # vLLM's 2D gated wrapper keeps separate gate and up A slices: one more E*r*H per layer.
+    # vLLM's 2D gated wrapper keeps separate gate and up A slices: E*r*H more per layer.
     expected_2d = expected + E_ * r * H_ * layers * 2
     assert abs((kv(False) - kv(True, (False, True))) - expected_2d) < 1e-3 * expected_2d

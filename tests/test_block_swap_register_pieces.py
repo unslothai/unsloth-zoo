@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The block swap host arena is page-locked in block-aligned pieces when one cudaHostRegister that large is refused,
-instead of dropping to pageable copies. CPU only: cudaHostRegister is faked and refuses sizes above a cap."""
 
 import importlib.util
 import os
@@ -74,7 +58,6 @@ class _Swap:
 
 @pytest.fixture
 def cudart(monkeypatch):
-    """Fake runtime refusing any single registration above `state.cap` bytes; tracks live registrations."""
     state = types.SimpleNamespace(cap = None, live = {}, calls = [])
 
     def register(ptr, n, flags):
@@ -123,7 +106,6 @@ def test_a_refused_large_registration_is_split_into_block_aligned_pieces(cudart)
     assert swap.pinned_bytes == 7 * BLOCK
     assert _mod._PINNED_MEMORY_AVAILABLE
     ranges = _ranges(cudart, arena)
-    # Contiguous, every cut on a block end, none above the cap.
     assert ranges[0][0] == 0 and ranges[-1][1] == 7 * BLOCK
     assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
     assert all(s % BLOCK == 0 and e % BLOCK == 0 and e - s <= cudart.cap for s, e in ranges)

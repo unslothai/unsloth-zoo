@@ -1,27 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""ROCm gfx11: float32 gated delta leaves fla's kernels for transformers' torch reference.
-
-On a Radeon 8060S (gfx1151, Triton 3.6 / ROCm 7.13) fla's float32 chunk kernels fault
-(chunk_gated_delta_rule_fwd_kernel_h_blockdim64: illegal memory access) or hang
-(prepare_wy_repr_bwd_kernel); bfloat16 / float16 are correct. These tests run on CPU:
-the arch gate, the routing (float32 only, never on CUDA), and the torch path's numerics
-against an fp64 recurrence, forward and backward.
-"""
+"""On gfx1151 (Triton 3.6 / ROCm 7.13) fla's float32 chunk kernels fault or hang; bf16 / fp16 are correct."""
 
 import os
 import sys
@@ -67,7 +47,7 @@ def test_gfx11_is_detected_on_rocm_only():
 
 
 def _recurrent_fp64(q, k, v, g, beta, scale, h0 = None):
-    """Gated delta rule, one token at a time in fp64. q/k (B,T,H,K), v (B,T,HV,V), g/beta (B,T,HV)."""
+    """q/k (B,T,H,K), v (B,T,HV,V), g/beta (B,T,HV)."""
     q, k, v, g, beta = (x.double() for x in (q, k, v, g, beta))
     groups = v.shape[2] // q.shape[2]
     q = q.repeat_interleave(groups, 2)
@@ -96,7 +76,6 @@ def _inputs(B, T, H, HV, K, V, seed = 0, dtype = torch.float32):
 
 @pytest.mark.parametrize("T", [6, 64, 70])
 def test_torch_path_matches_fp64_forward_and_backward(T):
-    """Grouped value heads (HV = 2H), a non-default scale, an initial state and the final state."""
     pytest.importorskip("transformers.models.qwen3_next.modeling_qwen3_next")
     B, H, HV, K, V = 2, 2, 4, 16, 8
     leaves = _inputs(B, T, H, HV, K, V)
@@ -118,7 +97,6 @@ def test_torch_path_matches_fp64_forward_and_backward(T):
 
 
 def test_torch_path_varlen_and_state_v_first():
-    """cu_seqlens: each packed sequence restarts from its own state; V-first state layout."""
     pytest.importorskip("transformers.models.qwen3_next.modeling_qwen3_next")
     H, K, V = 2, 16, 8
     lengths = [5, 0, 67, 3]
@@ -132,7 +110,7 @@ def test_torch_path_varlen_and_state_v_first():
     assert o.shape == v.shape and ht.shape == (len(lengths), H, V, K)
     bounds = cu.tolist()
     for i, (s, e) in enumerate(zip(bounds[:-1], bounds[1:])):
-        if e == s:  # an empty sequence keeps its initial state
+        if e == s:
             torch.testing.assert_close(ht[i].transpose(-1, -2), h0[i])
             continue
         o_ref, ht_ref = _recurrent_fp64(
@@ -166,7 +144,6 @@ def test_torch_path_honours_the_deprecated_transpose_state_layout():
 
 
 def _install_fake_fla(monkeypatch):
-    """A live fla with the three names the installer touches, plus a modeling module bound to it."""
     calls = []
 
     def chunk_gated_delta_rule(q, k, v, g, beta, scale = None, initial_state = None,
@@ -215,7 +192,7 @@ def test_gfx11_routes_only_float32_to_torch(monkeypatch):
     assert fla_vendor._install_rocm_fp32_torch_path(_fake_torch(True, ["gfx1151"])) is True
     assert package.chunk_gated_delta_rule is wrapped
 
-    # CPU tensors stand in for a gfx11 device: the per-call check is the only thing faked.
+    # CPU tensors stand in for a gfx11 device: only the per-call check is faked.
     monkeypatch.setattr(
         fla_vendor, "_rocm_fp32_on_faulting_gpu",
         lambda *ts: any(isinstance(t, torch.Tensor) and t.dtype == torch.float32 for t in ts),
@@ -231,7 +208,6 @@ def test_gfx11_routes_only_float32_to_torch(monkeypatch):
     assert [c for c in calls if c[0] == "fla"] == [("fla", torch.bfloat16), ("fla", torch.float16)]
     assert seen[0]["output_final_state"] is True and seen[0]["use_qk_l2norm_in_kernel"] is True
 
-    # Internals refuse float32 before any launch; other dtypes pass through.
     with pytest.raises(RuntimeError, match = "float32"):
         chunk.chunk_gated_delta_rule_fwd(q = q, k = k, v = v, g = g, beta = beta, scale = 1.0,
                                          initial_state = None, output_final_state = False)
@@ -243,14 +219,13 @@ def test_gfx11_routes_only_float32_to_torch(monkeypatch):
 
 
 def test_per_call_check_is_false_off_rocm(monkeypatch):
-    """A CUDA build answers False before reading any device: NVIDIA routing never changes."""
     monkeypatch.setattr(torch.version, "hip", None, raising = False)
     x = torch.zeros(2, dtype = torch.float32)
     assert fla_vendor._rocm_fp32_on_faulting_gpu(x, x, x) is False
 
 
 def _kernels_hub_func(dispatch):
-    """kernels >= 0.16 ``_create_func_module``: a ``Func`` module whose forward calls the hub dispatcher."""
+    """Mimics kernels >= 0.16 _create_func_module: a Func module whose forward calls the hub dispatcher."""
 
     def make(func):
         class Func(torch.nn.Module):
@@ -296,7 +271,7 @@ def test_reference_behind_a_kernels_hub_func_does_not_recurse(monkeypatch):
 
 
 def test_rocm_wrapper_survives_fla_compiler_disable(monkeypatch):
-    """torch < 2.11's disable follows a copied _torchdynamo_orig_callable and ran fla instead of the wrapper."""
+    """torch < 2.11's disable follows a copied _torchdynamo_orig_callable and ran fla, not the wrapper."""
     package, chunk, modeling, calls = _install_fake_fla(monkeypatch)
     disabled = torch.compiler.disable(package.chunk_gated_delta_rule)
     package.chunk_gated_delta_rule = chunk.chunk_gated_delta_rule = modeling.chunk_gated_delta_rule = disabled

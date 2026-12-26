@@ -1,19 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Sequence tiling must replay dropout masks when PEFT adds lora_dropout after patching; a patch-time dropout scan misses it, so recompute drew fresh masks; CPU only."""
+"""PEFT adds lora_dropout after patching; recompute must replay its masks."""
 import copy
 
 import pytest
@@ -64,7 +51,7 @@ def test_lora_dropout_added_after_patch_gets_matching_grads(target_arctic):
     torch.manual_seed(0)
     base = _Block()
     tiled = copy.deepcopy(base)
-    # Patch first, as from_pretrained does, then add LoRA with dropout.
+    # Patch first, as from_pretrained does.
     patch_mlp(tiled.mlp, target_arctic = target_arctic, target_gb = 1e-6, padded_length = HIDDEN)
     torch.manual_seed(1)
     tiled = _lora(tiled, 0.1)
@@ -117,7 +104,7 @@ def test_dropout_cache_survives_layer_slicing():
     patch_mlp(block.mlp, target_arctic = True, padded_length = HIDDEN)
     assert not tiled_mlp.needs_rng_state(block.mlp)
     cached = block.mlp.__dict__["_unsloth_tiled_dropouts"]
-    # transformers runs `for layer in self.layers[:n]` every forward, re-registering each layer.
+    # transformers' self.layers[:n] re-registers each layer every forward.
     layers = torch.nn.ModuleList([block])
     layers[:1]
     assert not tiled_mlp.needs_rng_state(block.mlp)

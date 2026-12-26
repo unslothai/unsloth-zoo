@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Module-scope env writes must be restored after import, else they leak to the xdist worker."""
 
 from __future__ import annotations
 
@@ -23,7 +8,7 @@ from pathlib import Path
 
 TESTS_ROOT = Path(__file__).resolve().parents[1]
 
-# Read once at import and cached for the process, so a later change is not observed and a test assuming the default silently measures something else.
+# Read once at import and cached, so later changes are not seen.
 IMPORT_TIME_GLOBALS = frozenset({
     "UNSLOTH_ZOO_DISABLE_GPU_INIT",
     "UNSLOTH_VLLM_STANDBY",
@@ -36,7 +21,6 @@ IMPORT_TIME_GLOBALS = frozenset({
 
 
 def _env_writes(node: ast.AST):
-    """`os.environ[...] = ...`, `os.environ.setdefault(...)` and `os.environ.update(...)`."""
     for child in ast.walk(node):
         if isinstance(child, ast.Assign):
             for target in child.targets:
@@ -54,12 +38,12 @@ def _env_writes(node: ast.AST):
             if child.args and isinstance(child.args[0], ast.Constant):
                 yield child.args[0].value, child.lineno
             else:
-                # An update(a_dict) call has no literal names here, so it is reported as unknown rather than passed, letting the author name them.
+                # update(a_dict) has no literal names; report it as unknown, not pass.
                 yield None, child.lineno
 
 
 def _module_scope_statements(tree: ast.Module):
-    """Scans top-level statements only, skipping try blocks, since a try/finally that restores the variable is the fix and must not be flagged."""
+    """Try blocks are skipped: a try/finally restore is the fix."""
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Try)):
             continue
@@ -91,7 +75,6 @@ def test_no_test_module_sets_an_import_time_global_and_leaves_it():
 
 
 def test_the_scan_would_catch_the_regression_it_exists_for(tmp_path):
-    """Hand it the exact shape that broke Core and it must object."""
     sample = tmp_path / "test_offender.py"
     sample.write_text(
         "import os\n"
@@ -110,7 +93,6 @@ def test_the_scan_would_catch_the_regression_it_exists_for(tmp_path):
 
 
 def test_the_scan_accepts_a_restored_write(tmp_path):
-    """And the fix must read as clean, or the guard just bans the working pattern."""
     sample = tmp_path / "test_restored.py"
     sample.write_text(
         "import os\n"
@@ -129,5 +111,4 @@ def test_the_scan_accepts_a_restored_write(tmp_path):
         for name, _ in _env_writes(node)
         if name in IMPORT_TIME_GLOBALS
     ]
-    # A write inside the try is restored however the import ends; that is the one shape this guard calls clean, or the guard would ban the working pattern too.
     assert found == [], found

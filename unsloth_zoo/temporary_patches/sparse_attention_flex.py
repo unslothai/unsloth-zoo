@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Flex sparse attention above the indexer budget; needs CUDA sm80+/ROCm with Triton, bf16/fp16, q_len >= 16, no dropout
-or output_attentions, outside torch.compile; failures latch to dense; UNSLOTH_SPARSE_ATTN_FLEX=0 and
-UNSLOTH_SPARSE_INDEXER_CHUNKED=0 disable; transformers >= 5.17."""
+"""Flex sparse attention above the indexer budget; failures latch to dense."""
 
 __all__ = [
     "patch_minimax_m3_sparse_flex",
@@ -49,11 +34,10 @@ def _modeling(name):
 
 
 def _indexer_base(cls, model_type, skip_forward, skip_installer):
-    """Returns (upstream forward, forward to delegate within-budget calls to), or None; the exact skip installs first so
-    its bitwise-identical path runs whichever patch loads first, and above the budget this module takes over."""
+    """The exact skip installs first, so its bitwise-identical path runs whichever patch loads first."""
     skip_installer()
     current = cls.forward
-    if current is skip_forward:
+    if current in (skip_forward if isinstance(skip_forward, tuple) else (skip_forward,)):
         upstream = _skip._REFERENCE.get(f"{model_type}.indexer")
         return (upstream, current) if upstream is not None else None
     if _skip._is_transformers_function(current, model_type):
@@ -77,9 +61,6 @@ def _dsa_min_keys():
     return None
 
 
-# --------------------------------------------------------------------------------------
-# MiniMax M3
-# --------------------------------------------------------------------------------------
 _MINIMAX_ATTN_NEEDLES = (
     "block_indices = self.indexer(hidden_states, position_embeddings, past_key_values, position_ids)",
     "attention_mask = self.indexer.build_block_mask(",
@@ -121,11 +102,12 @@ def _release_failure(error):
     gc.collect()
 
 
-# Inside Unsloth's decoder-layer compile, the mask build and flex call run outside the graph (one break per layer, like
-# its flex split mode), since inside a larger graph they miscompiled; within the budget nothing leaves.
+# Inside a larger compiled graph the mask build and flex call miscompiled, so they run outside it.
 _flex_or_none_outside = torch.compiler.disable(_flex_or_none)
 _minimax_select_outside = torch.compiler.disable(_sb.minimax_m3_select_blocks)
+_minimax_select_compressed_outside = torch.compiler.disable(_sb.minimax_m3_select_blocks_compressed)
 _dsa_select_outside = torch.compiler.disable(_sb.dsa_select_topk)
+_dsa_select_compressed_outside = torch.compiler.disable(_sb.dsa_select_topk_compressed)
 
 
 def _run_flex(*args):
@@ -147,6 +129,20 @@ def unsloth_minimax_m3_indexer_forward(self, hidden_states, position_embeddings,
             )
     # Within the budget: the exact skip (or upstream when the skip is off / not installed).
     return _INNER_INDEXER["minimax_m3_vl"](self, hidden_states, position_embeddings, past_key_values, position_ids)
+
+
+def unsloth_minimax_m3_compressed_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache = None, **kwargs):
+    """transformers 5.26+ indexer: chunked scoring when the keys span more than index_topk_blocks blocks."""
+    if sparse_indexer_chunked_enabled() and attention_mask is not None and attention_mask.ndim == 2:
+        # The count mask has one entry per key slot plus one; without a cache the keys are this call's tokens.
+        k_len = hidden_states.shape[1] if cache is None else attention_mask.shape[-1] - 1
+        if -(-k_len // self.block_size) > self.topk_blocks:
+            m = _MODELING["minimax_m3_vl"]
+            return _chunked(_sb.minimax_m3_select_blocks_compressed, _minimax_select_compressed_outside)(
+                self, hidden_states, position_embeddings, attention_mask, cache, m.apply_rotary_pos_emb,
+                m.select_topk_indices,
+            )
+    return _INNER_INDEXER["minimax_m3_vl"](self, hidden_states, position_embeddings, attention_mask, cache = cache, **kwargs)
 
 
 def unsloth_minimax_m3_sparse_attention_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values = None, **kwargs):
@@ -219,9 +215,18 @@ def patch_minimax_m3_sparse_flex():
         return
     attn = getattr(m, "MiniMaxM3VLAttention", None)
     indexer = getattr(m, "MiniMaxM3VLIndexer", None)
-    if attn is None or indexer is None or getattr(attn.forward, "_unsloth_sparse_flex", False):
+    if attn is None or indexer is None or any(
+        getattr(f, "_unsloth_sparse_flex", False) for f in (attn.forward, indexer.forward)
+    ):
         return
-    base = _indexer_base(indexer, "minimax_m3_vl", _skip.minimax_m3_indexer_forward, _skip.patch_minimax_m3_sparse_skip)
+    base = _indexer_base(
+        indexer, "minimax_m3_vl",
+        (_skip.minimax_m3_indexer_forward, _skip.minimax_m3_compressed_indexer_forward),
+        _skip.patch_minimax_m3_sparse_skip,
+    )
+    if base is not None and _minimax_compressed_layout(m, indexer, base[0]):
+        _install_minimax_compressed_indexer(m, indexer, base)
+        return
     if base is None or not _source_has(attn.forward, _MINIMAX_ATTN_NEEDLES) or not _source_has(base[0], _MINIMAX_INDEXER_NEEDLES):
         if UNSLOTH_ENABLE_LOGGING:
             logger.info("Unsloth: MiniMax M3 attention source differs from the supported layout; sparse flex not installed.")
@@ -252,12 +257,54 @@ def patch_minimax_m3_sparse_flex():
         logger.info("Unsloth: MiniMax M3 sparse attention runs on flex attention above the selection budget.")
 
 
+# transformers 5.26+ attention builds its mask from token ids, so only the indexer is patched there.
+_MINIMAX_COMPRESSED_NEEDLES = (
+    "idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)",
+    "scores = torch.matmul(idx_q.float(), idx_k.float().transpose(-1, -2))",
+    "scores = F.pad(scores, (0, pad), value=float(\"-inf\"))",
+    "block_scores = scores.unflatten(-1, (num_blocks, self.block_size)).amax(dim=-1)",
+    "if self.local_blocks > 0:",
+    "block_positions = torch.arange(block_scores.shape[-1], device=idx_k.device)",
+    "distance = query_positions[..., None] // self.block_size - block_positions",
+    "local = (distance >= 0) & (distance < self.local_blocks)",
+    "block_scores = block_scores.masked_fill(local[:, None] & (block_scores != float(\"-inf\")), float(\"inf\"))",
+)
+
+
+def _minimax_compressed_layout(m, indexer, upstream):
+    """The 5.26+ indexer layout that minimax_m3_select_blocks_compressed mirrors line by line."""
+    return (
+        getattr(indexer, "build_block_mask", None) is None
+        and callable(getattr(m, "select_topk_indices", None))
+        and callable(getattr(m, "apply_rotary_pos_emb", None))
+        and _skip._is_transformers_function(upstream, "minimax_m3_vl")
+        and _skip._has_lines(upstream, _skip._MINIMAX_COMPRESSED_SOURCE + _MINIMAX_COMPRESSED_NEEDLES)
+    )
+
+
+def _install_minimax_compressed_indexer(m, indexer, base):
+    _MODELING["minimax_m3_vl"] = m
+    publish_to_modeling_module(
+        m, unsloth_minimax_m3_compressed_indexer_forward = unsloth_minimax_m3_compressed_indexer_forward,
+    )
+
+    def indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache = None, past_key_values = None, **kwargs):
+        return unsloth_minimax_m3_compressed_indexer_forward(
+            self, hidden_states, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, **kwargs,
+        )
+
+    indexer._unsloth_original_forward, indexer._unsloth_inner_forward = base
+    _INNER_INDEXER["minimax_m3_vl"] = base[1]
+    indexer_forward._unsloth_sparse_flex = True
+    indexer.forward = indexer_forward
+    if UNSLOTH_ENABLE_LOGGING:
+        logger.info("Unsloth: MiniMax M3 indexer scores in query chunks above the selection budget (no flex on 5.26+).")
+
+
 TEMPORARY_PATCHES.append(patch_minimax_m3_sparse_flex)
 
 
-# --------------------------------------------------------------------------------------
-# DSA: DeepSeek V3.2 and GLM-MoE-DSA
-# --------------------------------------------------------------------------------------
 _DSA_ATTN_NEEDLES = (
     "key_states, value_states = self.expand_kv(k_pass, k_rot)",
     "attention_mask[:, 0, :, :],",
@@ -286,6 +333,21 @@ def unsloth_dsa_indexer_forward(self, hidden_states, q_resid, position_embedding
     # Within the budget: the exact skip (or upstream when the skip is off / not installed).
     return _INNER_INDEXER[family](
         self, hidden_states, q_resid, position_embeddings, attention_mask, position_ids, past_key_values,
+    )
+
+
+@torch.no_grad()
+def unsloth_dsa_compressed_indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, cache = None, **kwargs):
+    family = _DSA_FAMILY[type(self).__name__]
+    if sparse_indexer_chunked_enabled() and attention_mask.shape[-1] - 1 > self.index_topk:
+        m = _MODELING[family]
+        rope = getattr(m, _DSA_INDEXER_ROPE[family])
+        return _chunked(_sb.dsa_select_topk_compressed, _dsa_select_compressed_outside)(
+            self, hidden_states, q_resid, position_embeddings, attention_mask, cache, rope, m, family,
+        )
+    # Counts never exceed the mask's key span, so within it top-k keeps every visible key.
+    return _INNER_INDEXER[family](
+        self, hidden_states, q_resid, position_embeddings, attention_mask, cache = cache, **kwargs,
     )
 
 
@@ -391,14 +453,24 @@ def _patch_dsa_family(family, attn_name, indexer_name, attention_forward):
         return False
     attn = getattr(m, attn_name, None)
     indexer = getattr(m, indexer_name, None)
-    if attn is None or indexer is None or getattr(attn.forward, "_unsloth_sparse_flex", False):
+    if attn is None or indexer is None or any(
+        getattr(f, "_unsloth_sparse_flex", False) for f in (attn.forward, indexer.forward)
+    ):
         return False
     skip_forward, skip_installer = {
-        "deepseek_v32": (_skip.deepseek_v32_indexer_forward, _skip.patch_deepseek_v32_sparse_skip),
-        "glm_moe_dsa": (_skip.glm_moe_dsa_indexer_forward, _skip.patch_glm_moe_dsa_sparse_skip),
+        "deepseek_v32": (
+            (_skip.deepseek_v32_indexer_forward, _skip.deepseek_v32_compressed_indexer_forward),
+            _skip.patch_deepseek_v32_sparse_skip,
+        ),
+        "glm_moe_dsa": (
+            (_skip.glm_moe_dsa_indexer_forward, _skip.glm_moe_dsa_compressed_indexer_forward),
+            _skip.patch_glm_moe_dsa_sparse_skip,
+        ),
     }[family]
     base = _indexer_base(indexer, family, skip_forward, skip_installer)
     rope = getattr(m, _DSA_INDEXER_ROPE[family], None)
+    if base is not None and rope is not None and _dsa_compressed_layout(m, base[0], family):
+        return _install_dsa_compressed_indexer(family, m, indexer, base)
     if (
         base is None
         or rope is None
@@ -450,13 +522,59 @@ def _patch_dsa_family(family, attn_name, indexer_name, attention_forward):
     return True
 
 
+# 5.26+ DSA: only the indexer is patched (compacted keys, count masks); the attention builds its mask from topk indices and stays upstream.
+_DSA_COMPRESSED_KEY_NEEDLES = (
+    "q = self.wq_b(q_resid).view(batch_size, seq_len, self.n_heads, self.head_dim)",
+    "q_rot, q_pass = torch.split(q, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)",
+    "k = self.k_norm(self.wk(hidden_states)).unsqueeze(2)",
+    "k_rot, k_pass = torch.split(k, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)",
+    "q = torch.cat([q_rot, q_pass], dim=-1)",
+    "k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)",
+    # transformers after 5.27.1 writes the same product as an einsum.
+    (
+        "scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))",
+        'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())',
+    ),
+    "scores = F.relu(scores * self.softmax_scale)",
+    "weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()",
+    "weights = weights * self.n_heads**-0.5",
+    "scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)",
+)
+
+
+def _dsa_compressed_layout(m, upstream, family):
+    rope_line = f"q_rot, k_rot = {_DSA_INDEXER_ROPE[family]}(q_rot, k_rot, cos, sin, unsqueeze_dim=2)"
+    return _skip._dsa_compressed_layout_ok(m, upstream) and _skip._has_lines(
+        upstream, _DSA_COMPRESSED_KEY_NEEDLES + (rope_line,)
+    )
+
+
+def _install_dsa_compressed_indexer(family, m, indexer, base):
+    _MODELING[family] = m
+    publish_to_modeling_module(m, unsloth_dsa_compressed_indexer_forward = unsloth_dsa_compressed_indexer_forward)
+
+    def indexer_forward(self, hidden_states, q_resid, position_embeddings, attention_mask, cache = None, past_key_values = None, **kwargs):
+        return unsloth_dsa_compressed_indexer_forward(
+            self, hidden_states, q_resid, position_embeddings, attention_mask,
+            past_key_values if cache is None else cache, **kwargs,
+        )
+
+    indexer._unsloth_original_forward, indexer._unsloth_inner_forward = base
+    _INNER_INDEXER[family] = base[1]
+    indexer_forward._unsloth_sparse_flex = True
+    indexer.forward = indexer_forward
+    if UNSLOTH_ENABLE_LOGGING:
+        logger.info(f"Unsloth: {family} DSA indexer scores in query chunks above the selection budget (no flex on 5.26+).")
+    return "indexer"
+
+
 def patch_dsa_sparse_flex():
     for family, attn_name, indexer_name, fn in (
         ("deepseek_v32", "DeepseekV32Attention", "DeepseekV32Indexer", unsloth_deepseek_v32_sparse_attention_forward),
         ("glm_moe_dsa", "GlmMoeDsaAttention", "GlmMoeDsaIndexer", unsloth_glm_moe_dsa_sparse_attention_forward),
     ):
         try:
-            if _patch_dsa_family(family, attn_name, indexer_name, fn) and UNSLOTH_ENABLE_LOGGING:
+            if _patch_dsa_family(family, attn_name, indexer_name, fn) is True and UNSLOTH_ENABLE_LOGGING:
                 logger.info(f"Unsloth: {family} sparse attention runs on flex attention above the selection budget.")
         except Exception as error:
             logger.warning(f"Unsloth: could not install {family} sparse flex attention: {error}")

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""UNSLOTH_COMPILE_DISABLE must reach the three bare @torch.compile helpers in rl_replacements.py,
-which ran at import before the compiler's gates; the shape bug is not fixed."""
 
 import re
 import os
@@ -35,7 +19,7 @@ FUNCS = [
 
 
 def _probe(value):
-    """Subprocess needed: the flag is read at import and sys.modules then caches the module."""
+    """The flag is read at import, so probe in a subprocess."""
     script = textwrap.dedent("""
         import json, torch
         import unsloth_zoo.rl_replacements as R
@@ -59,7 +43,6 @@ def _probe(value):
 
 
 def test_the_helpers_are_compiled_by_default():
-    """The change adds an off switch, not off-by-default: if this fails, every GRPO run just got slower."""
     got = _probe("0")
     assert all(v is True for v in got.values()), got
 
@@ -70,7 +53,6 @@ def test_the_flag_turns_them_off():
 
 
 def test_partial_also_turns_them_off():
-    """compiler.py treats 'partial' as compile-off (it only skips the source rewrites for '1'), so the helpers must honour it as well."""
     got = _probe("partial")
     assert all(v is False for v in got.values()), got
 
@@ -86,14 +68,11 @@ def test_an_unset_flag_behaves_like_zero():
     assert "COMPILED True" in r.stdout, (r.stdout[-1500:], r.stderr[-2000:])
 
 
-# ---- the source, so the fix cannot be half-applied -----------------------
-
 def _src():
     return (ROOT / "unsloth_zoo" / "rl_replacements.py").read_text(encoding="utf-8")
 
 
 def test_no_bare_torch_compile_decorator_remains():
-    """A fourth helper with a bare decorator would reintroduce the gap."""
     src = _src()
     bare = [n for n, line in enumerate(src.splitlines(), 1)
             if line.strip().startswith("@torch.compile")]
@@ -101,7 +80,6 @@ def test_no_bare_torch_compile_decorator_remains():
 
 
 def test_the_generated_code_string_is_left_alone():
-    """One `@torch.compile(...)` lives inside a string emitted as generated source; rewriting it would call a helper that module does not import."""
     assert ('"@torch_compile_with_fallback(dynamic = True, fullgraph = True, '
             'options = torch_compile_options)\\n"') in _src()
 
@@ -111,7 +89,6 @@ def _common_src():
 
 
 def test_the_helper_falls_back_to_identity_not_to_none():
-    """The helper falls back to identity; returning None would replace the function with None and fail at call time rather than at import."""
     src = _common_src()
     i = src.index("def _maybe_compile(")
     body = src[i:]
@@ -119,7 +96,6 @@ def test_the_helper_falls_back_to_identity_not_to_none():
 
 
 def test_the_flag_comes_from_the_shared_definition():
-    """Re-reading os.environ in either place would drift from compiler.py."""
     src = _src()
     assert not re.search(r"(environ\.get|environ\[|getenv)\(?\s*[\"']UNSLOTH_COMPILE_DISABLE", src), (
         "read it via _maybe_compile or the shared temporary_patches.common flag"
@@ -134,8 +110,7 @@ def test_the_flag_comes_from_the_shared_definition():
 
 
 def test_the_helper_is_not_defined_beside_its_callers():
-    """_maybe_compile must not sit beside its callers: the compiler copies decorated source into generated trainer
-    modules, where a name from rl_replacements does not resolve; every SFT run silently fell back to plain trl."""
+    """Copied into generated trainers, a helper defined in rl_replacements would not resolve."""
     assert "def _maybe_compile(" not in _src()
     assert "def _maybe_compile(" in _common_src()
 

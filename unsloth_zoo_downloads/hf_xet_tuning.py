@@ -19,6 +19,8 @@ HF_XET_HIGH_PERFORMANCE raises the cap to 64GB, so bounding memory needs it off;
 
 from __future__ import annotations
 
+import functools
+import glob
 import logging
 import os
 import re
@@ -79,6 +81,7 @@ def _read_first_line(path: Path) -> Optional[str]:
 
 # Module constant so tests can point the whole layer at a fixture tree.
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_SELF_MOUNTINFO = "/proc/self/mountinfo"
 
 
 def _proc_self_cgroup() -> list[str]:
@@ -90,10 +93,42 @@ def _proc_self_cgroup() -> list[str]:
         return []
 
 
+# Same rule as cgroup_path_in_mount in unsloth/_cgroup_path.py and Studio's utils/host_memory.py.
+@functools.lru_cache(maxsize = None)
+def cgroup_path_in_mount(root: str, relative: str) -> str:
+    """``relative`` as the mount at ``root`` shows it, which differs when the mount does not start at the cgroup root;
+    ``relative`` if nothing better is known."""
+    base = "/"
+    try:
+        point = os.path.realpath(root)
+        with open(PROC_SELF_MOUNTINFO, encoding = "utf-8", errors = "surrogateescape") as f:
+            for line in f:
+                fields = line.split(" ")
+                if fields[4] == point:
+                    base = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[3])
+    except (OSError, IndexError):
+        return relative
+    if relative == base or relative.startswith(base.rstrip("/") + "/"):
+        return relative[len(base.rstrip("/")) :] or "/"
+    if base.strip("/.") == "":
+        # "/../..": our group is two levels down under a name the namespace hides; find the one listing our pid.
+        pid = str(os.getpid())
+        name = glob.escape(relative.rstrip("/")) + "/cgroup.procs"
+        for procs in glob.iglob(glob.escape(root) + "/*" * base.count("..") + name):
+            try:
+                with open(procs, encoding = "utf-8") as f:
+                    if pid in f.read().split():
+                        return os.path.normpath(os.path.dirname(procs))[len(root) :]
+            except OSError:
+                continue
+    return relative
+
+
 def _walk_to_root(root: Path, rel: Optional[str]) -> list[Path]:
     """``root/rel`` and every ancestor up to *root*, innermost first: a parent slice's limit binds too."""
     dirs: list[Path] = []
-    if rel and rel != "/":
+    rel = cgroup_path_in_mount(str(root), rel or "/")
+    if rel != "/":
         current = root / rel.lstrip("/")
         while True:
             dirs.append(current)

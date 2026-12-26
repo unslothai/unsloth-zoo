@@ -1,6 +1,4 @@
-"""Real openai_harmony renderer tests for encode_conversations_with_harmony, asserting decoded output; the stubbed
-companion module only checks Message construction. Skipped if harmony or the gpt-oss encoding (vocab fetch) is
-unavailable."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -31,7 +29,6 @@ def _package_shell(name, path):
 
 @pytest.fixture()
 def gpt_oss_module():
-    # Mirrors the stubbed test module's import strategy so the submodule imports standalone, without a full unsloth install.
     if "unsloth_zoo" in sys.modules or importlib.util.find_spec("unsloth") is not None:
         try:
             module = importlib.import_module(_MODULE_NAME)
@@ -76,8 +73,7 @@ def _decode(messages, gpt_oss_module, **kwargs):
 
 
 def test_renderer_drops_analysis_before_final_by_default(real_encoding):
-    # Characterizes upstream: with default auto_drop_analysis, an analysis message before a final one in the last
-    # assistant turn is dropped; disabling it keeps it, so reasoning is absent by default.
+    # Upstream auto_drop_analysis drops analysis before a final in the last assistant turn.
     Role = openai_harmony.Role
     Message = openai_harmony.Message
     Conversation = openai_harmony.Conversation
@@ -103,8 +99,7 @@ def test_renderer_drops_analysis_before_final_by_default(real_encoding):
 
 
 def test_thinking_with_content_preserves_answer(real_encoding, gpt_oss_module):
-    # The issue 246 contract: the content answer must survive on the final channel; Harmony's default auto_drop_analysis
-    # drops reasoning before a final, which is intended.
+    # Harmony dropping reasoning before a final is intended; the answer must survive.
     decoded = _decode(
         [{"role": "assistant", "thinking": "REASON_SENTINEL", "content": "ANSWER_SENTINEL"}],
         gpt_oss_module,
@@ -113,7 +108,6 @@ def test_thinking_with_content_preserves_answer(real_encoding, gpt_oss_module):
 
 
 def test_thinking_only_preserves_reasoning(real_encoding, gpt_oss_module):
-    # A pure-reasoning turn ends in an analysis message with no trailing final, so the reasoning survives rendering.
     decoded = _decode(
         [{"role": "assistant", "thinking": "REASON_SENTINEL"}],
         gpt_oss_module,
@@ -122,7 +116,6 @@ def test_thinking_only_preserves_reasoning(real_encoding, gpt_oss_module):
 
 
 def test_thinking_with_tool_calls_keeps_tool_call(real_encoding, gpt_oss_module):
-    # Guards against an unconditional continue dropping the tool call of a turn that has both thinking and a tool call.
     decoded = _decode(
         [{
             "role": "assistant",

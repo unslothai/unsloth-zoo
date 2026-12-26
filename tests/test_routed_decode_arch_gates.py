@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Per-arch decode routing, capability faked: sm75 (T4) routes 16-bit MoE for one-token decode only (grouped_mm wins
-from 4 tokens up on torch 2.10 and 2.14); stacked NF4 routing wins or ties at every size and keeps its sm80+ limits."""
 
 import os
 
@@ -97,7 +81,7 @@ def test_16bit_routed_moe_t4_routes_one_token_only(cap, dtype, T, fake_cap, monk
     x, idx, w = _route(T, dtype)
     with torch.no_grad():
         out = MR.routed_moe_forward(ex, x, idx, w)
-    # bf16 never routes below sm80 (no bf16 tensor cores); fp16 routes one-token decode there.
+    # bf16 never routes below sm80 (no bf16 tensor cores).
     routed = cap[0] >= 8 or (T == 1 and dtype == torch.float16)
     assert (out is not None) == routed, f"sm{cap[0]}{cap[1]} {dtype}: routed={out is not None}, want {routed}"
     assert bool(calls) == routed
@@ -116,7 +100,6 @@ def test_gpt_oss_16bit_routed_eligible_t4_one_token_only(cap, dtype, T, fake_cap
 
 @pytest.mark.parametrize("cap", [(7, 5), (8, 0), (10, 0)], ids = lambda c: "sm%d%d" % c)
 def test_stacked_nf4_routing_is_kept_on_t4(cap, fake_cap, monkeypatch):
-    # NF4 routed decode wins or ties the dequant + grouped_mm fallback on T4 too: no arch gate.
     bnb = pytest.importorskip("bitsandbytes")
     fake_cap(cap)
     monkeypatch.setenv("UNSLOTH_MOE_ROUTED_KERNEL", "1")
@@ -137,7 +120,7 @@ def test_stacked_nf4_routing_is_kept_on_t4(cap, fake_cap, monkeypatch):
 
 from unsloth_zoo._vendored.vllm import gdn_replayssm_decode as GDN  # noqa: E402
 
-# Upstream vllm-project/vllm 48792 table, unchanged off T4; T4 uses (32, 1, 1, 4), measured faster than (64, 1, 3, 2) on Colab T4 with torch 2.10 and 2.14.
+# Upstream vllm-project/vllm 48792 table, unchanged except for T4.
 GDN_EXPECTED = {
     (7, 5): (32, 1, 1, 4),
     (8, 0): (64, 1, 3, 2), (8, 6): (64, 1, 3, 2), (8, 9): (64, 1, 3, 2), (9, 0): (64, 1, 3, 2),
@@ -180,7 +163,6 @@ def _gdn_inputs(B, dtype, L = 16, H_ = 2, HV = 4, K = 128, V = 128, seed = 0):
 
 @pytest.mark.parametrize("B", [1, 8, 33])
 def test_gdn_replayssm_t4_config_matches_upstream_config(B, fake_gdn_cap, monkeypatch):
-    # The T4 entry is only a launch shape: same outputs and checkpoint as the upstream config.
     calls = []
     real = GDN.get_replayssm_config
     monkeypatch.setattr(GDN, "get_replayssm_config", lambda *a, **k: calls.append(real(*a, **k)) or calls[-1])

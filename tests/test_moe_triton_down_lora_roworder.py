@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Down-LoRA delta must scatter through gather_indices; permute_y=True keeps token order."""
 
 import sys
 import types
@@ -38,7 +23,7 @@ def _reference_grouped_gemm(
     permute_y=False,
     **kwargs,
 ):
-    """Pure-torch reference grouped GEMM: permute_x gathers token-order rows into expert-sorted order, permute_y scatters the sorted output back to token order."""
+    """permute_x gathers rows into expert order; permute_y scatters back to token order."""
     if permute_x:
         X = X[gather_indices // topk]
     outputs, start = [], 0
@@ -96,7 +81,7 @@ def _build_experts(num_experts, hidden, intermediate):
     )
     experts.down_proj = nn.Parameter(torch.randn(num_experts, hidden, intermediate))
     experts.act_fn = F.silu
-    # Pre-set so the forward skips the CUDA autotune / empty_cache branch.
+    # Pre-set configs skip the CUDA autotune / empty_cache branch.
     experts._unsloth_moe_configs = (intermediate, (None, None, None), (None, None, None))
     return experts
 
@@ -123,8 +108,7 @@ _TRITON_CALLS = []
 
 @pytest.fixture(autouse=True)
 def _reaches_the_triton_path():
-    """A test that set up the fake kernels must have run them: a silent fallback to the eager or native path would
-    still match the reference numerically and pass without testing the row order at all."""
+    """A silent fallback would match the reference without testing row order."""
     _TRITON_CALLS.clear()
     yield
     if _TRITON_CALLS:
@@ -133,7 +117,7 @@ def _reaches_the_triton_path():
 
 def _setup(monkeypatch):
     _TRITON_CALLS[:] = [_install_fake_unsloth_kernels(monkeypatch)]
-    # CPU tensors would run the eager loop; these tests are about the Triton path's row order, so let them reach it.
+    # Let CPU tensors reach the Triton path instead of the eager loop.
     monkeypatch.setattr(moe_utils, "_triton_moe_tensors_on_gpu", lambda module, hidden_states: True)
     monkeypatch.setattr(moe_utils, "native_moe_grouped_mm", moe_utils._manual_grouped_mm)
 
@@ -142,7 +126,7 @@ def _setup(monkeypatch):
 
     torch.manual_seed(0)
     experts = _build_experts(num_experts, hidden, intermediate)
-    # Dims must be multiples of 16, else forward_triton_grouped_gemm routes to the native fallback (ref 2057) and these row-order tests stop reaching Triton.
+    # Dims must be multiples of 16, or the Triton GEMM falls back to native.
     assert moe_utils._triton_grouped_gemm_dims_supported(experts, hidden)
     first = torch.randn(num_experts, intermediate, rank)
     second = torch.randn(num_experts, rank, hidden)
@@ -152,7 +136,7 @@ def _setup(monkeypatch):
     top_k_index = torch.randint(0, num_experts, (num_tokens, top_k))
     top_k_weights = torch.softmax(torch.randn(num_tokens, top_k), dim=-1)
 
-    # Guard: the routing must actually permute rows, else the bug can't bite.
+    # Routing must permute rows, else the bug cannot show.
     _, gather_indices = moe_utils._get_routing_indices(top_k_index, num_experts)
     assert not torch.equal(gather_indices, torch.arange(num_tokens * top_k))
 
@@ -193,7 +177,6 @@ def test_down_lora_grads_match_reference(monkeypatch):
 
 
 def test_down_lora_promotes_a_wider_scaling_tensor(monkeypatch):
-    """A non-0-dim `scaling` promotes the delta past the output dtype, which index_add_ rejects."""
     experts, first, second, _, X, top_k_index, top_k_weights = _setup(monkeypatch)
 
     experts._unsloth_lora_down_proj = (first, second, 0.5)
@@ -208,7 +191,6 @@ def test_down_lora_promotes_a_wider_scaling_tensor(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_down_lora_matches_reference_on_real_kernels():
-    """Same check against the real kernel, whose permute semantics the tests above assume."""
     pytest.importorskip("unsloth.kernels.moe.grouped_gemm.interface")
     from unsloth.kernels.moe.grouped_gemm.kernels.tuning import (
         KernelConfigBackward_dW,
@@ -230,7 +212,7 @@ def test_down_lora_matches_reference_on_real_kernels():
     experts.down_proj = nn.Parameter(
         (torch.randn(num_experts, hidden, intermediate, device=device) * 0.2).to(dtype)
     )
-    # Reduction dims must stay multiples of the 32-wide K block the kernel asserts on.
+    # Reduction dims must be multiples of the kernel's 32-wide K block.
     configs = lambda: (KernelConfigForward(), KernelConfigBackward_dX(), KernelConfigBackward_dW())
     experts._unsloth_moe_configs = (intermediate, configs(), configs())
 
@@ -260,7 +242,6 @@ def test_down_lora_matches_reference_on_real_kernels():
     out.float().sum().backward()
     ref.sum().backward()
 
-    # bf16 rounds at every stage, so allow 2% of the reference range.
     def check(got, want):
         assert (got.float() - want).abs().max() <= 0.02 * want.abs().max()
 

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A grouped_mm that serves one fp16 expert but refuses bf16 multi-expert (Windows wheels) must not be selected; a
-later refusal falls back once; an OOM never latches. CPU only."""
 
 import pytest
 import torch
@@ -174,7 +158,7 @@ def test_stand_in_forces_triton_for_every_kind(fresh):
     if moe_grouped_fp16.triton is None or mu._GROUPED_MM_TRITON_OP is None:
         pytest.skip("needs triton and the grouped_mm_triton op")
     fresh.setattr(mu, "is_rocm_torch", lambda torch_module: False)
-    for kind in ("lora", "many", "few", "dw", "dw_few"):
+    for kind in ("lora", "many", "mid", "few", "dw", "dw_few"):
         assert mu._triton_grouped_mm_policy(0, kind, None, None, None) == 0
         assert mu._triton_grouped_mm_policy(0, kind, None, None, None, True) == -1
         assert mu._triton_grouped_mm_policy(0, kind, "0", None, None, True) == 0
@@ -255,11 +239,16 @@ def test_probe_opt_out_restores_the_single_expert_check(fresh):
 
 
 def test_an_oom_in_the_probe_is_no_verdict(fresh):
+    oom = [True]
     def grouped_mm(x, w, offs = None):
-        if offs.numel() > 1:
+        if offs.numel() > 1 and oom[0]:
             raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 MiB")
         return _reference_grouped_mm(x, w, offs)
     fresh.setattr(torch, "_grouped_mm", grouped_mm, raising = False)
+    assert mu._check_torch_grouped_mm_supported() is False
+    assert mu._TORCH_GROUPED_MM_SUPPORTED is None
+    assert mu._GROUPED_MM_TRAINING_PROBE_FAILURE is None
+    oom[0] = False
     assert mu._check_torch_grouped_mm_supported() is True
     assert mu._GROUPED_MM_TRAINING_PROBE_FAILURE is None
 

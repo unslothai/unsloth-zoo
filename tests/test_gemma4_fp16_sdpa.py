@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Forced float32 Gemma-4 attention on CUDA runs SDPA on float16 q / k / v, within float16 tolerance of float32."""
 
 import pytest
 import torch
@@ -18,9 +17,9 @@ S, HIDDEN, HEAD_DIM = 48, 64, 32
 def gemma4(monkeypatch):
     module = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
     monkeypatch.setattr(patch_utils, "UNSLOTH_COMPILE_DISABLE", True)
-    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda: False, raising=False)  # a T4: the float16 operands engage
+    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda device=None: False, raising=False)  # a T4: the float16 operands engage
     original = module.Gemma4TextAttention.forward
-    for patched_module, prefix in patches._gemma4_text_variants("TextAttention"):  # Unified shares the patch
+    for patched_module, prefix in patches._gemma4_text_variants("TextAttention"):
         cls = getattr(patched_module, prefix + "TextAttention")
         monkeypatch.setattr(cls, "forward", cls.forward)
     return module, original
@@ -75,7 +74,7 @@ def _capture(monkeypatch):
     return seen
 
 
-# Each path vs a float64 forward: fp16 operands well under the bf16 forward's error, within 2x float32's.
+# Against float64, fp16 operands must beat the bf16 forward and stay within 2x float32's error.
 @pytest.mark.parametrize("head_dim", [32, 512])
 @pytest.mark.parametrize("lengths", [None, [16, 16, 8, 8]])
 @pytest.mark.parametrize("layer", [0, 1])
@@ -100,7 +99,7 @@ def test_forced_float32_attention_runs_float16_sdpa_within_tolerance(gemma4, mon
     def against_float64(dtype, outs=None):
         exact = _attention(gemma4, layer, dtype, head_dim).double()
         ref = _run(gemma4, exact, inputs.double().requires_grad_(), layer, lengths, head_dim, packed=False)
-        if outs is None:  # the upstream forward in this dtype on the same inputs
+        if outs is None:
             outs = _run(gemma4, _attention(gemma4, layer, dtype, head_dim),
                         inputs.to(dtype).requires_grad_(), layer, lengths, head_dim, packed=False)
         return [_rel_err(a, r) for a, r in zip([outs[0], *outs[1]], [ref[0], *ref[1]])]
@@ -118,7 +117,7 @@ def test_float16_request_on_a_bfloat16_gpu_keeps_float32_operands(gemma4, monkey
     gemma4, original = gemma4
     monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", "1")
     monkeypatch.delenv("UNSLOTH_GEMMA4_FP16_SDPA", raising=False)
-    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda: True, raising=False)
+    monkeypatch.setattr(patches, "_gemma4_native_bf16", lambda device=None: True, raising=False)
     seen = _capture(monkeypatch)
     patches.patch_Gemma4TextAttention()
     for layer in (0, 1):
@@ -144,7 +143,7 @@ _MASKED_ROWS = [0, 5, 30]
 
 def _mask_with_empty_rows(kind):
     allowed = torch.ones(S, S, dtype=torch.bool).tril()
-    allowed[_MASKED_ROWS] = False  # fully masked query rows
+    allowed[_MASKED_ROWS] = False
     if kind == "bool":
         return allowed[None, None].cuda()
     fill = float("-inf") if kind == "-inf" else torch.finfo(torch.float32).min

@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A rollout-rejected token must not reach the policy ratio (verl: response_mask *= keep)."""
 import math
 
 import pytest
@@ -89,7 +75,6 @@ def _keep(new, old, sampling, mask, parsed, bypass):
 
 
 def test_sequence_ratio_leaves_out_rejected_token():
-    # Token 2 rejected; main leaked it into the shared GSPO ratio.
     new = torch.tensor([[-1.0, -1.0]], requires_grad = True)
     old = torch.tensor([[-1.0, -1.0]])
     sampling = torch.tensor([[-1.0, -2.0]])
@@ -103,7 +88,7 @@ def test_sequence_ratio_leaves_out_rejected_token():
 @pytest.mark.parametrize("level", ["token", "sequence"])
 @pytest.mark.parametrize("gap", [100.0, 1e4])
 def test_trainable_gap_on_rejected_token_has_finite_grad(level, gap):
-    # exp(new - old) on the rejected token overflows float32; main gave grad nan.
+    # exp(new - old) on the rejected token overflows float32.
     new = torch.tensor([[-1.0, -1.0]], requires_grad = True)
     old = torch.tensor([[-1.0, -1.0 - gap]])
     sampling = torch.tensor([[-1.0, -2.0 - gap]])

@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Unified-memory GPUs (gfx1150/1151, GB10) keep checkpointed inputs on device, not host RAM."""
 import contextlib
 
 import pytest
@@ -24,7 +23,6 @@ GIB = 1024 ** 3
 
 
 def _install(monkeypatch, props_list, hip = None, carveout = 512 * 1024 ** 2, platform = "linux"):
-    """carveout: what the sysfs / Windows probe reports for the integrated parts (None = unreadable)."""
     monkeypatch.delenv(D.KEEP_ON_DEVICE_ENV, raising = False)
     monkeypatch.setattr(torch.version, "hip", hip, raising = False)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: len(props_list))
@@ -35,21 +33,20 @@ def _install(monkeypatch, props_list, hip = None, carveout = 512 * 1024 ** 2, pl
 
 
 @pytest.mark.parametrize("props, hip, expect", [
-    # Strix Halo with the flag left unset (ROCm < 6.2 left it unassigned): the arch name decides.
+    # ROCm < 6.2 left is_integrated unassigned, so the arch name decides.
     (_Props("Radeon 8060S Graphics", "gfx1151:xnack-", is_integrated = 0), "6.1.40091", True),
     (_Props("Radeon 890M", "gfx1150", is_integrated = 1), "7.2.0", True),
-    # A discrete card with a garbage flag on old ROCm is not trusted.
+    # Old ROCm's integrated flag is not trusted for a discrete card.
     (_Props("Radeon RX 7900 XTX", "gfx1100", is_integrated = 1), "6.1.40091", False),
     (_Props("Radeon RX 7900 XTX", "gfx1100", is_integrated = 0), "7.2.0", False),
-    # MI300A-style: discrete arch name, flag set on a ROCm that fills it in.
     (_Props("AMD Instinct MI300A", "gfx942:sramecc+:xnack-", is_integrated = 1), "7.0.1", True),
     (_Props("AMD Instinct MI300X", "gfx942:sramecc+:xnack-", is_integrated = 0), "7.0.1", False),
     (_Props("NVIDIA GB10", is_integrated = 1), None, True),
-    (_Props("NVIDIA GB10"), None, True),  # wheel without the field
+    (_Props("NVIDIA GB10"), None, True),
     (_Props("Orin", integrated = 1), None, True),
     (_Props("NVIDIA H100 80GB HBM3", is_integrated = 0), None, False),
     (_Props("Tesla T4"), None, False),
-    # The driver says discrete: a name that merely contains a unified-part marker must not override it.
+    # A discrete verdict from the driver must beat a unified-part name marker.
     (_Props("NVIDIA GB100", is_integrated = 0), None, False),
     (_Props("NVIDIA Thor-X", integrated = 0), None, False),
 ])
@@ -58,19 +55,17 @@ def test_integrated_part_detection(monkeypatch, props, hip, expect):
         props.total_memory = 100 * GIB
     _install(monkeypatch, [props], hip)
     assert D.device_is_integrated_part(0) is expect
-    # Small (512 MiB) carve-out as on the gfx1151 CI boxes: every integrated part shares host RAM.
+    # A small carve-out means the integrated part shares host RAM.
     assert D.device_shares_host_memory(0) is expect
     assert D.unified_memory_device_indices() == (frozenset({0}) if expect else frozenset())
 
 
-# Measured on the gfx1151 CI boxes (Radeon 8060S, 128 GiB): Linux carve-out 512 MiB, torch total_memory 100 GiB
-# (allocations land in GTT, MemAvailable drops 1:1); Windows 11 hidden RAM 0.92e9 B, total_memory 82.45e9 B.
 @pytest.mark.parametrize("platform, carveout, total, pool", [
-    ("linux", 512 * 1024 ** 2, 100 * GIB, "shared"),         # CI box, Linux
-    ("win32", 920_000_000, 82_450_841_600, "shared"),         # CI box, Windows 11
-    ("linux", 16 * GIB, 100 * GIB, "shared"),                # 16 GiB carve-out: most of the budget is GTT
-    ("linux", 64 * GIB, 64 * GIB, "carveout"),               # BIOS 64 GiB: allocations come from the carve-out
-    ("linux", 96 * GIB, 112 * GIB, "carveout"),              # 96 GiB carve-out even if GTT is counted on top
+    ("linux", 512 * 1024 ** 2, 100 * GIB, "shared"),
+    ("win32", 920_000_000, 82_450_841_600, "shared"),
+    ("linux", 16 * GIB, 100 * GIB, "shared"),                # Most of the budget is GTT.
+    ("linux", 64 * GIB, 64 * GIB, "carveout"),
+    ("linux", 96 * GIB, 112 * GIB, "carveout"),
     ("win32", 96 * GIB, 110 * GIB, "carveout"),
     ("linux", None, 100 * GIB, "unknown"),                   # no sysfs (container): keep the offload
     ("win32", None, 80 * GIB, "unknown"),
@@ -97,7 +92,6 @@ def test_discrete_pool(monkeypatch):
 
 
 def test_sysfs_carveout_matched_by_pci_bus(tmp_path):
-    # Two amdgpu cards: the iGPU at 0000:c3:00.0 (bus 195) with 512 MiB, a dGPU at 0000:03:00.0 with 24 GiB.
     for card, address, vram in (("card0", "0000:03:00.0", 24 * GIB), ("card1", "0000:c3:00.0", 512 * 1024 ** 2)):
         real = tmp_path / "devices" / address
         real.mkdir(parents = True)
@@ -105,7 +99,7 @@ def test_sysfs_carveout_matched_by_pci_bus(tmp_path):
         (tmp_path / card).mkdir()
         try:
             (tmp_path / card / "device").symlink_to(real)
-        except OSError as e:  # Windows without the symlink privilege; the sysfs probe is Linux only anyway
+        except OSError as e:  # Windows may lack symlink privilege; the sysfs probe is Linux only.
             pytest.skip(f"no symlinks here: {e}")
     assert D._amdgpu_sysfs_vram_total(_Props(pci_bus_id = 195), root = str(tmp_path)) == 512 * 1024 ** 2
     assert D._amdgpu_sysfs_vram_total(_Props(pci_bus_id = 3), root = str(tmp_path)) == 24 * GIB
@@ -114,7 +108,6 @@ def test_sysfs_carveout_matched_by_pci_bus(tmp_path):
 
 
 def test_mixed_box_only_selects_the_integrated_device(monkeypatch):
-    # A Ryzen desktop with its iGPU visible next to a Radeon card: the discrete card keeps offloading.
     _install(monkeypatch, [_Props("Radeon RX 7900 XTX", "gfx1100", is_integrated = 0, total_memory = 24 * GIB),
                            _Props("AMD Radeon Graphics", "gfx1036", is_integrated = 1, total_memory = 32 * GIB)],
              "7.2.0")
@@ -159,7 +152,7 @@ def G(monkeypatch):
              "GPU_BUFFER_DTYPE")
     saved = {n: getattr(G, n, None) for n in names}
     G.initialize_unsloth_gradient_checkpointing(torch.float32)
-    # Plenty of device memory unless a test says otherwise; counts the (driver) reads.
+    # _test_free_reads counts the driver reads.
     G._test_free_reads = []
 
     def _free(i):
@@ -203,7 +196,7 @@ def _grads(G, ckpt):
     g = torch.Generator().manual_seed(0)
     ws = [(torch.randn(H, H, generator = g) / H ** 0.5).requires_grad_() for _ in range(L)]
     x = torch.randn(2, S, H, generator = g).requires_grad_()
-    for step in range(2):  # FIRST_PASS, then the steady state that skips the last layer
+    for step in range(2):  # Step 2 is the steady state that skips the last layer.
         h = x * 1.0
         for w in ws:
             f = (lambda w: lambda h: h + torch.tanh(h @ w))(w)
@@ -215,7 +208,7 @@ def _grads(G, ckpt):
 
 
 def test_discrete_device_still_offloads(G, monkeypatch):
-    # CPU tensors have device.index None; an empty set means nothing keeps on device.
+    # CPU tensors have device.index None.
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset())
     ref = _grads(G, ckpt = False)
     got = _grads(G, ckpt = True)
@@ -244,7 +237,7 @@ def test_unified_skips_initial_pinned_pool(G, monkeypatch):
 def test_non_reentrant_offloader_keeps_unified(G, monkeypatch):
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset({None}))
     off = G.NonReentrantActivationOffloader()
-    monkeypatch.setattr(off, "_on_host", lambda x: False)  # pretend the CPU tensor is a device tensor
+    monkeypatch.setattr(off, "_on_host", lambda x: False)  # Pretend the CPU tensor is on the device.
     x = torch.randn(4, 8, requires_grad = True)
     packed = off.pack(x)
     assert packed[0] is None and packed[1].data_ptr() == x.data_ptr()
@@ -260,16 +253,16 @@ def test_free_memory_is_read_rarely_when_there_is_room(G, monkeypatch):
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset({None}))
     _grads(G, ckpt = True)
     assert G._test_leases == []
-    assert len(G._test_free_reads) == 1  # one read for 2 steps x 5 layers
+    assert len(G._test_free_reads) == 1
 
 
 def test_low_device_memory_falls_back_to_offload(G, monkeypatch):
-    # Headroom is max(2 GiB, 5% of total): with free = headroom + 2.5 inputs, the first inputs stay, the rest offload.
+    # Headroom plus 2.5 inputs: the first inputs stay, the rest offload.
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset({None}))
     total = 16 << 30
     headroom = max(G.KEEP_ON_DEVICE_HEADROOM_MIN, int(total * G.KEEP_ON_DEVICE_HEADROOM_FRAC))
     start = headroom + int(2.5 * _layer_input_bytes())
-    # The driver sees every input kept so far still allocated: each read reports one more layer used.
+    # Each driver read reports one more layer used.
     G._test_free = lambda n: (start - (n - 1) * _layer_input_bytes(), total)
     ref = _grads(G, ckpt = False)
     got = _grads(G, ckpt = True)
@@ -307,26 +300,24 @@ def test_non_reentrant_offloader_low_memory_offloads(G, monkeypatch):
     monkeypatch.setattr(off, "_streamable", lambda x: False)
     x = torch.randn(4, 8, requires_grad = True)
     packed = off.pack(x)
-    assert packed[0] is not None  # offloaded (eager copy), not kept
+    assert packed[0] is not None
     assert off.stats["kept_unified"] == 0
 
 
 def test_allocator_growth_between_reads_is_counted(G, monkeypatch):
-    # Optimizer moments (or anything torch allocates) after a read shrink the projection without another driver read.
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset({None}))
     allocated = [0]
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda i = None: allocated[0])
     G._test_free = (64 << 30, 128 << 30)
     assert G._keeps_on_device(None, 1024) is True
     reads = len(G._test_free_reads)
-    allocated[0] = 60 << 30  # 60 GiB allocated since the read: the projection falls near the headroom
+    allocated[0] = 60 << 30
     G._test_free = (4 << 30, 128 << 30)
     assert G._keeps_on_device(None, 1024) is False
-    assert len(G._test_free_reads) == reads + 1  # the shrinking projection forced a fresh read
+    assert len(G._test_free_reads) == reads + 1
 
 
 def test_free_memory_is_re_read_periodically(G, monkeypatch):
-    # Memory taken outside torch (another process) is seen within _KEEP_BUDGET_REFRESH calls.
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset({None}))
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda i = None: 0)
     G._test_free = (64 << 30, 128 << 30)
@@ -337,8 +328,7 @@ def test_free_memory_is_re_read_periodically(G, monkeypatch):
 
 
 def test_offloaded_checkpoint_initializes_once_when_every_device_keeps(G, monkeypatch):
-    """The checkpoint reads empty CPU_BUFFERS as not initialized, but stays empty when every device
-    keeps inputs; re-init per call resets streams, GPU buffers and free-memory budget."""
+    """Empty CPU_BUFFERS must not trigger re-init when every device keeps inputs."""
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset({None}))
     monkeypatch.setattr(G, "_visible_device_count", lambda: 1)
     stubs = {n: getattr(G, n) for n in ("GPU_BUFFERS", "GPU_BUFFERS_B", "USE_DOUBLE_BUFFER", "EXTRA_STREAMS",
@@ -349,11 +339,11 @@ def test_offloaded_checkpoint_initializes_once_when_every_device_keeps(G, monkey
     def counting(dtype = None):
         inits.append(dtype)
         real(dtype)
-        assert G.CPU_BUFFERS == []  # every device keeps: no pinned pool
-        for n, v in stubs.items(): setattr(G, n, v)  # CPU stand-ins for the device buffers / streams
+        assert G.CPU_BUFFERS == []
+        for n, v in stubs.items(): setattr(G, n, v)  # CPU stand-ins for device buffers and streams.
     monkeypatch.setattr(G, "initialize_unsloth_gradient_checkpointing", counting)
     ref = _grads(G, ckpt = False)
-    G.CPU_BUFFERS, G.GPU_BUFFERS = [], None  # the import-time state
+    G.CPU_BUFFERS, G.GPU_BUFFERS = [], None  # Import-time state.
     G._test_free_reads.clear()
 
     g = torch.Generator().manual_seed(0)
@@ -368,7 +358,7 @@ def test_offloaded_checkpoint_initializes_once_when_every_device_keeps(G, monkey
         G.FIRST_PASS = False
     got = [w.grad.clone() for w in ws] + [x.grad.clone()]
     assert len(inits) == 1, f"{len(inits)} initializations for {2 * L} checkpoint calls"
-    assert len(G._test_free_reads) == 1  # the budget survives between calls
+    assert len(G._test_free_reads) == 1
     assert G._test_leases == []
     for a, b in zip(ref, got): torch.testing.assert_close(a, b, rtol = 0, atol = 0)
 
@@ -378,7 +368,6 @@ def test_offloaded_checkpoint_initializes_once_when_every_device_keeps(G, monkey
     (None, "GPU shares memory with the CPU, so gradient checkpointing keeps activations on the device."),
 ])
 def test_keep_message_names_the_reason(G, monkeypatch, capsys, forced, expect):
-    """UNSLOTH_GC_KEEP_ON_DEVICE=1 also selects discrete GPUs: the notice must not claim shared memory there."""
     if forced is None:
         monkeypatch.delenv("UNSLOTH_GC_KEEP_ON_DEVICE", raising = False)
     else:
@@ -391,24 +380,23 @@ def test_keep_message_names_the_reason(G, monkeypatch, capsys, forced, expect):
 
 
 def test_reset_after_training_when_every_device_keeps(G, monkeypatch):
-    """Reset must not return early on empty CPU_BUFFERS (empty on purpose): that leaked FIRST_PASS
-    and LAST_GC_INDEX, and the allocator cache was never emptied after training."""
+    """Reset must not return early on CPU_BUFFERS that are empty on purpose."""
     monkeypatch.setattr(G, "_keep_on_device_indices", lambda: frozenset({None}))
     monkeypatch.setattr(G, "_visible_device_count", lambda: 1)
     stubs = {n: getattr(G, n) for n in ("GPU_BUFFERS", "GPU_BUFFERS_B", "USE_DOUBLE_BUFFER", "EXTRA_STREAMS",
                                         "NEXT_BUFFER_SLOT", "MINIMUM_SIZE", "FP32_OFFLOAD_EXACT")}
     G.initialize_unsloth_gradient_checkpointing(torch.float32)
-    assert G.CPU_BUFFERS == []  # every device keeps: no pinned pool
+    assert G.CPU_BUFFERS == []
     for n, v in stubs.items(): setattr(G, n, v)
-    _grads(G, ckpt = True)  # one training run: L checkpointed layers
+    _grads(G, ckpt = True)
     assert G._test_leases == []
     assert G.FIRST_PASS is False and G.LAST_GC_INDEX == L
-    G.CURRENT_GC_INDEX = 3  # an interrupted forward
+    G.CURRENT_GC_INDEX = 3
     emptied = []
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(1))
     G.reset_unsloth_gradient_checkpointing_buffers()
     assert (G.FIRST_PASS, G.LAST_GC_INDEX, G.CURRENT_GC_INDEX, G.BACKWARD_PASS) == (True, 0, 0, True)
-    assert G.CPU_BUFFERS == []  # still no pinned pool
+    assert G.CPU_BUFFERS == []
     assert emptied == [1]
     got = _grads(G, ckpt = True)
     assert G.LAST_GC_INDEX == L
@@ -417,7 +405,7 @@ def test_reset_after_training_when_every_device_keeps(G, monkeypatch):
 
 
 def test_reset_before_initialization_is_a_no_op(G):
-    G.CPU_BUFFERS, G.GPU_BUFFERS = [], None  # the import-time state
+    G.CPU_BUFFERS, G.GPU_BUFFERS = [], None
     G.FIRST_PASS, G.LAST_GC_INDEX = False, 7
     G.reset_unsloth_gradient_checkpointing_buffers()
     assert (G.FIRST_PASS, G.LAST_GC_INDEX) == (False, 7)

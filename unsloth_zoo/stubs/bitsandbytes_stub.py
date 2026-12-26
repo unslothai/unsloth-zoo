@@ -58,6 +58,9 @@ class _Noop:
             raise AttributeError(name)
         return _Noop(f"{self._name}.{name}")
     def __bool__(self): return False
+    # `isinstance(param, bnb.nn.Params4bit)` answers no instead of raising TypeError.
+    def __instancecheck__(self, instance): return False
+    def __subclasscheck__(self, subclass): return False
 
 
 def _make_module(name, attrs=None):

@@ -1,29 +1,17 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Indexer-selected sparse attention as a flex BlockMask, not a dense [B, H, S, T] mask; block indices must reach
-BlockMask.from_kv_blocks ascending (flex backward silently miscomputes on unsorted lists)."""
+"""Block indices must reach BlockMask.from_kv_blocks ascending, or flex backward silently miscomputes."""
 
 __all__ = [
     "sparse_flex_device_ok",
     "tile_block_mask",
     "minimax_m3_flex_attention",
     "minimax_m3_select_blocks",
+    "minimax_m3_select_blocks_compressed",
     "dsa_flex_attention",
     "dsa_select_topk",
+    "dsa_select_topk_compressed",
 ]
 
 import functools
@@ -62,8 +50,7 @@ def _wants_attentions(module, kwargs):
 
 
 def in_unsloth_block():
-    """True only in the per-decoder-layer compile region (fullgraph=False); _IN_BLOCK also covers
-    user fullgraph=True, so only _IN_COMPILED_REGION counts; missing flag keeps model path."""
+    """True only in Unsloth's per-layer compile region; _IN_BLOCK also covers user fullgraph=True."""
     block = sys.modules.get("unsloth.models._block_compile")
     flag = getattr(block, "_IN_COMPILED_REGION", None)
     return bool(flag) and bool(flag[0])
@@ -282,6 +269,73 @@ def minimax_m3_select_blocks(indexer, hidden_states, position_embeddings, past_k
     return torch.cat(out, dim = 2) if len(out) > 1 else out[0]
 
 
+@torch.no_grad()
+def minimax_m3_select_blocks_compressed(indexer, hidden_states, position_embeddings, attention_mask, cache, apply_rotary_pos_emb, select_topk_indices):
+    """Returns (block ids [B, H_idx, S_q, topk] -1 padded, token ids for eager/SDPA else None)."""
+    batch, q_len, _ = hidden_states.shape
+    head_dim = indexer.head_dim
+    idx_q = indexer.q_norm(indexer.q_proj(hidden_states).view(batch, q_len, -1, head_dim)).transpose(1, 2)
+    idx_k = indexer.k_norm(indexer.k_proj(hidden_states).view(batch, q_len, 1, head_dim)).transpose(1, 2)
+    cos, sin = position_embeddings
+    idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., :head_dim], sin[..., :head_dim])
+
+    # Blocks are anchored to physical KV slots, as upstream.
+    physical_counts = torch.arange(attention_mask.shape[-1], device = attention_mask.device) + attention_mask[:, :1]
+    query_positions = physical_counts[:, -q_len:] - 1
+    if cache is not None:
+        idx_k = cache.update_compressed_states(idx_k.squeeze(1), indexer.layer_idx, physical_counts, q_len).unsqueeze(1)
+
+    k_len = idx_k.shape[2]
+    device = idx_k.device
+    key_positions = torch.arange(k_len, device = device)
+    mask_positions = (key_positions - attention_mask[:, :1]).clamp_max(attention_mask.shape[-1] - 2)
+    key_valid = attention_mask.diff(dim = -1).gather(1, mask_positions) > 0
+    block = indexer.block_size
+    num_blocks = -(-k_len // block)
+    pad = num_blocks * block - k_len
+    topk = min(indexer.topk_blocks, num_blocks)
+    tokens = indexer.config._attn_implementation in ("eager", "sdpa")
+    block_positions = torch.arange(num_blocks, device = device)
+    offsets = torch.arange(block, device = device)
+    idx_k_t = idx_k.float().transpose(-1, -2)
+
+    ranges = _q_ranges(q_len, batch * indexer.num_heads * num_blocks * block)
+    blocks_out = tokens_out = None
+    for start, end in ranges:
+        qpos = query_positions[:, start:end]
+        visible = (key_positions <= qpos[..., None]) & key_valid[:, None, :]
+        scores = torch.matmul(idx_q[:, :, start:end].float(), idx_k_t)
+        scores = scores.masked_fill(~visible[:, None], float("-inf"))
+        if pad:
+            scores = F.pad(scores, (0, pad), value = float("-inf"))
+        block_scores = scores.unflatten(-1, (num_blocks, block)).amax(dim = -1)
+        del scores
+        if indexer.local_blocks > 0:
+            distance = qpos[..., None] // block - block_positions
+            local = (distance >= 0) & (distance < indexer.local_blocks)
+            block_scores = block_scores.masked_fill(local[:, None] & (block_scores != float("-inf")), float("inf"))
+        block_indices = select_topk_indices(block_scores, indexer.topk_blocks)
+        del block_scores
+        token_indices = None
+        if tokens:
+            indices = (block_indices[..., None] * block + offsets).flatten(-2).clamp_min(-1)
+            visible = visible[:, None].expand(-1, indexer.num_heads, -1, -1)
+            valid = visible.gather(-1, indices.clamp(0, k_len - 1)) & (indices < k_len)
+            token_indices = indices.masked_fill(~valid, -1)
+            del indices, valid
+        if len(ranges) == 1:
+            return block_indices, token_indices
+        if blocks_out is None:
+            blocks_out = block_indices.new_empty((batch, indexer.num_heads, q_len, topk))
+            if tokens:
+                tokens_out = token_indices.new_empty((batch, indexer.num_heads, q_len, topk * block))
+        blocks_out[:, :, start:end].copy_(block_indices)
+        if tokens:
+            tokens_out[:, :, start:end].copy_(token_indices)
+    _count("indexer_chunked", "minimax_m3_vl")
+    return blocks_out, tokens_out
+
+
 def minimax_m3_flex_attention(query, key, value, block_indices, attention_mask, position_ids, scaling, block_size):
     """Flex attention keeping exactly MiniMaxM3VLIndexer.build_block_mask's pairs; returns [B, S, H, D]."""
     _eager_only("minimax_m3_flex_attention")
@@ -370,33 +424,100 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
     k = torch.cat([k_rot, k_pass], dim = -1).squeeze(2)
     if past_key_values is not None:
         k = past_key_values.update_indexer(k, indexer.layer_idx)
-    k_t = k.transpose(-1, -2).float().unsqueeze(1)  # [B, 1, D, T]
+    # einsum, not matmul with k as [B, 1, D, T]: for B > 1 that broadcast copies the keys once per query row.
+    k_f = k.float()  # [B, T, D]
     w_dtype = indexer.weights_proj.weight.dtype
     # Cast only when needed: on macOS unsloth wraps Tensor.to, which fullgraph compile cannot trace.
     x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
     weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
     topk = min(indexer.index_topk, k.shape[1])
     attention_mask = _broadcast_mask(attention_mask, batch_size, seq_len, k.shape[1])
-    out = []
-    for start, end in _q_ranges(seq_len, batch_size * indexer.n_heads * k.shape[1]):
-        scores = torch.matmul(q[:, start:end].float(), k_t) * indexer.softmax_scale
-        scores = F.relu(scores)
+    ranges = _q_ranges(seq_len, batch_size * indexer.n_heads * k.shape[1])
+    out = None
+    if len(ranges) > 1:
+        out = torch.empty((batch_size, seq_len, topk), device = q.device, dtype = torch.int32)
+    for start, end in ranges:
+        scores = torch.einsum("bshd,btd->bsht", q[:, start:end].float(), k_f)
+        if isinstance(indexer.softmax_scale, (float, int)):
+            scores.mul_(indexer.softmax_scale)
+        else:
+            scores = scores * indexer.softmax_scale
+        scores.relu_()
         index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
         del scores
         mask = attention_mask[:, start:end]
         if mask.dtype == torch.bool:
-            index_scores = index_scores.masked_fill(~mask, float("-inf"))
+            index_scores.masked_fill_(~mask, float("-inf"))
         else:
             index_scores = index_scores + mask
-        out.append(index_scores.topk(topk, dim = -1).indices.to(torch.int32))
-    if len(out) > 1:
-        _count("indexer_chunked", model_type)
-    return torch.cat(out, dim = 1) if len(out) > 1 else out[0]
+        indices = index_scores.topk(topk, dim = -1).indices
+        if out is None:
+            return indices.to(torch.int32)
+        out[:, start:end].copy_(indices)
+        del indices, index_scores
+    _count("indexer_chunked", model_type)
+    return out
+
+
+def dsa_select_topk_compressed(indexer, hidden_states, q_resid, position_embeddings, attention_mask, cache, apply_rope, modeling, model_type = "dsa"):
+    batch_size, seq_len, _ = hidden_states.shape
+    cos, sin = position_embeddings
+    q = indexer.wq_b(q_resid).view(batch_size, seq_len, indexer.n_heads, indexer.head_dim)
+    q_rot, q_pass = torch.split(q, [indexer.qk_rope_head_dim, indexer.head_dim - indexer.qk_rope_head_dim], dim = -1)
+    k = indexer.k_norm(indexer.wk(hidden_states)).unsqueeze(2)
+    k_rot, k_pass = torch.split(k, [indexer.qk_rope_head_dim, indexer.head_dim - indexer.qk_rope_head_dim], dim = -1)
+    q_rot, k_rot = apply_rope(q_rot, k_rot, cos, sin, unsqueeze_dim = 2)
+    q = torch.cat([q_rot, q_pass], dim = -1)
+    k = torch.cat([k_rot, k_pass], dim = -1).squeeze(2)
+    # Upstream helpers; the patch checks they ignore their **kwargs, so none are passed.
+    k = modeling.prepare_indexer_keys(k, attention_mask)
+    if cache is not None:
+        k = cache.update_compressed_states(k, indexer.layer_idx, attention_mask, seq_len)
+    k_f = k.float()  # [B, T, D]; einsum, not matmul with [B, 1, D, T] keys (copied per query row for B > 1)
+    w_dtype = indexer.weights_proj.weight.dtype
+    x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
+    weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
+
+    # select_indexer_tokens: per-row visible rank bounds over the whole call (cummax runs along the queries).
+    mask = torch.atleast_2d(attention_mask)
+    counts = mask[:, -(seq_len + 1):, None]
+    increments = counts.diff(dim = 1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim = 1)[0]
+    num_keys = k.shape[1]
+    candidates = torch.arange(num_keys, device = k.device)
+    budget = indexer.index_topk
+
+    ranges = _q_ranges(seq_len, batch_size * indexer.n_heads * num_keys)
+    out = None
+    if len(ranges) > 1:
+        out = torch.empty((batch_size, seq_len, budget), device = q.device, dtype = torch.int32)
+    for start, end in ranges:
+        scores = torch.einsum("bshd,btd->bsht", q[:, start:end].float(), k_f)
+        scores = F.relu(scores * indexer.softmax_scale)
+        index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
+        del scores
+        invalid = (candidates < first_token[:, start:end]) | (candidates >= query_counts[:, start:end])
+        index_scores = index_scores.masked_fill(invalid, float("-inf"))
+        indices = modeling.select_topk_indices(index_scores, budget)
+        del index_scores, invalid
+        if indices.shape[-1] < budget:
+            indices = F.pad(indices, (0, budget - indices.shape[-1]), value = -1)
+        indices = (
+            torch.searchsorted(mask, indices.flatten(1), right = True, out_int32 = True).reshape_as(indices)
+            - 1
+            + mask[0, 0]
+        )
+        if out is None:
+            return indices.to(torch.int32)
+        out[:, start:end].copy_(indices)
+        del indices
+    _count("indexer_chunked", model_type)
+    return out
 
 
 def dsa_flex_attention(query, key, value, topk_indices, attention_mask, scaling, model_type = "dsa"):
-    """Flex attention over top-k AND base mask ([B, S, H, D_v]); BlockMask cached on topk_indices
-    for GLM's shared layers; float mask: <= half dtype min or -inf masked, else added."""
+    """Float mask: values <= half the dtype min or -inf are masked, others are added."""
     _eager_only("dsa_flex_attention")
     cached = getattr(topk_indices, "_unsloth_dsa_flex", None)
     if cached is not None and cached[0] is attention_mask and cached[1] == key.shape[2]:
@@ -439,8 +560,6 @@ def dsa_flex_attention(query, key, value, topk_indices, attention_mask, scaling,
 
 
 def dsa_flex_eligible(module, query, key, value, attention_mask, kwargs, min_keys):
-    """Flex is used above the budget (or from min_keys, UNSLOTH_SPARSE_ATTN_DSA_MIN_KEYS); its memory stays flat where
-    the dense mask grows with S^2, even if cuDNN SDPA is a little faster (H100, torch 2.14)."""
     if module.config._attn_implementation not in ("eager", "sdpa"):
         return False
     budget = int(module.config.index_topk)

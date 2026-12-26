@@ -1,5 +1,4 @@
-"""Gemma-4 sliding layers (head_dim 256) route to FA2 with window_size=(w-1, 0), since FA2 (head_dim <= 256) is off
-model-wide for head_dim 512 globals; fwd/bwd match band-mask SDPA; probe rejects padding"""
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 import torch
 import torch.nn.functional as F
@@ -67,12 +66,12 @@ def _band(S, w, device="cuda"):
 
 
 def test_mask_probe_rejects_packed_boundary():
-    # An interior band break (packed boundary) must be rejected; the full mask check does not sample rows
+    # The break is at an interior row, so the mask check must not sample rows.
     from unsloth_zoo.temporary_patches import gemma4_flash_sliding as gf
     S, w = 512, 128
     band = _band(S, w)
     packed = torch.where(band, 0.0, float("-inf")).to(torch.float32)[None, None]
-    packed[..., 300, 200] = float("-inf")     # drop an in-band key at an interior row
+    packed[..., 300, 200] = float("-inf")
     assert gf._mask_is_plain_band(packed, S, w) is False
 
 
@@ -102,7 +101,6 @@ def test_chunked_verification_matches_dense():
 
 
 class Gemma4SlidingFake:
-    """Stand-in with only the attributes the router gates on: is_sliding, class name, head_dim <= 256"""
     is_sliding = True
     is_causal = True
     training = False
@@ -113,7 +111,6 @@ class Gemma4SlidingFake:
 
 
 def test_router_routes_to_fa2_and_matches_band(monkeypatch):
-    # With flash-attn present the wrapper must take the FA2 window branch, never the wrapped SDPA.
     from unsloth_zoo.temporary_patches import gemma4_flash_sliding as gf
 
     monkeypatch.setenv("UNSLOTH_GEMMA4_FLASH_SLIDING", "1")

@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Tiled MLP x expert parallel (gloo CPU, 2 ranks): ranks tile differently (8 vs 4), so EP collectives would
-mismatch (gloo hang / RecursionError). EP blocks must run untiled in any order; dense modules stay tiled."""
+"""Ranks tile differently, so EP collectives in tiled blocks would hang."""
 
 import datetime
 import multiprocessing
@@ -26,7 +12,7 @@ import pytest
 import torch
 
 H = 16
-ROWS = (14, 10)  # rows:3 gives 8 tiles on rank 0 and 4 on rank 1
+ROWS = (14, 10)  # rows:3: 8 tiles on rank 0, 4 on rank 1
 EP_ATTR = "_unsloth_ep"
 
 
@@ -43,7 +29,6 @@ class DenseMLP(torch.nn.Module):
 
 
 class ToyExpertParallelMoE(torch.nn.Module):
-    """One collective per call, like ep_native._ep_experts' count all_to_all."""
 
     def __init__(self):
         super().__init__()
@@ -73,7 +58,6 @@ class Net(torch.nn.Module):
 
 
 def _apply_ep(net):
-    # Mimics apply_expert_parallel: tag expert params, wrap block.forward.
     for p in net.moe.parameters():
         setattr(p, EP_ATTR, ("ep layout",))
     inner = net.moe.forward
@@ -159,13 +143,13 @@ def test_expert_parallel_block_runs_untiled_on_every_rank(order):
             path = os.path.join(tmp, f"result_{r}.pt")
             results.append(torch.load(path, weights_only = False) if os.path.exists(path) else None)
     assert all(r is not None and "error" not in r for r in results), results
-    # Other test files can leave tests/.. on sys.path, which spawn copies: same file, different string.
+    # tests/.. on sys.path can give the same file a different path string.
     assert all(os.path.samefile(r["zoo"], tr.__file__) for r in results), (results, tr.__file__)
     for rank, r in enumerate(results):
         assert r["moe_calls"] == 1, (rank, r)
-        assert r["dense_calls"] > 2, (rank, r)  # dense stays tiled
+        assert r["dense_calls"] > 2, (rank, r)
         assert "dense" in r["tiled"], (rank, r)
-        if order != "tile_then_ep":  # tiled at load, before expert parallel existed: the report predates it
+        if order != "tile_then_ep":  # Tiled before expert parallel existed.
             assert "moe" not in r["tiled"], (rank, r)
         assert r["out"] < 1e-5 and r["grads"] < 1e-5, (rank, r)
-    assert results[0]["dense_calls"] > results[1]["dense_calls"], results  # 8 vs 4 tiles: the ranks differ
+    assert results[0]["dense_calls"] > results[1]["dense_calls"], results

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""AyaVision drops its Cohere text logit_scale; the compiled forward must apply it (CPU, source only)."""
 
 import inspect
 import re
@@ -36,7 +21,13 @@ def _compiled_source(fix):
 
 
 def test_premise_upstream_forward_has_no_logit_scale():
-    assert "logit_scale" not in inspect.getsource(aya.AyaVisionForConditionalGeneration.forward)
+    source = inspect.getsource(aya.AyaVisionForConditionalGeneration.forward)
+    if "logit_scale" in source:
+        # transformers 5.27+ applies the scale itself; the fixup must leave it alone.
+        fixed = compiler.fixup_fused_lm_head(source)
+        assert compiler.fixup_dropped_logit_scale(fixed, NAME) == fixed
+        return
+    assert "logit_scale" not in source
 
 
 def test_fused_loss_and_logits_carry_the_text_logit_scale():

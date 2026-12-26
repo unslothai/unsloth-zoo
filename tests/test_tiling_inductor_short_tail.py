@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""A singleton tail must train under fullgraph/dynamic Inductor compilation."""
 import copy
 
 import pytest

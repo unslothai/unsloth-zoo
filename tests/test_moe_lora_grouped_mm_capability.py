@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Unsupported devices must not reach torch._grouped_mm: torch 2.8 checks dprops->major == 9 (B200,
-A100 refused); guard in _grouped_mm_with_backward_fix; 2.6/2.7 lack it, 2.9 falls back."""
+"""torch 2.8 _grouped_mm requires compute capability major == 9."""
 
 from unittest import mock
 
@@ -27,7 +13,6 @@ from unsloth_zoo.temporary_patches import moe_utils as M
 
 @pytest.fixture
 def unsupported(monkeypatch):
-    """Report the kernel as unsupported, and make reaching it an error."""
     monkeypatch.setattr(M, "_check_torch_grouped_mm_supported", lambda: False)
 
     def _explode(*args, **kwargs):
@@ -60,7 +45,6 @@ def test_the_result_matches_a_per_expert_matmul(unsupported):
 
 
 def test_it_is_still_differentiable(unsupported):
-    """The LoRA delta is trained, so the fallback has to carry gradients."""
     inputs, weight, offsets = _case()
     weight = weight.requires_grad_(True)
     inputs = inputs.requires_grad_(True)
@@ -70,7 +54,6 @@ def test_it_is_still_differentiable(unsupported):
 
 
 def test_an_empty_group_is_skipped(unsupported):
-    """A router can leave an expert with no tokens; offsets then repeat."""
     inputs = torch.randn(4, 8)
     weight = torch.randn(3, 8, 6)
     offsets = torch.tensor([0, 4, 4], dtype = torch.int32)
@@ -79,7 +62,6 @@ def test_an_empty_group_is_skipped(unsupported):
 
 
 def test_the_lora_helper_goes_through_the_same_guard(unsupported):
-    """`_apply_lora_grouped_mm` is the call site that actually failed."""
     inputs = torch.randn(12, 8)
     lora_B = torch.randn(3, 8, 2)
     lora_A = torch.randn(3, 2, 6)
@@ -92,7 +74,6 @@ def test_the_lora_helper_goes_through_the_same_guard(unsupported):
 
 
 def test_a_supported_device_still_uses_the_kernel(monkeypatch):
-    """The guard must not cost H100 users the kernel they do have."""
     monkeypatch.setattr(M, "_check_torch_grouped_mm_supported", lambda: True)
     monkeypatch.setattr(M, "_transposed_view_grouped_mm_is_safe", lambda: True)
     seen = {}
@@ -108,10 +89,7 @@ def test_a_supported_device_still_uses_the_kernel(monkeypatch):
     assert seen.get("called"), "the guard swallowed a device that is supported"
 
 
-# --- what the first live B200 run of Qwen3_5_MoE found ----------------------
-
 def _reference(inputs, weight, offsets):
-    """Plain autograd over per-group matmuls, gradients included."""
     outs, start = [], 0
     for g, end in enumerate(offsets.tolist()):
         if start < end:
@@ -136,7 +114,6 @@ def test_the_gradients_match_plain_autograd(unsupported):
 
 
 def test_a_gradient_is_only_produced_where_it_is_wanted(unsupported):
-    """A frozen base stack asks for dX only; building dW anyway is a full-size allocation per call for nothing."""
     inputs, weight, offsets = _case()
     inputs = inputs.requires_grad_(True)
     M._grouped_mm_with_backward_fix(inputs, weight, offsets).sum().backward()
@@ -166,7 +143,6 @@ def test_it_saves_only_shape_stable_tensors(unsupported):
 
 
 def test_it_survives_non_reentrant_checkpointing(unsupported):
-    """End to end: the same call inside a checkpointed region, backward and all."""
     from torch.utils.checkpoint import checkpoint
     inputs, weight, offsets = _case()
     inputs = inputs.requires_grad_(True)
@@ -178,7 +154,6 @@ def test_it_survives_non_reentrant_checkpointing(unsupported):
 
 
 def test_the_modulelist_stride_fallback_shares_the_same_helper():
-    """Stride-error fallback must share the helper, or slice-shaped saves are reachable."""
     from unsloth_zoo.temporary_patches import moe_grouped_modulelist as G
 
     def _stride_error(*args, **kwargs):
@@ -204,11 +179,9 @@ def test_the_modulelist_stride_fallback_shares_the_same_helper():
 
 
 def test_a_routing_change_in_the_replay_is_named_not_swallowed(unsupported):
-    """A replayed routing change must be named, not swallowed: non-reentrant checkpointing would pair the original
-    grad_output with the replay's partition, so boundaries are compared off-tape."""
     inputs = torch.randn(12, 8)
     weight = torch.randn(3, 8, 6)
-    replayed = torch.tensor([4, 9, 12], dtype = torch.int32)   # one token over
+    replayed = torch.tensor([4, 9, 12], dtype = torch.int32)
     ctx = _ReplayCtx(
         (inputs, weight, replayed),
         M._routing_signature(inputs, torch.tensor([4, 8, 12], dtype = torch.int32)),
@@ -219,7 +192,6 @@ def test_a_routing_change_in_the_replay_is_named_not_swallowed(unsupported):
 
 
 class _ReplayCtx:
-    """What checkpointing hands backward: the REPLAY's saved tensors."""
     needs_input_grad = (True, True, False)
     def __init__(self, saved, forward_routing):
         self.saved_tensors = saved
@@ -227,7 +199,6 @@ class _ReplayCtx:
 
 
 def test_a_count_preserving_reshuffle_is_caught_too(unsupported):
-    """Offsets only record the routing histogram; swapping tokens between equal-sized experts keeps every boundary, so offsets-only checks miss the reorder."""
     inputs = torch.randn(12, 8)
     weight = torch.randn(3, 8, 6)
     offsets = torch.tensor([4, 8, 12], dtype = torch.int32)
@@ -243,7 +214,6 @@ def test_a_count_preserving_reshuffle_is_caught_too(unsupported):
 
 
 def test_the_signature_is_one_device_transfer(unsupported):
-    """The group loop already pays a sync; the checksum must not add another."""
     offsets = torch.tensor([4, 8, 12], dtype = torch.int32)
     calls = []
     real = torch.Tensor.cpu
@@ -253,12 +223,10 @@ def test_the_signature_is_one_device_transfer(unsupported):
     with mock.patch.object(torch.Tensor, "cpu", counting_cpu):
         M._routing_signature(torch.randn(12, 8), offsets)
     assert len(calls) == 1, calls
-    # 3 offsets + one checksum int per projection, packed into one transfer.
     assert calls[0] == (3 + M._SIGNATURE_WIDTH,)
 
 
 def test_the_real_checkpoint_replay_shape_is_caught(unsupported):
-    """End to end, with a router that really does route differently on replay."""
     from torch.utils.checkpoint import checkpoint
     seen = {"n": 0}
 
@@ -276,7 +244,6 @@ def test_the_real_checkpoint_replay_shape_is_caught(unsupported):
 
 
 def test_the_same_routing_twice_is_not_flagged(unsupported):
-    """The check must not fire on the overwhelmingly common case."""
     inputs, weight, offsets = _case()
     inputs = inputs.requires_grad_(True)
     M._grouped_mm_with_backward_fix(inputs, weight, offsets).sum().backward()
@@ -284,7 +251,7 @@ def test_the_same_routing_twice_is_not_flagged(unsupported):
 
 
 def test_backward_survives_a_reduced_precision_grad_output(unsupported):
-    """Function.backward runs outside the forward's autocast, so grad_output can be bf16 while saved tensors stay fp32; unaligned, the first matmul raises."""
+    """Backward runs outside autocast: grad_output can be bf16 while saved tensors are fp32."""
     inputs = torch.randn(8, 4, dtype = torch.float32, requires_grad = True)
     weight = torch.randn(2, 4, 6, dtype = torch.float32, requires_grad = True)
     offsets = torch.tensor([4, 8], dtype = torch.int32)
@@ -298,7 +265,6 @@ def test_backward_survives_a_reduced_precision_grad_output(unsupported):
 
 
 def test_it_is_marked_as_not_compilable():
-    """The eager loop is compile-disabled; compiled frames use the opaque op (test_manual_grouped_mm_compile.py)."""
     eager = M._manual_grouped_mm_eager
     assert getattr(eager, "_torchdynamo_disable", False) or \
         "disable" in type(eager).__name__.lower() or \
@@ -306,7 +272,7 @@ def test_it_is_marked_as_not_compilable():
 
 
 def test_the_signature_ignores_autocast(unsupported):
-    """Signature ignores autocast: mv/mm lower to bf16 in forward only; else backward raises."""
+    """Autocast lowers mv/mm to bf16 in forward only."""
     inputs = torch.randn(12, 8, dtype = torch.float32)
     offsets = torch.tensor([4, 8, 12], dtype = torch.int32)
 
@@ -317,7 +283,7 @@ def test_the_signature_ignores_autocast(unsupported):
 
 
 def test_a_row_orthogonal_to_the_projection_does_not_collide(unsupported):
-    """Orthogonal rows hash like the zero row, so swapping across experts must still be seen."""
+    """Orthogonal rows hash like the zero row."""
     hidden = 8
     ramp = torch.linspace(1.0, 2.0, hidden, dtype = torch.float32)
     p = torch.sin(ramp * M._SIGNATURE_STRIDES[0])
@@ -333,7 +299,6 @@ def test_a_row_orthogonal_to_the_projection_does_not_collide(unsupported):
 
 
 def test_no_signature_is_taken_when_no_backward_can_run(unsupported):
-    """Grad-off calls take no signature (pure cost); a weight-keyed stash pinned GPU tensors."""
     inputs, weight, offsets = _case()
     taken = []
     real = M._routing_signature
@@ -354,8 +319,7 @@ def test_no_signature_is_taken_when_no_backward_can_run(unsupported):
 
 
 def _live_tensor_count():
-    """Counts live tensors via gc.get_objects, skipping dead weakref.proxy objects: isinstance on one raises
-    ReferenceError, and any test in a shared xdist worker may leave one (PEFT parametrization makes them)."""
+    """PEFT can leave dead weakref proxies, on which isinstance raises ReferenceError."""
     import gc
 
     total = 0
@@ -369,7 +333,6 @@ def _live_tensor_count():
 
 
 def test_no_grad_decoding_retains_nothing(unsupported):
-    """Grad-off calls grow nothing: a stash held PEFT's fresh tensors, pinning live GPU memory."""
     import gc
 
     inputs, _, offsets = _case()
@@ -383,7 +346,6 @@ def test_no_grad_decoding_retains_nothing(unsupported):
 
 
 def test_the_live_tensor_walk_survives_a_dead_weakproxy():
-    """Pins the dead-weakproxy guard in _live_tensor_count: without it, counting raises ReferenceError once another module in the worker left a dead proxy behind."""
     import gc
     import weakref
 
@@ -395,7 +357,6 @@ def test_the_live_tensor_walk_survives_a_dead_weakproxy():
     del referent
     gc.collect()
 
-    # The proxy is dead but still reachable, exactly as it is in a shared xdist worker.
     with pytest.raises(ReferenceError):
         isinstance(proxy, torch.Tensor)
 
@@ -404,14 +365,12 @@ def test_the_live_tensor_walk_survives_a_dead_weakproxy():
 
 
 def test_the_signature_carries_a_term_the_projections_cannot_reach(unsupported):
-    """Four projections leave a hidden-4 null space that the nonlinear norm escapes, and must reach
-    the output; checked structurally, since fp32 cannot form an exact null-space collision."""
+    """fp32 cannot form an exact null-space collision, so check the norm term structurally."""
     assert M._SIGNATURE_EXTRA == 1
     assert M._SIGNATURE_WIDTH == len(M._SIGNATURE_STRIDES) + M._SIGNATURE_EXTRA
 
     offsets = torch.tensor([2], dtype = torch.int32)
     hidden = 8
-    # Same direction, different length: the norm separates them by magnitude, which no linear projection can be relied on to do inside the shared null space.
     unit = torch.zeros(2, hidden); unit[0, 0] = 1.0; unit[1, 0] = 1.0
     scaled = unit.clone(); scaled[1, 0] = 4.0
     assert M._routing_signature(unit, offsets) != \
@@ -422,7 +381,6 @@ def test_the_signature_carries_a_term_the_projections_cannot_reach(unsupported):
 
 
 def test_the_forward_does_not_sync_the_offsets_twice(unsupported):
-    """_routing_signature packs the offsets into its own transfer, so re-reading them in the group loop would add a second stream sync per grouped matmul."""
     inputs, weight, offsets = _case()
     calls = []
     real = torch.Tensor.cpu
@@ -435,7 +393,6 @@ def test_the_forward_does_not_sync_the_offsets_twice(unsupported):
 
 
 def test_the_norm_does_not_materialize_fp32_copies(unsupported):
-    """Checked on source (vector_norm, no fp32 copies); CPU tests can't snapshot the allocator."""
     import inspect
 
     body = inspect.getsource(M._routing_signature)
@@ -444,7 +401,6 @@ def test_the_norm_does_not_materialize_fp32_copies(unsupported):
 
 
 def _backward_matmul_out_usage(out, seed):
-    """Records torch.matmul calls with out= in backward; empty means the casting branch ran."""
     from unittest import mock
 
     seen = []
@@ -460,7 +416,6 @@ def _backward_matmul_out_usage(out, seed):
 
 
 def test_the_backward_writes_each_group_straight_into_its_slice(unsupported):
-    """Backward writes each group with out= to avoid a temporary and a copy per group; pinned on the call, since gradients match either way."""
     inputs, weight, offsets = _case()
     out = M._ManualGroupedMM.apply(
         inputs.requires_grad_(True), weight.requires_grad_(True), offsets)
@@ -470,7 +425,7 @@ def test_the_backward_writes_each_group_straight_into_its_slice(unsupported):
 
 
 def test_a_cast_still_takes_the_temporary(unsupported):
-    """out= cannot cast, so an autocast forward over fp32 saves must keep the plain path; left ungated it raises rather than writing."""
+    """out= cannot cast, so autocast over fp32 saves must keep the temporary."""
     inputs, weight, offsets = _case(dtype = torch.float32)
     inputs.requires_grad_(True)
     weight.requires_grad_(True)
@@ -484,7 +439,7 @@ def test_a_cast_still_takes_the_temporary(unsupported):
 
 
 def test_writing_in_place_changes_no_gradient(unsupported):
-    """Group grads land in own slice; compare by closeness (out= rounding varies by BLAS)."""
+    """out= rounding varies by BLAS."""
     inputs, weight, offsets = _case(n_experts = 4, rows_each = 3, k = 6, n = 5)
     x = inputs.detach().clone().requires_grad_(True)
     w = weight.detach().clone().requires_grad_(True)
@@ -511,8 +466,7 @@ def test_writing_in_place_changes_no_gradient(unsupported):
 
 
 def test_higher_order_gradients_still_work(unsupported):
-    """out= refuses autograd, so in-place writes skip double backward; torch._grouped_mm supports it
-    on B200 with torch 2.9.1, so a raising fallback would make results card-dependent."""
+    """out= refuses autograd, so double backward must skip the in-place writes."""
     inputs, weight, offsets = _case()
     x = inputs.detach().clone().requires_grad_(True)
     w = weight.detach().clone().requires_grad_(True)
@@ -533,11 +487,11 @@ def test_higher_order_gradients_still_work(unsupported):
 
 
 def test_an_ordinary_backward_still_writes_in_place(unsupported):
-    """The autograd guard must not cost the common case: the engine runs a plain backward with grad mode off, so out= still applies."""
+    """The autograd engine runs a plain backward with grad mode off."""
     inputs, weight, offsets = _case()
     out = M._ManualGroupedMM.apply(
         inputs.requires_grad_(True), weight.requires_grad_(True), offsets)
-    assert torch.is_grad_enabled()          # the caller's mode is irrelevant
+    assert torch.is_grad_enabled()
     seen = _backward_matmul_out_usage(out, torch.ones_like(out))
     assert seen and all(seen), seen
 
@@ -581,7 +535,6 @@ def test_the_triton_backend_is_not_offered_without_make_tensor_descriptor(monkey
 
 
 def test_the_triton_backend_is_not_offered_without_a_cuda_device(monkeypatch):
-    """_check_grouped_gemm_available refuses without CUDA; kernel imports but asserts CUDA."""
     import sys, types
 
     for name in (
@@ -599,7 +552,6 @@ def test_the_triton_backend_is_not_offered_without_a_cuda_device(monkeypatch):
     monkeypatch.setattr(M, "_GROUPED_GEMM_AVAILABLE", None, raising = False)
     monkeypatch.delenv("UNSLOTH_DISABLE_MOE_TRITON", raising = False)
 
-    # The stub really is importable, so a False below is about the device and nothing else.
     monkeypatch.setattr(M.torch.cuda, "is_available", lambda: True)
     assert M._check_grouped_gemm_available() is True
 
@@ -607,8 +559,7 @@ def test_the_triton_backend_is_not_offered_without_a_cuda_device(monkeypatch):
     monkeypatch.setattr(M, "_GROUPED_GEMM_AVAILABLE", None, raising = False)
     assert M._check_grouped_gemm_available() is False
 
-    # The selector must pick a backend that runs on this device; select_moe_backend is lru_cached, so clear it before
-    # and after, or a native_torch pick made under these patches outlives them and later tests skip GPU backends.
+    # select_moe_backend is lru_cached: clear before and after, or later tests skip GPU backends.
     monkeypatch.setattr(M, "_TORCH_GROUPED_MM_SUPPORTED", False, raising = False)
     monkeypatch.setattr(M, "_GROUPED_GEMM_AVAILABLE", None, raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_BACKEND", raising = False)

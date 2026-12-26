@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Retry stays atomic: re-running compiled_func is safe only because fullgraph=True raises at frame
-entry before any op runs; non-atomic callables corrupt grads under non-reentrant recompute."""
+"""Retrying compiled_func is safe only because fullgraph=True raises before any op runs."""
 
 import inspect
 import sys
@@ -29,7 +15,6 @@ from unsloth_zoo.temporary_patches import utils as U  # noqa: E402
 
 
 def test_the_only_production_entry_point_compiles_the_function_directly():
-    """Must compile the function itself, not a caller of one, or the retry stops being atomic."""
     source = inspect.getsource(U.compile_with_eager_fallback)
     assert "_raw_torch_compile(" in source, (
         "compile_with_eager_fallback no longer compiles the function itself"
@@ -42,7 +27,6 @@ def test_the_only_production_entry_point_compiles_the_function_directly():
 
 
 def test_nothing_else_in_the_package_applies_the_fallback():
-    """One production entry point, so one shape to keep atomic: a second call site would need its own check, and this test notices one arriving."""
     package = Path(U.__file__).resolve().parent
     callers = sorted(
         path.relative_to(package).as_posix()
@@ -57,7 +41,6 @@ def test_nothing_else_in_the_package_applies_the_fallback():
 
 
 def _run_region(restart_once, trailing):
-    """Checkpointed region whose inner call may restart; eager, so fast and deterministic."""
     state = {"recomputing": False, "fired": False}
 
     def inner(x):
@@ -71,7 +54,7 @@ def _run_region(restart_once, trailing):
         try:
             return inner(x)
         except RuntimeError:
-            return inner(x)             # from the START, exactly as the retry does
+            return inner(x)
 
     def region(x):
         out = retrying(retrying(x))
@@ -88,7 +71,6 @@ def _run_region(restart_once, trailing):
 
 
 def test_restarting_a_call_inside_a_recompute_silently_corrupts_gradients():
-    """A restart inside recompute raises no error, yet gradients silently disagree."""
     for trailing in (0, 1, 3, 8):
         clean = _run_region(restart_once = False, trailing = trailing)
         restarted = _run_region(restart_once = True, trailing = trailing)

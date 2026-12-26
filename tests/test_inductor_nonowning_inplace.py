@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A cat input that is a NonOwningLayout view of the cat buffer must not be reused in place (wrong output on
-torch < 2.16 without the guard). CPU Inductor shows it, so no GPU is needed."""
+"""Reusing a NonOwningLayout view of the cat buffer in place gives wrong output before torch 2.16."""
 
 import os
 import sys
@@ -117,7 +103,6 @@ def test_kill_switch_and_installed_state(monkeypatch):
     current = node.decide_inplace_update
     installed = getattr(current, guard._FLAG, False)
     monkeypatch.setenv("UNSLOTH_INDUCTOR_NONOWNING_GUARD", "0")
-    # An installed guard still reports itself; a fresh install is refused.
     assert guard.patch_inductor_nonowning_inplace() is installed
     monkeypatch.setattr(node, "decide_inplace_update", getattr(current, "_unsloth_original", current))
     assert guard.patch_inductor_nonowning_inplace() is False
@@ -148,7 +133,6 @@ def test_compiled_cat_matches_eager():
 
 def test_unguarded_inductor_reuses_the_cat_slice():
     skip_without_cpu_inductor()
-    # Proves the test above can fail: the same graph without the guard is wrong.
     if not guard.patch_inductor_nonowning_inplace():
         pytest.skip("torch already excludes NonOwningLayout")
     original = scheduler.BaseSchedulerNode.decide_inplace_update._unsloth_original
@@ -192,8 +176,7 @@ def test_temporary_patches_reexports_the_installer():
 
 
 def test_subprocess_compile_mode_set_after_import_is_still_guarded(monkeypatch):
-    """TORCHINDUCTOR_FX_COMPILE_MODE=subprocess set after import (before the first compile): the next install call,
-    compile_cpu_layers' one, turns in-place buffers off for the worker that never runs this patch."""
+    """Subprocess compile workers never run this patch, so in-place buffers must be turned off."""
     import torch._inductor.config as inductor_config
     if not guard.patch_inductor_nonowning_inplace():
         pytest.skip("guard not installed on this torch")

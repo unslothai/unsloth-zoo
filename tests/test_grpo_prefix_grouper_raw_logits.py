@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""PrefixGrouper's grad forward must dispatch on width like the packed path, or real-vocab logits make the verify
-forward repeat and be discarded every later step; wrong widths must still fail naming both operands."""
 
 import contextlib
 import inspect
@@ -38,11 +22,10 @@ import unsloth_zoo.rl_replacements as rr
 VOCAB, HIDDEN = 23, 6
 L = 4                      # padded row length
 W = 4                      # scatter width
-ROWS = [[3, 5, 7, 9],      # row 0
+ROWS = [[3, 5, 7, 9],
         [3, 5, 11, 13]]    # row 1, shares the [3, 5] prefix
 FLAT = [3, 5, 7, 9, 11, 13]
 POS  = [0, 1, 2, 3, 2, 3]
-# One entry per predicted completion token, aligned 1:1.
 TGT_ROWS = [0, 0, 0, 1, 1, 1]
 TGT_COLS = [1, 2, 3, 1, 2, 3]
 TGT_PRED = [0, 1, 2, 0, 1, 4]   # flat index of the predicting token
@@ -50,8 +33,6 @@ TGT_FLAT = [1, 2, 3, 1, 4, 5]   # flat index of the target token itself
 
 
 class _Model(torch.nn.Module):
-    """hidden_states=False ignores UNSLOTH_RETURN_HIDDEN_STATES and returns real [.., vocab] logits; True is the Unsloth
-    forward; position-local, so grouped and per-row forwards agree exactly."""
     def __init__(self, hidden_states = False, vocab = VOCAB, hidden = HIDDEN):
         super().__init__()
         torch.manual_seed(0)
@@ -66,7 +47,6 @@ class _Model(torch.nn.Module):
 
 
 def _line_at(src, needle):
-    """Start of the line holding `needle`, so the slice dedents at any body indent."""
     return src.rindex("\n", 0, src.index(needle)) + 1
 
 
@@ -78,7 +58,6 @@ def _pg_forward_source():
 
 
 def _layout():
-    """A real GroupLayout, so extract_logps runs its own code."""
     pg = pytest.importorskip("unsloth.utils.prefix_grouper")
     t = lambda xs: torch.tensor(xs, dtype = torch.long)
     return pg.GroupLayout(
@@ -120,7 +99,6 @@ def _run_pg_forward(hidden_states):
 
 
 def _reference():
-    """Per-row logprobs straight from the model, no grouping involved."""
     model = _Model(hidden_states = False)
     out = torch.zeros(len(ROWS), L)
     for r, row in enumerate(ROWS):
@@ -144,18 +122,17 @@ def test_prefix_grouper_forward_still_matches_on_the_hidden_states_path():
 
 
 def test_pg_forward_source_dispatches_on_width():
-    """Both helpers must be reachable from the block: a source naming only the matmul helper cannot contain a raw-logits branch at all."""
     src = _pg_forward_source()
     assert "chunked_selective_log_softmax(" in src
     assert "lm_head.shape[1]" in src
 
 
 @pytest.mark.parametrize("vocab,hidden", [
-    (23, 6),    # vocab not divisible by hidden
+    (23, 6),
     (24, 6),    # divisible: reshaping on lm_head's width would silently succeed
 ])
 def test_wrong_width_caller_fails_naming_both_operands(vocab, hidden):
-    lm_head = torch.nn.Linear(hidden, vocab, bias = False).weight   # [vocab, hidden]
+    lm_head = torch.nn.Linear(hidden, vocab, bias = False).weight
     wrong   = torch.randn(1, 5, vocab)                              # raw logits, not hidden
     index   = torch.randint(0, vocab, (1, 5))
     with pytest.raises(Exception) as excinfo:

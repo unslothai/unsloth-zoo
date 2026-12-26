@@ -2,7 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""UNSLOTH_MXFP4_MATMUL_OGS=0 keeps patch_gpt_oss off triton_kernels."""
 import importlib.util, os, subprocess, sys
 import pytest
 
@@ -29,7 +28,7 @@ def test_switch_off_leaves_transformers_mxfp4_experts_alone():
     assert _patched_module("0") == "transformers.integrations.mxfp4"
 
 
-# The `kernels` package present: transformers' own route would fetch the hub triton_kernels (matmul_ogs).
+# With `kernels` present, transformers would fetch the hub triton_kernels (matmul_ogs).
 _HUB_PROBE = (
     "import sys, torch\n"
     "import transformers.quantizers.quantizer_mxfp4 as Q\n"

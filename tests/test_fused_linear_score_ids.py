@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import math
 import os
@@ -166,6 +153,28 @@ def test_frozen_head_and_no_grad():
     torch.testing.assert_close(s2, s.detach())
 
 
+@pytest.mark.parametrize("tail", [False, True])
+def test_detached_score_entropy(tail):
+    h, w, b, t, ids, mask, _, _ = _case(91, 7, torch.float32, bias = True)
+    h.requires_grad_()
+    w.requires_grad_()
+    t[2] = -1  # No valid score id or target in this row.
+    kw = dict(score_ids = ids, return_score_tail = tail, bias = b, mask = mask, temperature = 0.8)
+    before = fl.CALLS["score_logprobs"]
+    joined = fl.fused_linear_logprobs(h, w, t, return_score_entropy = True, **kw)
+    assert fl.CALLS["score_logprobs"] == before + 1
+    assert not joined[-1].requires_grad
+    lp = ((h.detach().double() @ w.detach().double().t() + b.double()) / 0.8).log_softmax(-1)
+    active = mask & (((t >= 0) & (t < V)) | ((ids >= 0) & (ids < V)).any(-1))
+    ref = torch.where(active, -(lp.exp() * lp).sum(-1), 0.0)
+    torch.testing.assert_close(joined[-1].double(), ref, rtol = 2e-5, atol = 2e-5)
+    old = fl.fused_linear_logprobs(h, w, t, **kw)
+    torch.testing.assert_close(joined[:-1], old)
+    def grads(values):
+        return torch.autograd.grad(sum(x.sum() for x in values), (h, w))
+    torch.testing.assert_close(grads(joined[:-1]), grads(old))
+
+
 def test_rejects_extras_and_bad_shape():
     h, w, b, t, ids, mask, gw, gt = _case(6, 4, torch.float32)
     with pytest.raises(ValueError):
@@ -193,7 +202,7 @@ def test_gradcheck_float64():
 
 
 def test_fp16_large_summed_grad_stays_finite():
-    # Regression: the single-target dz overflows fp16 at the reference column; overwrite it, don't subtract.
+    # The fp16 single-target dz overflows at the reference column; overwrite it, don't subtract.
     g = torch.Generator().manual_seed(11)
     h = torch.zeros(2, 4, dtype = torch.float16, device = DEV, requires_grad = True)
     w = torch.randn(V, 4, generator = g).to(DEV, torch.float16).requires_grad_()
@@ -210,6 +219,21 @@ def test_single_row():
     m, s = fl.fused_linear_logprobs(h[:1], w, t[:1].clamp_min(0), score_ids = ids[:1])
     lp = torch.log_softmax(h[:1].double() @ w.double().t(), -1)
     torch.testing.assert_close(s.double(), lp.gather(1, ids[:1]), rtol = 1e-5, atol = 1e-5)
+
+
+@pytest.mark.parametrize("lead, K", [((0,), 4), ((2, 0), 2), ((3,), 0), ((0,), 0)])
+def test_empty_rows_or_no_score_ids(lead, K):
+    torch.manual_seed(0)
+    w = (torch.randn(50, 16, device = DEV) * 0.3).requires_grad_()
+    h = torch.randn(*lead, 16, device = DEV, requires_grad = True)
+    t = torch.randint(0, 50, lead, device = DEV)
+    m, s = fl.fused_linear_logprobs(h, w, t, score_ids = torch.randint(0, 50, (*lead, K), device = DEV))
+    assert m.shape == lead and s.shape == (*lead, K)
+    (m.sum() + s.sum()).backward()
+    if h.numel() == 0:
+        assert torch.count_nonzero(w.grad) == 0
+    else:
+        torch.testing.assert_close(m, fl.fused_linear_logprobs(h.detach(), w.detach(), t), rtol = 0, atol = 0)
 
 
 def test_frozen_fp16_head_keeps_small_hidden_grad():
@@ -293,8 +317,7 @@ def test_score_tail_gradcheck_float64():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 @pytest.mark.parametrize("boost", [6.0, 18.0, 30.0, 80.0])
 def test_score_tail_matches_fp64_when_ids_hold_nearly_all_mass(dtype, boost):
-    # A confident row (tail mass 7e-2 .. 1e-34): 1 - sum p of fp32 scores cancels (and a clamp at 1 - 1e-7 drops the
-    # gradient); the op's tail keeps the value and the hidden gradient of a 5% teacher tail term.
+    # On confident rows 1 - sum p of fp32 scores cancels, and a clamp there drops the gradient.
     V, H, N, K = 4096, 64, 6, 8
     gen = torch.Generator().manual_seed(0)
     h = torch.randn(N, H, generator = gen)
@@ -353,8 +376,7 @@ def _tail_oracle(h, w, ids, T = 1.0, cap = 0.0, gt = 1.0):
     (torch.float16, 0.7, 30.0, -0.05, ((200.0, 200.0), (200.0, 200.0), (-200.0, 0.0), (-200.0, -200.0))),
 ])
 def test_score_tail_saturated_softcap_grad_is_finite(dtype, T, cap, gt, x):
-    # Shifted tail (T ~ e^-86): the pass's dz at a non-reference id overflows to inf, times the saturated softcap's
-    # d = 0 is NaN, which the id overwrite must still replace.
+    # Shifted tail: an inf dz times a saturated softcap's d = 0 is NaN; the id overwrite must replace it.
     h = torch.ones(1, 2, dtype = dtype)
     w = torch.tensor(x, dtype = dtype)
     ids = torch.tensor([[0, 1]])
@@ -369,8 +391,7 @@ def test_score_tail_saturated_softcap_grad_is_finite(dtype, T, cap, gt, x):
 
 @pytest.mark.parametrize("default_dtype", [torch.bfloat16])
 def test_score_tail_clamped_rows_ignore_default_dtype(default_dtype):
-    # A clamped tail (all of the vocabulary in the ids) has no gradient; the clamp test must not round the fp32
-    # floor through the default dtype.
+    # The clamp test must not round the fp32 floor through the default dtype.
     hh = torch.tensor([[1.0]], device = DEV, requires_grad = True)
     ids = torch.tensor([[0, 1]], device = DEV)
     old = torch.get_default_dtype()
@@ -386,8 +407,7 @@ def test_score_tail_clamped_rows_ignore_default_dtype(default_dtype):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_score_tail_grad_matches_fp64_with_half_logits(dtype):
-    # bf16 rounds the id logit 80.24 to 80: the tail must share the pass's logit rounding, or the off-id p / T is
-    # off by exp(0.24).
+    # bf16 rounds the id logit 80.24 to 80; the tail must share the pass's logit rounding.
     h = torch.ones(1, 2, dtype = dtype)
     w = torch.tensor([[80.0, 0.24], [0.0, 0.0], [0.0, -1.0]], dtype = dtype)
     ids = torch.tensor([[0]])
@@ -429,3 +449,54 @@ def test_score_tail_honours_rows_per_chunk(monkeypatch):
     ids = torch.randint(0, 64, (40, 3), generator = g).to(DEV)
     fl.fused_linear_logprobs(h, w, ids[:, 0], score_ids = ids, return_score_tail = True, rows_per_chunk = 4)
     assert rows_seen and max(rows_seen) <= 4, rows_seen
+
+
+def _score_tail_reference(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits):
+    x = fl._mm_fp32(hidden.to(compute_dtype), weight.to(compute_dtype).t())
+    if half_logits:
+        x = x.to(compute_dtype).to(fl._stat_dtype(compute_dtype))
+    if bias is not None:
+        x = x + bias.to(x.dtype)
+    z = fl._torch_transform(x, scale, cap)[0] * inv_t
+    lse_in = torch.where(inset, z.gather(1, ids), -math.inf).logsumexp(-1)
+    z = z.scatter_reduce(1, ids, torch.where(inset, -math.inf, math.inf).to(z.dtype), "amin")
+    out = -torch.nn.functional.softplus(lse_in - torch.logsumexp(z, -1))
+    return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
+
+
+@pytest.mark.parametrize("dtype, half_logits", [(torch.float32, False), (torch.float64, False),
+                                                (torch.bfloat16, True), (torch.float16, True)])
+@pytest.mark.parametrize("bias, scale, cap, T", [(False, 1.0, 0.0, 1.0), (True, 0.5, 30.0, 0.7),
+                                                  (True, 1.0, 0.5, 1.0)])
+@pytest.mark.parametrize("rows", [0, 3])
+def test_score_tail_in_place_transform_matches_out_of_place(dtype, half_logits, bias, scale, cap, T, rows):
+    g = torch.Generator().manual_seed(3)
+    h = (torch.randn(9, H, generator = g) * 2).to(dtype)
+    w = torch.randn(V, H, generator = g).to(dtype)
+    b = torch.randn(V, generator = g).to(dtype) if bias else None
+    ids = torch.randint(0, V, (9, 5), generator = g)
+    inset = torch.rand(9, 5, generator = g) > 0.3
+    got = fl._score_tail(h, w, b, ids, inset, 1.0 / T, scale, cap, dtype, half_logits, rows)
+    step = rows or h.shape[0]
+    ref = torch.cat([_score_tail_reference(h[a:a + step], w, b, ids[a:a + step], inset[a:a + step], 1.0 / T, scale,
+                                           cap, dtype, half_logits) for a in range(0, h.shape[0], step)])
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_score_tail_reduces_in_place_with_full_and_empty_supports(dtype):
+    # The tail reuses the masked tile: all-vocab ids give -inf, no ids give 0, exp must not overflow.
+    g = torch.Generator().manual_seed(5)
+    h = (torch.randn(4, H, generator = g) * 40).to(dtype)
+    w = torch.randn(V, H, generator = g).to(dtype)
+    ids = torch.randint(0, V, (4, V), generator = g)
+    ids[0] = torch.arange(V)
+    inset = torch.ones(4, V, dtype = torch.bool)
+    inset[1] = False
+    inset[2, V // 2:] = False
+    inset[3, 1:] = False
+    got = fl._score_tail(h, w, None, ids, inset, 1.0, 1.0, 0.0, dtype, False, 0)
+    ref = _score_tail_reference(h, w, None, ids, inset, 1.0, 1.0, 0.0, dtype, False)
+    assert torch.equal(got, ref)
+    assert got[0] == math.log(torch.finfo(torch.float32).tiny)
+    assert got[1] == 0

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fused CE/JSD return stored gradients; backward must not zero-fill [N,H] or trainable [V,H]."""
 
 import pytest
 import torch
@@ -46,7 +31,7 @@ def _zero_fills(kind, trainable):
     with profile(activities = [ProfilerActivity.CPU], record_shapes = True) as p:
         loss.backward()
     big = {(N, H), (V, H)}
-    # A materialized gradient is an aten::zeros, seen as the aten::zero_ of its [N, H] / [V, H] buffer.
+    # A materialized gradient shows as aten::zero_ on an [N, H] or [V, H] buffer.
     return [e.name for e in p.events() if e.name == "aten::zero_"
             and any(tuple(s) in big for s in (e.input_shapes or []) if s)]
 
@@ -67,7 +52,7 @@ def test_backward_memory_is_one_gradient_copy(kind, trainable):
     h = torch.randn(n, hdim, device = "cuda", dtype = torch.bfloat16).requires_grad_(True)
     th = torch.randn(n, hdim, device = "cuda", dtype = torch.bfloat16)
     t = torch.randint(0, v, (n,), device = "cuda")
-    for _ in range(2):  # the first call compiles / JITs
+    for _ in range(2):
         h.grad = w.grad = None
         if kind == "ce":
             loss = fl.fused_linear_cross_entropy(h, w, None, t, divisor = torch.tensor(float(n), device = "cuda"))
@@ -80,6 +65,6 @@ def test_backward_memory_is_one_gradient_copy(kind, trainable):
         torch.cuda.synchronize()
         extra = torch.cuda.max_memory_allocated() - a0
         del loss
-    # The scaled gradients the op returns (one copy of what it stored), plus allocator rounding.
+    # Scaled grads: one copy of the stored ones.
     stored = h.numel() * h.element_size() + (w.numel() * w.element_size() if trainable else 0)
     assert extra <= 1.1 * stored, (extra, stored)

@@ -1,27 +1,11 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Export must apply transpose(1, 2) unless stock transformers >= 4.56.0 self-transposes; keying only on the _cpu
-variant silently corrupted stock 4.55.x exports (pin supports 4.55.x except 4.55.0/4.55.1)."""
 import torch
 
 from unsloth_zoo.saving_utils import _mxfp4_base_returns_transposed
 
 
-# A truthy sentinel standing in for the injected convert_moe_packed_tensors_cpu.
 _CPU_SENTINEL = object()
 
 
@@ -38,11 +22,10 @@ def test_decision_matrix_patch_and_version():
     assert _mxfp4_base_returns_transposed(None, "4.57.0") is True
     assert _mxfp4_base_returns_transposed(None, "4.57.6") is True
 
-    # 4.56.0 dev/rc pre-releases already carry the self-transpose, so treat them like final 4.56.0; sorting them below it would double-transpose.
+    # 4.56.0 dev/rc self-transpose; sorting them lower would double-transpose.
     assert _mxfp4_base_returns_transposed(None, "4.56.0.dev0") is True
     assert _mxfp4_base_returns_transposed(None, "4.56.0.dev20250801") is True
     assert _mxfp4_base_returns_transposed(None, "4.56.0rc1") is True
-    # A 4.55 dev pre-release still predates the transpose move -> external transpose.
     assert _mxfp4_base_returns_transposed(None, "4.55.4.dev0") is False
 
 
@@ -52,32 +35,28 @@ def test_unparseable_version_defaults_to_modern_stock():
 
 
 def test_all_conventions_produce_identical_gpt_oss_layout():
-    """Export layout matches stock >= 4.56.0 out.transpose(1, 2) for all conventions."""
     torch.manual_seed(0)
     E, D, N = 4, 6, 8  # [experts, rows, cols] of the un-transposed dequant `out`
     out = torch.randn(E, D, N)
-    ground_truth = out.transpose(1, 2).contiguous()  # stock >= 4.56.0 self-transposed layout
+    ground_truth = out.transpose(1, 2).contiguous()
 
     def apply(base_out, cpu_variant, version):
         base_returns_transposed = _mxfp4_base_returns_transposed(cpu_variant, version)
         return base_out.contiguous() if base_returns_transposed else base_out.transpose(1, 2).contiguous()
 
     assert torch.equal(apply(out, _CPU_SENTINEL, "4.57.6"), ground_truth)
-    # Stock 4.55.x: returns un-transposed `out`, _cpu absent.
     assert torch.equal(apply(out, None, "4.55.4"), ground_truth)
-    # Stock >= 4.56.0: returns already-transposed layout, _cpu absent.
     assert torch.equal(apply(ground_truth, None, "4.56.0"), ground_truth)
 
 
 def test_old_cpu_only_keying_would_corrupt_stock_4_55():
-    """Keying base_returns_transposed on _cpu is None skipped the transpose for stock 4.55.x."""
     torch.manual_seed(0)
     out = torch.randn(4, 6, 8)
     ground_truth = out.transpose(1, 2).contiguous()
 
-    old_base_returns_transposed = (None is None)  # i.e. _cpu is None -> True (buggy)
+    old_base_returns_transposed = (None is None)
     old_W = out.contiguous() if old_base_returns_transposed else out.transpose(1, 2).contiguous()
-    assert not torch.equal(old_W, ground_truth)  # confirms the old path corrupted 4.55.x
+    assert not torch.equal(old_W, ground_truth)
 
     new_returns_transposed = _mxfp4_base_returns_transposed(None, "4.55.4")
     new_W = out.contiguous() if new_returns_transposed else out.transpose(1, 2).contiguous()

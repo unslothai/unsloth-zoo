@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Worker for test_fp16_path_tiny_models.py in its own process (temp patches rewrite transformers
-process-wide); runs bf16 then T4 with UNSLOTH_FORCE_FLOAT32=1, one JSON line per mode/arch."""
-
 import importlib
 import importlib.util
 import json
@@ -15,7 +12,7 @@ import traceback
 ARCHS = sys.argv[1:]
 MODE = "bf16"
 os.environ["UNSLOTH_FORCE_FLOAT32"] = "0"
-os.environ.setdefault("HF_HUB_OFFLINE", "1")  # no Hub kernel lookups from CI
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")  # CPU Inductor builds C++ probes; compile is GPU-tested
 os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
 os.environ.setdefault("UNSLOTH_ALLOW_CPU", "1")
@@ -23,7 +20,7 @@ os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 
 import torch  # noqa: E402
 
-torch.set_num_threads(4)  # 96 threads on tiny tensors cost more than they save
+torch.set_num_threads(4)
 torch.manual_seed(0)
 SMALL = dict(vocab_size=64, hidden_size=32, intermediate_size=64, num_attention_heads=2,
              num_key_value_heads=1, head_dim=16)
@@ -62,7 +59,7 @@ def _muse_glimmer():
     return m.MuseGlimmerForConditionalGeneration(config)
 
 
-# name -> (builder, forced float32 on a T4). Names track the real checkpoints they shrink.
+# name -> (builder, forced float32 on a T4)
 BUILDERS = {
     "gemma4_e2b": (lambda: _gemma4("gemma4", "Gemma4", hidden_size_per_layer_input=8,
                                    vocab_size_per_layer_input=64, num_kv_shared_layers=2), True),
@@ -77,15 +74,13 @@ BUILDERS = {
 }
 
 
-# Patch modules these architectures route through; the rest (vLLM, TRL, datasets) cost seconds and touch none of them.
 _PATCH_MODULES = ("common", "misc", "fla_vendor", "gemma4", "gemma4_float32", "gemma4_moe",
                   "gemma4_banded_attention", "gemma4_flash_sliding", "qwen3_5_moe",
                   "muse_glimmer_banded_attention", "moe_experts_interface", "moe_grouped_modulelist")
 
 
 def _strict(fn, name):
-    # On GPU the T4 path reaches flex attention, which is not an autocast op and rejects mixed q/k/v dtypes; SDPA/eager
-    # under CPU autocast would unify them silently, so check the invariant at the call instead.
+    # CPU-autocast SDPA hides mixed q/k/v dtypes that GPU flex attention rejects.
     def wrapper(*args, **kwargs):
         q, k, v = (args[i] if len(args) > i else kwargs[n] for i, n in ((0, "query"), (1, "key"), (2, "value")))
         if isinstance(q, torch.nn.Module):  # attention-interface signature: (module, q, k, v, ...)
@@ -115,7 +110,7 @@ def _apply_temporary_patches():
         try:
             patch()
         except Exception:
-            pass  # CUDA/Triton-only patches; the loader tolerates the same failures.
+            pass  # CUDA/Triton-only patches may fail here.
 
 
 def run(arch):
@@ -125,7 +120,7 @@ def run(arch):
     if importlib.util.find_spec(f"transformers.models.{model_type}") is None:
         out["error"] = f"UNAVAILABLE: transformers has no {model_type}"
         return out
-    torch.manual_seed(0)  # per run, so a result never depends on which archs ran before it
+    torch.manual_seed(0)
     try:
         model = builder().to(torch.bfloat16)  # build errors on an installed arch are drift: fail
         if MODE == "t4" and forced:

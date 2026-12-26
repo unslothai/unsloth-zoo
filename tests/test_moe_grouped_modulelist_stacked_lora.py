@@ -1,6 +1,5 @@
-"""Stacked expert LoRA on the transformers<5 ModuleList grouped MoE path: per-expert lora_A/lora_B become one [E, r, in]
-/ [E, out, r] Parameter per projection (UNSLOTH_MOE_STACKED_LORA=0 disables); bitwise equal to unstacked; saved
-adapters keep per-expert keys; merges drop the stacks."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Stacked expert LoRA: per-expert lora_A/lora_B become [E, r, in] / [E, out, r] Parameters."""
 import contextlib
 import copy
 import json
@@ -67,7 +66,6 @@ def _enable(model, stacked):
 
 
 def pair(kind = "qwen3", base = "bf16", r = 8, targets = "all", **kw):
-    """(stacked model, block, unstacked model, block): one build, deep-copied before enabling."""
     model, blk = L.build(kind, base = base, r = r, targets = targets, **kw)
     model_u = copy.deepcopy(model)
     assert _enable(model, True) == 1 and _enable(model_u, False) == 1
@@ -124,7 +122,6 @@ def _inputs(seed = 1, t = None):
             torch.randn(1, t, L.H, device = DEV, dtype = torch.float32))
 
 
-# ----------------------------------------------------------------------------- bitwise parity
 @pytest.mark.parametrize("kind", list(L.KINDS))
 @pytest.mark.parametrize("base", ["bf16", "nf4"])
 @pytest.mark.parametrize("r", [4, 8, 16])
@@ -159,7 +156,7 @@ def test_stacked_subsets_and_autocast(kind, targets):
 
 
 def test_grouped_path_reads_the_stacks():
-    """_lora_operands takes the stacked Parameters, so no torch.stack over expert views and one AccumulateGrad per stack (unstacked graph has 6 * E of each)."""
+    """Stacks give one AccumulateGrad each; the unstacked graph has 6 * E."""
     ms, bs, mu, bu = pair("qwen3", "bf16", 8)
     spec = bs._unsloth_moe_spec
     projs = [getattr(ex, spec[0]) for ex in bs.experts]
@@ -187,7 +184,7 @@ def test_grouped_path_reads_the_stacks():
 
 
 def test_lora_stacks_checks_members_and_order():
-    """A projection list not the one the stack was built over (reordered or partial) keeps torch.stack over per-expert views; values match unstacked."""
+    """A reordered or partial projection list must fall back to torch.stack over per-expert views."""
     ms, bs, mu, bu = pair("qwen3", "bf16", 8)
     spec = bs._unsloth_moe_spec
     ps = [getattr(ex, spec[2]) for ex in bs.experts][::-1]
@@ -252,7 +249,7 @@ def test_declines_keep_per_expert_parameters(case):
 
 
 def test_signature_tracks_the_stack_dtype():
-    """The readiness cache keys on the stack: an in-place cast (same Parameter object) changes it."""
+    """An in-place cast keeps the Parameter object but must change the readiness key."""
     ms, bs, mu, bu = pair("qwen3", "bf16", 8)
     k0 = ML._ready_signature(bs.experts, bs._unsloth_moe_spec)[0]
     st = getattr(bs.experts[0].gate_proj.lora_A["default"], ML._STACK_NAME)
@@ -266,7 +263,6 @@ def x_dev():
 
 
 def test_per_expert_weight_is_a_live_view():
-    """In-place init through the property writes the stack; assigning a Parameter raises."""
     ms, bs, mu, bu = pair("qwen3", "bf16", 8)
     m = bs.experts[5].down_proj.lora_B["default"]
     with torch.no_grad():
@@ -277,7 +273,6 @@ def test_per_expert_weight_is_a_live_view():
         m.weight = nn.Parameter(torch.zeros_like(m.weight))
 
 
-# ----------------------------------------------------------------------------- optimizers
 def _opt_steps(model, blk, make_opt, steps = 3, ga = 1, scaler = None, set_to_none = True):
     model.train()
     params = [p for p in model.parameters() if p.requires_grad]
@@ -301,7 +296,6 @@ def _opt_steps(model, blk, make_opt, steps = 3, ga = 1, scaler = None, set_to_no
 
 
 def _bnb_state_per_expert(opt, model):
-    """{(param name, expert)}: per-expert (state1, state2, absmax1, absmax2) of a bnb 8-bit optimizer."""
     out = {}
     for n, p in model.named_parameters():
         if not p.requires_grad:
@@ -319,8 +313,7 @@ def _bnb_state_per_expert(opt, model):
 
 @pytest.mark.parametrize("optim", ["adamw_foreach", "adamw_8bit"])
 def test_optimizer_steps_bitwise(optim):
-    """3 optimizer steps keep weights bitwise equal, and bnb's 8-bit states too; per-expert tensors are whole
-    256-element blocks and >= min_8bit_size (4096), as on Qwen3-30B-A3B with r >= 8."""
+    """Bitwise needs per-expert tensors of whole 256-element blocks and >= min_8bit_size (4096)."""
     if optim == "adamw_8bit":
         bnb = pytest.importorskip("bitsandbytes")
         if not ML.HAS_BNB:
@@ -342,8 +335,7 @@ def test_optimizer_steps_bitwise(optim):
 
 @pytest.mark.parametrize("shape", ["unaligned", "small"])
 def test_bnb_8bit_block_layout_differs_but_stays_close(shape):
-    """Documented, not declined: unaligned per-expert tensors (in-features 264) let a bnb 8-bit block span two experts;
-    under min_8bit_size, per-expert states are 32-bit but stack states 8-bit; close, not bitwise."""
+    """Unaligned or under-min_8bit_size tensors make bnb 8-bit states differ: close, not bitwise."""
     bnb = pytest.importorskip("bitsandbytes")
     if not ML.HAS_BNB:
         pytest.skip("bitsandbytes not usable")
@@ -362,7 +354,6 @@ def test_bnb_8bit_block_layout_differs_but_stays_close(shape):
 
 @pytest.mark.parametrize("set_to_none", [True, False])
 def test_gradscaler_fp16_with_accumulation(set_to_none):
-    """fp16 base and input, GradScaler, 2 accumulation micro-steps, both zero_grad modes."""
     old = L.DT
     L.DT = torch.float16
     try:
@@ -399,7 +390,6 @@ def test_compile_fullgraph_no_breaks():
     assert ((gs - gu).norm() / gu.norm()).item() < 2e-2
 
 
-# ----------------------------------------------------------------------------- PEFT / HF compatibility
 def _tiny_cfg():
     from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeConfig
     return Qwen3MoeConfig(vocab_size = 256, hidden_size = 64, intermediate_size = 128, moe_intermediate_size = 128,
@@ -450,7 +440,7 @@ def _st_load(path):
 
 
 def _plain_logits(tiny_dir, adapter_dir, out_path):
-    """Logits from a fresh process with transformers + peft only (no Unsloth, no zoo)."""
+    """Fresh process without Unsloth or zoo."""
     code = textwrap.dedent(f"""
         import sys, torch
         from transformers import AutoModelForCausalLM
@@ -472,8 +462,6 @@ def _plain_logits(tiny_dir, adapter_dir, out_path):
 
 
 def test_save_pretrained_keys_values_and_plain_reload(tiny_dir, tmp_path):
-    """Stacked model saves PEFT's per-expert keys, shapes and values bitwise as unstacked; a fresh plain transformers +
-    peft process reloads it to the logits of this model's loop."""
     from transformers import AutoModelForCausalLM
     base = lambda: AutoModelForCausalLM.from_pretrained(tiny_dir, torch_dtype = torch.bfloat16).to(DEV)
     torch.manual_seed(0)
@@ -487,7 +475,6 @@ def test_save_pretrained_keys_values_and_plain_reload(tiny_dir, tmp_path):
     assert list(s) == list(u) and all(s[k].shape == u[k].shape and torch.equal(s[k], u[k]) for k in s)
     assert not any(ML._STACK_NAME in k for k in s)
     assert "base_model.model.model.layers.0.mlp.experts.7.down_proj.lora_B.weight" in s
-    # This process, loop (grouped off), through the per-expert views == per-expert Parameters.
     ML.disable_grouped_moe(ms)
     ML.disable_grouped_moe(mu)
     with torch.no_grad():
@@ -496,13 +483,11 @@ def test_save_pretrained_keys_values_and_plain_reload(tiny_dir, tmp_path):
     plain_s = _plain_logits(tiny_dir, str(tmp_path / "s"), str(tmp_path / "logits_s.pt"))
     plain_u = _plain_logits(tiny_dir, str(tmp_path / "u"), str(tmp_path / "logits_u.pt"))
     assert torch.equal(plain_s, plain_u)
-    # The pytest process imported unsloth (conftest), whose kernels round differently from stock.
+    # pytest imported unsloth (conftest), whose kernels round differently from stock.
     assert ((plain_s.float() - mine).norm() / mine.norm()).item() < 2e-2
 
 
 def test_load_then_stack(tiny_dir, tmp_path):
-    """PeftModel.from_pretrained of a saved adapter, then enable: stacked values equal the file, and the loaded stacked
-    model runs bitwise as the loaded unstacked one."""
     from transformers import AutoModelForCausalLM
     base = lambda: AutoModelForCausalLM.from_pretrained(tiny_dir, torch_dtype = torch.bfloat16).to(DEV)
     torch.manual_seed(0)
@@ -538,7 +523,6 @@ def _expert_grads(model):
 
 
 def test_load_state_dict_strict_round_trip():
-    """A stacked model's state_dict (per-expert keys) loads strictly into stacked and unstacked models; a missing per-expert key is reported under its PEFT name."""
     torch.manual_seed(0)
     ms = _tiny_peft(True, seed = 3)
     mu = _tiny_peft(False, seed = 4)
@@ -556,7 +540,6 @@ def test_load_state_dict_strict_round_trip():
 
 
 def test_deepcopy_keeps_stacks_private():
-    """A deep copy gets its own stacks; the copy's per-expert views read the copy's stack."""
     torch.manual_seed(0)
     ms = _tiny_peft(True)
     mc = copy.deepcopy(ms)
@@ -571,7 +554,6 @@ def test_deepcopy_keeps_stacks_private():
 
 
 def test_merge_and_unload_drops_stacks():
-    """(c) merge_and_unload equals the unstacked merge; no stack is left behind."""
     torch.manual_seed(0)
     ms, mu = _tiny_peft(True), _tiny_peft(False)
     a, b = ms.merge_and_unload(), mu.merge_and_unload()
@@ -582,7 +564,6 @@ def test_merge_and_unload_drops_stacks():
 
 
 def test_disable_set_and_second_adapter():
-    """(e) disable_adapter(), a second adapter, set_adapter back and forth: stacked == unstacked."""
     torch.manual_seed(0)
     ms, mu = _tiny_peft(True), _tiny_peft(False)
     ids = _ids()
@@ -619,7 +600,7 @@ def test_disable_set_and_second_adapter():
 
 
 def test_hf_trainer_resume(tmp_path):
-    """Trainer checkpoint + resume_from_checkpoint continues the uninterrupted loss curve (stacked); with clipping off, stacked and unstacked curves are equal."""
+    """Stacked and unstacked loss curves are equal only with clipping off."""
     from transformers import Trainer, TrainingArguments
 
     class DS(torch.utils.data.Dataset):
@@ -700,7 +681,6 @@ if __name__ == "__main__":
 
 
 def test_ddp_two_gpus_matches_single_process(tmp_path):
-    """DDP over NCCL on 2 GPUs with the same batch per rank: stacked grads all-reduce to the single-process grads."""
     if DEV != "cuda" or torch.cuda.device_count() < 2:
         pytest.skip("needs 2 CUDA devices")
     script = tmp_path / "ddp.py"
@@ -750,8 +730,6 @@ json.dump({"losses": losses, "trainable": len(trainable), "blocks": len(blocks),
 
 
 def test_unsloth_fast_language_model_path(tmp_path):
-    """FastLanguageModel.from_pretrained + get_peft_model with regex targets incl. experts: stacked at get_peft_model;
-    losses, saved adapter and save_pretrained_merged (16-bit) equal the UNSLOTH_MOE_STACKED_LORA=0 run."""
     pytest.importorskip("unsloth")
     if L._hf_block("qwen3") is None:
         pytest.skip("Qwen3-MoE experts are not an nn.ModuleList on this transformers")
@@ -776,8 +754,7 @@ def test_unsloth_fast_language_model_path(tmp_path):
     assert s["blocks"] > 0 and u["blocks"] > 0 and s["loop"] == 0 and u["loop"] == 0, (s, u)
     assert s["stacked"] == 2 * 3 * 2 and u["stacked"] == 0 and s["trainable"] < u["trainable"]
     if torch.version.hip is not None:
-        # ROCm is not run-to-run deterministic (identical runs differ in an attention LoRA grad), so cross-process
-        # bitwise checks cannot hold; in-process tests cover it.
+        # ROCm is not run-to-run deterministic, so cross-process bitwise checks cannot hold.
         return
     assert s["losses"] == u["losses"], (s["losses"], u["losses"])
     a, b = _st_load(tmp_path / "arm1" / "lora"), _st_load(tmp_path / "arm0" / "lora")
@@ -794,7 +771,7 @@ def test_unsloth_fast_language_model_path(tmp_path):
 
 
 def test_stacking_is_opt_in():
-    """Only the loader entry point auto_enable_grouped_moe stacks; plain enable keeps per-expert Parameters so a later call cannot orphan optimizer references."""
+    """Plain enable must not stack: a later call could orphan optimizer references."""
     model, blk = L.build("qwen3", base = "bf16", r = 8)
     ref = {n: p for n, p in model.named_parameters()}
     assert ML.enable_grouped_moe(model, verbose = False) == 1
@@ -806,8 +783,7 @@ def test_stacking_is_opt_in():
 
 
 def test_no_stacking_once_training_started():
-    """An optimizer built over per-expert Parameters keeps training them: stack_lora declines once grads exist, and
-    optimizer.step still moves the weights the forward reads."""
+    """stack_lora must decline once grads exist: an optimizer may hold per-expert Parameters."""
     model, blk = L.build("qwen3", base = "bf16", r = 8)
     for n, p in model.named_parameters():
         p.requires_grad_("lora_" in n)

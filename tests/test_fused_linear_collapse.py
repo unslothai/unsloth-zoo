@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Softmax collapse (arXiv 2610.31642): gaps past ~16.6 round p_t to 1 in fp32; fp64 oracle uses softplus because plain fp64 log_softmax collapses past ~36.7."""
+"""The oracle uses softplus: fp64 log_softmax also collapses past gaps of ~36.7."""
 
 import json
 import os
@@ -36,8 +23,6 @@ def _transform(x, cap):
 
 
 def _inputs(V, dtype, T, cap, seed = 0, controls = 4):
-    """Peaked rows: final logit (after softcap and temperature) leads lse of the rest by GAPS, as far as softcap allows;
-    target row w_t = beta h / |h|^2; plus random controls."""
     g = torch.Generator().manual_seed(seed)
     w = torch.randn(V, H, generator = g, dtype = torch.float64) / H**0.5
     n = len(GAPS) * 2 + controls
@@ -49,7 +34,7 @@ def _inputs(V, dtype, T, cap, seed = 0, controls = 4):
         zo = _transform(h[i] @ w.t(), cap) / T
         zo[t[i]] = -float("inf")
         need = GAPS[i % len(GAPS)] + float(torch.logsumexp(zo, 0))
-        # Invert z_t = cap tanh(x / cap) / T; past what the cap allows, take x = 2.5 cap.
+        # Invert z_t = cap tanh(x / cap) / T; past the cap's limit, x = 2.5 cap.
         x = (cap * float(torch.atanh(torch.tensor(need * T / cap))) if need * T < 0.98 * cap else 2.5 * cap) \
             if cap else need * T
         w[t[i]] = x * h[i] / h[i].norm() ** 2
@@ -57,7 +42,6 @@ def _inputs(V, dtype, T, cap, seed = 0, controls = 4):
 
 
 def _oracle(h, w, t, T, cap):
-    """fp64 logp, d logp / dh, entropy, d entropy / dh, without collapse."""
     hd, wd = h.double(), w.double()
     x = hd @ wd.t()
     z = _transform(x, cap) / T
@@ -104,11 +88,9 @@ def _run(route, h, w, t, T, cap):
     before = dict(fl.CALLS)
     if route.get("ce"):
         out = {}
-        # One call per row would hide the chunk routes; per-row losses come from the summed CE, divisor 1.
         S = route.get("scaling")
         loss = fused_linear_cross_entropy(hh, ww, None, t, divisor = 1.0, logit_softcapping = cap,
                                           rows_per_chunk = route["rows"] or None, scaling = S)
-        # GradScaler: backward of loss * S with the stored gradients scaled by S, divided out here in fp64.
         (gh,) = torch.autograd.grad(loss * S if S else loss, (hh,))
         gh = gh.double() / S if S else gh
         out["gh"] = -gh
@@ -152,11 +134,9 @@ def measure(V, dtype, T, cap, routes = None):
         row = dict(route = name, V = V, dtype = str(dtype).split(".")[-1], T = T, cap = cap, calls = out["calls"],
                    gap = [round(float(x), 2) for x in ref["gap"][peaked]],
                    gh_rel_peaked = [float(x) for x in rel[peaked]], gh_rel_control = float(rel[~peaked].max()))
-        # The same gradient's own rounding to the output dtype: what a collapse must beat to be visible.
         S = route.get("scaling") or 1.0
         rnd = _row_rel((ref["gh"] * S).to(dtype).double() / S, ref["gh"])[peaked]
         row["gh_rel_round"] = float(rnd.max())
-        # Rows whose true gradient survives the rounding to the output dtype (fp16 flushes e^-gap without a scale).
         row["representable"] = [bool(x < 1e-2) for x in rnd]
         if "lp" in out:
             err = (out["lp"] - ref["lp"]).abs()
@@ -178,15 +158,15 @@ def _dtypes():
     return [torch.float32, torch.float16] + ([torch.bfloat16] if torch.cuda.get_device_capability()[0] >= 8 else [])
 
 
-# Hidden-grad tolerance: base reads 1-p_t as 0 (error ~1, ~1e16 via FMA); half dz caps bf16/fp16.
+# Base reads 1-p_t as 0; half-precision dz limits bf16/fp16 accuracy.
 _GH_TOL = {torch.float32: 1e-3, torch.float16: 0.15, torch.bfloat16: 2e-2}
-# Half logits round a peaked row's z_t (30 to 60) by up to 0.125 in bf16 / 0.016 in fp16, which scales e^-gap alike.
+# Half logits round a peaked z_t by up to 0.125 in bf16, scaling e^-gap alike.
 _HALF_TOL = {torch.float16: 0.15, torch.bfloat16: 0.3}
 
 
 @pytest.fixture
 def accuracy(request, monkeypatch):
-    # 1: fp32 logits (CUDA default), 2: half logits + exact fp32 target logit, 0: half logits (ROCm default).
+    # 1: fp32 logits (CUDA), 2: half + fp32 target logit, 0: half (ROCm).
     monkeypatch.setattr(fl, "_ACCURACY", request.param)
     monkeypatch.setattr(fl, "_FLASH_MIN_ROWS", 0)
     return request.param
@@ -203,7 +183,7 @@ def _check(rows, dtype, fp32_logits = True):
         if "loss_abs" in r:
             assert r["loss_abs"] < (1e-3 if fp32_logits else tol) * r["loss_true_peaked"], (tag, r["loss_abs"])
         if "ent_rel_peaked" in r and fp32_logits:
-            # Half logits round z by up to 2e-2 here, which moves an entropy of e^-gap * gap by a percent.
+            # Half logits' rounding of z moves a peaked row's entropy by a percent.
             assert max(r["ent_rel_peaked"]) < 1e-3, (tag, r["ent_rel_peaked"])
             if dtype == torch.float32:
                 assert max(r["gent_rel_peaked"]) < 1e-3, (tag, r["gent_rel_peaked"])
@@ -220,7 +200,7 @@ def test_peaked_rows_match_the_oracle(monkeypatch, accuracy, V, T, cap, triton_o
     for dtype in _dtypes():
         if accuracy != "1" and dtype == torch.float32:
             continue
-        # Mode "1" still rounds logits to half where _logits_mode refuses an fp32-out GEMM (ROCm).
+        # Mode "1" still uses half logits where _logits_mode refuses fp32-out (ROCm).
         fp32_logits = dtype == torch.float32 or fl._logits_mode(torch.device("cuda"), dtype)[0]
         _check(measure(V, dtype, T, cap), dtype, fp32_logits)
 
@@ -238,7 +218,6 @@ def test_collapsed_logprob_is_negative_not_zero(dtype):
 
 
 def test_ordinary_rows_unchanged_vs_logsumexp():
-    # Negative control: rows far from the cliff keep log_softmax to fp32 rounding (the rewrite changes nothing there).
     g = torch.Generator().manual_seed(3)
     h = torch.randn(64, H, generator = g).cuda()
     w = torch.randn(40001, H, generator = g).cuda() / H**0.5

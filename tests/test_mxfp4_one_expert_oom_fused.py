@@ -2,10 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A stack with one local expert (expert parallel, or a one-expert shard) whose dequantized copy does not fit takes the
-fused MXFP4 kernel, as a multi-expert stack does once its chunk shrinks to one expert, instead of re-raising the OOM.
-CPU only: the CUDA device, the dequant OOM and the fused kernel are simulated."""
-
 import types
 
 import pytest
@@ -18,7 +14,6 @@ EXPERT_BYTES = 1 << 20
 
 
 class _CudaInputs:
-    """Row count, dtype and allocation of a real tensor, on a CUDA device that the patched helpers never touch."""
 
     def __init__(self, rows):
         self.tensor = torch.randn(rows, K)
@@ -70,7 +65,6 @@ def test_one_expert_oom_takes_the_fused_kernel(one_expert):
     out = _call(param)
     assert calls.dequant == 1 and calls.fused == 1
     assert out.shape == (ROWS, N) and bool((out == 7).all())
-    # The failed size is kept: the next call goes straight to the fused kernel.
     _call(param)
     assert calls.dequant == 1 and calls.fused == 2
 

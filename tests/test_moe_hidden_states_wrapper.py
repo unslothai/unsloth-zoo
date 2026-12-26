@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The GRPO hidden-states wrapper on Qwen3 MoE heads stays transparent to the compiler and wraps once."""
 import inspect
 
 import pytest
@@ -29,7 +15,7 @@ def _is_wrapper(fn):
 
 
 def _stock_forward(fn):
-    # Importing unsloth_zoo may already have wrapped the class; peel wrappers via their closure.
+    # Importing unsloth_zoo may already have wrapped the class.
     while _is_wrapper(fn):
         cells = dict(zip(fn.__code__.co_freevars, fn.__closure__ or ()))
         fn = cells["_original_causal_lm_forward"].cell_contents
@@ -38,7 +24,6 @@ def _stock_forward(fn):
 
 @pytest.fixture
 def fresh_forward(monkeypatch):
-    # Patches mutate the class; restore the stock forward after each test.
     stock = _stock_forward(modeling.Qwen3MoeForCausalLM.forward)
     monkeypatch.setattr(modeling.Qwen3MoeForCausalLM, "forward", stock)
     monkeypatch.setattr(modeling.Qwen3MoeForCausalLM, "__UNSLOTH_SUPPORTS_RETURN_HIDDEN_STATES__", False, raising = False)
@@ -58,7 +43,6 @@ def test_compiler_reads_the_real_forward(fresh_forward):
     patched = modeling.Qwen3MoeForCausalLM.forward
     assert patched is not fresh_forward
     real = _unwrap_undecorated_method(patched, "Qwen3MoeForCausalLM")
-    # The compiler fuses whatever getsource returns here.
     assert "UNSLOTH_RETURN_HIDDEN_STATES" not in inspect.getsource(real)
     assert inspect.getsource(real) == inspect.getsource(fresh_forward)
 
@@ -72,7 +56,6 @@ def test_repeated_phases_wrap_once(fresh_forward):
 
 def test_advertises_hidden_states_to_grpo(fresh_forward):
     _patch()
-    # Without it unsloth's GRPO stacks its output_hidden_states fallback, which keeps every layer's hidden states.
     assert modeling.Qwen3MoeForCausalLM.__UNSLOTH_SUPPORTS_RETURN_HIDDEN_STATES__ is True
 
 

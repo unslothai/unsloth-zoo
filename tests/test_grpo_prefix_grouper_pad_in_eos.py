@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO grad path: a pad id that is one of the EOS ids (Qwen-style pad <|endoftext|>, stop <|im_end|>) must not
-turn PrefixGrouper off, except for a completion ending on the pad id under a builder without real_mask."""
 import inspect
 import types
 
@@ -67,7 +52,6 @@ def _trl_completion_mask(completion_ids, eos_ids):
 
 
 def _run(monkeypatch, completions, ref_logps = False, real_mask_builder = False):
-    """grpo_accumulated_loss on 2 prompts x 2 generations; returns (PrefixGrouper layout calls, loss mask)."""
     P = ENDOFTEXT
     prompts = [[P, 1, 2], [P, 1, 2], [3, 4, 5], [3, 4, 5]]
     input_ids = torch.tensor([p + c for p, c in zip(prompts, completions)])
@@ -78,7 +62,7 @@ def _run(monkeypatch, completions, ref_logps = False, real_mask_builder = False)
 
     def _build_layout(*args, **kwargs):
         calls.append((args, kwargs))
-        return None   # no layout: the full-row path still runs, so only the gate is under test
+        return None   # No layout: only the gate is under test.
 
     if real_mask_builder:
         _build_layout._unsloth_real_mask = True
@@ -124,7 +108,6 @@ def _run(monkeypatch, completions, ref_logps = False, real_mask_builder = False)
 
 @pytest.mark.parametrize("ref_logps", [False, True])
 def test_pad_in_eos_ids_keeps_prefix_grouper_on(monkeypatch, ref_logps):
-    # Every completion stops on <|im_end|>; <|endoftext|> is only padding.
     P = ENDOFTEXT
     completions = [[6, IM_END, P, P], [7, 8, IM_END, P], [9, IM_END, P, P], [6, 7, 8, IM_END]]
     calls, mask, trl = _run(monkeypatch, completions, ref_logps = ref_logps)
@@ -133,7 +116,7 @@ def test_pad_in_eos_ids_keeps_prefix_grouper_on(monkeypatch, ref_logps):
 
 
 def test_completion_ending_on_the_pad_id_keeps_prefix_grouper_off(monkeypatch):
-    # Row 1 stopped on <|endoftext|> itself: its EOS slot is kept, which PrefixGrouper's pad-id layout would drop.
+    # A completion ending on the pad id keeps its EOS slot, which PrefixGrouper's pad-id layout would drop.
     P = ENDOFTEXT
     completions = [[6, IM_END, P, P], [7, 8, P, P], [9, IM_END, P, P], [6, 7, 8, IM_END]]
     calls, mask, trl = _run(monkeypatch, completions)
@@ -155,7 +138,6 @@ def test_completion_ending_on_the_pad_id_gives_the_layout_the_real_token_mask(mo
 
 
 def test_old_builder_never_receives_real_mask(monkeypatch):
-    # No pad-id EOS kept, so a real_mask-capable builder still gets no real_mask keyword.
     P = ENDOFTEXT
     completions = [[6, IM_END, P, P], [7, 8, IM_END, P], [9, IM_END, P, P], [6, 7, 8, IM_END]]
     calls, _, _ = _run(monkeypatch, completions, real_mask_builder = True)

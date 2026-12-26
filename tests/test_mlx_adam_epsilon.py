@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""adam_epsilon on the MLX trainer (HF parity); holds under real MLX and the torch shim."""
 
 from __future__ import annotations
 
@@ -44,7 +29,7 @@ def _trainer(model=None, **config_kwargs):
     return trainer
 
 
-# Every constructor _build_optimizer can reach; an unlisted new branch fails _forwarded.
+# _build_optimizer's constructors; an unlisted new branch fails _forwarded.
 _OPTIMIZER_CONSTRUCTORS = {
     "unsloth_zoo.mlx.trainer": (
         "optim",
@@ -58,7 +43,6 @@ _OPTIMIZER_CONSTRUCTORS = {
 
 
 def _forwarded(monkeypatch, optim_name, model=None, **config_kwargs):
-    """Return ``(constructor_name, kwargs)`` of the optimizer the trainer builds."""
     import importlib
 
     recorded = []
@@ -88,7 +72,6 @@ def _forwarded(monkeypatch, optim_name, model=None, **config_kwargs):
 
 
 _EPSILON_TAKING_OPTIMIZERS = ["adamw", "adam", "adamw_8bit", "adam_8bit"]
-# HF spellings _normalize_mlx_optimizer_name collapses onto "adamw".
 _ADAMW_ALIASES = [
     "adamw_torch",
     "adamw_torch_fused",
@@ -100,7 +83,6 @@ _ADAMW_ALIASES = [
 
 
 def test_config_accepts_adam_epsilon():
-    """Used to raise TypeError: unexpected arguments: adam_epsilon."""
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
 
     assert MLXTrainingConfig(adam_epsilon=1e-6).adam_epsilon == pytest.approx(1e-6)
@@ -121,7 +103,6 @@ def test_hf_optimizer_aliases_still_receive_the_epsilon(monkeypatch, optim_name)
 
 @pytest.mark.parametrize("optim_name", _EPSILON_TAKING_OPTIMIZERS)
 def test_the_optimizer_accepts_the_epsilon_it_is_given(optim_name):
-    """Build the real optimizer so a kwarg MLX rejects fails here."""
     optimizer = _trainer(
         optim=optim_name, adam_epsilon=1e-6,
     )._build_optimizer(total_steps=4)
@@ -167,7 +148,6 @@ def test_epsilon_composes_with_betas(monkeypatch):
 
 
 def test_lion_receives_the_betas(monkeypatch):
-    """HF builds Lion with betas=(adam_beta1, adam_beta2), no eps."""
     name, kwargs = _forwarded(
         monkeypatch, "lion", adam_beta1=0.95, adam_beta2=0.98, adam_epsilon=1e-6,
     )
@@ -189,7 +169,6 @@ def test_unset_betas_keep_the_lion_default(monkeypatch):
 
 
 def test_the_lion_optimizer_keeps_the_betas_it_is_given():
-    """Build the real optimizer so a kwarg MLX rejects fails here."""
     optimizer = _trainer(
         optim="lion", adam_beta1=0.95, adam_beta2=0.98,
     )._build_optimizer(total_steps=4)
@@ -206,13 +185,11 @@ def test_epsilon_is_not_forwarded_to_epsilon_free_optimizers(monkeypatch, optim_
 
 
 def test_adafactor_does_not_receive_the_scalar_epsilon(monkeypatch):
-    """MLX Adafactor's eps is a 2-tuple, not HF's scalar."""
     _name, kwargs = _forwarded(monkeypatch, "adafactor", adam_epsilon=1e-6)
     assert "eps" not in kwargs
 
 
 def _rank3_model():
-    """rank>2 trainable parameter: Adafactor falls back to AdamW."""
     import types
 
     parameter = types.SimpleNamespace(ndim=3, shape=(2, 2, 2))
@@ -241,14 +218,12 @@ def test_the_adafactor_fallback_rejects_a_bad_epsilon():
 def test_epsilon_free_optimizers_ignore_an_invalid_epsilon(
     monkeypatch, optim_name, bad,
 ):
-    """HF never passes adam_epsilon to these, so it must not be validated."""
     _name, kwargs = _forwarded(monkeypatch, optim_name, adam_epsilon=bad)
     assert "eps" not in kwargs
 
 
 @pytest.mark.parametrize("bad", [-1e-8, -1.0, float("nan"), "not-a-number"])
 def test_epsilon_values_pytorch_rejects_are_rejected_here(bad):
-    """torch.optim.Adam rejects `not 0.0 <= eps`; MLX would train on garbage."""
     with pytest.raises(ValueError, match="adam_epsilon"):
         _trainer(optim="adamw", adam_epsilon=bad)._build_optimizer(total_steps=4)
 
@@ -261,7 +236,6 @@ def test_epsilon_values_pytorch_accepts_are_accepted_here(monkeypatch, good):
 
 
 def test_the_epsilon_guard_covers_non_mlx_config_objects():
-    """HF TrainingArguments or a bare namespace reach the same check."""
     import types
 
     from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
@@ -278,7 +252,7 @@ def test_the_epsilon_guard_covers_non_mlx_config_objects():
 
 
 def test_appended_field_stays_an_exact_suffix():
-    """Positional binding needs the copy fields to be an exact suffix of the positional (non kw_only) fields, including preference config subclasses."""
+    """Positional binding needs copy fields as an exact suffix of non-kw_only fields."""
     from dataclasses import fields as dataclass_fields
     from unsloth_zoo.mlx.trainer import (
         MLXDPOConfig,
@@ -299,7 +273,6 @@ def test_appended_field_stays_an_exact_suffix():
 
 
 def test_the_preference_trainers_share_the_one_entry_point():
-    """ORPO / DPO inherit _build_optimizer, so one guard covers every objective."""
     from unsloth_zoo.mlx.trainer import (
         MLXDPOConfig,
         MLXDPOTrainer,
@@ -318,7 +291,6 @@ def test_the_preference_trainers_share_the_one_entry_point():
 
 
 def test_a_pre_pr_positional_config_copy_still_maps(monkeypatch):
-    """An old positional config dump (no adam_epsilon) keeps every slot."""
     from dataclasses import fields as dataclass_fields
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
 
@@ -328,7 +300,6 @@ def test_a_pre_pr_positional_config_copy_still_maps(monkeypatch):
         if f.init and not f.kw_only
     ]
     original = MLXTrainingConfig(optim="adam", learning_rate=1.5e-4, run_name="old")
-    # A dump from before adam_epsilon holds only the fields declared ahead of it.
     pre_pr = [getattr(original, name) for name in names[: names.index("adam_epsilon")]]
     copied = MLXTrainingConfig(*pre_pr)
 

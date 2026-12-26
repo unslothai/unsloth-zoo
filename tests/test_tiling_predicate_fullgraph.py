@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Sequence tiling dropout predicate must trace under fullgraph=True after module tree changes; refreshing its"""
 import pytest
 import torch
 

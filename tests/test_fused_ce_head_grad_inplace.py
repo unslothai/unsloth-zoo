@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The fused CE backward scales the stored head gradient in place, so it becomes .grad without a second copy."""
 
 import contextlib
 
@@ -149,7 +134,7 @@ def test_gradient_accumulation_adds_into_existing_grad():
     expected = singles[0].clone()
     for g in singles[1:]:
         expected += g
-    # Same summation order as autograd's AccumulateGrad (adopt the first, add the rest).
+    # Same summation order as autograd's AccumulateGrad.
     assert torch.equal(w.grad, expected)
     rel = float((w.grad.double() - ref.grad).norm() / ref.grad.norm())
     assert rel < 1e-2, rel
@@ -219,15 +204,14 @@ def test_compiled_no_graph_break_and_same_grads():
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_compiled_autograd_traces_the_backward(dtype):
-    # Compiled autograd traces the CE backward; the in-place gate must not call the untraceable
-    # keep-graph query there (graph break, or Unsupported under fullgraph).
+    # The in-place gate must not call the untraceable keep-graph query under compiled autograd.
     compiled_autograd = pytest.importorskip("torch._dynamo.compiled_autograd")
     # torch 2.4 / 2.5 name it enable, 2.6+ _enable.
     enable = getattr(compiled_autograd, "_enable", None) or getattr(compiled_autograd, "enable", None)
     if enable is None:
         pytest.skip("no compiled autograd context manager")
     if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 5):
-        # torch 2.4 compiled autograd cannot inline torch.library's autograd backward (skipfiles).
+        # torch 2.4 compiled autograd cannot inline torch.library's autograd backward.
         pytest.skip("torch 2.4 compiled autograd does not trace torch.library custom op backwards")
     hidden, weight, targets = _inputs(7, dtype = dtype)
     w_e = weight.clone().requires_grad_()
@@ -243,8 +227,7 @@ def test_compiled_autograd_traces_the_backward(dtype):
 
 
 def test_hook_unpacked_expanded_buffers_are_not_written(monkeypatch):
-    # A saved-tensor hook may unpack an all-zero buffer as an expanded view (values, shape, dtype and
-    # device kept, strides not): writing it in place would hit one element many times.
+    # A hook may unpack an all-zero buffer as an expanded view, unsafe to write in place.
     hidden, weight, targets = _inputs(8)
     targets[:] = -100
 
@@ -294,7 +277,7 @@ def _value_dedup_hooks(keep_original):
 
 @pytest.mark.parametrize("keep_original", [False, True])
 def test_hook_shared_buffers_within_one_op_are_not_scaled_twice(keep_original):
-    # Symmetric logits and diagonal targets: the stored hidden and head grads are equal and nonzero.
+    # Symmetric logits and diagonal targets make stored hidden and head grads equal and nonzero.
     def run(hooks):
         h = torch.eye(8).requires_grad_()
         w = torch.eye(8).requires_grad_()

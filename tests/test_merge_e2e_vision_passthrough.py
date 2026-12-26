@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Language LoRA merges; vision, projector and audio tensors stay byte-identical (issue 773 remap)."""
+"""Vision, projector and audio tensors must stay byte-identical (issue 773)."""
 
 from __future__ import annotations
 
@@ -25,7 +12,7 @@ import torch
 
 import _merge_e2e_helpers as H
 
-# language model q/v only (the vision encoder also has q_proj/v_proj).
+# The vision encoder also has q_proj/v_proj.
 _LANG_QV = r".*language_model.*\.(q_proj|v_proj)$"
 _VISION_MARKERS = ("vision", "visual", "multi_modal", "audio_tower", "vision_tower")
 
@@ -62,7 +49,7 @@ def _make_vlm(family):
         cfg = _VLM_BUILDERS[family]()
         torch.manual_seed(H.SEED)
         model = T.AutoModelForImageTextToText.from_config(cfg).to(torch.float32)
-    except Exception as e:  # tiny VLM config quirks vary by version
+    except Exception as e:
         pytest.skip(f"could not instantiate tiny {family}: {type(e).__name__}: {e}")
     return model
 
@@ -91,7 +78,7 @@ def test_vision_language_only_merge_preserves_vision(family, tmp_path):
     assert not in_vision, f"language-only LoRA leaked onto vision modules: {in_vision[:3]}"
     H.seed_lora(pm)
 
-    # reference adapted keys via the PRODUCTION remapper (handles the VLM prefix swap)
+    # Use the production remapper, which handles the VLM prefix swap.
     lora_weights, _ = SU.create_lora_statistics(pm, merge_into_original=True)
     remapped = SU._convert_lora_keys_to_safetensor_format(lora_weights, base_keys, cls_name)
     ref = {}
@@ -101,7 +88,6 @@ def test_vision_language_only_merge_preserves_vision(family, tmp_path):
             if sk in base:
                 ref[sk] = st
     if not ref:
-        # Remapper cannot match language LoRA keys on this transformers version; vision check is core.
         pytest.skip(f"{family}: language adapter keys did not resolve against base "
                     f"on this transformers version")
 

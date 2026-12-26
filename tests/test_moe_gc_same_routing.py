@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Replay must match the no-grad pass's experts; compile rounding can flip top-k in grad mode."""
 
 import os
 
@@ -40,7 +25,7 @@ class ToyMoE(torch.nn.Module):
         g = torch.Generator().manual_seed(seed)
         self.router = torch.nn.Parameter(torch.randn(H, E, generator = g))
         self.experts = torch.nn.Parameter(torch.randn(E, H, H, generator = g) * 0.3)
-        # Added to the logits only in grad mode: a large swing, so many tokens change experts in the replay.
+        # Added to the logits only in grad mode, so the replay changes experts.
         self.register_buffer("swing", torch.randn(E, generator = g) * 3.0)
         self.flip_in_grad_mode = flip_in_grad_mode
 
@@ -82,7 +67,6 @@ def _run(layer, x, checkpointer, fn = None):
 
 
 def _reference(seed, x):
-    """No checkpoint, the first pass's routing (no swing) differentiated directly."""
     ref = ToyMoE(seed, flip_in_grad_mode = False)
     return _run(ref, x, None)
 
@@ -95,11 +79,11 @@ def test_replay_reuses_first_pass_routing_eager(checkpointer):
     flipped = int((_no_grad_routing(layer, x).sort(-1).values
                    != torch.topk(torch.softmax((x @ layer.router + layer.swing).float(), -1), K, -1).indices.sort(-1).values)
                   .any(-1).sum())
-    assert flipped > 0   # the toy really routes differently in grad mode
+    assert flipped > 0
     loss, g_exp, g_x = _run(layer, x, checkpointer)
     ref_loss, ref_exp, ref_x = _reference(0, x)
     assert torch.equal(loss, ref_loss)
-    torch.testing.assert_close(g_exp, ref_exp)        # expert grads: the routing the loss used
+    torch.testing.assert_close(g_exp, ref_exp)
     assert MOE_GC_ROUTING_STATS["stored"] == 1 and MOE_GC_ROUTING_STATS["reused"] == 1
 
 
@@ -114,7 +98,6 @@ def test_kill_switch_keeps_replay_routing(monkeypatch):
 
 
 def test_unchanged_routing_is_bitwise_identical():
-    """No flip: checkpointed grads equal the plain (no-checkpoint) grads bit for bit."""
     torch.manual_seed(1)
     x = torch.randn(T, H)
     a = _run(ToyMoE(1, flip_in_grad_mode = False), x, Unsloth_Gradient_Checkpointer)
@@ -137,7 +120,6 @@ def test_no_frame_returns_same_objects():
 
 
 def test_grad_mode_trial_in_first_pass_does_not_store():
-    """Block compile runs a grad-mode trial inside the checkpoint's no-grad first pass: not the loss's forward."""
     torch.manual_seed(0)
     x = torch.randn(T, H)
     layer = ToyMoE(0)
@@ -165,7 +147,6 @@ def test_mismatched_entry_falls_back():
 
 
 def test_dense_weights_straight_through():
-    """Dense [T, E] scores take first-pass values; gradient flows only for same-set tokens."""
     idx0 = torch.tensor([[0, 1], [2, 3]])
     w0 = torch.tensor([[0.6, 0.4, 0.0, 0.0], [0.0, 0.0, 0.7, 0.3]])
     idx1 = torch.tensor([[0, 2], [3, 2]])  # token 0 changed set, token 1 same set in another order
@@ -185,12 +166,37 @@ def test_aligned_weights_slot_matching():
     out = gcm._blend_checkpoint_routing(idx1, w1, idx0, w0)
     assert torch.equal(out.detach(), w0)
     (out * torch.tensor([[10.0, 1.0], [10.0, 1.0]])).sum().backward()
-    # Token 0: expert 3 (stored slot 0, x10) is replay slot 1, expert 1 (x1) is replay slot 0. Token 1: no gradient.
+    # Token 0's gradient follows expert ids across the swapped slots; token 1 gets none.
     assert torch.equal(w1.grad, torch.tensor([[1.0, 10.0], [0.0, 0.0]]))
 
 
+def test_aligned_repeated_masked_ids_need_the_same_set_both_ways():
+    idx0 = torch.tensor([[0, 8, 8], [0, 8, 8]])
+    w0 = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    idx1 = torch.tensor([[0, 1, 8], [8, 0, 8]])
+    w1 = torch.tensor([[0.6, 0.4, 0.0], [0.0, 1.0, 0.0]], requires_grad = True)
+    out = gcm._blend_checkpoint_routing(idx1, w1, idx0, w0)
+    assert torch.equal(out.detach(), w0)
+    (out * torch.tensor([[10.0, 2.0, 3.0], [10.0, 2.0, 3.0]])).sum().backward()
+    assert w1.grad[0].tolist() == [0.0, 0.0, 0.0]
+    assert w1.grad[1, 1].item() == 10.0
+
+
+def test_aligned_nonfinite_slot_stays_in_its_slot():
+    idx0 = torch.tensor([[0, 8]])
+    w0 = torch.tensor([[1.0, 0.0]])
+    w1 = torch.tensor([[1.0, float("inf")]], requires_grad = True)
+    out = gcm._blend_checkpoint_routing(torch.tensor([[0, 8]]), w1, idx0, w0)
+    assert torch.isfinite(out[0, 0])
+    out[0, 0].backward()
+    assert w1.grad.tolist() == [[1.0, 0.0]]
+    w1 = torch.tensor([[0.4, 0.6]], dtype = torch.float16, requires_grad = True)
+    out = gcm._blend_checkpoint_routing(torch.tensor([[1, 0]]), w1, torch.tensor([[0, 1]]), w1.detach().flip(-1))
+    out.backward(torch.tensor([[float("inf"), 1.0]], dtype = torch.float16))
+    assert w1.grad[0, 0].item() == 1.0 and w1.grad[0, 1].item() == float("inf")
+
+
 def _softmax_topk_renorm(logits, k, index = None):
-    """Qwen3-MoE routing: softmax over experts, top-k (or the given ids), renormalized over the chosen set."""
     probs = torch.softmax(logits, dim = -1)
     if index is None:
         _, index = torch.topk(probs, k, dim = -1)
@@ -199,14 +205,13 @@ def _softmax_topk_renorm(logits, k, index = None):
 
 
 def test_same_set_gradient_matches_the_fixed_expert_oracle_fp64():
-    """Same set, other slot order: router grad matches oracle renormalized over first-pass ids."""
     torch.manual_seed(0)
     logits = torch.randn(5, 6, dtype = torch.float64)
     idx0, w0 = _softmax_topk_renorm(logits, 3)
     out_w = torch.randn(5, 3, dtype = torch.float64)
     replay = logits.clone().requires_grad_(True)
     idx1, w1 = _softmax_topk_renorm(replay, 3)
-    idx1, w1 = idx1.flip(-1), w1.flip(-1)                     # same set, other slot order
+    idx1, w1 = idx1.flip(-1), w1.flip(-1)
     (gcm._blend_checkpoint_routing(idx1, w1, idx0, w0) * out_w).sum().backward()
     oracle = logits.clone().requires_grad_(True)
     (_softmax_topk_renorm(oracle, 3, idx0)[1] * out_w).sum().backward()
@@ -214,7 +219,6 @@ def test_same_set_gradient_matches_the_fixed_expert_oracle_fp64():
 
 
 def test_changed_set_sends_no_gradient_to_a_replay_only_expert_fp64():
-    """A 2e-7 nudge makes replay pick expert 2, unused by the loss: no router gradient from it."""
     logits = torch.tensor([[1.0, 0.5, 0.5 - 1e-7]], dtype = torch.float64)
     idx0, w0 = _softmax_topk_renorm(logits, 2)
     assert idx0.tolist() == [[0, 1]]
@@ -228,7 +232,6 @@ def test_changed_set_sends_no_gradient_to_a_replay_only_expert_fp64():
 
 
 def test_constant_expert_outputs_give_zero_input_gradient_fp64():
-    """All experts output 1: routing gradient must be 0 whatever the replay picks."""
     torch.manual_seed(0)
     x = torch.randn(64, H, dtype = torch.float64)
     router = torch.randn(H, E, dtype = torch.float64)
@@ -236,7 +239,7 @@ def test_constant_expert_outputs_give_zero_input_gradient_fp64():
     idx0, w0 = _softmax_topk_renorm(x @ router, K)
     xr = x.clone().requires_grad_(True)
     idx1, w1 = _softmax_topk_renorm(xr @ router + swing, K)
-    assert not torch.equal(idx0.sort(-1).values, idx1.sort(-1).values)   # some tokens changed set
+    assert not torch.equal(idx0.sort(-1).values, idx1.sort(-1).values)
     out = gcm._blend_checkpoint_routing(idx1, w1, idx0, w0)
     out.sum().backward()
     assert xr.grad.abs().max().item() < 1e-12
@@ -244,7 +247,6 @@ def test_constant_expert_outputs_give_zero_input_gradient_fp64():
 
 @pytest.mark.parametrize("backend", ["aot_eager", "inductor"])
 def test_compiled_replay_reuses_first_pass_routing(backend):
-    """The routing read sits in an opaque op: fullgraph, one graph per grad mode, no recompile per call."""
     import torch._dynamo
     torch._dynamo.reset()
     from torch._dynamo.utils import counters
@@ -261,8 +263,7 @@ def test_compiled_replay_reuses_first_pass_routing(backend):
         torch.testing.assert_close(g_exp, ref_exp)
         assert MOE_GC_ROUTING_STATS["stored"] == 1 and MOE_GC_ROUTING_STATS["reused"] == 1
     assert sum(counters["graph_break"].values()) == 0
-    assert counters["stats"]["unique_graphs"] == 2      # no-grad first pass + grad replay, nothing more
-    # No frame (no checkpoint): the compiled grad-mode graph is reused and routes as the replay would.
+    assert counters["stats"]["unique_graphs"] == 2
     MOE_GC_ROUTING_STATS.clear()
     layer.flip_in_grad_mode = True
     _run(layer, x, None, compiled)
@@ -270,7 +271,6 @@ def test_compiled_replay_reuses_first_pass_routing(backend):
 
 
 def test_probe_forward_inside_trial_does_not_store():
-    """A suspended frame keeps the no_grad LoRA probe run inside the grad trial out of replay."""
     torch.manual_seed(0)
     x = torch.randn(T, H)
     layer = ToyMoE(0)
@@ -299,17 +299,16 @@ def _frames_alive():
 
 @pytest.mark.parametrize("checkpointer", [Unsloth_Gradient_Checkpointer, Unsloth_Offloaded_Gradient_Checkpointer])
 def test_no_backward_leaves_no_frame(checkpointer):
-    """Eval, no_grad generate, a forward never backpropagated, or one that raised: nothing stays active or alive."""
     torch.manual_seed(0)
     x = torch.randn(T, H, requires_grad = True)
     layer = ToyMoE(0)
     before = len(_frames_alive())
-    with torch.no_grad():                          # no_grad generate / reference pass
+    with torch.no_grad():
         checkpointer.apply(layer, x)
     layer.eval()
-    checkpointer.apply(layer, x)                   # eval: nothing stored
+    checkpointer.apply(layer, x)
     layer.train()
-    out = checkpointer.apply(layer, x)             # trained forward, never backpropagated
+    out = checkpointer.apply(layer, x)
     del out
 
     def boom(h):
@@ -319,7 +318,6 @@ def test_no_backward_leaves_no_frame(checkpointer):
         checkpointer.apply(boom, x)
     assert getattr(gcm._GC_ROUTING_TLS, "frame", None) is None
     assert len(_frames_alive()) == before
-    # The next real step routes and replays as usual: no stale entry was applied.
     MOE_GC_ROUTING_STATS.clear()
     _, g_exp, _ = _run(layer, x, checkpointer)
     _, ref_exp, _ = _reference(0, x)
@@ -329,7 +327,6 @@ def test_no_backward_leaves_no_frame(checkpointer):
 
 
 def test_first_pass_never_reads():
-    """Calls in a first pass (no grad, or a grad-mode trial) only store; only the replay reads."""
     layer = ToyMoE(0)
     frame = gcm.CheckpointRoutingFrame()
     frame.entries.append((torch.zeros(T, K, dtype = torch.long), torch.ones(T, K)))
@@ -361,7 +358,7 @@ def test_second_backward_with_retained_graph_replays_the_same_routing(checkpoint
 
 
 def test_active_gpt_oss_bnb4bit_forward_applies_the_replay_routing():
-    # GptOssExpertsBnb4bit.forward is rebound to the module-level torch_native_forward: the hook must live there.
+    # GptOssExpertsBnb4bit.forward is rebound to torch_native_forward, so the hook must live there.
     import ast
     import inspect
     import textwrap
@@ -378,8 +375,6 @@ def test_active_gpt_oss_bnb4bit_forward_applies_the_replay_routing():
 
 @pytest.mark.parametrize("backend", ["grouped_mm", "native_torch"])
 def test_gpt_oss_v5_lora_forward_applies_the_replay_routing_once(monkeypatch, backend):
-    """Non-4-bit GPT-OSS LoRA on transformers v5 assigns a native backend straight onto GptOssExperts.forward; that
-    forward must route through the checkpoint hook exactly once per experts call."""
     import importlib
     import sys
     import types
@@ -393,7 +388,7 @@ def test_gpt_oss_v5_lora_forward_applies_the_replay_routing_once(monkeypatch, ba
     fake = types.ModuleType("transformers.models.gpt_oss.modeling_gpt_oss")
     fake.GptOssExperts = GptOssExperts
     monkeypatch.setitem(sys.modules, "transformers.models.gpt_oss.modeling_gpt_oss", fake)
-    # Import the parent package rather than relying on an earlier test to have done it (order-dependent under xdist).
+    # Import the parent package here; relying on an earlier test is order-dependent under xdist.
     parent = importlib.import_module("transformers.models.gpt_oss")
     monkeypatch.setattr(parent, "modeling_gpt_oss", fake, raising = False)
     monkeypatch.setattr(gpt_oss, "_normalized_unsloth_model_name", lambda: "gpt_oss")

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Guard must precede llama.cpp (no bnb dequantizer, refuses late); recurses VLM sub-configs."""
 
 import ast
 from pathlib import Path
@@ -64,7 +49,6 @@ def test_clean_16bit_config_passes():
 
 
 def test_other_quant_methods_are_not_flagged():
-    # fp8 and gptq have their own handling; only bitsandbytes is refused here.
     for method in ("fp8", "gptq", "awq", "compressed-tensors", "mxfp4"):
         assert find({"quantization_config": {"quant_method": method}}) is None, method
 
@@ -86,7 +70,6 @@ def test_guard_is_wired_into_convert_to_gguf():
 
 def test_error_message_is_actionable():
     assert "load_in_4bit = False" in _SRC
-    # 8bit hits the same guard, so the remediation must name its flag too.
     assert "load_in_8bit = False" in _SRC
     assert "merged_16bit" in _SRC
 

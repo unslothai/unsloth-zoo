@@ -1,5 +1,4 @@
-# Tests for _patch_tensor_mapping_for_qwen35: inserting Qwen3.5 linear_attn
-# aliases into a stale llama.cpp gguf-py/gguf/tensor_mapping.py.
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -23,7 +22,7 @@ def _load_llama_cpp_module():
 llama_cpp = _load_llama_cpp_module()
 
 
-# Stale TensorNameMap from a qwen3next-era checkout: shared linear_attn names exist, but the Qwen3.5 split in_proj_qkv/z/a/b projections are missing.
+# Stale qwen3next-era map: lacks the Qwen3.5 split in_proj_qkv/z/a/b projections.
 STALE_TENSOR_MAPPING = '''class TensorNameMap:
     mappings_cfg = {
         MODEL_TENSOR.ATTN_QKV: (
@@ -88,12 +87,10 @@ def test_inserts_missing_qwen35_aliases(tmp_path):
     llama_cpp._patch_tensor_mapping_for_qwen35(str(tmp_path))
     result = Path(path).read_text(encoding = "utf-8")
 
-    # The split GDN projections land in their exact blocks.
     assert "linear_attn.in_proj_qkv" in _block(result, "ATTN_QKV")
     assert "linear_attn.in_proj_z" in _block(result, "ATTN_GATE")
     assert "linear_attn.in_proj_b" in _block(result, "SSM_BETA")
     assert "linear_attn.in_proj_a" in _block(result, "SSM_ALPHA")
-    # Names already covered by qwen3next entries are not duplicated.
     for shared in ("conv1d", "dt_proj", "A_log", "norm", "out_proj"):
         assert result.count(f'"model.layers.{{bid}}.linear_attn.{shared}"') == 1
     ast.parse(result)

@@ -1,32 +1,17 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Forced-float32 casts must not double multi-GiB params (module.to keeps source live; device map
-can't see it); gemma-4 E4B embed_tokens_per_layer (5.25 GiB) decides fit or OOM on two T4s."""
+"""Forced-float32 casts via module.to keep the source live, doubling multi-GiB params."""
 import os
 
 import pytest
 import torch
 
-# Bound at import so it is the REAL constant even while the fixture below patches the module attribute; only the bottom guard reads it.
+# Bound at import to get the real constant despite the fixture's patch.
 from unsloth_zoo.patching_utils import _FORCED_FLOAT32_STAGE_BYTES
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs CUDA")
 
-# Real 1 GiB threshold needs ~2 GiB free VRAM; a 4 MiB stand-in hits the same call-time path.
 _TEST_STAGE_BYTES = 4 * 1024 ** 2
 
 
@@ -43,14 +28,11 @@ def _small_staging_threshold(monkeypatch):
 
 
 def _param_over_the_threshold():
-    """An embedding comfortably above the patched staging threshold."""
     rows = int(_TEST_STAGE_BYTES // (2 * 1024)) + 1024
     return torch.nn.Embedding(rows, 1024).cuda().to(torch.bfloat16)
 
 
 def _cast_module(module, dtype):
-    # Imported lazily: the staged cast is a closure inside the patching function, so it is reached via a hook in
-    # patching_utils, _stage_cast_for_test, that mirrors the pass's call.
     from unsloth_zoo import patching_utils
     return patching_utils._stage_cast_for_test(module, dtype)
 
@@ -71,7 +53,7 @@ def test_a_large_parameter_is_not_doubled():
     size = big.weight.numel() * big.weight.element_size()
     peak = _peak_for(big, torch.float16)
     assert big.weight.dtype == torch.float16
-    # Staged cast frees the GPU original first: almost no extra peak; naive costs a full copy.
+    # The staged cast frees the GPU original first, so needs almost no extra peak.
     assert peak < 0.25 * size, (
         f"staged cast needed {peak/2**30:.2f} GiB extra for a "
         f"{size/2**30:.2f} GiB parameter")
@@ -79,13 +61,12 @@ def test_a_large_parameter_is_not_doubled():
 
 @cuda
 def test_the_naive_cast_really_does_double_it():
-    """Negative control: if module.to() did not need a full extra copy, the test above would pass no matter what the staged path did."""
     big = _param_over_the_threshold()
     size = big.weight.numel() * big.weight.element_size()
     torch.cuda.synchronize(); torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     base = torch.cuda.memory_allocated()
-    big.to(torch.float16)          # the unstaged path, deliberately
+    big.to(torch.float16)
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated() - base
     # The baseline already holds the original, so the extra is one full copy.
@@ -122,7 +103,6 @@ def test_the_staged_cast_preserves_values():
 
 
 def _values_with_extremes(rows):
-    """Includes values float16 overflows and underflows."""
     w = torch.randn(rows, 1024, dtype = torch.float32)
     w[0, :4] = torch.tensor([1e5, -1e5, 1e-9, -1e-9])
     return w.to(torch.bfloat16).cuda()
@@ -143,7 +123,6 @@ def test_same_size_cast_rewrites_the_storage_in_place():
 
 @cuda
 def test_an_aliased_storage_is_not_rewritten(monkeypatch):
-    """Rewriting bytes an alias still reads as bfloat16 would corrupt it."""
     big = _param_over_the_threshold()
     alias = big.weight.detach()
     original = alias.clone()
@@ -209,6 +188,44 @@ def test_a_tied_parameter_is_cast_once_for_both_modules():
     assert torch.equal(head.weight.detach(), expected)
 
 
+class _ParameterOnTheGPU:
+    dtype = torch.bfloat16
+    device = torch.device("cuda", 0)
+
+    def __init__(self, *shape):
+        self.shape = shape
+
+    def numel(self):
+        return self.shape[0] * self.shape[1]
+
+    def element_size(self):
+        return 2
+
+
+@pytest.mark.parametrize("rows, width, staged", [
+    (248320, 2048, True),   # Qwen3.5 2B: 970 MiB
+    (262144, 1152, True),   # Gemma 3 1B: 576 MiB
+    (2048, 8192, False),    # a projection: 32 MiB
+])
+def test_the_embeddings_of_small_models_are_not_doubled(monkeypatch, rows, width, staged):
+    from unsloth_zoo import patching_utils
+    monkeypatch.setattr(patching_utils, "_FORCED_FLOAT32_STAGE_BYTES", _FORCED_FLOAT32_STAGE_BYTES)
+    cast = []
+    monkeypatch.setattr(patching_utils, "_cast_large_param", lambda param, dtype: cast.append(param))
+    monkeypatch.setattr(patching_utils, "_cast_storage_free", lambda module, dtype: None)
+    param = _ParameterOnTheGPU(rows, width)
+
+    class Module:
+        def parameters(self, recurse = True):
+            return [param]
+
+        def to(self, dtype):
+            pass
+
+    patching_utils._bounded_cast_module(Module(), torch.float16)
+    assert cast == ([param] if staged else [])
+
+
 def _rss_anon():
     with open("/proc/self/status") as f:
         for line in f:
@@ -223,9 +240,8 @@ _CAN_MEASURE_HOST = os.path.exists("/proc/self/status") and hasattr(torch._C, "_
 @cuda
 @pytest.mark.skipif(not _CAN_MEASURE_HOST, reason = "needs /proc RSS accounting and in-place casting")
 def test_a_large_cast_does_not_stage_through_host_memory():
-    """Guards the gemma-4 E4B load being OOM-killed on a Colab T4 VM."""
     import threading, time
-    big = torch.nn.Embedding(128 * 1024, 1024).cuda().to(torch.bfloat16)   # 256 MiB
+    big = torch.nn.Embedding(128 * 1024, 1024).cuda().to(torch.bfloat16)
     size = big.weight.numel() * big.weight.element_size()
     torch.cuda.synchronize()
     base = _rss_anon()
@@ -247,5 +263,4 @@ def test_a_large_cast_does_not_stage_through_host_memory():
 
 
 def test_the_threshold_is_above_ordinary_projections():
-    """Guards the constant: if it drops low enough to catch every Linear, the host round trip stops being rare and starts costing load time."""
     assert _FORCED_FLOAT32_STAGE_BYTES >= 256 * 1024 ** 2

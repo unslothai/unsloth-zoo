@@ -1,6 +1,4 @@
-"""Apple Silicon, Windows (x86 and ARM) and Linux x86 with AVX-512 (no native bf16): a bf16 checkpoint's frozen projections stay float32 when
-the float32 model fits in a quarter of the free RAM (no per-call upcast), bf16-stored otherwise and on other hosts;
-UNSLOTH_CPU_FROZEN_BF16 still decides."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 import torch
 
@@ -30,7 +28,6 @@ def _config():
 
 @pytest.fixture(scope = "module")
 def checkpoint(tmp_path_factory):
-    """A tiny bf16 Llama checkpoint on disk, loaded by the real transformers from_pretrained."""
     from transformers import LlamaForCausalLM
     torch.manual_seed(0)
     path = tmp_path_factory.mktemp("tiny_bf16_llama")
@@ -63,10 +60,10 @@ def _fp32_bytes():
 
 
 @pytest.mark.parametrize("env, ram, stored, mode", [
-    (None, "fits", 0, None),            # fits: float32, no upcast per call
-    (None, "short", 14, "training"),    # does not fit: bf16 storage as before
-    (None, None, 14, "training"),       # free RAM unknown: as before
-    ("training", "fits", 14, "training"),  # kill switch: the previous default whatever the RAM
+    (None, "fits", 0, None),
+    (None, "short", 14, "training"),
+    (None, None, 14, "training"),
+    ("training", "fits", 14, "training"),  # kill switch: bf16 storage whatever the RAM
     ("1", "fits", 14, "forced"),
     ("0", "short", 0, None),
 ])
@@ -101,9 +98,7 @@ def test_several_training_processes_keep_bf16_storage(monkeypatch):
 
 
 def test_float32_and_bf16_stored_give_the_same_loss_and_lora_grads(monkeypatch, checkpoint):
-    """The two storages hold the same bf16 values; from the same adapter weights the float32 path trains identically
-    (bit for bit). Only the fresh adapter's init differs: PEFT draws it in the base weight's dtype, so bf16 storage
-    rounds lora_A's init to bf16 and float32 storage keeps it float32 (as UNSLOTH_CPU_FROZEN_BF16=0 does)."""
+    """PEFT draws lora_A init in the base dtype, so only the fresh init differs between storages"""
     from peft import LoraConfig, get_peft_model
     torch.manual_seed(1)
     ids = torch.randint(0, 64, (2, 12))
@@ -120,7 +115,7 @@ def test_float32_and_bf16_stored_give_the_same_loss_and_lora_grads(monkeypatch, 
     lora_a = [p for n, p in stored.named_parameters() if "lora_A" in n]
     assert lora_a and all(torch.equal(p, p.bfloat16().float()) for p in lora_a)
     assert not all(torch.equal(p, p.bfloat16().float()) for n, p in fp32.named_parameters() if "lora_A" in n)
-    stored.load_state_dict(fp32.state_dict(), strict = False)  # same adapter weights in both
+    stored.load_state_dict(fp32.state_dict(), strict = False)
     results = []
     for peft in (fp32, stored):
         out = peft(input_ids = ids, labels = ids)
@@ -167,15 +162,15 @@ def test_fp32_frozen_storage_pays_on_windows_x86_avx512_linux_and_apple_silicon(
     try:
         for plat, machine, build, flags, expected in (
             ("win32", "AMD64", "win-amd64", avx2, True), ("win32", "x86_64", "win-amd64", avx512, True),
-            # Windows on ARM: emulated x64 Python and native arm64 Python both upcast bf16 weights on every call.
+            # Windows on ARM upcasts bf16 on every call, under emulated x64 and native Python.
             ("win32", "ARM64", "win-amd64", frozenset(), True),
             ("win32", "ARM64", "win-arm64", frozenset(), True),
-            ("linux", "x86_64", "linux-x86_64", avx512, True),   # Xeon 8370C / 8573C without bf16: fp32 decode faster
+            ("linux", "x86_64", "linux-x86_64", avx512, True),
             ("linux", "x86_64", "linux-x86_64", avx2, False),    # EPYC 7763: fp32 decode reads 2x the bytes
             ("linux", "x86_64", "linux-x86_64", frozenset(), False),
             ("linux", "aarch64", "linux-aarch64", frozenset({"asimd", "avx512f"}), False),
             ("darwin", "x86_64", "macosx-10.9-x86_64", avx512, False),
-            ("darwin", "arm64", "macosx-11.0-arm64", frozenset(), True),    # Apple Silicon: no per-call upcast
+            ("darwin", "arm64", "macosx-11.0-arm64", frozenset(), True),
             ("darwin", "aarch64", "macosx-11.0-arm64", frozenset(), True),
         ):
             _host(monkeypatch, plat, machine, build, flags)
@@ -204,7 +199,6 @@ def test_cpu_machine_names_the_interpreter_build_on_windows(monkeypatch):
 
 
 def test_windows_on_arm_x64_python_loads_frozen_weights_in_float32(monkeypatch, capsys, checkpoint):
-    """Real gate: x64 and native arm64 Python on Windows on ARM store frozen weights in float32; the kill switch keeps bf16."""
     monkeypatch.undo()  # the real gate, not the autouse stand-in
     try:
         for build, env, stored in (("win-amd64", None, 0), ("win-amd64", "training", 14), ("win-arm64", None, 0),

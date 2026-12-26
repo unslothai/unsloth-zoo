@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""ROCm auto routing sends base-sized grouped GEMMs to Triton only on a K-major weight; a backward dX whose operand
-is not K-major takes the loop inside the Triton op; ROCm auto declines the LoRA fold. ROCm is simulated."""
 
 import types
 
@@ -59,7 +43,7 @@ def test_needs_k_major_only_in_rocm_auto(monkeypatch):
     assert not MU._triton_grouped_mm_needs_k_major(0)
     monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_STANDIN", False)
     _rocm(monkeypatch, False)
-    assert not MU._triton_grouped_mm_needs_k_major(0)      # NVIDIA unchanged
+    assert not MU._triton_grouped_mm_needs_k_major(0)
 
 
 @pytest.mark.parametrize("E, K, N", [(512, 2560, 1280), (512, 1280, 2560), (128, 2048, 1536), (128, 768, 2048),
@@ -89,7 +73,6 @@ def test_no_gate_on_nvidia_or_forced(monkeypatch):
 
 @pytest.mark.parametrize("declines", [True, False])
 def test_triton_op_body_follows_layout_gate(monkeypatch, declines):
-    """The backward dX calls the Triton op with the transposed stack; the op body applies the layout gate."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     E, K, N = 4, 40, 48
@@ -112,7 +95,7 @@ def test_triton_op_body_follows_layout_gate(monkeypatch, declines):
 
 
 def test_triton_op_body_keeps_kernel_under_capture(monkeypatch):
-    """A declined layout still takes the kernel inside a graph capture: the loop would read offsets on the host."""
+    """Under graph capture a declined layout takes the kernel: the loop reads offsets on the host."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     offs = torch.tensor([3, 3, 8, 10], dtype = torch.int32)
@@ -130,7 +113,7 @@ def test_triton_op_body_keeps_kernel_under_capture(monkeypatch):
 
 @pytest.mark.parametrize("available", [True, False])
 def test_loop_fallback_keeps_rows_past_last_offset(monkeypatch, available):
-    """Rows past offsets[-1] come back as zeros, so a loop dX matches the forward's row count."""
+    """Rows past offsets[-1] are zeros, so a loop dX matches the forward's row count."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     offs = torch.tensor([3, 3, 8, 10], dtype = torch.int32)
@@ -164,8 +147,6 @@ def _slice_setup(monkeypatch, rocm, capturing = False):
 
 @pytest.mark.parametrize("rocm, forced", [(True, False), (True, True), (False, False)])
 def test_planned_slice_follows_layout_gate(monkeypatch, rocm, forced):
-    """A bnb 4-bit planned slice (selective / capped / chunked dequant) routes like the full-stack Triton op: on ROCm
-    auto an N-major base operand (the dX of a K-major forward) takes the loop, so both paths agree bit for bit."""
     inputs, plan, k_major, n_major = _slice_setup(monkeypatch, rocm)
     if forced:
         monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
@@ -183,7 +164,7 @@ def test_planned_slice_keeps_kernel_under_capture(monkeypatch):
 
 @pytest.mark.parametrize("ends", [[3, 3, 8, 10], [0, 0, 0, 0]])
 def test_loop_fallback_keeps_dtype_under_autocast(monkeypatch, ends):
-    """The loop fallback returns inputs' dtype, as the op's fake promises, even inside a cross-dtype autocast."""
+    """The loop must return inputs' dtype, as the op's fake promises, even under autocast."""
     monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
     offs = torch.tensor(ends, dtype = torch.int32)
     x = torch.randn(12, 40, dtype = torch.float16)
@@ -217,7 +198,6 @@ def test_rocm_auto_declines_lora_fold(monkeypatch, rocm, forced, expected):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is None, reason = "needs a ROCm GPU")
 def test_rocm_declined_layout_captures():
-    """Real ROCm: a declined (N-major) operand inside a graph capture runs the kernel, not the host-reading loop."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     E, K, N, rows = 64, 256, 512, 8
@@ -254,6 +234,8 @@ def _kernel_mock(monkeypatch, kernel):
         return MU._grouped_mm_eager(i, w, o)
 
     monkeypatch.setattr(MG, "generic_grouped_mm", generic)
+    # CPU tensors have no device policy, so stub the row cutoff.
+    monkeypatch.setattr(MU, "_triton_grouped_mm_rows_ok_at_run", lambda *args, **kwargs: True)
 
 
 @pytest.mark.parametrize("declines, capturing", [(False, False), (True, False), (True, True)])

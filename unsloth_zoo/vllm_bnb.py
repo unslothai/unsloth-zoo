@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """vLLM's bitsandbytes: in tree on vLLM <= 0.27.1, the vllm-bnb-plugin package from vLLM 0.28."""
 
@@ -46,7 +33,7 @@ def _import_pair(pair):
 
 
 def _alias_rename_mapper():
-    # Plugin 0.0.3 calls get_rename_mapper; vLLM 0.28.0 (where Llama / Qwen have a mapper) names it get_unstacked_mapper.
+    # Plugin 0.0.3 calls get_rename_mapper; vLLM 0.28.0 names it get_unstacked_mapper.
     WeightsMapper = _import("vllm.model_executor.models.utils").WeightsMapper
     if not hasattr(WeightsMapper, "get_rename_mapper") and hasattr(WeightsMapper, "get_unstacked_mapper"):
         WeightsMapper.get_rename_mapper = WeightsMapper.get_unstacked_mapper
@@ -55,8 +42,7 @@ def _alias_rename_mapper():
 
 
 def _keep_plugin_off():
-    # vLLM imports every installed plugin at engine build; with built-in bitsandbytes that registers
-    # vllm::apply_bnb_4bit twice. VLLM_PLUGINS is vLLM's allow-list, so list everything but it.
+    # With built-in bitsandbytes, loading the plugin too registers vllm::apply_bnb_4bit twice.
     if _find_spec("vllm_bnb_plugin") is None:
         return False
     current = os.environ.get("VLLM_PLUGINS")
@@ -76,7 +62,6 @@ def reset():
 
 
 def install_plugin():
-    """pip / uv install PLUGIN_SPEC with --no-deps into this interpreter. (ok, output tail)."""
     if _find_spec("pip") is not None:
         cmd = [sys.executable, "-m", "pip", "install", "--no-deps", PLUGIN_SPEC]
     elif shutil.which("uv") is not None:
@@ -93,7 +78,6 @@ def install_plugin():
 
 
 def resolve():
-    """(quant module, loader module, "vllm" | "vllm-bnb-plugin"), or Nones when neither is installed."""
     global _RESOLVED
     if _RESOLVED is not None:
         return _RESOLVED
@@ -109,7 +93,7 @@ def resolve():
     if _find_spec("vllm_bnb_plugin") is None:
         return (None, None, None)
     _alias_rename_mapper()
-    # Before load_vllm patches its config; idempotent, and loads it even when VLLM_PLUGINS leaves it out.
+    # Register before load_vllm patches its config; VLLM_PLUGINS may leave the plugin out.
     _import("vllm_bnb_plugin").register()
     _RESOLVED = (*_import_pair(_PLUGIN), "vllm-bnb-plugin")
     return _RESOLVED

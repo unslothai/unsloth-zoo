@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Xet reachability probe must send no Hugging Face token: a hand-rolled urllib Request ignores
-HF_HUB_DISABLE_IMPLICIT_TOKEN and keeps Authorization across cross-host 3xx; loopback only, enforced by package
-conftest."""
+"""urllib ignores HF_HUB_DISABLE_IMPLICIT_TOKEN and keeps Authorization across cross-host 3xx."""
 
 import os
 import threading
@@ -17,14 +15,13 @@ DUMMY_TOKEN = "hf_dummyTokenForTestsOnly000000000000"
 
 
 def _load_hf_xet_health():
-    """The light package imports without `unsloth_zoo`'s import-time device detection."""
     from unsloth_zoo_downloads import hf_xet_health
 
     return hf_xet_health
 
 
 class _RecordingHandler(BaseHTTPRequestHandler):
-    def log_message(self, *args):  # keep the pytest output clean
+    def log_message(self, *args):
         pass
 
     def _record(self):
@@ -38,7 +35,7 @@ class _RecordingHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.server.status != 200:
-            # Sized body: a truncated one is a transport error, which is a different code path.
+            # A truncated body would be a transport error, a different code path.
             body = b'{"error": "Unauthorized"}'
             self.send_response(self.server.status)
             self.send_header("Content-Type", "application/json")
@@ -104,7 +101,6 @@ def test_probe_sends_no_authorization_even_with_hf_token_set(module, monkeypatch
 def test_probe_sends_no_authorization_across_a_cross_host_redirect(
     module, monkeypatch, origin, elsewhere
 ):
-    """The regression this test exists for: the header used to survive the 3xx."""
     monkeypatch.setenv("HF_TOKEN", DUMMY_TOKEN)
     other_host, other_port = elsewhere.server_address[0], elsewhere.server_address[1]
     origin.redirect_to = f"http://{other_host}:{other_port}/landed"
@@ -123,8 +119,7 @@ def test_probe_sends_no_authorization_across_a_cross_host_redirect(
 
 
 def test_probe_does_not_read_a_token_at_all(module, monkeypatch, origin):
-    """No credential lookup, so HF_HUB_DISABLE_IMPLICIT_TOKEN cannot be contradicted."""
-    # HF_TOKEN must be unset, else the old code short-circuits before get_token and the spy proves nothing, even on the unpatched tree.
+    # HF_TOKEN must be unset, or the get_token spy proves nothing.
     monkeypatch.delenv("HF_TOKEN", raising = False)
     monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
 
@@ -149,7 +144,6 @@ def test_probe_does_not_read_a_token_at_all(module, monkeypatch, origin):
 def test_a_401_is_inconclusive_and_still_carries_no_credential(
     module, monkeypatch, origin, with_env_token
 ):
-    """A 401 proves the endpoint is REACHABLE, and both arms must agree: nothing is consulted."""
     if with_env_token:
         monkeypatch.setenv("HF_TOKEN", DUMMY_TOKEN)
     else:
@@ -166,7 +160,7 @@ def test_a_401_is_inconclusive_and_still_carries_no_credential(
 
 
 def test_source_carries_no_authorization_header():
-    """Source must add no Authorization header: checked over executable strings via AST, since a text scan exempting the removal comment would bless real headers."""
+    """Checked via AST: a text scan exempting the comment would bless real headers."""
     import ast
 
     path = REPO_ROOT / "unsloth_zoo_downloads" / "hf_xet_health.py"

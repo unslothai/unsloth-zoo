@@ -1,34 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The package must be importable on the Python floor ``pyproject.toml`` declares.
-
-It was not. ``requires-python`` said ``>=3.9`` while ``__init__.py`` annotated
-``log_dir: str | Path`` at module level, so ``import unsloth_zoo`` died with
-``TypeError: unsupported operand type(s) for |`` before reaching anything else, and
-``temporary_patches/gpt_oss.py`` used a ``match`` statement that 3.9 cannot even parse.
-Nothing caught it: no CI job runs the floor, and the whole matrix starts at 3.10.
-
-The floor is read from ``pyproject.toml`` rather than hardcoded, so raising
-``requires-python`` relaxes these checks instead of turning them into a false alarm.
-
-Two exclusions, both asserted below rather than trusted:
-``_vendored/fla`` is skipped entirely under 3.10 by ``fla_vendor.py``, and the lazy
-``mlx`` modules cannot run on the floor because ``mlx`` itself requires 3.10+.
-"""
 
 import ast
 import re
@@ -40,12 +11,11 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = REPO_ROOT / "unsloth_zoo"
 
-# Eagerly imported, so must work on the floor; package-relative paths avoid a basename clash.
+# Eagerly imported, so they must work on the floor.
 MLX_IMPORT_TIME = {"mlx/__init__.py", "mlx/runtime.py"}
 
 
 def declared_floor():
-    """The ``>=X.Y`` in requires-python, as a tuple for ast.parse(feature_version=)."""
     text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     match = re.search(r"^requires-python\s*=\s*[\"']([^\"']+)[\"']", text, re.MULTILINE)
     assert match, "no requires-python in pyproject.toml"
@@ -55,7 +25,6 @@ def declared_floor():
 
 
 def in_scope(path):
-    """Files that must work on the floor, with the two exclusions applied."""
     if PACKAGE_ROOT not in path.parents:
         return True
     rel = path.relative_to(PACKAGE_ROOT)
@@ -75,7 +44,6 @@ def scoped_files():
 
 
 def signature_annotations(node):
-    """Parameter and return annotations, evaluated when the ``def`` executes."""
     args = node.args
     out = [a.annotation for a in
            [*args.args, *args.kwonlyargs, *args.posonlyargs, args.vararg, args.kwarg]
@@ -86,8 +54,6 @@ def signature_annotations(node):
 
 
 def evaluated_annotations(tree):
-    """Annotations Python evaluates: variable annotations at module or class scope (also a class nested in a function),
-    and signature annotations wherever their def is; function-body variable annotations are not evaluated."""
     out = []
 
     def walk(node, in_function):
@@ -107,7 +73,6 @@ def evaluated_annotations(tree):
     return out
 
 
-# A | between these names is a union, not arithmetic: builtin types, None, and whatever the module imported from typing.
 TYPE_ANCHORS = frozenset({
     "str", "int", "float", "bool", "bytes", "bytearray", "complex", "object", "type",
     "list", "dict", "tuple", "set", "frozenset",
@@ -116,7 +81,6 @@ TYPING_MODULES = frozenset({"typing", "typing_extensions", "collections.abc"})
 
 
 def typing_names(tree):
-    """Names this module bound with ``from typing import X`` and friends."""
     return {alias.asname or alias.name
             for node in ast.walk(tree)
             if isinstance(node, ast.ImportFrom) and node.module in TYPING_MODULES
@@ -124,7 +88,6 @@ def typing_names(tree):
 
 
 def union_operands(node):
-    """Returns the operands of an A | B | C chain, or None if any part is not name-shaped: a call, a set/dict/list display or a number is not."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
         left, right = union_operands(node.left), union_operands(node.right)
         return None if left is None or right is None else left + right
@@ -139,7 +102,7 @@ def union_operands(node):
 
 
 def looks_like_a_type_alias(node, known_typing_names):
-    """Needs a type operand: a bare | of plain names may be a valid 3.9 PEP 584 dict merge."""
+    """A bare | of plain names may be a valid 3.9 PEP 584 dict merge."""
     operands = union_operands(node)
     if not operands:
         return False
@@ -147,7 +110,7 @@ def looks_like_a_type_alias(node, known_typing_names):
         if isinstance(operand, ast.Constant):
             if operand.value is None:
                 return True
-            continue  # a bare string is a forward reference, never an anchor alone
+            continue
         name = operand.id if isinstance(operand, ast.Name) else operand.attr
         if name in TYPE_ANCHORS or name in known_typing_names:
             return True
@@ -155,8 +118,6 @@ def looks_like_a_type_alias(node, known_typing_names):
 
 
 def evaluated_values(tree):
-    """Expressions run at import at module or class scope, including type aliases (raise below 3.10 and not deferred by
-    the future import), decorators and defaults; control flow is entered, function bodies not."""
     out = []
     scoped = (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor,
               ast.While, ast.ExceptHandler, ast.ClassDef)
@@ -167,13 +128,13 @@ def evaluated_values(tree):
                 out.extend(child.decorator_list)
                 out.extend(d for d in child.args.defaults if d is not None)
                 out.extend(d for d in child.args.kw_defaults if d is not None)
-                continue  # the body only runs when called
+                continue
             if isinstance(child, ast.ClassDef):
                 out.extend(child.decorator_list)
             if isinstance(child, (ast.Assign, ast.AnnAssign)) and child.value is not None:
                 out.append(child.value)
             if isinstance(child, ast.Expr):
-                out.append(child.value)   # a bare call runs on import too
+                out.append(child.value)
             if isinstance(child, scoped):
                 walk(child)
 
@@ -182,7 +143,7 @@ def evaluated_values(tree):
 
 
 def union_nodes(expression):
-    """BitOr nodes in an annotation, skipping Literal[...] contents: Literal[re.I | re.M] is flag arithmetic over values that runs fine on 3.9, not a union."""
+    """Literal[re.I | re.M] is flag arithmetic that runs on 3.9, so Literal contents are skipped."""
     if isinstance(expression, ast.Subscript):
         base = expression.value
         name = getattr(base, "id", None) or getattr(base, "attr", None)
@@ -220,8 +181,7 @@ def test_every_module_parses_on_the_declared_floor():
 
 
 def test_every_module_compiles():
-    """ast.parse accepts what compile rejects, and only compile runs on import: a misplaced from __future__ import
-    annotations parses, suppresses the union check, yet raises SyntaxError."""
+    """compile, not just ast.parse: a misplaced __future__ import parses but raises SyntaxError."""
     broken = []
     for path in scoped_files():
         try:
@@ -233,7 +193,6 @@ def test_every_module_compiles():
 
 
 def test_no_pep604_unions_are_evaluated_on_the_declared_floor():
-    """``X | Y`` is a TypeError below 3.10 unless the module defers it."""
     if declared_floor() >= (3, 10):
         pytest.skip("floor is 3.10+, PEP 604 evaluates fine")
     offenders = []
@@ -260,7 +219,6 @@ def test_no_pep604_unions_are_evaluated_on_the_declared_floor():
 
 
 def _is_floor_version_check(node):
-    """``sys.version_info < (3, 10)``, as an expression."""
     if not (isinstance(node, ast.Compare) and len(node.ops) == 1
             and isinstance(node.ops[0], ast.Lt)):
         return False
@@ -273,7 +231,6 @@ def _is_floor_version_check(node):
 
 
 def test_vendored_fla_stays_gated_below_310():
-    """Excluding _vendored/fla is sound only while its guard bails below 3.10; checked by AST."""
     path = PACKAGE_ROOT / "temporary_patches" / "fla_vendor.py"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     guard = next((n for n in ast.walk(tree)
@@ -297,7 +254,6 @@ def test_vendored_fla_stays_gated_below_310():
         "on the floor - restore the guard or bring _vendored/fla into in_scope()"
     )
 
-    # The guard only matters if the injection path actually consults it.
     injectors = [n for n in ast.walk(tree)
                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                  and any(isinstance(c, ast.Call)
@@ -316,7 +272,6 @@ def test_vendored_fla_stays_gated_below_310():
 
 
 def strict_patch_calls(tree):
-    """``patch_function(...)`` calls that keep the default ``match_level="strict"``."""
     out = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -330,8 +285,7 @@ def strict_patch_calls(tree):
 
 
 def test_modules_with_strict_patches_do_not_defer_annotations():
-    """Patching modules must not defer annotations: can_safely_patch compares inspect.signature (no
-    get_type_hints), so strings never match at strict level; use typing.Optional or Union."""
+    """can_safely_patch compares inspect.signature, so deferred string annotations never match at strict level."""
     offenders = []
     for path in scoped_files():
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -348,7 +302,6 @@ def test_modules_with_strict_patches_do_not_defer_annotations():
 
 
 def test_mlx_modules_reachable_at_import_are_in_scope():
-    """mlx/ is excluded as lazy, but these two are imported by unsloth_zoo/__init__.py."""
     for relative in sorted(MLX_IMPORT_TIME):
         path = PACKAGE_ROOT / relative
         assert path.exists(), f"{path} vanished; update MLX_IMPORT_TIME"

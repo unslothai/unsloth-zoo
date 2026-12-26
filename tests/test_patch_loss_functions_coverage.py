@@ -1,14 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
-"""Regression for issue 5441: patch_loss_functions must replace every LOSS_MAPPING alias of ForCausalLMLoss (e.g.
-ForConditionalGeneration), not only ForCausalLM; the un-patched loss does logits.float() and OOMs on <=24 GB GPUs;
-other aliases are untouched and the patch is idempotent."""
+"""Issue 5441: every LOSS_MAPPING alias of ForCausalLMLoss must be patched, or it OOMs."""
 
 from __future__ import annotations
 
@@ -27,7 +20,6 @@ def test_loss_mapping_for_conditional_generation_patched():
 
     saved = dict(lu.LOSS_MAPPING)
     try:
-        # A naive cross_entropy stub keeps torch.compile out of the picture so the regression test stays pure Python.
         def _fast_ce(logits, labels, n_items=None, **kw):
             import torch
             return torch.nn.functional.cross_entropy(

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""The failure latch lookup keyed on the compressed slot count made Dynamo recompile per sequence length."""
 
 import os
 
@@ -17,11 +16,11 @@ from unsloth_zoo import sparse_attention as sa  # noqa: E402
 def window_gather(monkeypatch):
     monkeypatch.setattr(sa, "_FAILED", {})
     monkeypatch.delenv("UNSLOTH_SPARSE_ATTN_BACKEND", raising = False)
-    # Output marker (+ 1000), not a Python side effect (Dynamo would guard on it).
+    # Side effects in this fake would add guards.
     def gather(q, window_kv, compress_kv, compress_idxs, attn_sink, softmax_scale, window_size):
         return q * softmax_scale + 1000.0
 
-    # Window calls only: the generic sparse_attn fallback must not reach the real vendored gather kernels.
+    # Fallback must not reach real gather kernels.
     monkeypatch.setattr(sa, "_gather_eligible", lambda q, window = 0: window > 0)
     monkeypatch.setattr(sa, "_sparse_attn_window_gather", gather)
 
@@ -36,7 +35,6 @@ def _inputs(s, h = 2, d = 16):
 
 
 def _compiled_frames(lengths):
-    """(compiled frames, per call whether the gather path ran)."""
     from torch._dynamo.testing import CompileCounter
     torch._dynamo.reset()
     counter = CompileCounter()

@@ -1,28 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Subprocess worker for tests/test_attn_gym_ports.py: one interpreted gather_attn case on CPU.
-
-    TRITON_INTERPRET=1 python tests/_attn_gym_interpret_worker.py '<json case>'
-
-Runs the vendored fused Triton path (as on SM100), and the vendored eager reference in float64 (oracle) and in
-bf16 (stock) on the same bf16-rounded inputs, and prints one JSON line: per-tensor error of fused and of stock
-relative to the fp64 magnitude, the kernels
-that launched, and (deterministic cases) whether two runs were bitwise equal. An exception prints
-{"error": ...} instead."""
 
 import json
 import os
@@ -64,7 +41,7 @@ def _inputs(case):
     t = lambda *shape: (torch.randn(*shape, generator = g) * 0.5).to(bf)  # noqa: E731
     x = dict(q = t(b, h, s, d), kv = t(b, 1, n, d), sink = torch.randn(h, generator = g))
     idx = torch.randint(-1, n, (b, s, k), generator = g, dtype = torch.int32)
-    # Unique slots per row (the reference and the kernels both count a repeated slot twice).
+    # Slots are unique per row: the reference and kernels count a repeated slot twice.
     for bi in range(b):
         for si in range(s):
             row = idx[bi, si]
@@ -130,5 +107,5 @@ def main(case):
 if __name__ == "__main__":
     try:
         print(json.dumps(main(json.loads(sys.argv[1]))))
-    except Exception as error:  # reported, the test asserts on it
+    except Exception as error:
         print(json.dumps({"error": f"{type(error).__name__}: {error}"[:2000]}))

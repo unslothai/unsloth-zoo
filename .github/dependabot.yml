@@ -1,14 +1,5 @@
 ---
-# Mirrors the shape of unslothai/unsloth's .github/dependabot.yml,
-# scoped to unsloth-zoo's actual surface:
-#   - github-actions (this very directory once the workflows land)
-#   - pip (root pyproject.toml -- zoo is published to PyPI as `unsloth_zoo`)
-#
-# Dropped entries that exist on the unsloth repo but are N/A here:
-#   - bun / npm  (no package-lock.json / bun.lock anywhere in zoo)
-#   - cargo      (no Cargo.toml / Cargo.lock anywhere in zoo)
-#
-# Add a real entry IF and WHEN one of those manifests lands.
+# No npm or cargo entries: zoo has no such manifests.
 
 version: 2
 updates:
@@ -17,11 +8,6 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      # github-actions refs are git tags / SHAs, not semver -- the
-      # `semver-minor-days` / `semver-patch-days` knobs are rejected by
-      # Dependabot's validator for this ecosystem. Only the
-      # `default-days` floor applies. (Pinned via PR #5397 on unsloth
-      # after the validator surfaced the bug on a sibling repo.)
       default-days: 7
     groups:
       actions:
@@ -30,12 +16,6 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
 
-  # pip dependencies for the unsloth_zoo wheel. Weekly version-update
-  # PRs are grouped + cooled-down 7 days; security-advisory PRs flow
-  # through the *-security group independently. The cooldown is the
-  # supply-chain gate -- it matches studio/frontend/.npmrc
-  # min-release-age=7 over on the unsloth repo, so we never auto-ingest
-  # a freshly-published tarball.
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
@@ -43,12 +23,7 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
-    # transformers and datasets windows in pyproject.toml are hand-kept:
-    # the ceiling is the newest release the CEILING matrix ran, and every
-    # `!=` is a tested, rejected release. Dependabot rewrites the whole
-    # specifier (#1755 turned datasets into ">=4.0,<5.2", dropping the 3.x
-    # floor and readmitting 4.0.*, 4.1.0, 4.4.*, 4.5.0), and
-    # tests/test_published_version_window.py goes red. Move them by hand.
+    # Dependabot drops `!=` exclusions on rewrite; move these by hand.
     ignore:
       - dependency-name: "transformers"
       - dependency-name: "datasets"

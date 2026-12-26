@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 4.57.x: Qwen3-VL-MoE blocks return router logits at index 1, not hidden states."""
+"""On transformers 4.57.x, blocks return router logits at index 1, not hidden states."""
 import inspect
 
 import pytest
@@ -81,7 +68,6 @@ def _run_and_check(model, top_level_router_logits = True):
     torch.testing.assert_close(out.aux_loss, expected_aux)
 
 
-# hidden_size above num_experts crashed one_hot (as in 30B/235B); below it, a shape error.
 @pytest.mark.parametrize("hidden_size", [64, 8])
 def test_patched_block_returns_gate_router_logits(hidden_size):
     saved = _saved_forwards()
@@ -101,7 +87,6 @@ def test_router_logits_survive_stripped_output_capture_decorator():
         for cls in (Q.Qwen3VLMoeModel, Q.Qwen3VLMoeForConditionalGeneration):
             cls.forward = inspect.unwrap(cls.__dict__["forward"])
         V.patch_qwen3_vl_moe()
-        # The stripped top-level forward never attaches router_logits; TRL only reads aux_loss.
         _run_and_check(_tiny_model(64), top_level_router_logits = False)
     finally:
         for (cls, name), fn in saved.items():

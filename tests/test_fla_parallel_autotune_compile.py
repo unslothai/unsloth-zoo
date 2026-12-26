@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CachedAutotuner compiles a cold key's configs on a thread pool before benchmarking them, keeps
-the serial results (chosen config valid, outputs exact, failing configs skipped), and
-UNSLOTH_FLA_PARALLEL_COMPILE=0 restores one-at-a-time compiles."""
 
 import importlib.util
 import os
@@ -57,7 +40,6 @@ def _scale_kernel(x, y, n, SCALE: tl.constexpr, BLOCK: tl.constexpr):
 
 
 def _make(cache_mod, monkeypatch, threads_seen, blocks = (128, 256, 512, 4096), warps = (2, 4)):
-    """A fresh JITFunction per test (its binder picks up the recording compile on first launch)."""
     import triton.compiler as C
 
     jit_fn = triton.jit(_scale_kernel)
@@ -84,8 +66,7 @@ def _launch(tuner, n, scale):
 
 
 def _check_round(seen):
-    """Every config compiled on the pool; the 2 that cannot compile may be retried on the calling
-    thread by the benchmark (Triton 3.6 / 3.9 do not keep a failed compile), never a valid one."""
+    """Configs that cannot compile may be retried on the calling thread; Triton 3.6 / 3.9 drop failures."""
     pooled = [b for t, b in seen if t.startswith("fla_compile")]
     caller = [b for t, b in seen if not t.startswith("fla_compile")]
     assert sorted(pooled) == sorted([128, 128, 256, 256, 512, 512, 4096, 4096]), seen
@@ -102,11 +83,9 @@ def test_cold_key_compiles_on_pool_and_matches_serial(cache_mod, monkeypatch, tm
     best = _launch(tuner, 3000, 2.0)
     _check_round(seen)
     assert best.kwargs["BLOCK"] <= 1024
-    # Warm key: no compiles at all.
     seen.clear()
     _launch(tuner, 3000, 2.0)
     assert seen == []
-    # A new key (another round right after the first) is compiled on the pool again.
     _launch(tuner, 4096, 2.0)  # % 16 == 0: a new specialization, so real compiles
     _check_round(seen)
 
@@ -130,8 +109,6 @@ def test_single_config_round_never_uses_pool(cache_mod, monkeypatch, tmp_path):
     assert seen and not any(t.startswith("fla_compile") for t, _ in seen), seen
 
 
-# --- configs pruned before compiling: num_stages twins before sm80, l2norm on head dim <= 128 ---
-
 
 @triton.jit
 def _pipelined_kernel(a, b, c, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
@@ -154,7 +131,7 @@ def _ptx(capability, num_stages):
         fn = _pipelined_kernel,
         signature = {"a": "*fp16", "b": "*fp16", "c": "*fp16", "K": "i32", "BM": "constexpr", "BN": "constexpr", "BK": "constexpr"},
         constexprs = {"BM": 64, "BN": 64, "BK": 32},
-        # 16-byte aligned pointers and K, as Triton specializes real launches: lets sm80 use cp.async.
+        # 16-byte alignment, as in real launches, lets sm80 use cp.async.
         attrs = {(i,): [["tt.divisibility", 16]] for i in range(4)},
     )
     kernel = triton.compile(src, target = GPUTarget("cuda", capability, 32), options = {"num_warps": 4, "num_stages": num_stages})
@@ -163,8 +140,6 @@ def _ptx(capability, num_stages):
 
 @pytest.mark.skipif(_IS_HIP, reason = "NVIDIA backend premise")
 def test_num_stages_changes_nothing_before_sm80():
-    # The premise of dropping num_stages twins: identical PTX on sm75, and the control (sm80, where
-    # Triton pipelines the loop with cp.async) shows the comparison tells the kernels apart.
     assert _ptx(75, 2) == _ptx(75, 3) == _ptx(75, 4)
     assert len({_ptx(80, 2), _ptx(80, 3), _ptx(80, 4)}) == 3
     assert "cp.async" in _ptx(80, 3) and "cp.async" not in _ptx(75, 3)
@@ -209,7 +184,6 @@ def test_l2norm_keeps_two_configs_up_to_head_dim_128(monkeypatch):
         monkeypatch.setenv("UNSLOTH_FLA_FULL_AUTOTUNE", "1")
         assert len(tuner.prune_configs({"D": 128})) == 25
         monkeypatch.delenv("UNSLOTH_FLA_FULL_AUTOTUNE")
-    # Still exact through the pruned autotune.
     x = torch.randn(4096, 128, device = "cuda", dtype = torch.float16)
     y, rstd = L.l2norm_fwd(x)
     ref = x.float() / (x.float().square().sum(-1, keepdim = True) + 1e-6).sqrt()

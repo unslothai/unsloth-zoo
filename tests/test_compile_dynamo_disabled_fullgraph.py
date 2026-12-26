@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Up to torch 2.13 fullgraph=True regions run eagerly under TORCH_COMPILE_DISABLE=1, from 2.14 they raise after the
-body; read the flag at the first call and never recover it after a call (body would run twice); not at decoration
-(sticks) or each call (pack and recompute must agree)"""
 
 import pytest
 import torch
@@ -28,7 +11,7 @@ pytestmark = pytest.mark.usefixtures("compile_enabled")
 
 @pytest.fixture(autouse = True)
 def clear_checkpoint_markers():
-    # Clear checkpoint markers: left set, the recompile-limit arm re-raises in later tests.
+    # Left set, these markers make later tests re-raise on the recompile limit.
     yield
     u._PACKED_COMPILED_IN_CHECKPOINT = False
     u._COMPILED_OK_LABELS.clear()
@@ -49,7 +32,7 @@ def _add_one(x):
 
 
 def _counting_fn():
-    """A fresh code object per test: torch skip marks attach to the code."""
+    """Fresh code object: torch skip marks attach to the code."""
     calls = []
     src = {}
     exec("def f(x):\n    calls.append(1)\n    return x + 1\n", {"calls": calls}, src)
@@ -57,7 +40,6 @@ def _counting_fn():
 
 
 def _checkpointed_wrapper():
-    """One wrapper plus the list of its body executions."""
     calls = []
     src = {}
     exec("def block(x, w):\n"
@@ -68,15 +50,12 @@ def _checkpointed_wrapper():
 
 
 def _pack(wrapped):
-    """One non-reentrant checkpointed forward. Returns (output, weight)."""
     from torch.utils.checkpoint import checkpoint
     torch.manual_seed(0)
     x = torch.randn(4, 8, requires_grad = True)
     w = torch.randn(8, 8, requires_grad = True)
     return checkpoint(wrapped, x, w, use_reentrant = False), w
 
-
-# --------------------------------------------------------------- the dispatch
 
 
 def test_decorated_before_disabling_runs_eagerly_and_exactly_once():
@@ -90,7 +69,6 @@ def test_decorated_before_disabling_runs_eagerly_and_exactly_once():
     finally:
         torch._dynamo.config.disable = prev
     assert torch.equal(got, torch.ones(3))
-    # 2 here is the torch 2.14 double-run: body, then raise, then eager retry.
     assert len(calls) == 1
 
 
@@ -104,7 +82,6 @@ def test_decorated_while_disabled_runs_eagerly_and_exactly_once(dynamo_off):
 
 
 def test_a_flag_held_only_over_decoration_does_not_stick():
-    """A flag held only over decoration must not stick: deciding at decoration would pin the region to eager for the whole run, so the flag is read at the first call"""
     fn, _ = _counting_fn()
     prev = torch._dynamo.config.disable
     torch._dynamo.config.disable = True
@@ -123,7 +100,6 @@ def test_fullgraph_false_is_untouched(dynamo_off):
 
 
 def test_a_real_graph_break_still_raises():
-    # The eager dispatch is keyed on the flag rather than on an error message, so a genuine fullgraph failure is never absorbed
     def breaks(x):
         print("graph break")
         return x + 1
@@ -137,7 +113,6 @@ def test_a_real_graph_break_still_raises():
     reason = "torch.compiler.set_stance is new in torch 2.6; the floor is 2.4",
 )
 def test_the_force_eager_stance_is_left_to_torch():
-    # torch raises 'found no compiled frames' only while the stance is 'default' (torch/_dynamo/eval_frame.py), so force_eager needs no handling
     fn, calls = _counting_fn()
     wrapped = u.torch_compile_with_fallback(fullgraph = True)(fn)
     torch.compiler.set_stance("force_eager")
@@ -151,7 +126,6 @@ def test_the_force_eager_stance_is_left_to_torch():
 
 
 def test_dynamo_tracing_disabled_reads_the_live_config():
-    # The reader stays live; it is the wrapper that takes one snapshot.
     prev = torch._dynamo.config.disable
     try:
         torch._dynamo.config.disable = True
@@ -162,7 +136,6 @@ def test_dynamo_tracing_disabled_reads_the_live_config():
         torch._dynamo.config.disable = prev
 
 
-# ------------------------------------------------- checkpointing consistency
 # Pack and recompute must agree on the flag; a per-call read caused CheckpointError.
 
 
@@ -179,12 +152,10 @@ def test_a_checkpointed_step_runs_with_the_compiler_either_way(disabled):
         torch._dynamo.config.disable = prev
     assert w.grad is not None
     if disabled:
-        # Eager, forward and recompute each run the body once; compiled, recompute skips it.
         assert len(calls) == 2
 
 
 def test_the_snapshot_survives_a_flip_between_a_forward_and_its_backward():
-    """Re-enabling mid-step must not recompute an eager pack as compiled."""
     prev = torch._dynamo.config.disable
     torch._dynamo.config.disable = True
     try:
@@ -198,7 +169,6 @@ def test_the_snapshot_survives_a_flip_between_a_forward_and_its_backward():
 
 
 def test_two_outstanding_packs_of_one_wrapper_agree():
-    """The mode must be held per pack, not per wrapper and updated per call, or the older pack is recomputed in the other mode; this also fails on main"""
     prev = torch._dynamo.config.disable
     torch._dynamo.config.disable = True
     try:
@@ -213,7 +183,6 @@ def test_two_outstanding_packs_of_one_wrapper_agree():
 
 
 def test_a_completed_checkpointed_step_leaves_no_state_to_expire():
-    """Mode lives on the wrapper; apply_pending_eager_fallbacks is never called, so no expiry."""
     prev = torch._dynamo.config.disable
     torch._dynamo.config.disable = False
     try:
@@ -229,7 +198,7 @@ def test_a_completed_checkpointed_step_leaves_no_state_to_expire():
 
 
 def test_a_nested_wrapper_is_traceable_after_running_eager():
-    # An outer fullgraph trace must not reach a checkpoint-hook probe, a pybind builtin Dynamo refuses to enter; that is fatal under fullgraph
+    # An outer fullgraph trace must not reach the pybind checkpoint-hook probe.
     def inner(x):
         return x * 2
     wrapped = u.torch_compile_with_fallback(fullgraph = True)(inner)

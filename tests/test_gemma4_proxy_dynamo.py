@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""_Gemma4KVSharedSafeProxy must trace under dynamo; compiled gemma-4 forwards build it via get_text_config() when num_kv_shared_layers == 0 (26B-A4B, 31B)"""
 import copy
 import pickle
 
@@ -78,7 +64,7 @@ def test_proxy_semantics_unchanged():
 
 
 def test_proxy_writes_reach_the_real_config():
-    # TRL's SFTTrainer sets pad_token_id on model.config.get_text_config(), which is the proxy.
+    # TRL's SFTTrainer sets pad_token_id on get_text_config(), which is the proxy.
     cfg = _Cfg()
     p = g4._Gemma4KVSharedSafeProxy(cfg)
     p.pad_token_id = 7

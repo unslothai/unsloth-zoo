@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A compiled hooked decoder layer traces, records real input addresses and replays. CPU only."""
 
 import pytest
 import torch
@@ -110,7 +95,6 @@ def test_compiled_layer_with_pre_hook_traces_and_never_sees_old_inputs(replay, m
         out.sum().backward()
     assert len(seen) == len(xs)
     for x, addresses in zip(xs, seen):
-        # This call's runtime addresses, never None or a stale call's.
         assert _addresses(addresses) == (x.data_ptr(),)
 
 
@@ -136,7 +120,7 @@ def _hooked_layer(replay, graph_break = False):
     assert replay.install_routing_replay(model) == 1
     layer = model.model.layers[0]
     layer.router._unsloth_replay_formula = "softmax"
-    # Built eagerly, as the first eager forward does: a fullgraph region cannot create a Generator.
+    # Built eagerly: a fullgraph region cannot create a Generator.
     replay._signature_projection(8, torch.device("cpu"))
     return layer
 
@@ -144,7 +128,6 @@ def _hooked_layer(replay, graph_break = False):
 @pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
 @pytest.mark.parametrize("graph_break", [False, True])
 def test_compiled_layer_records_this_calls_input_addresses(replay, backend, graph_break):
-    # Runtime addresses must survive tracing with the router hook and Inductor's dead-op removal.
     layer = _hooked_layer(replay, graph_break)
     fn = torch.compile(lambda x: layer(x), backend = backend, fullgraph = not graph_break)
     replay._STATE.in_forward = True
@@ -163,7 +146,7 @@ def test_compiled_layer_records_this_calls_input_addresses(replay, backend, grap
 @pytest.mark.parametrize("backend", [None, "eager", "aot_eager", "inductor"])
 @pytest.mark.parametrize("graph_break", [False, True])
 def test_reentrant_recompute_of_identical_inputs_keeps_forced_experts(replay, backend, graph_break):
-    # Identical inputs forced to different experts: only their addresses tell the recomputes apart.
+    # Only input addresses tell the recomputes of identical inputs apart.
     from torch.utils.checkpoint import checkpoint
 
     def run(checkpointing):

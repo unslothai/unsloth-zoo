@@ -1,13 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
-# Pin MLXTrainer's batch padding to match mlx-lm's iterate_batches:
-# `1 + _PAD_MULTIPLE * ceil(L / _PAD_MULTIPLE)`.
-#
-# mlx-lm (mlx_lm/tuner/trainer.py:158) pads to `1 + 32*ceil(max_len/32)`;
-# default_loss then slices [:, :-1] / [:, 1:]. unsloth_zoo's
-# create_text_batches previously dropped the `+1`, leaving the input one
-# token short after the autoregressive shift, which shifted small fixtures
-# into a different convergence basin (probe 31 = 67% vs probe 33-37 = 40-53%,
-# see danielhanchen/unsloth-staging-2).
+# SPDX-License-Identifier: AGPL-3.0-only
+# +1 keeps a full input after the [:, :-1] shift.
 
 from __future__ import annotations
 
@@ -21,12 +13,11 @@ def _install_mlx_shim():
 
 
 def _mlx_lm_padded_len(max_len, pad_to=32):
-    """mlx-lm's iterate_batches padding (mlx_lm/tuner/trainer.py:158)."""
+    """Mirrors mlx_lm/tuner/trainer.py:158."""
     return 1 + pad_to * ((max_len + pad_to - 1) // pad_to)
 
 
 def _zoo_padded_len(max_len, pad_multiple=32):
-    """Reproduces the in-source length rule of create_text_batches so tests can check mlx-lm alignment without the full tokenizer and dataset pipeline."""
     return 1 + ((max_len + pad_multiple - 1) // pad_multiple) * pad_multiple
 
 
@@ -34,7 +25,7 @@ def _zoo_padded_len(max_len, pad_multiple=32):
     "max_len, expected",
     [
         (1, 33),
-        (14, 33),  # the probe fixture's TRAIN_TEXT length
+        (14, 33),
         (31, 33),
         (32, 33),
         (33, 65),
@@ -47,14 +38,12 @@ def _zoo_padded_len(max_len, pad_multiple=32):
     ],
 )
 def test_zoo_padding_matches_mlx_lm(max_len, expected):
-    """Zoo's pad rule must equal mlx-lm's pad rule, value-for-value."""
     assert _zoo_padded_len(max_len) == expected
     assert _mlx_lm_padded_len(max_len) == expected
     assert _zoo_padded_len(max_len) == _mlx_lm_padded_len(max_len)
 
 
 def test_padding_formula_includes_plus_one():
-    """All width callers share _finite_text_pad_width; lock its +1 contract."""
     from unsloth_zoo.mlx import trainer
     from unsloth_zoo.mlx.utils import _finite_text_pad_width as width
 
@@ -71,6 +60,5 @@ def test_padding_formula_includes_plus_one():
 
 
 def test_pad_multiple_constant_still_32():
-    """mlx-lm uses pad_to=32; we must too."""
     from unsloth_zoo.mlx import trainer
     assert trainer._PAD_MULTIPLE == 32

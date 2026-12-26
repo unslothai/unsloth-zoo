@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tegra boards lose expandable_segments and gain no roundup_power2_divisions; discrete hosts are untouched; files are
-read since get_device_properties flips torch.cuda.is_initialized() True; allocator env effects are in
-tests/test_alloc_conf_tegra_matrix.py (fresh subprocess per case)."""
-
 from __future__ import annotations
 
 import ast
@@ -21,13 +17,12 @@ _ALLOC_KEYS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALL
 _WIPE = _ALLOC_KEYS + (
     "WSL_DISTRO_NAME", "WSL_INTEROP", "UNSLOTH_VLLM_STANDBY",
     "UNSLOTH_DISABLE_ALLOC_FALLBACK", "UNSLOTH_FORCE_EXPANDABLE_SEGMENTS",
-    # Inheriting this makes the allocator block a no-op and every case a vacuous pass.
+    # Inheriting this skips the allocator block, so every case passes vacuously.
     "UNSLOTH_ZOO_DISABLE_GPU_INIT",
 )
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# A Jetson AGX Orin as L4T publishes it, NUL terminators and all.
 JETSON_MODEL = "NVIDIA Jetson AGX Orin Developer Kit\x00"
 JETSON_COMPATIBLE = "nvidia,p3701-0000\x00nvidia,p3737-0000\x00nvidia,tegra234\x00"
 JETSON_RELEASE = "# R36 (release), REVISION: 3.0, GCID: 1, BOARD: generic\n"
@@ -47,7 +42,7 @@ class TestBoardIdentity:
         assert "nvidia,tegra234" in identity, identity
         assert "jetson agx orin" in identity, identity
         assert "\x00" not in identity, identity
-        # The file NAME is part of the text, which makes /etc/nv_tegra_release a signal.
+        # The file name is part of the text, so nv_tegra_release is a signal.
         assert "nv_tegra_release=" in identity, identity
 
     def test_missing_files_are_not_an_error(self, tmp_path):
@@ -60,7 +55,7 @@ class TestBoardIdentity:
         assert integrated_device.read_board_identity((str(tmp_path / "model"),)) == ""
 
     def test_this_host_is_not_a_tegra_board(self):
-        # The guard that matters most: no CI host or developer box may read as a Tegra.
+        # No CI host or developer box may read as a Tegra.
         assert integrated_device.is_tegra_board() is False
         assert integrated_device.expandable_segments_unsupported() is False
 
@@ -79,12 +74,11 @@ class TestIsTegraBoard:
         assert integrated_device.is_tegra_board(self.JETSON) is True
 
     def test_same_identity_on_x86_is_not_a_tegra(self, monkeypatch):
-        # Tegra is ARM only, so the machine gate makes a stray file on a normal host harmless.
         monkeypatch.setattr(integrated_device.platform, "machine", lambda: "x86_64")
         assert integrated_device.is_tegra_board(self.JETSON) is False
 
     def test_dgx_spark_is_excluded_by_name(self, arm):
-        # GB10 is Tegra lineage, but expandable segments is the reported mitigation there (vllm-project/vllm#55569), so taking it away would be the regression.
+        # Expandable segments mitigates GB10 issues (vllm-project/vllm#55569), so keep it.
         assert integrated_device.is_tegra_board(self.SPARK) is False
 
     def test_gb10_alone_is_excluded(self, arm):
@@ -133,7 +127,6 @@ class TestForceEnv:
 
 
 class TestNoCudaInitialization:
-    """The detection must not be what creates a CUDA context."""
 
     def test_no_device_properties_call_when_no_context_exists(self, monkeypatch):
         torch = pytest.importorskip("torch")
@@ -150,7 +143,7 @@ class TestNoCudaInitialization:
         assert torch.cuda.is_initialized() is False
 
     def test_free_second_opinion_fires_for_a_tegra_part(self, monkeypatch):
-        # A container can hide the board files, so the driver is a second opinion, consulted only when a CUDA context already exists and reading it is free.
+        # A container can hide board files; ask the driver only if a CUDA context exists.
         torch = pytest.importorskip("torch")
         monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
         monkeypatch.setattr(integrated_device, "_any_device_integrated", lambda: True)
@@ -176,7 +169,6 @@ class TestNoCudaInitialization:
 
 class TestHelperRelocation:
     def test_gradient_checkpointing_still_exports_the_old_name(self):
-        # Relocating _any_device_integrated must not break its existing reader.
         gc_module = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
         assert (
             gc_module._any_device_integrated
@@ -184,7 +176,7 @@ class TestHelperRelocation:
         )
 
     def test_detector_module_imports_no_torch(self):
-        # Module scope only: the driver probe does import torch, inside a function.
+        # Module scope only: the driver probe imports torch inside a function.
         path = os.path.join(_REPO_ROOT, "unsloth_zoo", "integrated_device.py")
         tree = ast.parse(open(path).read())
         for node in tree.body:

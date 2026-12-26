@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Compiled modules live outside transformers, so relative imports copied from a modeling file (MusicgenForConditionalGeneration.__init__) must be made absolute."""
+"""Compiled modules live outside transformers, so copied relative imports must be absolute."""
 
 import importlib
 import inspect
@@ -39,7 +26,7 @@ def test_function_local_relative_imports_become_absolute():
     assert "    from transformers.models.musicgen import configuration_musicgen" in out
     assert "from transformers.models.musicgen.configuration_musicgen import MusicgenConfig" in out
     assert "from transformers import AutoModel" in out
-    assert _absolute_relative_imports(out, LOCATION) == out  # idempotent
+    assert _absolute_relative_imports(out, LOCATION) == out
     assert "from ." not in out
 
 
@@ -58,7 +45,6 @@ def test_the_real_musicgen_init_resolves():
 
 
 def test_rnn_modules_are_not_compiled():
-    """Dynamo refuses nn.LSTM (EnCodec's EncodecLSTM inside MusicGen), so such modules stay eager."""
     import re
     from pathlib import Path
 

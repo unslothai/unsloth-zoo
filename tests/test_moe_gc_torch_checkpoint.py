@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -41,7 +28,7 @@ def _clean(monkeypatch):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setenv("UNSLOTH_MOE_SELECTIVE_DEQUANT", "0")
     monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "0")
-    # sm120 / sm121 default the NF4 fused GEMM to auto (#3323); these tests count the dequant path's reuse.
+    # sm120 / sm121 default the NF4 fused GEMM to auto (#3323); these tests need the dequant path.
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     # ROCm gfx1151 auto-selects unsloth_triton; kept base outputs need grouped_mm.
     monkeypatch.setenv("UNSLOTH_MOE_BACKEND", "grouped_mm")
@@ -185,7 +172,7 @@ def test_routing_and_kept_base_engage_bitwise(monkeypatch, device):
 @pytest.mark.parametrize("keep", ["0", "1"])
 @pytest.mark.parametrize("how", ["flip", "shift"])
 def test_recompute_takes_the_forward_routing(monkeypatch, device, keep, how):
-    """Recompute reroutes: flip keeps all grads; shift keeps loss and LoRA, router grad is zero (top-k saves other experts)."""
+    """Shift gives zero router grad because top-k saves other experts."""
     dtype = _setup(monkeypatch, device)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep)
     layers, x0 = _layers(device, dtype, n = 1 if how == "shift" else 2), _x(device, dtype)
@@ -204,7 +191,6 @@ def test_recompute_takes_the_forward_routing(monkeypatch, device, keep, how):
 @needs_hook_query
 @pytest.mark.parametrize("device", DEVICES)
 def test_retain_graph_and_in_flight_microbatches(monkeypatch, device):
-    """A retain_graph second backward recomputes the base its first backward took (the "missing" stat)."""
     dtype = _setup(monkeypatch, device)
     layers, x0 = _layers(device, dtype), _x(device, dtype)
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
@@ -293,7 +279,6 @@ def test_router_aux_loss(monkeypatch, device):
 @needs_hook_query
 @pytest.mark.skipif(not _CUDA, reason = "needs CUDA with torch._grouped_mm")
 def test_nf4_dequant_passes(monkeypatch):
-    """NF4 full-stack dequants per projection per step drop from 3 (forward, recompute, dX) to 2 with keep-base."""
     pytest.importorskip("bitsandbytes")
     monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     layers, x0 = _layers("cuda", torch.bfloat16, n = 1, nf4 = True), _x("cuda", torch.bfloat16)
@@ -313,7 +298,6 @@ def test_nf4_dequant_passes(monkeypatch):
 @pytest.mark.skipif(not _CUDA, reason = "needs CUDA with torch._grouped_mm")
 @pytest.mark.parametrize("nf4", [False, True])
 def test_with_lora_fold(monkeypatch, nf4):
-    """Fold onto the kept base in both passes (torch checks saves match); grads match keep-off to bf16 rounding."""
     if nf4:
         pytest.importorskip("bitsandbytes")
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")

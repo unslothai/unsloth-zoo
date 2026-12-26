@@ -74,7 +74,7 @@ DYNAMIC_IMPORTS = {
     "pydoc.locate": "pydoc.locate",
     "pkgutil.resolve_name": "pkgutil.resolve_name",
 }
-# Matched on last name alone, which is distinctive and reached via several import paths (transformers.dynamic_module_utils, sentence_transformers.util).
+# Matched on the last name alone: several import paths reach them.
 DYNAMIC_IMPORT_TAILS = {
     "import_from_string": "import_from_string",
     "get_class_from_dynamic_module": "get_class_from_dynamic_module",
@@ -104,7 +104,6 @@ CODE_LOADERS = {
     "importlib.machinery.SourceFileLoader",
     "runpy.run_path",
 }
-# Python source on a moving ref: a branch head rather than a tag or commit.
 BRANCH_HEAD_PY = re.compile(
     r"(?:raw\.githubusercontent\.com/[^/\s]+/[^/\s]+/(?:refs/heads/)?(?:main|master)/"
     r"|github\.com/[^/\s]+/[^/\s]+/raw/(?:refs/heads/)?(?:main|master)/)\S*\.py\b"
@@ -113,7 +112,6 @@ PIN_WORDS = {"checkout", "--revision", "reset"}
 
 
 def _imports(tree: ast.AST) -> dict:
-    """Local name -> dotted origin, so aliases (`import importlib as il`) resolve."""
     table = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module and not node.level:
@@ -179,7 +177,6 @@ def _first_argument(call: ast.Call, keyword: str):
     return _keyword(call, keyword)
 
 
-# The keyword that names the module or file, where it is not `name`.
 _TARGET_KEYWORDS = {
     "runpy.run_path": "path_name",
     "runpy.run_module": "mod_name",
@@ -192,7 +189,7 @@ def _dynamic_import(call: ast.Call, qualified: str):
     if sink is None:
         return None
     if sink in ("spec_from_file_location", "SourceFileLoader"):
-        # The module name is a label; the path is what gets executed.
+        # The module name is a label; the path is executed.
         keyword = "location" if sink == "spec_from_file_location" else "path"
         target = call.args[1] if len(call.args) > 1 else _keyword(call, keyword)
     else:
@@ -206,7 +203,7 @@ def _unsafe_deserialize(call: ast.Call, qualified: str):
     if qualified in PICKLE_LIKE:
         return qualified
     if qualified == "torch.load":
-        # Omitted is unsafe too: torch < 2.6, still supported, defaults to weights_only=False.
+        # Omitted is unsafe too: torch < 2.6 defaults to weights_only=False.
         if not _is_true(_keyword(call, "weights_only")):
             return "torch.load"
     elif qualified == "numpy.load":
@@ -222,7 +219,6 @@ def _unsafe_deserialize(call: ast.Call, qualified: str):
 
 
 def _trust_remote_code(node: ast.AST):
-    """`trust_remote_code` turned on by the code itself."""
     if isinstance(node, ast.Call):
         if _is_true(_keyword(node, "trust_remote_code")):
             return "keyword"
@@ -277,7 +273,6 @@ def _trust_remote_code(node: ast.AST):
 
 
 def _git_words(command) -> list:
-    """The written-out words of a git command, from an argv list or a shell string; [] otherwise."""
     if isinstance(command, (ast.List, ast.Tuple)):
         first = command.elts[0] if command.elts else None
         if not (isinstance(first, ast.Constant) and first.value == "git"):
@@ -295,14 +290,12 @@ def _git_words(command) -> list:
             or "git " not in command.value
         ):
             return []
-        # The first git command in a chain, so `cd llama.cpp && git reset --hard X` counts.
         segments = (part.split() for part in re.split(r"&&|;|\|\|", command.value))
         words = next((w for w in segments if w[:1] == ["git"]), [])
     return words if words[:1] == ["git"] else []
 
 
 def _unpinned_fetches(calls: list, git_commands: list) -> list:
-    """Per function: a clone with no pin, or a revision-less Hub download feeding a code loader."""
     found = []
     loads_code = any(qualified in CODE_LOADERS for _, qualified in calls)
     for call, qualified in calls:
@@ -312,7 +305,7 @@ def _unpinned_fetches(calls: list, git_commands: list) -> list:
             and _keyword(call, "revision") is None
         ):
             found.append((call, "hub-download-loaded-as-code"))
-    # Written-out git commands, passed directly or via a variable; a pin is a git command that moves to a revision, not any string mentioning one.
+    # A pin moves to a revision; merely mentioning one does not count.
     if not any(set(words) & PIN_WORDS for _, words in git_commands):
         found += [
             (node, "git-clone-unpinned") for node, words in git_commands if words[1:2] == ["clone"]
@@ -338,7 +331,7 @@ def scan_file(path: Path, relative: str) -> list:
     try:
         tree = ast.parse(path.read_bytes(), filename = str(path))
     except (SyntaxError, ValueError, MemoryError, RecursionError) as error:
-        # Unparsed is unchecked, and reporting it clean is the bypass this gate exists to avoid.
+        # Reporting an unparsed file clean would bypass the gate.
         raise SystemExit(f"{relative}: could not be parsed ({error.__class__.__name__})")
     found = []
     imports = []
@@ -352,7 +345,6 @@ def scan_file(path: Path, relative: str) -> list:
             if isinstance(child, _TRUST_SHAPES):
                 shape = _trust_remote_code(child)
                 if shape:
-                    # A function default is keyed on the signature, not the whole body.
                     subject = child.args if isinstance(child, _FUNCTIONS) else child
                     entry = _key(relative, "trust-remote-code", shape, subject)
                     entry["line"] = child.lineno
@@ -406,7 +398,7 @@ def collect(targets: list) -> list:
                 f"{target}: scan target does not exist, so nothing under it was checked"
             )
         for path in paths:
-            # This file's self-test sources spell out every bad shape on purpose.
+            # Self-test sources here contain bad shapes on purpose.
             if not path.is_file() or path.resolve() == Path(__file__).resolve():
                 continue
             relative = _relative(path)
@@ -446,7 +438,6 @@ def main() -> int:
     if arguments.self_test:
         return self_test()
     if arguments.update and arguments.paths:
-        # --update rewrites the whole baseline, so a partial scan would drop every other entry.
         parser.error("--update rewrites the whole baseline; run it without --paths")
 
     document = json.loads(BASELINE_PATH.read_text(encoding = "utf-8"))
@@ -454,7 +445,6 @@ def main() -> int:
     baseline_rel = BASELINE_PATH.relative_to(REPO_ROOT).as_posix()
 
     if arguments.update:
-        # Carry reasons over, so a reviewed entry never silently becomes an unreviewed one.
         reasons = {_identity(e): e.get("reason", "") for e in document["entries"]}
         document["entries"] = sorted(
             (
@@ -476,7 +466,6 @@ def main() -> int:
 
     entries = document["entries"]
     if arguments.paths:
-        # A scoped run judges only the entries under the paths it scanned.
         scopes = [_relative(REPO_ROOT / path) for path in arguments.paths]
         if "." not in scopes:
             entries = [
@@ -514,10 +503,9 @@ def main() -> int:
         print(f"\nSay why the input is trusted in the entry's `reason` field in {baseline_rel}.")
         return 1
 
-    # Fewer calls than allowed counts too, so a removed duplicate cannot make room for a new one.
+    # Fewer calls also fail, so a freed slot cannot admit a new one.
     stale = sorted(k for k in allowed if observed.get(k, 0) < allowed[k])
     if stale:
-        # An entry outliving its call site would re-permit whatever lands on that digest next.
         print(f"{len(stale)} baseline entr(y/ies) match fewer calls than recorded:\n")
         for f, r, s, d in stale:
             print(f"  {f}  [{r}] {s}  {d}")
@@ -615,7 +603,6 @@ def codec():
 
 
 def self_test() -> int:
-    """Each rule fires on its bad shapes and stays quiet on the good ones, on a runner with nothing but Python."""
     import tempfile
 
     failures = []

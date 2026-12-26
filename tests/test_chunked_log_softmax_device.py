@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO chunked log-softmax: a head on another GPU must match the single-device result on the caller's device;
-max_rows_per_chunk (env UNSLOTH_GRPO_MAX_ROWS_PER_CHUNK, read at def time) must not change results; the traced body
-must not read os.environ (fullgraph on torch 2.4 rejects it)."""
+"""The traced body must not read os.environ: fullgraph on torch 2.4 rejects it."""
 import ast
 import inspect
 import os
@@ -67,7 +52,6 @@ def test_head_on_another_device_matches_single_device():
     hidden_states, lm_head, index = _inputs("cuda:0")
     same = chunked_hidden_states_selective_log_softmax(hidden_states, lm_head, index, **KWARGS)
 
-    # The head is the tensor that moves: accelerate puts the model's tail on the last device it fills.
     split = chunked_hidden_states_selective_log_softmax(
         hidden_states, lm_head.to("cuda:1"), index, **KWARGS,
     )
@@ -77,7 +61,6 @@ def test_head_on_another_device_matches_single_device():
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason = "needs 2 GPUs")
 def test_index_on_caller_device_is_accepted():
-    # The index follows the hidden states, not the head, so it needs moving too.
     hidden_states, lm_head, index = _inputs("cuda:0")
     out = chunked_hidden_states_selective_log_softmax(
         hidden_states, lm_head.to("cuda:1"), index, **KWARGS,
@@ -90,7 +73,6 @@ def _run(hidden_states, lm_head, index, **kw):
 
 
 def test_row_cap_default_keeps_chunk_boundaries():
-    # The default must not move a single byte: 0 means the old behaviour.
     hidden_states, lm_head, index = _inputs("cpu")
     a = _run(hidden_states, lm_head, index, **KWARGS)
     b = _run(hidden_states, lm_head, index, max_rows_per_chunk = 0, **KWARGS)
@@ -98,7 +80,7 @@ def test_row_cap_default_keeps_chunk_boundaries():
 
 
 def test_row_cap_splits_further_without_changing_the_answer():
-    # float32 in, so pure loop splitting is exact; lower precision changes the matmul shape.
+    # float32 input keeps loop splitting exact; lower precision changes the matmul shape.
     hidden_states, lm_head, index = _inputs("cpu", batch = 2, seq = 64)
     ref = _run(hidden_states, lm_head, index, **KWARGS)
     capped = _run(hidden_states, lm_head, index, max_rows_per_chunk = 8, **KWARGS)
@@ -107,14 +89,11 @@ def test_row_cap_splits_further_without_changing_the_answer():
 
 
 def test_row_cap_never_reduces_chunk_count():
-    # A cap larger than the whole tensor must not coarsen the existing split.
     hidden_states, lm_head, index = _inputs("cpu")
     ref = _run(hidden_states, lm_head, index, **KWARGS)
     big = _run(hidden_states, lm_head, index, max_rows_per_chunk = 100000, **KWARGS)
     assert torch.equal(ref, big)
 
-
-# ---- the row cap must never be read inside the traced body ----------------
 
 def _function_source():
     src = (ROOT / "unsloth_zoo" / "rl_replacements.py").read_text(encoding = "utf-8")
@@ -127,7 +106,6 @@ def _function_source():
 
 
 def test_the_body_never_touches_os_environ():
-    """os.environ in the traced body breaks fullgraph=True on torch 2.4 (bytes.decode), which the eager fallback misses; read it in the signature default."""
     src, node = _function_source()
     body_src = "\n".join(ast.get_source_segment(src, stmt) or "" for stmt in node.body)
     assert "os.environ" not in body_src, (

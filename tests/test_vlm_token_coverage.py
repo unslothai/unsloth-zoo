@@ -1,7 +1,7 @@
-"""Offline guard: vision/omni image, video and audio placeholders stay in vlm_tokens for CUDA and MLX."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import os, sys, importlib.util
 
-# Load vlm_tokens.py by file path: importing unsloth_zoo runs __init__, which raises ImportError without the unsloth package; the file is pure data.
+# unsloth_zoo raises ImportError without the unsloth package, so load by path.
 def _load_vlm_tokens():
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "unsloth_zoo", "vlm_tokens.py")
@@ -17,7 +17,7 @@ IMAGE_TOKENS, AUDIO_TOKENS, VLM_PLACEHOLDER_TOKENS = (
 
 COVERED = set(IMAGE_TOKENS) | set(AUDIO_TOKENS)
 
-# family -> media placeholder tokens that must never train; verified against the actual tokenizers and configs of these models.
+# Placeholders verified against the models' actual tokenizers and configs.
 EXPECTED = {
     "Llama 3.2 Vision / Phi 3.5": ["<|image|>"],
     "Qwen2-VL / Qwen2.5-VL": ["<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"],
@@ -49,7 +49,6 @@ def test_lists_are_consistent():
 
 
 def test_mlx_mirror_matches():
-    # The MLX path must source the same strings (no separate hand-maintained copy).
     import ast
     src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        "unsloth_zoo", "mlx", "utils.py")

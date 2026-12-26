@@ -1,18 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Generated fullgraph regions fall back to eager on recompile-limit hits, not FailOnRecompileLimitHit"""
 
 import os
 import re
@@ -30,14 +17,13 @@ pytestmark = pytest.mark.usefixtures("compile_enabled")
 
 ZOO = Path(__file__).resolve().parents[1] / "unsloth_zoo"
 COMPILER = ZOO / "compiler.py"
-# Scanning compiler.py alone missed grpo_compute_loss_slow and accumulate_chunk, left bare and fatal.
+# All emitter files must be scanned, not just compiler.py.
 FULLGRAPH_SITES = (COMPILER, ZOO / "rl_replacements.py",
                    ZOO / "temporary_patches" / "common.py")
 
 
 def _run_in_fresh_interpreter(body, compile_disable):
-    """Runs body in a fresh interpreter with UNSLOTH_COMPILE_DISABLE pinned (None clears); needed because CI sets it
-    ambiently and common binds these names at import; not importlib.reload, which rebinds objects other tests hold"""
+    """Fresh interpreter: UNSLOTH_COMPILE_DISABLE is read at import, and reload rebinds objects."""
     env = dict(os.environ)
     if compile_disable is None:
         env.pop("UNSLOTH_COMPILE_DISABLE", None)
@@ -61,7 +47,6 @@ def _run_with_compile_disabled(body):
 
 
 def test_no_emitter_writes_a_bare_fullgraph_compile():
-    """Every emitted fullgraph decorator must carry the fallback; a source scan catches missed emitters"""
     bare = []
     for path in FULLGRAPH_SITES:
         for line in path.read_text().splitlines():
@@ -74,7 +59,6 @@ def test_no_emitter_writes_a_bare_fullgraph_compile():
 
 
 def test_the_grpo_loss_regions_are_wrapped():
-    """grpo_compute_loss_slow is emitted as source; accumulate_chunk is compiled at call time"""
     from unsloth_zoo.rl_replacements import RL_REPLACEMENTS
     slow = RL_REPLACEMENTS["grpo_compute_loss_slow"]
     assert "@torch_compile_with_fallback(" in slow
@@ -86,7 +70,6 @@ def test_the_grpo_loss_regions_are_wrapped():
 
 
 def test_maybe_compile_routes_fullgraph_through_the_fallback(monkeypatch):
-    """Three more fullgraph regions go through _maybe_compile, so wiring the helper covers them all."""
     from unsloth_zoo.temporary_patches import common
     src = (ZOO / "temporary_patches" / "common.py").read_text()
     body = src.split("def _maybe_compile(", 1)[1].split("\ndef ", 1)[0]
@@ -94,7 +77,6 @@ def test_maybe_compile_routes_fullgraph_through_the_fallback(monkeypatch):
     # Without fullgraph Dynamo already falls back by itself, so leave it alone.
     assert 'if not kwargs.get("fullgraph"):' in body
 
-    # _maybe_compile reads both switches per call, so monkeypatching the module attributes is exact.
     monkeypatch.setattr(common, "UNSLOTH_COMPILE_DISABLE", False)
     monkeypatch.setattr(common, "UNSLOTH_COMPILE_DISABLE_PARTIAL", False)
 
@@ -103,7 +85,7 @@ def test_maybe_compile_routes_fullgraph_through_the_fallback(monkeypatch):
     wrapped = common._maybe_compile(fullgraph = True, dynamic = True)(f)
     assert hasattr(wrapped, "_unsloth_fallback_state")
 
-    # _unsloth_fallback_state is stamped only under fullgraph, so hasattr misses non-fullgraph calls.
+    # hasattr misses non-fullgraph calls, so record them.
     import unsloth_zoo.temporary_patches.utils as U
     calls = []
 
@@ -122,7 +104,6 @@ def test_maybe_compile_routes_fullgraph_through_the_fallback(monkeypatch):
 @pytest.mark.parametrize("flag", ["UNSLOTH_COMPILE_DISABLE",
                                   "UNSLOTH_COMPILE_DISABLE_PARTIAL"])
 def test_maybe_compile_is_a_no_op_when_compilation_is_switched_off(monkeypatch, flag):
-    """With compilation off the fallback wrapper must also drop, or torch still gets fullgraph regions."""
     from unsloth_zoo.temporary_patches import common
 
     monkeypatch.setattr(common, "UNSLOTH_COMPILE_DISABLE", False)
@@ -136,7 +117,6 @@ def test_maybe_compile_is_a_no_op_when_compilation_is_switched_off(monkeypatch, 
 
 
 def test_the_alias_is_the_no_op_when_compilation_is_switched_off():
-    """Import-bound aliases must be no-ops if compilation is off; bare torch.compile evades the scan"""
     _run_with_compile_disabled("""
         from unsloth_zoo.temporary_patches import common
 
@@ -146,13 +126,11 @@ def test_the_alias_is_the_no_op_when_compilation_is_switched_off():
 
 
 def test_the_generated_preamble_imports_the_helper():
-    """The decorator name has to resolve inside the generated module."""
     src = COMPILER.read_text()
     assert "from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback" in src
 
 
 def test_the_cross_entropy_template_carries_its_own_import():
-    """That block is spliced in on its own, so it cannot borrow the preamble."""
     src = COMPILER.read_text()
     block = src.split("_cross_entropy_code = \"\"\"", 1)[1].split("\"\"\"", 1)[0]
     assert "@torch_compile_with_fallback(" in block
@@ -161,7 +139,6 @@ def test_the_cross_entropy_template_carries_its_own_import():
 
 
 def test_fullgraph_false_is_returned_untouched():
-    """Without fullgraph Dynamo falls back itself, so a wrapper would never fire and only add a frame."""
     def f(x):
         return x + 1
 
@@ -177,7 +154,7 @@ def test_fullgraph_true_is_wrapped():
     assert hasattr(wrapped, "_unsloth_fallback_state")
 
 
-# aot_eager, not inductor: inductor shells out to a host compiler (cl missing on Windows)
+# aot_eager because inductor shells out to a host compiler (cl is missing on Windows).
 _BACKEND = "aot_eager"
 
 
@@ -191,7 +168,6 @@ def test_the_wrapper_still_computes_the_right_answer():
 
 
 def test_the_helper_takes_a_backend_like_torch_compile_does():
-    """Forwards **compile_kwargs (generated decorators need dynamic and options); dropping one miscompiles"""
     import inspect
     sig = inspect.signature(torch_compile_with_fallback)
     assert any(p.kind is inspect.Parameter.VAR_KEYWORD
@@ -200,12 +176,10 @@ def test_the_helper_takes_a_backend_like_torch_compile_does():
     def f(x):
         return x
 
-    # No host compiler needed, and no exception: the kwarg reached torch.compile.
     assert torch_compile_with_fallback(fullgraph = True, backend = "eager")(f)(1) == 1
 
 
 def test_a_label_is_recorded_for_the_warning():
-    """The give-up message names the region; an unnamed one is unactionable."""
     def some_forward(x):
         return x
 
@@ -214,7 +188,6 @@ def test_a_label_is_recorded_for_the_warning():
 
 
 def test_the_eager_path_is_the_original_function():
-    """The fallback runs this, so a compiled object here would defeat it."""
     def some_forward(x):
         return x
 
@@ -224,7 +197,6 @@ def test_the_eager_path_is_the_original_function():
 
 
 def _bare_fullgraph_alias_sites():
-    """Finds torch_compile(fullgraph=True) alias sites the literal scan misses; cache exhaustion is fatal"""
     import re
     pattern = re.compile(r"\b_?torch_compile\s*\([^)]*fullgraph\s*=\s*True", re.S)
     found = []
@@ -241,14 +213,13 @@ def _bare_fullgraph_alias_sites():
 
 
 def test_the_alias_sites_exist_and_are_covered_by_the_alias_itself():
-    """Alias sites are covered by routing torch_compile and _torch_compile through _compile_or_fall_back"""
     sites = _bare_fullgraph_alias_sites()
     assert sites, "the scan found no alias sites at all; has the spelling changed?"
 
     common = (ZOO / "temporary_patches" / "common.py").read_text(encoding = "utf-8")
     assert "def _compile_or_fall_back" in common
     assert "torch_compile_with_fallback" in common
-    # Match by line: _torch_compile is a substring of _raw_torch_compile; do not re-wrap it.
+    # Match by line: _torch_compile is a substring of _raw_torch_compile.
     lines = common.split("\n")
     for name in ("torch_compile", "_torch_compile"):
         starts = [i for i, ln in enumerate(lines)
@@ -286,7 +257,6 @@ def test_the_alias_routes_a_fullgraph_compile_through_the_fallback():
 
 
 def test_the_alias_still_accepts_a_function_positionally():
-    """torch_compile takes fn positionally (gemma.py, gpt_oss.py); kwargs-only would TypeError"""
     from unsloth_zoo.temporary_patches import common as C
 
     def _f(x): return x * 2
@@ -296,8 +266,7 @@ def test_the_alias_still_accepts_a_function_positionally():
 
 
 def test_a_non_fullgraph_compile_is_left_alone():
-    """Non-fullgraph compiles skip the wrapper; run in a fresh interpreter (in-process it passes vacuously when compile
-    is off) and take a positive control first, or every assertion passes once the recorder stops recording"""
+    """Needs a fresh interpreter and a positive control, or it can pass vacuously."""
     _run_with_compile_enabled("""
         import unsloth_zoo.temporary_patches.utils as U
         calls = []

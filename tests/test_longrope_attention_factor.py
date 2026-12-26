@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Ignores LongRoPE attention_factor == factor when factor > 2; the true value is near 1."""
 
 import math
 import sys
@@ -43,9 +28,7 @@ def patched():
 
 
 class _Config:
-    """Mimics the config longrope touches on transformers 4 and 5: 5 renames the dict to `rope_parameters`
-    (`rope_scaling` is an alias), moves rope_theta and original_max_position_embeddings into it, calls
-    standardize_rope_params() first; a SimpleNamespace raises AttributeError on 5."""
+    """transformers 5 renames the dict to `rope_parameters`."""
 
     def __init__(self, scaling, original_max, max_pos):
         self.rope_parameters = scaling
@@ -87,7 +70,7 @@ def _att(cfg):
     return R.ROPE_INIT_FUNCTIONS["longrope"](cfg, "cpu")[1]
 
 
-DERIVED = math.sqrt(1 + math.log(32) / math.log(4096))   # ~1.1902
+DERIVED = math.sqrt(1 + math.log(32) / math.log(4096))
 
 
 def test_impossible_value_is_replaced_by_the_derivation():
@@ -108,7 +91,7 @@ def test_applying_twice_is_stable():
 
 
 def test_the_dict_entry_is_patched_not_just_the_module_attribute():
-    """Models resolve the callable through ROPE_INIT_FUNCTIONS, so patching only the module attribute would be a silent no-op."""
+    """Models resolve through ROPE_INIT_FUNCTIONS, not the module attribute."""
     assert R.ROPE_INIT_FUNCTIONS["longrope"] is R._compute_longrope_parameters
     assert getattr(R.ROPE_INIT_FUNCTIONS["longrope"], "_unsloth_patched", False)
 
@@ -124,12 +107,10 @@ def test_a_real_attention_factor_is_preserved():
 
 
 def test_a_value_equal_to_a_small_factor_is_preserved():
-    # factor <= 2 is not the signature; 2.0 could genuinely be both.
     assert _att(_cfg(attention_factor=2.0, factor=2.0)) == pytest.approx(2.0)
 
 
 def test_a_large_value_that_differs_from_factor_is_preserved():
-    # Only the exact attention_factor == factor coincidence is suspicious; any other odd value is left alone.
     assert _att(_cfg(attention_factor=8.0, factor=32.0)) == pytest.approx(8.0)
 
 
@@ -137,13 +118,10 @@ def test_absent_attention_factor_behaves_as_before():
     assert _att(_cfg(attention_factor=None)) == pytest.approx(DERIVED, rel=1e-6)
 
 
-# ---- the guard must never be the thing that breaks a load ----------------
-
 def test_a_config_without_rope_scaling_does_not_raise():
     cfg = _cfg(attention_factor=32.0)
     cfg.rope_scaling = None
     with pytest.raises(Exception):
-        # The real function needs the rope dict; this test checks that our guard is not what raises.
         _att(cfg)
 
 
@@ -151,7 +129,6 @@ def test_non_numeric_values_are_left_alone():
     cfg = _cfg()
     cfg.rope_scaling["attention_factor"] = "thirty two"
     cfg.rope_scaling["factor"] = "thirty two"
-    # Unparseable: the guard declines rather than guessing.
     try:
         _att(cfg)
     except Exception:
@@ -167,7 +144,7 @@ def test_missing_original_max_still_strips_the_bad_value():
 
 
 def test_device_stays_optional_for_a_transformers_5_original():
-    """transformers 5 calls rope_fn(module.config) with the config alone, so `device` must stay optional or every LongRoPE model fails with TypeError on load."""
+    """transformers 5 calls rope_fn(config) alone."""
     seen = {}
 
     def original(config, device = None, seq_len = None, layer_type = None):
@@ -185,7 +162,6 @@ def test_device_stays_optional_for_a_transformers_5_original():
 
 
 def test_the_other_arguments_are_forwarded_untouched():
-    """transformers 5 reinitializes rotary embeddings via `rope_init_fn(config, device, seq_len = ..., layer_type = ...)`, forwarding extra args untouched."""
     seen = {}
 
     def original(config, device = None, seq_len = None, layer_type = None):

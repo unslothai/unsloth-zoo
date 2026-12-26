@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""An arrow split masks like the default format and comes back batchable (pyarrow Tables are not)."""
 
 import contextlib
 import io
@@ -40,8 +25,7 @@ MIXED = [list(ROW), NO_RESPONSE, list(ROW), NO_RESPONSE, list(ROW)]
 
 @pytest.fixture(autouse = True)
 def _fixed_memory(monkeypatch):
-    """The tests compare every Unsloth line of two runs. Worker sizing reads free RAM and warns once per process when
-    it is short (`tokenizing in-process`), so on a tight runner only the first run printed it. Pin the reading."""
+    """Pin free RAM: the low-memory warning prints once per process, so two runs' output would differ."""
     from unsloth_zoo import dataset_num_proc
 
     monkeypatch.setattr(dataset_num_proc, "_available_memory_gb", lambda: 64.0)

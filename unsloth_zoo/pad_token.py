@@ -1,31 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This file is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only).
-# This program is free software: you can redistribute it and/or modify it under the
-# terms of the GNU Affero General Public License as published by the Free Software
-# Foundation, either version 3 of the License, or (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful, but WITHOUT ANY
-# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
-# PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License along with
-# this program. If not, see <https://www.gnu.org/licenses/>.
 
-"""Generic pad_token repair shared by unsloth and unsloth-zoo.
-
-A wrong/missing pad_token breaks training: pad == eos makes the loss ignore real
-pad positions (the model never learns to stop). `fix_pad_token` heals such
-tokenizers by picking a reserved pad-like token already in the vocab; if none
-exists it reuses the model config's own declared pad id, and only if that is
-unusable does it add a new token. It is a no-op for an already valid, distinct pad_token.
-
-Any "*pad*"-named token (e.g. <|vision_pad|>, <|fim_pad|>, [PAD]) is a valid pad and
-is kept as-is. Qwen3 text models share Qwen3-VL's vocab and ship
-pad_token=<|vision_pad|>, which is fine. The old NaN reports (unsloth#3155, #4104)
-were a masking artifact (collators set labels=-100 on pad), not a pad-identity bug.
-"""
+"""Repairs a missing or bad pad_token: pad == eos makes the loss ignore real pads, so models never learn to stop."""
 
 import contextlib
 
@@ -42,7 +18,7 @@ POSSIBLE_RESERVED_TOKENS = (
     "<pad>",                      # Mistral Nemo, Gemma
     "[PAD]",                      # Kimi K2
     "<PAD>",                      # Cohere
-    "<|endoftext|>",              # Qwen / GPT text pad (upstream Qwen pads with this)
+    "<|endoftext|>",              # Qwen / GPT text pad
     "<fim_pad>",                  # Granite
     "<｜▁pad▁｜>",                # DeepSeek R1
     "[MASK]",                     # GLM
@@ -58,13 +34,13 @@ POSSIBLE_RESERVED_TOKENS = (
     # <|endofprompt|> (Phi-4 mini) is left out: it clashes with GPT-OSS.
 )
 
-# Modality pad tokens are valid pads on any model, appended as last-resort replacement candidates after the curated families.
+# Modality pad tokens are valid pads on any model, tried after the curated families.
 _MODALITY_PAD_TOKENS = (
     "<|vision_pad|>",
     "<|image_pad|>",
     "<|video_pad|>",
 )
-# Re-exported for backwards compatibility; no longer used to reject pads.
+# Re-exported for backwards compatibility; not used to reject pads.
 VISION_RESERVED_TOKENS = frozenset(_MODALITY_PAD_TOKENS)
 
 _CLOSERS = (">", "|>", "]", ")")
@@ -78,17 +54,13 @@ def _token_content(token):
 
 
 def _is_pad_named(token):
-    """True if the token is a dedicated pad sentinel: contains "pad" and is bracketed
-    (e.g. <|vision_pad|>, <|fim_pad|>, <pad>, [PAD]), not an ordinary word like
-    "keypad". The bracket form, not the unreliable `.special` flag (Qwen marks
-    <|fim_pad|> non-special), is what distinguishes a sentinel from a real word."""
+    """Requires brackets, not the unreliable `.special` flag: Qwen marks <|fim_pad|> non-special."""
     content = _token_content(token)
     return ("pad" in content.lower()
             and content.startswith(("<", "[")) and content.endswith(_CLOSERS))
 
 
 def _resolve_inner(tokenizer):
-    # Processors wrap the real tokenizer under .tokenizer.
     inner = getattr(tokenizer, "tokenizer", None)
     return inner if inner is not None else tokenizer
 
@@ -102,14 +74,7 @@ def _display_name(model, model_config, inner):
 
 
 def _eos_id_set(*values):
-    """Collect EOS ids from scalar and list/tuple/set/frozenset forms into one flat set.
-
-    `bool` is excluded (it subclasses int, but True/False are never real token ids).
-    Used to reject replacement-pad candidates whose id is really an EOS. Callers pass the
-    tokenizer's and the model config's eos, each of which may be a multi-EOS list. It does
-    NOT take the generation_config stop list: a valid pad (e.g. Qwen's <|endoftext|>)
-    legitimately appears there, so that list must not drive pad decisions.
-    """
+    """Do not pass the generation_config stop list: valid pads such as Qwen's <|endoftext|> appear there."""
     ids = set()
     for value in values:
         if type(value) is int:
@@ -120,12 +85,7 @@ def _eos_id_set(*values):
 
 
 def _text_vocab_size(cfg):
-    """Vocab size that bounds the text tokenizer's ids.
-
-    Composite configs size `vocab_size` for something else (Sesame CSM: 2051, the
-    audio codebook, against a 128256-entry text tokenizer), rejecting a valid
-    declared pad. Prefer a declared text vocab, else `config.vocab_size` as before.
-    """
+    """Composite configs may size `vocab_size` for something else (Sesame CSM: the audio codebook)."""
     if cfg is None:
         return None
     text_cfg = getattr(cfg, "text_config", None)
@@ -140,14 +100,7 @@ def _text_vocab_size(cfg):
 
 
 def _classify_bad_pad(inner, vocab_size):
-    """Return a reason string if the current pad_token is bad, else None.
-
-    A pad-named token (e.g. <|vision_pad|>) is valid; only missing, eos-collision
-    and out-of-range pads are healed. Only the tokenizer's OWN eos defines a bad pad:
-    a token that also appears in a model/generation multi-EOS stop list (e.g. Qwen pads
-    with <|endoftext|>, which is also a secondary generation stop id) is still a valid,
-    distinct pad and must be left alone.
-    """
+    """Only the tokenizer's own eos makes a pad bad: Qwen's <|endoftext|> pad is also a generation stop id."""
     if not hasattr(inner, "pad_token"):
         return None
     pad = inner.pad_token
@@ -159,28 +112,13 @@ def _classify_bad_pad(inner, vocab_size):
     pad_id, eos_id = getattr(inner, "pad_token_id", None), getattr(inner, "eos_token_id", None)
     if pad_id is not None and eos_id is not None and pad_id == eos_id:
         return "equals_eos"
-    # A pad id at or past the model's vocab size indexes out of range at runtime; only checkable once a config provides vocab_size.
     if vocab_size is not None and pad_id is not None and pad_id >= vocab_size:
         return "out_of_range"
     return None
 
 
 def _config_declared_pad(inner, cfg, eos_token, eos_token_ids, vocab_size):
-    """Reuse the model config's own declared pad_token_id, as a last resort before
-    synthesizing a brand-new token.
-
-    Some shipped tokenizers alias pad to eos (or leave pad out of range) even though the
-    model config already declares a valid, distinct pad id pointing at an existing token.
-    Whisper-large-v3 is the canonical case (config pad 50256 -> the existing empty token,
-    while the tokenizer reports pad == eos == 50257), but the pattern is not Whisper
-    specific, so this stays model-type agnostic. Honoring that declared id avoids adding a
-    token and resizing embeddings. Guards: the id must be a real int (not bool), in vocab,
-    distinct from every known EOS id, and round-trip cleanly through the tokenizer; the
-    token it resolves to must also differ from the eos token itself, so a config that
-    declares pad == eos can never re-alias the two (the very bug being repaired). Runs
-    only after the reserved-token search fails, so it never overrides a pad-named choice
-    for an already-working model.
-    """
+    """Reuse the config's declared pad id: Whisper-large-v3 declares a valid one while its tokenizer has pad == eos."""
     if cfg is None:
         return None
     pad_token_id = getattr(cfg, "pad_token_id", None)
@@ -197,7 +135,7 @@ def _config_declared_pad(inner, cfg, eos_token, eos_token_ids, vocab_size):
         return None
     try:
         candidate = convert_ids_to_tokens(pad_token_id)
-        # Round-trip check: unstable ids out; eos rejected by name (eos_token_id may be unset).
+        # Unstable ids are rejected; eos is rejected by name since eos_token_id may be unset.
         if candidate is None or candidate == eos_token:
             return None
         if convert_tokens_to_ids(candidate) != pad_token_id:
@@ -221,7 +159,6 @@ def _config_declared_pad(inner, cfg, eos_token, eos_token_ids, vocab_size):
 
 
 def _encoder_decoder_pads_with_eos(cfg, vocab_size):
-    """True when an encoder-decoder config itself declares a valid pad_token_id equal to its own EOS."""
     if cfg is None or not getattr(cfg, "is_encoder_decoder", False):
         return False
     pad_token_id = getattr(cfg, "pad_token_id", None)
@@ -233,7 +170,6 @@ def _encoder_decoder_pads_with_eos(cfg, vocab_size):
 
 
 def _single_token_id(inner, token, vocab_size, eos_token_ids=frozenset()):
-    """Return token's id if it encodes to exactly one in-vocab, non-EOS id, else None."""
     try:
         ids = inner(token, add_special_tokens=False).input_ids
     except Exception:
@@ -249,7 +185,6 @@ def _single_token_id(inner, token, vocab_size, eos_token_ids=frozenset()):
 
 
 def _find_reserved_pad(inner, eos_token, vocab_size, eos_token_ids=frozenset()):
-    """Pick the best reserved/pad-named token already in the vocab, or None."""
     try:
         added = [_token_content(t) for t in inner.added_tokens_decoder.values()]
     except Exception:
@@ -257,13 +192,11 @@ def _find_reserved_pad(inner, eos_token, vocab_size, eos_token_ids=frozenset()):
     # Newest tokens last; reverse so reserved blocks are scanned high-id first.
     added = [a for a in added if a][::-1]
 
-    # Modality pads are valid on any model; appended as last-resort candidates.
     families = POSSIBLE_RESERVED_TOKENS + _MODALITY_PAD_TOKENS
     for reserved in families:
         matches = [a for a in added if a == reserved or a.startswith(reserved)]
         if not matches:
             continue
-        # Prefer closed tokens (e.g. <|reserved_special_token_0|>): they are a subset of the matches, so order them first without duplicating.
         closed = [m for m in matches if m.endswith(_CLOSERS)]
         ordered = closed + [m for m in matches if m not in closed]
         for candidate in ordered:
@@ -272,7 +205,7 @@ def _find_reserved_pad(inner, eos_token, vocab_size, eos_token_ids=frozenset()):
             if _single_token_id(inner, candidate, vocab_size, eos_token_ids) is not None:
                 return candidate
 
-    # Last resort: bracketed pad sentinels (<|fim_pad|>); bare keypad/padding would be masked.
+    # Bracketed pad sentinels only: ordinary words like keypad would be masked.
     for candidate in added:
         if candidate == eos_token or not _is_pad_named(candidate):
             continue
@@ -282,7 +215,6 @@ def _find_reserved_pad(inner, eos_token, vocab_size, eos_token_ids=frozenset()):
 
 
 def _unk_fallback(inner, eos_token, vocab_size, eos_token_ids=frozenset()):
-    """Last-resort existing-token pad: reuse unk_token (Llama-2 style), or None."""
     unk = getattr(inner, "unk_token", None)
     if not unk or unk == eos_token:
         return None
@@ -292,8 +224,7 @@ def _unk_fallback(inner, eos_token, vocab_size, eos_token_ids=frozenset()):
 
 
 def _fits_embedding_rows(model, token_id, vocab_size):
-    """True when a newly added token id already has a row in the model's (padded) embedding
-    matrix, so no resize is needed (Phi-4-mini / Phi-4-multimodal pad 200029 into 200064 rows)."""
+    """The embedding matrix may be padded, so a new token id can already have a row (Phi-4-mini)."""
     if model is None or type(token_id) is not int:
         return False
     try:
@@ -311,17 +242,7 @@ def fix_pad_token(
     is_vision_model=None,
     allow_add=True,
 ):
-    """Heal a bad/missing pad_token in place.
-
-    Returns a result dict: {changed, reason, old_pad, new_pad, added}. No-op (and
-    `changed=False`) when the pad_token is already valid and distinct from eos. Repair
-    order: an existing reserved/pad-named token, then the tokenizer's unk, then the model
-    config's own declared pad id (reused, no resize), and only if all fail a brand-new
-    token. With `allow_add=False` (tokenizer-only callers with no model to resize) a brand
-    new pad token is never added; repair is deferred to the model-aware call.
-    `is_vision_model` is accepted for API compatibility but unused: any pad-named
-    token is a valid pad regardless of modality.
-    """
+    """Heal a bad pad_token in place; allow_add=False never adds a token; is_vision_model is unused."""
     result = {"changed": False, "reason": None, "old_pad": None, "new_pad": None, "added": False}
     if tokenizer is None:
         return result
@@ -333,10 +254,10 @@ def fix_pad_token(
     cfg = model_config if model_config is not None else getattr(model, "config", None)
     vocab_size = _text_vocab_size(cfg)
     if type(vocab_size) is not int:
-        # A malformed vocab_size (e.g. a string) would crash the id >= vocab_size comparison, so treat it as unknown and skip range checks.
+        # A malformed vocab_size (e.g. a string) would crash the range checks.
         vocab_size = None
     eos_token = getattr(inner, "eos_token", None)
-    # EOS ids come from tokenizer and config, not generation_config, which lists valid pads.
+    # generation_config is left out: its eos list contains valid pads.
     eos_token_ids = _eos_id_set(
         getattr(inner, "eos_token_id", None),
         getattr(cfg, "eos_token_id", None),
@@ -353,7 +274,6 @@ def fix_pad_token(
         new_pad = _unk_fallback(inner, eos_token, vocab_size, eos_token_ids)
 
     if new_pad is None:
-        # Before synthesizing a pad and resizing embeddings, reuse the config's declared pad id when safe (e.g. Whisper-large-v3); no new token means no resize.
         config_pad = _config_declared_pad(inner, cfg, eos_token, eos_token_ids, vocab_size)
         if config_pad is not None:
             result.update(changed=True, new_pad=config_pad, added=False)
@@ -404,7 +324,7 @@ def fix_pad_token(
                 if model.get_input_embeddings().weight.shape[0] < len(inner):
                     from .tokenizer_utils import _vocab_pad_multiple, _round_up_vocab, _suppress_padded_rows
                     target = _round_up_vocab(len(inner), _vocab_pad_multiple())
-                    # patch_tokenizer runs under inference_mode; rows built there cannot be saved for backward (Moonshine).
+                    # patch_tokenizer runs under inference_mode; rows built there cannot be saved for backward.
                     try:
                         import torch
                         no_inference = (torch.inference_mode(False), torch.no_grad())
@@ -418,7 +338,6 @@ def fix_pad_token(
                     _suppress_padded_rows(model, len(inner), target)
             except Exception:
                 pass
-            # A completed resize gave the new pad a row; the pre-resize check alone raised after resizing.
             fits = fits or (resized and _fits_embedding_rows(model, inner.pad_token_id, None))
         model_cfg = getattr(model, "config", None)
         if model_cfg is not None:

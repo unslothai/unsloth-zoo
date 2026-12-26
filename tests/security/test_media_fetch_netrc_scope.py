@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Dataset media fetches must not hand ~/.netrc credentials to a host the dataset picked: never the `default`
-entry, never over plain http. An https host the netrc names explicitly, and URL-embedded credentials, still work."""
-
 from __future__ import annotations
 
 import base64
@@ -45,7 +42,6 @@ def _netrc(tmp_path, monkeypatch, text):
     path.write_text(text)
     path.chmod(0o600)
     monkeypatch.setenv("NETRC", str(path))
-    # The test server is on loopback.
     monkeypatch.setenv(vision_utils.UNSLOTH_ALLOW_PRIVATE_URL_FETCH_VAR, "1")
 
 

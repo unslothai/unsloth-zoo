@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Writes to predictable shared paths (compiled-cache module, gpt-oss flavor marker, diffusion-studio request body) must not follow a planted symlink."""
 
 import os
 import stat
@@ -29,7 +14,6 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def victim_file(tmp_path):
-    """A file the attacker names as the symlink target. It must survive intact."""
     path = tmp_path / "precious.txt"
     path.write_text("do not overwrite me")
     return path
@@ -47,7 +31,6 @@ def test_compiled_cache_write_does_not_follow_a_symlink(tmp_path, victim_file):
     _write_compiled_cache_file(str(planted), b"generated = 1\n")
 
     assert victim_file.read_text() == "do not overwrite me"
-    # The safe fallback replaces the symlink itself, so the cache still ends up holding the generated module instead of losing the write.
     assert not os.path.islink(planted)
     assert planted.read_bytes() == b"generated = 1\n"
 
@@ -69,14 +52,13 @@ def test_compiled_cache_write_refuses_a_fifo(tmp_path):
 
 @pytest.fixture
 def no_o_nofollow(monkeypatch):
-    """Present the interpreter Windows presents: no O_NOFOLLOW constant at all."""
     monkeypatch.delattr(os, "O_NOFOLLOW", raising = False)
 
 
 def test_compiled_cache_write_refuses_a_symlink_without_o_nofollow(
     tmp_path, victim_file, no_o_nofollow,
 ):
-    """Windows has no O_NOFOLLOW (the flag becomes 0), and O_TRUNC would truncate the victim before fstat, so the write must refuse symlinks without it."""
+    """Windows lacks O_NOFOLLOW, and O_TRUNC would truncate the victim before fstat."""
     from unsloth_zoo.compiler import _write_compiled_cache_file
 
     cache = tmp_path / "unsloth_compiled_cache"
@@ -94,7 +76,6 @@ def test_compiled_cache_write_refuses_a_symlink_without_o_nofollow(
 def test_gpt_oss_marker_write_replaces_a_symlink_without_o_nofollow(
     tmp_path, victim_file, no_o_nofollow,
 ):
-    """No atomic no-follow open, so the marker lands on the name, not through it."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "cache"
@@ -150,12 +131,11 @@ def test_compiled_cache_write_still_writes_an_ordinary_file(tmp_path):
 
 
 def test_gpt_oss_marker_skips_a_foreign_owned_cache_directory(tmp_path, monkeypatch):
-    """`os.path.isdir` is satisfied by one mkdir from any local user."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     hostile = tmp_path / "unsloth_compiled_cache"
     hostile.mkdir(mode = 0o777)
-    os.chmod(hostile, 0o777)  # world writable, so the trust check must refuse it
+    os.chmod(hostile, 0o777)
 
     monkeypatch.setattr(
         gpt_oss, "_gpt_oss_cache_locations", lambda: [str(hostile)],
@@ -168,7 +148,7 @@ def test_gpt_oss_marker_skips_a_foreign_owned_cache_directory(tmp_path, monkeypa
 
 
 def test_gpt_oss_rejected_candidate_does_not_invalidate_a_good_cache(tmp_path, monkeypatch):
-    """A rejected planted candidate must not invalidate the good cache in other locations, since anyone can pre-create the predictable temp path."""
+    """Anyone can pre-create the temp path, so a rejected one must not invalidate good caches."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     primary = tmp_path / "unsloth_compiled_cache"
@@ -179,7 +159,7 @@ def test_gpt_oss_rejected_candidate_does_not_invalidate_a_good_cache(tmp_path, m
 
     decoy = tmp_path / "tmp_unsloth_compiled_cache"
     decoy.mkdir(mode = 0o777)
-    os.chmod(decoy, 0o777)          # world writable, so the trust check refuses it
+    os.chmod(decoy, 0o777)
     (decoy / (gpt_oss._GPT_OSS_COMPILED_MODULE + ".py")).write_text("# planted\n")
 
     monkeypatch.setattr(
@@ -194,7 +174,6 @@ def test_gpt_oss_rejected_candidate_does_not_invalidate_a_good_cache(tmp_path, m
 
 
 def test_gpt_oss_group_member_can_update_a_marker_it_does_not_own(tmp_path, monkeypatch):
-    """A group member switching flavor must update a marker file another user created, or a fresh module would pair with the old marker."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "unsloth_compiled_cache"
@@ -216,7 +195,6 @@ def test_gpt_oss_group_member_can_update_a_marker_it_does_not_own(tmp_path, monk
 
 
 def test_visual_server_cleans_its_directory_when_construction_fails(monkeypatch, tmp_path):
-    """No caller can close() an object __init__ never returned."""
     import unsloth_zoo.diffusion_studio.visual_engine as visual_engine
 
     monkeypatch.setattr(visual_engine, "_resolve_bin", lambda b: "/bin/true")
@@ -240,7 +218,7 @@ def test_visual_server_cleans_its_directory_when_construction_fails(monkeypatch,
 
 
 def test_gpt_oss_marker_survives_a_group_writable_cache(tmp_path, monkeypatch):
-    """umask 002 makes the library's cache 0775, which must keep accepting the marker; the module beside the marker is 0644 in that directory anyway."""
+    """umask 002 makes the cache 0775, which must keep accepting the marker."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     parent = tmp_path / "shared"
@@ -257,12 +235,11 @@ def test_gpt_oss_marker_survives_a_group_writable_cache(tmp_path, monkeypatch):
 
 
 def test_gpt_oss_marker_skips_a_cache_owned_by_another_user(tmp_path, monkeypatch):
-    """A cache another user created (like an attacker's mkdir /tmp/unsloth_compiled_cache) is 0755, not shared with our group, so it is skipped."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "unsloth_compiled_cache"
     cache.mkdir(mode = 0o755)
-    # Capture the real euid first: a lambda calling os.geteuid() after the patch recurses, and the RecursionError is swallowed into a misleading False.
+    # Capture euid first: a lambda calling the patched os.geteuid() recurses, silently.
     other_uid = os.geteuid() + 1
     monkeypatch.setattr(gpt_oss.os, "geteuid", lambda: other_uid)
 
@@ -273,7 +250,7 @@ def test_gpt_oss_marker_skips_a_cache_owned_by_another_user(tmp_path, monkeypatc
 
 
 def test_gpt_oss_keeps_a_group_shared_cache_built_by_another_user(tmp_path, monkeypatch):
-    """A 0775 group-shared cache is owned by whoever built it first, so other members fail the ownership test; user B must not destroy user A's module there."""
+    """A 0775 group cache belongs to its first builder; user B must not destroy the module."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "unsloth_compiled_cache"
@@ -297,12 +274,12 @@ def test_gpt_oss_keeps_a_group_shared_cache_built_by_another_user(tmp_path, monk
 
 
 def test_gpt_oss_untrusted_cache_still_forces_regeneration(tmp_path, monkeypatch):
-    """Refusing to write the marker in an untrusted 0777 cache must still force regeneration, since the compiler imports the stale module from it ungated."""
+    """The compiler imports the stale module ungated, so regeneration must still be forced."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "unsloth_compiled_cache"
     cache.mkdir(mode = 0o777)
-    os.chmod(cache, 0o777)  # group/world writable, so the trust check refuses it
+    os.chmod(cache, 0o777)
     module = cache / (gpt_oss._GPT_OSS_COMPILED_MODULE + ".py")
     module.write_text("# built for bnb4bit\n")
     (cache / gpt_oss._GPT_OSS_FLAVOR_MARKER).write_text("bnb4bit")
@@ -328,11 +305,11 @@ def test_gpt_oss_marker_write_does_not_follow_a_symlink(tmp_path, victim_file):
 
 
 def test_gpt_oss_marker_write_refuses_a_fifo(tmp_path):
-    """A planted FIFO must not block the load or eat the marker: without O_NONBLOCK the open hangs, and with a reader it succeeds but the flavor is never recorded."""
+    """Without O_NONBLOCK the FIFO open hangs; with a reader it succeeds."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "cache"
-    cache.mkdir(mode = 0o700)       # owner-only, so the in-place open is the path taken
+    cache.mkdir(mode = 0o700)
     marker = cache / gpt_oss._GPT_OSS_FLAVOR_MARKER
     os.mkfifo(marker)
 
@@ -342,7 +319,7 @@ def test_gpt_oss_marker_write_refuses_a_fifo(tmp_path):
 
 
 def test_gpt_oss_marker_replaces_a_fifo_in_a_shared_cache(tmp_path):
-    """A shared 0775 cache writes the marker by replacement, which removes the planted FIFO; in-place writing would go INTO the pipe."""
+    """Replacement removes the FIFO; in-place writing would go into the pipe."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "cache"
@@ -358,7 +335,6 @@ def test_gpt_oss_marker_replaces_a_fifo_in_a_shared_cache(tmp_path):
 
 
 def test_visual_server_request_write_refuses_to_block_on_a_fifo(monkeypatch, tmp_path):
-    """An explicit req_path pointing at a FIFO must fail the request, not hang it."""
     import unsloth_zoo.diffusion_studio.visual_engine as visual_engine
 
     monkeypatch.setattr(visual_engine.VisualServer, "_spawn", lambda self: None)
@@ -385,7 +361,7 @@ def test_visual_server_request_write_refuses_to_block_on_a_fifo(monkeypatch, tmp
 
 
 def test_visual_server_request_refuses_a_fifo_someone_is_reading(monkeypatch, tmp_path):
-    """O_NONBLOCK only refuses a FIFO with no reader; if one is held open for reading, the open succeeds and only the fstat check refuses it."""
+    """O_NONBLOCK passes a FIFO that has a reader; only fstat refuses it."""
     import threading
     import unsloth_zoo.diffusion_studio.visual_engine as visual_engine
 
@@ -425,7 +401,6 @@ def test_visual_server_request_refuses_a_fifo_someone_is_reading(monkeypatch, tm
 
 
 def test_gpt_oss_marker_is_written_into_a_directory_we_own(tmp_path, monkeypatch):
-    """The gate must not stop the ordinary case from recording the flavor."""
     from unsloth_zoo.temporary_patches import gpt_oss
 
     cache = tmp_path / "cache"
@@ -441,7 +416,6 @@ def test_gpt_oss_marker_is_written_into_a_directory_we_own(tmp_path, monkeypatch
 
 
 def test_visual_server_request_path_is_private_and_unpredictable(monkeypatch, tmp_path):
-    """The old name was `<shared dir>/dg_visual_<pid>.req`, guessable and 0644."""
     import unsloth_zoo.diffusion_studio.visual_engine as visual_engine
 
     monkeypatch.setattr(visual_engine.VisualServer, "_spawn", lambda self: None)

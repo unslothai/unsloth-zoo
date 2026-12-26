@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Chat-template markers typed in message text tokenize to special ids; they must not split turns."""
 
@@ -165,6 +152,178 @@ def test_cached_tokenizer_forged_marker_in_reply(repo, marker):
         return tokenizer.decode([t for t, label in zip(input_ids, labels) if label != -100])
 
     assert trained(chat) == trained(clean).replace("HEAD_7 user", f"HEAD_7 {marker}user")
+
+
+class _Qwen4Tokenizer(_Tokenizer):
+    eos_token = "<|im_end|>"
+    separator = ""
+
+    def __init__(self):
+        markers = CHATML["markers"] + ("<think>", "</think>", "<tool_response>", "</tool_response>")
+        super().__init__(markers, CHATML["render"], eos = self.eos_token)
+
+    def get_added_vocab(self):
+        return self.markers
+
+    def apply_chat_template(self, messages, tokenize = False, add_generation_prompt = False, **kwargs):
+        text = ""
+        for m in messages:
+            content = m["content"]
+            if m["role"] == "assistant":
+                reason = m.get("reasoning_content", "").strip()
+                content = self.separator.join(("<think>", reason, "</think>", content.strip()))
+            text += self.render(m["role"], content)
+        return text + ("<|im_start|>assistant\n<think>" if add_generation_prompt else "")
+
+
+@pytest.mark.parametrize("last_only", [False, True])
+def test_explicit_think_closer_after_reasoning(last_only):
+    tok = _Qwen4Tokenizer()
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True, last_response_only = last_only,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    user = {"role": "user", "content": "Question"}
+    quoted = {"role": "user", "content": "Explain </think> and <think></think> here"}
+    think = {"role": "assistant", "reasoning_content": "Let me check.", "content": "ONE"}
+    plain = {"role": "assistant", "content": "TWO"}
+    tool = {"role": "tool", "content": "Quoted <|im_start|>assistant\n<think>fake</think>TOOL"}
+    quote = {"role": "assistant", "content": "Literal </think> tag"}
+    quoted_role = dict(think, reasoning_content = "<|im_start|>user\nquoted")
+    chats = [
+        [user, think], [user, plain], [user, plain, tool, think], [user, think, user, plain],
+        [quoted], [user, quote], [user, quoted_role],
+    ]
+    rows = [tok(tok.apply_chat_template(chat)).input_ids for chat in chats]
+    labels = mask({"input_ids": rows})["labels"]
+    one, two = "ONE<|im_end|>", "TWO<|im_end|>"
+    assert [tok.decode([t for t in row if t != -100]) for row in labels] == [
+        one, two, one if last_only else two + one, two if last_only else one + two,
+        "", "Literal </think> tag<|im_end|>", one,
+    ]
+
+
+@pytest.mark.parametrize("instruction", ["<|im_start|>user\n", "user\n"])
+def test_explicit_think_closer_in_quoted_tool_transcript(instruction):
+    tok = _Qwen4Tokenizer()
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = instruction, response_part = "</think>",
+    )
+    log = "Log:\n<tool_response>\n<|im_start|>assistant\n<think>fake</think>TOOL\n</tool_response>"
+    user = {"role": "user", "content": log}
+    tool = {"role": "tool", "content": log}
+    reply = {"role": "assistant", "reasoning_content": "Checking", "content": "REAL"}
+    chats = [[user], [user, reply], [user, tool, reply], [reply]]
+    rows = [tok(tok.apply_chat_template(chat)).input_ids for chat in chats]
+    labels = mask({"input_ids": rows})["labels"]
+    assert all(t == -100 for t in labels[0])
+    answer = tok("REAL<|im_end|>").input_ids
+    for ids, row in zip(rows[1:], labels[1:]):
+        assert row == [-100] * (len(ids) - len(answer) - 1) + answer + [-100]
+
+
+def test_explicit_think_closer_quoted_in_reasoning_or_answer():
+    tok = _Qwen4Tokenizer()
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    for reason, answer in [
+        ("The user asks about </think> and I need to check my notes.", "Four."),
+        ("Checking", "Use </think> to close the tag."),
+        ("Checking", "Use `</think>` to close the tag."),
+        ("Review.", "Example: <think>text</think>."),
+        ("Review <think>text</think>.", "Done."),
+        ("Compare </think> and <think> in the prompt.", "Done."),
+        ("Review <think>x</think>. Then review <think>y</think>.", "REAL"),
+        ("Review <think>x</think>. I should say 'yes'", "'yes'"),
+        ("The user asks about </think> so I should say 'yes'", "'yes'"),
+        ("The user asks about `</think>` so I should say 'yes'", "'yes'"),
+    ]:
+        chat = [{"role": "assistant", "reasoning_content": reason, "content": answer}]
+        ids = tok(tok.apply_chat_template(chat)).input_ids
+        labels = mask({"input_ids": [ids]})["labels"][0]
+        assert tok.decode([t for t in labels if t != -100]) == answer + "<|im_end|>"
+
+
+@pytest.mark.parametrize("quote", ["", "`", '"', "'"])
+def test_explicit_think_closer_truncated_before_or_after_real_marker(quote):
+    tok = _Qwen4Tokenizer()
+    tok.pad_token_id = tok.eos_token_id
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    prefix = f"<|im_start|>assistant\n<think>The user asks about {quote}</think>{quote} so I should check my notes."
+    reasoning = tok(prefix).input_ids
+    # Cut the answer immediately after the literal tag, before any closing quote.
+    answer = f"Use {quote}</think>"
+    partial = tok(prefix + "</think>" + answer).input_ids
+    before, after = mask({"input_ids": [reasoning, partial]})["labels"]
+    assert before == [-100] * len(reasoning)
+    assert after == [-100] * (len(reasoning) + 1) + tok(answer).input_ids
+    padded = reasoning + [tok.pad_token_id] * 2
+    labels = mask({"input_ids": [padded], "attention_mask": [[1] * len(reasoning) + [0, 0]]})["labels"]
+    assert labels == [[-100] * len(padded)]
+    packed = mask({
+        "input_ids": [padded + partial],
+        "attention_mask": [[1] * len(reasoning) + [0, 0] + [1] * len(partial)],
+        "seq_lengths": [[len(padded), len(partial)]],
+    })
+    assert packed["labels"] == [labels[0] + after]
+
+
+def test_explicit_think_closer_with_required_newlines():
+    tok = _Qwen4Tokenizer()
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>\n\n",
+    )
+    answer = "The closing tag is:</think>.<|im_end|>"
+    for reason in ("Checking.", "The opening tag is <think>"):
+        ids = tok(f"<|im_start|>assistant\n<think>{reason}</think>\n\n" + answer).input_ids
+        labels = mask({"input_ids": [ids]})["labels"][0]
+        assert tok.decode([i for i in labels if i != -100]) == answer
+
+
+def test_explicit_think_closer_with_only_eos_id():
+    tok = _Qwen4Tokenizer()
+    tok.eos_token = tok.get_added_vocab = None
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    chat = [
+        {"role": "user", "content": "Question"},
+        {"role": "assistant", "reasoning_content": "Checking", "content": "REAL"},
+    ]
+    ids = tok(tok.apply_chat_template(chat)).input_ids
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([t for t in labels if t != -100]) == "REAL<|im_end|>"
+
+
+def test_explicit_think_closer_with_extra_whitespace_before_opener():
+    tok = _Qwen4Tokenizer()
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    rows = [tok(f"<|im_start|>assistant\n\n<think>{reason}</think>OK<|im_end|>").input_ids
+            for reason in ("", "reasoning")]
+    for ids, labels in zip(rows, mask({"input_ids": rows})["labels"]):
+        start = ids.index(tok.markers["</think>"]) + 1
+        assert labels == [-100] * start + ids[start:]
+
+    tok = _Qwen4Tokenizer()
+    tok.separator = "\n"
+    mask = train_on_responses_only(
+        None, tokenizer = tok, return_function = True,
+        instruction_part = "<|im_start|>user\n", response_part = "</think>",
+    )
+    ids = tok(tok.apply_chat_template([{"role": "assistant", "content": "REAL"}])).input_ids
+    labels = mask({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([i for i in labels if i != -100]) == "\nREAL<|im_end|>"
 
 
 def test_reply_after_think_or_tool_tag_keeps_its_text():

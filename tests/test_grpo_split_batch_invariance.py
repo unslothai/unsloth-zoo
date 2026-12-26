@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A batch split over GPUs and gradient accumulation must train exactly like the whole batch on one GPU."""
 
 import pytest
 import torch
@@ -23,7 +8,7 @@ from unsloth_zoo.rl_replacements import grpo_compute_loss
 
 WORLD, GA, ROWS, T, H, V = 2, 2, 2, 7, 5, 11
 N = WORLD * GA * ROWS
-LENGTHS = [7, 2, 5, 0, 6, 1, 7, 3]  # uneven token counts per micro-batch, one fully masked row
+LENGTHS = [7, 2, 5, 0, 6, 1, 7, 3]
 
 g = torch.Generator().manual_seed(0)
 X = torch.randn(N, T, H, generator = g, dtype = torch.float64)
@@ -58,11 +43,11 @@ def test_split_batch_matches_one_gpu(loss_type, epsilon_high):
     for rank in range(WORLD):
         micro = [list(range((rank * GA + m) * ROWS, (rank * GA + m + 1) * ROWS)) for m in range(GA)]
         per_rank.append(sum(_grad(rows, loss_type, epsilon_high, GA, WORLD) for rows in micro))
-    split = torch.stack(per_rank).mean(0)  # DDP averages gradients over ranks
+    split = torch.stack(per_rank).mean(0)
     torch.testing.assert_close(split, whole, rtol = 1e-12, atol = 1e-14)
 
 
-# TRL's bnpo is the micro-batch token mean even when num_items_in_batch is set; dapo is the split-invariant one.
+# TRL's bnpo keeps the micro-batch token mean even when num_items_in_batch is set.
 @pytest.mark.parametrize("num_items_in_batch", [None, MASK.sum()])
 def test_bnpo_keeps_the_micro_batch_mean(num_items_in_batch):
     w = torch.nn.Parameter(W0.clone())
@@ -72,6 +57,6 @@ def test_bnpo_keeps_the_micro_batch_mean(num_items_in_batch):
         loss_type = "bnpo", num_items_in_batch = num_items_in_batch, current_gradient_accumulation_steps = 2,
         num_processes = 2, steps_per_generation = 2,
     )
-    per_token = -ADV[:2, None] * torch.ones_like(new)  # ratio 1 at old = new, beta 0
+    per_token = -ADV[:2, None] * torch.ones_like(new)
     expected = (per_token * MASK[:2]).sum() / MASK[:2].sum() / 2
     assert loss.item() == pytest.approx(expected.item(), rel = 1e-12)

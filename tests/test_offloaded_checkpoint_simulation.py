@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""CPU-only so they run on macOS and Windows; the GPU twin is test_offloaded_checkpoint_rng.py."""
 import functools
 import inspect
 
@@ -44,7 +30,6 @@ def pristine():
 
 
 def test_apply_receives_preserve_in_slot_two_and_untouched_args(gc_module, monkeypatch):
-    """Pre-fix: apply(function, *args) put the first activation in slot 2."""
     recorded = {}
     real_apply = gc_module.UnslothCheckpointFunction.apply
 
@@ -56,7 +41,7 @@ def test_apply_receives_preserve_in_slot_two_and_untouched_args(gc_module, monke
 
     a = torch.randn(2, 4, requires_grad = True)
     b = torch.randn(2, 4, requires_grad = True)
-    c = torch.randn(2, 4)                       # frozen, still must arrive
+    c = torch.randn(2, 4)
     gc_module.unsloth_offloaded_gradient_checkpoint(
         lambda x, y, z: x + y + z, a, b, c, use_reentrant = True,
     )
@@ -85,7 +70,6 @@ def test_explicit_preserve_flag_is_forwarded_verbatim(gc_module, monkeypatch, fl
 
 
 def test_backward_returns_one_gradient_per_input(gc_module):
-    """backward returns (None, None) + grads; a slot mismatch raises here."""
     tensors = [torch.randn(3, 5, requires_grad = True) for _ in range(4)]
     out = gc_module.unsloth_offloaded_gradient_checkpoint(
         lambda *t: sum(t), *tensors, use_reentrant = True,
@@ -97,7 +81,6 @@ def test_backward_returns_one_gradient_per_input(gc_module):
 
 
 def test_frozen_first_input_next_to_trainable_later_one(gc_module):
-    """Keying the check off input zero alone made backward bail out early."""
     frozen    = torch.randn(3, 5)
     trainable = torch.randn(3, 5, requires_grad = True)
     out = gc_module.unsloth_offloaded_gradient_checkpoint(
@@ -138,7 +121,7 @@ def test_preserve_true_reproduces_the_forward_dropout_mask(gc_module):
 
 
 def test_preserve_false_leaves_rng_advanced(gc_module):
-    """Gradients cannot prove the flag arrived - the reference moves with it."""
+    """Gradients cannot prove the flag arrived: the reference moves with it."""
     def final_state(preserve):
         torch.manual_seed(5)
         h = torch.randn(4, 32, requires_grad = True)
@@ -154,8 +137,8 @@ def test_preserve_false_leaves_rng_advanced(gc_module):
 
 @pytest.mark.parametrize("keyword", ["context_fn", "determinism_check", "debug", "early_stop"])
 def test_checkpoint_machinery_keywords_are_dropped_not_bound(gc_module, keyword):
-    """Binding one onto the block would TypeError the moment Unsloth patches."""
-    def block(x):                      # strict signature: one parameter only
+    """Binding one onto the block would TypeError once Unsloth patches."""
+    def block(x):
         return x * 2
     value = (lambda: None) if keyword == "context_fn" else "default"
     x = torch.randn(2, 4, requires_grad = True)
@@ -167,7 +150,6 @@ def test_checkpoint_machinery_keywords_are_dropped_not_bound(gc_module, keyword)
 
 
 def test_tensor_keyword_requiring_grad_gets_a_gradient(gc_module):
-    """Routed positionally so autograd sees them; the flag must not move that tail."""
     def block(hidden, *, side):
         return hidden + side
     hidden = torch.randn(3, 6, requires_grad = True)
@@ -220,7 +202,6 @@ def test_caller_keyword_dict_is_not_mutated(gc_module):
 
 
 def test_functools_partial_bound_flag_still_works(gc_module):
-    """The shape gradient_checkpointing_enable actually produces."""
     bound = functools.partial(
         gc_module.unsloth_offloaded_gradient_checkpoint,
         use_reentrant = True, preserve_rng_state = True,
@@ -243,7 +224,7 @@ def test_use_reentrant_false_is_accepted_and_ignored(gc_module):
 
 @pytest.mark.parametrize("initial", [None, []], ids = ["unpatched-to-None", "import-time-empty-list"])
 def test_buffers_are_reinitialised_when_absent(gc_module, monkeypatch, initial):
-    """Buffers reinit when absent: None (not []) is the normal starting state after unpatch."""
+    """None, not [], is the normal state after unpatch."""
     monkeypatch.setattr(gc_module, "CPU_BUFFERS", initial, raising = False)
     monkeypatch.setattr(gc_module, "GPU_BUFFERS", None, raising = False)
     called = []
@@ -261,7 +242,7 @@ def test_buffers_are_reinitialised_when_absent(gc_module, monkeypatch, initial):
 
 @pytest.mark.parametrize("cpu_buffers", [[torch.empty(0)], []], ids = ["populated", "every-device-keeps"])
 def test_existing_buffers_are_not_reinitialised(gc_module, monkeypatch, cpu_buffers):
-    """An initialized pool whose CPU_BUFFERS is empty (every device keeps its inputs) is initialized too."""
+    """An initialized pool may have empty CPU_BUFFERS, when every device keeps its inputs."""
     monkeypatch.setattr(gc_module, "CPU_BUFFERS", cpu_buffers, raising = False)
     def boom(dtype = None):
         raise AssertionError("must not re-initialise populated buffers")
@@ -339,7 +320,6 @@ def test_all_inputs_frozen_produces_no_graph(gc_module):
 
 
 def test_repeated_calls_are_stable(gc_module):
-    """FIRST_PASS / CURRENT_GC_INDEX must not drift over a training loop."""
     for _ in range(5):
         x = torch.randn(2, 4, requires_grad = True)
         out = gc_module.unsloth_offloaded_gradient_checkpoint(
@@ -360,7 +340,7 @@ def test_public_signature_is_unchanged(gc_module):
 
 @pytest.fixture
 def restore_checkpoint_patches(monkeypatch):
-    """Restores transformers' checkpoint too; a leftover shim broke test_gemma4_unified_forced_float32."""
+    """A leftover transformers checkpoint shim broke test_gemma4_unified_forced_float32."""
     import transformers.modeling_utils
 
     monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", torch.utils.checkpoint.checkpoint)
@@ -378,7 +358,6 @@ def restore_checkpoint_patches(monkeypatch):
     ],
 )
 def test_patch_then_unpatch_restores_torch_exactly(restore_checkpoint_patches, patch_name, unpatch_name):
-    """Else every later consumer in the process inherits Unsloth's checkpointing."""
     import transformers.modeling_utils
     from unsloth_zoo import gradient_checkpointing as module
 
@@ -403,7 +382,6 @@ def test_patch_then_unpatch_restores_torch_exactly(restore_checkpoint_patches, p
 def test_unpatch_puts_back_a_wrapper_transformers_already_had(
     restore_checkpoint_patches, monkeypatch, patch_name, unpatch_name
 ):
-    """Not torch's function: the binding transformers held before the patch."""
     import transformers.modeling_utils
     from unsloth_zoo import gradient_checkpointing as module
 
@@ -418,7 +396,7 @@ def test_unpatch_puts_back_a_wrapper_transformers_already_had(
 
 
 def test_popping_a_stacked_patch_keeps_torch_and_transformers_in_step(restore_checkpoint_patches):
-    """Offloaded then plain: unpatching the plain one restores torch to the offloaded shim via _old_checkpoint, so transformers must match it, not the original."""
+    """Unpatching plain restores torch to the offloaded shim, so transformers must match it."""
     import transformers.modeling_utils
     from unsloth_zoo import gradient_checkpointing as module
 
@@ -431,7 +409,6 @@ def test_popping_a_stacked_patch_keeps_torch_and_transformers_in_step(restore_ch
 
 
 def test_pristine_checkpoint_is_still_recoverable_after_patching(restore_checkpoint_patches):
-    """How the Gemma-4 KV-sharing fix escapes the shim to force use_reentrant=False."""
     from unsloth_zoo import gradient_checkpointing as module
 
     module.patch_unsloth_gradient_checkpointing()

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A forward behind a bare-closure decorator (no functools.wraps) must be unwrapped, else the emitted wrapper body raises NameError; fakes need no GPU."""
 
 import functools
 import importlib.util
@@ -30,11 +15,11 @@ from unsloth_zoo.temporary_patches.utils import torch_compiler_disable_unless_de
 
 
 def _unwrap_undecorated_method(func, owner_qualname):
-    """Indirection so the module still imports without the fix: a missing helper fails only the tests that use it, not the whole collection."""
+    """Indirection so a missing helper fails only the tests using it, not the whole collection."""
     return compiler._unwrap_undecorated_method(func, owner_qualname)
 
 
-# Mirrors force_accelerate_hooks in transformers/integrations/accelerate.py: an inner closure over (child_module_name, forward_func) with no functools.wraps.
+# Mirrors force_accelerate_hooks in transformers/integrations/accelerate.py, without functools.wraps.
 _FAKE_MODELING_SOURCE = """
     import torch
     from torch import nn
@@ -72,7 +57,6 @@ _FAKE_MODELING_SOURCE = """
 
 
 def _load_fake_modeling_module(tmp_path, monkeypatch, name):
-    """Writes the fake modeling file to disk so inspect.getsource can read it and the eval lookup in create_standalone_class finds it."""
     path = tmp_path / f"{name}.py"
     path.write_text(textwrap.dedent(_FAKE_MODELING_SOURCE), encoding = "utf-8")
     spec = importlib.util.spec_from_file_location(name, path)
@@ -90,7 +74,6 @@ def _generate(module_name, class_name, module):
 
 
 def test_bare_closure_decorator_really_hides_the_method(tmp_path, monkeypatch):
-    """Without unwrapping, the class attribute reports the wrapper's name, signature and source, not the method's."""
     module = _load_fake_modeling_module(tmp_path, monkeypatch, "fake_bare_closure_premise")
     attribute = module.FakeGatedDeltaNet.forward
 
@@ -108,7 +91,6 @@ def test_decorated_forward_emits_the_real_body_and_no_unbound_name(tmp_path, mon
     assert "def wrapped(" not in generated
     assert "return wrapped(" not in generated
 
-    # The forwarding call is built from the real signature, so nothing is unbound.
     assert "return FakeGatedDeltaNet_forward(" in generated
     assert "hidden_states=hidden_states" in generated
     assert "cache_params=cache_params" in generated
@@ -118,7 +100,7 @@ def test_decorated_forward_emits_the_real_body_and_no_unbound_name(tmp_path, mon
 
 
 def test_decorated_forward_keeps_the_disable_classification(tmp_path, monkeypatch):
-    """The wrapper is named `wrapped`, so the renamed-forward heuristic must not treat it as a patch; otherwise disable = None drops the caller's compile decision."""
+    """The wrapper is named `wrapped`, so it must not be treated as a renamed-forward patch."""
     module = _load_fake_modeling_module(tmp_path, monkeypatch, "fake_bare_closure_disable")
 
     disabled = _generate("fake_bare_closure_disable", "FakeGatedDeltaNet", module)
@@ -127,12 +109,11 @@ def test_decorated_forward_keeps_the_disable_classification(tmp_path, monkeypatc
     compiled = compiler.create_standalone_class(
         "FakeGatedDeltaNet", "fake_bare_closure_disable", dir(module), disable = False,
     )
-    # Either compile spelling counts; fullgraph regions are emitted as torch_compile_with_fallback so cache exhaustion cannot hard-fail.
+    # fullgraph regions are emitted as torch_compile_with_fallback.
     assert "@torch_compile_with_fallback(" in compiled or "@torch.compile(" in compiled
 
 
 def test_decorated_forward_runs_and_fires_the_decorator_exactly_once(tmp_path, monkeypatch):
-    """getsource includes the decorator line, so the decorator moves onto the standalone function; it must still fire exactly once and match eager numerics."""
     module = _load_fake_modeling_module(tmp_path, monkeypatch, "fake_bare_closure_runtime")
     generated = _generate("fake_bare_closure_runtime", "FakeGatedDeltaNet", module)
 
@@ -161,7 +142,6 @@ def test_decorated_forward_runs_and_fires_the_decorator_exactly_once(tmp_path, m
 
 
 def test_undecorated_forward_is_untouched(tmp_path, monkeypatch):
-    """Negative case: a plain forward must generate exactly what it always did."""
     module = _load_fake_modeling_module(tmp_path, monkeypatch, "fake_bare_closure_plain")
     generated = _generate("fake_bare_closure_plain", "FakePlainNet", module)
 
@@ -174,8 +154,6 @@ def test_undecorated_forward_is_untouched(tmp_path, monkeypatch):
     compile(generated, "<fake-bare-closure-plain>", "exec")
 
 
-# _unwrap_undecorated_method must be inert for every other shape.
-
 def test_unwrap_returns_plain_method_identically():
     class Plain:
         def forward(self, x):
@@ -185,7 +163,6 @@ def test_unwrap_returns_plain_method_identically():
 
 
 def test_unwrap_leaves_functools_wraps_decorators_alone():
-    """functools.wraps copies __qualname__ and sets __wrapped__, which inspect already follows, so such wrappers are returned unchanged."""
     def polite(func):
         @functools.wraps(func)
         def wrapper(self, *args, **kwargs):
@@ -213,7 +190,6 @@ def test_unwrap_leaves_inherited_forward_alone():
 
 
 def test_unwrap_leaves_ambiguous_closures_alone():
-    """Two functions in the closure is ambiguous, so nothing is unwrapped."""
     def ambiguous(func):
         def helper(x):
             return x
@@ -231,7 +207,6 @@ def test_unwrap_leaves_ambiguous_closures_alone():
 
 
 def test_unwrap_refuses_a_function_from_another_class():
-    """The recovered function must belong to the class being compiled."""
     class Other:
         def forward(self, x):
             return x
@@ -260,7 +235,6 @@ def test_unwrap_survives_non_function_attributes():
 
 @pytest.mark.parametrize("depth", [1, 2, 3])
 def test_unwrap_walks_stacked_bare_decorators(depth):
-    """Stacked bare closures still resolve to the real method."""
     def bare(func):
         def wrapper(self, *args, **kwargs):
             return func(self, *args, **kwargs)

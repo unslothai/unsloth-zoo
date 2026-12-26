@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Vocab-grow merge: embed_tokens and lm_head use the resized shard rewrite; old rows are kept."""
 
 from __future__ import annotations
 
@@ -56,10 +41,10 @@ def _build_resized_case(tmp_path, *, dtype=torch.float32, force_inplace=False,
 
     ref_embed = pm.get_input_embeddings().weight.detach().cpu().clone().to(dtype)
     ref_head = pm.get_output_embeddings().weight.detach().cpu().clone().to(dtype)
-    adapted = H.extract_adapted(pm)  # q_proj / v_proj only
+    adapted = H.extract_adapted(pm)
 
     if force_inplace:
-        # The path is chosen from free disk vs estimated shard size; an enormous estimate forces in-place.
+        # An enormous shard-size estimate forces the in-place path.
         import unsloth_zoo.saving_utils as SU
         real_inplace = SU._inplace_rewrite_resized_shard
         real_stream = SU._stream_rewrite_resized_shard_and_replace
@@ -77,7 +62,7 @@ def _build_resized_case(tmp_path, *, dtype=torch.float32, force_inplace=False,
         monkeypatch.setattr(SU, "_estimate_resized_shard_bytes", lambda *a, **k: 1 << 60)
         monkeypatch.setattr(SU, "_inplace_rewrite_resized_shard", _spy_inplace)
         monkeypatch.setattr(SU, "_stream_rewrite_resized_shard_and_replace", _spy_stream)
-        # in-place is non-atomic -> refused by default; opt in to exercise it.
+        # In-place is non-atomic, so it is refused unless opted in.
         if optin:
             monkeypatch.setenv("UNSLOTH_ALLOW_NON_ATOMIC_RESIZED_REWRITE", "1")
         else:
@@ -115,7 +100,6 @@ def test_resized_vocab_grow_modules_to_save(tmp_path):
 
 
 def test_resized_vocab_grow_low_disk_inplace(tmp_path, monkeypatch):
-    """The opt-in in-place branch must match streaming output; an enormous shard-size estimate forces it."""
     calls = {"inplace": 0, "stream": 0}
     res = _build_resized_case(tmp_path, force_inplace=True, optin=True,
                               monkeypatch=monkeypatch, calls=calls)
@@ -125,7 +109,6 @@ def test_resized_vocab_grow_low_disk_inplace(tmp_path, monkeypatch):
 
 
 def test_resized_vocab_grow_low_disk_fail_closed(tmp_path, monkeypatch):
-    """Without opt-in, low-disk resized rewrite raises with shard untouched, not non-atomic in-place."""
     calls = {"inplace": 0, "stream": 0}
     with pytest.raises(RuntimeError, match="not enough free disk"):
         _build_resized_case(tmp_path, force_inplace=True, optin=False,

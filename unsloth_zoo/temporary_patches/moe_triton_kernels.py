@@ -1,24 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Triton MoE kernels (NF4 dequant, weighted unpermute), bit-identical to the eager
-paths they replace. Launched with enable_fp_fusion=False because the eager paths round
-each product before adding it; libdevice mul_rn/add_rn is not an alternative since the
-HIP backend does not ship it. Returns None / disables itself on any failure, so every
-caller keeps its eager path.
-"""
+"""Kernels launch with enable_fp_fusion=False: the eager paths round each product before adding it."""
 import os
 import logging
 import torch
@@ -34,8 +16,8 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _TRITON = None          # None: not probed yet; True/False: importable on a CUDA/ROCm device
-_DISABLED_REASON = None # set on the first failed launch; everything falls back afterwards
-_K = None               # compiled kernels, built on first use
+_DISABLED_REASON = None
+_K = None
 
 
 def _probe_triton() -> bool:
@@ -47,7 +29,7 @@ def _probe_triton() -> bool:
         return False
 
 
-# Probed at import: a compiled frame that read _TRITON as None would recompile once a later eager call cached it.
+# Probed at import: a compiled frame that read _TRITON as None would recompile once it is cached.
 _TRITON = _probe_triton()
 
 
@@ -78,8 +60,7 @@ def _autograd_control_flow_errors():
 
 def _disable(where, exc):
     global _DISABLED_REASON
-    # Checkpoint early stop raises from our save_for_backward; swallowing it trips early_stop's assertion. An OOM is
-    # not a kernel fault either: disabling the kernels for it would only move the OOM to the eager path.
+    # Checkpoint early stop and OOM must propagate: they are not kernel faults.
     if isinstance(exc, _autograd_control_flow_errors() + (torch.cuda.OutOfMemoryError,)):
         try:
             raise exc
@@ -95,8 +76,7 @@ def _disable(where, exc):
 
 
 def _kernels():
-    # Triton < 3.4 resolves names in a kernel body from the module globals, not the enclosing function, so a
-    # function-local `tl` is a NameError at compile there and the kernels would turn off.
+    # Triton < 3.4 resolves kernel names from module globals, so a function-local `tl` is a NameError.
     global tl
     import triton
     import triton.language as tl
@@ -128,7 +108,7 @@ def _kernels():
         vl = (tl.load(code_ptr + lo) * am).to(out_ptr.dtype.element_ty)
         w = tl.reshape(tl.join(vh, vl), (2 * BLOCK,))
         offs2 = pid * (2 * BLOCK) + tl.arange(0, 2 * BLOCK)
-        # Not offs2 < 2 * n_bytes (int32 wraps for 2**31..2**32 weights) nor offs2 // 2 (~15% slower).
+        # Not offs2 < 2 * n_bytes: int32 wraps for 2**31..2**32 weights.
         tl.store(out_ptr + offs2, w, mask = (offs2 - n_bytes) < n_bytes)
 
     # T / N: tokens / routed slots per call; == 1 kept, no % 16 binary.
@@ -235,8 +215,7 @@ def _launch_device(device):
 
 
 def nf4_dequant_triton(packed, quant_state, out_shape = None, out = None):
-    """NF4 blocksize-64 dequant in quant_state.dtype; None for any other state so bitsandbytes takes over.
-    out: a contiguous tensor of that dtype and size to decode into."""
+    """Returns None for unsupported states; out must be contiguous, of the state's dtype and size."""
     if not moe_triton_kernels_available(packed.device):
         return None
     if (getattr(quant_state, "quant_type", None) != "nf4" or quant_state.blocksize != 64
@@ -331,8 +310,7 @@ class _WeightedUnpermute(torch.autograd.Function):
         (T, H), y_dtype, y_device = ctx.y_meta
         top_k = ctx.top_k
         dout = dout.contiguous()
-        # Backward kernels compile lazily here, outside the forward's fallback. create_graph=True (grad mode on in
-        # backward) needs the differentiable eager replay: the raw kernels' outputs carry no graph.
+        # create_graph=True needs the differentiable eager replay: the raw kernels' outputs carry no graph.
         if not torch.is_grad_enabled() and moe_triton_kernels_available(dout.device):
             try:
                 triton, _, _, bwd_dy, bwd_dw = _get_kernels()
@@ -369,7 +347,7 @@ def weighted_unpermute(permuted_output, sorted_indices, permuted_weights, num_to
         return None
     if permuted_output.dim() != 2 or sorted_indices.numel() != permuted_output.shape[0]:
         return None
-    # Odd hidden sizes are not bit-identical to eager (H == 1 reduces in warp-tree order; odd H with top_k 5/6); no MoE uses one.
+    # Odd hidden sizes are not bit-identical to eager.
     if permuted_output.shape[1] % 2 == 1:
         return None
     try:

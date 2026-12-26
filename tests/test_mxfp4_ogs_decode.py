@@ -1,19 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -37,7 +23,7 @@ def ogs(monkeypatch):
         calls["op"] += 1
         return original(*args, **kwargs)
 
-    # _ogs_weight runs only inside the custom op body, so this counts real matmul_ogs launches (not replays).
+    # _ogs_weight runs only in the custom op body, so this counts real launches, not replays.
     monkeypatch.setattr(gpt_oss, "_ogs_weight", counted)
     yield calls
     # Compiled decode variants outlive the test; later exact-path tests must not inherit them.
@@ -45,7 +31,6 @@ def ogs(monkeypatch):
 
 
 def _native_here():
-    """False on sm_12x + release/3.6.x, where the decode must fail closed to the exact packed path."""
     from unsloth_zoo.triton_kernels_compat import native_mxfp4_matmul_ok
     return native_mxfp4_matmul_ok(torch.device("cuda", torch.cuda.current_device()), gpt_oss._ogs_modules())
 
@@ -56,7 +41,6 @@ def _inputs():
 
 
 def _dense_reference(mlp, experts, inputs):
-    """The same experts dequantized once into plain bf16 stacks (no shared decode slots involved)."""
     packed = experts.gate_up_proj, experts.down_proj
     experts.gate_up_proj = torch.nn.Parameter(packed[0].dequantize(), requires_grad = False)
     experts.down_proj = torch.nn.Parameter(packed[1].dequantize(), requires_grad = False)
@@ -111,7 +95,6 @@ def test_a_failing_kernel_falls_back_to_the_exact_path(ogs, monkeypatch):
 
 
 def test_the_cached_ogs_views_follow_their_experts(ogs):
-    # The cache holds the packed storage: rebound stacks and freed models must leave it.
     import gc
     from test_mxfp4_packed_experts import _packed
 
@@ -120,7 +103,7 @@ def test_the_cached_ogs_views_follow_their_experts(ogs):
     h = _inputs()[0]
     if not _native_here():
         with torch.no_grad():
-            assert gpt_oss._mxfp4_ogs_decode(mlp, h) is None  # fails closed: no view cached, nothing launched
+            assert gpt_oss._mxfp4_ogs_decode(mlp, h) is None
         assert len(gpt_oss._OGS_WEIGHTS) == 0 and ogs["op"] == 0
         return
     with torch.no_grad():

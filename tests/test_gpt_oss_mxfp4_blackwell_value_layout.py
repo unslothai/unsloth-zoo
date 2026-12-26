@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""gpt-oss MXFP4 value swizzling is skipped only on builds whose _matmul_ogs rejects Blackwell values (triton_kernels @
-0add6826, transformers 4.56.2; CompileTimeAssertionFailure on B200); CPU-only, triton_kernels faked."""
 import sys
 import types
 
@@ -32,7 +17,7 @@ from unsloth_zoo.temporary_patches.gpt_oss import (
 )
 
 
-# Verbatim from triton_kernels @ 0add6826 (matmul_ogs_details/_matmul_ogs.py:107-114); an upstream rewrite fails the test rather than silently under-detecting.
+# Verbatim from triton_kernels @ 0add6826, matmul_ogs_details/_matmul_ogs.py.
 HOPPER_ONLY_SOURCE = '''
 @triton.jit
 def _matmul_ogs(Y, X, W, stride_w_k, WMxScale, SWIZZLE_MX_VALUE: tl.constexpr,
@@ -45,7 +30,6 @@ def _matmul_ogs(Y, X, W, stride_w_k, WMxScale, SWIZZLE_MX_VALUE: tl.constexpr,
         tl.static_assert(SWIZZLE_MX_VALUE is None)
 '''
 
-# A build that takes Blackwell values: no such assert anywhere.
 BLACKWELL_CAPABLE_SOURCE = '''
 @triton.jit
 def _matmul_ogs(Y, X, W, WMxScale, SWIZZLE_MX_VALUE: tl.constexpr, is_w_microscaled: tl.constexpr):
@@ -66,7 +50,6 @@ def _matmul_ogs(Y, X, W):
 
 
 class _FakeJITFunction:
-    """Stands in for a triton JITFunction, which exposes its source as `.src`."""
     def __init__(self, src):
         self.src = src
 
@@ -112,7 +95,6 @@ class _LayoutModule:
 
 
 class _FakeWeight:
-    """Minimal stand-in for a CUDA tensor: the guard only reads is_cuda/device."""
     def __init__(self, is_cuda = True, device = "cuda:0"):
         self.is_cuda = is_cuda
         self.device = device
@@ -120,7 +102,7 @@ class _FakeWeight:
 
 @pytest.fixture
 def sm100(monkeypatch):
-    """Report sm_100 for any device. conftest pins the host to (8, 0)."""
+    """conftest pins the host to (8, 0)."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 0))
 
 
@@ -130,8 +112,6 @@ def clear_probe_cache():
     yield
     _source_rejects_blackwell_value_swizzle.cache_clear()
 
-
-# --- the source probe -------------------------------------------------------
 
 def test_probe_detects_the_hopper_only_assert():
     assert _source_rejects_blackwell_value_swizzle(HOPPER_ONLY_SOURCE) is True
@@ -155,7 +135,6 @@ def test_probe_reads_the_installed_module(monkeypatch):
 
 
 def test_probe_scans_every_kernel_in_the_module(monkeypatch):
-    """A persistent variant carrying the restriction counts too."""
     leaf = _install_fake_kernel_module(monkeypatch, BLACKWELL_CAPABLE_SOURCE)
     leaf._p_matmul_ogs = _FakeJITFunction(HOPPER_ONLY_SOURCE)
     assert _blackwell_value_swizzle_unsupported() is True
@@ -167,13 +146,11 @@ def test_probe_declines_when_source_is_unreadable(monkeypatch):
 
 
 def test_probe_declines_when_triton_kernels_is_absent(monkeypatch):
-    """Block the whole package, not just the leaf: vLLM vendors triton_kernels under its real name, so a leaf-only block still resolves to a live module."""
+    """vLLM vendors triton_kernels under its real name, so block the whole package."""
     for name in ("triton_kernels", "triton_kernels.matmul_ogs_details"):
         monkeypatch.setitem(sys.modules, name, None)
     assert _blackwell_value_swizzle_unsupported() is False
 
-
-# --- the two layout selector contracts --------------------------------------
 
 def test_class_contract_is_passed_through():
     selection = (BlackwellMXValueLayout, {"mx_axis": 1})
@@ -194,8 +171,6 @@ def test_a_two_tuple_of_instances_is_not_the_class_contract():
     assert _mxfp4_layout_selection_is_class_contract(pair) is False
 
 
-# --- the guard --------------------------------------------------------------
-
 def test_guard_fires_on_sm100_with_an_affected_build(monkeypatch, sm100):
     _install_fake_kernel_module(monkeypatch, HOPPER_ONLY_SOURCE)
     assert _force_strided_mxfp4_values(BlackwellMXValueLayout, _LayoutModule, _FakeWeight()) is True
@@ -208,7 +183,6 @@ def test_guard_fires_for_an_instance_selection(monkeypatch, sm100):
 
 @pytest.mark.parametrize("capability", [(7, 5), (8, 0), (9, 0)])
 def test_guard_is_a_no_op_below_blackwell(monkeypatch, capability):
-    """T4, A100 and H100 keep exactly the layout the build chose for them."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: capability)
     _install_fake_kernel_module(monkeypatch, HOPPER_ONLY_SOURCE)
     assert _force_strided_mxfp4_values(HopperMXValueLayout, _LayoutModule, _FakeWeight()) is False
@@ -225,7 +199,6 @@ def test_guard_is_a_no_op_when_the_build_did_not_choose_blackwell(monkeypatch, s
 
 
 def test_guard_is_a_no_op_without_cuda(monkeypatch, sm100):
-    """macOS, Windows-without-CUDA and CPU boxes never reach the swizzle path."""
     _install_fake_kernel_module(monkeypatch, HOPPER_ONLY_SOURCE)
     assert _force_strided_mxfp4_values(
         BlackwellMXValueLayout, _LayoutModule, _FakeWeight(is_cuda = False),
@@ -247,10 +220,8 @@ def test_guard_survives_a_capability_lookup_that_raises(monkeypatch):
     assert _force_strided_mxfp4_values(BlackwellMXValueLayout, _LayoutModule, _FakeWeight()) is False
 
 
-# --- the arguments handed to convert_layout ---------------------------------
-
 class _OldStyleLayoutModule:
-    """triton_kernels @ 0add6826: the selector returns (class, kwargs) and convert_layout instantiates layout_cls(shape, **kwargs)."""
+    """triton_kernels @ 0add6826 selector returns (class, kwargs)."""
     BlackwellMXValueLayout = BlackwellMXValueLayout
     HopperMXValueLayout = HopperMXValueLayout
     StridedLayout = StridedLayout
@@ -261,7 +232,7 @@ class _OldStyleLayoutModule:
 
 
 class _NewStyleLayoutModule:
-    """Current triton_kernels: the selector returns an instance and convert_layout takes it as is, so unpacking it would raise TypeError."""
+    """Current triton_kernels selector returns an instance; unpacking it raises TypeError."""
     BlackwellMXValueLayout = BlackwellMXValueLayout
     HopperMXValueLayout = HopperMXValueLayout
     StridedLayout = StridedLayout
@@ -275,7 +246,6 @@ def test_old_contract_passes_the_class_and_kwargs(monkeypatch, sm100):
     _install_fake_kernel_module(monkeypatch, BLACKWELL_CAPABLE_SOURCE)
     value, opts, strided = _mxfp4_layout_arguments(_OldStyleLayoutModule, _FakeWeight())
     assert value is BlackwellMXValueLayout and opts == {}
-    # Scales keep zoo's long-standing strided handling, in class form here.
     assert strided is StridedLayout
 
 
@@ -298,13 +268,10 @@ def test_guard_swaps_in_strided_in_the_form_each_contract_wants(monkeypatch, sm1
 
 
 def test_cpu_weight_keeps_the_builds_own_choice(monkeypatch, sm100):
-    """No CUDA weight means no decision to make, under either contract."""
     _install_fake_kernel_module(monkeypatch, HOPPER_ONLY_SOURCE)
     value, _, _ = _mxfp4_layout_arguments(_NewStyleLayoutModule, _FakeWeight(is_cuda = False))
     assert isinstance(value, BlackwellMXValueLayout)
 
-
-# --- the escape hatch -------------------------------------------------------
 
 def test_env_default_opts_out_even_on_an_affected_build(monkeypatch, sm100):
     monkeypatch.setenv("UNSLOTH_MXFP4_VALUE_LAYOUT", "default")
@@ -313,7 +280,6 @@ def test_env_default_opts_out_even_on_an_affected_build(monkeypatch, sm100):
 
 
 def test_env_strided_opts_in_without_the_probe(monkeypatch, sm100):
-    """For a build we misjudge: force it, no kernel inspection at all."""
     monkeypatch.setenv("UNSLOTH_MXFP4_VALUE_LAYOUT", "strided")
     _install_fake_kernel_module(monkeypatch, BLACKWELL_CAPABLE_SOURCE)
     assert _force_strided_mxfp4_values(BlackwellMXValueLayout, _LayoutModule, _FakeWeight()) is True
@@ -328,7 +294,6 @@ def test_env_strided_still_needs_a_cuda_weight(monkeypatch, sm100):
 
 
 def test_env_is_read_per_call_not_at_import(monkeypatch, sm100):
-    """Setting it after `import unsloth` must still take effect."""
     _install_fake_kernel_module(monkeypatch, HOPPER_ONLY_SOURCE)
     assert _force_strided_mxfp4_values(BlackwellMXValueLayout, _LayoutModule, _FakeWeight()) is True
     monkeypatch.setenv("UNSLOTH_MXFP4_VALUE_LAYOUT", "DEFAULT")

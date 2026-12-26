@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""A live experts module's MERGED_WEIGHT_HOOK replaces the merged MoE expert weight by the one it trained with (CPU)."""
 
 import pytest
 import torch
@@ -16,7 +15,7 @@ from unsloth_zoo.saving_utils import (
     _merge_moe_up_expert,
 )
 
-MERGED_WEIGHT_HOOK = "_unsloth_merged_weight"  # the name Unsloth sets; literal so the merge base runs this file too
+MERGED_WEIGHT_HOOK = "_unsloth_merged_weight"  # Name Unsloth sets; literal so the merge base runs this file too.
 E, r, I, H, ALPHA = 4, 2, 8, 12, 2.0
 
 
@@ -41,7 +40,7 @@ def _quantizing():
 
     def hook(name, merged, role, expert_idx = None):
         calls.append((name, role, expert_idx, tuple(merged.shape), merged.dtype))
-        return (merged * 4).round() / 4  # a "quantized" merge, unlike the merge
+        return (merged * 4).round() / 4
 
     return hook, calls
 
@@ -96,7 +95,7 @@ def test_without_a_hook_or_when_it_declines_the_merge_is_kept():
 
 
 def test_a_hook_that_refuses_stops_the_merge_instead_of_skipping_the_expert():
-    """Raised out of the helper: a recorded fallback would write the checkpoint weight unmerged."""
+    """A recorded fallback would write the checkpoint weight unmerged."""
     A, B = torch.randn(E * r, H), torch.randn(2 * I, E * r)
 
     def refuses(*args, **kwargs):

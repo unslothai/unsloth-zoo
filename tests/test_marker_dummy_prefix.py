@@ -1,6 +1,4 @@
-"""Marker cores drop the bare SentencePiece dummy-prefix piece: transformers 5 emits a leading ▁ for
-standalone text, but mid-text the marker lacks it, so keeping it matches nothing
-(train_on_responses_only refuses to auto-detect or trains on no tokens); the stub runs offline."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import pytest
 
@@ -16,9 +14,7 @@ class _Encoding(dict):
 
 
 class _DummyPrefixTokenizer:
-    """One piece per character, except the added <CHAT> token and '>' merging with a following
-    backslash (aya-vision-32b); standalone text starting with a newline gets a lone dummy-prefix
-    piece first."""
+    """A leading newline gets a lone ▁ piece; '>' merges with a following backslash."""
 
     ADDED = "<CHAT>"
     MERGE = ">\\"
@@ -57,7 +53,6 @@ def test_the_core_has_no_dummy_prefix(force_match):
     marker = "\n<|assistant|>\n"
     core, _, _ = dataset_utils._find_common_token_ids(marker, tok, force_match)
     assert core and tok.convert_ids_to_tokens(core[0]) != PREFIX
-    # The core is what the marker tokenizes to mid-text, so it is found inside a running conversation.
     conversation = tok("x</s>\n<|assistant|>\nANSWER</s>").input_ids
     assert any(conversation[i : i + len(core)] == core for i in range(len(conversation) - len(core) + 1))
 
@@ -75,7 +70,6 @@ def test_a_lone_piece_is_kept():
 
 
 def test_a_mergeable_suffix_is_still_trimmed_after_the_prefix_is_dropped():
-    """>' merging into the answer's backslash must be trimmed, or the core matches no answer."""
     tok = _DummyPrefixTokenizer()
     core, _, right = dataset_utils._find_common_token_ids("\n<CHAT>>", tok, True)
     assert tok.convert_ids_to_tokens(core) == ["\n", "<CHAT>"]

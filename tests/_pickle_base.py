@@ -1,4 +1,4 @@
-"""Importable base model for cross-process pickle tests; living in its own module lets a fresh subprocess resolve the class by name."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import torch.nn as nn
 
 

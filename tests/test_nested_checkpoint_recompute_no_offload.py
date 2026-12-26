@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A torch.utils.checkpoint call nested in a smart-GC layer runs again during that layer's recompute and must
-not take the offload branch (it would overwrite GPU_BUFFERS, which the outer recompute input views)."""
+"""A checkpoint nested in a recompute must not offload: it would overwrite GPU_BUFFERS."""
 
 import pytest
 import torch
@@ -30,7 +16,7 @@ D_OUTER, D_INNER = 8, 64
 def smart_gc(monkeypatch):
     gc._capture_pristine_checkpoint_once()
     pristine = torch_checkpoint._unsloth_pristine_checkpoint
-    # The outer input (D_OUTER floats) stays under MINIMUM_SIZE, the nested input (D_INNER floats) is above it.
+    # The outer input stays under MINIMUM_SIZE; the nested one is above it.
     state = dict(
         LAST_GC_INDEX = 0, CURRENT_GC_INDEX = 0, FIRST_PASS = False, BACKWARD_PASS = True,
         MINIMUM_SIZE = 4 * 4 * 32, CPU_BUFFERS = [], CPU_INDEX = 0, USE_DOUBLE_BUFFER = False,
@@ -94,7 +80,6 @@ def test_nested_checkpoint_during_recompute_keeps_input_on_device(smart_gc):
 
 
 def test_top_level_checkpoint_still_reaches_offload_branch(smart_gc):
-    """The guard is scoped to recompute: a top level input above MINIMUM_SIZE still offloads."""
     x = torch.randn(4, D_INNER, requires_grad = True)
     with pytest.raises(AssertionError, match = "offload branch"):
         torch_checkpoint.checkpoint(lambda t: t * 2, x, use_reentrant = True)

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Grad-accum count in _unsloth_get_batch_samples mirrors Trainer._get_num_items_in_batch; count
-only if model_accepts_loss_kwargs or compute_loss_func, else normalises twice; CPU only."""
 
 import inspect
 import re
@@ -47,7 +31,7 @@ def test_guard_is_present_and_mirrors_the_stock_predicate():
 
 
 def test_guard_only_suppresses_never_flips_the_flag():
-    """Suppress the count, never the flag: TRL and transformers 5.5.0 set it False by design."""
+    """TRL and transformers 5.5.0 set the flag False by design."""
     src = inspect.getsource(_loss_utils())
     assert not re.search(r"\.model_accepts_loss_kwargs\s*=[^=]", src), (
         "loss_utils must not assign model_accepts_loss_kwargs. Suppressing the "
@@ -58,7 +42,6 @@ def test_guard_only_suppresses_never_flips_the_flag():
 
 
 def test_stock_trainer_gates_its_count_on_the_same_predicate():
-    """If upstream changes this, the guard is mirroring the wrong condition."""
     from transformers import Trainer
 
     fn = getattr(Trainer, "_get_num_items_in_batch", None)
@@ -81,7 +64,6 @@ def test_training_step_still_divides_on_the_same_flag():
 
 
 def test_losses_fall_back_to_a_mean_when_the_count_is_none():
-    """The guard is only safe because every such loss handles None as a mean."""
     ce = pytest.importorskip("unsloth_zoo.fused_losses.cross_entropy_loss")
     fn = getattr(ce, "unsloth_fused_ce_loss", None)
     if fn is None: pytest.skip("unsloth_fused_ce_loss not present")
@@ -108,7 +90,7 @@ def test_get_batch_samples_still_returns_the_documented_pair():
 
 
 def _tiny_model():
-    """Sum/count loss, not mean; a 'CausalLM' name plus **kwargs makes the counter count it."""
+    """The loss is sum/count; a 'CausalLM' name plus **kwargs makes the counter count it."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     import torch.nn.functional as F
@@ -146,7 +128,6 @@ def _fake_trainer(model, accepts, compute_loss_func = None, shifts = True):
         parallelism_config = None
 
     class Trainer:
-        # transformers 5.19 divides the count by tp * cp * sp; the stub has no parallelism, so each is 1.
         def get_tp_size(self): return 1
         def get_cp_size(self): return 1
         def get_sp_size(self): return 1
@@ -157,7 +138,7 @@ def _fake_trainer(model, accepts, compute_loss_func = None, shifts = True):
     t.accelerator = Accelerator()
     t.model_accepts_loss_kwargs = accepts
     t.compute_loss_func = compute_loss_func
-    # Without _loss_shifts_labels a stand-in makes stock look like it declined; None omits it for 4.x.
+    # A stand-in without _loss_shifts_labels looks like stock declined; None omits it for 4.x.
     if shifts is not None: t._loss_shifts_labels = shifts
     return t
 
@@ -173,8 +154,7 @@ def _microbatches(n, tokens_per_row):
 
 
 def _accumulate(model, microbatches, count, grad_accum, accepts_loss_kwargs):
-    """Mirrors Trainer.training_step's /GA division, skipped when the flag is True with a count or a compute_loss_func
-    exists (same in transformers 4.57.6 and 5.5.0); test_training_step_still_divides_on_the_same_flag guards drift."""
+    """Mirrors Trainer.training_step's division by grad_accum."""
     model.zero_grad(set_to_none = True)
     for batch in microbatches:
         loss = model(**batch, num_items_in_batch = count)
@@ -185,7 +165,6 @@ def _accumulate(model, microbatches, count, grad_accum, accepts_loss_kwargs):
 
 
 def test_accumulated_gradient_matches_the_single_batch_gradient():
-    """GA invariance: four equal microbatches must match one batch; returning the count with the flag False divides twice, so grads land at exactly 1/GA."""
     mod = _loss_utils()
     fn = getattr(mod, "_unsloth_get_batch_samples", None)
     if fn is None: pytest.skip("_unsloth_get_batch_samples not present")
@@ -258,7 +237,6 @@ def test_custom_loss_counts_tokens_without_model_forward_kwargs():
 
 @pytest.mark.parametrize("name", ["ExplicitForCausalLM", "MysteryHead"])
 def test_a_module_carrying_no_shifted_label_signal_is_not_counted(name):
-    """The widened count needs a positive shifted-label signal, which a hand-written nn.Module lacks; its class name is not guessed at, so behaviour stays as today."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
 
@@ -273,7 +251,6 @@ def test_a_module_carrying_no_shifted_label_signal_is_not_counted(name):
 
 
 def test_a_real_loss_type_outranks_the_detector_fallback():
-    """A real loss_type outranks the detector: a masked LM's unshifted labels still decline."""
     pytest.importorskip("torch")
 
     class ExplicitForCausalLM(type(_tiny_model())):
@@ -289,8 +266,6 @@ def test_a_real_loss_type_outranks_the_detector_fallback():
     )
     assert count is None
 
-
-# *ForSequenceClassification has one label per row; labels[..., 1:] raises RuntimeError.
 
 
 def _tiny_sequence_classifier():
@@ -318,7 +293,6 @@ def _tiny_sequence_classifier():
 
 
 def test_the_classifier_fixture_really_is_detected_as_causal():
-    """Guards the fixture: if the walk stops matching the patched backbone, the classification tests below would pass without exercising anything."""
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
     mod._unsloth_get_batch_samples(
@@ -332,7 +306,6 @@ def test_the_classifier_fixture_really_is_detected_as_causal():
 
 
 def _classification_batch(batch_size, seq_len = 5, with_attention_mask = True):
-    """One label per row, which is what a sequence classifier is trained on."""
     torch = pytest.importorskip("torch")
     g = torch.Generator().manual_seed(13)
     batch = {
@@ -350,8 +323,6 @@ def _classification_batch(batch_size, seq_len = 5, with_attention_mask = True):
 def test_classification_labels_are_never_run_through_the_causal_counter(
     batch_size, with_attention_mask, custom_loss,
 ):
-    """Classification labels must never reach the causal counter: batch_size 1 gives an empty slice, with no mask the
-    count is silently one short, with a mask the run dies; the custom_loss False case also fails on main."""
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
     batch = _classification_batch(batch_size, with_attention_mask = with_attention_mask)
@@ -360,16 +331,97 @@ def test_classification_labels_are_never_run_through_the_causal_counter(
                       (lambda *a, **k: None) if custom_loss else None),
         iter([batch]), 1,
     )
-    assert count is None, (
+    expected = batch_size if custom_loss else None
+    assert (count if count is None else int(count)) == expected, (
         f"batch_size={batch_size} attention_mask={with_attention_mask} "
-        f"custom_loss={custom_loss}: the causal token counter ran on "
-        f"one-label-per-row targets and returned {count}"
+        f"custom_loss={custom_loss}: expected {expected}, got {count}"
     )
+
+
+@pytest.mark.parametrize("stock_counter", [True, False])
+@pytest.mark.parametrize("accepts", [True, False])
+def test_custom_classifier_loss_gets_trainers_unshifted_count(accepts, stock_counter):
+    import torch
+    from transformers import Trainer
+
+    counter = getattr(Trainer, "_get_num_items_in_batch", None)
+    if stock_counter and counter is None:
+        pytest.skip("Trainer._get_num_items_in_batch first ships in transformers 4.57; stock_counter=False covers older")
+    trainer = _fake_trainer(_tiny_sequence_classifier(), accepts, lambda *a, **k: None, shifts = False)
+    if stock_counter:
+        trainer._get_num_items_in_batch = counter.__get__(trainer)
+    batches = [_classification_batch(3), _classification_batch(2)]
+    batches[0]["labels"][1] = -100
+    sampled, count = _loss_utils()._unsloth_get_batch_samples(
+        trainer, iter(batches), 2, torch.device("cpu"),
+    )
+    assert len(sampled) == 2
+    assert count is not None and int(count) == 4
+    trainer.compute_loss_func = None
+    assert _loss_utils()._unsloth_get_batch_samples(trainer, iter(batches), 2, torch.device("cpu"))[1] is None
+
+
+@pytest.mark.parametrize("stock_counter", [True, False])
+@pytest.mark.parametrize("strict", [True, False])
+def test_custom_classifier_loss_gradient_matches_fp64_full_batch(tmp_path, strict, stock_counter):
+    import types
+
+    import torch
+    from transformers import LlamaConfig, LlamaForSequenceClassification, Trainer, TrainingArguments
+
+    if stock_counter and getattr(Trainer, "_get_num_items_in_batch", None) is None:
+        pytest.skip("Trainer._get_num_items_in_batch first ships in transformers 4.57; stock_counter=False covers older")
+    mod = _loss_utils()
+    mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size = 32, hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 1, num_labels = 3, pad_token_id = 0,
+    )
+    model = LlamaForSequenceClassification(config).float()
+    reference = LlamaForSequenceClassification(config).double()
+    reference.load_state_dict(model.state_dict())
+    g = torch.Generator().manual_seed(5)
+    ids = torch.randint(1, 32, (4, 6), generator = g)
+    labels = torch.tensor([0, 2, -100, 1])
+    rows = [{"input_ids": ids[i], "labels": labels[i]} for i in range(4)]
+
+    def criterion(outputs, labels, num_items_in_batch = None):
+        total = torch.nn.functional.cross_entropy(outputs.logits.float(), labels, reduction = "sum")
+        if num_items_in_batch is None and not strict:
+            num_items_in_batch = (labels != -100).sum()
+        return total / num_items_in_batch
+
+    grads = {}
+
+    class Grab(__import__("transformers").TrainerCallback):
+        def on_pre_optimizer_step(self, args, state, control, model = None, **kwargs):
+            grads["score"] = model.score.weight.grad.detach().double().clone()
+
+    args = TrainingArguments(
+        output_dir = str(tmp_path), per_device_train_batch_size = 2, gradient_accumulation_steps = 2,
+        max_steps = 1, learning_rate = 0.0, optim = "sgd", max_grad_norm = 0.0, use_cpu = True,
+        report_to = [], save_strategy = "no", logging_strategy = "no", dataloader_num_workers = 0,
+        remove_unused_columns = False,
+    )
+    TrainerClass = Trainer if stock_counter else type("OldTrainer", (Trainer,), {"_get_num_items_in_batch": None})
+    trainer = TrainerClass(
+        model = model, args = args, train_dataset = rows, compute_loss_func = criterion,
+        callbacks = [Grab()],
+    )
+    trainer.get_batch_samples = types.MethodType(mod._unsloth_get_batch_samples, trainer)
+    trainer.train()
+
+    logits = reference(input_ids = ids).logits
+    oracle = torch.nn.functional.cross_entropy(logits, labels, reduction = "sum") / (labels != -100).sum()
+    oracle.backward()
+    error = (grads["score"] - reference.score.weight.grad).abs().max().item()
+    scale = reference.score.weight.grad.abs().max().item()
+    assert error <= 1e-5 * max(scale, 1.0), (error, scale)
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 4])
 def test_a_classifier_the_detector_never_matches_is_not_widened_into(batch_size):
-    """An unpatched backbone matches nothing and has_kwargs stays False, so the widened gate (1217) must still not count it, unlike the fixture above."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     mod = _loss_utils()
@@ -382,15 +434,14 @@ def test_a_classifier_the_detector_never_matches_is_not_widened_into(batch_size)
         _fake_trainer(DebertaV2ForSequenceClassification(), False, lambda *a, **k: None),
         iter([_classification_batch(batch_size)]), 1,
     )
-    assert count is None, f"batch_size={batch_size}: counted {count} on row labels"
+    assert count is not None and int(count) == batch_size, f"batch_size={batch_size}: counted {count} on row labels"
 
 
 @pytest.mark.parametrize("labels", [
-    [[1, 2, 3], [4, 5, 6]],          # a plain nested list
-    "not labels at all",             # a string, which has no .ndim either
+    [[1, 2, 3], [4, 5, 6]],
+    "not labels at all",
 ])
 def test_labels_without_ndim_are_not_counted_instead_of_killing_the_run(labels):
-    """Labels without .ndim are not counted; the enclosing except re-raises as RuntimeError and kills the run, where stock Trainer swallows it and keeps training."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -406,7 +457,6 @@ def test_labels_without_ndim_are_not_counted_instead_of_killing_the_run(labels):
 
 
 def test_numpy_labels_still_count():
-    """The guard keys on .ndim, not torch.is_tensor, so numpy labels from a collator keep counting as they do today instead of quietly losing it."""
     torch = pytest.importorskip("torch")
     numpy = pytest.importorskip("numpy")
     mod = _loss_utils()
@@ -423,14 +473,13 @@ def test_numpy_labels_still_count():
 @pytest.mark.parametrize("head, loss_type, labels_shape, true_count", [
     ("ViTForImageClassification", "ForImageClassification", (4,), 4),
     ("SegformerForSemanticSegmentation", "ForSemanticSegmentation", (2, 8, 8), 128),
-    # 2D, token aligned, column 0 supervised and NOT shifted; rank alone cannot tell it from a causal batch, so eligibility asks what the loss does.
+    # Masked LM labels are 2D but unshifted; rank alone cannot tell them from causal.
     ("BertForMaskedLM", "ForMaskedLM", (2, 6), 12),
 ])
 def test_only_a_shifted_label_loss_may_enable_the_new_count(
     via, head, loss_type, labels_shape, true_count,
 ):
-    """The new route needs a positive shifted-label signal, not a suffix list: vision batches and masked LMs lose
-    targets to labels[..., 1:]; `flag` is transformers 5.x _loss_shifts_labels, `loss_type` the 4.x lookup."""
+    """`flag` is transformers 5.x _loss_shifts_labels; `loss_type` is the 4.x lookup."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     mod = _loss_utils()
@@ -456,8 +505,6 @@ def test_only_a_shifted_label_loss_may_enable_the_new_count(
 
 
 def test_the_shifted_label_signal_survives_patch_loss_functions():
-    """Keys are snapshotted at import, since patch_loss_functions rewrites LOSS_MAPPING; an identity
-    check would drop the count on transformers lacking Trainer._loss_shifts_labels."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     mod = _loss_utils()
@@ -470,7 +517,7 @@ def test_the_shifted_label_signal_survives_patch_loss_functions():
     trainer = object()  # no _loss_shifts_labels, so the loss_type branch answers
 
     assert mod._loss_shifts_labels(trainer, causal, False) is True
-    # Restore LOSS_MAPPING afterwards: it is process global, so a rewritten mapping leaks into every later test in the session.
+    # LOSS_MAPPING is process global; restore it.
     lu = pytest.importorskip("transformers.loss.loss_utils")
     saved = dict(lu.LOSS_MAPPING)
     try:
@@ -486,7 +533,7 @@ def test_the_shifted_label_signal_survives_patch_loss_functions():
 
 
 def _two_rank_trainer(model, peer_count, peer_flags):
-    """This rank plus one simulated peer; the count path makes one collective over [count, degenerate, all_short], so the stub answers with the peer's triple."""
+    """The count path makes one collective over [count, degenerate, all_short]."""
     torch = pytest.importorskip("torch")
     t = _fake_trainer(model, True)
     t.args.average_tokens_across_devices = True
@@ -503,7 +550,7 @@ def _two_rank_trainer(model, peer_count, peer_flags):
 
 
 def test_the_distributed_count_path_makes_exactly_one_collective():
-    """Exactly one collective: a second gather deadlocks ranks whose collective counts differ."""
+    """A second gather deadlocks ranks whose collective counts differ."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -517,7 +564,6 @@ def test_the_distributed_count_path_makes_exactly_one_collective():
 
 
 def test_a_locally_short_rank_keeps_the_gathered_count():
-    """all_short is rank-local but the gathered count is global: a rank holding only [B, 1] batches must keep it, or the ranks normalise differently."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -531,7 +577,6 @@ def test_a_locally_short_rank_keeps_the_gathered_count():
 
 
 def test_an_all_short_world_still_declines_the_zero_count():
-    """If every rank is short the gathered total really is 0; returning it would be a division by zero in the custom loss, so the count is declined."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -543,7 +588,6 @@ def test_an_all_short_world_still_declines_the_zero_count():
 
 
 def test_one_degenerate_rank_makes_every_rank_decline():
-    """A layout uncountable on one rank is declined on all: peers keeping a divisor that rank dropped would scale gradients differently."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -558,7 +602,6 @@ def test_one_degenerate_rank_makes_every_rank_decline():
 
 
 def test_a_short_microbatch_does_not_void_the_whole_accumulation_group():
-    """A [B, 1] member adds 0 targets but the group total stays positive; voiding the group would pass None to a custom loss and lose GA invariance."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -573,7 +616,6 @@ def test_a_short_microbatch_does_not_void_the_whole_accumulation_group():
         f"expected the group total of 10 from the normal member, got {count}"
     )
 
-    # Every member short means the total really is 0, and that must stay a no count.
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
     _, count = mod._unsloth_get_batch_samples(
         _fake_trainer(_tiny_model(), True), iter([short, short]), 2,
@@ -582,7 +624,6 @@ def test_a_short_microbatch_does_not_void_the_whole_accumulation_group():
 
 
 def test_token_classification_labels_are_not_silently_miscounted():
-    """Unshifted token-classification labels make a causal count one short per row; nothing raises."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     mod = _loss_utils()
@@ -615,7 +656,6 @@ def test_token_classification_labels_are_not_silently_miscounted():
 
 
 def test_causal_model_with_a_single_label_column_degrades_to_no_count():
-    """labels[..., 1:] of one column is empty; the count would be 0 and sum/count losses divide by it."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -633,8 +673,6 @@ def test_causal_model_with_a_single_label_column_degrades_to_no_count():
 @pytest.mark.parametrize("custom_loss", [True, False])
 @pytest.mark.parametrize("accepts", [True, False])
 def test_eligibility_truth_table_for_a_causal_model(forward_has_kwargs, custom_loss, accepts):
-    """Needs a causal model and a consumer; accepts only suppresses a **kwargs forward with no
-    custom loss."""
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
     if forward_has_kwargs:
@@ -657,7 +695,6 @@ def test_eligibility_truth_table_for_a_causal_model(forward_has_kwargs, custom_l
 
 
 def test_a_vlm_with_an_explicit_forward_and_a_custom_loss_still_counts():
-    """The VLM branch sets the causal flag too, so widening reaches it as well."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -676,7 +713,6 @@ def test_a_vlm_with_an_explicit_forward_and_a_custom_loss_still_counts():
 @pytest.mark.parametrize("forward_has_kwargs", [True, False])
 @pytest.mark.parametrize("custom_loss", [True, False])
 def test_seq2seq_is_never_run_through_the_causal_counter(forward_has_kwargs, custom_loss):
-    """Seq2seq models must skip the causal counter: encoder mask length differs and the AND raises."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -697,7 +733,6 @@ def test_seq2seq_is_never_run_through_the_causal_counter(forward_has_kwargs, cus
                 return self.lm_head(self.embed(input_ids))
 
     batch = {
-        # Encoder input_ids and attention_mask are longer than the decoder labels, the shape mismatch that kills the run.
         "input_ids": torch.randint(0, 11, (2, 9)),
         "attention_mask": torch.ones(2, 9, dtype = torch.long),
         "labels": torch.randint(0, 11, (2, 4)),
@@ -707,13 +742,11 @@ def test_seq2seq_is_never_run_through_the_causal_counter(forward_has_kwargs, cus
                       (lambda *a, **k: None) if custom_loss else None),
         iter([batch]), 1,
     )
-    # Either way no count: with **kwargs the batch already dies on main (encoder mask won't
-    # broadcast), so the mean beats RuntimeError; without **kwargs only the widened gate admits one.
     assert count is None, f"seq2seq returned {count}"
 
 
 def test_a_seq2seq_batch_carrying_no_encoder_mask_counts_exactly_as_before():
-    """Whisper-style batches (no attention_mask) are counted today, off by one row; keep it unchanged."""
+    """Whisper-style batches are counted off by one row; kept unchanged deliberately."""
     torch = pytest.importorskip("torch")
     mod = _loss_utils()
     mod.ALLOWED_NUM_ITEMS_IN_BATCH.clear()
@@ -737,7 +770,6 @@ def test_a_seq2seq_batch_carrying_no_encoder_mask_counts_exactly_as_before():
 
 @pytest.mark.parametrize("shifts, expected", [(True, 10), (None, None)])
 def test_an_lm_head_model_follows_the_shifted_label_signal(shifts, expected):
-    """GPT2LMHeadModel is unmatched by the walk; counts only when Trainer._loss_shifts_labels is True."""
     torch = pytest.importorskip("torch")
     import torch.nn as nn
     mod = _loss_utils()
@@ -761,7 +793,7 @@ def test_an_lm_head_model_follows_the_shifted_label_signal(shifts, expected):
 
 
 def test_unequal_microbatch_counts_stay_grad_accum_invariant():
-    """Equal token counts cannot tell sum/N from a mean of batch means; counts of 3 and 17 can."""
+    """Unequal token counts tell sum/N apart from a mean of batch means."""
     torch = pytest.importorskip("torch")
     import torch.nn.functional as F
 
@@ -781,7 +813,6 @@ def test_unequal_microbatch_counts_stay_grad_accum_invariant():
 
     model = ExplicitForCausalLM()
     batches = _microbatches(2, 10)
-    # 2 rows x 10 shifted targets each; masking leaves 3 live in the first batch and 17 in the second, 3 + 17 = 20 total, deliberately lopsided.
     batches[0]["labels"][0, 1:] = -100
     batches[0]["labels"][1, 4:] = -100
     batches[1]["labels"][0, 1:4] = -100
@@ -806,13 +837,11 @@ def test_unequal_microbatch_counts_stay_grad_accum_invariant():
     torch.testing.assert_close(model.lm_head.weight.grad, reference_grad)
 
 
-# Subtracting N-1 boundaries double counts ones TRL >= 0.23.1 masks to -100: must be idempotent, not
-# version-detected; packed_seq_lengths is attached even unpacked (LoRA, batch > 1).
+# Boundary removal must be idempotent, not TRL-version-detected: TRL >= 0.23.1 already masks them.
 
 
 def _padding_free_batch(lengths, premask_starts = False, completion_only = 0):
-    """Padding-free row of documents; premask_starts mimics TRL >= 0.23.1 (-100 at position_ids == 0); completion_only
-    masks the first N tokens of each document on every TRL version."""
+    """premask_starts mimics TRL >= 0.23.1: -100 at position_ids == 0."""
     torch = pytest.importorskip("torch")
     total = int(sum(int(x) for x in lengths))
     g = torch.Generator().manual_seed(11)
@@ -827,7 +856,6 @@ def _padding_free_batch(lengths, premask_starts = False, completion_only = 0):
         for i in range(min(completion_only, length)):
             labels[0, offset + i] = -100
         offset += length
-    # Padding-free batches carry no attention_mask; unsloth's collator pops it.
     return {
         "input_ids": ids,
         "labels": labels,
@@ -836,7 +864,6 @@ def _padding_free_batch(lengths, premask_starts = False, completion_only = 0):
 
 
 def _true_target_count(labels, lengths):
-    """Independent oracle: a shifted slot is a target unless labeled -100 or starting a document."""
     rows = labels.tolist()
     if not isinstance(rows[0], list): rows = [rows]
     width = len(rows[0])
@@ -857,7 +884,7 @@ def _true_target_count(labels, lengths):
 
 
 def _counted(batch, model = None):
-    """A stale ALLOWED_NUM_ITEMS_IN_BATCH entry (keyed by class name) skips counting, so tests clear it."""
+    """A stale ALLOWED_NUM_ITEMS_IN_BATCH entry (keyed by class name) skips counting."""
     mod = _loss_utils()
     fn = getattr(mod, "_unsloth_get_batch_samples", None)
     if fn is None: pytest.skip("_unsloth_get_batch_samples not present")
@@ -945,7 +972,6 @@ def test_normalize_accepts_every_shape_a_collator_can_emit():
 
 
 def test_normalize_treats_unusable_metadata_as_absent():
-    """Must degrade, never raise: the caller turns any error into RuntimeError, killing the run."""
     normalize = _normalizer()
     for junk in (None, "not lengths", object(), [[1, 2], [3]], {"a": 1}):
         assert normalize(junk) is None, f"{junk!r} should have been treated as absent"
@@ -955,7 +981,6 @@ def test_normalize_drops_nonpositive_and_short_circuits_one_document():
     torch = pytest.importorskip("torch")
     normalize = _normalizer()
     assert normalize(torch.tensor([4, 0, 3, 0, 3])).tolist() == [4, 3, 3]
-    # One document has no internal boundary, so there is nothing to drop.
     assert normalize(torch.tensor([7])) is None
     assert normalize(torch.tensor([7, 0, 0])) is None
     assert normalize(torch.tensor([], dtype = torch.int64)) is None
@@ -963,7 +988,6 @@ def test_normalize_drops_nonpositive_and_short_circuits_one_document():
 
 
 def test_count_is_identical_whether_or_not_the_collator_premasked():
-    """Count is the same whether TRL >= 0.23.1 or completion-only masking pre-masked the document starts."""
     lengths = [4, 3, 3]
     plain = _counted(_padding_free_batch(lengths))
     masked = _counted(_padding_free_batch(lengths, premask_starts = True))
@@ -987,17 +1011,14 @@ def test_count_equals_total_tokens_minus_document_count():
 
 
 def test_completion_only_masking_is_not_double_subtracted():
-    """completion_only_loss masks document starts on every TRL version, so a version gate would break SFT."""
     lengths = [5, 5, 5, 5]
     batch = _padding_free_batch(lengths, completion_only = 3)
     counted = _counted(batch)
     assert counted == _true_target_count(batch["labels"], lengths)
-    # 4 documents x 5 tokens with the first 3 of each masked, so the boundary targets already sit inside masked prefixes.
     assert counted == 8, f"counted {counted}, expected 8"
 
 
 def test_single_document_batch_is_untouched():
-    """N = 1 has no internal boundary. Provable no-op, not an approximate one."""
     lengths = [12]
     batch = _padding_free_batch(lengths)
     counted = _counted(batch)
@@ -1014,9 +1035,8 @@ def test_zero_length_entries_are_ignored():
 
 
 def test_lengths_overrunning_the_batch_do_not_kill_live_targets():
-    """Boundaries past the batch end must be dropped, not wrapped onto a real row; metadata can overrun."""
     torch = pytest.importorskip("torch")
-    # Flat 15 is past the batch; only n_rows filters it, else IndexError becomes RuntimeError.
+    # Flat 15 is past the batch; only the n_rows filter prevents an IndexError.
     for overrun in ([4, 3, 3, 5, 50], [4, 3, 3, 50, 50], [4, 3, 3, 1]):
         batch = _padding_free_batch([4, 3, 3])
         batch["packed_seq_lengths"] = torch.tensor(overrun, dtype = torch.int32)
@@ -1025,7 +1045,7 @@ def test_lengths_overrunning_the_batch_do_not_kill_live_targets():
 
 
 def test_metadata_shorter_than_the_batch_never_targets_the_trailing_boundary():
-    """Uses cumsum[:-1] not full cumsum: the trailing boundary of truncated metadata is a live target."""
+    """The trailing boundary of truncated metadata is a live target."""
     torch = pytest.importorskip("torch")
     batch = _padding_free_batch([4, 3, 3])
     batch["packed_seq_lengths"] = torch.tensor([4, 3], dtype = torch.int32)
@@ -1034,7 +1054,6 @@ def test_metadata_shorter_than_the_batch_never_targets_the_trailing_boundary():
 
 
 def test_a_document_starting_at_a_row_boundary_is_not_dropped_twice():
-    """A row-start document is already dropped by labels[..., 1:] slice; don't zero it again."""
     torch = pytest.importorskip("torch")
     g = torch.Generator().manual_seed(3)
     ids = torch.randint(1, 11, (2, 6), generator = g)
@@ -1051,7 +1070,6 @@ def test_a_document_starting_at_a_row_boundary_is_not_dropped_twice():
 
 
 def test_multi_row_boundaries_map_row_major():
-    """Documents tile the batch row-major, so flat boundary s lands at row s // width, column s % width."""
     torch = pytest.importorskip("torch")
     g = torch.Generator().manual_seed(5)
     ids = torch.randint(1, 11, (3, 4), generator = g)
@@ -1062,17 +1080,14 @@ def test_multi_row_boundaries_map_row_major():
         "packed_seq_lengths": torch.tensor(lengths, dtype = torch.int32),
     }
     counted = _counted(batch)
-    # 12 tokens with 3 row starts dropped by the slice; boundaries at flat 3 and 8, but 8 is a row start already gone, so only flat 3 is live.
     assert counted == _true_target_count(batch["labels"], lengths) == 8, (
         f"counted {counted}, expected 8"
     )
 
 
 def test_applying_the_boundary_removal_twice_is_idempotent():
-    """Removing boundary slots twice is idempotent, so no TRL version check is needed."""
     torch = pytest.importorskip("torch")
     lengths = [4, 3, 3]
-    # Boundary slots are pre-masked before the counting path touches them; removing them a second time is exactly the bug.
     batch = _padding_free_batch(lengths, premask_starts = True)
     first = _counted(batch)
     second = _counted(batch)
@@ -1083,7 +1098,6 @@ def test_applying_the_boundary_removal_twice_is_idempotent():
 
 
 def test_batch_without_packed_seq_lengths_is_unchanged():
-    """The no-metadata path must be bit identical to before the fix."""
     torch = pytest.importorskip("torch")
     g = torch.Generator().manual_seed(9)
     ids = torch.randint(1, 11, (4, 7), generator = g)
@@ -1094,7 +1108,6 @@ def test_batch_without_packed_seq_lengths_is_unchanged():
 
 
 def test_a_plain_list_of_lengths_does_not_kill_the_run():
-    """seq_lengths > 0 raises on a plain list, and the enclosing except turns that into a dead run."""
     lengths = [4, 3, 3]
     batch = _padding_free_batch(lengths)
     batch["packed_seq_lengths"] = list(lengths)
@@ -1115,22 +1128,18 @@ def test_int32_metadata_counts_like_int64():
 def test_unusable_metadata_degrades_instead_of_raising():
     batch = _padding_free_batch([4, 3, 3])
     batch["packed_seq_lengths"] = "garbage"
-    # Falls back to the plain shifted count rather than raising RuntimeError.
     assert _counted(batch) == 9
 
 
 def test_normalize_does_not_raise_when_the_length_filter_cannot_run():
-    """Boolean length filter lowers to aten.nonzero, which FakeTensorMode rejects; the whole body must sit inside the try, or an escape there kills the run."""
     torch = pytest.importorskip("torch")
     fake = pytest.importorskip("torch._subclasses.fake_tensor")
     normalize = _normalizer()
     with fake.FakeTensorMode():
-        # Positive lengths are valid input, so a raise under FakeTensorMode would come from the length filter, not from rejecting the input.
         assert normalize(torch.tensor([4, 3, 3])) is None
 
 
 def test_the_counting_path_does_not_raise_on_a_traced_tensor():
-    """Same escape via the public counting entry point; its except turns it into RuntimeError."""
     torch = pytest.importorskip("torch")
     fake = pytest.importorskip("torch._subclasses.fake_tensor")
     mod = _loss_utils()
@@ -1149,7 +1158,6 @@ def test_the_counting_path_does_not_raise_on_a_traced_tensor():
 
 
 def test_the_count_can_never_go_negative():
-    """Subtracting N-1 can go <= 0: clamp at zero, never decline (all cases have targets)."""
     torch = pytest.importorskip("torch")
     # (lengths, completion_only, premask, true target count)
     cases = [
@@ -1165,7 +1173,6 @@ def test_the_count_can_never_go_negative():
             lengths, premask_starts = premask, completion_only = completion_only,
         )
         counted = _counted(batch)
-        # Check the counted > 0 bound first: after the equality below it would be dead, since every expected value here is >= 1.
         assert counted is not None and counted > 0, (
             f"lengths={lengths} completion_only={completion_only}: num_items_in_batch "
             f"came back {counted}. A non-positive count makes the loss divide by zero "
@@ -1179,10 +1186,8 @@ def test_the_count_can_never_go_negative():
 
 
 def test_the_real_installed_trl_collator_is_counted_correctly():
-    """Checks the installed TRL collator end to end, so synthesised regimes cannot drift from real output."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("trl")
-    # Moved between trl.trainer.utils and trl.trainer.sft_trainer across releases.
     cls = None
     for module in ("trl.trainer.sft_trainer", "trl.trainer.utils"):
         try: candidate = __import__(module, fromlist = ["DataCollatorForLanguageModeling"])
@@ -1190,7 +1195,6 @@ def test_the_real_installed_trl_collator_is_counted_correctly():
         cls = getattr(candidate, "DataCollatorForLanguageModeling", None)
         if cls is not None: break
     if cls is None: pytest.skip("this TRL has no DataCollatorForLanguageModeling")
-    # return_position_ids only exists on some releases; padding_free implies it elsewhere.
     collator = None
     for kwargs in ({"return_position_ids": True}, {}):
         try:
@@ -1220,7 +1224,6 @@ def test_the_real_installed_trl_collator_is_counted_correctly():
 
 
 def test_the_counting_path_never_branches_on_the_trl_version():
-    """Do not branch on TRL version: inspect.getsource raises on frozen, zipped or -OO installs."""
     import ast
 
     mod = _loss_utils()
@@ -1235,7 +1238,7 @@ def test_the_counting_path_never_branches_on_the_trl_version():
 
     counting = inspect.getsource(mod._unsloth_get_batch_samples)
     counting += inspect.getsource(mod._normalize_packed_seq_lengths)
-    # Strip comments: the rationale above is allowed to name versions, the code is not.
+    # Comments may name versions; the code must not.
     code = "\n".join(line.split("#", 1)[0] for line in counting.splitlines())
     for banned in ("__version__", "Version(", "getsource", "trl"):
         assert banned not in code, (
@@ -1246,7 +1249,6 @@ def test_the_counting_path_never_branches_on_the_trl_version():
 
 
 def _stock_counts_shifted_labels(stock):
-    """Reads transformers source (not version) for labels[..., 1:] counting; forks and backports work."""
     import inspect
     try:
         return "_loss_shifts_labels" in inspect.getsource(stock)
@@ -1254,7 +1256,6 @@ def _stock_counts_shifted_labels(stock):
         return False
 
 def test_guard_returns_a_count_exactly_when_stock_transformers_would():
-    """Mirrors stock Trainer: no count while the flag is False, or training_step divides by GA twice."""
     from transformers import Trainer
 
     mod = _loss_utils()
@@ -1277,7 +1278,7 @@ def test_guard_returns_a_count_exactly_when_stock_transformers_would():
                 f"accepts={accepts} compute_loss_func={loss_func is not None}: "
                 f"we returned {ours!r} where stock returned {theirs!r}"
             )
-            # Counts match where stock shifts labels; pre-5.x they legitimately differ by one.
+            # Counts match only where stock shifts labels; pre-5.x they differ by one.
             if _stock_counts_shifted_labels(stock) and ours is not None:
                 assert int(ours) == int(theirs), (
                     f"accepts={accepts} compute_loss_func={loss_func is not None}: "

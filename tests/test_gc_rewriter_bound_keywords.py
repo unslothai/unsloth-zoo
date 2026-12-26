@@ -1,39 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Keywords bound into the checkpointed callable by
-``unsloth_zoo.compiler.patch_gradient_checkpointing``.
-
-``patch_gradient_checkpointing`` rewrites ``hidden_states = blk(ARGS)`` into a
-``self._gradient_checkpointing_func(blk.__call__, ARGS)`` call. Everything in
-``ARGS`` goes to the *checkpoint function*, not to the layer, so a keyword the
-layer only accepts through ``**kwargs`` (transformers 5.x passes
-``max_seqlen=max_seqlen`` to the Qwen2-VL vision block that way) cannot travel
-there: ``self._gradient_checkpointing_func`` is frequently plain
-``torch.utils.checkpoint.checkpoint``, which raises ``ValueError: Unexpected
-keyword arguments`` under ``use_reentrant = True``.
-
-The optional third element of a ``custom_gradient_checkpointing_replacements``
-entry names such keywords, and the rewriter binds them into the callable with
-``functools.partial`` - the same thing
-``transformers.modeling_layers.GradientCheckpointingLayer.__call__`` does.
-
-These tests pin that contract without needing transformers, a GPU, or a model
-download.
-"""
 
 import ast
 import functools
@@ -56,8 +22,6 @@ from unsloth_zoo.gradient_checkpointing import (
 )
 
 
-# A miniature model whose forward has the exact shape the rewriter looks for.
-
 _TOY_SOURCE = '''
 class _ToyBlocks(torch.nn.Module):
     def __init__(self, depth):
@@ -78,7 +42,6 @@ class _ToyBlocks(torch.nn.Module):
 '''
 
 
-# Same shape, but with a named layer class the rewriter can resolve.
 _TOY_NAMED_SOURCE = '''
 class _ToyLayer(torch.nn.Module):
     def forward(self, hidden_states, extra, **kwargs):
@@ -164,7 +127,6 @@ _TOY_REPLACE_NO_KWARGS = """hidden_states = layer(
 
 
 def _rewrite_toy(monkeypatch, entry):
-    """Run patch_gradient_checkpointing over the toy class with one entry."""
     monkeypatch.setattr(
         compiler, "custom_gradient_checkpointing_replacements", [entry],
     )
@@ -183,7 +145,6 @@ def _for_loop_body(forward_source):
 
 
 def test_rewriter_two_tuple_entries_declare_no_bound_keyword(monkeypatch):
-    """A 2-tuple binds no keywords, but the layer's **kwargs still move into the callable."""
     forward = _rewrite_toy(monkeypatch, (_TOY_FIND, _TOY_REPLACE))
     assert "sentinel" not in forward
     branch = _for_loop_body(forward).body[0]
@@ -198,7 +159,6 @@ def test_rewriter_two_tuple_entries_declare_no_bound_keyword(monkeypatch):
 
 
 def test_rewriter_leaves_a_kwargless_call_site_alone(monkeypatch):
-    """Without **kwargs at the call site or a declared keyword, no functools.partial is emitted, keeping the pre-existing zero-overhead emission."""
     forward = _rewrite_toy(
         monkeypatch, (_TOY_FIND, _TOY_REPLACE_NO_KWARGS),
     )
@@ -212,7 +172,6 @@ def test_rewriter_leaves_a_kwargless_call_site_alone(monkeypatch):
 
 @pytest.mark.parametrize("declaration", [("sentinel",), {"sentinel": "sentinel"}])
 def test_rewriter_binds_declared_keyword_into_the_callable(monkeypatch, declaration):
-    """Sequence and mapping spellings both bind the keyword into the callable on the checkpointed branch and pass it directly on the else branch."""
     forward = _rewrite_toy(
         monkeypatch, (_TOY_FIND, _TOY_REPLACE, declaration),
     )
@@ -223,7 +182,7 @@ def test_rewriter_binds_declared_keyword_into_the_callable(monkeypatch, declarat
     checkpointed = branch.body[0].value
     assert isinstance(checkpointed, ast.Call)
     assert ast.unparse(checkpointed.func) == "self._gradient_checkpointing_func"
-    # No keyword may reach the checkpoint function, not even the layer's own **kwargs, or the first caller passing one gets Unexpected keyword arguments.
+    # A keyword reaching the checkpoint function can raise Unexpected keyword arguments.
     assert [kw.arg for kw in checkpointed.keywords] == [], (
         "no keyword may reach _gradient_checkpointing_func; "
         f"got {[kw.arg for kw in checkpointed.keywords]}"
@@ -245,7 +204,6 @@ def test_rewriter_binds_declared_keyword_into_the_callable(monkeypatch, declarat
 
 
 def test_rewriter_bound_keyword_supports_a_custom_expression(monkeypatch):
-    """A mapping may point the keyword at a different expression."""
     forward = _rewrite_toy(
         monkeypatch, (_TOY_FIND, _TOY_REPLACE, {"sentinel": "extra"}),
     )
@@ -254,7 +212,6 @@ def test_rewriter_bound_keyword_supports_a_custom_expression(monkeypatch):
 
 
 def test_rewriter_both_branches_call_the_layer_identically(monkeypatch):
-    """The checkpointed and direct branches must hand the layer identical arguments; the only difference may be the checkpoint indirection."""
     forward = _rewrite_toy(monkeypatch, (_TOY_FIND, _TOY_REPLACE, ("sentinel",)))
     branch = _for_loop_body(forward).body[0]
     checkpointed = branch.body[0].value
@@ -271,7 +228,6 @@ def test_rewriter_both_branches_call_the_layer_identically(monkeypatch):
 
 
 def test_rewritten_forward_survives_non_empty_runtime_kwargs(monkeypatch):
-    """A runtime keyword makes reentrant torch.utils.checkpoint.checkpoint raise."""
     forward = _rewrite_toy(monkeypatch, (_TOY_FIND, _TOY_REPLACE, ("sentinel",)))
 
     seen = []
@@ -326,7 +282,6 @@ def test_rewriter_resolves_the_modulelist_layer_class():
 
 
 def test_rewriter_skips_a_replacement_the_layer_cannot_take(monkeypatch):
-    """Skip a replacement whose declared param is absent: Qwen2-VL 5.10-5.14 lacks rotary_pos_emb."""
     forward = _rewrite_named_toy(
         monkeypatch,
         (_TOY_NAMED_FIND, _TOY_NAMED_REPLACE, None, ("injected",)),
@@ -337,7 +292,6 @@ def test_rewriter_skips_a_replacement_the_layer_cannot_take(monkeypatch):
 
 
 def test_rewriter_applies_a_replacement_the_layer_can_take(monkeypatch):
-    """Control for the test above: the same entry fires when the declared parameter is present, so the guard cannot pass by never applying."""
     forward = _rewrite_named_toy(
         monkeypatch,
         (_TOY_NAMED_FIND, _TOY_NAMED_REPLACE, None, ("extra",)),
@@ -348,7 +302,6 @@ def test_rewriter_applies_a_replacement_the_layer_can_take(monkeypatch):
 
 def test_rewriter_applies_a_guarded_replacement_when_the_layer_is_unresolvable(
         monkeypatch):
-    """Unresolvable layer names must not stop rewriting; toy's Identity layers are unnamed."""
     forward = _rewrite_toy(
         monkeypatch, (_TOY_FIND, _TOY_REPLACE, None, ("nothing_has_this",)),
     )
@@ -357,7 +310,7 @@ def test_rewriter_applies_a_guarded_replacement_when_the_layer_is_unresolvable(
 
 
 def test_qwen2_vl_rotary_entries_declare_the_parameter_they_depend_on():
-    """Shipped entries that re-inject rotary_pos_emb must be guarded on it, since transformers 5.10-5.14 spell the call site the same way but dropped the parameter."""
+    """transformers 5.10-5.14 spell the call site the same way but dropped rotary_pos_emb."""
     guarded = [
         entry for entry in compiler.custom_gradient_checkpointing_replacements
         if "rotary_pos_emb=rotary_pos_emb" in entry[1]
@@ -387,7 +340,7 @@ def test_qwen2_vl_5x_entry_declares_max_seqlen():
 
 
 def test_generated_module_imports_functools():
-    """functools is neither in the generated header nor guaranteed re-exported by the model module, so create_new_function() must import it when the source uses it."""
+    """create_new_function() must import functools, since the generated module may lack it."""
     source = inspect.getsource(compiler.create_new_function)
     assert '"functools." in new_source' in source
     assert '"import functools\\n"' in source
@@ -404,8 +357,7 @@ def test_bind_checkpoint_kwargs_is_identity_without_kwargs():
 
 
 def test_torch_checkpoint_keywords_covers_every_keyword_only_parameter():
-    """torch checkpoint's keyword-only params belong to the checkpoint, not the block: early_stop is ignored under
-    use_reentrant=True (forced by the Unsloth shims), so binding it onto the block raised TypeError."""
+    """early_stop is ignored under use_reentrant=True, and binding it onto the block raised TypeError."""
     signature = inspect.signature(torch.utils.checkpoint.checkpoint)
     keyword_only = {
         name for name, parameter in signature.parameters.items()
@@ -416,7 +368,6 @@ def test_torch_checkpoint_keywords_covers_every_keyword_only_parameter():
 
 
 def test_bind_checkpoint_kwargs_drops_early_stop(monkeypatch):
-    """Executed: a block without an early_stop parameter must survive a caller passing torch's documented early_stop keyword."""
     if "early_stop" not in inspect.signature(torch.utils.checkpoint.checkpoint).parameters:
         pytest.skip("this torch has no per-call early_stop")
 
@@ -444,7 +395,6 @@ def test_bind_checkpoint_kwargs_binds_the_rest():
     "checkpoint_fn", [unsloth_gradient_checkpoint, unsloth_checkpoint],
 )
 def test_checkpoint_shims_deliver_extra_kwargs_to_the_function(checkpoint_fn):
-    """Extra keyword arguments must reach the wrapped function in unsloth_gradient_checkpoint and unsloth_checkpoint, as in torch's non-reentrant checkpoint."""
     if checkpoint_fn is unsloth_checkpoint:
         pytest.importorskip("torch")
         pytest.skip(
@@ -465,14 +415,13 @@ def test_checkpoint_shims_deliver_extra_kwargs_to_the_function(checkpoint_fn):
 
 
 def test_unsloth_checkpoint_binds_instead_of_raising():
-    """Source-level guard for the shim, which cannot run on CPU: the leftover keyword branch must bind via _bind_checkpoint_kwargs, not raise ValueError."""
+    """The shim cannot run on CPU, so this checks its source."""
     source = inspect.getsource(unsloth_checkpoint)
     assert "_bind_checkpoint_kwargs" in source
     assert "raise ValueError" not in source.split("if kwargs and use_reentrant")[1][:400]
 
 
 def test_unsloth_gradient_checkpointer_accepts_a_bare_tensor_return():
-    """Modern transformers blocks return a bare tensor, not a 1-tuple; the backward recompute must accept it instead of raising 'too many values to unpack'."""
     def block(x):
         return x * 3
 
@@ -500,7 +449,7 @@ def test_unsloth_gradient_checkpointer_still_accepts_a_one_tuple_return():
 
 @pytest.fixture
 def cpu_offload_globals(monkeypatch):
-    """Seeds globals so UnslothCheckpointFunction runs on CPU; MINIMUM_SIZE keeps offload off."""
+    """MINIMUM_SIZE keeps offload off."""
     from unsloth_zoo import gradient_checkpointing as gc_module
     for name, value in (
         ("FIRST_PASS", False), ("LAST_GC_INDEX", 0), ("CURRENT_GC_INDEX", 0),
@@ -539,7 +488,6 @@ def test_offloaded_wrapper_matches_torch_checkpoint(cpu_offload_globals, preserv
 
 
 def test_offloaded_wrapper_reinitialises_after_an_unpatch(cpu_offload_globals, monkeypatch):
-    """Wrapper re-inits CPU_BUFFERS left None by the unpatch; len(None) would be a TypeError."""
     gc_module = cpu_offload_globals
     monkeypatch.setattr(gc_module, "CPU_BUFFERS", None, raising = False)
 
@@ -574,7 +522,6 @@ class _SideLayer(torch.nn.Module):
 
 
 def _run_shared_keyword(checkpoint_fn):
-    """Two checkpointed layers fed the same non-leaf tensor keyword, which also feeds the loss; returns the gradients."""
     torch.manual_seed(0)
     layers = torch.nn.ModuleList([_SideLayer(), _SideLayer()])
     torch.manual_seed(1)
@@ -611,7 +558,6 @@ def test_shared_tensor_keyword_matches_the_uncheckpointed_reference(
 
 
 def test_bind_checkpoint_kwargs_routes_differentiable_tensors_positionally():
-    """The differentiable tensor keyword becomes a positional input of the checkpoint Function and is put back as a keyword before the block is called."""
     def block(x, side = None, flag = None):
         return (x, side, flag)
 
@@ -625,7 +571,6 @@ def test_bind_checkpoint_kwargs_routes_differentiable_tensors_positionally():
 
 
 def test_non_differentiable_tensor_keyword_keeps_the_cheap_partial():
-    """Only tensors that require grad need to be visible to autograd."""
     def block(x, mask = None):
         return x
 
@@ -636,7 +581,6 @@ def test_non_differentiable_tensor_keyword_keeps_the_cheap_partial():
 
 
 def test_reentrant_checkpointer_returns_gradients_for_tensor_args():
-    """Positional tensor args are the same case: the recompute ran on the still-attached tensor and the Function returned None as their gradient."""
     def block(hidden_states, side):
         return hidden_states * 2.0 + side
 
@@ -650,12 +594,10 @@ def test_reentrant_checkpointer_returns_gradients_for_tensor_args():
     assert torch.allclose(leaf.grad, torch.full_like(leaf, 6.0))
 
 
-# UnslothCheckpointFunction keyed its grad check on positional input 0 alone, so a frozen input 0
-# returned one None; torch's reentrant CheckpointFunction saves every input unconditionally.
+# A grad check on positional input 0 alone returned one None when input 0 was frozen.
 
 
 def _frozen_first_input(checkpoint_fn, as_keyword):
-    """activation 0 does not require grad; the second input does."""
     def block(hidden_states, side):
         return hidden_states * 2.0 + side * 3.0
 
@@ -690,7 +632,6 @@ def test_frozen_first_activation_still_propagates(
 
 def test_frozen_first_activation_matches_torchs_own_reentrant_checkpoint(
         cpu_offload_globals):
-    """Pristine torch already behaves this way on the reentrant checkpoint path these shims force."""
     pristine = getattr(
         torch.utils.checkpoint, "_unsloth_pristine_checkpoint", None,
     ) or torch.utils.checkpoint.checkpoint

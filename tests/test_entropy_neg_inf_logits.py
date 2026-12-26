@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Entropy of softmax(logits) with -inf logits (masked tokens): p = 0 contributes 0, not 0 * -inf = NaN.
-Finite logits give the same bits as the unclamped formula. CPU only."""
 
 import inspect
 import sys
@@ -53,7 +37,6 @@ def _masked_logits(seed = 0, V = 33):
 
 
 def _oracle(logits, temperature):
-    # Entropy over the unmasked tokens only, in fp64.
     keep = torch.isfinite(logits)
     log_p = torch.log_softmax(logits.double() / temperature, dim = -1)
     return -torch.where(keep, log_p.exp() * log_p, torch.zeros_like(log_p)).sum(-1)
@@ -70,7 +53,6 @@ def test_bonus_entropy_and_gradient_with_neg_inf_logits(temperature):
     assert torch.isfinite(logits.grad).all()
     assert torch.allclose(out.double(), _oracle(logits.detach(), temperature), rtol = 1e-5, atol = 1e-5)
     assert (logits.grad[mask] == 0).all()
-    # Kept tokens: dH/dz_i = -p_i (log p_i + H) / T in fp64.
     log_p = torch.log_softmax(logits.detach().double() / temperature, dim = -1)
     H = _oracle(logits.detach(), temperature).unsqueeze(-1)
     ref = -log_p.exp() * (log_p + H) / temperature * weights.double().unsqueeze(-1)

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Security boundary tests for persistent torch.compile artifacts."""
-
 from __future__ import annotations
 
 import hashlib
@@ -32,9 +30,7 @@ def _load_module():
 
 @pytest.fixture(autouse = True)
 def _trust_ambient_tmp_ancestors(tmp_path_factory, monkeypatch):
-    """Makes dirs at and above pytest's basetemp owner-only and sticky so _is_trusted_directory depends only on each
-    test's tmp_path; otherwise a group-writable, non-sticky temp root on shared CI rejects every path and fails the
-    accept-side tests for the wrong reason"""
+    """Keeps a group-writable, non-sticky CI temp root from making every test path untrusted."""
     if os.name != "posix":
         yield
         return
@@ -106,7 +102,6 @@ def test_megacache_default_is_platform_aware_with_kill_switch(monkeypatch):
         monkeypatch.setenv("UNSLOTH_MEGA_CACHE", value)
         assert module.megacache_is_enabled() is False
 
-    # unset: on by default on POSIX (real trust checks), opt-in on non-POSIX
     monkeypatch.delenv("UNSLOTH_MEGA_CACHE", raising = False)
     monkeypatch.setattr(module.os, "name", "posix")
     assert module.megacache_is_enabled() is True
@@ -265,12 +260,11 @@ def test_non_posix_load_requires_explicit_opt_in(monkeypatch, tmp_path):
     _configure_load(monkeypatch, module, root, loaded)
     monkeypatch.setattr(module.os, "name", "nt")
 
-    # non-POSIX has no ownership/ACL safeguard, so unset stays disabled
     monkeypatch.delenv("UNSLOTH_MEGA_CACHE")
     assert module.megacache_load("disabled-model") is False
     assert loaded == []
 
-    monkeypatch.setenv("UNSLOTH_MEGA_CACHE", "1")  # explicit opt-in
+    monkeypatch.setenv("UNSLOTH_MEGA_CACHE", "1")
     assert module.megacache_load("trusted-model") is True
     assert loaded != []
 
@@ -373,7 +367,7 @@ def test_megacache_refuses_a_fifo_bundle_without_blocking(tmp_path):
     fifo = tmp_path / "bundle.fifo"
     os.mkfifo(fifo)
     os.chmod(fifo, 0o600)
-    # O_NONBLOCK stops the open hanging on a writerless FIFO, so the S_ISREG check can refuse this non-regular file
+    # O_NONBLOCK stops the open hanging on a writerless FIFO, so S_ISREG can refuse it.
     assert module._read_trusted_file(fifo, binary = True) is None
 
 
@@ -443,7 +437,7 @@ def test_megacache_save_does_not_repermission_existing_root(monkeypatch, tmp_pat
     module = _load_module()
     root = tmp_path / "shared_root"
     root.mkdir()
-    root.chmod(0o755)  # pre-existing, user-owned, not group-writable
+    root.chmod(0o755)
     data = b"artifact"
     fake_torch = types.SimpleNamespace(compiler = types.SimpleNamespace(
         load_cache_artifacts = lambda b: {},
@@ -464,7 +458,7 @@ def test_megacache_save_does_not_repermission_existing_root(monkeypatch, tmp_pat
 def test_megacache_creates_dirs_without_mutating_process_umask(monkeypatch, tmp_path):
     module = _load_module()
     real_umask = os.umask
-    previous = real_umask(0o002)  # a lax umask that must not leak to other threads
+    previous = real_umask(0o002)
     try:
         monkeypatch.setattr(module.os, "umask", lambda *a, **k: (_ for _ in ()).throw(
             AssertionError("must not mutate the process-wide umask")))
@@ -498,7 +492,6 @@ def test_megacache_save_repairs_group_writable_existing_bundle(monkeypatch, tmp_
     module._STATE["loaded_key"] = "deadbeef"
 
     assert module.megacache_save() is True
-    # the untrusted leftover must be rewritten owner-only, not skipped
     assert ((key_dir / bundle_name).stat().st_mode & 0o777) == 0o600
 
 

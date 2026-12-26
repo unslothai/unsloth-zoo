@@ -1,5 +1,4 @@
-"""Tests convert_to_gguf self-heal: a stale converter package is reinstalled into the converter's interpreter and
-retried once; never reinstalled on a real model error."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 from __future__ import annotations
 
@@ -114,7 +113,6 @@ def test_genuine_model_error_not_repaired(tmp_path, monkeypatch):
 
 
 def test_single_retry_no_infinite_loop(tmp_path, monkeypatch):
-    # Reinstall "succeeds" but the converter stays broken: stop after one retry.
     mod = _load_llama_cpp_module()
     monkeypatch.chdir(tmp_path)
     converter = _write_converter(tmp_path, '''
@@ -131,7 +129,7 @@ def test_single_retry_no_infinite_loop(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         _convert(mod, tmp_path, converter)
     assert calls["n"] == 1
-    assert (tmp_path / "calls.txt").read_text() == "xx"  # original + one retry
+    assert (tmp_path / "calls.txt").read_text() == "xx"
 
 
 def test_reinstall_raises_is_caught(tmp_path, monkeypatch):
@@ -149,7 +147,6 @@ def test_reinstall_raises_is_caught(tmp_path, monkeypatch):
 
 
 def test_non_utf8_output_does_not_crash(tmp_path, monkeypatch):
-    # Non-UTF8 bytes on stderr must surface as RuntimeError, not UnicodeDecodeError.
     mod = _load_llama_cpp_module()
     monkeypatch.chdir(tmp_path)
     converter = _write_converter(tmp_path, '''

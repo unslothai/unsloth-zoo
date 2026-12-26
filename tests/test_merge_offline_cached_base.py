@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""HF_HUB_OFFLINE: a 16bit merge with a cached base must not query the Hub, which fails offline."""
 
 from __future__ import annotations
 
@@ -39,7 +24,7 @@ def _merge_on_the_cpu(monkeypatch):
 
 
 def _reset_hub_sessions():
-    # huggingface_hub 0.x sessions opened online ignore later HF_HUB_OFFLINE; reset them.
+    # huggingface_hub 0.x sessions opened online ignore a later HF_HUB_OFFLINE.
     from huggingface_hub import utils as hub_utils
 
     reset = getattr(hub_utils, "reset_sessions", None)
@@ -49,13 +34,12 @@ def _reset_hub_sessions():
 
 @pytest.fixture(autouse = True)
 def _fresh_hub_sessions():
-    # Also after the test, so an offline session does not leak into the next test in this worker.
+    # Reset after the test too, so an offline session does not leak.
     yield
     _reset_hub_sessions()
 
 
 def _offline_cache(monkeypatch, tmp_path, base_dir, with_safetensors = True):
-    """`base_dir` laid out as the cached `main` snapshot of REPO, with offline mode on."""
     from huggingface_hub import constants
 
     cache = tmp_path / "hub"
@@ -131,7 +115,6 @@ def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path):
 
 
 def test_offline_mode_holds_after_an_online_session_was_opened(monkeypatch, tmp_path):
-    # A session opened while online must not let the offline checks below reach the network.
     from huggingface_hub.utils import get_session
 
     get_session()

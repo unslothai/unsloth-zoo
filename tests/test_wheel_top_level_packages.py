@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Only unsloth_zoo and unsloth_zoo_downloads top-level; else uninstall may delete other wheel files."""
 import os
 import sys
 
@@ -39,7 +25,7 @@ def _find_config():
 
 
 def _discover(config):
-    # PEP420PackageFinder is what auto-discovery ran, so a directory without __init__.py (tests/, scripts/) still counts as a package here.
+    # PEP420PackageFinder also counts directories without __init__.py.
     from setuptools.discovery import PEP420PackageFinder
 
     found = PEP420PackageFinder.find(
@@ -63,7 +49,6 @@ def test_config_excludes_the_shared_trees():
 
 
 def test_a_sibling_of_the_package_is_not_discovered(tmp_path):
-    # An unsloth_zoo* glob would also match unsloth_zoo_cache/ and ship it as its own top-level package, the shape this change exists to stop.
     from setuptools.discovery import PEP420PackageFinder
 
     (tmp_path / "unsloth_zoo").mkdir()

@@ -1,12 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""AST rewrite of canonical HF forwards, install_for_class opt-out, idempotency, and numeric parity."""
 
 from __future__ import annotations
 
@@ -36,7 +29,7 @@ device = get_device_type()
 gpu_available = device in ("cuda", "xpu")
 
 
-# Empties registries per test, then restores old contents; clearing on exit broke later installs.
+# Restores registries afterwards; clearing them on exit broke later installs.
 @pytest.fixture
 def fresh_install():
     from unsloth_zoo.fused_losses import forward_install as fi
@@ -108,7 +101,7 @@ def test_ast_rewriter_matches_keyword_form():
         and node.func.attr == "loss_function"
         for node in ast.walk(ast.parse(new_src))
     ) == 1
-    # Labels branch has RETURN_LOGITS opt-in; RETURN_HIDDEN_STATES is handled in unsloth_zoo/compiler.py.
+    # RETURN_HIDDEN_STATES is handled in unsloth_zoo/compiler.py.
     assert "UNSLOTH_RETURN_LOGITS" in new_src
     assert "UNSLOTH_RETURN_HIDDEN_STATES" not in new_src
 
@@ -144,7 +137,7 @@ def forward(self, input_ids=None, labels=None, **kwargs):
 
 
 def test_ast_rewriter_declines_when_logits_rebound():
-    # Cohere-style logit rescale after lm_head: dropping lm_head call leaves logits undefined; refuse.
+    # Cohere-style logit rescale: dropping the lm_head call leaves logits undefined, so refuse.
     from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source
     new_src, cap = rewrite_forward_source(COHERE_REBINDING_SRC)
     assert new_src is None
@@ -168,8 +161,7 @@ def forward(self, input_ids=None, labels=None, **kwargs):
 
 
 def test_ast_rewriter_declines_when_intermediate_touches_logits():
-    # Gemma-style softcap mutates logits after lm_head; a wholesale rewrite would skip it and feed uncapped logits to
-    # the fused loss, so refuse; the backstop handles it.
+    # Gemma-style softcap: a rewrite would feed uncapped logits to the fused loss.
     from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source
     new_src, cap = rewrite_forward_source(GEMMA_SOFTCAP_SRC)
     assert new_src is None
@@ -189,7 +181,7 @@ def forward(self, input_ids=None, labels=None, backbone_labels=None, **kwargs):
 
 
 def test_ast_rewriter_declines_when_labels_aliased():
-    # CSM-style: gates on labels but passes an aliased name to loss_function, so refuse (wrong tensor).
+    # CSM passes aliased labels to loss_function; rewriting would use the wrong tensor.
     from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source
     new_src, cap = rewrite_forward_source(CSM_ALIASED_LABELS_SRC)
     assert new_src is None
@@ -211,7 +203,7 @@ def forward(self, input_ids=None, labels=None, **kwargs):
 
 
 def test_ast_rewriter_declines_non_trivial_labels_branch():
-    # MoE auxiliary loss in the labels branch would be silently dropped by a wholesale rewrite; refuse.
+    # A rewrite would silently drop the MoE auxiliary loss in the labels branch.
     from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source
     new_src, cap = rewrite_forward_source(MULTISTMT_LABEL_BRANCH_SRC)
     assert new_src is None
@@ -234,7 +226,6 @@ def forward(self, input_ids=None, labels=None, **kwargs):
 
 
 def test_ast_rewriter_forwards_explicit_extra_kwargs():
-    # Bloom-style explicit num_items_in_batch kwarg, no **kwargs unpack: the rewrite must preserve it.
     from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source
     new_src, cap = rewrite_forward_source(EXTRA_LOSS_KW_SRC)
     assert new_src is not None
@@ -247,11 +238,7 @@ _SYNTH_COUNTER = 0
 
 
 def _make_synthetic_class(forward_src: str, name: str = "SyntheticForCausalLM"):
-    """Build a class whose forward source is recoverable via inspect.getsource.
-
-    getsource relies on linecache, so register a unique synthetic file name and
-    compile through it (exec'd funcs without a file backing raise OSError).
-    """
+    """getsource reads linecache, so register a synthetic file and compile through it."""
     import linecache
     global _SYNTH_COUNTER
     _SYNTH_COUNTER += 1
@@ -270,7 +257,6 @@ def _make_synthetic_class(forward_src: str, name: str = "SyntheticForCausalLM"):
 
 
 def test_install_noop_when_disabled(fresh_install, monkeypatch):
-    # On by default; UNSLOTH_FUSED_FORWARD=0 is the explicit opt-out.
     monkeypatch.setenv("UNSLOTH_FUSED_FORWARD", "0")
     cls = _make_synthetic_class(CANONICAL_KW_SRC)
     original = cls.forward
@@ -293,7 +279,7 @@ def test_install_skips_ineligible_name(fresh_install, enable_env):
 
 
 def test_install_skips_for_conditional_generation(fresh_install, enable_env):
-    # *ForConditionalGeneration uses aligned labels; the causal-shift kernel is off by one, so skip them.
+    # *ForConditionalGeneration uses aligned labels; the causal-shift kernel would be off by one.
     cls = _make_synthetic_class(CANONICAL_KW_SRC, name="SyntheticForConditionalGeneration")
     original = cls.forward
     assert fresh_install.install_for_class(cls) is False
@@ -313,7 +299,6 @@ def forward(self, input_ids=None, labels=None, **kwargs):
 
 
 def test_install_skips_composite_head(fresh_install, enable_env):
-    # BigBird-style self.cls is a composite head, not a Linear; reject heads outside _LINEAR_HEAD_ATTRS.
     cls = _make_synthetic_class(COMPOSITE_HEAD_SRC, name="SyntheticForCausalLM")
     original = cls.forward
     assert fresh_install.install_for_class(cls) is False
@@ -379,7 +364,6 @@ def test_audit_dump(fresh_install, enable_env):
 
 
 def _toy_forward_src():
-    # Mirrors the canonical HF template enough to be rewriter-eligible.
     return """
 def forward(self, hidden_states, labels=None, **kwargs):
     logits = self.lm_head(hidden_states)
@@ -497,11 +481,9 @@ def test_rewritten_forward_loss_matches_reference(fresh_install, enable_env):
     fused_loss, fused_logits = cls.forward(instance, hidden, labels=labels)
     fused_loss_value = float(fused_loss.detach().cpu().item())
 
-    # Loss should match the reference to within bf16 -> fp32 rounding noise.
     assert abs(fused_loss_value - ref_loss_value) < 0.05, (
         f"fused loss {fused_loss_value} diverged from reference {ref_loss_value}"
     )
-    # logits slot becomes the EMPTY_LOGITS sentinel under fused path.
     assert fused_logits.numel() == 0
 
 
@@ -530,7 +512,7 @@ def test_fused_kernel_respects_ignore_index():
 
 
 def test_fused_kernel_accepts_int_n_items():
-    # Trainer passes an int num_items_in_batch; promote to a tensor before the .numel()/.ravel() guard.
+    # Trainer passes an int num_items_in_batch.
     torch = pytest.importorskip("torch")
     if not gpu_available:
         pytest.skip("fused CE kernel requires a CUDA or XPU device")
@@ -543,19 +525,17 @@ def test_fused_kernel_accepts_int_n_items():
 
     loss = unsloth_fused_ce_loss(
         trainer=None, hidden_states=hidden, lm_head_weight=weight, lm_head_bias=None,
-        labels=labels, torch_compile=False, n_items=3,  # int, not tensor
+        labels=labels, torch_compile=False, n_items=3,
     )
     assert torch.isfinite(loss), f"loss not finite with int n_items: {loss}"
 
 
 def _ce_reference(hidden, lm_head, labels, shift_labels=None, n_items=None,
                   ignore_index=-100, label_smoothing=0.0):
-    """F.cross_entropy on materialised logits; mirrors HF ForCausalLMLoss, shifting unless shift_labels."""
     import torch
     logits = torch.nn.functional.linear(hidden, lm_head.weight,
                                         getattr(lm_head, "bias", None))
     if shift_labels is None:
-        # Standard causal shift: predict token t+1 from position t.
         target = torch.full_like(labels, ignore_index)
         target[..., :-1] = labels[..., 1:]
     else:
@@ -584,7 +564,7 @@ def test_adapter_auto_shift_matches_F_cross_entropy():
     hidden = torch.randn(B, T, H, device=device, dtype=torch.float32, requires_grad=True)
     lm_head = torch.nn.Linear(H, V, bias=False).to(device).float()
     labels = torch.randint(0, V, (B, T), device=device)
-    labels[0, 5:8] = -100  # sprinkle ignore_index
+    labels[0, 5:8] = -100
 
     fused = unsloth_fused_lm_head_loss(hidden, lm_head, labels, vocab_size=V)
     ref = _ce_reference(hidden, lm_head, labels)
@@ -604,7 +584,6 @@ def test_adapter_pre_shifted_tensor_matches_F_cross_entropy():
     hidden = torch.randn(B, T, H, device=device, dtype=torch.float32, requires_grad=True)
     lm_head = torch.nn.Linear(H, V, bias=False).to(device).float()
     labels = torch.randint(0, V, (B, T), device=device)
-    # Simulates trl padding_free: labels shifted left by 1, last position -100, same shape as logits.
     shift = torch.full_like(labels, -100)
     shift[..., :-1] = labels[..., 1:]
 
@@ -627,9 +606,8 @@ def test_adapter_shift_labels_false_matches_F_cross_entropy():
     B, T, H, V = 2, 32, 64, 128
     hidden = torch.randn(B, T, H, device=device, dtype=torch.float32, requires_grad=True)
     lm_head = torch.nn.Linear(H, V, bias=False).to(device).float()
-    # Pre-shifted labels with shift False: the kernel must not shift again and uses them as the target.
     target = torch.randint(0, V, (B, T), device=device)
-    target[..., -1] = -100  # canonical pre-shift fills last position
+    target[..., -1] = -100
     fused = unsloth_fused_lm_head_loss(
         hidden, lm_head, labels=target, vocab_size=V, shift_labels=False,
     )
@@ -650,9 +628,8 @@ def test_adapter_num_items_in_batch_divides_correctly():
     hidden = torch.randn(B, T, H, device=device, dtype=torch.float32, requires_grad=True)
     lm_head = torch.nn.Linear(H, V, bias=False).to(device).float()
     labels = torch.randint(0, V, (B, T), device=device)
-    labels[:, :2] = -100  # pad-like prefix
+    labels[:, :2] = -100
 
-    # Token count after causal shift: only positions whose shifted target is not ignore_index count.
     target = torch.full_like(labels, -100)
     target[..., :-1] = labels[..., 1:]
     n_items = int((target != -100).sum().item())
@@ -712,7 +689,6 @@ def _toy_instance(cls, dtype, V=64, H=32):
 def test_rewritten_forward_returns_real_logits_when_env_set(
     fresh_install, enable_env, monkeypatch,
 ):
-    # With labels, UNSLOTH_RETURN_LOGITS=1: real logits, loss via self.loss_function, one lm_head matmul.
     torch = pytest.importorskip("torch")
     if not gpu_available:
         pytest.skip("requires CUDA or XPU")
@@ -755,7 +731,6 @@ def test_rewritten_forward_returns_real_logits_when_env_set(
 def test_rewritten_forward_default_labels_branch_yields_empty_logits(
     fresh_install, enable_env, monkeypatch,
 ):
-    # Env unset: labels branch returns EMPTY_LOGITS, skipping the lm_head matmul on the hot path.
     torch = pytest.importorskip("torch")
     if not gpu_available:
         pytest.skip("requires CUDA or XPU")

@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Apple Silicon triton stub must seed each real-triton class name as a real class: torch >= 2.10 isinstance()s
-triton.runtime.jit.JITFunction, and a _Noop instance raises TypeError; with triton absent torch falls back to
-NoneType, but the stub's import succeeds."""
+"""torch >= 2.10 isinstance()s triton's JITFunction, so stub class names must be real classes."""
 
 from __future__ import annotations
 
@@ -34,7 +19,6 @@ STUB_PATH = REPO_ROOT / "unsloth_zoo" / "stubs" / "triton_stub.py"
 
 
 def _load_stub_module():
-    """Load triton_stub.py standalone, without importing unsloth_zoo itself."""
     spec = importlib.util.spec_from_file_location("_triton_stub_under_test", STUB_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -42,7 +26,6 @@ def _load_stub_module():
     return module
 
 
-# Real triton's class-valued public surface, per module.
 _TRITON_CLASSES = {
     "triton.runtime.jit": ["JITFunction", "JITCallable", "KernelInterface",
                            "KernelParam", "MockTensor", "TensorWrapper"],
@@ -78,7 +61,6 @@ def test_seeded_symbols_are_real_classes(module_path, names):
     for name in names:
         attr = getattr(module, name)
         assert isinstance(attr, type), f"{module_path}.{name} is {attr!r}, not a class"
-        # The check that actually crashed torch.
         assert isinstance(object(), attr) is False
 
 
@@ -92,7 +74,6 @@ def test_error_symbols_are_catchable(name):
 
 
 def test_stub_classes_stay_permissive():
-    """Seeding must not cost the stub its permissive attribute access."""
     stub = _load_stub_module()
     assert isinstance(stub.JITFunction.anything_unknown, stub._Noop)
     assert isinstance(stub.JITFunction().anything_unknown, stub._Noop)
@@ -120,8 +101,7 @@ _SUBPROCESS = textwrap.dedent(
 )
 
 
-# inductor's two other class-sensitive uses, verbatim from torch main: triton_compat imports IntelGPUError which
-# triton_heuristics catches; _interpret_args_grid isinstance()s InterpretedFunction.
+# These are inductor's class-sensitive uses, verbatim from torch main.
 _INDUCTOR_SUBPROCESS = textwrap.dedent(
     """
     import importlib.util, sys
@@ -168,7 +148,6 @@ def _torch_flop_counter_imports_jitfunction() -> bool:
 
 
 def test_flop_counter_imports_under_the_stub():
-    """torch.utils.flop_counter must import with the stub installed."""
     pytest.importorskip("torch")
     if not _torch_flop_counter_imports_jitfunction():
         pytest.skip("this torch does not import triton.runtime.jit.JITFunction")
@@ -180,7 +159,6 @@ def test_flop_counter_imports_under_the_stub():
 
 
 def test_triton_key_is_a_string():
-    """Inductor calls triton_key() for every compile's cache key; a _Noop raises there."""
     stub = _load_stub_module()
     for module in (stub.runtime.cache, stub.compiler.compiler):
         key = module.triton_key()
@@ -211,7 +189,6 @@ _COMPILE_SUBPROCESS = textwrap.dedent(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Inductor CPU needs MSVC on PATH on Windows")
 def test_torch_compile_on_cpu_under_the_stub():
-    """With the stub installed (MLX hosts), CPU torch.compile must still build and run."""
     pytest.importorskip("torch")
     import shutil
     if not any(shutil.which(cc) for cc in ("g++", "clang++", "c++")):

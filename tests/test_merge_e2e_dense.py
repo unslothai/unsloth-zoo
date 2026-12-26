@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Dense LoRA merge to 16bit: adapted == base + scale*(B@A); untargeted tensors stay byte-identical."""
 
 from __future__ import annotations
 
@@ -42,13 +27,11 @@ def test_dense_merge(family, scenario, tmp_path):
 
 @pytest.mark.parametrize("family", DENSE)
 def test_dense_merge_bf16(family, tmp_path):
-    """bf16 output: pass-through stays byte-identical, adapted within bf16 tol."""
     _skip_if_missing(family)
     H.run_case(family, "full", str(tmp_path), dtype=torch.bfloat16)
 
 
 def test_dense_per_module_alpha_rank_pattern(tmp_path):
-    """The merge must read alpha and rank per module, not one global lora_alpha/r."""
     _skip_if_missing("llama")
     H.run_case(
         "llama", "full", str(tmp_path),
@@ -58,6 +41,5 @@ def test_dense_per_module_alpha_rank_pattern(tmp_path):
 
 
 def test_dense_forced_multishard(tmp_path):
-    """Tiny max_shard_size forces multiple shards and an index; catches stale-shard and index mismatch."""
     _skip_if_missing("llama")
     H.run_case("llama", "full", str(tmp_path), max_shard_size="40KB")

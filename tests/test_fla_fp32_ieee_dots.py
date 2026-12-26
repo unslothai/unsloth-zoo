@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""float32 gated delta takes IEEE float32 dots: with Triton's default TF32 the decay gradient (dg -> A_log, dt_bias,
-in_proj_a) of fla's chunk_gated_delta_rule was wrong on strongly decaying heads (32x the fp64 value on B200)."""
+"""TF32 dots gave wrong decay gradients in fla's chunk_gated_delta_rule on strongly decaying heads."""
 
 import os
 import types
@@ -47,7 +33,7 @@ def _install_on(fake_fwd, fake_bwd):
     sys.modules[mod.__name__] = mod
     try:
         assert fla_vendor._install_fp32_ieee_dots()
-        assert fla_vendor._install_fp32_ieee_dots()   # idempotent: wrapped once
+        assert fla_vendor._install_fp32_ieee_dots()
         return mod
     finally:
         if saved is None:
@@ -73,17 +59,16 @@ def test_wrapper_sets_ieee_only_for_cuda_float32(monkeypatch):
     mod.chunk_gated_delta_rule_fwd(_Tensor(torch.bfloat16))
     mod.chunk_gated_delta_rule_fwd(_Tensor(torch.float32, is_cuda=False))
     assert seen == ["ieee", "ieee", None, None]
-    assert "TRITON_F32_DEFAULT" not in os.environ   # restored after the call
-    monkeypatch.setenv("TRITON_F32_DEFAULT", "tf32x3")   # an explicit choice wins
+    assert "TRITON_F32_DEFAULT" not in os.environ
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "tf32x3")
     mod.chunk_gated_delta_rule_fwd(_Tensor(torch.float32))
     monkeypatch.delenv("TRITON_F32_DEFAULT")
-    monkeypatch.setenv("UNSLOTH_FLA_FP32_TF32", "1")     # opt out
+    monkeypatch.setenv("UNSLOTH_FLA_FP32_TF32", "1")
     mod.chunk_gated_delta_rule_fwd(_Tensor(torch.float32))
     assert seen[-2:] == ["tf32x3", None]
 
 
 def _recurrent_reference(q, k, v, g, beta):
-    """Gated delta rule, token by token, in float64 (q / k L2-normalised, q scaled by 1/sqrt(K))."""
     import torch
     q = torch.nn.functional.normalize(q, dim=-1) * q.shape[-1] ** -0.5
     k = torch.nn.functional.normalize(k, dim=-1)
@@ -105,7 +90,7 @@ def test_float32_decay_gradient_matches_float64():
         pytest.skip("needs a CUDA GPU with TF32 (sm80+)")
     if not fla_vendor._vendored_injection_supported():
         pytest.skip("vendored fla kernels need CUDA + torch>=2.7 + triton>=3.3")
-    fla_vendor.patch_vendor_fla()   # what importing unsloth_zoo runs: inject + install the call-site patches
+    fla_vendor.patch_vendor_fla()
     import fla
     if getattr(fla, fla_vendor._VENDORED_MARK, False) is not True:
         pytest.skip("vendored fla injection failed on this host")
@@ -131,20 +116,19 @@ def test_float32_decay_gradient_matches_float64():
         q_, k_, v_, g=g_, beta=b_, use_qk_l2norm_in_kernel=True)[0], torch.float32)
     o_rel = ((o - o_ref).norm() / o_ref.norm()).item()
     da_rel = ((da - da_ref).norm() / da_ref.norm()).item()
-    # TF32 dots: o about 1.5e-3, da about 1 to 30 (strong decay); IEEE: o about 1e-6, da about 1e-3.
     assert o_rel < 1e-4 and da_rel < 1e-2, {"o_rel": o_rel, "da_rel": da_rel}
 
 
 def test_fla_flash_qla_dispatch_defaults_off(monkeypatch):
-    # fla >= 0.6 sends grad-free SM120 calls (a no-grad checkpoint forward) to FlashQLA and the recompute to Triton.
+    # fla >= 0.6 sends grad-free SM120 calls to FlashQLA and the recompute to Triton.
     for key in ("FLA_FLASH_QLA", "UNSLOTH_GDN_BACKEND"):
         monkeypatch.delenv(key, raising=False)
     fla_vendor.patch_vendor_fla()
     assert os.environ.get("FLA_FLASH_QLA") == "0"
-    monkeypatch.setenv("FLA_FLASH_QLA", "1")   # an explicit choice wins
+    monkeypatch.setenv("FLA_FLASH_QLA", "1")
     fla_vendor.patch_vendor_fla()
     assert os.environ["FLA_FLASH_QLA"] == "1"
     monkeypatch.delenv("FLA_FLASH_QLA")
-    monkeypatch.setenv("UNSLOTH_GDN_BACKEND", "flashqla")   # Unsloth's own FlashQLA routing: left alone
+    monkeypatch.setenv("UNSLOTH_GDN_BACKEND", "flashqla")
     fla_vendor.patch_vendor_fla()
     assert "FLA_FLASH_QLA" not in os.environ

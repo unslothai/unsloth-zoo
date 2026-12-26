@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""UNSLOTH_MOE_EXPERT_CACHE lifetime, staleness, capture and OOM rules, simulated on CPU."""
 import gc
 import types
 
@@ -26,7 +12,7 @@ GiB = 2**30
 
 
 def _qparam():
-    """A frozen packed stand-in with a QuantState-like object (in-place edits bump real version counters)."""
+    """In-place edits of this QuantState stand-in bump real version counters."""
     p = torch.nn.Parameter(torch.zeros(16, dtype = torch.uint8), requires_grad = False)
     p.quant_state = types.SimpleNamespace(
         absmax = torch.ones(4), code = torch.linspace(-1, 1, 16), offset = None, state2 = None,
@@ -52,9 +38,15 @@ def mem(monkeypatch):
     ec.clear_expert_cache()
 
 
+def _measure_then_offer(p, w):
+    ec.expert_cache_offer(p, w)
+    for _ in range(ec.ARM_AFTER_STEPS):
+        ec.note_training_step()
+    ec.expert_cache_offer(p, w)
+
+
 def _admit(p, w):
-    for _ in range(ec.ADMIT_AFTER):
-        ec.expert_cache_offer(p, w)
+    _measure_then_offer(p, w)
     assert ec.expert_cache_lookup(p) is w
 
 
@@ -153,8 +145,7 @@ def test_inference_tensor_not_admitted(mem):
     p = _qparam()
     with torch.inference_mode():
         w = torch.zeros(4, dtype = torch.bfloat16)
-    for _ in range(ec.ADMIT_AFTER + 1):
-        ec.expert_cache_offer(p, w)
+    _measure_then_offer(p, w)
     assert ec.expert_cache_lookup(p) is None
 
 
@@ -167,25 +158,26 @@ def test_dtype_change_replaces_entry(mem):
 
 
 def test_offer_does_not_count_the_offered_stack_twice(mem):
-    # free is measured with the decoded stack already allocated: 2.5 GiB free >= 2 GiB margin admits a 1 GiB stack.
+    # Free is measured with the decoded stack allocated: 2.5 GiB >= 2 GiB margin admits 1 GiB.
     p = _qparam()
     w = _stack(1)
     mem["free_base"] = int(2.5 * GiB)
-    for _ in range(ec.ADMIT_AFTER):
-        ec.expert_cache_offer(p, w)
+    _measure_then_offer(p, w)
     assert ec.EXPERT_CACHE_STATS["admits"] == 1 and ec.EXPERT_CACHE_STATS["declined"] == 0
 
 
-def test_oom_clear_keeps_the_uncached_baseline(mem):
+def test_oom_clear_stops_admitting(mem):
     p = _qparam()
     _admit(p, _stack(10))
-    mem["peak"] = 20 * GiB + 10 * GiB    # the allocator peak now includes the cache
     ec.clear_expert_cache(oom = True)
-    q = _qparam()
+    assert ec.expert_cache_lookup(p) is None
     w = _stack(10)
-    for _ in range(ec.ADMIT_AFTER):
-        ec.expert_cache_offer(q, w)
-    assert ec.expert_cache_lookup(q) is w   # budget 40 - 20 - 2 = 18 GiB, not 40 - 30 - 2 = 8
+    for _ in range(3):
+        ec.expert_cache_offer(p, w)
+        ec.note_training_step()
+    assert ec.expert_cache_lookup(p) is None and ec._cached_bytes() == 0
+    ec.clear_expert_cache()     # an explicit clear measures again
+    _admit(p, w)
 
 
 def test_oom_retry_clears_then_retries(mem):
@@ -225,6 +217,8 @@ def test_selective_decode_and_cast_recover_from_oom(mem, monkeypatch):
     assert mu._dequantize_bnb4bit_experts(p, slice(0, 1)) is not None
     assert n["sel"] == 2 and ec.EXPERT_CACHE_STATS["oom_clears"] == 1
 
+    # After an OOM clear, nothing is admitted until an explicit clear_expert_cache().
+    ec.clear_expert_cache()
     q = _qparam()
     _admit(q, _stack())
 
@@ -261,8 +255,6 @@ def test_fused_probe_checks_dtype(mem, monkeypatch):
     assert mu._expert_cache_get(cache, p, torch.bfloat16, count = False) is not None
     assert ec.EXPERT_CACHE_STATS["hits"] == hits
 
-
-# ---- NF4 auto op policy ------------------------------------------------------------------------------------------
 
 def _nf():
     pytest.importorskip("triton")
@@ -366,8 +358,7 @@ def test_gpt_oss_decode_oom_keeps_kernels(monkeypatch):
 
 
 def test_capture_on_the_operands_gpu_is_seen_when_another_gpu_is_current(monkeypatch):
-    """`is_current_stream_capturing` only asks the current device: a capture running on the operand's GPU (1) while
-    GPU 0 is current must still refuse cache lookup and admission."""
+    """is_current_stream_capturing only asks the current device, but the capture can run on GPU 1."""
     import contextlib
     import torch
     from unsloth_zoo.temporary_patches import moe_expert_cache as mc

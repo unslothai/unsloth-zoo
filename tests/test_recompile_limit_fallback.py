@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fullgraph=True: exhaustion (FailOnRecompileLimitHit) runs eager; real graph breaks raise."""
 
 import contextlib
 import sys
@@ -31,9 +16,7 @@ from unsloth_zoo.temporary_patches.utils import (  # noqa: E402
 
 import torch._dynamo.exc as _dynamo_exc  # noqa: E402
 
-# Dynamo names differ across torch>=2.4,<2.13: 2.4 has none, 2.5 only CacheLimitExceeded, 2.6+ RecompileLimitExceeded
-# and FailOnRecompileLimitHit; importing one by name would kill collection on a supported torch, so use getattr as
-# _recompile_limit_errors does.
+# Dynamo limit-error names differ across torch versions.
 _LIMIT_ERROR = next(
     (
         e for e in (
@@ -45,7 +28,7 @@ _LIMIT_ERROR = next(
     None,
 )
 
-# Torch 2.4-2.6 have only cache_size_limit; config.patch raises on keys the torch lacks.
+# Torch 2.4-2.6 have only cache_size_limit; config.patch raises on keys torch lacks.
 _LIMIT_KEYS = (
     ("recompile_limit", "accumulated_recompile_limit")
     if hasattr(torch._dynamo.config, "recompile_limit")
@@ -60,9 +43,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse = True)
 def _an_unspent_recompile_budget():
-    """Wrappers share one process-wide budget: _bump_recompile_limits counts borrows in _GLOBAL_BUMPS up to
-    _MAX_TOTAL_RECOMPILE_LIMIT_BUMPS, returned only once all settle to eager; a leaked borrow makes later tests
-    order-dependent, so each test gets it back."""
+    """The bump budget is process-wide; a leaked borrow makes later tests order-dependent."""
     utils = sys.modules["unsloth_zoo.temporary_patches.utils"]
     config = torch._dynamo.config
     # Save all names the bump writes, or the two budget views disagree after restore.
@@ -78,7 +59,6 @@ def _an_unspent_recompile_budget():
     utils._GLOBAL_BUMPS = 0
     utils._ORIGINAL_RECOMPILE_LIMITS.clear()
     utils._BUMPED_RECOMPILE_LIMITS.clear()
-    # Set the budget to _PRISTINE_LIMITS so no leaked value from an earlier file is inherited.
     for key, value in _PRISTINE_LIMITS.items():
         setattr(config, key, value)
     try:
@@ -123,23 +103,20 @@ def test_recompile_limit_falls_back_instead_of_raising():
     c, e, calls = _pair(_LIMIT_ERROR("recompile_limit reached"))
     w = _fall_back_to_eager_on_recompile_limit(c, e, "M.forward")
     assert w(3) == 6
-    # Second attempt gets a raised budget; a checkpoint pack can finish compiled, then eager.
     assert calls == {"c": 2, "e": 1}
 
 
 def test_the_fallback_latches():
-    """Do not retry per call: pack and recompute run under different guards, so latch instead."""
+    """Latch rather than retry per call: pack and recompute run under different guards."""
     c, e, calls = _pair(_LIMIT_ERROR("recompile_limit reached"))
     w = _fall_back_to_eager_on_recompile_limit(c, e, "M.forward")
     for _ in range(5):
         assert w(1) == 2
-    # One failing attempt plus the single bumped retry, and nothing after the latch: the compiler is not consulted again.
     assert calls["c"] == 2, "the compiler must not be re-entered after the latch"
     assert calls["e"] == 5
 
 
 def test_the_latch_is_per_wrapper_not_global():
-    """Two separately wrapped functions must not knock each other eager."""
     c1, e1, calls1 = _pair(_LIMIT_ERROR("recompile_limit reached"))
     c2, e2, calls2 = _pair()
     w1 = _fall_back_to_eager_on_recompile_limit(c1, e1, "A.forward")
@@ -191,7 +168,7 @@ def test_signature_and_metadata_survive():
 
 
 def test_unwrapping_still_reaches_the_eager_function():
-    # patch_function unwraps anything carrying get_compiler_config via __wrapped__, so double-patching must not nest compiles.
+    # patch_function unwraps get_compiler_config carriers via __wrapped__, so compiles must not nest.
     c, e, _ = _pair()
     c.get_compiler_config = lambda: {}
     w = _fall_back_to_eager_on_recompile_limit(c, e, "M.forward")
@@ -206,7 +183,6 @@ def test_compiled_callable_stays_reachable():
 
 
 def test_no_wrapper_when_torch_exposes_no_such_errors(monkeypatch):
-    # Returned as is only if recompile, checkpoint-hook and Inductor errors are empty.
     import unsloth_zoo.temporary_patches.utils as u
     monkeypatch.setattr(u, "_recompile_limit_errors", lambda: ())
     monkeypatch.setattr(u, "_disabled_hook_graph_break_error", lambda: ())
@@ -216,7 +192,6 @@ def test_no_wrapper_when_torch_exposes_no_such_errors(monkeypatch):
 
 
 def test_wrapper_is_added_for_the_graph_break_alone(monkeypatch):
-    """A torch with Unsupported but no recompile-limit names still gets the fallback, since the disabled-hook collision can still happen there."""
     import unsloth_zoo.temporary_patches.utils as u
     monkeypatch.setattr(u, "_recompile_limit_errors", lambda: ())
     c, e, _ = _pair()
@@ -226,14 +201,12 @@ def test_wrapper_is_added_for_the_graph_break_alone(monkeypatch):
 
 
 def test_no_version_specific_dynamo_name_is_imported_at_module_level():
-    """Names vary in torch>=2.4,<2.13 (2.4: none, 2.5: CacheLimitExceeded), so use getattr."""
     src = Path(__file__).read_text(encoding = "utf-8")
     for name in ("FailOnRecompileLimitHit", "RecompileLimitExceeded", "CacheLimitExceeded"):
         assert f"import {name}" not in src, f"{name} must be looked up with getattr"
 
 
 def test_the_dynamo_limit_keys_exist_on_this_torch():
-    """Limit key names must match the installed torch: a hardcoded spelling would error on torch 2.4 to 2.6 rather than run the cache-exhaustion test."""
     for key in _LIMIT_KEYS:
         assert hasattr(torch._dynamo.config, key), key
 
@@ -244,15 +217,12 @@ def test_the_dynamo_limit_keys_exist_on_this_torch():
     "recompile_limit reached",
 ])
 def test_cache_exhaustion_reported_as_a_bare_unsupported_falls_back(message):
-    """torch 2.4 has no cache-limit exception: exhaustion is a plain Unsupported, so re-raising ends
-    the run; 2.5-2.6 reach the same only with skip_code_recursive_on_cache_limit_hit off."""
+    """torch 2.4 reports cache exhaustion as a plain Unsupported."""
     from torch._dynamo.exc import Unsupported
     c, e, calls = _pair(Unsupported(message))
     w = _fall_back_to_eager_on_recompile_limit(c, e, "M.forward")
     assert w(3) == 6
-    # Second attempt gets a raised budget; a checkpoint pack can finish compiled, then eager.
     assert calls == {"c": 2, "e": 1}
-    # And it latches, like every other fallback reason.
     assert w(3) == 6
     assert calls["c"] == 2
 
@@ -274,7 +244,7 @@ def test_only_fullgraph_patches_get_the_wrapper():
 
 
 def test_real_cache_exhaustion_completes_with_correct_numerics():
-    """The synthetic raises prove the wrapper; this exhausts a real Dynamo cache via a per-instance python int attribute, which Dynamo guards on by value."""
+    """A per-instance int attribute is guarded by value, so it exhausts a real Dynamo cache."""
     from unsloth_zoo.temporary_patches.utils import patch_function
 
     class M(torch.nn.Module):
@@ -316,7 +286,6 @@ if __name__ == "__main__":
 
 @contextlib.contextmanager
 def _hard_failure(enabled):
-    """Sets whichever of fail_on_recompile_limit_hit or fail_on_cache_limit_hit this torch has and restores it; 2.6 has only the latter, so a fixed name fails there."""
     import torch._dynamo.config as config
 
     names = [n for n in ("fail_on_recompile_limit_hit", "fail_on_cache_limit_hit")
@@ -324,7 +293,7 @@ def _hard_failure(enabled):
     if not names:
         pytest.skip("this torch has no recompile-limit hard-failure flag")
     previous = {n: getattr(config, n) for n in names}
-    # Write one name: on 2.7+ the second is an alias of the first, so writing both would just set the same value twice.
+    # On 2.7+ the second name is an alias of the first, so write only one.
     setattr(config, names[0], enabled)
     try:
         yield
@@ -334,13 +303,12 @@ def _hard_failure(enabled):
 
 
 def test_the_hard_failure_flag_is_respected():
-    """Fullgraph and the flag raise the same exception, so read fail_on_recompile_limit_hit."""
+    """Fullgraph and the flag raise the same exception, so the flag itself must be read."""
     c, e, calls = _pair(_LIMIT_ERROR("recompile_limit reached"))
     w = _fall_back_to_eager_on_recompile_limit(c, e, "M.forward")
     with _hard_failure(True):
         with pytest.raises(_LIMIT_ERROR):
             w(3)
-    # Nothing latched either, or a later call would silently go eager.
     assert calls == {"c": 1, "e": 0}
 
 
@@ -349,12 +317,10 @@ def test_the_flag_being_off_keeps_the_fallback():
         c, e, calls = _pair(_LIMIT_ERROR("recompile_limit reached"))
         w = _fall_back_to_eager_on_recompile_limit(c, e, "M.forward")
         assert w(3) == 6
-    # Second attempt gets a raised budget; a checkpoint pack can finish compiled, then eager.
     assert calls == {"c": 2, "e": 1}
 
 
 def test_a_torch_without_the_flag_still_falls_back():
-    """2.6 spells it fail_on_cache_limit_hit, and some builds have neither."""
     from unsloth_zoo.temporary_patches.utils import _wants_hard_recompile_failure
     import torch._dynamo.config as config
 
@@ -371,7 +337,6 @@ def test_a_torch_without_the_flag_still_falls_back():
 
 
 def test_an_unrelated_error_from_the_retry_is_not_swallowed():
-    """Only recompile-limit errors go eager; a model error in a retry would run the call twice."""
     calls = {"c": 0, "e": 0}
     boom = RuntimeError("a real model failure, not a compiler one")
 
@@ -390,13 +355,10 @@ def test_an_unrelated_error_from_the_retry_is_not_swallowed():
         with pytest.raises(RuntimeError, match = "a real model failure"):
             w(3)
 
-    # Two compiled attempts, and eager never ran: the caller sees its own error.
     assert calls == {"c": 2, "e": 0}
 
 
 def test_the_recompile_budget_is_bounded_and_handed_back():
-    """Budgets are process-global, so a per-wrapper cap bounds nothing: without a shared cap and a restore, the limit
-    stays hundreds higher for every unrelated compiled function."""
     from unsloth_zoo.temporary_patches import utils as u
     import torch._dynamo.config as config
 
@@ -405,7 +367,6 @@ def test_the_recompile_budget_is_bounded_and_handed_back():
     saved_global, saved_orig = u._GLOBAL_BUMPS, dict(u._ORIGINAL_RECOMPILE_LIMITS)
     u._GLOBAL_BUMPS, u._ORIGINAL_RECOMPILE_LIMITS = 0, {}
     try:
-        # Far more attempts than the cap allows, as many wrappers would make.
         granted = sum(bool(u._bump_recompile_limits()) for _ in range(50))
         assert granted == u._MAX_TOTAL_RECOMPILE_LIMIT_BUMPS, granted
         raised = getattr(config, name)
@@ -413,7 +374,6 @@ def test_the_recompile_budget_is_bounded_and_handed_back():
 
         assert u._restore_recompile_limits() >= 1
         assert getattr(config, name) == before
-        # And the allowance is available again for the next model.
         assert u._GLOBAL_BUMPS == 0
     finally:
         setattr(config, name, before)
@@ -421,7 +381,6 @@ def test_the_recompile_budget_is_bounded_and_handed_back():
 
 
 def test_exhausting_the_budget_takes_the_other_borrowers_with_it():
-    """Borrowers switch together (one checkpoint spans many fns); non-borrowers stay compiled."""
     from unsloth_zoo.temporary_patches import utils as u
 
     borrower_calls = {"c": 0, "e": 0}
@@ -444,21 +403,17 @@ def test_exhausting_the_budget_takes_the_other_borrowers_with_it():
         second = _fall_back_to_eager_on_recompile_limit(borrower, borrower_eager,
                                                         "B.forward")
         bystander = _fall_back_to_eager_on_recompile_limit(s_c, s_e, "C.forward")
-        # Both borrowers exhaust; the bystander never fails.
         first(1)
-        u._GLOBAL_BUMPS = u._MAX_TOTAL_RECOMPILE_LIMIT_BUMPS   # budget gone
+        u._GLOBAL_BUMPS = u._MAX_TOTAL_RECOMPILE_LIMIT_BUMPS
         second(1)
 
     assert second._unsloth_fallback_state["eager"] is True
-    # first borrowed budget earlier, so it comes along.
     assert first._unsloth_fallback_state["eager"] is True
-    # The bystander never bumped, so it stays compiled.
     assert bystander._unsloth_fallback_state["eager"] is False
     u._GLOBAL_BUMPS = saved_global
 
 
 def _dead_ref():
-    """A weakref whose referent is already gone, as the registry holds them."""
     import weakref
     def _gone(): pass
     ref = weakref.ref(_gone)
@@ -468,7 +423,6 @@ def _dead_ref():
 
 
 def test_a_collected_borrower_does_not_strand_the_raised_limit():
-    """A collected bumped wrapper must still settle, or torch._dynamo.config stays raised."""
     from unsloth_zoo.temporary_patches import utils as u
     import torch._dynamo.config as config
 
@@ -482,7 +436,6 @@ def test_a_collected_borrower_does_not_strand_the_raised_limit():
     try:
         assert u._bump_recompile_limits()
         assert getattr(config, name) > before
-        # The borrower is gone: every registered ref is dead, as it would be after the wrapper was collected.
         u._EAGER_FALLBACK_WRAPPERS.append(_dead_ref())
 
         u.apply_pending_eager_fallbacks()
@@ -499,7 +452,6 @@ def test_a_collected_borrower_does_not_strand_the_raised_limit():
 
 
 def test_a_live_borrower_still_keeps_its_headroom():
-    """Control: do not hand the budget back underneath a wrapper that borrowed it and is still compiling against it."""
     from unsloth_zoo.temporary_patches import utils as u
     import torch._dynamo.config as config
 
@@ -534,20 +486,19 @@ def test_a_live_borrower_still_keeps_its_headroom():
 
 @contextlib.contextmanager
 def _isolated_budget():
-    """Gives a private registry and a fresh, restored bump allowance; the bump state is process-global, so a dirty test would poison the whole worker."""
     from unsloth_zoo.temporary_patches import utils as u
     import torch._dynamo.config as config
 
     keys = u._LIMIT_KEYS if hasattr(u, "_LIMIT_KEYS") else _LIMIT_KEYS
     name = keys[0]
-    # Bumps raise the accumulated limit too: restoring only one name leaks +16 on the other.
+    # Bumps raise the accumulated limit too, so restore both names.
     before_all = {k: getattr(config, k) for k in keys if hasattr(config, k)}
     before = before_all[name]
     saved_global = u._GLOBAL_BUMPS
     saved_orig = dict(u._ORIGINAL_RECOMPILE_LIMITS)
     saved_bumped = dict(u._BUMPED_RECOMPILE_LIMITS)
     saved_registry = list(u._EAGER_FALLBACK_WRAPPERS)
-    # Flags left true make _give_up re-raise in later tests; a settled boundary clears them.
+    # Flags left true make _give_up re-raise in later tests.
     saved_packed = u._PACKED_COMPILED_IN_CHECKPOINT
     saved_raised = u._RAISED_INSIDE_CHECKPOINT
     u._GLOBAL_BUMPS, u._ORIGINAL_RECOMPILE_LIMITS = 0, {}
@@ -574,7 +525,6 @@ def _isolated_budget():
     _dynamo_exc.Unsupported("a real graph break, not a budget problem"),
 ], ids = ["unrelated_error", "real_graph_break"])
 def test_a_retry_that_raises_hands_the_borrowed_budget_back(boom):
-    """A failing retry must return its borrowed budget, or the raised limit outlives the run."""
     with _isolated_budget() as (u, config, name, before):
         calls = {"c": 0}
 
@@ -600,7 +550,6 @@ def test_a_retry_that_raises_hands_the_borrowed_budget_back(boom):
 
 
 def test_the_fixture_restores_every_limit_a_bump_raised():
-    """_bump_recompile_limits raises the accumulated limit as well as the per-code one; restoring only one leaves the other +16 for every later test in the worker."""
     keys = [k for k in _LIMIT_KEYS if hasattr(torch._dynamo.config, k)]
     assert len(keys) > 1, "this torch exposes only one limit; nothing to leak"
     outer = {k: getattr(torch._dynamo.config, k) for k in keys}
@@ -611,7 +560,6 @@ def test_the_fixture_restores_every_limit_a_bump_raised():
 
 
 def test_a_bump_nested_inside_a_scoped_config_patch_still_settles_up():
-    """Bumps nest (8 to 24, patch to 2, then 18): each recorded value is ours to settle, and recording only the newest left 24 stuck forever."""
     with _isolated_budget() as (mod, config, name, before):
         mod._bump_recompile_limits()
         first = getattr(config, name)
@@ -636,13 +584,12 @@ def test_a_bump_taken_inside_a_scoped_config_patch_is_not_written_back():
 
 
 def test_a_restore_underneath_an_active_config_patch_keeps_the_debt():
-    """A step boundary inside a scoped patch must keep the debt, or the original is lost."""
     with _isolated_budget() as (mod, config, name, before):
         mod._bump_recompile_limits()
         bumped = getattr(config, name)
         assert bumped > before
         with torch._dynamo.config.patch({name: 2}):
-            mod._restore_recompile_limits()     # our value is hidden right now
+            mod._restore_recompile_limits()
             assert getattr(config, name) == 2, "clobbered the patched value"
         assert getattr(config, name) == bumped, "dynamo restored our bump"
         mod._restore_recompile_limits()
@@ -650,7 +597,6 @@ def test_a_restore_underneath_an_active_config_patch_keeps_the_debt():
 
 
 def test_a_successful_retry_keeps_its_bump():
-    """Inside a checkpoint, a successful retry keeps its bump to step end; outside it settles."""
     from torch.utils.checkpoint import checkpoint
 
     with _isolated_budget() as (u, config, name, before):
@@ -679,7 +625,6 @@ def test_a_successful_retry_keeps_its_bump():
 
 
 def _utils():
-    """The module itself, so module-level bookkeeping can be reset."""
     import unsloth_zoo.temporary_patches.utils as U
     return U
 
@@ -698,7 +643,6 @@ def _leave_the_packages_kernels_as_found():
 
 @pytest.fixture(autouse = True)
 def _forget_this_files_latches():
-    """The give-up decision is keyed by label so it outlives the wrapper; it also outlives a test, so this file's labels are dropped around each test."""
     import unsloth_zoo.temporary_patches.utils as U
     U._LATCHED_EAGER_LABELS -= set(_OUR_LABELS)
     U._PENDING_EAGER_LABELS -= set(_OUR_LABELS)
@@ -707,7 +651,6 @@ def _forget_this_files_latches():
     U._PENDING_EAGER_LABELS -= set(_OUR_LABELS)
 
 
-# Labels this file's own wrappers are built with, so the reset can leave the package's real kernels registered.
 _OUR_LABELS = frozenset((
     "M.forward", "A.forward", "B.forward", "C.forward", "probe",
 ))
@@ -724,7 +667,7 @@ def _snapshot_limits():
     return {n: getattr(cfg, n) for n in _limit_names()}
 
 
-# Captured at import, before any test bumps: pytest imports the module first.
+# Captured at import, before any test bumps.
 _PRISTINE_LIMITS = _snapshot_limits()
 
 
@@ -733,20 +676,17 @@ def _reset_bump_state(U):
     U._ORIGINAL_RECOMPILE_LIMITS.clear()
     U._BUMPED_RECOMPILE_LIMITS.clear()
     U._GLOBAL_BUMPS = 0
-    # Only drop this file's wrappers: a process-wide clear deregistered gemma/gemma4/qwen3.
+    # Only drop this file's wrappers; a process-wide clear deregisters other kernels.
     U._EAGER_FALLBACK_WRAPPERS[:] = [
         _r for _r in U._EAGER_FALLBACK_WRAPPERS if _r() is not None
         and getattr(_r(), "_unsloth_fallback_label", None) not in _OUR_LABELS
     ]
-    # Same scoping rule for the labels the give-up decision now lives in.
     U._LATCHED_EAGER_LABELS -= set(_OUR_LABELS)
     U._PENDING_EAGER_LABELS -= set(_OUR_LABELS)
-    # Clearing only bookkeeping leaves real bumps; later tests would see the enlarged limits.
     for name, value in _PRISTINE_LIMITS.items():
         setattr(cfg, name, value)
 
 def test_a_scoped_first_bump_does_not_strand_a_stale_original():
-    """Bookkeeping must rebase on first bump inside config.patch, or restore lowers the limit."""
     import torch._dynamo.config as cfg
     U = _utils()
     name = "recompile_limit" if hasattr(cfg, "recompile_limit") else "cache_size_limit"
@@ -754,9 +694,9 @@ def test_a_scoped_first_bump_does_not_strand_a_stale_original():
     outer = getattr(cfg, name)
     try:
         with torch._dynamo.config.patch({name: 2}):
-            U._bump_recompile_limits(16)          # records original 2
+            U._bump_recompile_limits(16)
         assert getattr(cfg, name) == outer, "patch exit should restore the outer value"
-        U._bump_recompile_limits(16)              # must rebase onto `outer`
+        U._bump_recompile_limits(16)
         U._restore_recompile_limits()
         assert getattr(cfg, name) == outer, (
             f"limit left at {getattr(cfg, name)}, expected {outer}")
@@ -766,7 +706,7 @@ def test_a_scoped_first_bump_does_not_strand_a_stale_original():
 
 
 def test_the_frame_walk_has_no_depth_cap():
-    """No depth cap on the frame walk: checkpoint() can sit well over 60 frames up under nested module dispatch, so stopping early would wrongly report no region."""
+    """checkpoint() can sit over 60 frames up, so a depth cap would wrongly report no region."""
     import inspect
     U = _utils()
     src = inspect.getsource(U._walk_for_checkpoint_frame)
@@ -793,7 +733,7 @@ def test_deep_nesting_still_finds_the_region():
 
 
 def test_an_uninspectable_hook_stack_reads_as_unknown():
-    """Before torch 2.8 nothing can be inspected, and that is when the settlement retry is needed, so an uninspectable hook stack must read as unknown, not False."""
+    """Before torch 2.8 hooks cannot be inspected, so they must read as unknown, not False."""
     U = _utils()
     real = U._saved_tensor_hook_accessor
     U._saved_tensor_hook_accessor = lambda: None
@@ -819,7 +759,6 @@ def test_settlement_stays_pending_when_it_cannot_be_inspected():
 
 
 def test_settlement_still_gives_up_eventually():
-    """Settlement retries are bounded, so a permanently rooted traceback cannot cost a collect a step forever."""
     U = _utils()
     real = U._saved_tensor_hook_accessor
     U._saved_tensor_hook_accessor = lambda: None
@@ -846,7 +785,7 @@ def test_the_early_stop_signal_is_resolvable():
 
 
 def test_early_stop_counts_as_a_finished_retry():
-    """_StopRecomputationError is a finished retry; releasing the bump lets borrows pass caps."""
+    """_StopRecomputationError counts as a finished retry."""
     U = _utils()
     errs = U._checkpoint_early_stop_errors()
     if not errs:
@@ -874,19 +813,18 @@ def test_early_stop_counts_as_a_finished_retry():
 
 
 def test_a_hidden_branch_survives_restoring_a_visible_one():
-    """Restoring a visible branch must keep hidden branches' debt: a restore that popped the whole per-name map lost the 24->8 debt and handed 24 back for good."""
     import torch._dynamo.config as cfg
     U = _utils()
     name = _limit_names()[0]
     _reset_bump_state(U)
     outer = getattr(cfg, name)
     try:
-        U._bump_recompile_limits(16)                  # outer -> outer+16
+        U._bump_recompile_limits(16)
         bumped = getattr(cfg, name)
         with torch._dynamo.config.patch({name: 2}):
-            U._restore_recompile_limits()             # ours is hidden: keep it
-            U._bump_recompile_limits(16)              # 2 -> 18
-            U._restore_recompile_limits()             # settles 18 -> 2
+            U._restore_recompile_limits()
+            U._bump_recompile_limits(16)
+            U._restore_recompile_limits()
             assert getattr(cfg, name) == 2
         assert getattr(cfg, name) == bumped, "patch exit hands our bump back"
         assert U._restore_recompile_limits() == 1, "the hidden debt was dropped"
@@ -898,7 +836,6 @@ def test_a_hidden_branch_survives_restoring_a_visible_one():
 
 
 def test_the_allowance_counts_what_is_actually_in_effect():
-    """Allowance counts chain depth as in effect; zeroing it let scoped patches re-borrow all."""
     import torch._dynamo.config as cfg
     U = _utils()
     name = _limit_names()[0]
@@ -908,10 +845,9 @@ def test_the_allowance_counts_what_is_actually_in_effect():
         U._bump_recompile_limits(16)
         assert U._GLOBAL_BUMPS == 1
         with torch._dynamo.config.patch({name: 2}):
-            U._restore_recompile_limits()             # nothing settled
-            # Under the patch the limit is 2: our headroom is not in effect, so borrowing here is bounded by 2 and not by our raised value.
+            U._restore_recompile_limits()
+            # Under the patch our headroom is not in effect, so it is not charged.
             assert U._GLOBAL_BUMPS == 0
-        # ...and the moment the patch hands it back it is charged again.
         U._bump_recompile_limits(0)
         assert U._GLOBAL_BUMPS >= 1, "a live bump stopped being counted"
         U._restore_recompile_limits()
@@ -923,7 +859,6 @@ def test_the_allowance_counts_what_is_actually_in_effect():
 
 
 def test_a_branch_a_completed_patch_rolled_back_stops_counting():
-    """A bump taken inside a patch dies with the patch, so its entry must stop consuming the process-wide allowance (the starvation case)."""
     import torch._dynamo.config as cfg
     U = _utils()
     name = _limit_names()[0]
@@ -931,8 +866,8 @@ def test_a_branch_a_completed_patch_rolled_back_stops_counting():
     outer = getattr(cfg, name)
     try:
         with torch._dynamo.config.patch({name: 2}):
-            U._bump_recompile_limits(16)              # 2 -> 18, dies on exit
-        U._bump_recompile_limits(16)                  # outer -> outer+16
+            U._bump_recompile_limits(16)
+        U._bump_recompile_limits(16)
         U._restore_recompile_limits()
         assert getattr(cfg, name) == outer
         assert U._GLOBAL_BUMPS == 0, "an unreachable branch was still charged"
@@ -942,18 +877,17 @@ def test_a_branch_a_completed_patch_rolled_back_stops_counting():
 
 
 def test_two_bumps_landing_on_the_same_value_are_two_debts():
-    """Two bumps landing on the same value are two debts; a map keyed by value collapsed them."""
     import torch._dynamo.config as cfg
     U = _utils()
     name = _limit_names()[0]
     _reset_bump_state(U)
     outer = getattr(cfg, name)
     try:
-        U._bump_recompile_limits(16)                  # outer -> outer+16
+        U._bump_recompile_limits(16)
         bumped = getattr(cfg, name)
         with torch._dynamo.config.patch({name: outer}):
-            U._bump_recompile_limits(16)              # outer -> outer+16 again
-            U._restore_recompile_limits()             # settles ONE of them
+            U._bump_recompile_limits(16)
+            U._restore_recompile_limits()
             assert getattr(cfg, name) == outer
         assert getattr(cfg, name) == bumped, "patch exit hands the outer one back"
         assert U._restore_recompile_limits() == 1, "the second debt was lost"
@@ -964,7 +898,6 @@ def test_two_bumps_landing_on_the_same_value_are_two_debts():
 
 
 def test_the_total_cap_still_holds_across_scoped_patches():
-    """The counter keeps bumps bounded even when every restore lands under a patch that hides the live value."""
     import torch._dynamo.config as cfg
     U = _utils()
     name = _limit_names()[0]
@@ -984,7 +917,6 @@ def test_the_total_cap_still_holds_across_scoped_patches():
 
 
 def test_a_fully_settled_name_leaves_no_bookkeeping_behind():
-    """The ordinary path must still clear bookkeeping, or the counter never reaches 0 and bumps stop being available at all."""
     import torch._dynamo.config as cfg
     U = _utils()
     name = _limit_names()[0]
@@ -1004,7 +936,6 @@ def test_a_fully_settled_name_leaves_no_bookkeeping_behind():
 
 
 def test_the_reset_helper_puts_the_real_budgets_back():
-    """The reset helper must restore the real budgets: clearing only bookkeeping left both limits +16 for everything after a test whose wrapper really bumped."""
     import torch._dynamo.config as cfg
     U = _utils()
     names = _limit_names()
@@ -1031,8 +962,8 @@ def test_giving_up_ends_the_step_when_an_earlier_layer_packed_compiled():
     wrapped = U._fall_back_to_eager_on_recompile_limit(_Exhausted(), eager, "M.forward")
     real_in = U._in_non_reentrant_checkpoint
     real_bump = U._bump_recompile_limits
-    U._in_non_reentrant_checkpoint = lambda: False   # the layer has returned
-    U._bump_recompile_limits = lambda *a, **k: False # nothing left to borrow
+    U._in_non_reentrant_checkpoint = lambda: False
+    U._bump_recompile_limits = lambda *a, **k: False
     try:
         U._PACKED_COMPILED_IN_CHECKPOINT = True
         with pytest.raises(U._recompile_limit_errors()):
@@ -1049,7 +980,6 @@ def test_giving_up_ends_the_step_when_an_earlier_layer_packed_compiled():
 
 
 def test_nothing_packed_this_step_still_just_goes_eager():
-    """With nothing packed compiled this step, give-up must still go eager, which is survivable and cheaper than a retry, so ordinary steps must not start ending."""
     U = _utils()
     _reset_bump_state(U)
     calls = {"e": 0}
@@ -1080,7 +1010,6 @@ def test_nothing_packed_this_step_still_just_goes_eager():
 
 
 def test_the_packed_marker_is_cleared_at_the_step_boundary():
-    """The packed-compiled marker is cleared at the step boundary, since last step's activations are freed; a sticky flag would end every later step."""
     U = _utils()
     _reset_bump_state(U)
     U._PACKED_COMPILED_IN_CHECKPOINT = True
@@ -1089,7 +1018,7 @@ def test_the_packed_marker_is_cleared_at_the_step_boundary():
 
 
 def test_the_packed_probe_is_invisible_to_dynamo():
-    """Probe must be invisible to Dynamo: pybind accessor is refused, fatal under fullgraph."""
+    """The probe must be invisible to Dynamo: the pybind accessor is fatal under fullgraph."""
     U = _utils()
     real = U._dynamo_is_tracing
     U._dynamo_is_tracing = lambda: True
@@ -1123,13 +1052,11 @@ def test_the_probe_still_runs_from_eager():
 
 
 def test_the_tracing_check_survives_a_torch_without_it():
-    """torch 2.4 has neither accessor; answering False keeps the old path."""
     U = _utils()
     assert U._dynamo_is_tracing() in (True, False)
 
 
 def test_a_real_compiled_region_traces_through_the_wrapper():
-    """Compiles a function that calls a wrapped one under fullgraph; before the guard this raised `Attempted to call function marked as skipped`."""
     U = _utils()
     _reset_bump_state(U)
 
@@ -1150,7 +1077,6 @@ def test_a_real_compiled_region_traces_through_the_wrapper():
 
 
 def test_a_pre_2_8_torch_does_not_mark_every_call_as_packed():
-    """The hook accessor is missing before torch 2.8, so latching marked every call packed."""
     U = _utils()
     real = U._saved_tensor_hook_accessor
     U._saved_tensor_hook_accessor = lambda: None
@@ -1165,7 +1091,6 @@ def test_a_pre_2_8_torch_does_not_mark_every_call_as_packed():
 
 
 def test_a_pre_2_8_give_up_still_sees_a_region_around_the_failing_call():
-    """Without the accessor only the already-returned earlier layer is lost: the give-up path walks the live stack itself, and that walk works on every torch."""
     U = _utils()
     real_accessor = U._saved_tensor_hook_accessor
     real_walk = U._walk_for_checkpoint_frame
@@ -1179,7 +1104,6 @@ def test_a_pre_2_8_give_up_still_sees_a_region_around_the_failing_call():
 
 
 def test_an_uninspectable_accessor_that_raises_still_latches():
-    """A present but broken accessor is not the same as an absent one: torch could answer and did not, so stay conservative and latch."""
     U = _utils()
     def _boom(*a, **k): raise RuntimeError("no")
     real = U._saved_tensor_hook_accessor
@@ -1195,11 +1119,10 @@ def test_an_uninspectable_accessor_that_raises_still_latches():
 
 
 def test_an_unsettled_boundary_says_so(caplog):
-    """apply_pending_eager_fallbacks must log an unsettled boundary, not report it clean."""
     import logging
     U = _utils()
     real = U._saved_tensor_hook_accessor
-    U._saved_tensor_hook_accessor = lambda: None      # settlement stays pending
+    U._saved_tensor_hook_accessor = lambda: None
     try:
         U._RAISED_INSIDE_CHECKPOINT = True
         U._CHECKPOINT_SETTLE_ATTEMPTS = 0
@@ -1224,7 +1147,6 @@ def test_a_settled_boundary_is_quiet(caplog):
 
 
 def test_a_user_hook_above_the_checkpoints_does_not_hide_it():
-    """Top-hook accessor: a user save_on_cpu hook must not hide the checkpoint beneath it."""
     U = _utils()
     def _mine(*a, **k): ...
     _mine.__qualname__ = "save_on_cpu.<locals>.pack_to_cpu"
@@ -1233,7 +1155,7 @@ def test_a_user_hook_above_the_checkpoints_does_not_hide_it():
     saved_walk = U._walk_for_checkpoint_frame
     saved_marker = U._PACKED_COMPILED_IN_CHECKPOINT
     U._saved_tensor_hook_accessor = lambda: (lambda _: [_mine, _mine])
-    U._walk_for_checkpoint_frame = lambda: True     # a region IS open
+    U._walk_for_checkpoint_frame = lambda: True
     try:
         U._PACKED_COMPILED_IN_CHECKPOINT = False
         U._note_packed_under_checkpoint()
@@ -1245,7 +1167,6 @@ def test_a_user_hook_above_the_checkpoints_does_not_hide_it():
 
 
 def test_a_user_hook_with_no_region_below_it_does_not_latch():
-    """Frames are consulted, not assumed: an ordinary saved_tensors_hooks outside any checkpoint must stay unlatched, or such runs lose the eager fallback."""
     U = _utils()
     def _mine(*a, **k): ...
     saved_accessor = U._saved_tensor_hook_accessor
@@ -1264,7 +1185,6 @@ def test_a_user_hook_with_no_region_below_it_does_not_latch():
 
 
 def test_an_empty_hook_stack_never_walks_the_frames():
-    """No hooks means no region, so the per-call probe must return early and never pay for a full stack walk, since that is the common case."""
     U = _utils()
     walked = {"n": 0}
     saved_accessor = U._saved_tensor_hook_accessor
@@ -1287,7 +1207,7 @@ def test_an_empty_hook_stack_never_walks_the_frames():
 
 
 def test_a_rebuilt_wrapper_remembers_the_give_up():
-    """Keyed by label, not the wrapper: GRPO's accumulate_chunk is rebuilt and held weakly."""
+    """Keyed by label, not wrapper: GRPO's accumulate_chunk is rebuilt and held weakly."""
     c1, e1, calls1 = _pair(_LIMIT_ERROR("recompile_limit reached"))
     w1 = _fall_back_to_eager_on_recompile_limit(c1, e1, "C.forward")
     w1(1)
@@ -1310,8 +1230,6 @@ def test_a_different_call_site_is_not_dragged_along():
 
 
 def test_a_deferred_switch_survives_the_wrapper_too():
-    """The deferred switch (bumped retry succeeds) must be recorded by label, not in wrapper state: pending_eager died
-    with GRPO's accumulate_chunk before the boundary."""
     U = _utils()
     c, e, _ = _pair(_LIMIT_ERROR("recompile_limit reached"))
     w = _fall_back_to_eager_on_recompile_limit(c, e, "C.forward")
@@ -1320,7 +1238,6 @@ def test_a_deferred_switch_survives_the_wrapper_too():
 
 
 def test_the_boundary_settles_a_deferred_label_with_no_live_wrapper():
-    """apply_pending_eager_fallbacks must check pending labels, not only live wrappers, so a label whose wrapper was already collected still settles."""
     U = _utils()
     U._PENDING_EAGER_LABELS.add("C.forward")
     U.apply_pending_eager_fallbacks()
@@ -1333,7 +1250,6 @@ def test_the_boundary_settles_a_deferred_label_with_no_live_wrapper():
 
 
 def test_a_rebuilt_wrapper_inherits_the_deferral_not_the_latch():
-    """Rebuilt wrappers inherit the pending label, not a latch; it waits for the step boundary."""
     U = _utils()
     U._PENDING_EAGER_LABELS.add("B.forward")
     c, e, _ = _pair()
@@ -1352,7 +1268,7 @@ def test_an_untouched_call_site_is_not_settled_by_someone_elses_boundary():
 
 
 def test_a_successful_retry_outside_a_checkpoint_settles_itself():
-    """Defer only in checkpoints (mid-step flips break recompute); outside, no boundary comes."""
+    """Defer only in checkpoints; outside them no step boundary comes to settle it."""
     with _isolated_budget() as (u, config, name, before):
         calls = {"c": 0}
 
@@ -1377,7 +1293,6 @@ def test_a_successful_retry_outside_a_checkpoint_settles_itself():
 
 
 def test_a_successful_retry_inside_a_checkpoint_still_defers():
-    """Inside a non-reentrant region the switch stays deferred: what this step already packed compiled is recomputed in backward, and flipping now would mismatch it."""
     from torch.utils.checkpoint import checkpoint
 
     with _isolated_budget() as (u, config, name, before):
@@ -1405,7 +1320,6 @@ def test_a_successful_retry_inside_a_checkpoint_still_defers():
 
 @contextlib.contextmanager
 def _pre_2_8_probe(walk):
-    """The per-call probe on a torch with no hook accessor, counting its walks."""
     U = _utils()
     real_accessor, real_walk = U._saved_tensor_hook_accessor, U._walk_for_checkpoint_frame
     saved_flag, saved_misses = U._PACKED_COMPILED_IN_CHECKPOINT, U._CHECKPOINT_PROBE_MISSES
@@ -1425,7 +1339,7 @@ def _pre_2_8_probe(walk):
 
 
 def test_the_probe_does_not_walk_the_stack_under_inference_mode():
-    """The probe skips the stack walk under inference_mode: it records no autograd graph, so no backward is owed; generation runs under it for most GRPO calls."""
+    """inference_mode records no autograd graph, so the probe may skip the stack walk."""
     with _pre_2_8_probe(lambda: True) as (U, calls):
         with torch.inference_mode():
             for _ in range(8): U._note_packed_under_checkpoint()
@@ -1456,7 +1370,6 @@ def test_the_probe_still_fires_with_grad_off_inside_a_function_forward():
 
 
 def test_the_probe_stops_walking_after_a_step_of_fruitless_walks():
-    """Marker latches only under non-reentrant checkpointing; the probe caps walks per step."""
     with _pre_2_8_probe(lambda: False) as (U, calls):
         for _ in range(U._CHECKPOINT_PROBE_MISS_BUDGET * 4):
             U._note_packed_under_checkpoint()
@@ -1464,7 +1377,6 @@ def test_the_probe_stops_walking_after_a_step_of_fruitless_walks():
 
 
 def test_a_step_boundary_re_arms_the_probe():
-    """The probe miss budget bounds one step, not the run: a model that only reaches its checkpointed layers later must still be seen next step."""
     with _pre_2_8_probe(lambda: False) as (U, calls):
         for _ in range(U._CHECKPOINT_PROBE_MISS_BUDGET + 5):
             U._note_packed_under_checkpoint()
@@ -1475,7 +1387,6 @@ def test_a_step_boundary_re_arms_the_probe():
 
 
 def test_a_latch_clears_the_probe_budget():
-    """A latch clears the probe miss count, so misses spent before the region opened do not count against the next step."""
     with _pre_2_8_probe(lambda: U._CHECKPOINT_PROBE_MISSES >= 3) as (U, calls):
         for _ in range(4): U._note_packed_under_checkpoint()
         assert U._PACKED_COMPILED_IN_CHECKPOINT is True
@@ -1483,8 +1394,7 @@ def test_a_latch_clears_the_probe_budget():
 
 
 def test_the_budget_never_delays_a_checkpointed_run():
-    """A checkpointed run latches on one of its first calls (layer 0 is already inside a region), so it never spends the probe budget."""
     with _pre_2_8_probe(lambda: True) as (U, calls):
         for _ in range(200): U._note_packed_under_checkpoint()
-        assert calls["n"] == 1                          # latched, then returns early
+        assert calls["n"] == 1
         assert U._CHECKPOINT_PROBE_MISSES == 0

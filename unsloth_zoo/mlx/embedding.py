@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Pooling, contrastive losses and a sentence-transformers layout shim for MLX embedding training."""
 
 # Bind MLX at import, not inside functions, so tests/mlx_simulation stubs cannot win.
 import mlx.core as mx
@@ -56,7 +41,7 @@ def l2_normalize(x, eps = 1e-12):
 
 
 def pool(hidden_states, attention_mask, mode = "mean"):
-    """Reduce [batch, seq, hidden] to [batch, hidden], ignoring left or right padding; a sequence of modes is concatenated as sentence-transformers does."""
+    """[batch, seq, hidden] to [batch, hidden], for left or right padding; several modes are concatenated."""
     if isinstance(mode, (list, tuple)):
         return mx.concatenate([pool(hidden_states, attention_mask, m) for m in mode], axis = -1)
     if mode not in POOLING_MODES:
@@ -124,7 +109,6 @@ def triplet_loss(anchors, positives, negatives, margin = 0.5):
 
 
 def read_pooling_mode(pooling_config, default = "mean"):
-    """Resolve ``1_Pooling/config.json``: one mode, or a tuple when several are enabled."""
     if not pooling_config:
         return default
     modes = tuple(

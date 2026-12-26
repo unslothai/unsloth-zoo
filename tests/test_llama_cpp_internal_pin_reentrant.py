@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Tests that internal_scripts_dir_pin is reentrant, since the MLX save path re-enters it under an outer pin; a plain threading.Lock would block forever."""
+"""The MLX save path re-enters the pin; a plain Lock would deadlock."""
 
 from __future__ import annotations
 
@@ -28,7 +15,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load(module_name, relative_path):
-    """Load a module by path, without importing the unsloth_zoo package."""
     spec = importlib.util.spec_from_file_location(module_name, REPO_ROOT / relative_path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -37,7 +23,7 @@ def _load(module_name, relative_path):
 
 
 def _run_with_deadline(target, seconds = 20.0):
-    """Thread + deadline so a deadlock is a failed assert, not a hung suite."""
+    """A deadlock must fail, not hang the suite."""
     outcome = {}
 
     def _wrapped():
@@ -81,7 +67,6 @@ def test_nested_pin_completes(tmp_path, monkeypatch):
     assert seen["outer_env"] == str(installed)
     assert seen["inner_trusted"] is False
     assert seen["outer_trusted"] is False
-    # The inner exit must not drop the outer pin.
     assert "UNSLOTH_LLAMA_CPP_SCRIPTS_DIR" not in os.environ
 
 
@@ -111,7 +96,6 @@ def test_nested_pin_leaves_a_user_pin_alone(tmp_path, monkeypatch):
 
 
 def test_a_second_thread_still_waits_its_turn(tmp_path, monkeypatch):
-    """Reentrant for the holder but still exclusive to other threads, so two conversions never interleave edits to one process-wide variable."""
     llama_cpp = _load("llama_cpp_reentrant_exclusion_probe", "unsloth_zoo/llama_cpp.py")
 
     installed = tmp_path / "llama.cpp"

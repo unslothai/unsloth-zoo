@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The Huffman block swap format: bit exact round trips (every 16 bit word, any bytes, length-limited codes,
-odd chunk tails), the choice between it and the fixed-width format, the card decode (Triton and the torch
-fallback), and disk-tier training that stays bitwise equal while reading fewer bytes (bf16 and fp8 blocks)."""
 
 import copy
 import importlib.util
@@ -38,7 +21,7 @@ def _load(name, file):
     return mod
 
 
-# Private copies, never registered in sys.modules: other block swap test files patch the copies they register.
+# Private copies stay out of sys.modules: other block swap tests patch the copies they register.
 C = _load("block_swap_codec_huff_under_test", "block_swap_codec.py")
 _dmod = _load("block_swap_disk_huff_under_test", "block_swap_disk.py")
 _bs = _load("block_swap_huff_under_test", "block_swap.py")
@@ -50,7 +33,7 @@ assert _disk is _dmod and _bs._codec() is C
 
 @pytest.fixture(autouse = True, scope = "module")
 def _few_threads():
-    # The encoder runs many small host ops: a few threads beat dozens contending on a busy host.
+    # A few threads beat dozens contending on the encoder's many small host ops.
     n = torch.get_num_threads()
     torch.set_num_threads(min(n, 8))
     yield
@@ -92,8 +75,6 @@ def _huff(raw, mode, chunk = C.GROUP, max_ratio = 10.0):
 
 
 def _every_word(mode):
-    """All 65536 16 bit words (NaN payloads, +-inf, subnormals, +-0) twice, the second time shuffled, inside
-    data a chunk can still code below the staging size: weights ("bf16") or zero bytes ("bytes")."""
     words = torch.arange(-32768, 32768, dtype = torch.int32).to(torch.int16)
     g = torch.Generator().manual_seed(1)
     words = torch.cat((words, words[torch.randperm(words.numel(), generator = g)])).view(torch.uint8)
@@ -125,14 +106,14 @@ def test_odd_sizes_and_chunk_tails_round_trip(words, mode):
 
 
 def test_small_regions_keep_the_fixed_width_format():
-    # The 8 KiB decode table does not pay for itself below about 50K words: those regions stay fixed-width.
+    # The 8 KiB decode table does not pay off below about 50K words.
     raw = _weights(256)
     assert C.encode_region(raw, max_escape_fraction = 1.0)[1].kind == "v1"
     assert C.encode_region(raw, kind = "bytes") is None
 
 
 def test_fixed_width_keeps_the_fixed_width_format():
-    # Callers that decode in place on the card ask for the fixed-width format even where Huffman is smaller.
+    # Callers that decode in place on the card need the fixed-width format.
     raw = _weights(8 * C.GROUP)
     assert C.encode_region(raw, max_escape_fraction = 1.0)[1].kind == "huff"
     parts, codec = C.encode_region(raw, max_escape_fraction = 1.0, fixed_width = True)
@@ -146,7 +127,6 @@ def test_random_bytes_and_single_symbol_chunks_round_trip():
     raw = torch.cat((noise, torch.zeros(5 * C.GROUP + 512, dtype = torch.uint8)))
     codec, blob = _huff(raw, "bytes", chunk = 8 * C.GROUP)
     assert torch.equal(C.decode_region_cpu(codec, blob), raw)
-    # One symbol in the whole chunk: a 1 bit code, half the decode table unused.
     raw = torch.full((C.GROUP,), 0x3C, dtype = torch.uint8)
     for mode in ("bf16", "bytes"):
         codec, blob = _huff(raw, mode)
@@ -154,7 +134,7 @@ def test_random_bytes_and_single_symbol_chunks_round_trip():
 
 
 def test_code_lengths_are_limited_and_prefix_free():
-    # Counts halving per symbol would give a 39 bit code without the limit.
+    # Without the length limit, these counts would give a 39 bit code.
     hist = [1 << max(0, 40 - i) for i in range(40)] + [0] * 216
     lengths = C._huff_lengths(hist)
     assert max(lengths) == C.HUFF_MAX_LEN and min(ln for ln in lengths if ln) >= 1
@@ -164,9 +144,8 @@ def test_code_lengths_are_limited_and_prefix_free():
     for a, la in used:
         for b, lb in used:
             if (a, la) != (b, lb):
-                # Read least significant bit first: no code is the low bits of another.
+                # Codes are read least significant bit first.
                 assert not (la <= lb and (b & ((1 << la) - 1)) == a)
-    # Data with that skew round trips (long codes exercised).
     g = torch.Generator().manual_seed(4)
     p = torch.tensor([2.0 ** -i for i in range(1, 30)])
     sym = torch.multinomial(p / p.sum(), 6 * C.GROUP, replacement = True, generator = g).to(torch.uint8)
@@ -198,7 +177,7 @@ def test_huffman_format_is_the_default_and_v1_keeps_it_off(monkeypatch):
 
 
 def test_fixed_width_is_kept_where_it_is_smaller():
-    # Exponents spread evenly over 15 values: the 4 bit table codes them as well as Huffman, without its tables.
+    # Exponents spread over 15 values: the 4 bit table matches Huffman without its tables.
     g = torch.Generator().manual_seed(5)
     w = _weights(2 * C.GROUP).view(torch.int16)
     exp = torch.randint(110, 125, (w.numel(),), generator = g, dtype = torch.int16)
@@ -228,7 +207,7 @@ def test_streaming_and_in_place_encodes_write_the_same_blob(mode):
     p2, c2 = C.encode_region(raw, chunk = 2 * C.GROUP, out = out, kind = mode)
     C.write_parts(out, p2)
     assert c2.nbytes == codec.nbytes and torch.equal(out[:c2.nbytes], blob)
-    # Over the region itself (the spill path): every chunk is read before its encoding lands.
+    # The spill path encodes over the region itself.
     same = raw.clone()
     p3, c3 = C.encode_region(same, chunk = 2 * C.GROUP, out = same, kind = mode)
     C.write_parts(same, p3)
@@ -280,11 +259,10 @@ def test_a_corrupt_decode_table_is_detected():
     raw = _weights(C.GROUP)
     codec, blob = _huff(raw, "bf16")
     lut = blob[:C._HUFF_LUT * 2].view(torch.int16)
-    lut[(lut != 0).nonzero()[0]] ^= 1   # one entry decodes to the wrong exponent
+    lut[(lut != 0).nonzero()[0]] ^= 1
     assert not torch.equal(C.decode_region_cpu(codec, blob), raw)
 
 
-# ------------------------------------------------------------------------------------------------ GPU
 _gpu = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platform.startswith("linux"),
                           reason = "needs a CUDA / ROCm GPU on Linux")
 _triton = pytest.mark.skipif(not C.triton_decode_available(), reason = "needs Triton")
@@ -308,7 +286,7 @@ def _fetch(codec, blob, use_triton, dec = None):
 def test_card_decode_round_trips_every_word(mode, use_triton):
     raw = torch.cat((_every_word(mode), _weights(40 * C.GROUP + 256)))
     codec, blob = _huff(raw, mode, chunk = 16 * C.GROUP)
-    # More chunks than ring slots: staging slots are reused across chunks and across two fetches.
+    # More chunks than ring slots, so staging slots are reused.
     assert codec.n_chunks > 2
     got, dec = _fetch(codec, blob, use_triton)
     assert torch.equal(got, raw) and dec.use_triton == use_triton
@@ -347,7 +325,7 @@ def test_self_check_turns_only_the_huffman_format_off_when_it_fails(monkeypatch)
 @_gpu
 @_triton
 def test_decode_kernel_replays_bitwise_in_a_cuda_graph():
-    # No host sync inside the decode launch: it captures, and the replay writes the same bytes.
+    # The decode launch must have no host sync, so a CUDA graph can capture it.
     dev = torch.device("cuda", torch.cuda.current_device())
     raw = _weights(C.GROUP + 512)
     codec, blob = _huff(raw, "bf16")
@@ -386,7 +364,6 @@ def test_decode_kernel_compiles_once_per_mode():
     assert n_variants <= 2, n_variants
 
 
-# ------------------------------------------------------------------------------------- BlockSwap end to end
 class _Layer(nn.Module):
     def __init__(self, w, fp8 = False):
         super().__init__()
@@ -456,7 +433,7 @@ def _equal(a, b):
 
 
 def _same(a, b):
-    """Bitwise equality (float8 has no torch.equal on every build)."""
+    """float8 has no torch.equal on every build."""
     return a.dtype == b.dtype and a.shape == b.shape and torch.equal(a.detach().contiguous().view(torch.uint8),
                                                                        b.detach().contiguous().view(torch.uint8))
 
@@ -508,7 +485,6 @@ def test_disk_tier_trains_bitwise_with_the_huffman_format_and_reads_fewer_bytes(
     got_1, n_1, kinds_1, read_1 = _disk_run(monkeypatch, base, "v1")
     _equal(ref, got_h)
     _equal(ref, got_1)
-    # Engagement, kill switch N vs 0.
     assert n_h == n_1 == 7
     assert kinds_h.count(("huff", "bf16")) == 7 and not any(k == "huff" for k, _ in kinds_1), (kinds_h, kinds_1)
     assert read_h < 0.93 * read_1, (read_h, read_1)
@@ -528,8 +504,6 @@ def test_fp8_disk_blocks_are_byte_coded_and_train_bitwise(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "a block needs a CUDA device")
 def test_fp8_blocks_are_raw_blocks_when_the_huffman_format_is_off(monkeypatch):
-    """Bytes are only ever Huffman coded: under UNSLOTH_BLOCK_SWAP_CODEC=v1 (or after a failed Huffman
-    self-check) an fp8 block is a plain raw block again, while bf16 keeps the fixed-width codec."""
     layer_fp8, layer_bf16 = _Layer(64, fp8 = True).cuda(), _Layer(64).cuda()
     for name, p in [*layer_fp8.named_parameters(), *layer_bf16.named_parameters()]:
         p.requires_grad_("lora_" in name)
@@ -564,8 +538,6 @@ def test_fp8_disk_blocks_get_no_decoders_under_the_v1_kill_switch(monkeypatch):
 
 @_e2e
 def test_huffman_disk_layers_add_no_graph_breaks(monkeypatch):
-    """Layers compiled one by one (backend eager), swapped from disk: the Huffman format adds no graph break
-    over today's fixed-width one, and both decode the same bits."""
     from torch._dynamo.utils import counters
     base = _stack(n = 6)
     breaks, outs = {}, {}

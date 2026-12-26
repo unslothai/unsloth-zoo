@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Fused decode-in-GEMM path for NVFP4 / MXFP8 packed expert stacks (mxfp4_gemm.packed_grouped_mm): the decoded tile
-is bitwise the dequantized weight, products match an fp64 reference as closely as dequantize + grouped GEMM, the
-auto row cutoff and the kill switch pick the path, autograd gives dX, and a compiled caller sees one opaque op."""
 
 import pytest
 import torch
@@ -27,7 +24,7 @@ _E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 
 def _param(fmt, E, N, K, dtype = torch.bfloat16, parts = 1, multiply = False, seed = 0):
     g = torch.Generator().manual_seed(seed)
-    w = torch.randn((E, N, K), generator = g).cuda()  # unit scale: no * 0.02, so a decode slip is not hidden
+    w = torch.randn((E, N, K), generator = g).cuda()  # Unit scale, so a decode slip is not hidden.
     if fmt == "mxfp8":
         return quantize_experts_mxfp8(w, dtype)
     p = quantize_experts_nvfp4(w, dtype)
@@ -42,7 +39,7 @@ def _param(fmt, E, N, K, dtype = torch.bfloat16, parts = 1, multiply = False, se
 
 
 def _ref64(fmt, param):
-    """Independent fp64 decode of the packed rows (E, N, K): low nibble = even column."""
+    """Low nibble = even column."""
     scales, glob = param._companions()
     codes = param.data.cpu()
     E, N = codes.shape[:2]
@@ -78,9 +75,8 @@ CASES = [("nvfp4", 1, False), ("nvfp4", 2, False), ("nvfp4", 1, True), ("nvfp4",
 @pytest.mark.parametrize("fmt,parts,multiply", CASES)
 @pytest.mark.parametrize("transpose_b", [True, False])
 def test_decoded_tile_is_the_dequantized_weight(fmt, parts, multiply, transpose_b):
-    # One-hot rows read single weight entries through the GEMM (1 * w + exact zeros), so any decode slip (nibble
-    # order, scale group, global divide vs multiply, rounding) shows as a bit difference against dequantize.
-    E, N, K = 3, 80, 96  # 80 / 96: partial N and K tiles
+    # One-hot rows read single weights through the GEMM, so any decode slip shows bitwise.
+    E, N, K = 3, 80, 96  # Partial N and K tiles.
     param = _param(fmt, E, N, K, parts = parts, multiply = multiply)
     dense = param.dequantize(torch.bfloat16, transpose = False)  # (E, N, K)
     in_dim = K if transpose_b else N
@@ -113,7 +109,6 @@ def test_products_as_close_to_fp64_as_dequantize(fmt, parts, multiply, transpose
 
 
 def test_wrong_decode_is_caught():
-    # Negative control for the one-hot test: a perturbed weight must not pass the bitwise comparison.
     param = _param("nvfp4", 2, 64, 64)
     dense = param.dequantize(torch.bfloat16, transpose = False)
     x = torch.eye(64, dtype = torch.bfloat16, device = "cuda")
@@ -217,7 +212,6 @@ def test_compiled_caller_runs_the_fused_op(monkeypatch, fmt):
 
 
 def test_large_expert_count_and_row_offsets():
-    # 128 experts (Qwen3-30B-A3B), skewed routing: the per-tile expert lookup and int64 row offsets.
     E, N, K = 128, 64, 128
     param = _param("nvfp4", E, N, K)
     g = torch.Generator().manual_seed(3)
@@ -232,7 +226,6 @@ def test_large_expert_count_and_row_offsets():
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 def test_strided_counts_match_contiguous(fmt):
-    # A counts view with a stride (every other element of a larger buffer) must route rows as its values say.
     E, N, K = 4, 64, 96
     param = _param(fmt, E, N, K)
     x, counts, _ = _route([3, 0, 5, 2], K, torch.bfloat16)
@@ -245,8 +238,7 @@ def test_strided_counts_match_contiguous(fmt):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_divide_global_rounds_like_the_dequantize_kernel(dtype):
-    # Every positive e4m3 block scale under a global scale where scale / g and scale * (1 / g) differ after the cast
-    # (64 of 126 x 7 bf16 weights at this g): a reciprocal multiply in the decode would not match dequantize.
+    # scale / g and scale * (1 / g) round differently here, so a reciprocal decode would fail.
     N, K = 126, 32
     glob = torch.tensor([1078105494], dtype = torch.int32).view(torch.float32).reshape(1, 1).cuda()
     scales = torch.arange(1, N + 1, dtype = torch.uint8).reshape(1, N, 1).repeat(1, 1, K // 16).cuda()

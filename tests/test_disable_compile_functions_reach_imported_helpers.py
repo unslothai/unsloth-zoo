@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""DISABLE_COMPILE_FUNCTIONS must reach callers; called_functions omits imported-only helpers."""
 
 import importlib.util
 import inspect
@@ -34,7 +19,7 @@ from unsloth_zoo.compiler import (
 
 
 def test_bare_calls_are_detected_and_attribute_calls_are_not():
-    """Several VL files define a METHOD of the same name, so matching attribute calls would demote modules that never touch the helper."""
+    """Several VL files define a same-named METHOD, so attribute calls must not match."""
     listed = DISABLE_COMPILE_FUNCTIONS[0]
 
     assert calls_disable_compile_function(
@@ -59,7 +44,6 @@ def test_bare_calls_are_detected_and_attribute_calls_are_not():
 
 
 def test_every_fullgraph_emit_site_consults_the_detector():
-    """Miss one emit site and an imported helper is inlined into a fullgraph region again."""
     source = inspect.getsource(compiler_module)
     assert source.count("calls_disable_compile_function(") == 5, (
         "expected one definition plus four call sites (module scan, the two "
@@ -71,7 +55,7 @@ def test_every_fullgraph_emit_site_consults_the_detector():
 
 
 def _run_compiler_child(script, cwd):
-    """Own process: the rewriter sets __UNSLOTH_PATCHED__ on the module; compiles are one-way."""
+    """Own process: the rewriter patches the module and compiles are one-way."""
     # conftest's GPU-free harness does not reach a subprocess.
     env = dict(os.environ)
     env["UNSLOTH_ALLOW_CPU"] = "1"
@@ -81,7 +65,7 @@ def _run_compiler_child(script, cwd):
     env["PYTHONPATH"] = os.pathsep.join(
         [repo_root] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
     )
-    # An inherited UNSLOTH_COMPILE_DISABLE=1 forces disable=True and emits the wrong decorator.
+    # An inherited UNSLOTH_COMPILE_DISABLE=1 forces disable=True, giving the wrong decorator.
     env.pop("UNSLOTH_COMPILE_DISABLE", None)
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -101,7 +85,6 @@ def _run_compiler_child(script, cwd):
 
 
 def _decorator_above(generated, function_name):
-    """Emit sites put the decorator right above def <Class>_forward, so the text after the last line that starts with @ governs this function."""
     where = generated.find(f"def {function_name}(")
     assert where != -1, (
         f"{function_name} is not in the generated cache at all, so its decorator "
@@ -110,7 +93,7 @@ def _decorator_above(generated, function_name):
     return generated[:where].rsplit("\n@", 1)[-1]
 
 
-# No shipped model has this shape; a modeling package on disk keeps inspect.getsource working.
+# A modeling package on disk keeps inspect.getsource working.
 _SYNTHETIC_CHILD = r'''
 import os, sys, json, importlib, io, contextlib, textwrap
 os.environ["UNSLOTH_COMPILE_LOCATION"] = "unsloth_compiled_cache"
@@ -209,10 +192,8 @@ def test_synthetic_imported_helper_demotes_its_caller_and_nothing_else(tmp_path)
     caller = payload["caller"]
     innocent = payload["innocent"]
 
-    # The fixture must be the module the compiler actually read, not a same-named leftover elsewhere on sys.path.
     assert payload["modeling_file"].startswith(str(tmp_path)), payload["modeling_file"]
 
-    # Helper is only imported, so called_functions misses it and Dynamo inlines the raw body.
     assert f"def {listed}(" not in generated, (
         f"the fixture now defines {listed} itself, which puts it in `called_functions` "
         f"and makes this test prove nothing."
@@ -227,7 +208,6 @@ def test_synthetic_imported_helper_demotes_its_caller_and_nothing_else(tmp_path)
         + payload["log"]
     )
 
-    # Demoting everything is not a fix: a module calling nothing on the list keeps fullgraph = True, so a blanket fullgraph = False also fails this test.
     assert "fullgraph = True" in _decorator_above(generated, f"{innocent}_forward"), (
         f"{innocent}_forward calls nothing in DISABLE_COMPILE_FUNCTIONS, so demoting it "
         f"gives up fullgraph for every leaf module in every model.\n"
@@ -242,8 +222,7 @@ _UPSTREAM_CLASS = "MiniMaxM3VL3DRotaryEmbedding"
 
 
 def _upstream_shape_is_shipped():
-    """transformers 5.17 moved the helper call into a never-compiled PreTrainedModel; paddleocr_vl
-    is the only plain nn.Module caller; source is read so transformers is not half-patched."""
+    """Source is read so transformers is not half-patched."""
     try:
         import transformers.vision_utils  # noqa: F401
 
@@ -262,7 +241,6 @@ def _upstream_shape_is_shipped():
     return f"class {_UPSTREAM_CLASS}(" in source
 
 
-# Its own interpreter: the rewriter sets `__UNSLOTH_PATCHED__` on the modeling module.
 _UPSTREAM_CHILD = r'''
 import os, sys, json, importlib, io, contextlib
 os.environ["UNSLOTH_COMPILE_LOCATION"] = "unsloth_compiled_cache"
@@ -336,7 +314,7 @@ def test_imported_helper_is_not_inlined_into_a_fullgraph_region(tmp_path):
         + decorators[-400:]
     )
 
-    # Bonus check: a bare CI runner may lack a working inductor, and the regression itself surfaces as a different exception type.
+    # A bare CI runner may lack a working inductor.
     if payload.get("error_type") == "BackendCompilerFailed":
         pytest.skip(f"inductor cannot compile here ({payload['error']}); decorator asserted above")
     assert payload["error"] is None, payload["error"]

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Qwen4-35B-A3B (qwen4_moe, transformers 5.26+) takes the Qwen4Exp patches, and transformers 5.26's top-k QSA
-indexer keeps its own forward (the mask-returning fast path raised on every forward)."""
 
 import importlib
 
@@ -63,7 +47,7 @@ def test_patched_forward_matches_transformers(family):
     try:
         with torch.no_grad():
             expected = reference(input_ids=ids, labels=ids)
-    except RuntimeError as e:  # transformers' own forward needs a newer torch than this one
+    except RuntimeError as e:
         pytest.skip(reason=f"stock forward needs a newer torch (transformers {transformers.__version__}, "
                            f"torch {torch.__version__}): {e}")
 
@@ -71,7 +55,6 @@ def test_patched_forward_matches_transformers(family):
 
     qwen4_exp.patch_qwen4_exp()
     prefix = "Qwen4Moe" if family == "qwen4_moe" else "Qwen4Exp"
-    # The family's MoE and PLE layers are Unsloth's.
     assert getattr(modeling, f"{prefix}TextExperts").forward.__module__ != modeling.__name__
     assert getattr(modeling, f"{prefix}TextPLELayer").forward is qwen4_exp.qwen4_exp_ple_layer_forward
     ple_reference = qwen4_exp._reference_qwen4_moe_ple_forward if family == "qwen4_moe" else qwen4_exp._reference_ple_forward
@@ -144,7 +127,7 @@ def test_qwen4_moe_ple_forward_without_kernel_funcs_matches(monkeypatch):
     input_ids = torch.randint(2, 512, (2, 12))
     with torch.no_grad():
         want = layer(hidden_states, input_ids, None)
-        # As Unsloth's compiled copy of the class builds it: no use_kernelized_func __init__, so no _kernel_funcs.
+        # Unsloth's compiled class copy skips the use_kernelized_func __init__, so has no _kernel_funcs.
         del layer.__dict__["_kernel_funcs"]
         got = layer(hidden_states, input_ids, None)
     torch.testing.assert_close(got, want, rtol=0, atol=0)

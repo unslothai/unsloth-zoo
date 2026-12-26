@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Per-step paths must not sync host with device: the device-side packed boundary mask drops exactly the host filter's
-slots; an integer n_items divisor must match torch.tensor's bitwise."""
 
 import warnings
 
@@ -30,7 +14,7 @@ def _host_mask(lengths, token_count):
 
 
 def _device_style_mask(lengths, token_count, monkeypatch):
-    # The CUDA branch is the compiled branch (clamp, no filter); run it on CPU through is_compiling.
+    # The compiled branch is the CUDA one; run it on CPU by faking is_compiling.
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     try:
         return loss_utils._packed_boundary_targets(lengths, token_count)

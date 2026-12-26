@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""fix_untrained_tokens counts input_ids of a plain datasets.Dataset from Arrow instead of a batched .map, which
-builds Python lists of every column; counts and the rewritten rows must match the .map path exactly."""
+"""Arrow counting must match the .map path exactly."""
 
 import itertools
 

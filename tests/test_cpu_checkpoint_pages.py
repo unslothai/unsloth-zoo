@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A CPU 4-bit load reads the whole safetensors file through its mmap to quantize it; the pages no
-tensor uses afterwards must leave the process RSS, without changing what the mapping reads."""
 
 import os
 import sys
@@ -26,7 +10,6 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "
 
 
 def _resident_bytes(path):
-    """Resident bytes of every mapping of ``path`` in this process."""
     path, total, inside = os.path.realpath(path), 0, False
     with open("/proc/self/smaps") as smaps:
         for line in smaps:
@@ -62,7 +45,6 @@ def test_a_4bit_load_keeps_only_the_live_checkpoint_pages_resident(tmp_path, mon
     assert sum(isinstance(m, bnb.nn.Linear4bit) for m in model.modules()) == 14
     weights = tmp_path / "model.safetensors"
     size = weights.stat().st_size
-    # What still points into the file: the tied embedding and the norms, about a tenth of it.
     live = sum(p.nbytes for p in model.parameters() if p.dtype == torch.bfloat16)
     resident = _resident_bytes(weights)
     assert live < size // 4
@@ -84,7 +66,7 @@ def test_released_pages_read_back_the_file_and_written_pages_survive(tmp_path):
     path = tmp_path / "blob.bin"
     path.write_bytes(data)
     with open(path, "r+b") as handle:
-        # Private and writable, as torch maps safetensors files; each tensor owns a slice of the mapping.
+        # Private and writable, as torch maps safetensors files.
         mapped = mmap.mmap(handle.fileno(), n, flags = mmap.MAP_PRIVATE)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -92,12 +74,11 @@ def test_released_pages_read_back_the_file_and_written_pages_survive(tmp_path):
         module = torch.nn.Module()
         module.register_buffer("head", view(0, 8 * page))
         module.register_buffer("tail", view(56 * page, n))
-        mapped[40 * page] = 7  # a copy-on-write page in the range no tensor uses
-        assert sum(mapped[i] for i in range(0, n, page)) > 0  # every page resident
+        mapped[40 * page] = 7  # A copy-on-write page in the unused range.
+        assert sum(mapped[i] for i in range(0, n, page)) > 0
     assert _resident_bytes(path) == n
 
     assert release_checkpoint_pages(module) > 0
-    # The live slices and the written page stay resident, the rest leaves RSS.
     assert _resident_bytes(path) <= 17 * page
     expected = bytearray(data)
     expected[40 * page] = 7

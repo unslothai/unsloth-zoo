@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Mask builders never compile fullgraph; flex_attention_mask's fast_all is data-dependent."""
 
 import inspect
 
@@ -52,7 +37,6 @@ def _installed_vision_mask_builders():
 
 
 def test_mask_factories_are_discoverable():
-    """Everything below is vacuous if the installed transformers exports no factory."""
     factories = get_mask_functions()
 
     assert "create_causal_mask" in factories, (
@@ -64,7 +48,6 @@ def test_mask_factories_are_discoverable():
 
 @pytest.mark.parametrize("model", _VISION_MASK_MODELS)
 def test_vision_mask_builders_are_not_compiled(model):
-    """The regression guard. Fails on the commit that shipped the drifted literal."""
     function = _vision_mask_builder(model)
     if function is None:
         pytest.skip(f"transformers has no {model}.create_masks_for_vision_model")
@@ -83,7 +66,6 @@ def test_vision_mask_builders_are_not_compiled(model):
 
 
 def test_a_defined_vision_mask_builder_is_always_resolved():
-    """Skip only if no modeling file defines one; a renamed one would skip and guard nothing."""
     defines = []
     for model in _VISION_MASK_MODELS:
         try:
@@ -109,7 +91,6 @@ def test_a_defined_vision_mask_builder_is_always_resolved():
 
 
 def test_a_mask_builder_really_is_uncapturable_fullgraph():
-    """Eager first catches drift; fullgraph raise needs the exclusion; success means traceable."""
     torch = pytest.importorskip("torch")
     gemma3 = pytest.importorskip("transformers.models.gemma3.modeling_gemma3")
     builder = getattr(gemma3, "create_masks_for_vision_model", None)
@@ -132,7 +113,7 @@ def test_a_mask_builder_really_is_uncapturable_fullgraph():
 
     length = 16
     inputs_embeds = torch.zeros(1, length, config.hidden_size)
-    # A padded row is the point: it makes `fast_all` False, taking the uncapturable branch.
+    # A padded row makes `fast_all` False, taking the uncapturable branch.
     attention_mask = torch.ones(1, length, dtype=torch.long)
     attention_mask[:, -4:] = 0
     position_ids = torch.arange(length).unsqueeze(0)
@@ -149,14 +130,14 @@ def test_a_mask_builder_really_is_uncapturable_fullgraph():
         block_sequence_ids=block_sequence_ids,
     )
 
-    # Flex compiles create_block_mask internally, so a runner without triton fails here; that is the runner, not the rule, so skip.
+    # Flex compiles create_block_mask and fails without triton, so skip.
     try:
         eager = builder(**kwargs)
     except Exception as exception:
         pytest.skip(f"platform cannot build a flex block mask: {type(exception).__name__}")
     assert set(eager) == {"full_attention", "sliding_attention"}
 
-    # backend="eager": the break is a Dynamo tracing failure, so no inductor needed.
+    # The break is a Dynamo tracing failure, so backend="eager" needs no inductor.
     torch._dynamo.reset()
     try:
         torch.compile(builder, fullgraph=True, dynamic=True, backend="eager")(**kwargs)
@@ -172,7 +153,6 @@ def test_a_mask_builder_really_is_uncapturable_fullgraph():
 
 
 def test_the_call_is_matched_whatever_its_arguments():
-    """The exact drift that caused the bug: a kwarg added inside the parentheses."""
     drifted = "    full_mask = create_causal_mask(**mask_kwargs, block_sequence_ids=ids)\n"
     original = "    full_mask = create_causal_mask(**mask_kwargs)\n"
     split = "    mask = create_causal_mask(\n        **mask_kwargs,\n    )\n"
@@ -188,7 +168,6 @@ def test_the_call_is_matched_whatever_its_arguments():
 
 
 def test_unrelated_sources_are_not_matched():
-    """Over-matching would stop compiling functions that are fine today."""
     assert calls_mask_creation_function("    m = self.create_causal_mask(x)\n") == []
     assert calls_mask_creation_function("    m = utils.create_causal_mask(x)\n") == []
     assert calls_mask_creation_function("    m = my_create_causal_mask(x)\n") == []
@@ -200,20 +179,21 @@ def test_unrelated_sources_are_not_matched():
     "name", ["rotate_half", "apply_rotary_pos_emb", "eager_attention_forward"]
 )
 def test_ordinary_lifted_functions_still_compile(name):
-    """Negative control: the rule must not sweep up the hot helpers."""
     gemma3 = pytest.importorskip("transformers.models.gemma3.modeling_gemma3")
     function = getattr(gemma3, name, None)
     if function is None:
         pytest.skip(f"transformers has no gemma3.{name}")
 
+    if isinstance(function, torch.nn.Module):
+        # transformers 5.25+ with `kernels`: a hub `Func` module around the plain function.
+        function = inspect.getclosurevars(type(function).forward).nonlocals.get("func", function)
     assert calls_mask_creation_function(inspect.getsource(function)) == []
 
 
 def test_disable_compile_functions_outranks_the_mask_rule():
-    """DISABLE_COMPILE_FUNCTIONS mask callers must not emit bare (disable blocks inlining)."""
     source = inspect.getsource(compiler_module)
 
-    # Loop B: skipped for a listed name, so the disable branch below is still reached.
+    # Listed names must skip this branch so the disable branch below is reached.
     assert "if not bad and module not in disable_compile_functions:" in source, (
         "the copy loop applies the mask rule to names in DISABLE_COMPILE_FUNCTIONS, "
         "so such a function is emitted bare instead of with "
@@ -229,7 +209,6 @@ def test_disable_compile_functions_outranks_the_mask_rule():
 
 
 def test_both_standalone_emit_sites_consult_the_detector():
-    """Miss one and a mask builder is stamped fullgraph again from the other path."""
     source = inspect.getsource(compiler_module)
 
     assert source.count("calls_mask_creation_function(") == 3, (

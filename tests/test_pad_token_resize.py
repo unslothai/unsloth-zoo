@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""fix_pad_token keeps a new pad that needed an embedding resize: the pad id starts one past the 256 rows with no
-reserved / unk candidate, and afterwards model and tokenizer agree (rows, pad id in range, stamped on the config)."""
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -31,7 +28,7 @@ def _model(pad_token_id = None):
 
 def _tokenizer(tmp_path, pad_aliases_eos = False):
     vocab = {f"t{i}": i for i in range(ROWS - 1)}
-    vocab["<s>"] = ROWS - 1  # fills the embedding; "<pad>" is not in it, so it is added at id ROWS
+    vocab["<s>"] = ROWS - 1  # "<pad>" is not in the vocab, so it is added at id ROWS.
     tok = Tokenizer(models.WordLevel(vocab = vocab, unk_token = "t0"))
     tok.pre_tokenizer = pre_tokenizers.Whitespace()
     pad = "<s>" if pad_aliases_eos else "<pad>"
@@ -72,7 +69,6 @@ def test_out_of_range_pad_is_added_and_resized_without_raising(tmp_path, monkeyp
 
 @pytest.mark.parametrize("pad_aliases_eos", [False, True])
 def test_patch_tokenizer_returns_agreeing_model_and_tokenizer(tmp_path, monkeypatch, pad_aliases_eos):
-    # The loader entry point (FastLanguageModel calls it unguarded, FastModel falls back on any error).
     monkeypatch.delenv("UNSLOTH_VOCAB_PAD_MULTIPLE", raising = False)
     tok = _tokenizer(tmp_path, pad_aliases_eos = pad_aliases_eos)
     model, tok = patch_tokenizer(_model(), tok)

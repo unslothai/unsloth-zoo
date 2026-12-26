@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import ast, os, stat, tempfile
 from pathlib import Path
@@ -38,7 +25,7 @@ def test_marker_chmod_does_not_follow_a_swapped_symlink(tmp_path, monkeypatch):
     real_mkstemp = tempfile.mkstemp
 
     def racing_mkstemp(*a, **k):
-        # A group member of the shared cache swaps the fresh temp name for a symlink to another of our files.
+        # A group member swaps the fresh temp name for a symlink to another of our files.
         fd, path = real_mkstemp(*a, **k)
         os.rename(path, path + ".moved")
         os.symlink(victim, path)

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Block checkpointing for diffusers, transformers or nn.Module; blocks 0, N, 2N; torch only."""
 
 import contextlib
 import functools
@@ -35,9 +20,9 @@ _MARK = "_unsloth_block_checkpoint_reentrant"
 _ORDER = "_unsloth_block_checkpoint_order"
 _INDEX = "_unsloth_block_checkpoint_index"
 _FORWARD = "_unsloth_block_checkpoint_forward"
-# A custom checkpoint function may not pickle and should not follow a copy: a copy falls back to torch's checkpoint.
+# A custom checkpoint function may not pickle, so a copied block falls back to torch's checkpoint.
 _CUSTOM = weakref.WeakKeyDictionary()
-# A pre-patched forward stays on the block: it often references the block (accelerate), so a global registry leaks it.
+# Kept on the block: a patched forward often references the block, so a global registry would leak it.
 _PREVIOUS = "_unsloth_block_checkpoint_previous_forward"
 
 
@@ -114,7 +99,7 @@ def every_n_checkpoint_function(every_n_blocks = 1, use_reentrant = False, check
 
 
 def find_repeated_blocks(model):
-    """The repeated blocks: modules whose class is named in _repeated_blocks or _no_split_modules, else the ModuleList holding the most parameters."""
+    """Blocks whose class is in _repeated_blocks or _no_split_modules, else the ModuleList with the most parameters."""
     for attr in ("_repeated_blocks", "_no_split_modules"):
         names = set(getattr(model, attr, None) or ())
         if names:
@@ -149,8 +134,7 @@ def _hooks(block, name):
 
 
 def _recompute_body(block, inner, *args, **kwargs):
-    # Recompute reruns hooks for side effects only; return value ignored (saved inputs carry the rewrite) and only flags
-    # are read, since compiled checkpoints must not write.
+    # Recompute reruns hooks for side effects only; their return values are ignored.
     if block.__dict__.get(_FORWARD):
         return inner(*args, **kwargs)
     with_kwargs = block._forward_pre_hooks_with_kwargs
@@ -170,7 +154,7 @@ def _recompute_body(block, inner, *args, **kwargs):
 
 
 def _isolated_rng(args, kwargs):
-    # Forks the devices torch's checkpoint forks; skipped under compile, which can't fork and runs no hooks.
+    # Skipped under compile, which cannot fork the RNG and runs no hooks.
     if torch.compiler.is_compiling():
         return contextlib.nullcontext()
     flat = (*args, *kwargs.values())
@@ -180,7 +164,7 @@ def _isolated_rng(args, kwargs):
 
 
 class _CheckpointedForward:
-    # Instance ``forward``: an object holding its block, so deepcopy / pickle keep it (a bound method reloads unwrapped).
+    # An object, not a bound method, so deepcopy and pickle keep the wrapper.
     __slots__ = ("block",)
 
     def __init__(self, block):
@@ -192,7 +176,7 @@ class _CheckpointedForward:
         if not (block.training and torch.is_grad_enabled()):
             return inner(*args, **kwargs)
         run = _CUSTOM.get(block) or _TorchCheckpoint(getattr(block, _MARK, False))
-        # Eager non-reentrant recompute stops early, before a releasing post-hook; compiled recompute runs no hooks.
+        # Non-reentrant recompute stops early by default, before a releasing post-hook.
         hooked = not torch.compiler.is_compiling() and (
             any(_hooks(block, "forward_pre_hooks")) or any(_hooks(block, "forward_hooks"))
         )
@@ -239,8 +223,7 @@ def _wrap_blocks(model, every_n_blocks, use_reentrant, checkpoint_function):
 
 
 def enable_block_gradient_checkpointing(model, every_n_blocks = 1, use_reentrant = False, checkpoint_function = None):
-    """Checkpoints repeated blocks, returns the path used; idempotent. Non-reentrant default
-    (kwargs, no-grad inputs); reentrant bnb 4-bit LoRA can hit illegal memory access on FLUX."""
+    """Returns the path used. Reentrant bnb 4-bit LoRA can hit illegal memory access on FLUX."""
     every_n_blocks = max(1, int(every_n_blocks))
     function = every_n_checkpoint_function(every_n_blocks, use_reentrant, checkpoint_function)
     _stamp_order(model)
@@ -252,7 +235,7 @@ def enable_block_gradient_checkpointing(model, every_n_blocks = 1, use_reentrant
     if callable(getattr(model, "gradient_checkpointing_enable", None)) and callable(setter) and _accepts(
         setter, "gradient_checkpointing_func"
     ):
-        # Enable once (it wires PEFT input grads; repeats stack embedding hooks), then the setter installs our function.
+        # Enable once: repeats stack embedding hooks.
         if _is_activation_checkpointing(model) is not True:
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": use_reentrant})
         setter(enable = True, gradient_checkpointing_func = function)

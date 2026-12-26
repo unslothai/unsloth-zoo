@@ -2,8 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Exact-size pinned GC-offload blocks; the gate sets pinned_max_round_threshold_mb (CUDA, torch
-2.14+, no user pinned knob, kill switch); CPU tests stub torch's setter and allocator."""
 import os
 import subprocess
 import sys
@@ -23,7 +21,6 @@ class _Calls(list):
 
 @pytest.fixture
 def gate(monkeypatch, gc_module):
-    """Stub torch's allocator settings; returns the list of strings passed to the setter."""
     state = {"settings": ""}
     calls = _Calls()
 
@@ -47,7 +44,7 @@ def test_enabled_on_cuda_torch_214_keeps_the_settings_in_effect(gc_module, gate)
     gate.state["settings"] = "expandable_segments:True,max_split_size_mb:256"
     assert gc_module._maybe_enable_exact_pinned()
     assert gate == ["expandable_segments:True,max_split_size_mb:256,pinned_max_round_threshold_mb:4"]
-    assert gc_module._maybe_enable_exact_pinned() and len(gate) == 1  # set once
+    assert gc_module._maybe_enable_exact_pinned() and len(gate) == 1
 
 
 def test_keeps_a_pinned_threshold_from_an_earlier_runtime_update(gc_module, gate):
@@ -100,8 +97,8 @@ def test_setter_error_leaves_it_off(monkeypatch, gc_module, gate):
 def test_growth_granularity(monkeypatch, gc_module):
     monkeypatch.setattr(gc_module, "_GC_PINNED_EXACT", True, raising = False)
     grow = lambda nbytes: gc_module._exact_growth_numel(nbytes // 2, 2) * 2
-    assert grow(160 * MIB) == 160 * MIB          # Qwen3-4B 32k slot: already on a step
-    assert grow(40 * MIB) == 40 * MIB            # 8k
+    assert grow(160 * MIB) == 160 * MIB
+    assert grow(40 * MIB) == 40 * MIB
     assert grow(130 * MIB) == 144 * MIB          # 1/8 of 128 MiB steps
     assert grow(4 * MIB) == 4 * MIB              # at or under the threshold: untouched
     for nbytes in range(5 * MIB, 600 * MIB, 7_777_777):
@@ -131,7 +128,6 @@ def test_counted_accounting_matches_the_allocator(monkeypatch, gc_module, gate, 
     assert again and fake.held() == 3 * 160 * MIB
 
 
-# pinned_max_round_threshold_mb is not a recognized allocator setting before torch 2.13; match the production gate (2.14).
 _TORCH_MINOR = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
 
 
@@ -140,7 +136,6 @@ _TORCH_MINOR = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[
     reason = "torch < 2.14",
 )
 def test_real_setter_keeps_user_settings_string():
-    # Real torch, no GPU needed: the settings string in effect after the call still carries the user's keys.
     code = (
         "import torch\n"
         "s = torch._C._accelerator_getAllocatorSettings()\n"
@@ -159,16 +154,16 @@ def test_outgrown_exact_block_is_flushed_once_at_the_next_step(monkeypatch, gc_m
     monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: raw.append(1), raising = False)
     monkeypatch.setattr(gc_module, "_EXACT_OUTGROWN", False, raising = False)
     monkeypatch.setattr(gc_module, "_GC_PINNED_EXACT", True, raising = False)
-    gc_module._note_outgrown_block(256 * 1024)      # the initial small slots: torch reuses those
+    gc_module._note_outgrown_block(256 * 1024)      # small initial slots, which torch reuses
     gc_module._flush_outgrown_blocks()
     assert flushes == []
     gc_module._note_outgrown_block(6 * MIB)
     gc_module._note_outgrown_block(7 * MIB)
-    assert len(raw) == 2                          # freed at once when its copies are done, no sync
+    assert len(raw) == 2                          # freed once its copies are done, no sync
     gc_module._flush_outgrown_blocks()
     gc_module._flush_outgrown_blocks()
     assert flushes == [1] and len(raw) == 2
-    monkeypatch.setattr(gc_module, "_GC_PINNED_EXACT", False, raising = False)  # kill switch / base: never
+    monkeypatch.setattr(gc_module, "_GC_PINNED_EXACT", False, raising = False)
     gc_module._note_outgrown_block(6 * MIB)
     gc_module._flush_outgrown_blocks()
     assert flushes == [1] and len(raw) == 2

@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Direct LoRA hot-load tests, no GPU: each projection lands in its own vLLM slot with gate_up slot 1 = up_proj (shapes
-alone cannot catch a swap); slot delta equals scaling * B @ A; training weights are never scaled."""
+"""gate_up slot 1 is up_proj; shapes alone cannot catch a swap."""
 
 from __future__ import annotations
 
@@ -25,7 +11,7 @@ import pytest
 import torch
 
 
-# Module-level import: CI gate needs no GPU or vLLM, so an import failure must fail, not skip.
+# An import failure must fail, not skip: this needs no GPU or vLLM.
 import unsloth_zoo.vllm_utils as vllm_utils
 
 
@@ -38,7 +24,6 @@ SCALING = {"q": 1.0, "k": 1.0, "v": 1.0, "o": 1.0, "gate": 3.0, "up": 2.0, "down
 
 
 def _peft_linear(name):
-    """PEFT-wrapped nn.Linear stand-in, with weights unique to this projection."""
     out_features, in_features = SHAPES[name]
     return types.SimpleNamespace(
         lora_A=types.SimpleNamespace(default=types.SimpleNamespace(
@@ -50,7 +35,7 @@ def _peft_linear(name):
 
 
 def _vllm_slot(name):
-    """vLLM allocates (max_loras, 1, r, in) / (max_loras, 1, out, r) zero buffers."""
+    """vLLM buffer layout: (max_loras, 1, r, in) and (max_loras, 1, out, r)."""
     out_features, in_features = SHAPES[name]
     return (torch.zeros(1, 1, RANK, in_features), torch.zeros(1, 1, out_features, RANK))
 

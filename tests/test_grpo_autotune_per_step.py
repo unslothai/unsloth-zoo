@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""grpo_accumulated_loss must size its mini-batch/chunk plan per call, never cache it in args."""
 
 import sys
 from pathlib import Path
@@ -60,7 +45,6 @@ def _call(rr, torch, trainer, seq_len, rows = 8):
 
 @pytest.fixture
 def sized(monkeypatch):
-    """Record every sizing call and stop the function right after the block."""
     torch = pytest.importorskip("torch")
     from unsloth_zoo import rl_replacements as rr
 
@@ -71,7 +55,6 @@ def sized(monkeypatch):
         calls.append((total_rows, seq_len, multiplier))
         return real(total_rows, seq_len, hidden, vocab, dtype_bytes, multiplier)
 
-    # grpo_accumulated_loss flips this on; monkeypatch owns it so the stop below cannot leak it.
     monkeypatch.delenv("UNSLOTH_RETURN_HIDDEN_STATES", raising = False)
     monkeypatch.setattr(rr, "autotune_batch_and_chunks", recording)
     monkeypatch.setattr(

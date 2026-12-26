@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Tests patch_mamba_ssm_pre_ampere_fallback in temporary_patches/misc.py: fires only on pre-Ampere NVIDIA CUDA (T4 has
-is_fast_path_available True but Triton fails); ROCm, XPU, MPS, CPU and Ampere+ untouched; AST-extracted, no GPU or
-transformers import needed."""
 
 import ast
 import functools
@@ -74,7 +57,6 @@ class _FakeCuda:
 
 
 def _set_triton(monkeypatch, version):
-    """Stand-in triton module; None makes `import triton` raise."""
     if version is None:
         monkeypatch.setitem(sys.modules, "triton", None)
     else:
@@ -83,12 +65,11 @@ def _set_triton(monkeypatch, version):
 
 @pytest.fixture
 def env(monkeypatch):
-    """Pre-Ampere NVIDIA CUDA with mamba_ssm installed and a model imported."""
     monkeypatch.setattr(torch, "cuda", _FakeCuda(), raising = False)
     monkeypatch.setattr(torch.version, "hip", None, raising = False)
     monkeypatch.setattr(torch, "__version__", str(torch.__version__).split("+")[0] + ("+rocm7.13.0" if None else "+cu130"))
     monkeypatch.delenv("UNSLOTH_MAMBA_PRE_AMPERE_FAST", raising = False)
-    # Triton 3.3, where the sm_75 compile fails, unless a test says otherwise.
+    # Triton 3.3 is a version where the sm_75 compile fails.
     _set_triton(monkeypatch, "3.3.1")
 
     saved = {k: sys.modules.get(k) for k in ("mamba_ssm", MODEL_MOD,
@@ -102,7 +83,7 @@ def env(monkeypatch):
     model_mod.mamba_split_conv1d_scan_combined = lambda *a, **k: None
     sys.modules[MODEL_MOD] = model_mod
 
-    # transformers 5 also resolves these from the Hub via integrations.hub_kernels.lazy_load_kernel, which asks no availability predicate.
+    # transformers 5 also loads these via lazy_load_kernel, which asks no availability predicate.
     hk = types.ModuleType("transformers.integrations.hub_kernels")
     hk._HUB_KERNEL_MAPPING = {
         "causal-conv1d": {"repo_id": "kernels-community/causal-conv1d"},
@@ -119,7 +100,7 @@ def env(monkeypatch):
     sys.modules["transformers.integrations"] = integrations
     sys.modules["transformers.integrations.hub_kernels"] = hk
 
-    # Empty stubs stop tests rewriting the real ZambaConfig.__init__; teardown restores them.
+    # Empty stubs stop tests rewriting the real ZambaConfig.__init__.
     for cfg_mod_name in CONFIG_MODS:
         saved[cfg_mod_name] = sys.modules.get(cfg_mod_name)
         sys.modules[cfg_mod_name] = types.ModuleType(cfg_mod_name)
@@ -128,7 +109,6 @@ def env(monkeypatch):
     iu.is_mamba_ssm_available = lambda: True
     iu.is_mamba_2_ssm_available = lambda: True
     sys.modules["transformers.utils.import_utils"] = iu
-    # `import transformers.utils.import_utils as _iu` needs the parents too.
     for parent in ("transformers", "transformers.utils"):
         if parent not in sys.modules:
             m = types.ModuleType(parent)
@@ -136,7 +116,7 @@ def env(monkeypatch):
             sys.modules[parent] = m
             saved.setdefault(parent, None)
     sys.modules["transformers"].utils = sys.modules["transformers.utils"]
-    # import a.b.c as x uses getattr: restore the attribute or test_vendor_fla.py gets a stub.
+    # `import a.b.c as x` uses getattr, so restore the attribute or later tests get a stub.
     utils_mod = sys.modules["transformers.utils"]
     had_attr = hasattr(utils_mod, "import_utils")
     saved_attr = getattr(utils_mod, "import_utils", None)
@@ -152,9 +132,7 @@ def env(monkeypatch):
 
 
 def _no_local_wheel():
-    """None in sys.modules makes import raise even when installed, unlike popping; assigned, not monkeypatch, which
-    would re-add the fake after env teardown; a leaked ModuleType (__spec__ None) makes later find_spec raise
-    ValueError; env owns and restores the key."""
+    """Assign None; monkeypatch would re-add the fake after env teardown."""
     sys.modules["mamba_ssm"] = None
 
 
@@ -165,15 +143,12 @@ def test_pre_ampere_disables_fast_path(env):
     assert model_mod.selective_state_update is None
     assert model_mod.mamba_chunk_scan_combined is None
     assert model_mod.mamba_split_conv1d_scan_combined is None
-    # Modules imported later must also see it as unavailable.
     assert iu.is_mamba_ssm_available() is False
     assert iu.is_mamba_2_ssm_available() is False
 
 
 def _fake_mixer_module(mod_name, cls_name, weight_attr):
-    """Stand-in for jamba/zamba: both bind self.use_fast_kernels from config.use_mamba_kernels (default True) and
-    forward raises rather than falling back when the flag is False (transformers 4.57.6; zamba still does so in 5.5.0
-    and 5.14.1)."""
+    """jamba and zamba raise, not fall back, when use_fast_kernels is False."""
     mod = types.ModuleType(mod_name)
     mod.is_fast_path_available = True
     mod.selective_scan_fn = lambda *a, **k: None
@@ -210,7 +185,6 @@ def test_jamba_and_zamba_reach_the_slow_path_not_a_valueerror(
         assert mixer.forward() == "FAST PATH"
         assert patch() is True
         assert mod.is_fast_path_available is False
-        # The guard promises the slow path; it must not hand back a ValueError.
         assert mixer.forward() == "SLOW PATH"
         assert Mixer().forward() == "SLOW PATH", "instances built later too"
     finally:
@@ -225,7 +199,7 @@ def test_the_mixer_wrapper_is_applied_once(env):
     try:
         assert patch() is True
         first = Mixer.forward
-        mod.is_fast_path_available = True   # a later phase sees it truthy again
+        mod.is_fast_path_available = True
         assert patch() is True
         assert Mixer.forward is first, "must not stack on every phase"
     finally:
@@ -234,8 +208,7 @@ def test_the_mixer_wrapper_is_applied_once(env):
 
 
 def _lazy_flag_mixer_module(mod_name, cls_name, weight_attr, hk):
-    """transformers 5.3+ resolves kernels in the mixer __init__, so is_fast_path_available is absent
-    until a mixer exists; availability reads _HUB_KERNEL_MAPPING like lazy_load_kernel."""
+    """transformers 5.3+ sets is_fast_path_available only once a mixer __init__ runs."""
     mod = types.ModuleType(mod_name)
 
     def _kernels_available():
@@ -243,13 +216,13 @@ def _lazy_flag_mixer_module(mod_name, cls_name, weight_attr, hk):
 
     class Mixer:
         def __init__(self):
-            self.use_fast_kernels = True                  # config.use_mamba_kernels
+            self.use_fast_kernels = True
             setattr(self, weight_attr,
                     types.SimpleNamespace(device = types.SimpleNamespace(type = "cuda")))
             mod.is_fast_path_available = _kernels_available()
 
         def forward(self, *args, **kwargs):
-            is_fast_path_available = _kernels_available()  # a local, as in 5.5
+            is_fast_path_available = _kernels_available()
             if self.use_fast_kernels:
                 if not is_fast_path_available:
                     raise ValueError("Fast Mamba kernels are not available.")
@@ -269,9 +242,7 @@ def _lazy_flag_mixer_module(mod_name, cls_name, weight_attr, hk):
 def test_the_mixer_is_wrapped_before_any_mixer_exists(
     env, mod_name, cls_name, weight_attr,
 ):
-    """The wrapper must not gate on module is_fast_path_available: it is absent on 5.3+ until a mixer exists and already
-    False on 4.x; gating on it left the mixer unwrapped, so the guard raised ValueError instead of the slow path;
-    reproduced on transformers 5.5.0 and 4.57.6."""
+    """The wrapper must not gate on is_fast_path_available, absent on 5.3+ until a mixer exists."""
     _model_mod, _iu, hk = env
     saved = sys.modules.get(mod_name)
     mod, Mixer = _lazy_flag_mixer_module(mod_name, cls_name, weight_attr, hk)
@@ -288,7 +259,7 @@ def test_the_mixer_is_wrapped_before_any_mixer_exists(
 
 
 def test_the_mixer_is_wrapped_without_a_local_mamba_ssm_wheel(env):
-    """Unregistering the Hub kernels alone makes Zamba raise, so the wrapper must be installed before the local-wheel early return."""
+    """Unregistering Hub kernels makes Zamba raise, so wrap before the local-wheel early return."""
     _model_mod, _iu, hk = env
     mod_name = "transformers.models.zamba.modeling_zamba"
     saved = sys.modules.get(mod_name)
@@ -320,7 +291,6 @@ def test_the_lazy_flag_wrapper_is_applied_once(env):
 
 
 def test_the_config_flag_is_cleared_for_jamba_5_5(env):
-    """Jamba on 5.5 routes on self.config.use_mamba_kernels rather than the instance flag, and its own fallback clears exactly that config field."""
     _model_mod, _iu, _hk = env
     mod_name = "transformers.models.jamba.modeling_jamba"
     saved = sys.modules.get(mod_name)
@@ -346,7 +316,6 @@ def test_the_config_flag_is_cleared_for_jamba_5_5(env):
 
 
 def _fake_config_module(mod_name, cls_name):
-    """use_mamba_kernels defaults to True and is in every config.json; both must be cleared."""
     mod = types.ModuleType(mod_name)
 
     class Config:
@@ -360,7 +329,6 @@ def _fake_config_module(mod_name, cls_name):
 
 
 class _ConfigBoundMixer:
-    """Both families bind the config flag once, in the mixer's __init__."""
     def __init__(self, config):
         self.use_fast_kernels = config.use_mamba_kernels
     def forward(self, *args, **kwargs):
@@ -376,9 +344,7 @@ class _ConfigBoundMixer:
 def test_the_config_flag_is_cleared_when_modeling_is_imported_later(
     env, cfg_mod_name, cls_name, modeling,
 ):
-    """With trust_remote_code = True, unsloth_compile_transformers returns before pre_compile and post_compile, so
-    modeling is imported later and the mixer wrapper cannot fire; clearing the config flag covers it, since an
-    unwrapped mixer would raise."""
+    """With trust_remote_code, modeling is imported after the patch, so clear the config flag."""
     saved = sys.modules.get(modeling)
     sys.modules.pop(modeling, None)
     _mod, Config = _fake_config_module(cfg_mod_name, cls_name)
@@ -406,7 +372,7 @@ def test_the_config_wrapper_is_applied_once(env):
 
 
 def test_the_config_step_leaves_no_attribute_on_the_config_class(env):
-    """transformers 5 configs are strict dataclasses, so the idempotency marker goes on the wrapper function, not on the config class."""
+    """transformers 5 configs are strict dataclasses, so the marker goes on the wrapper function."""
     _mod, Config = _fake_config_module(CONFIG_MODS[1], "ZambaConfig")
     before = set(Config.__dict__)
     patch()
@@ -415,18 +381,16 @@ def test_the_config_step_leaves_no_attribute_on_the_config_class(env):
 
 
 def test_the_config_step_does_not_walk_sys_modules(env):
-    """The config step uses two import_module calls on known names, not another pass over every loaded module."""
     assert _SRC.count("for _name, _mod in list(sys.modules.items()):") == 1
 
 
 def test_the_mixer_scan_does_not_walk_sys_modules(env):
-    """The two mixers are reached by direct sys.modules.get lookup, not by another pass over every loaded module."""
     assert 'sys.modules.get(_name, None)' in _SRC
     assert _SRC.count("for _name, _mod in list(sys.modules.items()):") == 1
 
 
 def test_alias_modules_are_not_probed_through_getattr():
-    """Use __dict__, not getattr: transformers 5 alias modules' __getattr__ raises ImportError."""
+    """transformers 5 alias modules raise ImportError from __getattr__."""
     assert '_mod.__dict__.get("is_fast_path_available", False)' in _SRC
     assert 'getattr(_mod, "is_fast_path_available", False)' not in _SRC
 
@@ -470,14 +434,11 @@ def test_no_mamba_ssm_is_untouched(env):
     assert iu.is_mamba_ssm_available() is True
 
 
-# lazy_load_kernel never calls is_mamba_ssm_available, so the predicates cannot reach it.
-
 def test_pre_ampere_unregisters_the_hub_kernels(env):
     _model_mod, _iu, hk = env
     patch()
     for name in ("mamba-ssm", "falcon_mamba-ssm", "causal-conv1d"):
         assert name not in hk._HUB_KERNEL_MAPPING
-        # A module already resolved into the cache must stop being handed out.
         assert hk._KERNEL_MODULE_MAPPING[name] is None
 
 
@@ -488,7 +449,6 @@ def test_unrelated_hub_kernels_are_left_registered(env):
 
 
 def test_hub_kernels_go_even_without_the_local_wheel(env):
-    """The Hub path reaches a pre-Ampere GPU with no wheel installed, so unregistering must precede the mamba_ssm import."""
     _model_mod, _iu, hk = env
     _no_local_wheel()
     assert patch() is None
@@ -515,7 +475,6 @@ def test_non_transformers_modules_are_left_alone(env):
 
 @pytest.mark.parametrize("name", ["lfm2", "qwen3_next"])
 def test_models_without_mamba_kernels_keep_their_fast_path(env, name):
-    """LFM2 and Qwen3-Next compute the same flag from causal_conv1d / fla only."""
     mod_name = f"transformers.models.{name}.modeling_{name}"
     mod = types.ModuleType(mod_name)
     mod.is_fast_path_available = True
@@ -533,8 +492,6 @@ def test_registered_as_a_temporary_patch():
     assert "TEMPORARY_PATCHES.append(patch_mamba_ssm_pre_ampere_fallback)" in _SRC
 
 
-# Triton 3.4+ compiles mamba_ssm kernels on sm_75 (T4), so the slow path is forced only on an older Triton.
-
 @pytest.mark.parametrize("version", ["3.4.0", "3.4rc1", "3.5.1", "3.6.0", "3.10.0", "4.0.0+git1234"])
 def test_t4_with_a_new_triton_keeps_fast_path(env, monkeypatch, capsys, version):
     model_mod, iu, hk = env
@@ -546,8 +503,7 @@ def test_t4_with_a_new_triton_keeps_fast_path(env, monkeypatch, capsys, version)
 
 
 def test_t4_fast_path_takes_mamba_ssm_from_the_local_package(env, monkeypatch):
-    """Only the local package's autotune configs can be trimmed, so the Hub mamba-ssm goes; falcon_mamba-ssm (no
-    autotuned Triton, no local fallback), causal-conv1d (LFM2) and unrelated kernels stay."""
+    """Only the local package's autotune configs can be trimmed, so the Hub mamba-ssm goes."""
     _model_mod, _iu, hk = env
     _set_triton(monkeypatch, "3.6.0")
     assert patch() is None
@@ -578,8 +534,6 @@ def test_older_than_v100_falls_back_whatever_the_triton(env, monkeypatch, capsys
     assert model_mod.is_fast_path_available is False
     assert "compute capability 7.0+" in capsys.readouterr().out
 
-
-# V100 (sm_70) on Triton 3.6 trains Granite-4.0-H and Falcon-H1 like the T4 (unsloth-zoo#2090).
 
 @pytest.mark.parametrize("version", ["3.4.0", "3.6.0"])
 def test_v100_with_a_new_triton_keeps_fast_path_and_trims(env, monkeypatch, capsys, version):
@@ -631,7 +585,6 @@ def test_env_does_not_touch_ampere(env, monkeypatch):
 
 
 def test_local_kernel_fallback_follows_the_same_rule():
-    """transformers 5.15's local mamba_ssm / causal_conv1d fallback asks the same helper."""
     seg = None
     for node in ast.parse(_SRC).body:
         if isinstance(node, ast.FunctionDef) and node.name == "_local_kernel_fallback_allowed":
@@ -640,7 +593,7 @@ def test_local_kernel_fallback_follows_the_same_rule():
     assert "_mamba_ssm_fast_path_blocker(" in seg and "(8, 0)" not in seg
 
 
-# On sm_75 every autotune config compiles before the first step, so the fast path keeps one config per mamba_ssm kernel there.
+# On sm_75 every autotune config compiles up front, so one per mamba_ssm kernel is kept.
 
 class _FakeAutotuner:
     def __init__(self, configs):
@@ -652,7 +605,6 @@ def _config(stages, **blocks):
 
 
 def _autotuned_mamba_module(monkeypatch, mod_name = "mamba_ssm.ops.triton.ssd_chunk_scan"):
-    """A fake triton with an Autotuner class, and a mamba_ssm kernel module using it."""
     autotuner_mod = types.ModuleType("triton.runtime.autotuner")
     autotuner_mod.Autotuner = _FakeAutotuner
     triton_mod = types.ModuleType("triton")
@@ -735,7 +687,6 @@ def test_every_ssd_chunk_scan_reload_is_followed_by_a_retrim():
 
 
 def test_a_late_local_mamba_ssm_import_is_trimmed_too():
-    """transformers 5's local-kernel fallback may import mamba_ssm after the patch ran."""
     seg = None
     for node in ast.parse(_SRC).body:
         if isinstance(node, ast.FunctionDef) and node.name == "patch_lazy_load_kernel_local_packages":
@@ -746,7 +697,6 @@ def test_a_late_local_mamba_ssm_import_is_trimmed_too():
 
 
 def test_an_already_resolved_hub_kernel_is_trimmed_too(env, monkeypatch):
-    """A Hub module already bound into a modeling module before the patch keeps running, so its autotuners are trimmed alongside the local package's."""
     _model_mod, _iu, hk = env
     local_kernel, local_cheapest = _autotuned_mamba_module(monkeypatch)
     hub_name = "kernels_hub_mamba_ssm_abc123"
@@ -761,7 +711,6 @@ def test_an_already_resolved_hub_kernel_is_trimmed_too(env, monkeypatch):
 
 
 def test_a_t4_beside_an_ampere_gpu_decides_the_fast_path(env, monkeypatch, capsys):
-    """The current device is sm_80, but a model split across both GPUs also runs on the T4."""
     model_mod, _iu, _hk = env
     monkeypatch.setattr(torch, "cuda", _FakeCuda(capability = (8, 0), others = [(7, 5)]), raising = False)
     _set_triton(monkeypatch, "3.3.1")
@@ -780,7 +729,6 @@ def test_two_ampere_gpus_keep_the_fast_path(env, monkeypatch):
 
 # Keep last: it checks what the `env` fixture left behind after teardown.
 def test_the_fixture_leaves_no_stub_bound_on_transformers_utils():
-    """Stub must not leak: import a.b.c as x resolves via getattr, so later imports see it."""
     utils_mod = sys.modules.get("transformers.utils")
     if utils_mod is None or getattr(utils_mod, "__file__", None) is None:
         pytest.skip("real transformers.utils was never imported in this session")
@@ -794,8 +742,6 @@ def test_the_fixture_leaves_no_stub_bound_on_transformers_utils():
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
 
-
-# Without mamba_ssm / causal_conv1d, Jamba (transformers 4.x) and Zamba (up to 5.14) raise on every GPU, not only below sm_80; 5.15 falls back.
 
 def _set_specs(monkeypatch, present):
     import importlib.util
@@ -848,8 +794,7 @@ def test_installed_kernels_keep_the_fast_path(env, monkeypatch):
 
 @pytest.mark.parametrize("available", [True, False])
 def test_hub_kernels_on_5_2_to_5_10_follow_kernels_available(env, monkeypatch, available):
-    """5.2 - 5.10 lazy_load_kernel fetches from the Hub iff `from kernels import ...` worked."""
-    _set_specs(monkeypatch, ("kernels",))  # the package is installed
+    _set_specs(monkeypatch, ("kernels",))
     env[2]._kernels_available = available
     _mod, Config = _fake_config_module(CONFIG_MODS[1], "ZambaConfig")
     missing_patch()
@@ -860,8 +805,7 @@ def test_hub_kernels_on_5_2_to_5_10_follow_kernels_available(env, monkeypatch, a
     (True, True, True), (False, True, False), (True, False, False),
 ])
 def test_hub_kernels_on_5_14_follow_its_loader_gate(env, monkeypatch, compatible, enabled, fast):
-    """5.14 lazy_load_kernel: `is_kernels_available() and _kernels_enabled` (USE_HUB_KERNELS)."""
-    _set_specs(monkeypatch, ("kernels",))  # the package is installed
+    _set_specs(monkeypatch, ("kernels",))
     env[2].is_kernels_available = lambda: compatible
     env[2]._kernels_enabled = enabled
     _mod, Config = _fake_config_module(CONFIG_MODS[1], "ZambaConfig")
@@ -870,8 +814,7 @@ def test_hub_kernels_on_5_14_follow_its_loader_gate(env, monkeypatch, compatible
 
 
 def test_no_mamba_hub_entry_still_falls_back(env, monkeypatch):
-    """transformers 4.57 has hub_kernels but no mamba-ssm entry: Jamba imports locally."""
-    _set_specs(monkeypatch, ("kernels",))  # the package is installed
+    _set_specs(monkeypatch, ("kernels",))
     env[2]._kernels_available = True
     env[2]._HUB_KERNEL_MAPPING.pop("mamba-ssm")
     _mod, Config = _fake_config_module(CONFIG_MODS[0], "JambaConfig")
@@ -908,17 +851,14 @@ def _scan_args():
 
 
 def test_the_forced_reference_refuses_packed_calls(monkeypatch):
-    # Reference scan ignores seq_idx; 5.22+ refuses packed calls and the forced path must too.
     hk = pytest.importorskip("transformers.integrations.hub_kernels")
     if getattr(hk, "use_kernel_func_from_hub_with_fallback", None) is None:
-        # Skip because transformers < 5.15 has no hub factory to patch (is_fast_path_available gates it there).
         pytest.skip("transformers < 5.15 has no use_kernel_func_from_hub_with_fallback")
     integrations = sys.modules["transformers.integrations"]
     monkeypatch.setattr(hk, "use_kernel_func_from_hub_with_fallback", hk.use_kernel_func_from_hub_with_fallback)
     monkeypatch.setattr(integrations, "use_kernel_func_from_hub_with_fallback", hk.use_kernel_func_from_hub_with_fallback)
     monkeypatch.setitem(sys.modules, "mamba_ssm", None)
 
-    # A modeling module imported before the patch, bound to a mamba_ssm kernel.
     def kernel(*args, **kwargs):
         raise AssertionError("the mamba_ssm kernel must not run")
     kernel.__module__ = "mamba_ssm.ops.triton.ssd_combined"

@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Legacy-Mixtral MoE merge CPU regression (issue 5403): transformers v5 fuses experts in memory but writes them unfused, so disk keys must map to mlp.experts LoRA."""
+"""transformers v5 fuses Mixtral experts in memory but saves unfused w1/w2/w3 keys (issue 5403)."""
 
 from __future__ import annotations
 
@@ -57,7 +44,7 @@ def _build_legacy_shard(path, num_layers, num_experts, hidden, intermediate, dty
 
 
 def _make_lora_weights(num_layers, num_experts, rank_per, hidden, intermediate, alpha, dtype=torch.float32):
-    """Standard PEFT-0.19 fused layout: gate_up lora on .base_layer, down on the experts module."""
+    """PEFT 0.19 fused layout: gate_up LoRA on .base_layer, down on the experts module."""
     torch.manual_seed(SEED + 1)
     TR = num_experts * rank_per
     lw = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
@@ -73,8 +60,7 @@ def _make_lora_weights(num_layers, num_experts, rank_per, hidden, intermediate, 
 
 
 def _delta(A, B, alpha, expert_idx, num_experts):
-    """Legacy: on-disk unfused w1/w2/w3 keys; adapter is fused PEFT-0.19 read with PEFT packing
-    (lora_A expert-slowest, lora_B expert-fastest, reshape out,rank,E); restated, not imported."""
+    """PEFT packing: lora_A expert-slowest, lora_B expert-fastest (reshape out,rank,E)."""
     r = A.shape[0] // num_experts
     a = A[expert_idx * r:(expert_idx + 1) * r].to(torch.float64)
     b = B.reshape(B.shape[0], r, num_experts)[:, :, expert_idx].to(torch.float64)
@@ -110,7 +96,6 @@ def test_legacy_mixtral_w1w2w3_experts_are_merged(tmp_path):
     assert n_changed == n_expert
     assert _MOE_MERGE_STATE["fallback"] == 0
     assert _MOE_MERGE_STATE["first_error"] is None
-    # gate_up + down per layer.
     assert count == num_layers * 2
 
     assert not any("gate_up_proj" in k for k in merged)
@@ -134,9 +119,7 @@ def test_legacy_mixtral_w1w2w3_experts_are_merged(tmp_path):
 
 
 def test_legacy_mixtral_gate_up_proj_keyed_adapter_is_merged(tmp_path):
-    """gate_up LoRA keyed on .gate_up_proj (no .base_layer wrapper) is still found by the legacy w1/w3 path."""
     num_layers, num_experts, rank_per = 2, 4, 3
-    # 2*intermediate != hidden keeps gate_up_proj shape-distinct.
     hidden, intermediate = 12, 8
     alpha = 2.0
     path = str(tmp_path / "model.safetensors")
@@ -171,7 +154,6 @@ def test_legacy_mixtral_gate_up_proj_keyed_adapter_is_merged(tmp_path):
         1 for k in base
         if (base[k].float() - merged[k].float()).abs().max().item() > 1e-6
     )
-    # Without the .gate_up_proj fallback the w1/w3 deltas would be dropped.
     assert n_changed == n_expert
     assert _MOE_MERGE_STATE["fallback"] == 0
     assert _MOE_MERGE_STATE["first_error"] is None
@@ -196,7 +178,6 @@ def test_legacy_mixtral_gate_up_proj_keyed_adapter_is_merged(tmp_path):
 
 
 def test_legacy_mixtral_down_proj_keyed_adapter_is_merged(tmp_path):
-    """down LoRA keyed on .down_proj (PEFT target_parameters for 3D MoE) is still found by the legacy w2 path."""
     num_layers, num_experts, rank_per = 2, 4, 3
     hidden, intermediate = 12, 8
     alpha = 2.0
@@ -232,7 +213,6 @@ def test_legacy_mixtral_down_proj_keyed_adapter_is_merged(tmp_path):
         1 for k in base
         if (base[k].float() - merged[k].float()).abs().max().item() > 1e-6
     )
-    # Without the .down_proj fallback the w2 deltas would be dropped.
     assert n_changed == n_expert
     assert _MOE_MERGE_STATE["fallback"] == 0
     assert _MOE_MERGE_STATE["first_error"] is None
@@ -257,8 +237,7 @@ def test_legacy_mixtral_down_proj_keyed_adapter_is_merged(tmp_path):
 
 
 def test_legacy_mixtral_both_fused_keys_resolve_num_experts(tmp_path):
-    """Fused .gate_up_proj/.down_proj keys without .base_layer or bare .experts miss issue 5410's
-    override; take num_experts from lora_stats, not the shard key scan, or slices are wrong."""
+    """Take num_experts from lora_stats, not the shard key scan, or slices are wrong (issue 5410)."""
     num_layers, num_experts, rank_per = 1, 4, 3
     hidden, intermediate = 12, 8
     alpha = 2.0
@@ -275,7 +254,6 @@ def test_legacy_mixtral_both_fused_keys_resolve_num_experts(tmp_path):
         B_gu = torch.randn(2 * intermediate, TR, dtype=torch.float32) * 0.05
         A_dn = torch.randn(TR, intermediate, dtype=torch.float32) * 0.05
         B_dn = torch.randn(hidden, TR, dtype=torch.float32) * 0.05
-        # Only fused-parameter keys; no .base_layer or bare .experts to seed moe_num_experts.
         lw[prefix + ".gate_up_proj"] = LoraStats(_InnerMoE(num_experts), A_gu, B_gu, alpha)
         lw[prefix + ".down_proj"] = LoraStats(_InnerMoE(num_experts), A_dn, B_dn, alpha)
 
@@ -319,19 +297,16 @@ def test_legacy_mixtral_both_fused_keys_resolve_num_experts(tmp_path):
 
 
 def test_legacy_mixtral_fp8_shard_is_quant_aware(tmp_path):
-    """FP8 legacy Mixtral shard must dequantise -> merge -> requantise and rewrite the scale, not merge raw float8."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
         _fp8_dequant_blockwise,
         _fp8_requant_blockwise,
     )
 
     num_layers, num_experts, rank_per = 1, 2, 4
-    # 2*intermediate != hidden keeps gate_up_proj shape-distinct.
     hidden, intermediate = 12, 8
     alpha = 2.0
     path = str(tmp_path / "model.safetensors")
 
-    # FP8 shard with a single block scale; merging raw float8 (the bug) drops the delta.
     torch.manual_seed(SEED + 11)
     hp = {}     # dequantised base each merge starts from
     tensors = {}
@@ -348,7 +323,7 @@ def test_legacy_mixtral_fp8_shard_is_quant_aware(tmp_path):
                 hp[f"{p}.{w_name}.weight"] = _fp8_dequant_blockwise(W_fp8, scale)
     save_file(tensors, path)
 
-    # LoRA deltas sized to a clear fraction of the base so a dropped delta is unambiguous.
+    # LoRA deltas are large so a dropped delta is unambiguous.
     TR = num_experts * rank_per
     lw = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
     for L in range(num_layers):
@@ -380,7 +355,6 @@ def test_legacy_mixtral_fp8_shard_is_quant_aware(tmp_path):
     assert _MOE_MERGE_STATE["first_error"] is None
     assert count == num_layers * 2
 
-    # Requantised weights must track dequant base + delta; a raw-float8 merge loses the delta.
     max_err = 0.0
     min_delta_ratio = 1.0
     for L in range(num_layers):
@@ -402,7 +376,6 @@ def test_legacy_mixtral_fp8_shard_is_quant_aware(tmp_path):
                 got = _fp8_dequant_blockwise(merged[f"{dp}.{w_name}.weight"], scale).to(torch.float64)
                 denom = ref.abs().max().item() or 1.0
                 max_err = max(max_err, (got - ref).abs().max().item() / denom)
-                # Fraction of the intended delta that landed on disk.
                 got_delta = got - base_dq
                 exp_norm = exp_delta.norm().item() or 1.0
                 ratio = (got_delta.norm().item()) / exp_norm
@@ -415,7 +388,6 @@ def test_legacy_mixtral_fp8_shard_is_quant_aware(tmp_path):
 
 
 def test_legacy_mixtral_fp8_dequant_then_merge_16bit(tmp_path):
-    """FP8 legacy-Mixtral dequant to 16bit, LoRA merge; bf16 output matches analytic delta."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import (
         _fp8_dequant_blockwise, _fp8_requant_blockwise,
     )
@@ -425,7 +397,7 @@ def test_legacy_mixtral_fp8_dequant_then_merge_16bit(tmp_path):
     path = str(tmp_path / "model.safetensors")
 
     torch.manual_seed(SEED + 21)
-    hp = {}      # dequantized base each merge starts from
+    hp = {}
     tensors = {}
     for L in range(num_layers):
         for e in range(num_experts):

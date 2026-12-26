@@ -1,37 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""OpenAI-compatible HTTP shim for DiffusionGemma, so Unsloth Studio can serve it as an ordinary
-llama.cpp / OpenAI-compatible server.
-
-Drives the OPTIMIZED visual decoder (visual_engine -> llama-diffusion-gemma-visual-server, the same
-on-device entropy-bound path as the CLI's --diffusion-visual: Stage 1 device sampling + Stage 2
-device-resident self-conditioning). Per streaming request it (a) streams the committed answer text as
-normal OpenAI deltas and (b) streams per-step "diffusion_frame" events so the 256-token canvas resolves
-in place in the chat bubble, like the terminal. Set DG_ARTIFACT=1 to also append a replay HTML artifact.
-
-The model's thought channel (``<|channel>thought ... <channel|>``) is split out of the committed text
-and emitted as OpenAI-style ``reasoning_content`` (matching llama-server's reasoning extraction), so
-chat UIs fold it into a collapsible thinking section instead of showing raw channel markers.
-
-Exposes /v1/models and /v1/chat/completions (streaming SSE + non-streaming) plus /health. The model loads
-once; requests are serialized (the decoder is single-sequence / stateful SC).
-
-Run:  DG_VISUAL_BIN=.../llama-diffusion-gemma-visual-server \
-          python -m unsloth_zoo.diffusion_studio.shim --gguf diffusion-gemma-Q8_0.gguf --gpu 0 --port 8123
-"""
+"""OpenAI-compatible HTTP shim for DiffusionGemma; requests are serialized (the decoder is single-sequence)."""
 import argparse
 import asyncio
 import atexit
@@ -49,15 +18,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 import uvicorn
 
-from . import visual_engine as V          # optimized visual decoder driver (self-tokenizing server)
+from . import visual_engine as V
 
 MODEL_ID = os.environ.get("DG_MODEL_ID", "diffusiongemma")
 _PLAYER_TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "canvas_player.html")
-# DG_ARTIFACT=1 also appends the legacy replay HTML artifact (export/debug); default is live frames only.
+# DG_ARTIFACT=1 also appends the replay HTML artifact.
 _WANT_ARTIFACT = os.environ.get("DG_ARTIFACT", "") not in ("", "0", "false", "False", "no", "off")
 
 DEFAULT_HOST = "127.0.0.1"
-# 64 blocks of 256 tokens is a 16384-token answer, far above the 2048 default; see `_max_blocks` for what this does and does not bound.
+# In blocks of V.CANVAS tokens.
 DEFAULT_MAX_BLOCKS = 64
 
 app = FastAPI()
@@ -66,7 +35,6 @@ _LOCK = threading.Lock()
 
 
 def _is_local_name(hostname):
-    """Whether a Host/Origin hostname names this machine's own loopback interface."""
     if not hostname:
         return False
     hostname = hostname.strip().lower().rstrip(".")
@@ -84,7 +52,7 @@ def _is_local_name(hostname):
 
 
 def _hostname_of(value):
-    """Hostname urlsplit reads from an authority or URL; None if it will not parse (uncaught that is a 500) or has a user@ part, which is not Host syntax."""
+    """None if the value will not parse or has a user@ part, which is not Host syntax."""
     try:
         split = urlsplit(value)
         return None if "@" in (split.netloc or "") else split.hostname
@@ -94,19 +62,13 @@ def _hostname_of(value):
 
 @app.middleware("http")
 async def _bind_to_local_caller(request, call_next):
-    """Loopback is not an authorization boundary for a browser: any page the user
-    visits can POST here cross-site with no preflight (a text/plain body is a CORS
-    simple request), and a name rebound to 127.0.0.1 makes the reply readable too.
-    Bind every request to this machine instead: the Host must be a loopback name
-    (which is what breaks rebinding), and an Origin or Referer, when the caller
-    sends one at all, must be local. An ordinary OpenAI client sends neither.
-    """
+    """Any web page can POST to loopback without preflight, and DNS rebinding makes the reply readable."""
     # Host check only when binding loopback; a deliberate --host 0.0.0.0 accepts any Host name.
     if _is_local_name(_STATE.get("host", DEFAULT_HOST)) and \
         not _is_local_name(_hostname_of("//" + (request.headers.get("host") or ""))):
         return JSONResponse({"error": "forbidden host"}, status_code = 403)
     for header in ("origin", "referer"):
-        # Check every Origin and Referer value, not just the first: a repeated header can put a foreign value behind a local one that .get would return.
+        # Check every value: a repeated header can hide a foreign value behind a local one.
         for value in request.headers.getlist(header):
             if value and not _is_local_name(_hostname_of(value)):
                 return JSONResponse({"error": "forbidden origin"}, status_code = 403)
@@ -114,7 +76,7 @@ async def _bind_to_local_caller(request, call_next):
 
 
 def _close_server():
-    """Terminates the visual-server child so a parent exit never orphans a GPU process; idempotent, and PR_SET_PDEATHSIG covers a hard kill of the parent."""
+    """Terminates the visual-server child so a parent exit never orphans a GPU process; idempotent."""
     srv = _STATE.pop("server", None)
     if srv is not None:
         try:
@@ -123,7 +85,7 @@ def _close_server():
             pass
 
 
-atexit.register(_close_server)  # graceful interpreter exit (uvicorn SIGTERM -> here)
+atexit.register(_close_server)
 
 
 def _chunk(cid, created, delta, finish=None):
@@ -135,9 +97,7 @@ def _sse(obj):
     return f"data: {json.dumps(obj)}\n\n"
 
 
-# DiffusionGemma thought markers. The chat template's native format is
-# ``<|channel>thought\n ... <channel|>``, but the model also free-runs DeepSeek-style
-# ``<think> ... </think>`` when thinking is not explicitly templated, so both are split.
+# The chat template uses <|channel>, but the model may also emit <think> when thinking is not templated.
 _THOUGHT_MARKERS = (
     ("<|channel>thought", "<channel|>"),
     ("<think>", "</think>"),
@@ -145,7 +105,7 @@ _THOUGHT_MARKERS = (
 
 
 def _split_thought_channels(full):
-    """Splits into (reasoning, content); unterminated thought is all reasoning; both dialects."""
+    """Returns (reasoning, content); an unterminated thought is all reasoning."""
     reasoning, content = [], []
     rest = full
     while True:
@@ -170,7 +130,7 @@ def _split_thought_channels(full):
 
 
 def _marker_holdback(full):
-    """Length of a trailing partial thought marker to hold back from streaming, since a block boundary can land mid-marker until the next commit resolves it."""
+    """Length of a trailing partial marker to hold back: a block boundary can land mid-marker."""
     longest = 0
     for pair in _THOUGHT_MARKERS:
         for marker in pair:
@@ -183,12 +143,7 @@ def _marker_holdback(full):
 
 
 def _timings_from_stats(stats):
-    """Build a `timings` block from the server STATS summary. Returns (timings, prompt_n, completion_n).
-
-    No autoregressive prefill exists, so we emit no prompt tok/s (the old one divided tokens by host
-    tokenize time and showed a meaningless ~14000). We report the diffusion CLI's two rates so Unsloth
-    matches the terminal: effective = canvas*blocks/wall (end-to-end, ~hundreds) and in-step parallel =
-    canvas*steps/wall (the model's real per-step rate, ~thousands)."""
+    """Returns (timings, prompt_n, completion_n); no prompt tok/s, as there is no autoregressive prefill."""
     def rate(n, ms):
         return (n / ms * 1000.0) if ms > 0 else 0.0
     P = int(stats.get("prompt_n", 0))
@@ -200,18 +155,16 @@ def _timings_from_stats(stats):
     steps     = int(stats.get("steps", 0))
     blocks    = int(stats.get("blocks", 0))
     canvas    = int(stats.get("canvas", 0))
-    # CLI-matching rates; wall_ms is the CLI's end-to-end measure (incl. visualization).
+    # wall_ms is end-to-end and includes visualization.
     eff_tps   = rate(canvas * blocks, wall_ms)   # effective: total canvas tokens generated / wall
     par_tps   = rate(canvas * steps,  wall_ms)   # in-step parallel: canvas / per_step (per_step = wall/steps)
     out_tps   = rate(G, wall_ms)                 # committed answer tokens the user received / wall
     timings = {
-        # Headline "Speed" = in-step parallel rate (the model's real per-step throughput, ~thousands tok/s,
-        # matching the CLI), not the old bogus 14000.
+        # The headline speed is the in-step parallel rate, matching the CLI.
         "predicted_n": G,
         "predicted_ms": wall_ms,
         "predicted_per_second": par_tps,
         "cache_n": 0,
-        # Diffusion-specific breakdown (Unsloth shows these in a dedicated tooltip section).
         "diffusion": True,
         "diffusion_blocks": blocks,
         "diffusion_steps": steps,
@@ -220,9 +173,9 @@ def _timings_from_stats(stats):
         "diffusion_prompt_prepare_ms": prep_ms,
         "diffusion_decode_ms": decode_ms,
         "diffusion_wall_ms": wall_ms,
-        "diffusion_effective_tok_s": eff_tps,   # canvas*blocks / wall  (CLI "throughput")
-        "diffusion_parallel_tok_s": par_tps,    # canvas / per_step      (CLI "in-step parallel")
-        "diffusion_output_tok_s": out_tps,      # committed answer tokens / wall
+        "diffusion_effective_tok_s": eff_tps,
+        "diffusion_parallel_tok_s": par_tps,
+        "diffusion_output_tok_s": out_tps,
         "diffusion_steps_per_second": rate(steps, wall_ms),
     }
     return timings, P, G
@@ -241,8 +194,7 @@ def _max_blocks(body):
         mt = int(mt)
     except (TypeError, ValueError):
         mt = 2048
-    # A size bound, not a deadline: explicit maxtok is capped at 8192 by `_canvas_maxtok`, so this binds only on an
-    # auto-sized budget above 16384; `DG_MAX_BLOCKS` raises it and is read per call so Studio can set it after import.
+    # Read per call so Studio can set DG_MAX_BLOCKS after import.
     try:
         ceiling = max(1, int(os.environ.get("DG_MAX_BLOCKS", "").strip()))
     except ValueError:
@@ -252,7 +204,7 @@ def _max_blocks(body):
 
 
 def _finish_reason(capped, max_blocks, stats):
-    """Reports length only when our own block ceiling ended generation; a request honoured in full or stopped early is stop, as is a server reporting no block count."""
+    """Reports length only when our own block ceiling ended generation."""
     if not capped:
         return "stop"
     try:
@@ -263,10 +215,9 @@ def _finish_reason(capped, max_blocks, stats):
 
 
 def _artifact(frames):
-    """Build the ```html canvas-player artifact from the collected denoising frames."""
     if not frames:
         return ""
-    # embed the frames as JSON in a non-executing <script>; escape </ so it cannot close the tag early
+    # Escape </ so the JSON cannot close its <script> tag early.
     payload = json.dumps(frames, ensure_ascii=False).replace("</", "<\\/")
     doc = _STATE["player"].replace("__FRAMES_JSON__", payload)
     return "\n\n```html\n" + doc + "\n```\n"
@@ -336,12 +287,11 @@ async def chat(req: Request):
 
     async def gen():
         q: asyncio.Queue = asyncio.Queue()
-        frames = []        # retained only for the optional replay artifact (DG_ARTIFACT=1)
-        stats_box = {}     # the server's end-of-request STATS summary
+        frames = []
+        stats_box = {}
 
         def on_frame(block, step, total, text):
-            # Stream each frame (transient, not committed text); the frontend renders the canvas in
-            # place and drops it on commit.
+            # Frames are transient, not committed text; the frontend drops them on commit.
             loop.call_soon_threadsafe(q.put_nowait, ("frame", (block, step, total, text)))
             if _WANT_ARTIFACT:
                 frames.append({"b": block, "s": step, "t": total, "x": text})
@@ -356,24 +306,20 @@ async def chat(req: Request):
                                              on_frame=on_frame, on_commit=on_commit,
                                              on_stats=stats_box.update, tools=tools)
                 loop.call_soon_threadsafe(q.put_nowait, ("done", full))
-            except V.ContextOverflow as exc:  # context budget exceeded -> clean user-facing message
+            except V.ContextOverflow as exc:
                 loop.call_soon_threadsafe(q.put_nowait, ("overflow", exc))
-            except Exception as exc:  # surface decoder errors into the stream
+            except Exception as exc:
                 loop.call_soon_threadsafe(q.put_nowait, ("error", str(exc)))
 
         threading.Thread(target=work, daemon=True).start()
         yield _sse(_chunk(cid, created, {"role": "assistant"}))
-        # Committed text is split into the thought channel (streamed as reasoning_content, like
-        # llama-server's reasoning extraction) and the answer (normal content deltas). Each channel
-        # diffs against what it already sent; a trailing partial marker is withheld until the next
-        # commit so marker text never leaks into either channel.
+        # Each channel diffs against what it already sent; a trailing partial marker waits for the next commit.
         sent_reasoning = ""
         sent_content = ""
         while True:
             kind, payload = await q.get()
             if kind == "frame":
-                # A valid (empty-delta) chunk plus a type tag: Unsloth routes on the tag, while a
-                # strict OpenAI client parses it as a no-op chunk and ignores the extra fields.
+                # Unsloth routes on the type tag; a strict OpenAI client sees a no-op chunk.
                 block, step, total, text = payload
                 yield _sse({**_chunk(cid, created, {}), "type": "diffusion_frame",
                             "block": block, "step": step, "total": total, "text": text})
@@ -391,7 +337,6 @@ async def chat(req: Request):
                     sent_reasoning = reasoning
                 new_c = content[len(sent_content):]
                 if new_c:
-                    # committed block: normal assistant text (what the transcript keeps).
                     yield _sse(_chunk(cid, created, {"content": new_c}))
                     sent_content = content
                 if kind == "done":
@@ -399,8 +344,7 @@ async def chat(req: Request):
                         art = _artifact(frames)
                         if art:
                             yield _sse(_chunk(cid, created, {"content": art}))
-                    # llama-server-style usage+timings chunk (empty choices) so Unsloth shows the
-                    # stat tooltip plus the diffusion rows (steps, blocks).
+                    # llama-server-style usage and timings chunk with empty choices, for Unsloth's stat tooltip.
                     timings, P, G = _timings_from_stats(stats_box)
                     yield _sse({"id": cid, "object": "chat.completion.chunk", "created": created,
                                 "model": MODEL_ID, "choices": [],

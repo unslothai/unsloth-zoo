@@ -1,4 +1,4 @@
-"""NVFP4 4over6 block scales in quantize_experts_nvfp4 (CPU)."""
+# SPDX-License-Identifier: AGPL-3.0-only
 
 import pytest
 import torch
@@ -16,14 +16,13 @@ from unsloth_zoo.packed_experts import (
 
 def _weights(E = 3, N = 32, K = 256, seed = 0):
     g = torch.Generator().manual_seed(seed)
-    # Per-column spread plus a few outliers, so block maxima vary over orders of magnitude.
     w = torch.randn(E, N, K, generator = g) * torch.logspace(-2, 0.5, K)
     w[:, 0, :3] *= 40
     return w
 
 
 def _legacy_rtn(rows):
-    """The round-to-nearest quantizer before 4over6 (global = 448 * 6 / amax)."""
+    """Reference max/6 round-to-nearest quantizer (global = 448 * 6 / amax)."""
     E, N, K = rows.shape
     w = rows.to(torch.float32)
     amax = w.abs().amax(dim = (1, 2))
@@ -50,7 +49,7 @@ def test_method_resolution(monkeypatch):
         monkeypatch.setenv("UNSLOTH_NVFP4_WEIGHT_QUANT", value)
         assert nvfp4_weight_quant_method() == want
     monkeypatch.setenv("UNSLOTH_NVFP4_WEIGHT_QUANT", "max6")
-    assert nvfp4_weight_quant_method("4over6") == "4over6"  # the argument wins
+    assert nvfp4_weight_quant_method("4over6") == "4over6"
     monkeypatch.setenv("UNSLOTH_NVFP4_WEIGHT_QUANT", "max5")
     with pytest.raises(ValueError):
         nvfp4_weight_quant_method()
@@ -72,7 +71,6 @@ def test_4over6_scales_and_selection():
     assert torch.equal(q.packed_global[:, 0], (256.0 * 6.0) / amax)
     s = q.packed_scales.view(torch.float8_e4m3fn).to(torch.float32)
     assert s.max().item() <= 384.0  # the max/4 candidate tops out at 256 * 6 / 4
-    # Per block the kept choice is never worse than the max/6 candidate under the same global scale.
     g = q.packed_global[:, 0]
     blocks = w.view(*w.shape[:2], -1, NVFP4_GROUP)
     s6 = (blocks.abs().amax(-1) / 6.0 * g[:, None, None]).clamp(max = 448.0).to(torch.float8_e4m3fn)
@@ -126,7 +124,6 @@ def test_compressed_tensors_decompress_is_bit_identical(method):
     theirs = ct(scale)
     assert theirs.dtype == torch.bfloat16
     assert torch.equal(theirs, ours)
-    # Negative control: one block scale one code step off must break bit identity.
     bad = scale.view(torch.uint8).clone()
     bad[0, 0, 0] += 1
     assert not torch.equal(ct(bad.view(torch.float8_e4m3fn)), ours)
@@ -134,7 +131,7 @@ def test_compressed_tensors_decompress_is_bit_identical(method):
 
 @pytest.mark.parametrize("method", ["max6", "4over6"])
 def test_tiny_amax_expert_keeps_a_finite_global_scale(method):
-    """An expert stack with amax near 1e-37 overflowed top * 6 / amax to inf; its zero blocks decoded 0 * inf = NaN."""
+    """amax near 1e-37 must not overflow the global scale to inf, which decodes zeros as NaN."""
     from unsloth_zoo.packed_experts import quantize_experts_nvfp4
     gen = torch.Generator().manual_seed(0)
     w = torch.zeros(2, 16, 32)
@@ -146,6 +143,5 @@ def test_tiny_amax_expert_keeps_a_finite_global_scale(method):
     dense = param.dequantize(torch.float32)
     assert torch.isfinite(dense).all()
     assert torch.equal(dense[1, :, 16:], torch.zeros(16, 16))
-    # In-range experts are untouched by the cap.
     ref = quantize_experts_nvfp4(w[:1].clone(), torch.bfloat16, method = method)
     assert torch.equal(param.data[:1], ref.data) and torch.equal(glob[:1], ref._companions()[1])

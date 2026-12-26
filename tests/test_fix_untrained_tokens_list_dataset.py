@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""fix_untrained_tokens must accept any indexable train_dataset (unsloth 2953); TRL 1.x rejects a list before the
-trainer is built, TRL 0.22.x does not; the helper must be defined above @_maybe_inference_mode, which the in-place
-write-back on a grad-requiring leaf depends on."""
+"""TRL 1.x rejects a list before the trainer is built; TRL 0.22.x does not (unsloth 2953)."""
 
 import itertools
 
@@ -98,7 +96,7 @@ class _Model:
 
 
 def _untrained_model():
-    """Rows 4 and 5 are all zero so both untrained indicators fire; the weight is a trainable leaf, so the write-back needs inference mode."""
+    """Zero rows fire both untrained indicators; a trainable leaf write-back needs inference mode."""
     embedding = torch.nn.Embedding(8, 4)
     with torch.no_grad():
         embedding.weight.fill_(1.0)
@@ -141,7 +139,6 @@ def test_fix_untrained_tokens_runs_under_inference_mode():
         tokenizer_utils._count_input_ids = original
 
     assert seen == [True], "fix_untrained_tokens body did not run under inference mode"
-    # The in-place write on a leaf that requires grad is what inference mode is for.
     assert not torch.equal(model.get_input_embeddings().weight[4], torch.zeros(4))
 
 
@@ -159,7 +156,6 @@ def test_fix_untrained_tokens_end_to_end_on_a_list_dataset():
 
 
 def test_the_undecorated_function_cannot_write_the_rows_back():
-    """The inference-mode decorator is load-bearing: outside it the same body fails on the trainable weight, first at .numpy() and then at the write back."""
     model = _untrained_model()
 
     with pytest.raises(RuntimeError, match = "requires grad|in-place operation"):
@@ -193,7 +189,7 @@ def test_count_input_ids_on_an_empty_list_never_calls_the_mapping():
 
 
 def test_the_plain_list_fallback_counts_in_bounded_batches():
-    """One call on the whole dataset is an O(total tokens) transient, while .map is bounded; chunking is safe because mapping accumulates rather than returns."""
+    """One call on the whole dataset is O(total tokens); chunking is safe as mapping accumulates."""
     final_counts, mapping = _counter()
     sizes = []
 

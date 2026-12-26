@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """save_lora / load_lora gather FSDP2-sharded LoRA adapters. CPU only: two gloo torchrun ranks, no vLLM."""
 
@@ -274,8 +261,7 @@ def test_unsharded_check_does_not_walk_every_parameter_each_call(tmp_path):
 
 
 def test_a_single_process_never_walks_the_parameters():
-    """DTensors need a process group: without one the check answers no before touching the model,
-    so save_lora / load_lora keep working on objects that only expose state_dict()."""
+    """Without a process group the model is never touched."""
     import torch
     import unsloth_zoo.vllm_utils as vu
 

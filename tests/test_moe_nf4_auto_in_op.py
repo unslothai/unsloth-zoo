@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""UNSLOTH_MOE_NF4_FUSED=auto chooses fused vs dequant inside one opaque op: crossing the row cap never recompiles."""
 import pytest
 import torch
 
@@ -44,7 +30,6 @@ def _stack(nested):
 
 @pytest.fixture
 def cpu_paths(monkeypatch):
-    """Both branches on CPU: the fused kernel's torch twin and a dequant + per-expert matmul."""
     seen = []
 
     def fused(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j, bs, bs2, nested, w_dtype):
@@ -110,7 +95,6 @@ def test_crossing_the_cap_does_not_recompile(cpu_paths):
 
 
 def test_python_side_choice_would_recompile():
-    """The control: the shipped Python-side `rows <= cap * E` guard compiles one frame per side of the cap."""
     from torch._dynamo.testing import CompileCounter
     torch._dynamo.reset()
     cnt = CompileCounter()
@@ -152,7 +136,6 @@ def _cap(monkeypatch, cap):
 
 
 def test_default_mode_is_auto_only_on_sm120_and_sm89(monkeypatch):
-    """UNSLOTH_MOE_NF4_FUSED unset: fused auto (64 rows per expert) only on sm120 / sm121 and sm89."""
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
@@ -177,16 +160,16 @@ def test_explicit_setting_wins_over_the_default(monkeypatch):
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     cuda = torch.device("cuda", 0)
     _cap(monkeypatch, (12, 0))
-    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")         # kill switch
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     assert ng.nf4_fused_mode(cuda) == "0"
-    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")      # explicit auto keeps the old per-capability caps
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "auto")
     assert ng.nf4_fused_mode(cuda) == "auto" and ng.nf4_auto_max_rows(cuda) == ng.AUTO_MAX_ROWS
     _cap(monkeypatch, (8, 9))
     assert ng.nf4_fused_mode(cuda) == "auto"
 
 
 def test_default_auto_keeps_the_python_side_choice(monkeypatch):
-    """Above the cap the default never routes into the in-op dequant branch (no LoRA fold / kept base there)."""
+    """Above the cap the default never takes the in-op dequant branch, which has no LoRA fold or kept base."""
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_IN_OP", raising = False)
@@ -204,17 +187,15 @@ def test_default_auto_keeps_the_python_side_choice(monkeypatch):
 
     offsets = torch.zeros(4, dtype = torch.int32)
     assert ng.maybe_nf4_grouped_mm(Inputs(), offsets, None, None) is None
-    assert calls == []   # above 64 rows per expert: back to the caller's regular path, no spec, no in-op call
+    assert calls == []
 
 
 def test_production_caller_takes_the_default(monkeypatch):
-    """moe_utils._nf4_fused_base_mm (gate/up and down projections) reaches the fused dispatcher with the flag unset on
-    sm120 at or below the cap, and not on other GPUs or with the kill switch."""
     from unsloth_zoo.temporary_patches import moe_utils as mu
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     monkeypatch.setattr(mu, "_base_is_recomputable", lambda s: True)
-    monkeypatch.setattr(mu, "_expert_cache_module", lambda: None)
+    monkeypatch.setattr(mu, "_expert_cache_module", lambda *a: None)
     seen = []
     monkeypatch.setattr(ng, "maybe_nf4_grouped_mm", lambda inputs, *a, **k: seen.append(inputs.shape[0]) or "fused")
 
@@ -236,8 +217,8 @@ def test_production_caller_takes_the_default(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     _cap(monkeypatch, (12, 0))
     assert call(64 * 4) == "fused" and seen == [256]
-    assert call(64 * 4 + 1) is None and seen == [256]      # above the cap: the regular dequant path
-    assert call(16, torch.zeros(4, 8, 8, dtype = torch.bfloat16)) is None and seen == [256]   # 16-bit stack
+    assert call(64 * 4 + 1) is None and seen == [256]
+    assert call(16, torch.zeros(4, 8, 8, dtype = torch.bfloat16)) is None and seen == [256]
     _cap(monkeypatch, (8, 0))
     assert call(16) is None and seen == [256]
     _cap(monkeypatch, (12, 0))
@@ -339,7 +320,7 @@ def test_fp4_stacks_skip_the_nf4_row_cap(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     monkeypatch.setattr(mu, "_base_is_recomputable", lambda s: True)
-    monkeypatch.setattr(mu, "_expert_cache_module", lambda: None)
+    monkeypatch.setattr(mu, "_expert_cache_module", lambda *a: None)
     _cap(monkeypatch, (12, 0))
     asked = []
     monkeypatch.setattr(ng, "nf4_auto_fused", lambda *a: asked.append(a) or True)

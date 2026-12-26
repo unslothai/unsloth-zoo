@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Packed Gemma-4 rows: band probe rejects mask-free packed rows; float32 path runs per-document SDPA."""
 
 import pytest
 import torch
@@ -200,7 +185,7 @@ def test_equal_length_runs_match_the_loop(monkeypatch, lengths, Hkv, w, dtype):
         out = _packed_document_sdpa(q, k, v, mask, psl, w, 1.0, H // Hkv, batch_equal_lengths=batched)
         results[batched] = (out.detach(), *torch.autograd.grad(out, (q, k, v), g), len(calls))
     loop, batched = results[False], results[True]
-    # CPU SDPA may split a batch of n documents differently from n batch-1 calls, so the bits can differ.
+    # CPU SDPA may split a batch differently from batch-1 calls, so the bits can differ.
     for a, b in zip(loop[:4], batched[:4]):
         torch.testing.assert_close(b, a)
     assert loop[4] == len(lengths) and batched[4] == _runs(lengths)
@@ -221,7 +206,7 @@ def test_equal_length_documents_share_one_call_and_the_kill_switch_restores_the_
     monkeypatch.setenv("UNSLOTH_GEMMA4_PACKED_BATCH", "0")
     loop = _packed_document_sdpa(q, q, q, mask, psl, None, 1.0, 1)
     assert calls == [1] * len(lengths)
-    torch.testing.assert_close(batched, loop)  # not bitwise on CPU: see above
+    torch.testing.assert_close(batched, loop)  # The bits can differ on CPU.
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA SDPA kernels")

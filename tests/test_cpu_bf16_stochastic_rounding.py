@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU bfloat16 AdamW with stochastic rounding: unbiased, deterministic, moments as torch's, and the trainer
-installs it (round to nearest never moves a norm weight at lr 2e-5; this does)."""
 
 import math
 import os
@@ -39,7 +23,7 @@ def _adamw(params, lr, wd = 0.0, install = True, seed = 0, **kwargs):
 
 
 def _sign_step(value, grad_sign, n, lr, steps = 1, seed = 0):
-    """bfloat16 weights at `value`; at step 1 Adam's update is exactly lr against the gradient's sign."""
+    """At step 1 Adam's update is exactly lr against the gradient's sign."""
     p = torch.nn.Parameter(torch.full((n,), value, dtype = torch.bfloat16))
     opt = _adamw([p], lr, eps = 1e-30, seed = seed)
     for _ in range(steps):
@@ -57,7 +41,6 @@ def test_noise_table_is_uniform_and_periodic():
         counts = torch.bincount(table[block << 16 : (block + 1) << 16].long(), minlength = 65536)
         assert bool((counts == 1).all())
     assert torch.equal(table[period :], table[: sr._CHUNK])
-    # neighbouring elements are not correlated, nor are blocks copies of each other
     assert not torch.equal(table[: 1 << 16], table[1 << 16 : 2 << 16])
     x = table[: period].double()
     lag1 = torch.corrcoef(torch.stack([x[:-1], x[1:]]))[0, 1].item()
@@ -79,7 +62,6 @@ def test_rounding_is_unbiased_across_elements(value, grad_sign):
 
 
 def test_rounding_is_unbiased_across_steps_for_each_element():
-    # 64 elements, one Adam update per seed: every element on its own rounds up with the right frequency.
     lr, n, draws = 1e-3, 64, 2000
     ups = torch.zeros(n, dtype = torch.float64)
     for seed in range(draws):
@@ -90,10 +72,7 @@ def test_rounding_is_unbiased_across_steps_for_each_element():
 
 
 def test_keeps_the_exact_update_on_average_with_weight_decay(monkeypatch):
-    # Random weights and gradients over 30 steps. The exact trajectory applies, in float64, the update the bfloat16
-    # moments give (moments depend on the gradients only, so they are the same in every arm). Stochastic rounding
-    # keeps that whole trajectory on average (regression slope 1); round to nearest loses most of it. With
-    # bfloat16 moments kept, they are exactly torch's fused bfloat16 kernel's.
+    # The exact trajectory applies, in float64, the updates from the bfloat16 moments, which match in every arm.
     monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
     g = torch.Generator().manual_seed(0)
     n, lr, wd, steps, (b1, b2), eps = 1 << 19, 2e-5, 0.1, 30, (0.9, 0.999), 1e-8
@@ -110,7 +89,7 @@ def test_keeps_the_exact_update_on_average_with_weight_decay(monkeypatch):
     drift = exact - w0.double()
     slope = lambda w: ((w.detach().double() - w0.double()) * drift).sum().item() / (drift * drift).sum().item()  # noqa: E731
     assert abs(slope(p) - 1) < 0.03
-    assert slope(rtn) < 0.7  # what round to nearest keeps here
+    assert slope(rtn) < 0.7
     error = p.detach().double() - exact
     assert abs(error.mean().item()) < 5 * error.std().item() / math.sqrt(n)
     for key in ("exp_avg", "exp_avg_sq"):
@@ -119,17 +98,16 @@ def test_keeps_the_exact_update_on_average_with_weight_decay(monkeypatch):
 
 
 def test_chunk_boundaries_and_shapes(monkeypatch):
-    # A 2-D weight longer than one chunk: every chunk is stepped, moments (bfloat16 kept) equal torch's.
     monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
     g = torch.Generator().manual_seed(1)
-    shape = (sr._CHUNK // 1024 * 2 + 3, 1024)  # two and a bit chunks
+    shape = (sr._CHUNK // 1024 * 2 + 3, 1024)
     w0 = (torch.randn(shape, generator = g) * 0.02).to(torch.bfloat16)
     grad = (torch.randn(shape, generator = g) * 1e-3).to(torch.bfloat16)
     a, b = torch.nn.Parameter(w0.clone()), torch.nn.Parameter(w0.clone())
     oa, ob = _adamw([a], 1e-2), _adamw([b], 1e-2, install = False)
     a.grad, b.grad = grad.clone(), grad.clone()
     oa.step(), ob.step()
-    # lr 1e-2 is far above every spacing here: stochastic and nearest rounding agree to one bfloat16 step
+    # lr is far above every spacing, so stochastic and nearest rounding agree to one bf16 step.
     diff = (a.detach().float() - b.detach().float()).abs()
     assert diff.max().item() <= b.detach().float().abs().max().item() * 2 ** -7
     assert (a.detach() != w0).flatten()[-1024:].float().mean().item() > 0.9  # the tail chunk moved
@@ -149,13 +127,11 @@ def test_deterministic_per_seed_and_fresh_noise_per_step():
     first, again, other = run(0), run(0), run(1)
     assert all(torch.equal(x, y) for x, y in zip(first, again))
     assert not torch.equal(first[0], other[0])
-    # per-step moves are not the same elements every step
     moved = [(h != w).float() for h, w in zip(first[1:], first[:-1])]
     assert not torch.equal(moved[0], moved[1])
 
 
 def test_unchanged_weight_never_moves():
-    # A zero update leaves every weight bit-identical, zeros of either sign included (never a NaN).
     g = torch.Generator().manual_seed(2)
     w0 = (torch.randn(1 << 20, generator = g)).to(torch.bfloat16)
     w0[:1024], w0[1024:2048] = 0.0, -0.0
@@ -167,7 +143,6 @@ def test_unchanged_weight_never_moves():
 
 
 def test_updates_that_cancel_a_weight_stay_finite():
-    # weight -0.01 plus an update of +0.01 lands on (or next to) zero: never a NaN
     p = torch.nn.Parameter(torch.full((1 << 16,), -0.01, dtype = torch.bfloat16))
     opt = _adamw([p], float(torch.tensor(0.01, dtype = torch.bfloat16)), eps = 1e-30)
     p.grad = torch.full_like(p, -1.0)
@@ -200,7 +175,7 @@ def test_float32_weights_keep_torch_step_and_state_round_trips():
         w32.grad, ref32.grad, w16.grad = torch.ones(64), torch.ones(64), torch.ones(64, dtype = torch.bfloat16)
         opt.step(), ref.step()
     assert torch.equal(w32.detach(), ref32.detach())
-    assert w16.grad is not None  # gradients are handed back after the step
+    assert w16.grad is not None
     # torch's own state layout: loads into a plain AdamW
     plain = torch.optim.AdamW([torch.nn.Parameter(w32.detach().clone()), torch.nn.Parameter(w16.detach().clone())])
     plain.load_state_dict(opt.state_dict())
@@ -224,12 +199,11 @@ def test_lr_scheduler_wraps_the_step():
     opt.step()
     scheduler.step()
     assert getattr(opt, "_opt_called", False) and opt._unsloth_cpu_sr_steps == 1
-    assert sr.enable_cpu_bf16_stochastic_rounding(opt) is True  # idempotent on the re-wrapped step
+    assert sr.enable_cpu_bf16_stochastic_rounding(opt) is True
 
 
 def test_grad_scaler_unscales_and_skips_overflowing_steps(monkeypatch):
-    # GradScaler steps a fused optimizer through its grad_scale / found_inf attributes (bfloat16 moments kept, to
-    # compare with torch's).
+    # GradScaler steps a fused optimizer through its grad_scale / found_inf attributes.
     monkeypatch.setenv("UNSLOTH_CPU_SR_BF16_MOMENTS", "1")
     w0 = torch.ones(1 << 12, dtype = torch.bfloat16)
     a, b = torch.nn.Parameter(w0.clone()), torch.nn.Parameter(w0.clone())
@@ -263,7 +237,7 @@ def test_step_hooks_run_once_and_before_the_update():
     opt.register_step_post_hook(post)
     p.grad = torch.full_like(p, -1.0)
     opt.step()
-    assert seen == [("pre", True), ("post", True)]  # zeroed gradient: nothing moved
+    assert seen == [("pre", True), ("post", True)]
 
 
 def _native():
@@ -349,7 +323,6 @@ def test_float32_moments_decay_and_match_float32_adamw(native_on, monkeypatch):
     assert sr.enable_cpu_bf16_stochastic_rounding(opt, seed = 5)
     g = torch.Generator().manual_seed(0)
     for t in range(steps + 1):
-        # zero gradients (v only decays), then a small one
         grad = torch.zeros(n, dtype = torch.bfloat16) if t < steps else (torch.randn(n, generator = g) * 1e-4).bfloat16()
         p.grad, q.grad = grad, grad.float()
         opt.step()
@@ -473,3 +446,35 @@ def test_windows_without_msvc_keeps_the_eager_step_silently(monkeypatch, tmp_pat
     assert "Unsloth" not in capsys.readouterr().out
     for cmd in native._windows_commands():
         assert "/fp:precise" in cmd and not any(c.startswith("/fp:fast") for c in cmd)
+
+
+def test_vcvars_environment_keeps_a_non_ascii_profile_path(monkeypatch):
+    # Windows cmd writes `set` in the OEM code page (UTF-16LE under /u), not Python's ANSI one.
+    import platform
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu import stochastic_rounding_native as native
+    temp = "C:\\Users\\Zo\u00eb\\AppData\\Local\\Temp"
+
+    def run(cmd, **kwargs):
+        if isinstance(cmd, list):  # vswhere
+            return SimpleNamespace(stdout = "C:\\VS\n", returncode = 0)
+        raw = f"PATH=C:\\VS\\bin\r\nTEMP={temp}\r\n".encode("utf-16-le" if "/u " in cmd.lower() else "cp850")
+        if "/d " not in cmd.lower():  # an AutoRun `chcp` prints its line as single bytes first
+            raw = b"Active code page: 65001\r\n" + raw
+        if kwargs.get("text") or kwargs.get("encoding"):
+            raw = raw.decode(kwargs.get("encoding") or "cp1252", kwargs.get("errors") or "strict").replace("\r\n", "\n")
+        return SimpleNamespace(stdout = raw, returncode = 0)
+
+    monkeypatch.setattr(shutil, "which", lambda *args, **kwargs: None)
+    monkeypatch.setattr(platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(native.os.path, "isfile", lambda path: True)
+    monkeypatch.setattr(subprocess, "run", run)
+    native._msvc_env.cache_clear()
+    try:
+        env = native._msvc_env()
+    finally:
+        monkeypatch.undo()
+        native._msvc_env.cache_clear()
+    assert env is not None and env["TEMP"] == temp, env

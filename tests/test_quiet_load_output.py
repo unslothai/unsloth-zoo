@@ -2,10 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Load-time warnings a user cannot act on stay out of the default log: the Gemma 3 processor patch
-no longer reads the Gemma3ProcessorKwargs alias that transformers 5.23 deprecated; the device-map
-planner's sizing probe no longer prints transformers' unknown quantization type warning."""
-
 import logging
 import warnings
 
@@ -50,7 +46,7 @@ def test_gemma3_processor_patch_does_not_warn():
 
 
 def test_gemma3_processor_patch_survives_alias_removal(monkeypatch):
-    # transformers 5.29 drops the alias: a module-level __getattr__ that no longer knows the name.
+    # transformers 5.29 drops the alias.
     import transformers.models.gemma3.processing_gemma3 as processing_gemma3
     from transformers.processing_utils import ProcessingKwargs
     from unsloth_zoo.temporary_patches import gemma
@@ -63,7 +59,7 @@ def test_gemma3_processor_patch_survives_alias_removal(monkeypatch):
 
     monkeypatch.setitem(namespace, "__getattr__", _removed)
     assert gemma._resolve_Gemma3ProcessorKwargs() is ProcessingKwargs
-    # And the patch itself still installs: reading the removed name would make it bail out.
+    # Reading the removed name would make the patch bail out.
     processor = processing_gemma3.Gemma3Processor
 
     def upstream_call(self, images = None, text = None, videos = None, audio = None, **kwargs):
@@ -93,7 +89,6 @@ _MODELOPT = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
 
 @pytest.fixture
 def quantizer_log():
-    """Capture the quantizer logger at WARNING whatever TRANSFORMERS_VERBOSITY / earlier tests set."""
     auto_logger = logging.getLogger("transformers.quantizers.auto")
     capture = _Capture()
     level = auto_logger.level
@@ -115,21 +110,19 @@ def test_planner_quantization_probe_is_quiet_and_loader_check_is_not(quantizer_l
     from unsloth_zoo import device_map_planner as planner
 
     auto_logger, capture = quantizer_log
-    # transformers' own check (what from_pretrained runs) decides the case and must still warn.
+    # transformers' own check decides the case and must still warn.
     supported = bool(AutoHfQuantizer.supports_quant_method(dict(_MODELOPT)))
     loader_messages = list(capture.messages)
     if supported:
         pytest.skip("this transformers knows modelopt, so neither path warns")
     assert _unknown(loader_messages), loader_messages
     del capture.messages[:]
-    # The planner gives the same answer, quietly.
     assert planner._quantization_method_is_known(dict(_MODELOPT)) is False
     assert _unknown(capture.messages) == [], capture.messages
     assert not any(isinstance(f, planner._DropUnknownQuantizationWarning) for f in auto_logger.filters)
 
 
 def test_planner_probe_does_not_silence_another_thread(quantizer_log, monkeypatch):
-    # A from_pretrained in another thread, overlapping the sizing probe, keeps its warning.
     import threading
 
     from transformers.quantizers import AutoHfQuantizer
@@ -191,7 +184,6 @@ def test_plan_summary_is_one_line():
         "Unsloth: placed the model over 2 GPUs: cuda:0 7.26 GiB, cuda:1 6.86 GiB "
         "(lm_head on cuda:1). UNSLOTH_ENABLE_LOGGING=1 shows the full placement."
     )
-    # The full table is unchanged and still has everything.
     table = plan.describe()
     for detail in ("head headroom", "activation reserve", "no_split classes", "budget", "note: Bnb4Bit"):
         assert detail in table
@@ -245,7 +237,6 @@ def test_activation_checkpointing_read_without_deprecated_alias():
         warnings.simplefilter("always")
         assert is_activation_checkpointing(model) is True
     assert not [w for w in record if "is_gradient_checkpointing" in str(w.message)]
-    # Old name only (transformers < 5.23, TRL wrappers), then the default.
     assert is_activation_checkpointing(types.SimpleNamespace(is_gradient_checkpointing = True)) is True
     assert is_activation_checkpointing(object()) is False
 
