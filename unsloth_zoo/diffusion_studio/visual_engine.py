@@ -35,7 +35,7 @@ class VisualServerCrashed(RuntimeError):
 
 
 class DecodeFailed(RuntimeError):
-    """The visual server could not run the model (`ERR gen`), in practice GPU out of memory."""
+    """`ERR gen`: in practice GPU out of memory."""
 
 
 # Runs in the new process, then becomes the server: a preexec_fn makes Popen run every library's
@@ -352,7 +352,7 @@ def _parse_stats(line):
 
 
 def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on_commit=None, on_stats=None, tools=None):
-    """Returns reply; retries a pre-frame crash once, failed decodes at smaller contexts; ContextOverflow past budget."""
+    """Retries a pre-frame crash once, failed decodes at smaller contexts; ContextOverflow past budget."""
     progressed = {"emitted": False, "committed": False}
 
     def _frame(b, s, t, x):
