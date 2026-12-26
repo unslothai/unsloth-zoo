@@ -2861,7 +2861,7 @@ def probe_invariant_attention(invariant_attention = invariant_attention, cases =
 # replaced by the value inkling's mask builder writes, so no [B, H, L, S] mask is stored and every reduction is mlx's.
 _RELATIVE_COMMON = r"""
 template <typename T, int D_REL, int REL_EXTENT, int SLIDING, bool HAS_PAD, typename P>
-METAL_FUNC float relative_logit(thread const float* rv, T sink, P proj, const constant int64_t* proj_strides,
+METAL_FUNC float relative_logit(thread const float* rv, T sink, P proj,
                                 int row, int col, int qL, int qoff, int kL, int pad, T pad_value) {
   const int S = kL - 1;
   T val = T(0);
@@ -2877,7 +2877,7 @@ METAL_FUNC float relative_logit(thread const float* rv, T sink, P proj, const co
       } else if (dist < REL_EXTENT) {
         float acc = 0.0f;
         for (int d = 0; d < D_REL; ++d)
-          acc += rv[d] * (float)proj[(size_t)d * proj_strides[0] + (size_t)dist * proj_strides[1]];
+          acc += rv[d] * (float)proj[(size_t)dist * D_REL + d];
         val = (T)acc;
       }
     }
@@ -3050,7 +3050,7 @@ _RELATIVE_STEEL_SOURCE = _RELATIVE_PROLOGUE + r"""
         STEEL_PRAGMA_UNROLL
         for (short jj = 0; jj < stile_t::MMAFrag_t::kElemsPerFrag; jj++) {
           Stile.frag_at(i, j)[jj] += M_LOG2E_F * relative_logit<T, D_REL, REL_EXTENT, SLIDING, HAS_PAD>(
-              rv[i], sink_v[i], proj, proj_strides, row_pos, col_pos + jj, qL, qoff, kL, pad_b, pad_value);
+              rv[i], sink_v[i], proj, row_pos, col_pos + jj, qL, qoff, kL, pad_b, pad_value);
         }
       }
     }
@@ -3226,7 +3226,7 @@ _RELATIVE_NAX_SOURCE = _RELATIVE_PROLOGUE + r"""
           STEEL_PRAGMA_UNROLL
           for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
             fg[ii * stile_t::kFragThrCols + jj] += M_LOG2E_F * relative_logit<T, D_REL, REL_EXTENT, SLIDING, HAS_PAD>(
-                rv[iq * stile_t::kFragThrRows + ii], sink_v[iq * stile_t::kFragThrRows + ii], proj, proj_strides,
+                rv[iq * stile_t::kFragThrRows + ii], sink_v[iq * stile_t::kFragThrRows + ii], proj,
                 row, kb * BK + ik * kU + sn + jj, qL, qoff, kL, pad_b, pad_value);
           }
         }
@@ -3389,7 +3389,7 @@ def relative_attention_probe_bytes(route, batch):
     keys = B * KV * S * route.head_dim
     mask = B * H * L * S
     rel, sinks = B * L * H * route.d_rel, B * H * L
-    return route.dtype.size * (3 * queries + 2 * keys + 2 * mask + rel + sinks)
+    return route.dtype.size * (3 * queries + 2 * keys + 2 * mask + rel + sinks + route.d_rel * route.extent)
 
 
 def relative_attention_probe(route, batch, proj, scale, reference):
@@ -3422,7 +3422,7 @@ def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padd
     geo = mx.array([L, S, H // keys.shape[1], -(-S // bk), L // bq, S // bk, L % bq, S % bk, H, offset], mx.int32)
     return kernel(
         # Without padding the kernel never reads `pad`, so `geo` fills that slot.
-        inputs = [queries, keys, values, rel, proj, sinks, left_padding if route.padded else geo,
+        inputs = [queries, keys, values, rel, mx.contiguous(proj.T), sinks, left_padding if route.padded else geo,
                   mx.array(-1e30, route.dtype), geo, mx.array(scale, mx.float32)],
         template = [("T", route.dtype), ("BQ", bq), ("BK", bk), ("BD", route.head_dim), ("BV", route.head_dim),
                     ("WM", 4), ("WN", 1), ("D_REL", route.d_rel), ("REL_EXTENT", route.extent),
