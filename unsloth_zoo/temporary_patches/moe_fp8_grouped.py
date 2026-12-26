@@ -528,9 +528,9 @@ class _Fp8LoraFold(torch.autograd.Function):
         return gx, ga, gb, None, None, None, None, None, None, None, None
 
 
-def _fold_lora(inputs, lora):
+def _fold_lora(inputs, lora, traces = False):
     """(first, second, scaling) ready for the folded kernel, or None (the separated LoRA path applies)."""
-    if lora is None or (torch.compiler.is_compiling() and _FOLD_OP is None):
+    if lora is None or (torch.compiler.is_compiling() and (_FOLD_OP is None or not traces)):
         return None
     try:
         from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_enabled, _prepare_lora
@@ -550,7 +550,7 @@ def _fold_lora(inputs, lora):
 
 def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, keep_slot = None, proj = None):
     """(output, LoRA still to add): the LoRA is folded into the kernel when it can be, else returned to the caller."""
-    prepared = _fold_lora(inputs, lora)
+    prepared = _fold_lora(inputs, lora, traces = getattr(param, "_unsloth_fold_in_trace", False))
     if prepared is None:
         return fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = keep_slot, proj = proj), lora
     first, second, scaling = prepared

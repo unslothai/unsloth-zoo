@@ -408,3 +408,12 @@ def test_lora_fold_is_one_op_in_a_compiled_graph(device, transpose_b):
     counters.clear()
     assert torch.equal(torch.compile(fn, fullgraph = True, backend = "aot_eager")(x), want)
     assert sum(counters["graph_break"].values()) == 0
+
+
+def test_a_traced_lora_folds_only_where_it_is_asked_for(monkeypatch):
+    lora = (torch.zeros(2, 8, 4), torch.zeros(2, 4, 6), 1.0)
+    x = torch.zeros(3, 8)
+    assert F._fold_lora(x, lora) is not None
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert F._fold_lora(x, lora) is None
+    assert F._fold_lora(x, lora, traces = True) is not None

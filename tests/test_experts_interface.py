@@ -620,7 +620,9 @@ def test_fused_fp8_experts_are_traced_and_others_are_not(monkeypatch):
     monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: True)
     assert mei.interface_route_reads_stash(m) is False  # on the CPU the stacks are dequantized
     monkeypatch.setattr(mei, "_holds_fp8_block_stacks", lambda module: True)
+    assert not hasattr(m.gate_up_proj, "_unsloth_fold_in_trace")
     assert mei.interface_route_reads_stash(m) is True
+    assert m.gate_up_proj._unsloth_fold_in_trace and m.down_proj._unsloth_fold_in_trace
 
     routes = []
     monkeypatch.setattr(mei, "_forward_dense_with_expert_lora", lambda *a: routes.append("traced"))

@@ -259,6 +259,10 @@ def _fp8_experts_run_fused(module) -> bool:
             ready = False
     if module.__dict__.get("_unsloth_fp8_experts_fused", False) != ready:
         module.__dict__["_unsloth_fp8_experts_fused"] = ready
+    if ready:
+        # Only here: the experts of Qwen4 were compiled before, with the LoRA beside the kernel, and stay as they were.
+        for name in _FP8_STACK_NAMES:
+            module._parameters[name]._unsloth_fold_in_trace = True
     return ready
 
 
