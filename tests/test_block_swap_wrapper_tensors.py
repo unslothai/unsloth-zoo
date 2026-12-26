@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""offload_layers swaps the tensors inside a wrapper (torchao's Float8Tensor of load_in_fp8, its int8 tensors)."""
-
 import types
 
 import pytest
@@ -150,7 +148,6 @@ def test_bytes_equal_the_plan(quantize):
     real = sum(t.nbytes for p in layers[2].parameters() if not p.requires_grad for t in bs._tensors(p))
     dense = sum(p.nbytes for p in layers[2].parameters() if not p.requires_grad)
     assert real < 0.6 * dense
-    # What offload_layers = "auto" adds up per layer, and what the swap then allocates (512-byte aligned tensors).
     assert sum(p.nbytes for _, p in bs._swappable(layers[2])) == real
     swap = _swap(layers, depth = 1)
     count = len(bs._swappable(layers[2]))
@@ -159,7 +156,6 @@ def test_bytes_equal_the_plan(quantize):
     sigs = [tuple(s[:2] for s in b.sig) for b in swap.blocks]
     planned = bs._pool_bytes([b.nbytes() for b in swap.blocks], 1, sigs)
     assert planned == swap.pool_bytes() == 2 * swap.blocks[1].nbytes()
-    # On the card: the resident layer plus the slots, nothing left behind in the wrappers.
     held = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
             for layer in layers for p in layer.parameters() if not p.requires_grad for t in bs._tensors(p)}
     assert sum(held.values()) <= real + planned
@@ -186,7 +182,6 @@ def test_host_load_counts_and_moves_the_inner_tensors(quantize):
     real = sum(t.nbytes for t in bs._tensors(linear.weight))
     state.evict(1)
     assert state.done_bytes == [real]
-    # The two layers still on meta are declared in bfloat16 and projected at the real size.
     assert state._layers_to_come(real, 1) == [real, real]
 
 
@@ -260,7 +255,7 @@ def test_wrapper_made_in_host_ram_moves_to_its_card(quantize):
     want = _step(layers)
     block, before = swap.blocks[1], layers[2].q_proj.weight
     old = list(block.params)
-    block.devices = [torch.device("cpu", 0)] * len(old)   # another name than the wrapper's "cpu"
+    block.devices = [torch.device("cpu", 0)] * len(old)
     block.wrap_on_card()
     weight = layers[2].q_proj.weight
     assert weight is not before and isinstance(weight, kind) and isinstance(weight, nn.Parameter)
@@ -286,7 +281,7 @@ def test_one_linear_without_a_bias_is_fetched(quantize):
     want = _bytes(linear.weight)
     swap = _swap(layers)
     assert all(t.numel() == 0 for t in bs._tensors(linear.weight))
-    with bs.swapped_weights_resident(linear):   # how a merged save reads one LoRA base weight
+    with bs.swapped_weights_resident(linear):
         assert _same(_bytes(linear.weight), want)
     assert all(t.numel() == 0 for t in bs._tensors(linear.weight))
     assert bs.remove_block_swaps(linear) == 1 and not swap.blocks

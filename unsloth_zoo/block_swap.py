@@ -904,12 +904,10 @@ def _held(p):
 
 
 def _wraps(t):
-    """A tensor around other tensors (torchao FP8 / int8): no bytes of its own, and `.data` is a new wrapper."""
     return hasattr(type(t), "__tensor_flatten__") and getattr(t, "_local_tensor", None) is None
 
 
 def _tensors(t):
-    """The tensors that own t's bytes: the ones inside a wrapper, else t itself."""
     if not _wraps(t):
         return [t]
     return [inner for name in t.__tensor_flatten__()[0] for inner in _tensors(getattr(t, name))]
@@ -933,7 +931,6 @@ def _rewrapped(t, values):
 
 
 def _slots_of(index, p):
-    """Where p's bytes are in a block's `params` (several tensors for a wrapper), None if it does not swap p."""
     found = [index.get(id(t)) for t in _tensors(_held(p))] if p is not None else [None]
     return None if None in found else found
 
@@ -960,7 +957,7 @@ class _KeepShards:
         def keep(t):
             return _as_held(t, _held(t)) if id(t) in ids else fn(t)   # dtype and device metadata follow the shard
 
-        params.update(dict.fromkeys(wrappers))   # out of _apply's sight
+        params.update(dict.fromkeys(wrappers))
         try:
             out = type(self.module)._apply(self.module, keep, *args, **kwargs)
         finally:
@@ -1066,7 +1063,6 @@ class _Block:
         self.index = index
         self.where = [(m, name, k) for m in layer.modules() for name, p in m._parameters.items()
                       for k in _slots_of(index, p) or ()]
-        # {index in params: position in _tensors(the parameter)} of the tensors inside a wrapper.
         self.wrapped = {k: j for m, name, _ in self.where if _wraps(_held(m._parameters[name]))
                         for j, k in enumerate(_slots_of(index, m._parameters[name]))}
         refs = [_disk().disk_ref(p) if getattr(p, "_unsloth_disk", None) is not None else None for p in self.params]
@@ -1107,7 +1103,6 @@ class _Block:
             self.set_disk(refs)
 
     def wrap_on_card(self):
-        """A wrapper made in host RAM says it is on the CPU, and has no setter: make it again around its card."""
         done = {}
         for m, name, k in self.where if self.wrapped else ():
             p = m._parameters[name]
@@ -3231,7 +3226,7 @@ class BlockSwap:
         def held_at(whole, k):
             if k not in wrapped or whole is None:
                 return _held(whole)
-            inner = _tensors(_held(whole))   # a plain weight in a wrapper's place stays on the card, unswapped
+            inner = _tensors(_held(whole))
             return inner[wrapped[k]] if _wraps(_held(whole)) and wrapped[k] < len(inner) else None
 
         for module, name, k in where:
