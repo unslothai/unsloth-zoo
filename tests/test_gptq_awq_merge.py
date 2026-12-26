@@ -253,8 +253,8 @@ def test_the_words_match_gptqmodel():
     packed, decoded = _pack((64, 128), 0, sym = False, act_order = True, v2 = True)
     layer = torch_layers.TorchLinear(bits = 4, group_size = 32, sym = False, desc_act = True, in_features = 128, out_features = 64, bias = False)
     for name, value in packed.items():
-        getattr(layer, name).data = value
+        getattr(layer, name).data = value.float() if name == "scales" else value  # it decodes in the dtype of the scales
     layer.eval()
-    theirs = layer.dequantize_weight(dtype = torch.float32).t()
+    theirs = layer.dequantize_weight().t()
     ours = saving_utils._decode_gptq_awq(packed, dict(layout, bits = 4), (64, 128), torch.float32)
     assert torch.equal(ours, decoded) and torch.equal(theirs, decoded)
