@@ -2069,6 +2069,17 @@ class _PromptProgress:
         return self.callback is not None
 
 
+def _has_recurrent_state(model) -> bool:
+    """Whether mlx-lm keeps recurrent state for ``model``. In most such families the pads of a shorter row change it."""
+    entries = list(getattr(model, "make_cache", list)())
+    while entries:
+        entry = entries.pop()
+        if type(entry).__name__ == "ArraysCache":
+            return True
+        entries += getattr(entry, "caches", ())
+    return False
+
+
 class _TextBatchSession:
     """One mlx-lm ``BatchGenerator`` with its row set left open."""
 
@@ -2112,6 +2123,9 @@ class _TextBatchSession:
             prompt, prefilled, cache = prefilled_prompt
         elif request.image is None:
             prompt, prefilled, cache = _encode_prompt(adapter.tokenizer, request), [], None
+            if adapter.prefill_alone and len(prompt) >= 2:
+                # mlx-lm then prefills one row at a time, between decode steps, so none is padded.
+                self.generator.prefill_batch_size = 1
         else:
             prompt, prefilled, cache = self._prefill_image_row(request, progress)
         params = request.sampling or defaults.sampling
@@ -2211,20 +2225,38 @@ class _TextBatchSession:
         return {ids: count for ids, count in counts.items() if (alone or count > 1) and len(ids) >= 2}
 
     def prefill_prompt(self, ids, progress = None) -> tuple:
+        return self.prefill_prompts([(ids, progress)])[0]
+
+    def prefill_prompts(self, rows) -> list:
+        """``(last token, prompt before it, its cache)`` per ``(ids, progress)``: a row leaves where its prompt ends, unpadded."""
         import mlx.core as mx
         from mlx_lm.models.cache import make_prompt_cache
 
         step = getattr(self.generator, "prefill_step_size", None) or 2048
+        done, left, start = {}, sorted(range(len(rows)), key=lambda row: len(rows[row][0])), 0
         with mx.stream(importlib.import_module("mlx_lm.generate").generation_stream):
-            fresh = make_prompt_cache(self.adapter.model, self.adapter.defaults.max_kv_size)
-            cache = [entry.merge([entry]) for entry in fresh]
-            for start in range(0, len(ids) - 1, step):
-                end = min(start + step, len(ids) - 1)
-                self.adapter.model(mx.array([ids[start:end]]), cache=cache)
+            # mlx-lm 0.31 windows a hybrid model's KV caches itself, so rows only merge with the caches it makes.
+            make_cache = getattr(self.generator, "_make_new_cache", None)
+            fresh = make_cache() if make_cache else make_prompt_cache(self.adapter.model, self.adapter.defaults.max_kv_size)
+            cache = [entry.merge([entry] * len(rows)) for entry in fresh]
+            while left:
+                end = min(start + step, len(rows[left[0]][0]) - 1)
+                self.adapter.model(mx.array([rows[row][0][start:end] for row in left]), cache=cache)
                 mx.eval([entry.state for entry in cache])
-                if progress is not None:
-                    progress(end, len(ids), 0)
-            return list(ids[-1:]), list(ids[:-1]), [entry.extract(0) for entry in cache]
+                for at, row in enumerate(left):
+                    ids, progress = rows[row]
+                    if progress is not None:
+                        progress(end, len(ids), 0)
+                    if end == len(ids) - 1:
+                        own = [entry.extract(at) for entry in cache]
+                        mx.eval([entry.state for entry in own])  # a lazy copy would hold the whole batch's buffers
+                        done[row] = list(ids[-1:]), list(ids[:-1]), own
+                stay = [at for at, row in enumerate(left) if row not in done]
+                if 0 < len(stay) < len(left):
+                    for entry in cache:
+                        entry.filter(stay)
+                left, start = [left[at] for at in stay], end
+        return [done[row] for row in range(len(rows))]
 
     def cancel(self, row: int) -> bool:
         return self._take_back(row) is not None
@@ -2337,6 +2369,8 @@ class _TextBatchSession:
 
 
 class _TextBatchAdapter:
+    prefill_alone = False
+
     def __init__(self, model, tokenizer, defaults: GenerationDefaults):
         generate_module = importlib.import_module("mlx_lm.generate")
         sample_utils_module = importlib.import_module("mlx_lm.sample_utils")
@@ -2346,6 +2380,7 @@ class _TextBatchAdapter:
         self.make_sampler = sample_utils_module.make_sampler
         self.sample_utils = sample_utils_module
         self.model = model
+        self.prefill_alone = getattr(model, "prefill_alone", False) or _has_recurrent_state(model)
         self.tokenizer = tokenizer
         self.defaults = defaults
 
@@ -2353,7 +2388,7 @@ class _TextBatchAdapter:
         session = _TextBatchSession(self)
         active_error = None
         try:
-            alone = getattr(self.model, "prefill_alone", False)
+            alone = self.prefill_alone
             sharing = session.prefix_counts(requests, alone) if self.defaults.share_prompt_prefill or alone else {}
             # A prefix is kept only while a row within the next window reuses it, which bounds retained prefixes.
             window = max(1, int(self.defaults.completion_batch_size)) if sharing else len(requests)
@@ -2361,7 +2396,7 @@ class _TextBatchAdapter:
                 (request, tuple(_encode_prompt(self.tokenizer, request)) if sharing and request.image is None else None)
                 for request in requests
             )
-            prefixes = {}
+            prefixes, joining = {}, {}
 
             def admit():
                 while pending and session.rows_in_flight < window:
@@ -2369,7 +2404,15 @@ class _TextBatchAdapter:
                     if key not in sharing:
                         session.add(request)
                         continue
-                    progress = None
+                    if alone and key not in prefixes:
+                        # The rows about to join prefill beside this one.
+                        joining[key] = _PromptProgress.of(request)
+                        room = min(window - session.rows_in_flight, self.defaults.prefill_batch_size)
+                        for other, upcoming in itertools.islice(pending, room - 1):
+                            if upcoming in sharing and upcoming not in prefixes:
+                                joining.setdefault(upcoming, _PromptProgress.of(other))
+                        prefixes.update(zip(joining, session.prefill_prompts(list(joining.items()))))
+                    progress = joining.pop(key, None)
                     if key not in prefixes:
                         # The row that waits for the prefix hears it prefilled; rows reusing it count it cached.
                         progress = _PromptProgress.of(request)

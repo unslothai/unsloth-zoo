@@ -461,6 +461,76 @@ def test_qwen3_5_text_rows_decode_as_each_alone_on_a_fresh_model_despite_stale_m
     assert not setattr(model.language_model, "_position_ids", mx.zeros((3, 1, 512), mx.int32)) and not setattr(model.language_model, "_rope_deltas", mx.array([[40]])) and [result.token_ids for result in generate_batch(engine, processor.tokenizer, rows)] == alone  # noqa: E501
 
 
+_RECURRENT_CONFIGS = {
+    "mamba": dict(intermediate_size=64, state_size=32, conv_kernel=4, use_bias=False, use_conv_bias=True, time_step_rank=2),
+    "jamba": dict(intermediate_size=64, num_attention_heads=4, num_key_value_heads=2, attn_layer_offset=1, attn_layer_period=2,
+                  expert_layer_offset=1, expert_layer_period=2, num_experts=1, num_experts_per_tok=1, mamba_d_conv=4,
+                  mamba_d_state=32, mamba_expand=2, mamba_dt_rank=2, rms_norm_eps=1e-5, max_position_embeddings=512),
+    "nemotron_h": dict(intermediate_size=64, num_attention_heads=4, num_key_value_heads=2, attention_bias=False, mlp_bias=False,
+                       mamba_num_heads=4, mamba_head_dim=16, mamba_proj_bias=False, ssm_state_size=32, conv_kernel=4, n_groups=1,
+                       layer_norm_epsilon=1e-5, use_bias=False, use_conv_bias=True, max_position_embeddings=512,
+                       hybrid_override_pattern=["M", "*"]),
+}
+
+
+@metal_only
+@pytest.mark.parametrize("window", (None, 20))
+@pytest.mark.parametrize("stream", (False, True), ids=("batch", "stream"))
+@pytest.mark.parametrize("family", tuple(_RECURRENT_CONFIGS))
+def test_rows_of_different_length_leave_no_padding_in_a_recurrent_state(family, stream, window):
+    import importlib
+    from unsloth_zoo.mlx.generate import BatchStream, GenerationDefaults, GenerationRequest, generate_batch
+    module = importlib.import_module(f"mlx_lm.models.{family}")
+    mx.random.seed(0)
+    model = module.Model(module.ModelArgs.from_dict(
+        dict(model_type=family, vocab_size=64, hidden_size=32, num_hidden_layers=2, **_RECURRENT_CONFIGS[family])))
+    model.eval()
+    lengths = (50, 103, 26, 1)
+    requests = [GenerationRequest(prompt_token_ids=mx.random.randint(1, 64, (n,)).tolist(), max_tokens=8) for n in lengths]
+    tokenizer = types.SimpleNamespace(eos_token_id=None, decode=lambda ids, **_: "")
+    defaults = GenerationDefaults(stop_token_ids=(), max_kv_size=window)
+    if stream:
+        with BatchStream(model, tokenizer, defaults=defaults) as batch:
+            rows, results = [batch.add(request) for request in requests], {}
+            while batch.rows_in_flight:
+                results.update({event.index: event.result for event in batch.step() if event.result is not None})
+        results = [results[row] for row in rows]
+    else:
+        results = generate_batch(model, tokenizer, requests, defaults=defaults)
+    for length, request, result in zip(lengths, requests, results):
+        [alone] = generate_batch(model, tokenizer, [request], defaults=defaults)
+        assert result.token_ids == alone.token_ids, length
+        assert mx.allclose(mx.array(result.logprobs), mx.array(alone.logprobs), rtol=0, atol=2e-5), length
+
+
+@metal_only
+def test_recurrent_rows_prefill_together_and_leave_where_their_prompts_end(monkeypatch):
+    from mlx_lm.models import mamba
+    from unsloth_zoo.mlx.generate import BatchStream, GenerationDefaults, GenerationRequest, generate_batch
+    mx.random.seed(0)
+    model = mamba.Model(mamba.ModelArgs.from_dict(
+        dict(model_type="mamba", vocab_size=64, hidden_size=32, num_hidden_layers=2, **_RECURRENT_CONFIGS["mamba"])))
+    forward, shapes, heard = mamba.Model.__call__, [], {}
+    monkeypatch.setattr(mamba.Model, "__call__", lambda self, ids, *a, **k: shapes.append(ids.shape) or forward(self, ids, *a, **k))
+    requests = [
+        GenerationRequest(prompt_token_ids=[1 + row] * length, max_tokens=1,
+                          prompt_progress=lambda *told, row=row: heard.setdefault(row, []).append(told))
+        for row, length in enumerate((50, 103, 26, 50))
+    ]
+    tokenizer, defaults = types.SimpleNamespace(eos_token_id=None, decode=lambda ids, **_: ""), GenerationDefaults(stop_token_ids=())
+    generate_batch(model, tokenizer, requests, defaults=defaults)
+    assert shapes[:3] == [(4, 25), (3, 24), (1, 53)]
+    assert heard[2] == [(25, 26, 0), (26, 26, 0)] and heard[1] == [(25, 103, 0), (49, 103, 0), (102, 103, 0), (103, 103, 0)]
+    shapes.clear()
+    with BatchStream(model, tokenizer, defaults=defaults) as stream:
+        for request in requests:
+            stream.add(request)
+        assert not shapes  # a joining row must not hold up the ones decoding
+        while stream.rows_in_flight:
+            stream.step()
+    assert [shape for shape in shapes if shape[1] > 1] == [(1, 49), (1, 102), (1, 25), (1, 49)]
+
+
 def _own_copy(value):
     if isinstance(value, mx.array):
         return value + 0
