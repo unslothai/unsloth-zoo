@@ -2672,41 +2672,39 @@ def lane_shortlist_reader(M, bits):
     return "interleaved" if bits == 4 and M <= 2 else None
 
 
+# A lane adds the codes 32 apart, in order. 32 codes fill whole bytes, so all of a lane's start at the same bit of a byte.
 _LANE_INDEXED_SOURCE = """
     uint row = threadgroup_position_in_grid.y;
     uint candidate = threadgroup_position_in_grid.x;
     uint lane = thread_index_in_simdgroup;
     uint n = ids[row * ids_shape[1] + candidate];
+    const uint shift = lane * BITS % 8;
+    const auto xs = x + ulong(row) * K + lane;
+OPERANDS
     float total = 0.0f;
-    for (uint j = lane; j < K; j += 32) {
-        uint g = j / GS;
-        uint word = w[ulong(n) * (K * BITS / 32) + j / (32 / BITS)];
-        float s = float(scales[ulong(n) * G + g]);
-        float b = float(biases[ulong(n) * G + g]);
-        uint q = (word >> ((j % (32 / BITS)) * BITS)) & ((1u << BITS) - 1u);
-        total += float(x[ulong(row) * K + j]) * (s * float(q) + b);
+    for (uint g = 0; g < G; ++g) {
+        const float s = float(sp[g * STEP]), b = float(bp[g * STEP]);
+        for (uint i = 0; i < GS; i += 32) {
+            const device uchar* at = codes + g * LINE + i * BITS / 8;
+            uint q = at[0] >> shift;
+            if (shift + BITS > 8) q |= uint(at[1]) << (8 - shift);
+            total += float(xs[g * GS + i]) * (s * float(q & ((1u << BITS) - 1u)) + b);
+        }
     }
     total = simd_sum(total);
     if (lane == 0) out[row * ids_shape[1] + candidate] = T(total);
 """
-
-
-_LANE_PACKED_INDEXED = _LANE_INDEXED_SOURCE[:_LANE_INDEXED_SOURCE.index("        uint word")] + """
-        constexpr int LINE = GS * BITS / 32;
-        const device uint* group = w + (ulong(n / 32) * G + g) * (32 * LINE + 16 * int(sizeof(T)));
-        uint word = group[(n % 32) * LINE + (j % GS) / (32 / BITS)];
-        const device T* metadata = (const device T*)(group + 32 * LINE) + n % 32;
-        float s = float(metadata[0]), b = float(metadata[32]);
-""" + _LANE_INDEXED_SOURCE[_LANE_INDEXED_SOURCE.index("        uint q ="):]
-
-
-_LANE_SPANNING_INDEXED = _LANE_INDEXED_SOURCE.replace(
-    "uint word = w[ulong(n) * (K * BITS / 32) + j / (32 / BITS)];",
-    """uint bit = j * BITS, shift = bit % 32;
-        const device uint* addr = w + ulong(n) * (K * BITS / 32) + bit / 32;
-        uint word = *addr >> shift;
-        if (shift + BITS > 32) word |= addr[1] << (32 - shift);""",
-).replace("(word >> ((j % (32 / BITS)) * BITS))", "word")
+_LANE_INDEXED_STOCK = """
+    constexpr uint LINE = GS * BITS / 8, STEP = 1;
+    const device uchar* codes = (const device uchar*)w + ulong(n) * G * LINE + lane * BITS / 8;
+    const auto sp = scales + ulong(n) * G;
+    const auto bp = biases + ulong(n) * G;"""
+_LANE_INDEXED_PACKED = """
+    constexpr uint CODES = GS * BITS / 8, LINE = 32 * CODES + 64 * uint(sizeof(T)), STEP = LINE / uint(sizeof(T));
+    const device uchar* tile = (const device uchar*)w + ulong(n / 32) * G * LINE;
+    const device uchar* codes = tile + n % 32 * CODES + lane * BITS / 8;
+    const device T* sp = (const device T*)(tile + 32 * CODES) + n % 32;
+    const device T* bp = sp + 32;"""
 
 
 @functools.cache
@@ -2714,12 +2712,7 @@ def _lane_indexed_kernel(K, group_size, bits, dtype, packed = False, simdgroups 
     header = _LANE_TYPE.format("T", _LANE_METAL_TYPES[dtype]) + f"constant int K={K}, GS={group_size}, BITS={bits}, G=K/GS;\n"
     inputs = ["x", "w", "ids"] if packed else ["x", "w", "scales", "biases", "ids"]
     name = f"unsloth_lane_indexed_{K}_{group_size}_{bits}_{_LANE_METAL_TYPES[dtype]}" + "_packed" * packed
-    if packed:
-        source = _LANE_PACKED_INDEXED
-    elif 32 % bits:
-        source = _LANE_SPANNING_INDEXED
-    else:
-        source = _LANE_INDEXED_SOURCE
+    source = _LANE_INDEXED_SOURCE.replace("OPERANDS", _LANE_INDEXED_PACKED if packed else _LANE_INDEXED_STOCK)
     if simdgroups > 1:
         name += f"_simdgroups{simdgroups}"
         source = source.replace(
