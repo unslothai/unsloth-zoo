@@ -96,3 +96,12 @@ def test_one_limit_for_eager_and_compiled(monkeypatch):
     monkeypatch.setattr(gguf_ops, "is_rocm_torch", lambda *a: True)
     assert rows(x) == 4
     assert gguf_ops._linear_fused_rows(x, T.Q4_K, (N + 1, K), compiled = True) == 0
+
+
+def test_a_product_one_launch_can_take_stays_an_op(route, monkeypatch):
+    monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", N * K)
+    assert route(4, 1) == [False]
+    monkeypatch.setattr(gguf_ops, "ONE_LAUNCH", [(lambda index, t, n, k: 8 if (t, n, k) == (T.Q4_K, N, K) else 0, None)])
+    torch._dynamo.reset()
+    assert route(4, 1) == [True]
+    assert route(3, 3)[-1:] == [False]

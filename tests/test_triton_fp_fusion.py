@@ -21,6 +21,7 @@ _NOT_LAUNCHES = {
     "temporary_patches/moe_utils_sonic.py": {"_pinned_ops()", "hit"},
     "block_swap.py": {"tensors"},
     "routing_replay.py": {"_formulas()"},
+    "gguf_kernels/ops.py": {"kernel", "ONE_LAUNCH[0]"},
     # cpu/ops.py is scanned for mentioning `_use_triton` but launches no kernel.
     "cpu/ops.py": {"ACT2FN", "_HEAD_METRICS", "self.lora_dropout", "self.lora_B"},
 }
