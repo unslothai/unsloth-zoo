@@ -180,8 +180,6 @@ def test_single_distinct_image_encodes_two(key, monkeypatch):
 
 
 class _FlatStates(torch.nn.Module):
-    """Gemma 4's layout: features per image, but the states of all images as one [all tokens, dim] matrix."""
-
     def __init__(self):
         super().__init__()
         self.proj, self.rows = torch.nn.Linear(3, 5), []
@@ -198,7 +196,6 @@ class _FlatStates(torch.nn.Module):
 @pytest.mark.parametrize("copies", [4, 8])
 def test_flat_states_of_all_images_are_shared(copies, trained):
     model = _FlatStates().requires_grad_(trained)
-    # Two pictures with 6 and 4 patches; the rest is padding.
     pixels = torch.rand(2, 6, 3)
     places = torch.arange(6)[None, :, None].repeat(2, 1, 2)
     places[1, 4:] = -1

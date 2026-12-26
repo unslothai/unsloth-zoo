@@ -173,7 +173,6 @@ def _map_rows(obj, inverse, n_unique, tokens = None):
             k = obj.shape[1] // sum(tokens)
             return _expand(obj[0], [k * n for n in tokens], inverse)[None]
         if tokens and obj.ndim == 2 and obj.shape[0] == sum(tokens):
-            # Gemma 4 lists the states of all images as one matrix without padding: [all tokens, dim].
             return _expand(obj, tokens, inverse)
         raise _Unmappable(f"tensor {tuple(obj.shape)} with {n_unique} unique images")
     if isinstance(obj, (tuple, list)):
