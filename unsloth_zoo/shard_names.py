@@ -26,7 +26,7 @@ def _shard_name_stays_inside(name):
     if "\x00" in name:
         return False
     if ntpath.splitdrive(name)[0]:
-        # No drive
+        # `C:..\x`
         return False
     # Windows opens `.. .` as `..`; a plain rstrip would miss it.
     def _as_windows_opens_it(component):
