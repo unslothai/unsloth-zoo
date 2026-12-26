@@ -10,6 +10,7 @@ __all__ = [
     "fp8_block_grouped_linear",
     "fp8_experts_as_packed",
     "fp8_block_base_and_lora",
+    "fp8_fold_traces",
 ]
 
 import logging
@@ -429,6 +430,45 @@ def fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = Non
     return fp8_block_grouped_mm(inputs, w, s, counts, transpose_b, block)
 
 
+def _register_fold_op():
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    if os.environ.get("UNSLOTH_MOE_FP8_COMPILE", "1").strip().lower() in ("0", "false", "off", "no"):
+        return None
+    try:
+        return torch.ops.unsloth_zoo.fp8_block_lora_fold_v1.default
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        @torch.library.custom_op("unsloth_zoo::fp8_block_lora_fold_v1", mutates_args = ())
+        def fp8_block_lora_fold_v1(
+            x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, counts: torch.Tensor, lora_in: torch.Tensor,
+            lora_w: torch.Tensor, scale: float, transpose_b: bool, block_r: int, block_c: int,
+        ) -> torch.Tensor:
+            return _grouped_eager(x, w, s, counts, transpose_b, (block_r, block_c), lora_in, lora_w, scale)
+
+        @fp8_block_lora_fold_v1.register_fake
+        def _(x, w, s, counts, lora_in, lora_w, scale, transpose_b, block_r, block_c):
+            return x.new_empty((x.shape[0], lora_w.shape[-1]))
+
+        return torch.ops.unsloth_zoo.fp8_block_lora_fold_v1.default
+    except Exception:
+        return None
+
+
+_FOLD_OP = _register_fold_op()
+
+
+def fp8_fold_traces() -> bool:
+    return _FOLD_OP is not None and _OP is not None
+
+
+def _fold(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale):
+    if torch.compiler.is_compiling():
+        return _FOLD_OP(x, w, s, counts, lora_in, lora_w, float(scale), transpose_b, int(block[0]), int(block[1]))
+    return _grouped_eager(x, w, s, counts, transpose_b, block, lora_in, lora_w, scale)
+
+
 class _Fp8LoraFold(torch.autograd.Function):
     """Y = X @ W^T + s (X @ A) @ B; dX = dY @ W + s (dY @ B^T) @ A^T, dA = s X^T (dY @ B^T), dB = s (X @ A)^T dY."""
 
@@ -445,7 +485,7 @@ class _Fp8LoraFold(torch.autograd.Function):
                 dst = torch.empty_like(base) if keep else base
                 out = generic_lora_accumulate_(dst, t, second, offsets, scaling, base = base if keep else None)
             else:
-                out = _grouped_eager(x, w, s, counts, transpose_b, block, t, second, scaling)
+                out = _fold(x, w, s, counts, transpose_b, block, t, second, scaling)
         need_x, need_a, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         ctx.save_for_backward(
             x if need_a else None, t if need_b else None, first if (need_x or need_a) else None,
@@ -478,7 +518,7 @@ class _Fp8LoraFold(torch.autograd.Function):
         with torch.no_grad():
             u = _rank_mm(g, second.transpose(-2, -1), offsets) if (need_x or need_a) else None
             if need_x:
-                gx = _grouped_eager(g, w, s, counts, not ctx.transpose_b, ctx.block, u, first.transpose(-2, -1), sc)
+                gx = _fold(g, w, s, counts, not ctx.transpose_b, ctx.block, u, first.transpose(-2, -1), sc)
             if need_a:
                 ga = _wgrad(x, u, offsets).mul_(sc)
             if need_b:
@@ -486,9 +526,9 @@ class _Fp8LoraFold(torch.autograd.Function):
         return gx, ga, gb, None, None, None, None, None, None, None, None
 
 
-def _fold_lora(inputs, lora):
+def _fold_lora(inputs, lora, traces = False):
     """(first, second, scaling) ready for the folded kernel, or None (the separated LoRA path applies)."""
-    if lora is None or torch.compiler.is_compiling():
+    if lora is None or (torch.compiler.is_compiling() and (_FOLD_OP is None or not traces)):
         return None
     try:
         from unsloth_zoo.temporary_patches.moe_lora_fold import lora_fold_enabled, _prepare_lora
@@ -508,7 +548,7 @@ def _fold_lora(inputs, lora):
 
 def fp8_block_base_and_lora(inputs, param, counts, offsets, transpose_b, lora, keep_slot = None, proj = None):
     """(output, LoRA still to add): the LoRA is folded into the kernel when it can be, else returned to the caller."""
-    prepared = _fold_lora(inputs, lora)
+    prepared = _fold_lora(inputs, lora, traces = getattr(param, "_unsloth_fold_in_trace", False))
     if prepared is None:
         return fp8_block_grouped_linear(inputs, param, counts, transpose_b, keep_slot = keep_slot, proj = proj), lora
     first, second, scaling = prepared
