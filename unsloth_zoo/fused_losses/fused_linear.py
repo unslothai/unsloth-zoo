@@ -69,8 +69,8 @@ _BWD_TILE_BYTES = max(int(_env_float("UNSLOTH_FUSED_LINEAR_BWD_TILE_MB", 8 if _H
 _HALF = (torch.float16, torch.bfloat16)
 # Frozen CUDA head: tiled forward gradient; no-grad makes the same calls, so policy == reference bitwise.
 _FLASH = os.environ.get("UNSLOTH_FUSED_LINEAR_FLASH", "1") != "0"
-# Reads each vocabulary tile once. Only where it was measured faster: a T4 (sm75) lost up to 13%.
 _FLASH_TILE = os.environ.get("UNSLOTH_FUSED_LINEAR_FLASH_TILE", "1") != "0"
+# Measured-faster arches only: a T4 (sm75) lost up to 13%.
 _FLASH_TILE_ARCHS = frozenset(((8, 6), (8, 9), (12, 0)))
 _FLASH_MIN_ROWS = (max(int(_env_float("UNSLOTH_FUSED_LINEAR_FLASH_MIN_ROWS", 0)), 0)
                    if os.environ.get("UNSLOTH_FUSED_LINEAR_FLASH_MIN_ROWS") is not None else None)
@@ -655,8 +655,8 @@ if _HAS_TRITON:
     def _fl_flash_tile_kernel(
         x_ptr, x_stride, p_ptr, p_stride, n_cols, n_rows, col0, split0, stride_k, part_ptr, tgt_ptr,
         m_ptr, acc_ptr, acc_stride, H, inv_t, gscale,
-        WANT_ENT: tl.constexpr,  # metric entropy in addition to log p
-        BLOCK: tl.constexpr, BLOCK_H: tl.constexpr,  # same reduction width as partial, hidden rescale tile
+        WANT_ENT: tl.constexpr,
+        BLOCK: tl.constexpr, BLOCK_H: tl.constexpr,
     ):
         # One full 16K split. Keep its eight groups of logits until the row max is known.
         row = tl.program_id(0).to(tl.int64)
@@ -672,7 +672,6 @@ if _HAS_TRITON:
         for j in tl.static_range(8):
             x = tl.load(x_row + j * BLOCK + cols).to(tl.float32)
             values += (x,)
-            # Match partial's masked multiply rounding before the subtraction at non-unit temperature.
             ok = j * BLOCK + cols < n_cols
             z = tl.where(ok, x * inv_t, -float("inf"))
             m_new = tl.maximum(m, tl.max(z, axis = 0))
@@ -716,7 +715,6 @@ if _HAS_TRITON:
             offs = j * BLOCK + cols
             # Retain flash_p's fused subtraction even if the compiler reuses the rounded z from above.
             e = tl.exp(tl.fma(values[j], inv_t, -m_run)) * c
-            # Four-wide stores preserve the partial kernel's four-wide reduction layout.
             tl.store(tl.max_contiguous(p_row + offs, 4), tl.where(offs == tgt, 0.0, e).to(p_ptr.dtype.element_ty))
 
     @triton.jit(do_not_specialize = ("n_rows", "split0", "stride_k",))

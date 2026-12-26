@@ -264,7 +264,6 @@ def test_flash_reads_a_strided_head(monkeypatch):
 @pytest.mark.parametrize("T", [1.0, 0.7])
 @pytest.mark.parametrize("want_entropy", [False, True])
 def test_one_read_per_vocabulary_tile_gives_the_same_bits(monkeypatch, T, want_entropy):
-    # The new kernel is off by default on cards where it is not faster; its result must not depend on that.
     monkeypatch.setattr(fl, "_flash_tile_card", lambda device: True)
     for dtype in _dtypes():
         for V, N, late in ((40001, 1536, False), (65536, 700, True)):
