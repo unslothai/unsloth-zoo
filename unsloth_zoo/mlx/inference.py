@@ -28170,6 +28170,141 @@ def exact_inkling2_decode_submit(model, *, _modules = None):
                         module.__class__ = type(module).__base__
 
 
+_INKLING2_HEAD_CONTRACT = {
+    _INKLING2_LANGUAGE: {"LanguageModel._logits_from_norm": "eda80c73e0d97ed4"},
+    **_DENSE_QMM_CONTRACT,
+}
+_PROMOTED_HEAD_LOCK = RLock()
+_PROMOTED_HEAD = "_unsloth_promoted_head"
+
+
+@functools.cache
+def _inkling2_head_forward(native):
+    tree = copy.deepcopy(_function_ast(native))
+    site, = (node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and ast.unparse(node) == "self.lm_head(h)")
+    site.func = ast.Name(id = "project", ctx = ast.Load())
+    site.args.insert(0, ast.Attribute(value = ast.Name(id = "self", ctx = ast.Load()),
+                                      attr = "lm_head", ctx = ast.Load()))
+    tree.args.args.append(ast.arg(arg = "project"))
+    return _function_from_ast(native, tree)
+
+
+def _stock_fp32_head(head):
+    base = type(head)
+    if base is not nn.QuantizedLinear and getattr(base, "__call__", None) not in _ONE_ROW_STOCK_CALLS:
+        return False
+    singleton = vars(base).get("_unsloth_singleton_native")
+    if singleton is not None:
+        base = singleton
+    # These scoped kernels decline FP32 inputs. Singleton splitting is checked per call.
+    if base is nn.QuantizedLinear or base is _dense_qmm_class(nn.QuantizedLinear.__call__):
+        return True
+    route = vars(base).get("_unsloth_nax_qmm_route")
+    return route is not None and base is _nax_qmm_classes(
+        route, nn.QuantizedLinear.__call__, nn.QuantizedEmbedding.as_linear).get(nn.QuantizedLinear)
+
+
+class _PromotedHeadTables:
+    def __init__(self, head):
+        self.head = head
+        self.head_type, self.call = type(head), type(head).__call__
+        self.singleton = "_unsloth_singleton_native" in vars(self.head_type)
+        self.depth, self.stale, self.held = 1, False, None
+
+    def project(self, head, x):
+        if (head is not self.head or type(head) is not self.head_type or type(head).__call__ is not self.call
+                or head.training or self.stale or x.dtype != mx.float32 or head.mode != "affine"
+                or mx.quantized_matmul is not repack._native_qmm
+                or self.singleton and x.ndim == 3 and x.shape[0] > 1 and x.shape[1] == 1):
+            return head(x)
+        scales, biases = head.get("scales"), head.get("biases")
+        if (type(scales) is not mx.array or type(biases) is not mx.array
+                or not all(a.dtype in (mx.bfloat16, mx.float16) for a in (scales, biases))):
+            return head(x)
+        try:
+            held = _first_use(self._tables, scales, biases)
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            held = None
+        if held is None:
+            return head(x)
+        y = mx.quantized_matmul(x, head["weight"], *held, transpose = True,
+                                group_size = head.group_size, bits = head.bits, mode = head.mode)
+        return y + head["bias"] if "bias" in head else y
+
+    def _tables(self, scales, biases):
+        source = scales, biases
+        with _PROMOTED_HEAD_LOCK:
+            if self.stale:
+                return None
+            if self.held is None:
+                # Pin the old descriptors so an in-place MLX update cannot reuse their addresses.
+                snapshot = tuple(map(copy.copy, source))
+                storage = _verify_head_storage(snapshot)
+                promoted = tuple(a.astype(mx.float32) for a in snapshot)
+                mx.eval(promoted)
+                self.held = source, snapshot, storage, promoted
+                _FIRST_USE_WORK[0] += 1
+            live, snapshot, storage, promoted = self.held
+            if (scales is live[0] and biases is live[1] and all(a.dtype == old.dtype for a, old in zip(source, snapshot))
+                    and _verify_head_storage(source) == storage):
+                return promoted
+            self.held, self.stale = None, True
+
+
+@contextmanager
+def exact_inkling2_promoted_head(model, *, _modules = None):
+    """Retain the affine output projection's FP32 tables while inference scopes are held."""
+    changed = []
+    try:
+        with _PROMOTED_HEAD_LOCK:
+            base = getattr(_loaded_module(_INKLING2_LANGUAGE), "LanguageModel", None)
+            if base is not None and os.environ.get("UNSLOTH_MLX_INKLING2_PROMOTED_HEAD", "1") != "0":
+                bindings = None
+                for _, owner in _fusion_modules(model, _modules):
+                    if not isinstance(owner, base) or owner.training:
+                        continue
+                    attrs = vars(owner)
+                    tables = attrs.get(_PROMOTED_HEAD)
+                    if tables is not None:
+                        tables.depth += 1
+                        changed.append((attrs, tables, attrs["_logits_from_norm"]))
+                        continue
+                    if ("_logits_from_norm" in attrs or not _stock_fp32_head(head := owner.get("lm_head"))
+                            or head.training):
+                        continue
+                    if bindings is None:
+                        bindings = _resolved_bindings(_INKLING2_HEAD_CONTRACT)
+                        if not bindings:
+                            break
+                        native = getattr(base, "_logits_from_norm", None)
+                        if native is None:
+                            break
+                    if getattr(type(owner), "_logits_from_norm", None) is not native:
+                        continue
+                    tables = _PromotedHeadTables(head)
+                    forward = _inkling2_head_forward(native)
+
+                    def logits(self, h, tables = tables, forward = forward, bindings = bindings):
+                        if self.training or not _bindings_intact(bindings):
+                            return type(self)._logits_from_norm(self, h)
+                        return forward(self, h, tables.project)
+
+                    bound = MethodType(logits, owner)
+                    attrs.update({_PROMOTED_HEAD: tables, "_logits_from_norm": bound})
+                    changed.append((attrs, tables, bound))
+        yield model
+    finally:
+        with _PROMOTED_HEAD_LOCK:
+            for attrs, tables, bound in reversed(changed):
+                tables.depth -= 1
+                if tables.depth == 0:
+                    attrs.pop(_PROMOTED_HEAD, None)
+                    if attrs.get("_logits_from_norm") is bound:
+                        del attrs["_logits_from_norm"]
+
+
 @contextmanager
 def speculative_call(model, *, _modules = None):
     """Mark modules of a call that verifies drafts; paths that check the mark must be bitwise equal to stock."""
@@ -28839,6 +28974,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_inkling2_attn_res),
     InferenceScope(exact_inkling2_message_controller),
     InferenceScope(exact_inkling2_decode_submit),
+    InferenceScope(exact_inkling2_promoted_head),
     InferenceScope(fused_short_conv),
     InferenceScope(fused_dynamic_conv),
 ]
@@ -29010,6 +29146,11 @@ def _sized_wired_limit(wired_limit, model, streams):
             resident.model_bytes = (resident.version(), tree_reduce(
                 lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc, model, 0))
         model_bytes = resident.model_bytes[1]
+        owner = getattr(model, "language_model", model)
+        tables = getattr(owner, "__dict__", {}).get(_PROMOTED_HEAD)
+        held = tables.held if tables is not None else None
+        if held is not None:
+            model_bytes += sum(a.nbytes for a in held[-1])
     return _wired_limit_of(model_bytes, streams)
 
 
