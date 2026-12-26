@@ -199,8 +199,9 @@ def test_device_chunk_row_caps(cap, monkeypatch):
             assert got == [None] * 9
         else:
             k, q6, small, iq = table[trans_b]
-            iq2_xxs = 32 if cap in ((8, 6), (12, 0)) and trans_b else iq
-            assert got == [k, k, q6, small, small, small, iq2_xxs, iq, iq]
+            own = gguf_ops._GROUPED_CAP_DEVICE_FORWARD.get(cap, {}) if trans_b else {}
+            assert got == [k, k, q6, small, small, small, own.get(T.IQ2_XXS, iq), own.get(T.IQ4_XS, iq), iq]
+            assert all(rows <= iq for rows in own.values())
     if table is not None:
         # The fused kernel is relatively faster on x @ W, so those caps are never lower (Q8_0 on L4 aside).
         assert table[False][0] >= table[True][0] and table[False][1] >= table[True][1] and table[False][3] >= table[True][3]
