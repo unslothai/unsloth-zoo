@@ -28,6 +28,7 @@ __all__ = [
 import warnings
 from .peft_utils import get_lora_layer_modules
 from .utils import _get_dtype, Version
+from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
@@ -3179,9 +3180,9 @@ class _ShardOnDisk:
         tensor = tensor.detach()
         kind = (tensor.dtype, tuple(tensor.shape))
         offset = self._slots[name] if self._expected.get(name) == kind else self._end
-        data = tensor.cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        data = Parts(tensor.contiguous())
         self._file.seek(offset)
-        self._file.write(memoryview(data))
+        for _, part in data: self._file.write(memoryview(part))
         if offset == self._end: self._end += data.nbytes
         self._where[name] = (*kind, offset)
 
@@ -4242,7 +4243,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             # buffers (int64/bool/fp32, e.g. inv_freq) keep their dtype, as the in-place path does.
             write_dtype = output_dtype if (was_fp8 or merged) else W.dtype
             W = bias_overrides.get(output_key, W)
-            W = W.to(device = "cpu", dtype = write_dtype)
+            W = to_ram(W) if W.dtype == write_dtype else W.to(device = "cpu", dtype = write_dtype)
             tensors[output_key] = W
             large = W.numel() * W.element_size() >= _EMPTY_CACHE_BYTES_THRESHOLD
             del W
@@ -6656,6 +6657,7 @@ pass
 
 
 @torch.inference_mode
+@fast_copies_to_ram()
 def merge_and_overwrite_lora(
     get_model_name,
     model,
@@ -11197,16 +11199,52 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
                 pass
 
 
+def _on_an_ssd(fd):
+    """True only where Linux says so: a container's own file system or a network disk stays unknown."""
+    try:
+        device = os.fstat(fd).st_dev
+        disk = os.path.realpath(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")
+        if not os.path.isdir(disk + "/queue"): disk = os.path.dirname(disk)  # a partition
+        with open(disk + "/queue/rotational") as f: return f.read().strip() == "0"
+    except Exception:
+        return False
+
+
+def _in_page_cache(fd, start, size):
+    """Whether nearly all of `size` bytes from `start` can be read without the disk. False when it cannot be told."""
+    try:
+        file = os.fstat(fd)
+        if os.geteuid() not in (0, file.st_uid): return False  # mincore tells strangers that every page is there
+        start -= start % mmap.ALLOCATIONGRANULARITY
+        size = min(size, file.st_size - start)
+        if size <= 0: return True
+        with mmap.mmap(fd, size, flags = mmap.MAP_PRIVATE, prot = mmap.PROT_READ | mmap.PROT_WRITE, offset = start) as view:
+            pages = np.zeros(-(-size // mmap.PAGESIZE), dtype = np.uint8)
+            first = ctypes.c_char.from_buffer(view)
+            failed = ctypes.CDLL(None).mincore(
+                ctypes.c_void_p(ctypes.addressof(first)), ctypes.c_size_t(size), ctypes.c_void_p(pages.ctypes.data))
+            del first
+        return not failed and float((pages & 1).mean()) > 0.9
+    except Exception:
+        return False
+
+
 class _SinglePassShardWriter:
     """Takes the merge loop's `mm[a:b] = bytes` writes and streams the source shard around them, so the
-    output equals copy-then-overwrite but is written once. A write behind the cursor is still correct."""
+    output equals copy-then-overwrite but is written once. A write behind the cursor is still correct.
+
+    Early syncs keep the one in `commit` short. Not on Windows (some saves took 2 to 3 times as long), nor where a hard
+    disk must also read the next weights (10% slower)."""
     _CHUNK = 64 * 1024 * 1024
+    _EARLY = 256 * 1024 * 1024
 
     def __init__(self, source_path, destination):
         self.source_path = str(source_path)
         self.destination = destination
         self._out = None
         self._staging = None
+        self._disk = self._syncing = self._ssd = None
+        self._synced = 0
         self._src = open(self.source_path, "rb")
         try:
             self.size = os.fstat(self._src.fileno()).st_size
@@ -11248,21 +11286,38 @@ class _SinglePassShardWriter:
                 remaining -= len(chunk)
         self._cursor = end
 
+    def _sync_early(self):
+        if self._cursor - self._synced < self._EARLY or not hasattr(os, "fdatasync"): return
+        if self._syncing is not None:
+            if not self._syncing.done(): return
+            self._syncing.result()  # the kernel reports a failed write once: here, not to the sync in `commit`
+        self._synced = self._cursor
+        if self._ssd is None: self._ssd = _on_an_ssd(self._out.fileno())
+        if not self._ssd and not _in_page_cache(self._src.fileno(), self._cursor, self._EARLY): return
+        if self._disk is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._disk = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "unsloth-shard-sync")
+        try:
+            self._syncing = self._disk.submit(os.fdatasync, self._out.fileno())
+        except RuntimeError:
+            self._syncing = None  # no thread to be had: `commit` syncs all of it
+
     def __setitem__(self, index, data):
         if not isinstance(index, slice) or index.step not in (None, 1):
             raise TypeError("Unsloth: a shard write takes a contiguous slice")
         start, stop = index.start, index.stop
-        data = memoryview(data).cast("B")
+        if not isinstance(data, Parts): data = memoryview(data).cast("B")
         if start is None or stop is None or start < 0 or stop > self.size or stop - start != data.nbytes:
             raise IndexError("Unsloth: shard write does not match the tensor's byte slot")
         try:
             self._copy_to(start)
             self._out.seek(start)
-            self._out.write(data)
+            for _, part in data if isinstance(data, Parts) else ((0, data),): self._out.write(part)
+            self._cursor = max(self._cursor, stop)
+            self._sync_early()
         except Exception as e:
             self._failed = e
             raise
-        self._cursor = max(self._cursor, stop)
         self._written.add((start, stop))
 
     def read_back(self, start, stop):
@@ -11279,6 +11334,7 @@ class _SinglePassShardWriter:
         if self._failed is not None: raise self._failed
         self._copy_to(self.size)
         self._out.flush()
+        if self._syncing is not None: self._syncing.result()
         os.fsync(self._out.fileno())
         self._out.close()
         self._src.close()
@@ -11294,6 +11350,7 @@ class _SinglePassShardWriter:
         self._staging = None
 
     def close(self):
+        if self._disk is not None: self._disk.shutdown()  # its sync must not meet a closed file
         for handle in (self._out, self._src):
             if handle is not None:
                 try: handle.close()
@@ -11361,9 +11418,11 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         expected_size = index_R - index_L
 
-        tensor_formatted = tensor.to(output_dtype).contiguous().cpu()
+        tensor_formatted = tensor.to(output_dtype).contiguous()
+        in_parts = tensor_formatted.is_cuda and isinstance(mm, _SinglePassShardWriter)
+        if not in_parts: tensor_formatted = to_ram(tensor_formatted)
 
-        tensor_bytes = tensor_formatted.untyped_storage().nbytes()
+        tensor_bytes = tensor_formatted.nbytes if in_parts else tensor_formatted.untyped_storage().nbytes()
 
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:
@@ -11373,10 +11432,9 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         # Zero-copy write into the mmap avoids a bytes() copy that doubled peak RAM; reshape(-1) gives the 1D buffer the
         # slice needs, as multi-dim assignment errors on some Pythons.
-        tensor_view = tensor_formatted.detach().reshape(-1).view(torch.uint8)
-        mm[index_L:index_R] = memoryview(tensor_view.numpy())
+        mm[index_L:index_R] = Parts(tensor_formatted) if in_parts else memoryview(
+            tensor_formatted.detach().reshape(-1).view(torch.uint8).numpy())
 
-        del tensor_view
         del tensor_formatted
         del tensor
 
