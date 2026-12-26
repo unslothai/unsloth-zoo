@@ -53,6 +53,8 @@ _DELIBERATE_FALSE = {
     # Mirrors gguf_kernels/reference.py op for op, checked bitwise.
     "gguf_kernels/ops.py:_tk.dequantize_kernel",
     "gguf_kernels/ops.py:_tk.dequantize_experts_kernel",
+    # Copies int64 words, no float arithmetic.
+    "offloaded_experts.py:_expert_cache_copy_kernel",
 }
 
 
