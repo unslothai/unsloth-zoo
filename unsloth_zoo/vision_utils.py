@@ -1694,10 +1694,11 @@ pass
 
 
 def _template_needs_string_content(processor) -> bool:
+    # Unsloth gives such a template a string when a chat is only text (unsloth#26857), but not when it has a picture. The
+    # extra field keeps the list, so this sees what a row with a picture sees.
+    text = {"type": "text", "text": "Hello!", "keep_list": True}
     try:
-        processor.apply_chat_template(
-            [{"role": "user", "content": [{"type": "text", "text": "Hello!"}]}], tokenize = False,
-        )
+        processor.apply_chat_template([{"role": "user", "content": [text]}], tokenize = False)
         return _template_drops_audio(processor)
     except TypeError:
         pass

@@ -6072,6 +6072,23 @@ def test_vlm_rendering_keeps_image_order_without_stringifying_parts(tmp_path, mo
     assert _render_vlm_messages(processor, messages) == "before<|picture|>after"
 
 
+def test_vlm_rendering_keeps_the_picture_part_when_only_answers_must_be_strings():
+    """Unsloth rewrites such an answer in a chat of only text, so a text-only probe would say that lists work."""
+    from types import SimpleNamespace
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.mlx.utils import _render_vlm_messages
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"x": 0})))
+    tokenizer.chat_template = (
+        "{% for m in messages %}{% if m['role'] == 'assistant' %}{{ '|' + m['content'] }}{% else %}"
+        "{% for p in m['content'] %}{{ '<start><|picture|><end>' if p['type'] == 'image' else p['text'] }}"
+        "{% endfor %}{% endif %}{% endfor %}")
+    processor = SimpleNamespace(tokenizer=tokenizer, image_token="<|picture|>")
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "A"}]}]
+    assert _render_vlm_messages(processor, messages) == "<start><|picture|><end>Q|A"
+
+
 @pytest.mark.parametrize("layout", ["nested", "decoder", "view"])
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("use_dora", [False, True])

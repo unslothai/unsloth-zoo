@@ -5342,9 +5342,10 @@ def _processor_accepts_assistant_list_content(processor):
     if cached is not None:
         return not cached
 
+    # "keep_list": see _mark_vlm_image_parts.
     probe = [
-        {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
-        {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]},
+        {"role": "user", "content": [{"type": "text", "text": "Hi", "keep_list": True}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello", "keep_list": True}]},
     ]
     try:
         processor.apply_chat_template(probe, tokenize=False, add_generation_prompt=False)
@@ -5408,7 +5409,11 @@ def _vlm_token_messages(processor, messages):
 
 
 def _mark_vlm_image_parts(messages, image_token):
-    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render."""
+    """Copies shallowly, since deepcopy would duplicate the row's PIL images on every render.
+
+    With its pictures marked, a row looks like a chat of only text. For a template that reads strings, Unsloth would join
+    those blocks with line breaks (unsloth#26857) and put them around the image token. It leaves blocks with another
+    field alone."""
     if not image_token:
         return messages
     marked = []
@@ -5416,7 +5421,7 @@ def _mark_vlm_image_parts(messages, image_token):
         content = message.get("content", "")
         if isinstance(content, list):
             message = {**message, "content": [
-                {"type": "text", "text": image_token}
+                {"type": "text", "text": image_token, "keep_list": True}
                 if isinstance(part, dict) and part.get("type") == "image" else part
                 for part in content
             ]}
