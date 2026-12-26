@@ -102,11 +102,29 @@ def _is_force_float32_arch(model_type: str) -> bool:
     return False
 
 
+_ROUTER_BIAS = re.compile(r"score_correction_bias|expert_bias|router_bias|balancing_biases|\.gate\.bias(_vl)?$")
+
+
+def _cast_dtype(model, target_dtype):
+    """(name, value) -> dtype after a cast. Router biases get float32: 16 bits make most of GLM-4.5V's 128 equal."""
+    import mlx.core as mx
+    casts = getattr(model, "cast_predicate", lambda _: True)
+
+    def cast_dtype(name, value):
+        if not mx.issubdtype(value.dtype, mx.floating):
+            return value.dtype
+        if _ROUTER_BIAS.search(name):
+            return mx.float32
+        return target_dtype if casts(name) else value.dtype
+
+    return cast_dtype
+
+
 def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype: bool = False) -> None:
     """Warns on bf16 to fp16 for FORCE_FLOAT32 archs: fp16's narrower range gives NaN/Infs in training."""
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_map_with_path
-    cast_pred = getattr(model, "cast_predicate", lambda _: True)
+    cast_dtype = _cast_dtype(model, target_dtype)
 
     needs_cast = False
     has_bf16 = False
@@ -116,7 +134,7 @@ def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype:
             continue
         if default_dtype:
             float_elements += v.size
-        if cast_pred(k) and v.dtype != target_dtype:
+        if v.dtype != cast_dtype(k, v):
             needs_cast = True
             if v.dtype == mx.bfloat16:
                 has_bf16 = True
@@ -142,8 +160,7 @@ def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype:
         )
 
     model.update(tree_map_with_path(
-        lambda k, v: v.astype(target_dtype)
-        if cast_pred(k) and mx.issubdtype(v.dtype, mx.floating) else v,
+        lambda k, v: v if v.dtype == cast_dtype(k, v) else v.astype(cast_dtype(k, v)),
         model.parameters(),
     ))
     _eval_in_chunks(_resident_parameters(model))
@@ -4773,18 +4790,6 @@ def _source_token_sha256(source: str) -> str:
     except (IndentationError, tokenize.TokenError, TypeError):
         return ""
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
-
-
-def _keep_mistral5_router_biases(model_type) -> None:
-    """Load Mistral 5's router biases in the float32 they are stored in: rounded, they can route to other experts."""
-    if model_type != "mistral5":
-        return
-    try:
-        model = _mistral5_model()
-    except ImportError:
-        return
-    if not hasattr(model, "cast_predicate"):
-        model.cast_predicate = property(lambda self: lambda name: not name.endswith(".router_biases"))
 
 
 def _ensure_mistral5_gradients(model_type) -> None:
@@ -11056,7 +11061,6 @@ class FastMLXModel:
             _ensure_exact_verify_sums_promoted()
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
-            _keep_mistral5_router_biases(model_type)
             _ensure_mistral5_gradients(model_type)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
