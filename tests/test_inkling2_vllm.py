@@ -295,6 +295,6 @@ def test_profile_split_scope_leaves_other_models_kill_switch_and_larger_caps(mon
 
 def test_vllm_utils_starts_the_engine_inside_the_split_scope():
     source = (_PATH.parent / "vllm_utils.py").read_text()
-    body = source[source.index("with inkling2_profile_split_scope(config):"):]
+    body = source[source.index("with inkling2_profile_split_scope(config)"):]
     body = body[:body.index("loaded = True")]
     assert "AsyncLLMEngine.from_engine_args" in body and "LLMEngine.from_engine_args" in body and "LLM(**engine_args)" in body

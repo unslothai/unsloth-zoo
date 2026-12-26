@@ -567,6 +567,10 @@ if not _SKIP_GPU_INIT:
             _torch = None
         _rocm_arch = _rocm_blas.rocm_arch(_torch) if _torch is not None else ""
         _rocm_blas.ROCM_BLAS_STATE["arch"] = _rocm_arch
+        if _torch is not None:
+            # RX 9070 / R9700: some matmul kernels of both libraries return wrong numbers now and then.
+            from . import rocm_gemm_tables as _rocm_gemm_tables
+            _rocm_gemm_tables.protect(_torch, _rocm_blas.visible_archs(_torch))
         # Before the setdefaults below, which training must not read as a user pin.
         _rocm_blas.ROCM_BLAS_STATE["user_pinned"] = _rocm_blas.user_pinned()
         _backend = _rocm_blas.import_backend(_rocm_arch)
@@ -588,6 +592,9 @@ if not _SKIP_GPU_INIT:
             _rocm_blas.ROCM_BLAS_STATE["applied"] = _rocm_blas.set_blas_backend(_torch, "hipblaslt")
             if not _rocm_blas.ROCM_BLAS_STATE["applied"]:
                 _rocm_blas._warn_not_applied("hipblaslt")
+        if _torch is not None:
+            _rocm_gemm_tables.check_late(_torch)
+            del _rocm_gemm_tables
         del _torch, _rocm_arch, _sys, _rocm_blas, _backend, _user_wants_lt
     del remove_expandable_segments, delete_key, IS_HIP_RUNTIME, IS_TORCH_2_10_OR_NEWER, IS_WSL_OR_WINDOWS, IS_TORCH_ROCM_BUILD, major_torch, minor_torch, torch_version, torch_version_raw, importlib_version, find_spec
     del clean_expandable_segments_value
