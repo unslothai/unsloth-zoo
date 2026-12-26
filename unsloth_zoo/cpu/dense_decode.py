@@ -360,7 +360,7 @@ class _packs_in_use:
 def _kept_forward(module, kind, own, dense, packs):
     """Long fbgemm prompts go to ``own`` (the layer's forward), so no unpacked copy stays beside the pack."""
     def wrapped(x, *args, **kwargs):
-        if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
+        if torch.compiler.is_compiling() or args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
             return own(x, *args, **kwargs)
         autocast = _autocast_dtype()
         dtype = module.compute_dtype if kind == "bnb" else autocast or x.dtype
@@ -393,11 +393,12 @@ def _autocast_dtype():
 
 
 def _dense_forward(module, kind, forward, room, kept):
-    """``room``: bytes that may still be unpacked, bytes that are."""
+    """``room``: bytes that may still be unpacked, bytes that are.
+    Inside a compiled router (Transformers 4) the layer runs ``forward``: a kept weight's key is unknown while tracing."""
     numel = module.in_features * module.out_features
 
     def wrapped(x, *args, **kwargs):
-        if args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
+        if torch.compiler.is_compiling() or args or kwargs or torch.is_grad_enabled() or x.device.type != "cpu" or not x.numel():
             return forward(x, *args, **kwargs)
         autocast = _autocast_dtype()
         dtype = module.compute_dtype if kind == "bnb" else (autocast or x.dtype)

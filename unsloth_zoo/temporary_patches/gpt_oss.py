@@ -3145,9 +3145,9 @@ def patch_GptOssAttention():
 
         assert flex_attention_with_sink is not None
         try:
-            from unsloth_zoo.flex_attention.flash_sink import flash_attention_with_sink_or_none
+            from unsloth_zoo.flex_attention.flash_sink import flash_attention_with_sink_or_none, packed_documents
         except Exception:
-            flash_attention_with_sink_or_none = None
+            flash_attention_with_sink_or_none = packed_documents = None
         try:
             from torch.nn.attention.flex_attention import BlockMask as _BlockMask
         except Exception:
@@ -3341,8 +3341,13 @@ def patch_GptOssAttention():
             value_states = value_states.to(query_states.dtype)
 
         if self.training:
+            lengths = kwargs.get("packed_seq_lengths")
+            documents = None
+            if lengths is not None and packed_documents is not None:
+                documents = packed_documents(lengths, query_states.shape[0], query_states.shape[-2], query_states.device)
             attn_output = flash_attention_with_sink_or_none(
                 self, query_states, key_states, value_states, attention_mask, getattr(self, "attention_dropout", 0.0),
+                documents,
             ) if flash_attention_with_sink_or_none is not None else None
             if attn_output is None:
                 attn_output = flex_attention_with_sink(
@@ -3351,6 +3356,7 @@ def patch_GptOssAttention():
                     key_states,
                     value_states,
                     attention_mask = attention_mask,
+                    documents = documents,
                 )
             attn_weights = None
         elif _BlockMask is not None and isinstance(attention_mask, _BlockMask):
@@ -3639,6 +3645,7 @@ def patch_GptOssModel():
         flex_attention_with_sink_decoding,
     )
     from unsloth_zoo.flex_attention.flash_sink import has_padding_before_tokens
+    from unsloth_zoo.temporary_patches.sdpa_gqa import has_packed_documents
 
     _modeling = transformers.models.gpt_oss.modeling_gpt_oss
     _layer_cache_kwarg = cache_kwarg_name(_modeling.GptOssDecoderLayer.forward)
@@ -3741,6 +3748,12 @@ def patch_GptOssModel():
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
+        # Evaluation of a packed row: transformers' mask keeps documents apart by position_ids, without a cache only.
+        _packed_eval = not self.training and past_key_values is None and has_packed_documents(
+            kwargs.get("packed_seq_lengths"), (input_ids if inputs_embeds is None else inputs_embeds).shape[0]
+        )
+        if _packed_eval:
+            use_cache = False
         # Match stock: an omitted use_cache follows the config, else a manual prefill loses its cache.
         if use_cache is None and not self.training:
             use_cache = getattr(self.config, "use_cache", False)
@@ -3812,6 +3825,8 @@ def patch_GptOssModel():
                     cache_position=cache_position,
                     past_key_values=past_key_values,
                 )
+                if _packed_eval and position_ids is not None:
+                    mask_kwargs["position_ids"] = position_ids
                 attention_mask = {
                     "full_attention": create_causal_mask(**{
                         k: v for k, v in mask_kwargs.items() if k in _ccm_params
