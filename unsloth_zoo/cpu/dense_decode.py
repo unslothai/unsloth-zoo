@@ -331,22 +331,27 @@ class dense_decode:
         room = self._room = [room, 0]
         head = _dense_head(self.model) if found and _kept_enabled() and self.model.training else []
         packs = _rollout_packs(self.model, found + head, self.rows, room)
-        for module, kind in found + head:
-            before = module.__dict__.get("forward")
-            unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
-            dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
-            module.forward = _kept_forward(module, kind, module.forward, dense, packs)
-            self._patched.append((module, before))
+        from .runtime import WRAP_LOCK
+        with WRAP_LOCK:
+            for module, kind in found + head:
+                before = module.__dict__.get("forward")
+                if _kind(module) is None if kind != "head" else before is not None:
+                    continue  # another thread has wrapped it
+                unpacked = kind == "head" or getattr(before, "_unsloth_kept_weight", (None,) * 3)[2] is not None
+                dense = module.forward if unpacked else _dense_forward(module, kind, module.forward, room)
+                module.forward = _kept_forward(module, kind, module.forward, dense, packs)
+                self._patched.append((module, before))
         self.active = len(self._patched)
         return self
 
     def __exit__(self, *exc):
-        for module, before in self._patched:
-            module.__dict__.pop("forward", None)
-            if before is not None:
-                module.forward = before
+        from .runtime import WRAP_LOCK, _trim_if_idle, kept_beside_steps
+        with WRAP_LOCK:
+            for module, before in self._patched:
+                module.__dict__.pop("forward", None)
+                if before is not None:
+                    module.forward = before
         if self._patched:
-            from .runtime import _trim_if_idle, kept_beside_steps
             kept_beside_steps.unpacked = self._room[1]
             _trim_if_idle()  # glibc keeps freed blocks this size; inside Trainer.train the next step reuses them
         self._patched = []

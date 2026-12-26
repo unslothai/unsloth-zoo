@@ -1006,6 +1006,9 @@ _GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
 _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
 _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
 _HEAP_REUSE_LOCK = threading.Lock()
+# Two threads that answer at once must not wrap the same layer: the second would put the first one's wrapper back at its
+# end, and the layer would stay wrapped, with its unpacked weight in RAM.
+WRAP_LOCK = threading.Lock()
 _ELIGIBLE_LOCK = threading.Lock()
 _HEAP_REUSE_DEPTH = 0
 

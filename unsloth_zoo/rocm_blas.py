@@ -160,6 +160,17 @@ def _model_cards(model):
         return []
 
 
+def visible_archs(torch_module):
+    """The chips of all visible cards of a ROCm torch."""
+    try:
+        if not is_rocm_torch(torch_module):
+            return set()
+        cuda = torch_module.cuda
+        return {_arch_name(cuda.get_device_properties(i)) for i in range(int(cuda.device_count()))}
+    except Exception:
+        return set()
+
+
 def rocm_arch(torch_module, cards = None):
     """Arch for the process-wide BLAS choice over `cards`, unset: every visible one. "" if any is not RDNA, else an
     unmeasured arch if any, so the hipBLASLt training default needs every one of them measured. The graphics of an

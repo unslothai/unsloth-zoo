@@ -23,6 +23,7 @@ import errno
 import hashlib
 import http.server
 import threading
+import time
 import types as _types
 
 import pytest
@@ -38,6 +39,7 @@ ETAG = hashlib.sha256(BODY).hexdigest()
 TOKEN = "hf_" + "a1B2c3D4" * 4  # secret-scrub: allow
 HIDDEN = "due to the above error"
 RETRY = "transient HTTP error, retrying"
+NO_ANSWER = "no answer from the Hub, trying again"
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -48,7 +50,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _answer(self):
         hub = self.server.hub
-        mode = hub.mode
+        mode = "hang" if hub.silent(self.command, self.path) else hub.mode
         hub.requests.append((self.command, self.path, mode))
         if mode == "drop":
             self.close_connection = True
@@ -90,6 +92,7 @@ class _Hub:
         self.release = threading.Event()
         self.cache_dir = cache_dir
         self.on_retry = lambda: None
+        self.silent = lambda command, path: False
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self._server.daemon_threads = True
         self._server.hub = self
@@ -108,7 +111,7 @@ class _Hub:
             monkeypatch.delenv(key, raising = False)
 
     def _status(self, message):
-        if RETRY in message:
+        if RETRY in message or NO_ANSWER in message:
             self.statuses.append(message)
             self.on_retry()
 
@@ -166,6 +169,165 @@ def test_a_short_fault_after_a_partial_that_could_not_be_cleared_is_retried(hub)
     with open(hub.file(), "rb") as f:
         assert f.read() == BODY
     assert len(hub.statuses) == 1
+
+
+def _silent_for(hub, matches, count):
+    """The first count matching requests never get an answer; every other one does."""
+    seen = []
+
+    def silent(command, path):
+        if not matches(command, path):
+            return False
+        seen.append(path)
+        return len(seen) <= count
+
+    hub.silent = silent
+    return seen
+
+
+@pytest.mark.parametrize("listing", ["/revision/", "/tree/"])
+def test_one_listing_request_without_an_answer_does_not_end_a_whole_repo_download(hub, monkeypatch, listing):
+    """huggingface_hub lists a repo without a timeout, so the same process has to ask on a second connection."""
+    monkeypatch.setenv("UNSLOTH_XET_CONNECT_TIMEOUT", "25")
+    asked = _silent_for(hub, lambda command, path: path.startswith("/api/models/") and listing in path, 1)
+    assert hub.snapshot(allow_patterns = [FILE])
+    if not asked:
+        pytest.skip(reason = "this huggingface_hub lists the files with the first request")
+    assert len(asked) == 2 and hub.statuses == []
+
+
+def test_a_file_is_asked_for_again_before_the_long_timeout(hub, monkeypatch):
+    if not hasattr(pytest.importorskip("huggingface_hub.file_download"), "_ETAG_RETRY_TIMEOUT"):
+        pytest.skip(reason = "this huggingface_hub keeps its short timeout for every request")
+    monkeypatch.setenv("UNSLOTH_XET_CONNECT_TIMEOUT", "25")
+    asked = _silent_for(hub, lambda command, path: command == "HEAD", 2)
+    with open(hub.file(), "rb") as f:
+        assert f.read() == BODY
+    assert len(asked) == 3 and hub.statuses == []
+
+
+def test_a_hub_that_asks_for_a_pause_is_not_asked_again_during_it(hub):
+    if not hasattr(pytest.importorskip("huggingface_hub.file_download"), "_ETAG_RETRY_TIMEOUT"):
+        pytest.skip(reason = "this huggingface_hub never retries a refused file request by itself")
+    asked = []
+
+    def silent(command, path):
+        if command == "HEAD":
+            asked.append(time.monotonic())
+            hub.mode = (429, {"Retry-After": "11"}) if len(asked) <= 2 else "ok"
+        return False
+
+    hub.silent = silent
+    assert hub.file()
+    assert len(asked) == 3 and asked[2] - asked[1] >= 11
+
+
+@pytest.mark.parametrize("kind", ["file", "snapshot"])
+def test_a_hub_that_stays_silent_gets_a_second_process(hub, monkeypatch, kind):
+    monkeypatch.setenv("UNSLOTH_XET_CONNECT_TIMEOUT", "10")
+    hub.mode, hub.on_retry = "hang", hub.recover
+    assert hub.file() if kind == "file" else hub.snapshot(allow_patterns = [FILE])
+    assert len(hub.statuses) == 1
+
+
+def test_a_hub_that_never_answers_ends_after_two_processes(hub, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_XET_CONNECT_TIMEOUT", "10")
+    hub.silent = lambda command, path: True
+    with pytest.raises(xf.DownloadStallError, match = "check your (network )?connection"):
+        hub.file()
+    assert len(hub.statuses) == 1
+
+
+def test_a_slow_answer_is_never_cut(monkeypatch):
+    monkeypatch.setattr(xf, "_ASK_AGAIN_PAUSES", (0.05, 0.05))
+    started, release = [], threading.Event()
+
+    def ask():
+        started.append(len(started))
+        if started[-1] == 0:
+            threading.Timer(0.5, release.set).start()
+            release.wait(30)
+            return "first"
+        threading.Event().wait(30)
+
+    assert xf._ask_again_while_silent(ask) == "first"
+    assert len(started) == 3, "the number of extra requests has a limit"
+
+
+@pytest.mark.parametrize("returned", [False, True])
+def test_a_transient_error_of_a_later_request_does_not_beat_a_slow_answer(monkeypatch, returned):
+    monkeypatch.setattr(xf, "_ASK_AGAIN_PAUSES", (0.05,))
+    failed, started = threading.Event(), []
+
+    def ask():
+        started.append(1)
+        if len(started) == 1:
+            assert failed.wait(30)
+            time.sleep(0.2)
+            return "slow"
+        failed.set()
+        if returned:
+            return None, ConnectionError("reset")
+        raise ConnectionError("reset")
+
+    assert xf._ask_again_while_silent(ask) == "slow"
+
+
+def test_a_lasting_error_of_a_later_request_ends_the_wait_and_the_last_transient_one_is_raised(monkeypatch):
+    monkeypatch.setattr(xf, "_ASK_AGAIN_PAUSES", (0.05,))
+    release, started = threading.Event(), []
+
+    def ask(error):
+        started.append(1)
+        if len(started) % 2:
+            release.wait(0.5)
+        raise error
+
+    with pytest.raises(PermissionError):
+        xf._ask_again_while_silent(lambda: ask(PermissionError(errno.EACCES, "no")))
+    with pytest.raises(ConnectionError):
+        xf._ask_again_while_silent(lambda: ask(ConnectionError("reset")))
+
+
+def test_a_long_listing_that_is_arriving_is_not_asked_for_again(monkeypatch):
+    monkeypatch.setattr(xf, "_ASK_AGAIN_PAUSES", (0.2, 0.05))
+    started = []
+
+    def ask():
+        started.append(1)
+        xf._the_hub_is_not_silent()
+        time.sleep(0.6)
+        return "all pages"
+
+    assert xf._ask_again_while_silent(ask) == "all pages"
+    assert len(started) == 1
+
+
+def test_a_hub_without_these_names_is_left_alone(monkeypatch):
+    file_download = pytest.importorskip("huggingface_hub.file_download")
+    from huggingface_hub import HfApi
+    from huggingface_hub.utils import _http
+
+    # setattr first: the patch writes to these, and monkeypatch restores them
+    for owner, name in (
+        (HfApi, "repo_info"), (HfApi, "list_repo_tree"), (file_download, "_get_metadata_or_catch_error"), (_http, "time"),
+    ):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+        monkeypatch.delattr(owner, name)
+    xf._ask_the_hub_again_while_silent()
+    assert not hasattr(HfApi, "repo_info") and not hasattr(_http, "time")
+
+
+def test_an_answer_in_time_is_asked_for_once_and_an_error_keeps_its_type():
+    calls = []
+    assert xf._ask_again_while_silent(lambda: calls.append(1) or "answer") == "answer"
+    assert calls == [1]
+
+    def refuse():
+        raise PermissionError(errno.EACCES, "no")
+
+    with pytest.raises(PermissionError):
+        xf._ask_again_while_silent(refuse)
 
 
 def test_a_lasting_fault_names_its_reason_after_the_last_attempt(hub):
