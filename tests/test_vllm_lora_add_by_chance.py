@@ -47,7 +47,6 @@ def add(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising = False)
     monkeypatch.delenv(module._INHERITED, raising = False)
-    if not torch.cuda.is_available(): monkeypatch.delitem(sys.modules, "unsloth.kernels.triton_launch", raising = False)
     return module
 
 
@@ -115,30 +114,32 @@ def test_a_failed_launch_goes_to_vllms_kernel(add, op, capsys):
     assert capsys.readouterr().out.count("no kernel for this card") == 1
 
 
-def _expand(input_ptr, out_ptr, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, EVEN_K, SLICE_NUM): pass
-
-
 @pytest.mark.parametrize("rows, slices, rank, tile", [
     (1, 1, 16, (16, 16, 4)), (64, 1, 8, (16, 16, 4)), (65, 1, 16, (32, 16, 4)), (16, 3, 16, (16, 16, 4)),
     (32, 2, 32, (32, 16, 4)), (64, 2, 16, (64, 16, 2)), (4096, 3, 32, (64, 16, 2)),
     (1, 1, 64, (16, 32, 4)), (2048, 1, 64, (32, 32, 4)), (1, 2, 64, (16, 32, 4)), (256, 2, 64, (64, 16, 2)),
     (64, 3, 32, None), (32, 3, 64, None),  # vLLM's is as fast
 ])
-def test_the_tile_fits_the_rows(add, rows, slices, rank, tile):
-    kernel = add._Kernel(None, types.SimpleNamespace(fn = _expand))
-    def launch(out = torch.empty(0, dtype = BF16), block_m = 64, warps = 4):
-        args = (None, out, rows, 3000, rank, block_m, 64, 32, rank % 32 == 0, slices)
-        grid = (-(rows // -block_m) * 47, slices, 1)
-        got = kernel._fit(grid, args, dict(num_warps = warps, num_stages = 2))
-        return got, got == (grid, args, dict(num_warps = warps, num_stages = 2))
-    (grid, args, options), same = launch()
-    if tile is None: assert same
-    else:
-        assert (args[5], args[7], options["num_warps"]) == tile and options["num_stages"] == 2
-        assert grid == (-(rows // -tile[0]) * 47, slices, 1) and args[8] is (rank % tile[1] == 0)
-        assert args[:5] == [None, args[1], rows, 3000, rank] and args[6] == 64 and args[9] == slices
-    # fp16, and a tile that somebody tuned, stay.
-    assert launch(out = torch.empty(0, dtype = torch.float16))[1] and launch(block_m = 32)[1] and launch(warps = 8)[1]
+def test_the_tile_fits_the_rows(add, monkeypatch, rows, slices, rank, tile):
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation = True: True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    asked = []
+
+    def configs(op_type, max_loras, batch, hidden_size, rank, num_slices, add_inputs = None):
+        asked.append(op_type)
+        warps = 8 if max_loras == 9 else 4  # a tile that somebody tuned
+        return dict(block_m = 64, block_n = 64, block_k = 32, num_warps = warps, num_ctas = 1, num_stages = 2)
+
+    def ask(op_type = "expand", max_loras = 2):
+        return get(op_type = op_type, max_loras = max_loras, batch = rows, hidden_size = 3000, rank = rank, num_slices = slices, add_inputs = True)
+
+    get, plain = add._fitting(configs), dict(block_m = 64, block_n = 64, block_k = 32, num_warps = 4, num_ctas = 1, num_stages = 2)
+    want = plain if tile is None else dict(plain, block_m = tile[0], block_k = tile[1], num_warps = tile[2])
+    assert ask() == want and ask() is ask() and asked == ["expand"]
+    assert ask("shrink") == plain and ask(max_loras = 9) == dict(plain, num_warps = 8)
+    get.cache_clear()
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation = True: False)
+    assert ask() == plain
 
 
 @pytest.mark.parametrize("value, installs", [(None, False), ("0", False), ("1", True)])
@@ -285,28 +286,15 @@ def test_the_two_streams_on_a_card(add, monkeypatch, rows, cols, wider):
     assert torch.equal(out[:, :cols], before[:, :cols] + term)
 
 
-def test_unsloths_short_launch_is_used_when_it_is_loaded(add, op, monkeypatch):
-    calls, seen = op(), []
-    add.install()
-    short = types.ModuleType("unsloth.kernels.triton_launch")
-    short.launch = lambda kernel, grid, args, n, names, device, **options: seen.append((kernel.fn.__name__, grid, n, names, device))
-    monkeypatch.setitem(sys.modules, "unsloth.kernels.triton_launch", short)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    sys.modules["fake_vllm_kernels"]._lora_expand()
-    assert seen == [("_lora_expand_kernel", "grid", 0, {}, 0)] and not calls and add._state["launches"] == 1
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
-@pytest.mark.parametrize("short", [False, True])
 @pytest.mark.parametrize("widths", [[2560], [1024, 256, 256], [1000, 1000, 1000]])
 @pytest.mark.parametrize("rows", [1, 5, 64, 700, 4096])
 @pytest.mark.parametrize("adapters, rank", [(1, 16), (3, 16), (1, 64)])
-def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapters, rank, short):
-    if short: pytest.importorskip("unsloth.kernels.triton_launch")
-    else: monkeypatch.delitem(sys.modules, "unsloth.kernels.triton_launch", raising = False)
+def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapters, rank):
     op = pytest.importorskip("vllm.lora.ops.triton_ops.lora_expand_op")
     original = op._lora_expand_kernel
     monkeypatch.setattr(op, "_lora_expand_kernel", getattr(original, "original", original))
+    monkeypatch.setattr(op, "get_lora_op_configs", getattr(op, "get_lora_op_configs", None))
     assert add.install(), add._state["problem"]
     g = torch.Generator("cuda").manual_seed(rows)
     rand = lambda *shape: torch.randn(*shape, device = "cuda", generator = g)

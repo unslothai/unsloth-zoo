@@ -6,6 +6,7 @@ step of the output is lost. Here vLLM's own kernel sums the two in float32 and r
 arrives on average. The draw depends only on the two values and the column: the same tokens give the same output in every
 batch. Same launch, same memory traffic, and tiles that fit the number of rows. No import of unsloth_zoo: vLLM's worker processes load this as a plugin."""
 
+import functools
 import importlib.util
 import inspect
 import linecache
@@ -45,7 +46,10 @@ _state = {"kernel": None, "streams": False, "problem": "vLLM's LoRA kernels were
 
 def wanted():
     """UNSLOTH_MERGE_ROUNDING=nearest, the switch of the merged rollouts and exports, gives vLLM's order back."""
-    mode = os.environ.get("UNSLOTH_MERGE_ROUNDING", "auto").strip().lower()
+    mode = os.environ.get("UNSLOTH_MERGE_ROUNDING", "auto")
+    if mode == "auto":
+        return True
+    mode = mode.strip().lower()
     return mode in ("auto", "stochastic", "sr", "stochastic_rounding")
 
 
@@ -72,14 +76,6 @@ def _recompiled(kernel, changes, **names):
     return scope[fn.__name__]
 
 
-def _run(kernel, grid, args, options):
-    short = sys.modules.get("unsloth.kernels.triton_launch")
-    if short is not None:  # Unsloth's launch: the same kernel, without Triton's work on the CPU for each call
-        short.launch(kernel, grid, args, 0, {}, torch.cuda.current_device(), **options)
-    else:
-        kernel[grid](*args, **options)
-
-
 def _tile(rows, slices, rank):
     """(rows, ranks, warps) of the tile that was fastest on an RTX 5060 Ti, or None for vLLM's: 64 rows by 32 ranks for
     any batch, also for one row. The result is the same bit for bit."""
@@ -95,35 +91,33 @@ def _tile(rows, slices, rank):
     return (64, 16, 2) if rank <= 16 else None
 
 
+def _fitting(configs):
+    """vLLM's get_lora_op_configs with the tile of _tile for lora_expand, where vLLM uses its default one. Cached like
+    vLLM's, so a launch costs no more work on the CPU."""
+    signature = inspect.signature(configs)
+
+    @functools.lru_cache(4096)
+    def get_lora_op_configs(*args, **kwargs):
+        config = configs(*args, **kwargs)
+        try:
+            asked = signature.bind(*args, **kwargs).arguments
+            if asked["op_type"] != "expand" or tuple(config[k] for k in ("block_m", "block_k", "num_warps")) != (64, 32, 4):
+                return config
+            if getattr(torch.version, "hip", None) or not torch.cuda.is_bf16_supported(including_emulation = False):
+                return config
+            tile = _tile(asked["batch"], asked["num_slices"], asked["rank"])
+            return config if tile is None else dict(config, block_m = tile[0], block_k = tile[1], num_warps = tile[2])
+        except Exception:
+            return config
+
+    return get_lora_op_configs
+
+
 class _Kernel:
     """vLLM's _lora_expand_kernel with the addition of this file; vLLM's own when switched off or after a failure."""
 
     def __init__(self, original, by_chance):
         self.original, self.by_chance = original, by_chance
-        try:
-            names = list(inspect.signature(by_chance.fn).parameters)
-            self.at = [names.index(n) for n in ("out_ptr", "M", "N", "K", "BLOCK_M", "BLOCK_N", "BLOCK_K", "EVEN_K")]
-        except Exception:
-            self.at = None
-
-    def _fit(self, grid, args, kwargs):
-        """The launch with a tile for this many rows, where vLLM uses its default one."""
-        if self.at is None or len(args) <= max(self.at):
-            return grid, args, kwargs
-        out, m, n, k, block_m, block_n, block_k, even_k = self.at
-        rows, cols, rank = args[m], args[n], args[k]
-        if (args[block_m], args[block_k], kwargs.get("num_warps")) != (64, 32, 4) or len(grid) != 3:
-            return grid, args, kwargs
-        if args[out].dtype is not torch.bfloat16 or getattr(torch.version, "hip", None):
-            return grid, args, kwargs
-        tile = _tile(rows, grid[1], rank)
-        if tile is None or grid[0] != -(rows // -64) * -(cols // -args[block_n]):
-            return grid, args, kwargs
-        args = list(args)
-        args[block_m], args[block_k], warps = tile
-        args[even_k] = rank % args[block_k] == 0
-        grid = (-(rows // -args[block_m]) * -(cols // -args[block_n]), *grid[1:])
-        return grid, args, dict(kwargs, num_warps = warps)
 
     def __getattr__(self, name):
         return getattr(self.original, name)
@@ -131,12 +125,11 @@ class _Kernel:
     def __getitem__(self, grid):
         if self.by_chance is None or not wanted():
             return self.original[grid]
-        return lambda *args, **kwargs: self._launch(grid, args, kwargs)
+        return functools.partial(self._launch, grid)
 
-    def _launch(self, grid, args, kwargs):
+    def _launch(self, grid, *args, **kwargs):
         try:
-            fitted, values, options = self._fit(grid, args, kwargs)
-            _run(self.by_chance, fitted, values, options)
+            self.by_chance[grid](*args, **kwargs)
             _state["launches"] += 1
         except Exception as error:
             if "out of memory" in str(error).lower():
@@ -145,7 +138,7 @@ class _Kernel:
             self.by_chance = _state["kernel"] = None
             _state["problem"] = repr(error)
             say_not_installed()
-            return self.original[grid](*args, **kwargs)
+            self.original[grid](*args, **kwargs)
 
 
 _BLOCK = 1024
@@ -187,8 +180,7 @@ def add_streams(output, term):
         try:
             rows, cols = output.shape
             grid = (-(cols // -_BLOCK), rows)
-            args = (output, term, cols, output.stride(0), term.stride(0), _BLOCK)
-            _run(_streams_kernel(), grid, args, {"num_warps": 4})
+            _streams_kernel()[grid](output, term, cols, output.stride(0), term.stride(0), _BLOCK, num_warps = 4)
             _state["stream_launches"] += 1
             return
         except Exception as error:
@@ -225,6 +217,8 @@ def _install(op):
         expand = _recompiled(op.do_expand_kernel, [(_VLLM_ADD, _ADD_BY_CHANCE)])
         kernel = _recompiled(op._lora_expand_kernel, [], do_expand_kernel = expand)
         op._lora_expand_kernel = _state["kernel"] = _Kernel(op._lora_expand_kernel, kernel)
+        if hasattr(op, "get_lora_op_configs"):
+            op.get_lora_op_configs = _fitting(op.get_lora_op_configs)
         _state["problem"] = None
     except Exception as error:
         _state["problem"] = repr(error)
