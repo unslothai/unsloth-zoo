@@ -7391,7 +7391,7 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
 
 
 def _resize_vlm_images(images, image_size):
-    from PIL import Image
+    from PIL import Image, ImageOps
 
     target = (image_size, image_size) if isinstance(image_size, int) else image_size
     resized = []
@@ -7412,6 +7412,8 @@ def _resize_vlm_images(images, image_size):
             if isinstance(image, bytes):
                 image = BytesIO(image)
             image = Image.open(image)
+            # A phone stores portrait photos sideways: turn a file upright, as mlx-vlm does at inference.
+            ImageOps.exif_transpose(image, in_place=True)
         if isinstance(image, Image.Image):
             image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):

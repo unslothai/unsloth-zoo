@@ -125,6 +125,18 @@ def test_exif_orientation_matches_datasets_decode():
     assert images[0].size == expected.size == (10, 20)
 
 
+@pytest.mark.parametrize("kind", ["path", "bytes"])
+def test_a_phone_photo_in_a_chat_message_is_upright(tmp_path, kind):
+    data = _rotated_jpeg()
+    path = tmp_path / "photo.jpg"
+    path.write_bytes(data)
+    image = str(path) if kind == "path" else {"bytes": data, "path": None}
+    messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "a"}]}]
+    images, _, _ = _collator()._extract_images_videos_for_example({"messages": messages}, messages)
+    width, height = images[0].size
+    assert height > width  # stored as 20 x 10 with "rotate 90 degrees"
+
+
 def test_line_wrapped_base64_decodes():
     import base64
     buf = io.BytesIO()
