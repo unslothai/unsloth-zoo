@@ -3071,8 +3071,43 @@ def _link_tool_turns(convo):
 pass
 
 
-def _turns_of(dataset):
-    return (turn for row in dataset.select_columns(["conversations"]) for turn in row["conversations"])
+def _any_turn(dataset, key, in_arrow, in_turn):
+    """Whether `in_turn` holds for any turn. `in_arrow` answers it from an Arrow array of the turns' `key`, so rows are
+    only decoded when it returns None or when the turn it found may be in a row that `_indices` leaves out."""
+    found = _any_turn_in_arrow(dataset, key, in_arrow)
+    if found is False or (found and dataset._indices is None):
+        return found
+    return any(in_turn(turn) for row in dataset.select_columns(["conversations"]) for turn in row["conversations"])
+pass
+
+
+def _any_turn_in_arrow(dataset, key, in_arrow):
+    import pyarrow as pa
+    from datasets.features.features import require_decoding
+
+    if not isinstance(dataset, Dataset) or dataset.format["type"] is not None or require_decoding(dataset.features["conversations"]):
+        return None
+    found = False
+    for rows in dataset.data.column("conversations").chunks:
+        # A null conversation or turn raises, as it always has.
+        if not (pa.types.is_list(rows.type) or pa.types.is_large_list(rows.type)) or rows.null_count:
+            return None
+        turns = rows.flatten()
+        if not pa.types.is_struct(turns.type) or turns.null_count or turns.type.get_field_index(key) < 0:
+            return None
+        answer = in_arrow(turns.field(key))
+        if answer is None:
+            return None
+        found = found or answer
+    return found
+pass
+
+
+def _any_list(values):
+    import pyarrow as pa
+    if pa.types.is_list(values.type) or pa.types.is_large_list(values.type):
+        return values.null_count < len(values)
+    return False if pa.types.is_null(values.type) or pa.types.is_string(values.type) else None
 pass
 
 
@@ -3133,7 +3168,7 @@ def standardize_data_formats(
         # A column of nulls is plain data.
         has_calls = any(isinstance(value, list) for value in uniques.get("tool_calls", ()))
         if not has_calls and not isinstance(dataset, IterableDataset):
-            has_calls = any(isinstance(message.get("tool_calls"), list) for message in _turns_of(dataset))
+            has_calls = _any_turn(dataset, "tool_calls", _any_list, lambda message: isinstance(message.get("tool_calls"), list))
     # A stream cannot be searched first, so each later conversation is checked for calls.
     late_calls = isinstance(dataset, IterableDataset) and "role" in uniques and not has_calls
     if has_calls:
@@ -3247,10 +3282,12 @@ def standardize_data_formats(
     # Later rows of a non-iterable dataset cannot add columns to the turns, so look before the first batch fixes them.
     has_tool_turns = bool(tool_keys) or not roles.isdisjoint(tool_roles)
     if not has_tool_turns and tool_roles and "tools" in column_names and not isinstance(dataset, IterableDataset):
-        has_tool_turns = any(
-            type(message[role_key]) is str and _normalize_role_alias(message[role_key]) in tool_roles
-            for message in _turns_of(dataset)
-        )
+        is_tool_role = lambda value: type(value) is str and _normalize_role_alias(value) in tool_roles
+        def any_tool_role(values):
+            import pyarrow as pa
+            if not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)): return None
+            return any(map(is_tool_role, values.unique().to_pylist()))
+        has_tool_turns = _any_turn(dataset, role_key, any_tool_role, lambda message: is_tool_role(message[role_key]))
 
     # The memo is capped so a dataset cannot grow it without bound.
     _ALIAS_MEMO_LIMIT = 64
