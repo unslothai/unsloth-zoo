@@ -154,6 +154,9 @@ jobs:
       - name: tests/test_mlx_compile_reports.py
         run: python -m pytest tests/test_mlx_compile_reports.py -v -rs
 
+      - name: tests/test_mlx_batch_rows.py
+        run: python -m pytest tests/test_mlx_batch_rows.py -v -rs
+
       - name: tests/test_mlx_save_over_source.py
         # Saving safetensors back over the file they were loaded from. mlx 0.32.1
         # made that fail, which is what took this job red on 2026-08-18.

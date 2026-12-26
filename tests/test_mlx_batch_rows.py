@@ -1,0 +1,308 @@
+# Unsloth Zoo - Utilities for Unsloth
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Per-layer embedding tables read from the checkpoint while a model trains: same rows, no table in memory, put back after."""
+
+import gc
+
+import pytest
+
+mx = pytest.importorskip("mlx.core")
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("Requires native MLX", allow_module_level = True)
+nn = pytest.importorskip("mlx.nn")
+batch_rows = pytest.importorskip("unsloth_zoo.mlx.batch_rows")
+
+ROWS, DIMS = 4096, 256
+NAME = "language_model.model.embed_tokens_per_layer"
+
+
+class _Text(nn.Module):
+    def __init__(self, table):
+        super().__init__()
+        self.embed_tokens_per_layer = table
+
+
+class _Model(nn.Module):
+    def __init__(self, table):
+        super().__init__()
+        self.language_model = nn.Module()
+        self.language_model.model = _Text(table)
+
+    @property
+    def table(self):
+        return self.language_model.model.embed_tokens_per_layer
+
+    def __call__(self, ids):
+        return self.table(ids)
+
+
+@pytest.fixture(params = ["float", "4-bit"])
+def model(request, tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "1")
+    table = nn.Embedding(ROWS, DIMS)
+    table.weight = mx.random.normal((ROWS, DIMS), key = mx.random.key(0))
+    if request.param == "4-bit":
+        table = nn.QuantizedEmbedding.from_embedding(table, 64, 4)
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {
+        f"{NAME}.{name}": table[name] for name in ("weight", "scales", "biases") if name in table})
+    model = _Model(table)
+    model.freeze()
+    model._src_path = str(tmp_path)
+    mx.eval(model.parameters())
+    return model
+
+
+def _compiled(model, batches):
+    """What a compiled call of the table in memory gives: on some CPUs MLX rounds a 4-bit row differently there."""
+    step = mx.compile(lambda ids: model(ids), inputs = [model.state])
+    rows = [step(ids) for ids in batches]
+    mx.eval(rows)
+    return rows
+
+
+def test_eager_and_compiled_calls_see_the_same_rows(model):
+    batches = [mx.array([[1, 5, 5, 4095], [0, 7, 9, 1]]), mx.array([[2, 3, 1000, 4095], [8, 8, 8, 0]])]
+    expected, compiled = [model(ids) for ids in batches], _compiled(model, batches)
+    mx.eval(expected)
+    with batch_rows.tables_on_disk(model, lambda *_: None) as moved:
+        assert moved.on_disk() and isinstance(model.table, batch_rows.BatchRowEmbedding)
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
+        for ids, rows, compiled_rows in zip(batches * 2, expected * 2, compiled * 2):
+            assert mx.array_equal(model(ids), rows).item()
+            assert mx.array_equal(step(ids), compiled_rows).item()
+
+
+def test_a_compiled_call_with_rows_nobody_read_is_not_silently_wrong(model):
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        step = mx.compile(lambda ids: model(ids), inputs = [model.state])
+        assert mx.isnan(step(mx.array([[17]]))).any().item()
+
+
+def test_the_table_leaves_memory_and_comes_back(model, monkeypatch):
+    monkeypatch.setattr(batch_rows, "_HELD_ROWS", 8)
+    table, expected = model.table, {name: mx.array(model.table[name]) for name in model.table.parameters()}
+    mx.eval(expected)
+    gc.collect()  # else a model of an earlier test can go while this one is measured
+    size, before = sum(value.nbytes for value in expected.values()), mx.get_active_memory()
+    with pytest.raises(KeyError):
+        with batch_rows.tables_on_disk(model, lambda *_: None):
+            mx.eval(model(mx.array([[1, 2, 3]])))
+            assert before - mx.get_active_memory() > 0.8 * size
+            raise KeyError  # a run that fails puts it back too
+    assert model.table is table
+    assert all(mx.array_equal(table[name], value).item() for name, value in expected.items())
+    assert not model.trainable_parameters()["language_model"]["model"]["embed_tokens_per_layer"]
+
+
+def test_gradients_pass_through_the_rows(model):
+    scale, ids = mx.array(0.5), mx.array([[1, 2, 3]])
+    loss = lambda scale: (model(ids) * scale).square().sum()  # noqa: E731
+    expected = mx.grad(loss)(scale)
+    mx.eval(expected)
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        assert mx.array_equal(mx.grad(loss)(scale), expected).item()
+
+
+def test_a_table_that_was_trained_before_stays(model):
+    name = "biases" if "biases" in model.table else "weight"
+    model.table[name] = model.table[name].at[ROWS - 1].add(1.0)
+    changed = mx.array(model.table[name])
+    with batch_rows.tables_on_disk(model, lambda *_: None) as tables:
+        assert not tables.on_disk()
+    assert mx.array_equal(model.table[name], changed).item()
+
+
+def test_tables_that_train_or_have_no_checkpoint_stay(model):
+    model.table.unfreeze()
+    with batch_rows.tables_on_disk(model) as tables:
+        assert tables is None
+    model.table.freeze()
+    model._src_path = None
+    with batch_rows.tables_on_disk(model) as tables:
+        assert tables is None
+
+
+GB = 10 ** 9
+
+
+@pytest.fixture
+def auto(model, monkeypatch):
+    """A run that decides by itself: `mac.peak` is what a step needed, `mac.swap` what macOS wrote to swap during it."""
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import _memory
+
+    mac = SimpleNamespace(peak = 0, swap = 0, total = 0, said = [])
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "auto")
+    monkeypatch.setattr(batch_rows, "_MIN_TABLE_BYTES", 1)
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": 4 * GB})
+    monkeypatch.setattr(type(batch_rows._PEAK), "since_mark", lambda self: mac.peak)
+
+    def swapped():
+        mac.total += mac.swap
+        return mac.total
+
+    monkeypatch.setattr(_memory, "_swapped_bytes", swapped)
+    return mac
+
+
+def test_a_table_that_fits_is_never_read_from_disk(model, auto):
+    table, auto.peak = model.table, 4 * GB
+    with batch_rows.tables_on_disk(model, auto.said.append) as tables:
+        for auto.swap in (GB, 0, GB, 0, GB, 0):  # another app takes memory now and then
+            tables.after_step()
+            assert model.table is table
+    assert not auto.said
+
+
+# GB that macOS wrote to swap in each step of real runs of Gemma 4 E2B 4-bit on a 7 GB M1; the table is 1.32 GB.
+@pytest.mark.parametrize("name, swap, moves", [
+    ("1 x 512 tokens", (0.508, 0.0, 0.205, 0.115, 0.095, 0.0, 0.0), None),
+    ("1 x 2048 tokens", (0.0,) * 6, None),
+    ("2 x 2048 tokens", (0.982, 0.8, 0.622, 0.733, 0.551), 3),
+    ("2 x 2048 tokens, second run", (0.597, 0.499, 0.349, 0.441, 0.408), 3),
+])
+def test_the_choice_on_a_7_gb_mac(model, auto, name, swap, moves):
+    with batch_rows.tables_on_disk(model, auto.said.append) as tables:
+        scale = tables.size / 1.32e9
+        for number, amount in enumerate(swap, 1):
+            auto.swap = amount * GB * scale
+            tables.after_step()
+            assert bool(tables.on_disk()) is (moves is not None and number >= moves), (name, number)
+
+
+@pytest.mark.parametrize("trainer, moves", [("MLXTrainer", True), ("MLXDPOTrainer", True), ("MLXGRPOTrainer", False)])
+def test_only_a_run_that_generates_its_batches_keeps_the_table_whatever_it_needs(model, auto, monkeypatch, trainer, moves):
+    from unsloth_zoo.mlx import trainer as trainers
+
+    cls = getattr(trainers, trainer)
+    monkeypatch.setattr(cls, "distributed_world_size", 1)
+    run = cls.__new__(cls)
+    run.model, auto.peak = model, 5 * GB
+    with run._tables_on_disk(auto.said.append) as tables:
+        assert (tables is not None) is moves
+        if moves:
+            tables.after_step()
+            assert tables.on_disk()
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "1")
+    with run._tables_on_disk(auto.said.append) as tables:
+        assert tables.on_disk()
+
+
+@pytest.mark.parametrize("peak, swap, steps", [(5 * GB, 0, 1), (3 * GB, GB, 3)])
+def test_a_table_leaves_after_steps_that_needed_more_than_there_is(model, auto, peak, swap, steps):
+    ids = mx.array([[1, 5, 4095], [0, 7, 1]])
+    expected, = _compiled(model, [ids])
+    with batch_rows.tables_on_disk(model, auto.said.append) as tables:
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
+        auto.peak, auto.swap = peak, swap
+        for number in range(1, 5):  # the compiled step carries on with the rows
+            assert mx.array_equal(step(ids), expected).item()
+            tables.after_step()
+            assert bool(tables.on_disk()) is (number >= steps)
+    assert len(auto.said) == 1 and "short of memory" in auto.said[0]
+
+
+def test_a_slow_disk_gives_the_table_back_for_good(model, auto):
+    table, auto.peak = model.table, 5 * GB
+    with batch_rows.tables_on_disk(model, auto.said.append) as tables:
+        tables.after_step()
+        assert tables.on_disk()
+        for _ in range(4):
+            tables.read_s += 60
+            tables.after_step()
+        assert model.table is table and "slow" in auto.said[-1]
+    assert len(auto.said) == 2
+
+
+def test_a_whole_model_save_gets_the_table_and_an_adapter_save_does_not_need_it(model):
+    from unsloth_zoo.mlx import utils
+
+    table = model.table
+    with batch_rows.tables_on_disk(model, lambda *_: None) as tables:
+        utils.refuse_released_vision(model, "saving", whole_model = False)
+        assert model.table is not table
+        utils.refuse_released_vision(model, "saving")
+        assert model.table is table
+        tables.after_step()
+        assert tables.on_disk()  # asked for, so the next step reads from disk again
+
+
+@pytest.mark.parametrize("change", ["delete", "replace"])
+def test_a_checkpoint_deleted_or_replaced_during_the_run_stays_readable(model, change):
+    from pathlib import Path
+
+    path, ids = Path(model._src_path) / "model.safetensors", mx.array([[3, 9]])
+    expected = {name: mx.array(model.table[name]) for name in model.table.parameters()}
+    rows = model(ids)
+    mx.eval(expected, rows)
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        path.unlink()
+        if change == "replace":
+            path.write_bytes(b"something else")
+        assert mx.array_equal(model(ids), rows).item()
+    assert all(mx.array_equal(model.table[name], value).item() for name, value in expected.items())
+
+
+def test_a_checkpoint_written_over_during_the_run_is_an_error_and_not_wrong_rows(model):
+    import os
+    from pathlib import Path
+
+    path = Path(model._src_path) / "model.safetensors"
+    with pytest.raises(RuntimeError, match = "was changed while"):
+        with batch_rows.tables_on_disk(model, lambda *_: None):
+            mx.eval(model(mx.array([[3, 9]])))
+            with open(path, "r+b") as stream:
+                stream.seek(-4096, os.SEEK_END)
+                stream.write(bytes(4096))
+            os.utime(path, ns = (1, 1))
+            with pytest.raises(RuntimeError, match = "was changed while"):
+                mx.eval(model(mx.array([[4000]])))
+
+
+def test_a_disk_that_goes_away_is_named(model, monkeypatch):
+    from unsloth_zoo.mlx import offload
+
+    def gone(*_, **__):
+        raise OSError(6, "Device not configured")
+
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        monkeypatch.setattr(offload, "read_ranges", gone)
+        with pytest.raises(RuntimeError, match = "disk disconnected"):
+            mx.eval(model(mx.array([[4000]])))
+
+
+def test_rows_already_read_are_not_read_again(model):
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        reads, table = [], model.table
+        read = table.disk._read
+        object.__setattr__(table.disk, "_read", lambda shard, local, *rest: reads.append(len(local)) or read(shard, local, *rest))
+        for batch in ([1, 2, 3], [3, 2, 1], [1, 2, 3, 4], [4, 5]):
+            table.read(mx.array([batch]))
+        assert sum(reads) == 5
+
+
+def test_more_rows_than_fit_keep_those_of_the_batch(model, monkeypatch):
+    monkeypatch.setattr(batch_rows, "_HELD_ROWS", 8)
+    batches = [mx.array([list(range(start, start + count))]) for start, count in ((1, 5), (4, 6), (100, 6), (1, 40), (60, 3))]
+    expected = _compiled(model, batches)
+    with batch_rows.tables_on_disk(model, lambda *_: None):
+        step = batch_rows.reads_batch_rows(model, mx.compile(lambda ids: model(ids), inputs = [model.state]))
+        for ids, rows in zip(batches, expected):
+            assert mx.array_equal(step(ids), rows).item()

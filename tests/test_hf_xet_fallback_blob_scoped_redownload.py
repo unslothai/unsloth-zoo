@@ -118,6 +118,7 @@ class _Attempt:
                  cancel_event, stall_timeout, interval, grace_period, on_status):
         self.calls.append(_types.SimpleNamespace(
             disable_xet = disable_xet, force_download = params.get("force_download"),
+            restart_partials = bool(params.get("_restart_partials")),
         ))
         kind_result, payload = self._results[len(self.calls) - 1]
         if self.owned is not None and kind_result == "stall":
@@ -250,17 +251,20 @@ def test_injected_prepare_hook_declining_still_scopes_the_force_to_the_blob(monk
     assert _identity(tmp_path) == before
 
 
-def test_a_partial_that_may_belong_to_a_live_sibling_still_forces(monkeypatch, tmp_path):
+def test_a_partial_that_may_belong_to_a_live_sibling_is_kept_and_its_file_restarted(monkeypatch, tmp_path):
     """No ownership evidence, younger than the grace: deleting it could destroy a live sibling's blob."""
     _build_cache(tmp_path, partial_age_s = 10.0)
+    before = _identity(tmp_path)
     attempt = _run_ladder(monkeypatch, tmp_path, owned = None)
-    assert _http_force(attempt) is True
+    assert _http_force(attempt) is False, "completed files must not be fetched again"
+    assert attempt.calls[-1].restart_partials is True, "the partial must never be resumed"
+    assert _identity(tmp_path) == before
     assert _partials(tmp_path) == [_blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX], (
         "a possibly-live sibling's partial must survive"
     )
 
 
-def test_an_unclearable_partial_still_forces(monkeypatch, tmp_path):
+def test_an_unclearable_partial_restarts_its_file(monkeypatch, tmp_path):
     _build_cache(tmp_path, partial_age_s = 1800.0)
     real_unlink = Path.unlink
 
@@ -274,7 +278,8 @@ def test_an_unclearable_partial_still_forces(monkeypatch, tmp_path):
         monkeypatch, tmp_path, owned = [_blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX],
     )
     monkeypatch.undo()
-    assert _http_force(attempt) is True
+    assert _http_force(attempt) is False
+    assert attempt.calls[-1].restart_partials is True
     assert _partials(tmp_path) == [_blob_name(IN_FLIGHT) + xf.INCOMPLETE_SUFFIX]
 
 
@@ -295,15 +300,16 @@ def test_the_scoped_clear_keeps_a_caller_requested_force_download(monkeypatch, t
     assert [c.force_download for c in attempt.calls] == [True, True]
 
 
-def test_the_latch_still_holds_force_download_while_a_partial_survives(monkeypatch, tmp_path):
-    """Only the partial's ABSENCE proves a resume is safe, so the force latches."""
+def test_the_latch_still_holds_while_a_partial_survives(monkeypatch, tmp_path):
+    """Only the partial's ABSENCE proves a resume is safe, so the restart latches."""
     _build_cache(tmp_path, partial_age_s = 10.0)          # unremovable: possibly a live sibling's
     snap = tmp_path / REPO_DIR / "snapshots" / REV
     attempt = _run_ladder(
         monkeypatch, tmp_path, owned = None,
         results = [("stall", STALL), ("crashed", "died in HEAD"), ("ok", str(snap))],
     )
-    assert [c.force_download for c in attempt.calls] == [False, True, True]
+    assert [c.restart_partials for c in attempt.calls] == [False, True, True]
+    assert [c.force_download for c in attempt.calls] == [False, False, False]
 
 
 def test_a_cancel_at_the_stall_runs_no_clearance_at_all(monkeypatch, tmp_path):

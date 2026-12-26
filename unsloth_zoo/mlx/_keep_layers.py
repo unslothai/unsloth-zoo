@@ -75,13 +75,21 @@ class _Peak:
     """MLX has one peak counter: restart() clears it per step, `before` keeps earlier peaks for mx.get_peak_memory."""
 
     def __init__(self):
-        self.before = 0
+        self.before = self.marked = 0
 
     def restart(self):
         self.before = max(self.before, _get_peak_memory())
+        self.marked = max(self.marked, _get_peak_memory())
         _reset_peak_memory()
         if mx.get_peak_memory is not self.get:
             mx.get_peak_memory, mx.reset_peak_memory = self.get, self.reset
+
+    def mark(self):
+        self.restart()
+        self.marked = 0
+
+    def since_mark(self):
+        return max(self.marked, _get_peak_memory())
 
     def get(self):
         return max(self.before, _get_peak_memory())
