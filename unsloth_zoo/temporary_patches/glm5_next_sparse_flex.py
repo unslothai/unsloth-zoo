@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Opt-in flex BlockMask for GLM-5.3-Flash (UNSLOTH_SPARSE_ATTN_FLEX_GLM5_NEXT=1), engages only on
-patched indexer layout; ~5x slower than dense on A100"""
+"""GLM-5.3-Flash flex BlockMask, only on patched indexer layout; opt-in: UNSLOTH_SPARSE_ATTN_FLEX_GLM5_NEXT=1"""
 
 __all__ = ["patch_glm5_next_sparse"]
 
@@ -60,9 +46,7 @@ _MASK_NEEDLES = (
     "selected_counts.scatter_add_(-1, safe_indices, topk_valid.to(torch.int32))",
     "mask = selected_counts.ne(0).unsqueeze(1)",
 )
-# transformers 5.26+: the indexer compresses groups of valid tokens (cache-held compressed keys + tail) and gets
-# right-aligned cumulative valid-token counts as its mask. Only the indexer is patched there (no flex: its BlockMask
-# reads contiguous physical pools, while these groups are valid-token ranks that can span padding / packed seams).
+# transformers 5.26+: no flex here, its BlockMask needs contiguous pools; these groups can span padding.
 _COMPRESSED_INDEXER_NEEDLES = (
     "tail = past_key_values.get_compression_tail(self.layer_idx) if past_key_values is not None else None",
     "k = self.k_norm(self.wk(hidden_states))",
@@ -138,8 +122,6 @@ def _predicted_key_len(indexer, q_len, past_key_values):
 
 
 def _unchunked_fits(indexer, hidden_states, past_key_values, kv_len = None, free_memory = True):
-    """Upstream's one-shot scoring fits a share of free GPU memory (UNSLOTH_SPARSE_INDEXER_UNCHUNKED_FRACTION,
-    default 0.25; 0 always chunks). free_memory=False keeps only the small-call cutoff."""
     if torch.compiler.is_compiling() or hidden_states.device.type != "cuda":
         return False
     try:
@@ -281,8 +263,7 @@ def _compressed_key_len(attention_mask):
 
 @torch.no_grad()
 def glm5_next_select_compressed(indexer, hidden_states, q_resid, attention_mask, cache, allow_skip = True, **kwargs):
-    """Glm5NextTextIndexer.forward on the 5.26+ compression layout, scored in query chunks (no scoring within the
-    budget); same compressed-key cache writes, the same selected set per query, [B, S, index_topk (+ tail)] int32."""
+    """Must keep upstream's compressed-key cache writes and selected set per query."""
     from unsloth_zoo.flex_attention import sparse_blocks as sb
 
     m = _MODELING["modeling"]
@@ -420,8 +401,7 @@ def glm5_next_flex_attention(query, key, value, topk_indices, scaling, kpool, in
             pass
     out = sb._flex(query, key, value, block_mask, scaling)
     if eager:
-        # A padded query selects no key: eager's mask is finfo.min across the row, i.e. uniform attention over every
-        # key. SDPA returns zeros there, as flex does. (A real query with no key keeps the call dense, see above.)
+        # Eager attends uniformly over every key for a padded query with no key; flex returns zeros.
         empty = (topk_indices < 0).all(dim = -1)
         mean_v = value.float().mean(dim = 2)
         if mean_v.shape[1] != out.shape[1]:
@@ -432,9 +412,7 @@ def glm5_next_flex_attention(query, key, value, topk_indices, scaling, kpool, in
 
 
 def _eager_empty_real_query(topk_indices, attention_mask):
-    """A real query with no selected key: eager adds a finite finfo.min to its whole row, so its forward is uniform
-    (fp32 / bf16 only, fp16's min need not saturate) yet softmax still sends Q / K gradients. Flex cannot mirror
-    that, so the call stays dense. One host sync per selection (shared layers reuse it)."""
+    """Eager still sends Q / K gradients for a real query with no key; flex cannot, so stay dense."""
     cached = getattr(topk_indices, "_unsloth_glm5_next_empty", None)
     if cached is None:
         empty = (topk_indices < 0).all(dim = -1)
@@ -516,8 +494,7 @@ def glm5_next_flex_eligible(module, query, key, value, kwargs):
     config = module.config
     if config._attn_implementation not in ("eager", "sdpa"):
         return False
-    # Without the tail, queries before the first complete pool select no key: the dense mask attends
-    # uniformly there, flex returns zeros.
+    # Without the tail, early queries select no key: dense attends uniformly, flex returns zeros.
     if not config.index_kpool_always_select_tail:
         return False
     # The layout the mask reads comes from the patched indexer (off with UNSLOTH_SPARSE_INDEXER_CHUNKED=0).

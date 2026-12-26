@@ -1,26 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Forward KL(softmax(teacher) || softmax(student)) per row in one pass over the vocabulary.
-
-The torch path materializes log_softmax(student), softmax(teacher), the elementwise KL and the gradient as fp32
-[rows, V] tensors. The Triton path keeps an online logsumexp for both distributions in registers, saves only the
-two per-row logsumexps, and writes the student gradient over the student logits in backward. Rows also return the
-argmax hit (student argmax == teacher argmax) so callers need no extra pass. UNSLOTH_FUSED_SOFT_KL=0 turns it off.
-"""
 
 import os
 
@@ -31,22 +10,22 @@ __all__ = ["fused_soft_kl", "fused_soft_kl_enabled", "fused_soft_kl_may_run"]
 try:
     import triton
     import triton.language as tl
-except ImportError:  # CPU only installs
+except ImportError:
     triton = None
 
 
 def _load_is_rocm_torch():
-    if __package__:  # imported as unsloth_zoo.speculative.soft_ce
+    if __package__:
         from unsloth_zoo.rocm_build import is_rocm_torch
         return is_rocm_torch
-    # Loaded on its own: importing the package would run its __init__, so load rocm_build.py (no imports) by path.
+    # Importing the package would run its __init__, so load rocm_build.py by path.
     import importlib.util
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rocm_build.py")
     try:
         spec = importlib.util.spec_from_file_location("_speculative_rocm_build", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-    except Exception:  # cannot rule ROCm out: keep the torch path
+    except Exception:
         return lambda torch_mod: True
     return module.is_rocm_torch
 
@@ -77,8 +56,7 @@ if triton is not None:
         x_ptr = X + row * stride_x
         t_ptr = T + row * stride_t
         offs = tl.arange(0, BLOCK)
-        # A row whose first block is all -inf (masked / top-k teacher) has a -inf running maximum: shift by 0
-        # instead so no -inf - -inf appears, and rescale by 0 (not exp(-inf - n)) once a finite maximum shows up.
+        # An all -inf first block shifts by 0, so no -inf - -inf appears.
         mask = offs < V
         x = tl.load(x_ptr + offs, mask = mask, other = float("-inf")).to(tl.float32)
         t = tl.load(t_ptr + offs, mask = mask, other = float("-inf")).to(tl.float32)
@@ -89,7 +67,7 @@ if triton is not None:
         s_x = tl.sum(tl.exp(x - z_x), 0)
         e_t = tl.exp(t - z_t)
         s_t = tl.sum(e_t, 0)
-        # d = sum e_t * ((t - m_t) - (x - m_x)): shifted by both maxima, so a large student / teacher offset cancels
+        # Shifted by both maxima, so a large student / teacher offset cancels.
         d = tl.sum(tl.where(mask & (e_t > 0.0), e_t * ((t - z_t) - (x - z_x)), 0.0), 0)
         for start in range(BLOCK, V, BLOCK):
             cols = start + offs
@@ -105,7 +83,7 @@ if triton is not None:
             n_t = tl.maximum(m_t, b_t)
             z_x = tl.where(n_x == float("-inf"), 0.0, n_x)
             z_t = tl.where(n_t == float("-inf"), 0.0, n_t)
-            # An empty running sum (-inf maximum) rescales by 0; m - n may overflow to -inf, exp still gives 0.
+            # An empty running sum (-inf maximum) rescales by 0.
             c_x = tl.where(m_x == float("-inf"), 0.0, tl.exp(m_x - n_x))
             c_t = tl.where(m_t == float("-inf"), 0.0, tl.exp(m_t - n_t))
             dm_x = tl.where(m_x == float("-inf"), 0.0, m_x - n_x)
@@ -155,8 +133,7 @@ def _launch_cfg(V):
 
 
 class _SoftKLSum(torch.autograd.Function):
-    """sum over rows of KL(softmax(teacher) || softmax(student)); backward overwrites the student logits in place
-    with their gradient, so the student logits must not be needed by anything else after this op."""
+    """Backward overwrites the student logits with their gradient: nothing else may need them after this op."""
 
     @staticmethod
     def forward(ctx, student, teacher):
@@ -189,8 +166,7 @@ class _SoftKLSum(torch.autograd.Function):
                 student.stride(0), teacher.stride(0), V,
                 BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )
-        # The raw write is invisible to autograd: bump the version so a second backward (retain_graph) or another op
-        # that saved these logits raises. Saved-tensor hooks (checkpoint, save_on_cpu) skip that check.
+        # Autograd misses the raw write: bump the version so reusing saved logits raises (saved-tensor hooks skip it)
         _increment_version(student)
         return student, None
 
@@ -198,12 +174,10 @@ class _SoftKLSum(torch.autograd.Function):
 _DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
-# make_fx, export and FakeTensorMode use their own dispatch-mode slots. Plain user modes (FlopCounterMode, loggers)
-# keep the kernel: a mode active in forward but not in checkpoint recompute would otherwise switch backends mid step.
+# Plain user modes keep the kernel: one absent in checkpoint recompute would switch backends mid step.
 _MODE_KEYS = getattr(torch._C, "_TorchDispatchModeKey", None)
 _INFRA_MODES = tuple(_MODE_KEYS.__members__.values()) if _MODE_KEYS is not None else ()
-# make_fx(pre_dispatch=True) and export keep their proxy mode in a pre-dispatch slot shared by all threads; only
-# read it when this thread has the PreDispatch key on.
+# The pre-dispatch slot is shared by all threads: read it only when this thread has PreDispatch on.
 _pre_dispatch_mode = getattr(torch._ops, "_get_dispatch_mode_pre_dispatch", None)
 _PRE_DISPATCH_KEY = getattr(torch._C.DispatchKey, "PreDispatch", None)
 if _PRE_DISPATCH_KEY is None:
@@ -213,7 +187,7 @@ _PRE_DISPATCH_KEYS = tuple(getattr(_MODE_KEYS, k) for k in ("PROXY", "FUNCTIONAL
 _increment_version = (
     getattr(torch.autograd.graph, "increment_version", None) or torch._C._autograd._unsafe_increment_version
 )
-# is_compiling() is process wide on recent torch: a compile in another thread would flip this thread's backend.
+# is_compiling() is process wide on recent torch: another thread's compile would flip the backend.
 _is_compiling = (
     getattr(torch.compiler, "is_dynamo_compiling", None) or getattr(torch.compiler, "is_compiling", None)
     or torch._dynamo.is_compiling
@@ -221,7 +195,7 @@ _is_compiling = (
 
 
 def _traced():
-    """A tracer or transform is recording this call: the raw Triton reads and writes would bypass it."""
+    """The raw Triton reads and writes would bypass an active tracer or transform."""
     if torch.jit.is_tracing():
         return True
     if any(torch._C._get_dispatch_mode(k) is not None for k in _INFRA_MODES):
@@ -234,8 +208,7 @@ def _traced():
 
 
 def _plain(t):
-    # The kernels read raw storage: subclasses (FakeTensor, DTensor, ...) and negative / conjugate view bits are lost.
-    # Forward-mode AD duals are plain tensors too, but _SoftKLSum has no jvp.
+    # Raw storage loses subclasses and neg / conj view bits; _SoftKLSum has no jvp for forward-mode duals.
     return (
         type(t) in (torch.Tensor, torch.nn.Parameter) and not (t.is_neg() or t.is_conj())
         and torch.autograd.forward_ad.unpack_dual(t).tangent is None
@@ -249,7 +222,7 @@ def _fusable(student, teacher):
         and student.dim() == 2 and teacher.shape == student.shape
         and student.shape[0] > 0 and student.shape[1] > 0
         and student.stride(-1) == 1 and teacher.stride(-1) == 1
-        # backward writes the gradient over the student rows: they must not overlap each other or the teacher
+        # Backward writes over the student rows: they must not overlap each other or the teacher.
         and (student.shape[0] == 1 or student.stride(0) >= student.shape[1])
         and student.untyped_storage().data_ptr() != teacher.untyped_storage().data_ptr()
         and student.dtype in _DTYPES and teacher.dtype in _DTYPES
@@ -270,15 +243,12 @@ def _fused_soft_kl(student, teacher):
 
 
 def fused_soft_kl(student, teacher):
-    """(sum over rows of KL(softmax(teacher) || softmax(student)) in fp32, number of rows whose argmax agree), or
-    None when the fused kernel cannot run (callers keep their torch path). `student` [rows, V] must be a fresh logits
-    tensor nothing else saves: backward reuses its storage for the gradient. `teacher` is treated as a constant."""
+    """None means use the torch path; student must be a fresh tensor nothing else saves: backward overwrites it."""
     if not fused_soft_kl_may_run(student):
         return None
     return _fused_soft_kl(student, teacher.detach())
 
 
 def fused_soft_kl_may_run(student):
-    """False when fused_soft_kl will return None whatever the teacher. Decided before the dynamo-disabled call, so
-    compiled callers, the kill switch and CPU / ROCm trace their torch path with no graph break."""
+    """Checked first, so compiled callers trace the torch path with no graph break."""
     return not _is_compiling() and fused_soft_kl_enabled() and student.is_cuda

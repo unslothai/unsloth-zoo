@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""No protocol dunders on EMPTY_LOGITS (issue 409): catch-all __getattr__ made hasattr true,
-breaking FSDP2 mixed precision; tests exec compiler._cross_entropy_code (_utils.py has a twin)."""
+"""_utils.py has a twin of _cross_entropy_code."""
 
 import dataclasses
 
@@ -39,7 +25,7 @@ EMPTY_LOGITS = _NS["EMPTY_LOGITS"]
 LOGITS_ERROR_STRING = _NS["LOGITS_ERROR_STRING"]
 
 
-# Not tensor dunders: the loop after the definition binds those as real attributes.
+# Tensor dunders are bound as real attributes.
 PROTOCOL_DUNDERS = (
     "__dataclass_fields__",
     "__fields__",
@@ -65,7 +51,6 @@ def test_the_torch_distributed_output_walk_leaves_the_sentinel_alone():
 
 
 def test_an_ordinary_attribute_still_explains_how_to_get_real_logits():
-    """Protocol probes only, or the fix trades the TypeError for `AttributeError: shape`."""
     raiser = EMPTY_LOGITS.shape
     with pytest.raises(NotImplementedError) as excinfo:
         raiser()
@@ -77,7 +62,6 @@ def test_to_is_still_the_no_op_accelerate_needs():
 
 
 def test_dunder_names_the_class_really_defines_are_untouched():
-    """`__getattr__` is consulted only after the normal lookup fails."""
     assert EMPTY_LOGITS == EMPTY_LOGITS
     assert repr(EMPTY_LOGITS) == LOGITS_ERROR_STRING
     assert EMPTY_LOGITS.__reduce__() == (type(EMPTY_LOGITS), ())

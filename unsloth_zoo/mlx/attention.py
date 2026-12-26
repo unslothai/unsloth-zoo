@@ -1,22 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Quantized-KV attention through `mx.fast.scaled_dot_product_attention` over a dequantized copy,
-once the `[B, HQ, L, S]` scores the runtimes materialize would cost more than the copy, and Metal kernels for
-Qwen Sparse Attention (QSA) in mlx-vlm's qwen4_exp."""
 import functools
 import hashlib
 import inspect
@@ -75,8 +59,7 @@ def dequantizing_is_smaller(queries, q_keys, q_values, group_size):
     return scores > copy + padding
 
 
-# Shapes of the calls mlx fuses, per ScaledDotProductAttention::has_fused_kernel and use_fallback (mlx 0.32.5);
-# elsewhere mlx builds the scores anyway, so a copy would add cost rather than replace it.
+# Shapes mlx fuses (has_fused_kernel and use_fallback, mlx 0.32.5); elsewhere a copy would add cost.
 _FUSED_FULL_HEAD_DIMS = frozenset((64, 72, 80, 96, 128))
 _FUSED_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 256))
 # mlx's sdpa_split serves 33 to 128 stacked query rows at these head dims (the vector kernels hold 32).
@@ -331,8 +314,7 @@ def quantized_sdpa_over(unfused):
     @functools.wraps(unfused)
     def quantized_sdpa(queries, q_keys, q_values, scale, mask=None, group_size=64, bits=8,
                        **kwargs):
-        # An argument this wrapper predates has no fused equivalent: delegate, never drop it. mlx-vlm 0.8.4 passes
-        # `sinks` on every call, so an absent one (None) still fuses.
+        # Delegate arguments this wrapper predates; mlx-vlm 0.8.4 always passes `sinks`, so None still fuses.
         if (set(kwargs) <= {"sinks"} and kwargs.get("sinks") is None
                 and runtime_fuses(queries, q_keys, q_values, group_size, mask)
                 and dequantizing_is_smaller(queries, q_keys, q_values, group_size)):
@@ -409,8 +391,7 @@ def _qsa_attention_training_over(original):
 
 
 def _banded_mask_training_over(original):
-    """Inkling's relative-position mask is a Metal kernel with no VJP; training keeps its output and adds the transpose
-    of the gather that its non-Metal branch spells out: out[b, h, i, j] = (rel @ proj)[b, i, h, i + q_offset - j]."""
+    """Inkling's Metal mask kernel has no VJP; training adds the transpose of its non-Metal branch's gather."""
     @functools.wraps(original)
     def banded_additive_mask(rel, proj, q_offset, S, sliding, rel_extent, left_padding=None, shape_ref=None):
         from .utils import mlx_training_patches_active
@@ -519,9 +500,7 @@ inline uint qsa_order_key(float score) {
 }
 """
 
-# One threadgroup per query row: a radix select over order keys finds the top-k threshold; ties keep the highest-index
-# blocks (last k of MLX's stable argsort); -1s, then picks ascending. Ranking keeps each thread's hits as a bit mask
-# per chunk of TG blocks, so the simdgroup counts of up to 32 chunks meet at one barrier.
+# One threadgroup per query row: radix select finds the top-k threshold; ties keep the highest-index blocks.
 _SELECT_SOURCE = """
     constexpr uint NSG = TG / 32;
     constexpr uint G = 32;
@@ -701,8 +680,7 @@ _SELECT_MAX_HEADS = 31  # MLX col_reduce_small uses 8 partial accumulators for H
 
 
 def select_blocks(scores, complete, topk, head_dim, own = None):
-    """mlx-vlm QSA block selection on float32 [B, H, L, blocks] scores, one launch; returns [B, L, topk] int32:
-    argpartition's picks among each row's first complete blocks, -1 per missing pick first, then ascending; with `own`, a tree's [L, H, 1, extra] scores follow the prefix's."""
+    """Returns [B, L, topk] int32 picks: -1 per missing pick first, then ascending; `own` is [L, H, 1, extra]."""
     B, H, L, nb = scores.shape
     if not 1 <= H <= _SELECT_MAX_HEADS:
         raise ValueError(f"Unsloth: QSA block selection supports 1..{_SELECT_MAX_HEADS} heads, got {H}")
@@ -1062,8 +1040,7 @@ _PREFILL_HEADER = """
 
 """ + _ROW_REDUCE[1:]
 
-# Persistent 16x32x32 tensor-unit QSA prefill attention with packed half2 PV, one query per threadgroup,
-# one-step-ahead block prefetch, and unsorted-selection support (no host/device sort).
+# Tensor-unit QSA prefill attention in 16x32x32 matmuls with packed half2 PV; picks may be unsorted.
 _PREFILL_SOURCE = """
     constexpr int DH = D / 2;
     constexpr int TDH = DH / 16;
@@ -1549,9 +1526,7 @@ def simd_prefill_attention(queries, keys, values, block_indices, query_ends, sca
     )[0]
 
 
-# Indexed QSA attention for the few rows of a verify block, split over the picks so a short block fills the GPU: one
-# simdgroup per (SPLIT_BLOCKS picks, row, KV head) scores the KV head's query heads as one 8x8 fragment, fp32 online
-# softmax; a second pass merges the splits in order, so a row's bits depend only on its query, picks and keys.
+# One simdgroup per (SPLIT_BLOCKS picks, row, KV head), fp32 online softmax; splits merge in order.
 _SPLIT_SOURCE = """
     constexpr int D = D_SIZE;
     constexpr int BK = 32;
@@ -2049,8 +2024,7 @@ def _split_attention_uses_nax(head_dim, dtype, *, nax_ok = None):
 
 
 def split_attention(queries, keys, values, block_indices, query_ends, scale, rows = None, past = None, ascending = False, *, use_nax = None):
-    """mlx-vlm's indexed QSA attention (inexact: fp32 sums in another order), for `split_attention_supported` calls. With
-    `rows` and `past` (a draft tree's path table and prefix), a key position p >= past reads past + rows[row, p - past]; `ascending` picks skip the sort that makes a row's sums independent of its picks' order."""
+    """With `rows` and `past`, key position p >= past reads past + rows[row, p - past]; `ascending`: sorted picks."""
     _, H, L, D = queries.shape
     topk, kv = block_indices.shape[-1], keys.shape[1]
     if rows is None:
@@ -2082,9 +2056,7 @@ def split_attention(queries, keys, values, block_indices, query_ends, scale, row
                  threadgroup = (D, 1, 1), output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
 
-# A draft tree's dense attention, its prefix read once for every 8 rows: a threadgroup per (8 rows, prefix split,
-# KV head) stages 16 keys and values at a time and each simdgroup scores one row's GQA heads as an 8x8-fragment row block, with fp32
-# online softmax. Padded rows keep a fragment's lanes on distinct banks.
+# One threadgroup per (8 rows, prefix split, KV head); padded rows keep a fragment's lanes on distinct banks.
 _TREE_SPLIT_SOURCE = """
     constexpr int D = D_SIZE;
     constexpr int BK = 16;
@@ -2202,8 +2174,7 @@ _TREE_SPLIT_SOURCE = """
         }
     }"""
 
-# A threadgroup per (row, head), a thread per dim: the row's own path keys (block row path[r, d] at depth d), then the
-# prefix splits in order, merged; the output rows land [L, H, D], the layout the output projection reads.
+# One threadgroup per (row, head), one thread per dim: the row's path keys, then prefix splits in order.
 _TREE_MERGE_SOURCE = """
     const int d = thread_position_in_threadgroup.x;
     const int at = threadgroup_position_in_grid.y;   // row * H + head
@@ -2279,9 +2250,7 @@ def tree_attention_supported(queries, keys, values, path):
 
 
 def tree_attention(queries, keys, values, scale, depth, path):
-    """Attention of a draft tree's `[1, H, L, D]` query rows over keys whose last L are the block's: row r attends the
-    prefix and its path, block rows `path[r, : depth[r] + 1]` in depth order. Inexact (fp32 sums in another order than
-    mlx-vlm's); a row's bits depend only on its query, the prefix and its path's keys, never on other rows."""
+    """Row r attends the prefix and block rows path[r, : depth[r] + 1]; its bits never depend on other rows."""
     _, H, L, D = queries.shape
     kv = keys.shape[1]
     splits = max(1, -(-(keys.shape[2] - L) // TREE_SPLIT_KEYS))
@@ -2313,8 +2282,6 @@ def _fp32_tree(queries, keys, values, scale, paths):
 
 
 def tree_attention_matches(dtype, heads, kv_heads, dim):
-    """Whether `tree_attention` keeps every row of forked trees its own (bit for bit the row alone, its path laid out as a
-    chain) and within rounding of fp32 attention, over strided cache-like keys, on both sides of a prefix split."""
     parents = [-1, 0, 1, 1, 0, 4, 5, 2, 7, 8, 9, 10, 11, 12, 13, 3]
     depth, paths = [], []
     for parent in parents:
@@ -2354,8 +2321,7 @@ def probe_simd_prefill():
 
 
 def _fp32_prefill(queries, keys, values, picks, ends, scale, block_size = 4):
-    """fp32 attention over each row's visible keys (picked complete blocks plus partial tail), on the CPU since some
-    GPUs run fp32 matmuls at reduced precision; no mlx-vlm import, which costs seconds."""
+    """Runs on the CPU since some GPUs run fp32 matmuls at reduced precision."""
     with mx.stream(mx.cpu):
         B, H, L, _ = queries.shape
         kL, nb = keys.shape[2], (keys.shape[2] + block_size - 1) // block_size
@@ -2393,8 +2359,7 @@ def _probe_cases():
 
 
 def rounding_close(got, want):
-    """Whether `got` differs from `want` (same dtype) only by rounding: fp32 summation order (the tensor units also round
-    P's last bits), so nearly every output matches."""
+    """Allows for fp32 summation order and the tensor units' rounding of P's last bits."""
     error = mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max().item()
     return error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item() and mx.mean(got == want).item() >= 0.99
 
@@ -2410,15 +2375,7 @@ def _probe_prefill(attend):
                                    _fp32_prefill(heads, k, v, picks, ends, 256 ** -0.5), heads.shape[1:3] + k.shape[2:3])
 
 
-# Causal attention whose every query row is computed the same way in whatever block it comes, so one-token decode
-# and a speculative verify block give each row the same bits. Keys are split every INVARIANT_KEYS from the first:
-# each split's fp32 softmax partials go out, and a row combines the splits its own keys reach, in split order. A
-# threadgroup serves FM rows of one KV head (its query heads' rows, head-major, read in place from a contiguous q)
-# over one split: each of its S / 32 simdgroups scores the rows against 32 keys over the whole head dim on matmul2d,
-# one softmax over the split's scores is shared, and the simdgroups then split the head dim to accumulate P.V.
-# A key past a row's own gets probability 0, which leaves that row's maximum, sum and output unchanged. A row reads its
-# last 16 to 47 keys, from a tile boundary set by its own position, one at a time in position order (_INVARIANT_TAIL),
-# so a draft tree's row can read its ancestors there wherever the block holds them.
+# Each row's bits are independent of its block: keys are split from the first key and merged in order.
 _INVARIANT_SOURCE = """
     constexpr int NS = S / 32;
     constexpr int DP = D / NS >= (FM < 16 ? 16 : 8) ? NS : D / 16;   // matmul2d needs a 16-wide side
@@ -2530,8 +2487,7 @@ _INVARIANT_REDUCE = """
     den += w * tail_stats[row * 2 + 1];
     out[ulong(row) * D + d] = T(num / den);
 """
-# A row's keys past `_invariant_bound` in fp32, one simdgroup per query head: position order, ancestors through `path`
-# (row r's key at depth d is block row path[r * A + d]) when TREE.
+# Row r's key at depth d is block row path[r * A + d] when TREE; keys are summed in position order.
 _INVARIANT_TAIL = """
     constexpr int QK = D / 32;
     const int h = threadgroup_position_in_grid.x;
@@ -2626,9 +2582,7 @@ _INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
 
 
 def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False):
-    """Causal attention of a block's last rows over `keys` (row i sees the first N - L + i + 1), each row's bits those
-    of its own one-row call. Given a draft tree's `depth` per row and each row's `path` from the anchor (block rows
-    [L, A]), a row at depth d sees the prefix and its path instead: its bits are its path's chain's."""
+    """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
@@ -2657,8 +2611,7 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
 invariant_half_attention = functools.partial(invariant_attention, half_weights = True)
 
 
-# A DFlash drafter layer's attention: every block row reads the whole held window in place, split as above, then the
-# block's own few keys, those not `valid` left out, and a sink per query head, which only takes probability.
+# DFlash drafter attention: rows read the held window, then `valid` block keys and a sink per query head.
 _DRAFT_TAIL = """
     constexpr int QK = D / 32;
     const int h = threadgroup_position_in_grid.x;
@@ -2727,8 +2680,7 @@ def draft_attention_supported(queries, keys, values, block_keys, block_values):
 
 
 def draft_attention(queries, keys, values, block_keys, block_values, valid, sinks, scale):
-    """Non-causal attention of `[1, H, L, D]` queries over a held window's `keys` and `values`, read in place, and a
-    block's own, of which only those `valid` count, with one sink per query head. Close to stock's, not its bits."""
+    """Non-causal attention over a held window and a block's `valid` keys; close to stock's, not its bits."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
@@ -2769,8 +2721,7 @@ def probe_draft_attention():
             assert error <= 0.02 * mx.abs(want.astype(mx.float32)).max().item(), (n, error)
 
 
-# A causal drafter layer's rows: held ring slot c lies (c - written) mod N past the oldest held position, visible to a
-# row from `lo` on (its sliding window); the block's own keys by position, as in stock's positional mask.
+# Ring slot c lies (c - written) mod N past the oldest key; `lo` is where a row's sliding window starts.
 _DRAFT_CAUSAL_SOURCE = _INVARIANT_SOURCE.replace(
     "x[j] = j * 32 + lane < visible ?",
     "x[j] = j * 32 + lane < visible && (k0 + j * 32 + lane + N - written) % N >= lo[f % L] ?")
@@ -2795,10 +2746,7 @@ def _draft_causal_kernels():
 
 def draft_causal_attention(queries, keys, values, written, oldest, block_keys, block_values, valid, block_positions, position,
                            window, sinks, scale):
-    """Causal attention of `[1, H, L, D]` queries at positions `position + i` (`position` an int or device scalar) over a
-    held ring read in place, slot c at position `oldest + (c - written) mod N`, and a block's own keys at
-    `block_positions`, those not `valid` left out; a key counts when it is behind its query by less than `window`.
-    Close to stock's, not its bits."""
+    """Ring slot c holds position oldest + (c - written) mod N; keys count when behind by less than `window`."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
     G, frag = H // kv_heads, _invariant_frag()
@@ -2825,8 +2773,6 @@ def draft_causal_attention(queries, keys, values, written, oldest, block_keys, b
 
 
 def probe_draft_causal_attention():
-    """Within 2% of stock's positionally masked attention's largest output, over wrapped rings whose window drops their
-    oldest keys row by row, on both sides of a key split and past a whole split."""
     H, KV, D, L, W = 16, 2, 128, 8, 600
     for dtype in (mx.bfloat16, mx.float16):
         k, v = (mx.random.normal((1, KV, W - 1, D), key = mx.random.key(i)).astype(dtype) for i in (1, 2))
@@ -2858,8 +2804,6 @@ def probe_invariant_half_attention():
 def probe_invariant_attention(invariant_attention = invariant_attention, cases = (
     ((24, 4, 256), mx.bfloat16), ((16, 2, 256), mx.float16), ((32, 8, 128), mx.bfloat16), ((16, 4, 64), mx.bfloat16), ((12, 12, 128), mx.bfloat16)),
     *, wide_tree = False):
-    """Every row of causal blocks, on both sides of key split boundaries and through cache-like views, bit for bit its
-    one-row call; each output within 2% of fp32 attention's largest."""
     for (H, KV, D), dtype in cases:
         k, v = (mx.random.normal((1, KV, 1024, D), key = mx.random.key(D + i)).astype(dtype) for i in (0, 1))
         for prefix, L in ((0, 1), (254, 5), (511, 17), (760, 2), (1007, 17)):
@@ -2896,8 +2840,7 @@ def probe_invariant_attention(invariant_attention = invariant_attention, cases =
                 assert mx.array_equal(one.view(mx.uint16), got[:, :, row:row + 1].view(mx.uint16)).item(), (H, KV, D, prefix, row)
 
 
-# Banded relative-bias attention with a per-query sink column (mlx-vlm's inkling2), computed inside mlx's own
-# full-attention kernels: the bodies below transcribe `attention` (steel_attention.h) and `attention_nax`
+# Transcribed from mlx steel_attention.h and steel_attention_nax.h (Copyright © 2024-26 Apple Inc., MIT).
 # (steel_attention_nax.h) from mlx (Copyright © 2024-26 Apple Inc., MIT) for an additive mask, with each mask read
 # replaced by the value inkling's mask builder writes, so no [B, H, L, S] mask is stored and every reduction is mlx's.
 _RELATIVE_COMMON = r"""
@@ -3378,12 +3321,10 @@ def _relative_kernel(family):
 
 
 def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, extent, left_padding):
-    """The dispatch class under which `relative_attention` reproduces mlx's full-attention kernel on inkling2's
-    proven banded mask with its sink column appended, or None. `keys`/`values` hold the zero sink row last."""
+    """Returns the dispatch class or None; `keys` and `values` hold the zero sink row last."""
     B, H, L, D = queries.shape
     S, dtype, d_rel, kv_heads = keys.shape[2], queries.dtype, rel.shape[3], keys.shape[1]
-    # Shapes mlx's attention rejects, or serves with another kernel, keep the native call. FP32's kernel follows
-    # MLX_ENABLE_TF32, which mx.config can change between building this graph and evaluating it.
+    # FP32's kernel follows MLX_ENABLE_TF32, which mx.config can change between graph building and evaluation.
     if not (L >= _RELATIVE_MIN_ROWS and D in _RELATIVE_HEAD_DIMS and dtype == mx.bfloat16
             and keys.shape == values.shape == (B, kv_heads, S, D) and H % kv_heads == 0
             and keys.dtype == values.dtype == rel.dtype == proj.dtype == sinks.dtype == dtype
@@ -3399,10 +3340,7 @@ def relative_attention_route(queries, keys, values, rel, proj, sinks, sliding, e
 
 
 def relative_attention(route, queries, keys, values, rel, proj, sinks, left_padding, scale, offset):
-    """`mx.fast.scaled_dot_product_attention(queries, keys, values, scale=scale, mask=mask)` for the mask inkling2
-    builds from `rel`/`proj` at query offset `offset` plus the `sinks`
-    column, without that mask, on a `relative_attention_route` call.
-    mlx copies any operand that is not row-contiguous, so one dispatch class has one memory layout."""
+    """Call only with a route from `relative_attention_route`; `sinks` is the mask's last column."""
     kernel = _relative_kernel(route.family)
     if kernel is None:
         return None
@@ -3790,8 +3728,7 @@ _SPLIT_VERIFY_REDUCE_SOURCE = r"""
   }
 """
 
-# A simdgroup keeps 16 query rows in registers and its matmuls read keys and values from the cache. Probabilities are half:
-# rounding them to bfloat raises the output error by up to half.
+# Probabilities are half: rounding them to bfloat raises the output error.
 _SPLIT_TREE_NAX_SOURCE = r"""
   using namespace mlx::steel;
   using namespace mpp::tensor_ops;

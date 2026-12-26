@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Allocator env left by import unsloth_zoo on Tegra (unslothai/unsloth issue 2401: expandable_segments:True fails on
-Jetson AGX Orin); fresh subprocess per case since the allocator is process-global; imports nothing under test so it
-collects on older checkouts; Linux only, Windows takes WSL branch."""
+"""Tegra: expandable_segments:True fails on Jetson AGX Orin (unslothai/unsloth issue 2401)."""
 
 from __future__ import annotations
 
@@ -31,10 +29,9 @@ _WIPE = _ALLOC_KEYS + (
     "UNSLOTH_ZOO_DISABLE_GPU_INIT",
 )
 
-# So the child's `import unsloth_zoo` resolves to this checkout, not a namespace-package shadow.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# A Jetson AGX Orin as L4T publishes it, NUL terminators and all.
+# As L4T publishes it, NUL terminators included.
 JETSON_MODEL = "NVIDIA Jetson AGX Orin Developer Kit\x00"
 JETSON_COMPATIBLE = "nvidia,p3701-0000\x00nvidia,p3737-0000\x00nvidia,tegra234\x00"
 JETSON_RELEASE = "# R36 (release), REVISION: 3.0, GCID: 1, BOARD: generic\n"
@@ -167,14 +164,12 @@ def _conf(*, torch_version, jetson, tmp_path = None, preset = None, force = None
         env[key] = value
 
     if pristine:
-        # torch must not be in the process yet: the case asserts the detector itself never imports it.
+        # The detector must not import torch, so torch must not be preloaded.
         proc = subprocess.run(
             [sys.executable, "-c", _CHILD],
             env = env, cwd = _REPO_ROOT, capture_output = True, text = True, timeout = 600,
         )
     else:
-        # Only the allocator env is read: fork from a server that already imported the third-party packages,
-        # the zoo is still imported fresh in every child.
         proc = run_python(_CHILD, env = env, cwd = _REPO_ROOT, timeout = 600)
     lines = [line for line in (proc.stdout + proc.stderr).splitlines() if line.startswith("RESULT:")]
     if not lines:
@@ -234,7 +229,7 @@ class TestUserPrecedenceOnTegra:
         assert result["env"]["PYTORCH_ALLOC_CONF"] == "max_split_size_mb:128", result
 
     def test_legacy_promotion_does_not_re_add_expandable(self, tmp_path):
-        # The >= 2.10 legacy-to-unified promotion must not put back what Tegra removed.
+        # The >= 2.10 legacy promotion must not put back what Tegra removed.
         result = _conf(
             torch_version = "2.14.0", jetson = True, tmp_path = tmp_path,
             preset = {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,max_split_size_mb:128"},
@@ -249,7 +244,6 @@ class TestUserPrecedenceOnTegra:
         assert result["env"]["PYTORCH_ALLOC_CONF"] is None, result
 
     def test_explicit_empty_is_preserved(self, tmp_path):
-        # An explicit empty value is a user opt-out gradient_checkpointing.py advises by name.
         result = _conf(
             torch_version = "2.14.0", jetson = True, tmp_path = tmp_path,
             preset = {"PYTORCH_ALLOC_CONF": ""},
@@ -279,7 +273,6 @@ class TestEscapeHatch:
 
 class TestStandbyStillWins:
     def test_standby_on_a_tegra_board(self, tmp_path):
-        # Standby already refuses expandable segments; Tegra must not resurrect them.
         result = _conf(
             torch_version = "2.14.0", jetson = True, tmp_path = tmp_path,
             preset = {"UNSLOTH_VLLM_STANDBY": "1"},

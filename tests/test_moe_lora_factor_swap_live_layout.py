@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Expert LoRA saves follow the live stack layout (fast_inference holds vLLM's [E, 2I, H]), not the class flag."""
 
 import pytest
 import torch
@@ -24,7 +9,7 @@ E, H, I, R = 3, 6, 4, 2
 
 
 class _Experts(nn.Module):
-    """A stand-in experts module: input_last = [E, out, in] (F.linear) stacks, else [E, in, out]."""
+    """input_last means [E, out, in] (F.linear) stacks, else [E, in, out]."""
 
     def __init__(self, input_last):
         super().__init__()
@@ -84,7 +69,7 @@ def test_saved_expert_lora_loads_in_vanilla_peft_for_the_stacks_the_model_holds(
     assert set(want) == {"gate_up_proj", "down_proj"}, want
     state = save_and_load.get_peft_model_state_dict(trained)
 
-    # Vanilla: transformers' own class (no Unsloth flags) in its own layout.
+    # Vanilla is transformers' own class, in its own layout.
     vanilla = _lora(_Block(_Experts(input_last = native_input_last)))
     save_and_load.set_peft_model_state_dict(vanilla, state)
     got = _deltas(vanilla)
@@ -94,7 +79,6 @@ def test_saved_expert_lora_loads_in_vanilla_peft_for_the_stacks_the_model_holds(
         assert got[name].shape == delta.shape, (name, got[name].shape, delta.shape)
         torch.testing.assert_close(got[name], delta, rtol = 1e-6, atol = 1e-6)
 
-    # Unsloth's own reload into the stacks it trained on gives back the trained factors.
     again = _lora(_Block(_patched_class(native_input_last)(input_last = live_input_last)))
     save_and_load.set_peft_model_state_dict(again, state)
     for name, delta in _deltas(again).items():

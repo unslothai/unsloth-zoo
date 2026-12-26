@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Grad packing self-verify cost: a passing verify trusts up to 2x its shape, a re-verify of trusted packing scores
-at most 3 rows alone (always the last document of the stream), the first verify scores every row, and a
-document-boundary leak still disables packing on either. The real grad block is exec'd."""
 
 import sys
 from pathlib import Path
@@ -35,8 +18,7 @@ import test_grpo_packed_grad_oom_recovery as h
 
 
 class _LeakModel(h._Model):
-    """Exact unless `leak`: the packed forward then moves every document after the first, which is what attention
-    that ignores packed_seq_lengths does. Counts per-row (unpacked) forwards."""
+    """With leak set, the packed forward moves later documents, as ignoring packed_seq_lengths would."""
 
     def __init__(self):
         super().__init__()
@@ -137,8 +119,7 @@ def test_rope_switch_caps_the_bound():
 
 
 def test_length_dependent_rope_reverifies_every_row():
-    """Rows on either side of a LongRoPE switch run different frequencies alone, so a 3-row sample could miss the
-    short side: such models keep scoring every row."""
+    """LongRoPE rows alone differ by length, so a 3-row sample could miss the short side: score every row."""
     model, T = _trusted()
     model.config = SimpleNamespace(rope_scaling = {"rope_type": "longrope", "original_max_position_embeddings": 4096})
     ns = _run(model, 8)

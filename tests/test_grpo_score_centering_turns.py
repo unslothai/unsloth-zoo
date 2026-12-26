@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Score centering store: per-turn head placement (multi-turn tools, carried partial rollouts) and bounded memory."""
 import inspect
 import types
 
@@ -34,7 +20,6 @@ class _LP:
 
 
 def _output(prompt, completion, V, k, gen):
-    """A vLLM RequestOutput stand-in plus the true head (ids, float32 logps) of every generated token."""
     positions, truth = [], []
     for tok in completion:
         logq = torch.log_softmax(torch.randn(V, generator = gen, dtype = D64), -1).to(torch.float32)
@@ -92,7 +77,7 @@ def test_multi_turn_tool_row_gets_each_turns_head_fp64_oracle():
     gen = torch.Generator().manual_seed(0)
     V, k = 64, 6
     P, C1, R1, C2 = [5, 6, 7], [11, 12, 13], [21, 22], [31, 32, 33, 34]
-    P2, C1b = [8, 9], [14, 15]  # a sibling row (same prompt as nothing else) and a single-turn row
+    P2, C1b = [8, 9], [14, 15]
     t1, tr1 = _output(P, C1, V, k, gen)
     t1b, tr1b = _output(P2, C1b, V, k, gen)
     t2, tr2 = _output(P + C1 + R1, C2, V, k, gen)  # TRL: turn 2's prompt is prompt + completion + tool ids
@@ -103,14 +88,13 @@ def test_multi_turn_tool_row_gets_each_turns_head_fp64_oracle():
     ids, logps, matched = sc.lookup_rollout_topk(input_ids, L, k, PAD)
     assert matched.tolist() == [True, True]
     ref_ids, ref_logps = _reference_heads(2, L, k, [(0, 0, tr1), (0, len(C1 + R1), tr2), (1, 0, tr1b)])
-    assert torch.equal(ids, ref_ids)  # C1 columns hold turn 1's head, tool columns none, C2 columns turn 2's
+    assert torch.equal(ids, ref_ids)
     assert torch.equal(logps, ref_logps)
 
-    # Centered REINFORCE loss and gradient equal the per-turn reference (fp64).
     logits = torch.randn(2, L, V, generator = gen, dtype = D64, requires_grad = True)
     sampled = input_ids[:, Tp:]
     mask = torch.zeros(2, L, dtype = D64)
-    mask[0, :len(C1)] = 1  # tool tokens are masked out of the loss
+    mask[0, :len(C1)] = 1
     mask[0, len(C1 + R1):len(C1 + R1 + C2)] = 1
     mask[1, :len(C1b)] = 1
     adv = torch.tensor([1.3, -0.7], dtype = D64)
@@ -127,7 +111,7 @@ def test_carried_partial_rollout_places_both_segments():
     gen = torch.Generator().manual_seed(1)
     V, k = 50, 4
     P, A, Bt = [3, 4], [10, 11], [12, 13, 14]
-    a, tra = _output(P, A, V, k, gen)  # aborted at step t, carried
+    a, tra = _output(P, A, V, k, gen)
     sc.record_rollout_topk([a], k)
     sc.lookup_rollout_topk(_batch([([1], [2])], 1, 1), 1, k, PAD)  # step t trains other rows: rollout closes
     b, trb = _output(P + A, Bt, V, k, gen)  # resumed from prompt + carried tokens at step t + 1
@@ -148,7 +132,7 @@ def test_truncated_last_turn_keeps_only_its_tokens():
     t2, tr2 = _output(P + C1 + R1, C2, V, k, gen)
     sc.record_rollout_topk([t1], k)
     sc.record_rollout_topk([t2], k)
-    # TRL cut turn 2 to fit max_completion_length: the row keeps C2[:1] then padding.
+    # TRL cut turn 2 to fit max_completion_length.
     L = 6
     ids, logps, matched = sc.lookup_rollout_topk(_batch([(P, C1 + R1 + C2[:1])], 2, L), L, k, PAD)
     ref_ids, _ = _reference_heads(1, L, k, [(0, 0, tr1), (0, len(C1 + R1), tr2[:1])])
@@ -163,7 +147,6 @@ def test_row_that_differs_from_the_record_gets_no_head():
     P, C1 = [5, 6], [11, 12, 13]
     t1, _ = _output(P, C1, V, k, gen)
     sc.record_rollout_topk([t1], k)
-    # Same prompt, a completion that diverges at its second token: no column may take the record's head.
     ids, _, matched = sc.lookup_rollout_topk(_batch([(P, [11, 99, 13])], 2, 4), 4, k, PAD)
     assert matched.tolist() == [False] and (ids == -1).all()
 
@@ -174,7 +157,7 @@ def test_eos_only_completion_keeps_its_head_when_pad_is_eos():
     V, k = 30, 4
     single, tr = _output([5, 6], [PAD], V, k, gen)  # the model answered EOS at once (EOS id == pad id)
     t1, tr1 = _output([7, 8], [11], V, k, gen)
-    t2, tr2 = _output([7, 8, 11, 21], [PAD], V, k, gen)  # a final turn that is EOS only
+    t2, tr2 = _output([7, 8, 11, 21], [PAD], V, k, gen)
     sc.record_rollout_topk([single, t1], k)
     sc.record_rollout_topk([t2], k)
     L = 4
@@ -188,7 +171,7 @@ def test_whole_match_wins_over_a_sibling_sharing_its_first_tokens():
     sc.reset_score_centering()
     gen = torch.Generator().manual_seed(7)
     V, k = 30, 4
-    longer, _ = _output([5, 6], [11, 12, 13, PAD], V, k, gen)  # a sibling that shares token 11 (pad == eos)
+    longer, _ = _output([5, 6], [11, 12, 13, PAD], V, k, gen)
     exact, tr = _output([5, 6], [11, PAD], V, k, gen)
     sc.record_rollout_topk([longer, exact], k)
     L = 4
@@ -220,7 +203,6 @@ def test_store_is_bounded_without_a_lookup():
         sc.record_rollout_topk([out], 4)
     stored = sum(len(r["raw"]) for r in sc._STATE.rollouts.values())
     assert stored <= sc._MAX_ROLLOUTS * sc._MAX_RECORD_CALLS, stored
-    # The newest calls are still found.
     ids, _, matched = sc.lookup_rollout_topk(_batch([([1, 2, 599], [3, 4, 5])], 3, 3), 3, 4, PAD)
     assert matched.tolist() == [True]
 
@@ -244,7 +226,6 @@ def test_pause_stops_recording_and_the_logprob_raise():
     for _ in range(5):
         llm.generate(["a"], sampling_params = types.SimpleNamespace(logprobs = None))
     assert seen[-1] is None and sc.score_centering_stats()["recorded"] == 1 and not sc._STATE.rollouts
-    # A centering lookup turns recording back on for the next rollout.
     sc.lookup_rollout_topk(_batch([([1, 2], [3, 4])], 2, 2), 2, k, PAD)
     llm.generate(["a"], sampling_params = types.SimpleNamespace(logprobs = None))
     assert seen[-1] == k and sc.score_centering_stats()["recorded"] == 2

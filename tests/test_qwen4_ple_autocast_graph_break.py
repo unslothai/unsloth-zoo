@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4 PLE layer forward under torch.compile: the half-precision autocast check must not graph break.
-torch.amp.is_autocast_available is untraceable on torch <= 2.11, so every block-compiled PLE layer of
-Qwen4-35B-A3B (GGUF, qwen4_exp) broke its graph there (seen on AMD gfx1151, torch 2.11)."""
+"""torch.amp.is_autocast_available is untraceable on torch <= 2.11"""
 
 import os
 

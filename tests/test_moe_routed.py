@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Routed NF4/BF16 MoE decode kernels in moe_routed.py for transformers v5 3D experts: checked against an fp64
-bitsandbytes dequant reference; the replaced dequant + grouped_mm path must be no more accurate."""
 import os
 
 import pytest
@@ -20,11 +18,11 @@ from unsloth_zoo.temporary_patches import moe_utils as MU
 from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import forward_moe_backend_bnb4bit
 
 DEV = "cuda"
-# T4 (sm75) has no bf16: run the same checks in fp16 there. UNSLOTH_TEST_DTYPE=float16 simulates it.
+# T4 (sm75) has no bf16, so fp16; UNSLOTH_TEST_DTYPE=float16 simulates it.
 DT = getattr(torch, os.environ.get("UNSLOTH_TEST_DTYPE", "")) if os.environ.get("UNSLOTH_TEST_DTYPE") else (
     torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16)
 E, H, I = 8, 256, 192
-# Below sm80 (T4) the 16-bit routed kernels take one-token decode only (they lose to grouped_mm above that).
+# Below sm80 the 16-bit routed kernels take one-token decode only.
 ROUTED_16BIT = torch.cuda.get_device_capability()[0] >= 8
 
 
@@ -188,12 +186,12 @@ SEEDS = (1, 2, 3, 4)
 
 
 def _check_vs_current(got, cur, ref, max_factor = 1.5):
-    # Pooled over seeds: single-seed error ratios reach 1.24 by luck; the 12-seed mean stays below 1.
+    # Pool over seeds: single-seed error ratios can exceed 1 by luck.
     if isinstance(got, (list, tuple)):
         got, cur, ref = (torch.cat([t.reshape(-1) for t in v]) for v in (got, cur, ref))
     g_max, g_mean = _err(got, ref)
     c_max, c_mean = _err(cur, ref)
-    # Routed keeps fp32 between GEMVs, so it must be no worse on average than the current path.
+    # Routed keeps fp32 between GEMVs, so its mean error must not be worse.
     assert g_mean <= 1.05 * c_mean, (g_mean, c_mean)
     assert g_max <= max_factor * c_max, (g_max, c_max)
 
@@ -222,7 +220,7 @@ def test_stacked_nf4_matches_reference(act, use_lora, T, mode, monkeypatch):
             assert torch.equal(forward_moe_backend_bnb4bit(ex, x, idx, w), got)
             curs.append(_current(ex, x, idx, w, monkeypatch))
         gots.append(got)
-    # Grouped rounds in a different order, so its worst element may be a rounding step further.
+    # Grouped rounds in a different order, so its worst element may differ more.
     _check_vs_current(gots, curs, refs, 2.0 if mode == "grouped" else 1.5)
 
 
@@ -386,7 +384,7 @@ def test_replaced_quant_state_buffers_rebuild_the_tables(proj, what):
 @pytest.mark.parametrize("what", ["requantize", "absmax", "nested_absmax", "offset"])
 @pytest.mark.parametrize("mode", ["1", "grouped"])
 def test_compiled_decode_reads_replaced_quant_state(what, mode, monkeypatch):
-    # No eager call between the swap and the compiled call: the compiled path must not reuse old tables.
+    # No eager call between swap and compiled call: it must not reuse old tables.
     if mode == "grouped" and (DT != torch.bfloat16 or not MU._check_torch_grouped_mm_supported()):
         pytest.skip("torch._grouped_mm takes bf16 only")
     if not MR._LIVE_QUANT:
@@ -427,7 +425,7 @@ def test_nested_blocksize_is_part_of_the_stacked_key():
 
 @pytest.mark.parametrize("change", ["fp32", "bf16_new"])
 def test_compiled_bf16_retrace_rechecks_the_plan(change, monkeypatch):
-    # A retrace after a recast must not route FP32 weights through the bf16 / fp16 kernels.
+    # A retrace after a recast must not route FP32 weights through 16-bit kernels.
     monkeypatch.setenv("UNSLOTH_MOE_ROUTED_KERNEL", "1")
     ex = _make("silu", quant = False)
     x, idx, w = _route(2 if ROUTED_16BIT else 1)
@@ -451,7 +449,6 @@ def test_compiled_bf16_retrace_rechecks_the_plan(change, monkeypatch):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("change", ["act_fn", "layout"])
 def test_changed_expert_semantics_are_not_cached(quant, compiled, change, monkeypatch):
-    # Same weights, different activation or gate layout: the routed result must follow the module.
     if compiled and quant and not MR._LIVE_QUANT:
         pytest.skip("compiled NF4 keeps the current path before torch 2.10")
     if not quant:
@@ -555,7 +552,7 @@ def test_fullgraph_compile_and_cuda_graph_replay(use_lora, mode, monkeypatch):
     from torch._dynamo.utils import counters
     counters.clear()
     with torch.no_grad():
-        eager = f(x, idx, w)  # builds the tables eagerly
+        eager = f(x, idx, w)
         assert eager is not None
         compiled = torch.compile(f, fullgraph = True)(x, idx, w)
     assert sum(counters["graph_break"].values()) == 0
@@ -566,7 +563,7 @@ def test_fullgraph_compile_and_cuda_graph_replay(use_lora, mode, monkeypatch):
     else:
         assert torch.equal(compiled, eager)
 
-    # Off sm90 / sm100 torch._grouped_mm copies offsets to the host, so "grouped" is not capturable.
+    # Off sm90/sm100 torch._grouped_mm copies offsets to host, so "grouped" is not capturable.
     if mode == "grouped" and torch.cuda.get_device_capability()[0] not in (9, 10):
         return
     sx, sidx, sw = x.clone(), idx.clone(), w.clone()
@@ -594,7 +591,7 @@ def test_fullgraph_compile_and_cuda_graph_replay(use_lora, mode, monkeypatch):
 @pytest.mark.parametrize("quant", [True, False])
 @pytest.mark.parametrize("mode", ["1", "grouped"])
 def test_launches_on_the_tensors_device(quant, mode, monkeypatch):
-    # A multi-GPU device_map puts layers on a non-current GPU; every launch must follow the tensors.
+    # A multi-GPU device_map uses non-current GPUs; launches must follow the tensors.
     if mode == "grouped" and (not quant or DT != torch.bfloat16 or not MU._check_torch_grouped_mm_supported()):
         pytest.skip("grouped comparator: NF4 experts and bf16 (torch._grouped_mm) only")
     ex = _make("silu", quant = quant)
@@ -698,7 +695,7 @@ def _tiny_model(kind):
     cfg._experts_implementation = "unsloth"
     torch.manual_seed(0)
     model = AutoModelForCausalLM.from_config(cfg, dtype = DT).to(DEV).eval()
-    # Near-uniform random routers flip near-tie picks on last-bit diffs; decisive ones keep routes equal.
+    # Uniform random routers flip near-tie picks on last-bit diffs; scale to be decisive.
     with torch.no_grad():
         for p in model.parameters():
             if p.dim() == 2 and tuple(p.shape) == (16, cfg.hidden_size):
@@ -747,7 +744,7 @@ def test_tiny_causal_lm_decode_routed_vs_current(kind, use_lora, B, monkeypatch)
 
     g = torch.Generator().manual_seed(B)
     prompt = torch.randint(0, 512, (B, 40), generator = g).to(DEV)  # prefill: > nf4_slot_limit(16)
-    steps = torch.randint(0, 512, (B, 4), generator = g).to(DEV)    # teacher-forced decode tokens
+    steps = torch.randint(0, 512, (B, 4), generator = g).to(DEV)
 
     def run(mode, model = model):
         monkeypatch.setenv("UNSLOTH_MOE_ROUTED_KERNEL", mode)
@@ -773,14 +770,14 @@ def test_tiny_causal_lm_decode_routed_vs_current(kind, use_lora, B, monkeypatch)
         assert n2 == {"routed": 0, "grouped": want}, n2
         modes.append(("grouped", grp))
     ref, _ = run("0", ref_model)
-    # Model level is a gross-error tripwire (routing-weight drift measured 2.2x); call level is the strict gate.
+    # Model level is only a gross-error tripwire; call level is the strict gate.
     e_cur = (cur - ref).abs()
     for mode, logits in modes:
         assert (logits - cur).abs().max() <= 3 * e_cur.max(), mode
         assert (logits - cur).abs().mean() <= 2 * e_cur.mean(), mode
         cos = F.cosine_similarity(logits.flatten(1), ref.flatten(1), dim = -1)
         cos_cur = F.cosine_similarity(cur.flatten(1), ref.flatten(1), dim = -1)
-        # Measured over 6400 decode steps (torch 2.14.1 / 2.15): near-tie router flips move a step by up to 1.6e-2.
+        # The 5e-3 slack allows for near-tie router flips.
         assert (1 - cos <= 2 * (1 - cos_cur) + 5e-3).all(), (mode, cos.tolist(), cos_cur.tolist())
 
     seen = []
@@ -820,7 +817,6 @@ class _ScaledSiLU(nn.Module):
 
 
 def test_activation_verdict_is_per_module_not_per_class():
-    # One activation class, two parameterisations: only the one equal to SiLU may route.
     with torch.no_grad():
         x, idx, w = _route(2)
         silu = _make("silu")
@@ -835,7 +831,7 @@ def test_activation_verdict_is_per_module_not_per_class():
 
 
 def test_nf4_slot_limit_scales_with_the_expert_count(monkeypatch):
-    # Production rule: route while slots <= experts (measured crossover 1.2E to 1.5E on B200).
+    # Route while slots <= experts.
     monkeypatch.setattr(MR, "NF4_SLOTS_PER_EXPERT", 1.0)
     for e in (8, 16):
         ex = _make("silu", e = e)
@@ -882,14 +878,13 @@ def _train_step(mlp, lr = 5.0):
 
 @pytest.mark.parametrize("replay", ["compiled", "cuda_graph"])
 def test_gpt_oss_compiled_decode_follows_an_optimizer_step(replay):
-    # A compiled step or CUDA graph right after an optimizer step must read the updated adapter.
     from test_gpt_oss_routed_nf4 import H as GH
     from unsloth_zoo.temporary_patches import gpt_oss_routed as GR
     mlp = _gpt_oss_lora_mlp()
     decode = torch.randn(2, 1, GH, device = DEV, dtype = torch.float32)
     graphs = []
-    # Dense forward first: bitsandbytes recasts Linear4bit.bias into new storage a prior graph would miss.
-    _dense_loss(mlp)  # grad on, the same path the training step takes
+    # Dense forward first: bitsandbytes recasts Linear4bit.bias into storage a prior graph would miss.
+    _dense_loss(mlp)
     biases = _biases(mlp)
 
     def backend(gm, example_inputs):
@@ -927,7 +922,7 @@ def test_gpt_oss_compiled_decode_follows_an_optimizer_step(replay):
 
 
 def test_gpt_oss_compiled_decode_after_an_adapter_cast_reads_the_new_weights():
-    # torch 2.11 does not recompile on the adapter dtype change: the op must resolve live pointers.
+    # torch 2.11 does not recompile on adapter dtype change: the op must resolve live pointers.
     from test_gpt_oss_routed_nf4 import H as GH
     from unsloth_zoo.temporary_patches import gpt_oss_routed as GR
     mlp = _gpt_oss_lora_mlp()
@@ -949,7 +944,7 @@ def test_gpt_oss_compiled_decode_after_an_adapter_cast_reads_the_new_weights():
 
 @pytest.mark.parametrize("lora", [False, True])
 def test_gpt_oss_compiled_decode_after_a_bias_recast_reads_the_new_biases(lora):
-    # Linear4bit.forward swaps in new bias storage on recast; compiled calls must not read the freed one.
+    # Linear4bit.forward swaps bias storage on recast; compiled calls must not read the freed one.
     from test_gpt_oss_routed_guards import _NF4MLP
     from test_gpt_oss_routed_nf4 import H as GH, _Experts
     from unsloth_zoo.temporary_patches import gpt_oss_routed as GR
@@ -987,7 +982,6 @@ def test_lora_pointer_table_h_matches_fp64(dtype, r, row_div):
     x = torch.randn(idx.numel() // row_div, K, generator = g).to(DEV)
     got = MR.routed_lora_h(x, idx, A, row_div)
     ref = torch.stack([A[i].double() @ x[p // row_div].double() for p, i in enumerate(idx.tolist())])
-    # fp32 accumulation over K = 200 products of exactly representable inputs.
     assert (got.double() - ref).abs().max().item() <= 1e-5 * max(1.0, ref.abs().max().item())
     with torch.no_grad():
         compiled = torch.compile(MR.routed_lora_h, fullgraph = True)
@@ -997,7 +991,6 @@ def test_lora_pointer_table_h_matches_fp64(dtype, r, row_div):
         assert MR.lora_pointer_table(A)[0] is table
         torch.testing.assert_close(MR.routed_lora_h(x, idx, A, row_div), got * 2, rtol = 1e-6, atol = 1e-6)
         assert torch.equal(compiled(x, idx, A, row_div), MR.routed_lora_h(x, idx, A, row_div))
-    # Unsupported tables (mixed dtype, non-contiguous): the stacked fallback, same values.
     mixed = [A[0], A[1].float() if dtype != torch.float32 else A[1].half()]
     assert MR.lora_pointer_table(mixed) is None
     assert MR.lora_pointer_table([torch.randn(K, 3, device = DEV).t()]) is None
@@ -1040,7 +1033,7 @@ def test_stacked_biases_are_read_live(mode, monkeypatch):
 
 
 def test_stash_lora_compiled_decode_follows_an_adapter_update(monkeypatch):
-    # BF16 here: PEFT flattens a raw stacked Params4bit to one expert, which the routed path declines.
+    # BF16: PEFT flattens a raw stacked Params4bit to one expert, which routing declines.
     peft = pytest.importorskip("peft")
     from unsloth_zoo.temporary_patches.moe_utils import patch_param_wrapper_for_moe
     monkeypatch.setenv("UNSLOTH_MOE_ROUTED_KERNEL", "1")
@@ -1097,7 +1090,6 @@ def test_stash_lora_compiled_decode_follows_an_adapter_update(monkeypatch):
 
 
 def test_non_per_expert_stash_keeps_the_current_path():
-    # 2D factors from a flattened-expert wrapper must be declined, not indexed out of range.
     ex = _make("silu")
     x, idx, w = _route(2)
     gu, dn = _lora(ex)
@@ -1117,7 +1109,7 @@ def _bf16_inputs(act, T, seed, lora, bias, e = E, h = H, i = I, top_k = 4):
     x, idx, w = _route(T, top_k = top_k, seed = seed, e = e, h = h)
     lo = _lora(ex, seed = seed) if lora else None
     if lora and act != "gptoss":
-        # A strided (transposed) LoRA B: the fused epilogue reads it by stride, no copy.
+        # A strided (transposed) LoRA B: the fused epilogue reads it by stride.
         f, s, sc, n = lo[1]
         lo = (lo[0], (f, s.transpose(1, 2).contiguous().transpose(1, 2), sc, n))
     if bias and act != "gptoss":
@@ -1132,7 +1124,7 @@ def _bf16_inputs(act, T, seed, lora, bias, e = E, h = H, i = I, top_k = 4):
 
 @pytest.mark.skipif(DT != torch.bfloat16, reason = "needs a bf16 base with an fp16 adapter")
 def test_fused_mixed_dtype_down_lora_keeps_the_activation_precision(monkeypatch):
-    # bf16 base, fp16 down adapter: rounding the activation through bf16 was ~50x the unfused error.
+    # bf16 base, fp16 down adapter: the activation must not be rounded through bf16.
     def mean_err(fused):
         monkeypatch.setenv("UNSLOTH_MOE_ROUTED_FUSED", "1" if fused else "0")
         errs = []
@@ -1154,7 +1146,6 @@ def test_fused_mixed_dtype_down_lora_keeps_the_activation_precision(monkeypatch)
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("T", [1, 3, 8])
 def test_fused_epilogues_match_reference(act, lora, bias, T, monkeypatch):
-    # Fused split-K / bias / LoRA B / act / routing-weight / top-k epilogues vs the torch glue they replace.
     gots, curs, refs = [], [], []
     for seed in SEEDS:
         ex, lo, args = _bf16_inputs(act, T, seed, lora, bias)
@@ -1212,7 +1203,7 @@ def test_fused_epilogues_fullgraph_and_cuda_graph(act, lora, monkeypatch):
         inductor = torch.compile(f, fullgraph = True)(*args[:3])
     assert sum(counters["graph_break"].values()) == 0
     fused = any("routed_bf16_gate_up_act" in c and "routed_bf16_down_sum" in c for c in graphs)
-    # Without LoRA a compiled call keeps the glue for Inductor to fuse; with LoRA it takes the fused ops.
+    # Without LoRA, compiled calls leave the glue to Inductor; with LoRA they use fused ops.
     assert fused == bool(lora)
     if lora:
         torch.testing.assert_close(compiled, eager, rtol = 1e-5, atol = 1e-5)
@@ -1240,7 +1231,7 @@ def test_fused_epilogues_fullgraph_and_cuda_graph(act, lora, monkeypatch):
 
 @pytest.mark.parametrize("split", [1, 3])
 def test_fused_epilogues_take_external_lora_h(split):
-    # A separate LoRA A kernel hands over H as [P, r] (or [S, P, r] partials) fp32.
+    # A separate LoRA A kernel hands over fp32 H as [P, r] or [S, P, r] partials.
     _, lo, args = _bf16_inputs("silu_interleaved", 4, 2, True, True)
     x, idx, w, w_gu, w_dn, b_gu, b_dn, code, interleaved = args[:9]
     (fa, fb, fs, _), (da, db, ds, _) = lo
@@ -1260,7 +1251,7 @@ def test_fused_epilogues_take_external_lora_h(split):
 @pytest.mark.parametrize("top_k", [1, 3, 6])
 @pytest.mark.parametrize("lora", [False, True])
 def test_fused_epilogues_odd_top_k(top_k, lora, monkeypatch):
-    # top-k below / not a power of two: the padded top-k lanes of the down epilogue must stay masked.
+    # Padded top-k lanes of the down epilogue must stay masked.
     gots, curs, refs = [], [], []
     for seed in SEEDS:
         ex, lo, args = _bf16_inputs("gelu", 5, seed, lora, True, top_k = top_k)
@@ -1275,7 +1266,6 @@ def test_fused_epilogues_odd_top_k(top_k, lora, monkeypatch):
 
 
 def _old_lora_delta(x_slots, idx, terms):
-    # The torch path the routed LoRA kernels replace: gather + bmm in the adapter dtype.
     delta = None
     for first, second, scaling in terms:
         h = torch.bmm(x_slots.to(first.dtype)[:, None, :], first[idx])
@@ -1289,7 +1279,6 @@ def _old_lora_delta(x_slots, idx, terms):
 @pytest.mark.parametrize("K,N,row_div", [(512, 2048, 1), (704, 1408, 8), (2880, 5760, 4), (5760, 2880, 2)])
 @pytest.mark.parametrize("cfg", [None, (64, 16, 4), (256, 4, 8)])
 def test_routed_lora_a_b_match_fp64(adt, r, K, N, row_div, cfg, monkeypatch):
-    # In place [E, in, r] reads: no worse than the gather + bmm path at any rank, dtype or K tail.
     if adt == torch.bfloat16 and not MR._bf16_supported(torch.device(DEV)):
         pytest.skip("bf16 needs sm80+")
     if cfg is not None:  # (BLOCK_K, BLOCK_R, num_warps): masked rank blocks, several K steps
@@ -1313,14 +1302,13 @@ def test_routed_lora_a_b_match_fp64(adt, r, K, N, row_div, cfg, monkeypatch):
     g_max, g_mean = _err(got - base, ref)
     o_max, o_mean = _err(old, ref)
     assert g_max <= 1.5 * o_max + 1e-6 and g_mean <= 1.05 * o_mean + 1e-7, (g_max, o_max, g_mean, o_mean)
-    torch._dynamo.reset()  # 144 cases share this lambda's code object: past 8 shapes dynamo refuses to recompile
+    torch._dynamo.reset()  # Cases share this lambda's code object, and past 8 shapes dynamo won't recompile.
     with torch.no_grad():
         compiled = torch.compile(lambda *a: MR.routed_lora_add(*a, row_div), fullgraph = True)
         assert torch.equal(compiled(base, x, idx, terms), got)
 
 
 def test_routed_lora_a_reads_strided_adapters_in_place():
-    # A transposed [E, r, in] storage and a non-unit-stride x row are read without a copy.
     g = torch.Generator().manual_seed(5)
     e, K, r, P = 6, 200, 5, 8
     a_t = torch.randn(e, r, K, generator = g).to(DEV)
@@ -1337,7 +1325,6 @@ def test_routed_lora_a_reads_strided_adapters_in_place():
 
 
 def test_routed_lora_cuda_graph_reads_live_adapters():
-    # A captured graph reads the adapters in place: an in-place update shows up on replay.
     g = torch.Generator().manual_seed(9)
     e, K, r, N, P, top_k = 8, 256, 16, 384, 8, 4
     first = torch.randn(e, K, r, generator = g).to(DT).to(DEV) * 0.05

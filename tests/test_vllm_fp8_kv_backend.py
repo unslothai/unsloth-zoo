@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FP8 KV cache with FlashInfer unusable: the pinned vLLM backend must accept an FP8 KV cache on the device."""
 import inspect
 import sys
 import types
@@ -84,7 +70,6 @@ def test_fp8_kv_branch_precedes_flash_attn_pin():
 
 
 def _pin_block():
-    """The `if _UNSLOTH_FLASHINFER_UNUSABLE:` backend pin block of load_vllm, compiled on its own."""
     import ast
     import textwrap
     tree = ast.parse(textwrap.dedent(inspect.getsource(vllm_utils.load_vllm)))
@@ -103,7 +88,7 @@ def _pin_block():
     ((9, 0), True, "FLASH_ATTN"),
 ])
 def test_fp8_kv_cache_always_gets_a_pin(monkeypatch, capability, fa_takes_fp8, expected):
-    # No pin below sm_89 let a spawned worker pick FlashInfer and kept the import block after return_args.
+    # With no pin below sm_89, a spawned worker could pick FlashInfer.
     _fake_cuda(monkeypatch, capability)
     _fake_fa_backend(monkeypatch, fa_takes_fp8)
     engine_args = {"kv_cache_dtype": "fp8"}

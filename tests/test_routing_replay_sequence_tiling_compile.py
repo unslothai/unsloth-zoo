@@ -1,23 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""Routing replay in a compiled tiled MoE block: torch.compile unrolls the tiles, so no Python global names the running
-tile at run time. The replay must still follow each tile's rows, with and without the tiles' checkpoints, in one graph
-and without a recompile per step. CPU only."""
 
 import importlib.util
 import os
@@ -38,7 +21,6 @@ PROMPT, COMPLETION = [5, 6, 7], [30, 31, 32, 33]
 
 
 class _Counter:
-    """Graphs compiled (a recompile adds one) on top of a real backend."""
 
     def __init__(self, backend):
         from torch._dynamo.testing import CompileCounterWithBackend
@@ -62,10 +44,8 @@ def _pristine_qwen3_moe():
 @pytest.fixture(autouse = True)
 def _fresh_dynamo(monkeypatch):
     monkeypatch.setattr(rr, "_VLLM_WEIGHTS_PACKED", False)  # another test may have built a packing engine
-    # Unrolled tiles: the default outside Unsloth's compiled blocks.
     monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "unroll")
-    # A block Dynamo traces whole: transformers' own forwards, not Unsloth's patched ones (they keep the experts
-    # eager, a graph break inside the tile).
+    # Patched eager experts would graph-break the tile, so use transformers'.
     for name, cls in vars(_pristine_qwen3_moe()).items():
         live = getattr(modeling_qwen3_moe, name, None)
         if isinstance(cls, type) and issubclass(cls, torch.nn.Module) and isinstance(live, type) and "forward" in vars(cls):
@@ -90,8 +70,7 @@ def _compile_blocks(model, backend, dynamic):
 
 
 def _r3_step(model, forced, ids, grad):
-    """(logits, grads, changed selections of the forward). Counted before backward: a tile's checkpoint
-    recompute routes again, and whether a compiled backend recomputes depends on the backend and torch."""
+    """Changed selections are counted before backward, whose recompute may route again."""
     rr._STATE.changed = None
     rr.record_routed_experts([_request(PROMPT, COMPLETION, forced.numpy())])
     if not grad:
@@ -113,7 +92,7 @@ def _r3_run(forced, compiled, grad, backend = "eager", dynamic = False, steps = 
     _tile(m)
     rr.reset_routing_replay()
     _install(m)
-    # The first replayed forward runs eagerly in the hook (it picks the router's weight formula).
+    # The first replayed forward is eager: the hook picks the weight formula.
     _r3_step(m, forced, PROMPT + COMPLETION, True)
     counter = _compile_blocks(m, backend, dynamic) if compiled else None
     out = []
@@ -126,20 +105,17 @@ def _r3_run(forced, compiled, grad, backend = "eager", dynamic = False, steps = 
 @pytest.mark.parametrize("grad", [False, True])
 @pytest.mark.parametrize("backend, dynamic", [("eager", False), ("aot_eager", False), ("aot_eager", True)])
 def test_r3_compiled_tiled_block_replays_like_eager(r3, monkeypatch, grad, backend, dynamic, packed):
-    # packed: the engine packs rollout weights, so the compiled hook traces the straight-through weights too.
     monkeypatch.setattr(rr, "_VLLM_WEIGHTS_PACKED", packed)
     natural, forced = _forced()
     eager, _ = _r3_run(forced, False, grad)
     compiled, counter = _r3_run(forced, True, grad, backend, dynamic)
     assert eager[-1][2] > 0
     for (logits_e, grads_e, changed_e), (logits_c, grads_c, changed_c) in zip(eager, compiled):
-        # The compiled tiles route to the rollout's experts: as many selections changed as eagerly.
         assert changed_c == changed_e
         torch.testing.assert_close(logits_c, logits_e, rtol = 1e-4, atol = 1e-5)
         if grad:
             for a, b in zip(grads_c, grads_e):
                 torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-5)
-    # fullgraph: no graph break; one graph for both blocks and every step.
     assert counter.frames == 1
 
 
@@ -161,7 +137,6 @@ def test_r3_compiled_tiled_block_does_not_recompile_per_length(r3):
         logits.float().pow(2).mean().backward()
         assert rr.routing_replay_stats()["changed_selections"] > 0
         frames.append(counter.frames)
-    # One graph per tile count (unrolled); a length seen before compiles nothing new.
     assert frames[3:] == [frames[2]] * 2, frames
 
 
@@ -187,12 +162,11 @@ def _r2_run(compiled, backend = "eager"):
     _rollout(model)
     input_ids = torch.tensor([[PAD_ID, PAD_ID, 5, 6, 7, 30, 31, 32], [8, 9, 10, 11, 40, 41, 42, 43]])
     mask = (input_ids != PAD_ID).long()
-    # The first replayed forward runs eagerly in the hook (it picks the router's weight formula).
     _r2_cycle(model, input_ids, mask, False)
     counter = _compile_blocks(model, backend, False) if compiled else None
     out = _r2_cycle(model, input_ids, mask, True)
     if compiled:
-        assert counter.frames <= 2  # one graph per grad mode
+        assert counter.frames <= 2
     return out
 
 

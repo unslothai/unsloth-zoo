@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A GGUF repo with no tokenizer files must give the CPU backend a working tokenizer.
-
-Such repos (unsloth/Qwen3-0.6B-GGUF) ship config.json next to the .gguf files, whose metadata holds the tokenizer.
-Loaded without `gguf_file`, transformers 5 builds an empty tokenizer from config.json (vocab 1, so every forward fails
-on 0 tokens) and 4.57 raises. The CPU loader now reads the tokenizer from the GGUF when the repo has none.
-"""
+"""A GGUF-only repo needs its tokenizer read from the GGUF: transformers 5 builds an empty one."""
 
 import json
 import os
@@ -44,13 +26,11 @@ def _bytes_to_unicode():
 
 
 def write_tiny_gguf_repo(folder, arch = "qwen3", name = "tiny.gguf"):
-    """config.json + a float32 GGUF whose metadata holds a byte-level BPE tokenizer: a GGUF repo with no tokenizer
-    files. Returns the vocabulary size."""
     gguf = pytest.importorskip("gguf")
     import numpy as np
 
     hidden, inter, heads, kv = 16, 32, 2, 1
-    # transformers reads no qwen3 key_length from a GGUF, so its head_dim stays at the default 128.
+    # transformers reads no qwen3 key_length from a GGUF, so head_dim stays at the default 128.
     head_dim = 128 if arch == "qwen3" else hidden // heads
     tokens = _bytes_to_unicode() + ["Ġt", "he", "<|endoftext|>"]
     vocab = len(tokens)
@@ -122,7 +102,6 @@ def write_tiny_gguf_repo(folder, arch = "qwen3", name = "tiny.gguf"):
 
 
 def _as_hub_cache(folder, cache_dir, repo_id = "unsloth-test/tiny-GGUF"):
-    """The folder as a cached Hub snapshot of `repo_id`, so a repo-id load resolves offline."""
     repo = Path(cache_dir) / ("models--" + repo_id.replace("/", "--"))
     snapshot = repo / "snapshots" / ("0" * 40)
     snapshot.mkdir(parents = True)
@@ -161,9 +140,7 @@ def test_gguf_only_folder_gets_the_gguf_tokenizer(tmp_path, capsys, arch):
 
 @pytest.fixture
 def hub_offline(monkeypatch):
-    """Offline whatever ran earlier in the worker: transformers 4.x looks up adapter_config.json with only the token,
-    reads the flag once at import, and huggingface_hub < 1.0 enforces it only in sessions built after it is set. The
-    online session made first is the order that sent this made-up repo id to the Hub (401 / 404)."""
+    """huggingface_hub < 1.0 enforces offline mode only in sessions built after the flag is set."""
     import huggingface_hub.constants
 
     try:
@@ -182,7 +159,7 @@ def hub_offline(monkeypatch):
         reset_sessions()
     yield
     if reset_sessions is not None:
-        reset_sessions()  # the next session is built once the flag is back
+        reset_sessions()
 
 
 def test_gguf_only_repo_id_gets_the_gguf_tokenizer(tmp_path, monkeypatch, hub_offline):
@@ -221,8 +198,6 @@ def test_a_repo_with_tokenizer_files_keeps_its_own(tmp_path, monkeypatch):
 
 
 def test_adapter_saved_without_tokenizer_on_a_gguf_only_base(tmp_path, capsys):
-    """Reloading an adapter saved with no tokenizer files falls back to its base's tokenizer: on a GGUF-only base that
-    must come from the GGUF (transformers 5 built an empty vocab-1 tokenizer from config.json, 4.57 raised)."""
     from peft import LoraConfig, get_peft_model
 
     base = tmp_path / "base"

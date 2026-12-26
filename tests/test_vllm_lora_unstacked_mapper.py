@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GPU-free tests: vLLM >= 0.25.0 stacked maps break fused projections (GRPO IndexError); renames
-via get_unstacked_mapper (0.25.0-0.28.x) or get_rename_mapper (0.29.0+), else clear the field."""
+"""vLLM >= 0.25.0 stacked maps break fused projections (GRPO IndexError)."""
 
 import dataclasses
 import types
@@ -25,13 +11,13 @@ import unsloth_zoo.vllm_lora_worker_manager as wm
 
 
 class _StackedMapper:
-    """Fake vLLM 0.25.0 - 0.28.x WeightsMapper exposing get_unstacked_mapper()."""
+    """vLLM 0.25.0-0.28.x WeightsMapper"""
 
     method_name = "get_unstacked_mapper"
 
     def __init__(self):
         self.calls = 0
-        self.unstacked = object()  # distinct sentinel returned by the method
+        self.unstacked = object()
 
     def get_unstacked_mapper(self):
         self.calls += 1
@@ -39,10 +25,10 @@ class _StackedMapper:
 
 
 class _RenameMapper(_StackedMapper):
-    """Fake vLLM >= 0.29.0 WeightsMapper: the helper is get_rename_mapper()."""
+    """vLLM >= 0.29.0 renamed the helper to get_rename_mapper()."""
 
     method_name = "get_rename_mapper"
-    get_unstacked_mapper = None  # gone in 0.29.0
+    get_unstacked_mapper = None
 
     def get_rename_mapper(self):
         self.calls += 1
@@ -51,7 +37,6 @@ class _RenameMapper(_StackedMapper):
 
 @dataclasses.dataclass
 class _FieldOnlyMapper:
-    """A future vLLM that renames the helper again but keeps the field."""
 
     orig_to_new_stacked: dict
     orig_to_new_substr: dict
@@ -71,7 +56,6 @@ class _FakePEFTHelper:
 
 
 def _make_recording_lora_model_cls(record, *, new_signature):
-    """Fake _lora_model_cls recording kwargs; new_signature adds model_vocab_size (newer vLLM)."""
     if new_signature:
         def _loader(lora_model_id, peft_helper, dtype, weights_mapper,
                     tensors=None, lora_dir=None, device=None,
@@ -95,7 +79,6 @@ def _make_recording_lora_model_cls(record, *, new_signature):
 
 
 def _make_manager(record, *, mapper, set_mapper_attr=True, new_signature=True):
-    """Construct a WorkerLoRAManager via __new__ with only what _load_adapter reads."""
     mgr = object.__new__(wm.WorkerLoRAManager)
 
     model = types.SimpleNamespace(supported_lora_modules=[], packed_modules_mapping={})
@@ -129,7 +112,6 @@ def _checkpoint_request():
 
 @pytest.fixture(autouse=True)
 def _patch_vllm_helpers(monkeypatch):
-    """Swap in fakes for the vLLM helpers _load_adapter calls, GPU/vLLM-free."""
     monkeypatch.setattr(wm, "PEFTHelper", _FakePEFTHelper, raising=False)
     monkeypatch.setattr(wm, "get_adapter_absolute_path", lambda p: p, raising=False)
     monkeypatch.setattr(wm, "LoRAModel", types.SimpleNamespace, raising=False)
@@ -182,7 +164,6 @@ def test_rename_mapper_wins_when_both_helpers_exist():
 
 
 def test_stacked_field_is_cleared_when_no_helper_exists():
-    # Belt and braces for a third rename: strip orig_to_new_stacked ourselves and leave every other mapping untouched.
     record = {}
     mapper = _FieldOnlyMapper(
         orig_to_new_stacked={".q_proj": (".qkv_proj", "q")},
@@ -199,7 +180,6 @@ def test_stacked_field_is_cleared_when_no_helper_exists():
 
 
 def test_legacy_mapper_without_unstack_is_forwarded_unchanged():
-    # vLLM < 0.25.0: no helper and no stacked field -> pass through intact
     record = {}
     legacy_mapper = object()
     mgr = _make_manager(record, mapper=legacy_mapper)

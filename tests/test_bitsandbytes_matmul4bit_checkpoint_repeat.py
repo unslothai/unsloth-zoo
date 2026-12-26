@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -59,7 +46,6 @@ def _setup():
 
 
 class _Without:
-    """``inner`` with some attributes hidden (None) or replaced."""
 
     def __init__(self, inner, **override):
         self._inner, self._override = inner, override
@@ -73,7 +59,7 @@ class _Without:
 
 
 def _hide_hook_getter(monkeypatch):
-    # Emulate torch < 2.8: hide the getter from the patch module only (torch's own checkpoint still needs it).
+    # Emulate torch < 2.8 in the patch module only: torch's checkpoint still needs the getter.
     import torch.utils.checkpoint as checkpoint_module
     autograd = _Without(torch._C._autograd, _top_saved_tensors_default_hooks = None)
     monkeypatch.setattr(bnb_patches, "torch", _Without(torch, _C = _Without(torch._C, _autograd = autograd)))

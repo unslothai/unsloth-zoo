@@ -1,5 +1,5 @@
-"""PyAV 19 removed the metadata_errors kwarg that torchvision.io.read_video passes to av.open; _read_video_torchvision
-is both a primary backend and last resort, so video broke."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""PyAV 19 removed the metadata_errors kwarg that torchvision.io.read_video passes to av.open."""
 
 import pytest
 
@@ -104,5 +104,5 @@ def test_a_late_segment_seeks_instead_of_decoding_from_the_start(monkeypatch, tm
     monkeypatch.setattr(av, "open", lambda *a, **k: _Counting(real_open(*a, **k)))
     video, _ = vision_utils._read_video_pyav(str(path), 55.0, 56.0)
     assert video.shape[0] == 11
-    # 60 s at 10 fps with a keyframe every 2.5 s: seeking lands within one GOP of 55 s.
+    # Keyframes are 2.5 s apart, so seeking lands within one GOP of 55 s.
     assert len(decoded) < 60, f"decoded {len(decoded)} frames for a 1 s segment at 55 s"

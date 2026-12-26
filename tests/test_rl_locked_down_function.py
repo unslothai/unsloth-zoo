@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 
@@ -26,25 +13,23 @@ BLOCKED = [
     ("eval", 'def matmul(A, B):\n    return eval("1+1")\n', NameError),
     ("subprocess", "def matmul(A, B):\n    import subprocess\n    return subprocess.run\n", ImportError),
     ("socket", "def matmul(A, B):\n    import socket\n    return socket.socket()\n", ImportError),
-    # The dunder is a string constant, so the AST check misses it; the case still fails because getattr is not in the allowlist at all.
     ("getattr", 'def matmul(A, B):\n    return getattr(A, "__class__")\n', NameError),
     # Both are needed: the private rule catches random._os; only the facade stops typing.sys.
     ("random._os", 'def matmul(A, B):\n    import random\n    return random._os.system("echo pwned")\n', RuntimeError),
     ("typing.sys", 'def matmul(A, B):\n    import typing\n    return typing.sys.modules["os"].getpid()\n', AttributeError),
-    # attrgetter takes a dotted string, so it walks dunders the AST check never sees; the member is denied while operator itself stays allowed.
+    # attrgetter's dotted string walks dunders the AST check never sees.
     ("operator.attrgetter", 'def matmul(A, B):\n    import operator\n    return operator.attrgetter("__class__.__bases__")(1)\n', AttributeError),
     ("operator.methodcaller", 'def matmul(A, B):\n    import operator\n    return operator.methodcaller("__str__")(1)\n', AttributeError),
     ("enum.global_enum", 'def matmul(A, B):\n    import enum\n    return enum.global_enum(enum.IntEnum("Hijack", {"len": 7}, module = "builtins"))\n', AttributeError),
-    # pickle_by_enum_name(member, proto) returns (getattr, ...): the real getattr then walks __self__ to builtins.__import__.
+    # pickle_by_enum_name returns the real getattr, which can reach __import__.
     ("enum.pickle_by_enum_name", 'def matmul(A, B):\n    import enum, re\n    g = enum.pickle_by_enum_name(re.IGNORECASE, 2)[0]\n    return g(g(g, "__self__"), "__import__")("os").getpid()\n', AttributeError),
     ("from enum import pickle_by_enum_name", 'def matmul(A, B):\n    from enum import pickle_by_enum_name\n    return pickle_by_enum_name\n', ImportError),
-    # get_field resolves dotted names to objects (real __import__); str.format returns text.
     ("string.Formatter", 'def matmul(A, B):\n    import string\n    q = string.Formatter()\n    return q.get_field("0.get_field.__globals__[__builtins__][__import__]", (q,), {})[0]\n', ImportError),
 ]
 
 
 def test_typing_get_type_hints_is_denied():
-    # Annotations are compiled to strings and get_type_hints evaluates them, so this runs without any dunder appearing in the source.
+    # get_type_hints evaluates string annotations, hiding dunders from the source.
     source = (
         "def matmul(A, B):\n"
         "    import typing\n"
@@ -52,14 +37,12 @@ def test_typing_get_type_hints_is_denied():
         '        x: "__import__(chr(111)+chr(115)).system(chr(88))"\n'
         "    return typing.get_type_hints(C)\n"
     )
-    # Refused at compile time now, before get_type_hints would raise AttributeError.
     with pytest.raises((AttributeError, RuntimeError)):
         create_locked_down_function(source)([], [])
 
 
 def test_typing_forward_ref_evaluators_are_denied():
-    # ForwardRef.evaluate and evaluate_forward_ref are one evaluator, made public in 3.14; on 3.13 the private _evaluate
-    # is caught by the private-attribute rule, and this package supports 3.14, so the names are denied on every version.
+    # Python 3.14 makes the evaluator public, so these names are denied on every version.
     for source in (
         'def matmul(A, B):\n    import typing\n    return typing.ForwardRef("1+1")\n',
         'def matmul(A, B):\n    import typing\n    return typing.evaluate_forward_ref\n',
@@ -100,14 +83,12 @@ def test_allowlisted_dotted_submodule_works_both_forms():
 
 
 def test_private_attribute_access_is_rejected():
-    # Single underscore, not two: private attributes reach modules and internals just as well as dunders do.
     source = "def matmul(A, B):\n    import abc\n    return abc.ABCMeta._abc_impl\n"
     with pytest.raises(RuntimeError):
         create_locked_down_function(source)([], [])
 
 
 def test_underscore_locals_are_still_allowed():
-    # The Name check stays at two underscores, so ordinary throwaway and private-ish locals keep working.
     source = (
         "def strategy(board):\n"
         "    _total = 0\n"
@@ -140,7 +121,6 @@ def test_rest_of_enum_still_works():
 
 
 def test_operator_itemgetter_still_works():
-    # itemgetter is what generated sorting code reaches for and takes an index rather than an attribute path, so only attrgetter and methodcaller are denied.
     source = (
         "def strategy(board):\n"
         "    import operator\n"
@@ -190,7 +170,6 @@ def test_positional_defaults_survive_lockdown():
 
 
 def test_keyword_only_defaults_survive_lockdown():
-    # A literal keyword-only default passes validation, so the locked down function must keep it; otherwise calling it raises TypeError.
     fn = create_locked_down_function("def strategy(board, *, depth = 3):\n    return depth\n")
     assert fn.__kwdefaults__ == {"depth": 3}
     assert fn([[0]]) == 3
@@ -258,7 +237,7 @@ def test_functools_reduce_still_works():
 
 
 def test_frame_traversal_is_denied():
-    # gi_frame.f_back chains reach the trusted caller's builtins; no name rule catches it.
+    # gi_frame.f_back reaches the caller's builtins.
     source = (
         "def matmul(A, B):\n"
         "    holder = []\n"

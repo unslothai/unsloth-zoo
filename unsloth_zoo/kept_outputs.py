@@ -1,25 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Outputs of expensive frozen ops, kept in free host RAM from a checkpointed layer's first pass for its replay.
-
-A frozen op gives the same bytes in the replay and its backward does not read its output, so gradients are those of a full
-replay. `keep` in the first pass, `take` in the replay, both from custom ops at run time, so compiled layers keep their
-graphs. Off until training_step calls `step_begin`; stays on only when timed steps got faster.
-UNSLOTH_GC_KEEP_OUTPUTS=0 turns it off, =1 skips the timing (the RAM and VRAM checks stay)
-and turns it on beyond measured_platform()."""
+"""Keeps frozen ops' outputs in host RAM for the checkpoint replay; training_step must call step_begin."""
 
 __all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
 
@@ -46,7 +27,7 @@ _QUIET = 0.05
 
 @functools.lru_cache(maxsize = None)
 def measured_platform():
-    """Linux with one NVIDIA card. Windows, WSL, ROCm, several cards or processes need the switch until runs are measured there."""
+    """Windows, WSL, ROCm and several cards or processes are unmeasured and need UNSLOTH_GC_KEEP_OUTPUTS=1."""
     if sys.platform != "linux" or "microsoft" in platform.release().lower():
         return False
     if (os.environ.get("WORLD_SIZE") or "1").strip() != "1":
@@ -56,7 +37,7 @@ def measured_platform():
 
 
 def _trimmed(seconds):
-    """Without the slowest quarter: pauses of the system."""
+    """Drops the slowest quarter: pauses of the system."""
     return sorted(seconds)[:len(seconds) - len(seconds) // 4]
 
 
@@ -116,7 +97,7 @@ class _Cuda:
         return None if block is None else (block, ready, epoch)
 
     def give(self, device, block, event, epoch):
-        # From __del__ too, which the garbage collector may run while this thread holds the pool's lock: only queue it.
+        # __del__ may run in the garbage collector while this thread holds the pool's lock: only queue the block.
         from .saved_attention import _HOST_RETURNS
         _HOST_RETURNS.append((device.index, block, event, epoch))
 
@@ -132,7 +113,7 @@ class _Cuda:
         return event
 
     def to_card(self, host, device, after):
-        # Allocated on the compute stream, which reads it; the copy waits for that stream's earlier users of the block.
+        # Allocated on the compute stream, which reads it; the copy waits for the block's earlier users there.
         x = torch.empty(host.shape, dtype = host.dtype, device = device)
         stream = self._stream(device, "in")
         stream.wait_stream(torch.cuda.current_stream(device))
@@ -272,7 +253,7 @@ class _State:
 
     def _limits(self, device):
         if self.kinds is None:
-            # Beside a step's own peak: two layers' outputs, waiting for their copy in forward, loaded in backward.
+            # Room beside a step's own peak for two layers' outputs: awaiting copy in forward, loaded in backward.
             room = _DEVICE.free_vram(device) - _DEVICE.peak_over_now(device) - _VRAM_MARGIN
             self.kinds = tuple(k for k in self.allowed if self.layer[k])
             while self.kinds and 2 * sum(self.layer[k] for k in self.kinds) > room:
@@ -280,14 +261,14 @@ class _State:
                 self.kinds = self.kinds[:-1]
         if self.load_oom:
             self.kinds, self.load_oom = self.kinds[:-1], False
-        # Page-locked blocks cannot be swapped out, other memory is instead, and then counts as free RAM: it is not.
+        # Page-locked blocks push other memory to swap, which then wrongly counts as free RAM.
         swapped = _swap_used()
         self.swap_low = swapped if self.swap_low is None else min(self.swap_low, swapped)
         if swapped > self.swap_low:
             KEPT_OUTPUT_STATS["swapped_most"] = max(KEPT_OUTPUT_STATS["swapped_most"], swapped - self.swap_low)
         room, limits = int(_DEVICE.free_ram()) - (swapped - self.swap_low), {}
         for kind in self.kinds:
-            # A longer batch may take a quarter more than the last one; pooled blocks are an eighth larger at most.
+            # A longer batch may take a quarter more than the last; pooled blocks are at most an eighth larger.
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
             room -= limits[kind] * 9 // 8
         if not any(limits.values()):
@@ -394,8 +375,7 @@ def linear_kind(outputs, inputs):
 
 
 def keep(kind, tensors, returned = True):
-    """`returned`: the caller may write into the outputs (a compiled layer adds the LoRA product in place) before the side
-    stream has read them, so a snapshot is copied."""
+    """returned: the caller may write into the outputs before the side stream reads them, so a snapshot is copied."""
     state = _STATE
     if state.phase == "off" or _setting() == "off":
         return
@@ -408,7 +388,7 @@ def keep(kind, tensors, returned = True):
     if kept is None:
         kept = frame.outputs = _Kept(state.newest)
         state.newest = weakref.ref(kept)
-        # Not more than two layers' outputs wait on the card for their copy.
+        # At most two layers' outputs wait on the card for their copy.
         while len(state.pending) >= 2:
             waiting = state.pending.popleft()()
             if waiting is not None:
@@ -440,7 +420,7 @@ def keep(kind, tensors, returned = True):
 
 
 def take(kind, shapes, dtype):
-    """Replay of a checkpoint: the first pass's outputs of this op call as `_Saved`s, or None to run the op."""
+    """In a replay, the first pass's outputs of this op call as `_Saved`s, or None to run the op."""
     if _STATE.phase == "off" and _STATE.steps == 0:
         return None
     frame, replaying = _frame()

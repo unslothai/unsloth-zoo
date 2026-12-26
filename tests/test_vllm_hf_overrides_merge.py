@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""load_vllm merges hf_overrides: the torchao online FP8 fallback keeps model overrides such as Inkling 2's."""
 
 import os
 import sys
@@ -56,13 +41,12 @@ def _engine_args(monkeypatch, config, capability, **kwargs):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: capability)
     monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda *a, **k: True)
     monkeypatch.setattr(vllm_utils, "get_mem_info", lambda: (179 * 1024**3, 180 * 1024**3))
-    # CPU runners have no CUDA device for the online FP8 router to read; give it the mocked card.
     route = vllm_utils._get_vllm_online_fp8_quantization
     monkeypatch.setattr(
         vllm_utils, "_get_vllm_online_fp8_quantization",
         lambda mode, methods = None, device_capability = capability: route(mode, methods, device_capability),
     )
-    # The installed vLLM may predate 0.35's native Inkling 2; only the engine args are under test.
+    # The installed vLLM may predate 0.35's native Inkling 2 support.
     monkeypatch.setattr(vllm_utils, "inkling2_vllm_refusal", lambda *a, **k: None)
     return vllm_utils.load_vllm(
         model_name = "unsloth/Qwen2.5-0.5B-Instruct", config = config, max_seq_length = 2048,

@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fused lm_head+CE route census per installed transformers: hook, regex/ast or None (full logits);
-fresh process for the import hook; --update writes tests/fused_ce_coverage.json."""
 import argparse
 import importlib
 import inspect
@@ -39,7 +24,7 @@ def _modeling_modules():
 
 
 def _apply_temporary_patches():
-    # What `import unsloth` runs at init: wrappers installed here must stay transparent to the compiler.
+    # Wrappers installed here must stay transparent to the compiler.
     from unsloth_zoo.temporary_patches.common import TEMPORARY_PATCHES
     for patch in list(TEMPORARY_PATCHES):
         try:
@@ -62,12 +47,12 @@ def census():
     os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
     warnings.filterwarnings("ignore")
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import conftest  # CPU CI: the same device-type preload the test session uses
+    import conftest
     if not conftest._has_real_accelerator():
         conftest._preload_real_device_type()
     import importlib.util
     if importlib.util.find_spec("unsloth") is None:
-        # CI lanes install unsloth best-effort; unsloth_zoo only checks that the package can be found.
+        # CI may lack unsloth; unsloth_zoo only checks that the package can be found.
         import importlib.machinery, types
         stub = types.ModuleType("unsloth")
         stub.__spec__ = importlib.machinery.ModuleSpec("unsloth", None)
@@ -82,18 +67,16 @@ def census():
         try:
             modules[name] = importlib.import_module(name)
         except Exception:
-            continue  # optional dependency missing; not a fusion question
+            continue
     _apply_temporary_patches()
 
     routes, unfused_targets, candidates = {}, [], []
     for name, module in modules.items():
         for attr, cls in vars(module).items():
-            # The compiler fuses GenerationMixin classes; the hook also takes every *ForCausalLM.
             if not (isinstance(cls, type) and cls.__module__ == name and "forward" in dir(cls)
                     and (issubclass(cls, GenerationMixin) or attr.endswith("ForCausalLM"))):
                 continue
             try:
-                # The compiler reads the same source, following __wrapped__.
                 source = inspect.getsource(cls.forward)
             except (OSError, TypeError):
                 continue
@@ -118,7 +101,6 @@ def census():
 
 
 def load_baseline(path = BASELINE):
-    """{version: {"fused": set, "unfused_targets": set}} from the range-compressed json."""
     data = json.load(open(path))
     versions = data["versions"]
     index = {v: i for i, v in enumerate(versions)}
@@ -177,4 +159,4 @@ if __name__ == "__main__":
         save_baseline(per_version)
     print(json.dumps(result))
     sys.stdout.flush()
-    os._exit(0)  # skip interpreter teardown of ~400 imported modeling modules
+    os._exit(0)
