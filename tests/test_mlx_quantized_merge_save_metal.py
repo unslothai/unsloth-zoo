@@ -219,7 +219,11 @@ def test_merged_16bit_unpacks_hadamard_layers_to_the_dense_layers_they_compute(t
     assert json.loads((tmp_path / "config.json").read_text()) == {
         "model_type": "qwen3_5", "architectures": ["Qwen3_5ForConditionalGeneration"],
         "text_config": {"hidden_size": 1024}, "image_token_id": 7}
-    assert [type(m) for m in (model.proj, model.embed, model.adapted)] == [nn.Linear, nn.Embedding, nn.Linear]
+    assert [type(m) for m in (model.proj, model.embed, model.adapted)] == [
+        pack.HadamardQuantizedLinear, pack.HadamardQuantizedEmbedding, LoRAHadamardLinear]
+    assert all(mx.array_equal(expected, actual).item() for expected, actual in zip(want, forward()))
+    model.proj, model.embed, model.adapted = nn.Linear(1024, 256, bias=False), nn.Embedding(300, 1024), nn.Linear(1024, 128, bias=False)
+    model.load_weights(str(tmp_path / "model.safetensors"))
     for expected, actual in zip(want, forward()):
         expected, actual = expected.astype(mx.float32), actual.astype(mx.float32)
         assert (mx.abs(actual - expected).max() / mx.abs(expected).max()).item() < 2e-3
@@ -559,9 +563,12 @@ def test_scaled_nvfp4_save_merged_model_roundtrip(tmp_path):
     save_merged_model(reloaded, tok, tmp_path / "merged_16bit", dequantize=True)
     dense_cfg = json.loads((tmp_path / "merged_16bit" / "config.json").read_text())
     assert "quantization" not in dense_cfg
-    assert type(rblk.dense) is nn.Linear and type(rblk.switch) is VlmSwitchLinear
-    assert mx.allclose(rblk.dense(x_d), q_d, atol=5e-2, rtol=2e-2)
-    assert mx.allclose(rblk.switch(x_s, idx), q_s, atol=5e-2, rtol=2e-2)
+    assert type(rblk.dense) is ScaledQuantizedLinear and type(rblk.switch) is ScaledQuantizedSwitchLinear
+    dense = _skeleton()
+    dense.load_weights(str(tmp_path / "merged_16bit" / "model.safetensors"))
+    dense = dense.model.layers[0]
+    assert mx.allclose(dense.dense(x_d), q_d, atol=5e-2, rtol=2e-2)
+    assert mx.allclose(dense.switch(x_s, idx), q_s, atol=5e-2, rtol=2e-2)
 
 
 def test_dequantized_save_densifies_mlx_vlms_own_quantized_experts(tmp_path):
