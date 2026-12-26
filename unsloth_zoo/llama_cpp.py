@@ -4928,17 +4928,61 @@ def _has_mtp_weight_tensors(input_folder, num_layers):
     return False
 
 
-def _converter_supports_no_mtp(converter_location):
+def _converter_supports_option(converter_location, option):
     try:
         source = Path(converter_location).read_bytes()
-    # An unreadable path cannot prove support; returning False just omits --no-mtp.
+    # An unreadable path cannot prove support; returning False just omits the option.
     except (OSError, TypeError, ValueError):
         return False
     return re.search(
-        rb"parser\.add_argument\([^)]*[\"']--no-mtp[\"']",
+        rb"parser\.add_argument\([^)]*[\"']" + re.escape(option.encode()) + rb"[\"']",
         source,
         flags = re.DOTALL,
     ) is not None
+
+
+def _converter_supports_no_mtp(converter_location):
+    return _converter_supports_option(converter_location, "--no-mtp")
+
+
+def _sentence_transformers_dense(input_folder, architecture):
+    """`{folder: config and type}` of a sentence-transformers model's Dense layers, less LFM2's (always written)."""
+    def _read(*path):
+        with open(os.path.join(input_folder, *path), "r", encoding = "utf-8") as f:
+            return json.load(f)
+    try:
+        return {
+            module["path"]: {**_read(module["path"], "config.json"), "type": module["type"]}
+            for module in _read("modules.json")
+            if module["type"].endswith(".Dense")
+            and not (module["path"] == "1_Dense" and str(architecture).startswith("Lfm2"))
+        }
+    except Exception:
+        return {}
+
+
+def _converter_keeps_dense(input_folder, dense, config, converter_location):
+    """Can the converter write these Dense layers, all of them and as they are?"""
+    # It skips a bias, activation or residual without a word, and llama.cpp's vectors have the encoder's width.
+    old_name = "sentence_transformers.models.Dense"
+    return (
+        config.get("architectures") == ["Gemma3TextModel"]
+        and list(dense) == ["2_Dense", "3_Dense"]
+        and dense["3_Dense"].get("out_features") == config.get("hidden_size")
+        and all(
+            layer.get("bias") is False
+            and not layer.get("use_residual")
+            and str(layer.get("activation_function")).endswith(".Identity")
+            and os.path.isfile(os.path.join(input_folder, path, "model.safetensors"))
+            for path, layer in dense.items()
+        )
+        and _converter_supports_option(converter_location, "--sentence-transformers-dense-modules")
+        # Until April 2026 the converter knew only the type name that sentence-transformers wrote before 5.4.
+        and (
+            all(layer["type"] == old_name for layer in dense.values())
+            or f'== "{old_name}"'.encode() not in Path(converter_location).read_bytes()
+        )
+    )
 
 
 def _find_bitsandbytes_quantization(config, _path = "config.json"):
@@ -6052,6 +6096,16 @@ def convert_to_gguf(
             )
     pass
 
+    # llama.cpp leaves these layers out by default, but fine-tuning trains them with the encoder.
+    _dense = _sentence_transformers_dense(input_folder, _architecture)
+    _keep_dense = _converter_keeps_dense(input_folder, _dense, config_file, converter_location)
+    if _dense and not _keep_dense:
+        print(
+            f"Unsloth: The GGUF will not hold this model's Dense layers ({', '.join(_dense)}), so its embeddings "
+            f"will differ from the model's. Only EmbeddingGemma's are kept, if they have no bias, activation or "
+            f"residual, by a recent llama.cpp converter."
+        )
+
     all_output_files = []
     # The read-back treats an optional run's failure as a text-only downgrade.
     verify_groups = []
@@ -6122,6 +6176,8 @@ def convert_to_gguf(
             }
         if _no_mtp:
             args["--no-mtp"] = ""
+        if _keep_dense:
+            args["--sentence-transformers-dense-modules"] = ""
         runs_to_do.append((args, final_output, "model", True))
 
     # A bare --outfile lands in the CWD, which on Windows is often not writable.
@@ -6576,6 +6632,11 @@ def quantize_gguf(
                 text = stream if isinstance(stream, str) else stream.decode("utf-8", errors="replace")
                 text = text.strip()
                 if text: details += f"\n--- llama-quantize {label} ---\n{text}"
+            if "importance matrix for tensor dense_" in details and "dense_[23]" not in arguments:
+                # An imatrix has no data for an embedding model's Dense layers, and the smallest types need it.
+                arguments = f'--tensor-type "dense_[23]=Q8_0" {arguments}'
+                command = f"{_quote(newer_quantizer or quantizer_location)} {arguments}"
+                continue
             too_old = "unknown model architecture" in details
             if too_old and newer_quantizer is None:
                 newer_quantizer = _newer_quantizer(quantizer_location)
