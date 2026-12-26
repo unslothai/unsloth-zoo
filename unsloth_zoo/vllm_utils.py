@@ -11217,11 +11217,14 @@ def _merged_rollout_exact_fold(state, adapter):
     ]
     state.exact_targets = targets
     state.fixup = exact_fold(targets, stream = state.stream)
-    _merged_rollout_log_once(
-        f"Unsloth: exact merged rollout restores {state.fixup['bad']:,} of {state.fixup['elements']:,} weights "
-        f"({100 * state.fixup['bad'] / max(state.fixup['elements'], 1):.2f}%) from a "
-        f"{state.fixup.get('store_bytes', 0) / 2**20:.1f} MB host store."
-    )
+    if state.fixup["bad"] and "exact restore" not in _MERGED_ROLLOUT_LOGGED:
+        # Once per process: the numbers change with every step.
+        _MERGED_ROLLOUT_LOGGED.add("exact restore")
+        print(
+            f"Unsloth: exact merged rollout restores {state.fixup['bad']:,} of {state.fixup['elements']:,} weights "
+            f"({100 * state.fixup['bad'] / max(state.fixup['elements'], 1):.2f}%) from a "
+            f"{state.fixup.get('store_bytes', 0) / 2**20:.1f} MB host store."
+        )
 pass
 
 
