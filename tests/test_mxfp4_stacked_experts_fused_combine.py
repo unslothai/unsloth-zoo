@@ -2,10 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Mxfp4StackedExperts combines expert outputs with the Triton weighted_unpermute: same bits for the output and the
-input / LoRA grads as the eager [T, top_k, H] fp32 product, a routing-weight grad, and no fp32 [T, top_k, H] tensor
-saved for backward."""
-
 import pytest
 import torch
 

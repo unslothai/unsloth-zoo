@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""LoRA training on a frozen 4-bit / packed GGUF base unpacks every weight twice per step (forward and input gradient).
-While Trainer.train runs and RAM is free, each layer keeps the weight it unpacked instead, from its third forward on: the
-steps before show how much RAM is free at their peak. Rollout packs (dense_decode.py) and these weights together take at
-most _KEPT_RAM_SHARE of the free RAM; these weights leave training_ram_reserve() free at the peak of a step."""
+"""Keeps unpacked frozen 4-bit / GGUF weights between training steps while RAM is free."""
 
 import functools
 import os
@@ -37,11 +21,11 @@ __all__ = ["kept_training_weights", "ENGAGED"]
 
 ENGAGED = [0]
 
-_WATCHED_FORWARDS = 2  # of one layer: a second forward of the same step (checkpoint recompute, rejected answers) counts
+_WATCHED_FORWARDS = 2  # per layer; a second forward of the same step (checkpoint recompute) counts
 
 
 def _wanted(kind):
-    """bitsandbytes unpacks nf4 so fast on Linux that keeping it gains 0 to 6% of a step: not worth 2 to 4 bytes per weight."""
+    """bitsandbytes unpacks nf4 so fast on Linux that keeping the weight is not worth the RAM."""
     setting = os.environ.get("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "").strip().lower()
     if setting in ("0", "false", "no", "off"):
         return False
@@ -49,7 +33,7 @@ def _wanted(kind):
 
 
 class _Room:
-    """Bytes the layers may still keep; None while a thread watches the free RAM of the first steps."""
+    """Bytes the layers may still keep; None while the free RAM of the first steps is watched."""
 
     def __init__(self, every = 0.05):
         self.left, self.low, self.seen, self.thread, self.stop = None, float("inf"), {}, None, threading.Event()
@@ -141,7 +125,6 @@ def _kept_forward(module, kind, own, room):
 
 
 class kept_training_weights:
-    """Wraps the forwards of the frozen 4-bit / packed GGUF layers of ``model``; leaving frees the weights."""
 
     def __init__(self, model, trainer = None):
         self.model, self.trainer, self._patched, self._room = model, trainer, [], _Room()

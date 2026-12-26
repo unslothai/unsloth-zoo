@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Gemma 3 under flash_attention_2 gets no attention mask; the documents of a packed row must stay apart by
-packed_seq_lengths alone (it attended over the whole row)."""
+"""Rows are split by packed_seq_lengths alone."""
 
 import pytest
 

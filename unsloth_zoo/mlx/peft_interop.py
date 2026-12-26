@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import json
 import math
@@ -670,9 +657,7 @@ def _config_ties_word_embeddings(config):
     return True
 
 
-# mlx-vlm keeps a vision-language model's text decoder at `language_model.model.layers.N`, while transformers keeps it
-# at the prefix below (read from each family's modeling file); the names inside a decoder layer match. Families not
-# listed here are refused rather than guessed, since a wrong prefix gives an adapter that binds to nothing.
+# Families not listed are refused: a wrong prefix gives an adapter that binds to nothing.
 _MLX_VLM_TEXT_PREFIX = "language_model.model."
 _MLX_VLM_TEXT_STACK = re.compile(r"^language_model\.model\.layers\.\d+\.")
 _VLM_TEXT_DECODER_PEFT_PREFIX = {
@@ -740,8 +725,7 @@ def _peft_full_state_path(path, model_type=None):
 
 
 def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
-    """Convert an mlx-lm / mlx-vlm adapter directory to a PEFT LoRA directory; model_type maps an mlx-vlm text
-    decoder (`language_model.model.layers.N`) to the transformers module path of the same family."""
+    """model_type maps an mlx-vlm text decoder to the same family's transformers path."""
     for _path, _kind in (module_types or {}).items():
         if _kind != "linear":
             raise ValueError(

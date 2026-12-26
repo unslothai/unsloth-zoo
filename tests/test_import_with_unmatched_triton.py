@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
-"""Compile options must still build when torch._inductor.async_compile fails to import (mismatched Triton)."""
+"""async_compile may fail to import with a mismatched Triton."""
 
 import os
 import pathlib

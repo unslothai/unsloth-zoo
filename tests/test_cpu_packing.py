@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU packing / padding_free where transformers keeps packed examples apart."""
 
 import json
 import os
@@ -33,7 +18,7 @@ def _tiny_model():
     from transformers import AutoModelForCausalLM
     try:
         return AutoModelForCausalLM.from_pretrained(_TINY, dtype = torch.float32, attn_implementation = "sdpa")
-    except Exception as error:  # offline without the tiny model cached
+    except Exception as error:
         pytest.skip(f"{_TINY} unavailable: {error}")
 
 
@@ -63,7 +48,7 @@ def test_cpu_packing_supported_and_opt_out(monkeypatch):
 
 
 def test_packing_supported_without_the_torch_flag(monkeypatch):
-    """Missing flag (transformers 5.x dropped it) falls back to torch >= 2.6 rather than disabling packing."""
+    """transformers 5.x dropped the flag: fall back to torch >= 2.6, don't disable packing."""
     from unsloth_zoo.cpu import trainer
     from transformers import masking_utils
     from packaging.version import Version
@@ -101,8 +86,7 @@ def test_packed_probe_flips_with_mask_support(monkeypatch):
     model = _tiny_model()
     model.train()
     assert trainer._packed_examples_isolated(model) is True
-    assert model.training  # restored
-    # A model whose mask ignores the packed position_ids attends across examples: the probe must say so.
+    assert model.training
     import transformers.models.qwen3.modeling_qwen3 as qwen3
     monkeypatch.setattr(qwen3, "create_causal_mask", lambda *a, **k: None)
     assert trainer._packed_examples_isolated(model) is False
@@ -117,12 +101,10 @@ def test_packed_probe_flips_with_mask_support(monkeypatch):
 
 
 def test_small_logit_model_that_attends_across_examples_is_refused(monkeypatch):
-    """OPT's mask ignores position_ids; the probe must refuse it even with small logits."""
     from unsloth_zoo.cpu import trainer
     from transformers import OPTConfig, OPTForCausalLM
     import transformers.models.opt.modeling_opt as opt
-    # transformers 5.27 passes position_ids to OPT's mask, which then keeps packed examples apart: drop them again.
-    # 4.x OPT builds its mask in _update_causal_mask, which never reads position_ids.
+    # transformers 5.27 passes position_ids to OPT's mask; drop them so packed examples mix.
     stock_mask = getattr(opt, "create_causal_mask", None)
     if stock_mask is not None:
         monkeypatch.setattr(opt, "create_causal_mask", lambda *a, **k: stock_mask(*a, **{**k, "position_ids": None}))
@@ -135,7 +117,6 @@ def test_small_logit_model_that_attends_across_examples_is_refused(monkeypatch):
 
 
 def test_padding_free_token_loss_matches_padded():
-    """Summed loss and grads agree padded vs padding-free; padded divisor counts first labels."""
     from unsloth_zoo.cpu import trainer
     if not trainer.cpu_packing_supported():
         pytest.skip("transformers / torch too old for packed SDPA masks")
@@ -180,9 +161,7 @@ def test_eval_packing_needs_a_padding_free_collator(monkeypatch, padding_free, p
 
 
 def test_eval_packing_collator_really_has_no_resets():
-    """The reason for the rule above: before TRL 1.19 the collator without padding_free gives packed rows an attention
-    mask and no position_ids, so their examples attend across each other. TRL 1.19 resets position_ids for packed
-    rows (seq_lengths) itself; the rule is then only conservative, never unsafe."""
+    """Before TRL 1.19, without padding_free, packed rows get no position_ids and attend across examples."""
     import trl
     from packaging.version import Version
     from trl.trainer.sft_trainer import DataCollatorForLanguageModeling

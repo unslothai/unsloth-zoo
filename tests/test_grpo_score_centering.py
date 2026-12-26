@@ -1,4 +1,5 @@
-"""GRPO loss_type="reinforce" + score centering (arXiv 2609.20807): fp64 oracle, verl parity, invariants."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""GRPO "reinforce" loss with score centering (arXiv 2609.20807)."""
 import math
 import os
 import types
@@ -41,7 +42,6 @@ def test_zero_gradient_when_q_equals_p(rule, k):
 
 
 def _exact_centering_grad(logits, logq_full, wfn):
-    # Exact: sum_V sg[q w(p / q)] log p over the whole vocabulary.
     logp = torch.log_softmax(logits, -1)
     with torch.no_grad():
         q = logq_full.exp()
@@ -68,7 +68,6 @@ def test_full_vocab_head_equals_exact_centering(rule):
 @pytest.mark.parametrize("rule", [None, TIS, ICEPOP])
 @pytest.mark.parametrize("k", [32, 128])
 def test_head_equals_exact_when_tail_is_rescaled_trainer_tail(rule, k):
-    # The estimator is exact whenever the sampler tail is the trainer tail rescaled (its model).
     gen = torch.Generator().manual_seed(2)
     V, N = 1000, 16
     logits = torch.randn(N, V, generator = gen, dtype = D64, requires_grad = True)
@@ -90,8 +89,7 @@ def test_head_equals_exact_when_tail_is_rescaled_trainer_tail(rule, k):
     assert err < 1e-10, err
 
 
-# verl/trainer/ppo/score_centering.py score_centering_correction (Apache-2.0, volcengine/verl), verbatim
-# minus the docstring: the reference the parity test below holds the Unsloth estimator to.
+# Verbatim verl score_centering_correction (Apache-2.0, volcengine/verl) minus docstring; parity reference.
 def _verl_score_centering_correction(
     train_head_log_probs: torch.Tensor,
     sampler_head_log_probs: torch.Tensor,
@@ -114,7 +112,6 @@ def _verl_score_centering_correction(
 @pytest.mark.parametrize("rule", ["none", "tis", "icepop"])
 def test_parity_with_verl(rule):
     verl_fn = _verl_score_centering_correction
-    # verl score_centering_weight_fn: None -> ones, "2.0" -> clamp(max=2), "0.5_2.0" -> band.
     verl_w = {
         "none": torch.ones_like,
         "tis": lambda r: r.clamp(max = 2.0),
@@ -144,9 +141,9 @@ def test_head_mask_and_neg_inf_sampler():
     logp = torch.log_softmax(logits, -1)
     ids = logp.detach().topk(8, -1).indices
     logq = logp.detach().gather(-1, ids).clone()
-    logq[:, 5:] = -math.inf  # outside a top_k = 5 sampler support
+    logq[:, 5:] = -math.inf
     mask = torch.ones_like(ids, dtype = torch.bool)
-    mask[0] = False  # an unmatched row
+    mask[0] = False
     corr, qm, pm = sc.score_centering_correction(logp.gather(-1, ids), logq, sc.score_centering_weight_fn("token_truncate", None, None), mask)
     assert torch.isfinite(corr).all() and corr[0].item() == 0.0
     g, = torch.autograd.grad(corr.sum(), logits)
@@ -155,7 +152,7 @@ def test_head_mask_and_neg_inf_sampler():
 
 @pytest.mark.parametrize("rule", [("token_truncate", 0.5, None), ("token_mask", 0.5, None), ("token_truncate", 0.5, 2.0)])
 def test_upper_unbounded_rule_with_underflowed_sampler_slot_is_finite(rule):
-    # Sampler -200 vs trainer -1: q underflows to 0, exp(199) = inf survives a floor-only rule, 0 * inf was NaN.
+    # Sampler q underflows to 0 and exp(199) = inf, so a floor-only rule gave 0 * inf = NaN.
     train = torch.tensor([[-1.0, -0.7, -200.0]], requires_grad = True)
     samp = torch.tensor([[-200.0, -0.7, -1.0]])
     wfn = sc.score_centering_weight_fn(*rule)
@@ -218,8 +215,8 @@ def test_reinforce_loss_matches_oracle(mode, cmin, cmax, bypass, with_sc):
     gen = torch.Generator().manual_seed(5)
     B, T = 6, 9
     mask = (torch.rand(B, T, generator = gen) > 0.2).to(D64)
-    mask[0] = 0  # fully masked row
-    mask[1, 1:] = 0  # one-token row
+    mask[0] = 0
+    mask[1, 1:] = 0
     new = (-torch.rand(B, T, generator = gen, dtype = D64) * 3).requires_grad_(True)
     rollout = new.detach() + torch.randn(B, T, generator = gen, dtype = D64) * 0.3
     old, sampling = (rollout, None) if bypass else (new.detach().clone(), rollout)
@@ -236,7 +233,7 @@ def test_reinforce_loss_matches_oracle(mode, cmin, cmax, bypass, with_sc):
     gr = torch.autograd.grad(ref, inputs)
     for a, b in zip(g, gr):
         assert (a - b).abs().max().item() < 1e-12
-    assert g[0][0].abs().max().item() == 0.0  # masked row: zero grad
+    assert g[0][0].abs().max().item() == 0.0
 
 
 @pytest.mark.parametrize("d", [0.0, 1e-8, -1e-8, 1e-4, -1e-4, 1.0, -1.0, 20.0, -20.0, 88.0, -88.0])
@@ -277,7 +274,6 @@ def test_ga_split_equals_one_batch():
 
 
 def test_efficient_grpo_chains_correction_gradient():
-    # UnslothEfficientGRPO (compiled, grad wrt new_logps and the correction) == plain autograd.
     gen = torch.Generator().manual_seed(7)
     B, T, V, k = 4, 6, 50, 8
     mask = (torch.rand(B, T, generator = gen) > 0.2).float()
@@ -298,7 +294,6 @@ def test_efficient_grpo_chains_correction_gradient():
     g_ref, = torch.autograd.grad(ref, logits)
     assert abs(out[0].item() - ref.item()) < 1e-5
     assert (g_eff - g_ref).abs().max().item() < 1e-6
-    # Without a correction the class is unchanged (13-argument call).
     out2 = UnslothEfficientGRPO.apply(new.detach().requires_grad_(True), rollout, None, None, None, ids, mask, adv, 0.0, None, 1, kw, None)
     assert torch.isfinite(out2[0])
 
@@ -339,10 +334,10 @@ def test_topk_head_logprobs_skips_positions_without_a_head(chunks, monkeypatch):
     h = torch.randn(R, T, H, generator = gen, dtype = D64, requires_grad = True)
     W = torch.randn(V, H, generator = gen, dtype = D64, requires_grad = True)
     ids = torch.randint(0, V, (R, T, k), generator = gen)
-    lengths = [9, 3, 0, 6]  # row 2 unmatched
+    lengths = [9, 3, 0, 6]
     for r, n in enumerate(lengths):
         ids[r, n:] = -1
-    ids[3, 2, 3:] = -1  # a short head keeps its position
+    ids[3, 2, 3:] = -1
     seen = []
     real = sc._head_chunk_logps
 
@@ -354,7 +349,7 @@ def test_topk_head_logprobs_skips_positions_without_a_head(chunks, monkeypatch):
     out = sc.grpo_topk_head_logprobs(h, W, ids, chunks, temperature = 0.8)
     kept = (ids >= 0).any(-1)
     assert sum(seen) == int(kept.sum()) == sum(lengths)
-    assert max(seen) <= -(-R * T // min(chunks, R * T))  # rows per chunk do not grow
+    assert max(seen) <= -(-R * T // min(chunks, R * T))
     ref = torch.log_softmax(torch.nn.functional.linear(h, W) / 0.8, -1).gather(-1, ids.clamp_min(0))
     assert (out[kept] - ref[kept]).abs().max().item() < 1e-12
     assert (out[~kept] == 0).all()
@@ -366,7 +361,7 @@ def test_topk_head_logprobs_skips_positions_without_a_head(chunks, monkeypatch):
         assert (a - b).abs().max().item() < 1e-12
     none = sc.grpo_topk_head_logprobs(h, W, torch.full_like(ids, -1), chunks)
     assert none.shape == (R, T, k) and (none == 0).all() and none.requires_grad
-    # Raw logits are not gathered (that would copy the [rows, V] input outside the checkpoints).
+    # Raw logits are not gathered: that would copy the [rows, V] input outside the checkpoints.
     seen.clear()
     logits = torch.nn.functional.linear(h, W).detach().requires_grad_()
     raw = sc.grpo_topk_head_logprobs(logits, W, ids, chunks)
@@ -412,7 +407,7 @@ def test_record_lookup_align_roundtrip():
         input_ids[b, P - len(p):P] = torch.tensor(p)
         input_ids[b, P:P + len(c)] = torch.tensor(c)
     input_ids[3, :P] = torch.tensor([1, 2, 3])
-    input_ids[3, P:P + 2] = torch.tensor([4, 4])  # never generated
+    input_ids[3, P:P + 2] = torch.tensor([4, 4])
     ids, logps, matched = sc.lookup_rollout_topk(input_ids, L, k, pad)
     assert matched.tolist() == [True, True, True, False]
     for b, (p, c) in enumerate(rows):
@@ -421,7 +416,6 @@ def test_record_lookup_align_roundtrip():
             assert ids[b, j].tolist() == top
             assert torch.allclose(logps[b, j], logq[top])
     assert (ids[3] == -1).all()
-    # align: same rule as align_logprobs_with_mask, on each head slot
     from unsloth_zoo.rl_replacements import align_logprobs_with_mask
     cmask = torch.zeros(4, L + 2)
     cmask[0, 2:5] = 1
@@ -443,7 +437,7 @@ def _trl1_sampled_logprobs(outputs):
 
 @pytest.mark.parametrize("asked", [0, None, 2, 8])
 def test_wrapped_generate_returns_the_requested_logprobs(asked):
-    # Centering raises logprobs to k for its head; TRL must still read the sampled token's logprob.
+    # Centering raises logprobs to k, but TRL must still read the sampled token's logprob.
     sc.reset_score_centering()
     gen = torch.Generator().manual_seed(3)
     V, k = 50, 4
@@ -529,7 +523,6 @@ def test_raise_logprobs_and_env():
 
 
 def test_existing_loss_types_unchanged_by_reinforce_edit():
-    # The vLLM IS multiply still applies to the other loss types (only vespo / reinforce skip it).
     gen = torch.Generator().manual_seed(10)
     B, T = 3, 5
     mask = torch.ones(B, T)
@@ -549,15 +542,14 @@ def test_existing_loss_types_unchanged_by_reinforce_edit():
 
 
 def _cuda_head_precision_path(torch_mod = torch):
-    """The fp32 head default the next test checks: an NVIDIA CUDA build. ROCm keeps the head in its own dtype
-    (score_centering._head_projection, is_rocm_torch), and torch.cuda.is_available() is True there too."""
+    """ROCm keeps the head in its own dtype, though torch.cuda.is_available() is True there too."""
     from unsloth_zoo.rocm_build import is_rocm_torch
     return torch_mod.cuda.is_available() and not is_rocm_torch(torch_mod)
 
 
 @pytest.mark.parametrize("hip, version, cuda, expected", [
     (None, "2.11.0+cu130", True, True),
-    ("7.13.99004", "2.11.0+rocm7.13.0", True, False),  # Linux ROCm wheel
+    ("7.13.99004", "2.11.0+rocm7.13.0", True, False),
     (None, "2.11.0+rocm7.14.0", True, False),          # AMD SDK wheel: version.hip unset
     (None, "2.11.0+cpu", False, False),
 ])
@@ -590,11 +582,8 @@ def test_score_centering_gate(monkeypatch):
     trainer = types.SimpleNamespace(use_vllm = True)
     monkeypatch.setenv(sc.SCORE_CENTERING_ENV, "32")
     is_on = {"vllm_importance_sampling_correction": True}
-    # Bypass: the head and the sampled token share pi_theta / pi_rollout.
     assert grpo_score_centering_k(trainer, is_on, rollout_logps_as_old = True) == 32
-    # No IS weight on either side.
     assert grpo_score_centering_k(trainer, {"vllm_importance_sampling_correction": False}) == 32
-    # vLLM IS ratio pi_old / pi_rollout outside bypass, and kept-set scoring: off.
     assert grpo_score_centering_k(types.SimpleNamespace(use_vllm = True), is_on) == 0
     assert grpo_score_centering_k(types.SimpleNamespace(use_vllm = True), is_on, True, kept_set_scoring = True) == 0
     monkeypatch.setenv(sc.SCORE_CENTERING_ENV, "0")
@@ -602,8 +591,7 @@ def test_score_centering_gate(monkeypatch):
 
 
 def test_score_centering_refuses_untruncated_filtered_logprobs(monkeypatch):
-    # Colocated vLLM with the IS correction returns logprobs from before top_k / top_p / min_p; under a filter
-    # those are not the sampler's q, so score centering is off (as unsloth_distillation_coef refuses it).
+    # With IS correction, colocated vLLM's untruncated logprobs are not the sampler's q under a filter.
     import unsloth_zoo.rl_replacements as rl
     vllm_utils = pytest.importorskip("unsloth_zoo.vllm_utils")
     state = vllm_utils.UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS
@@ -618,10 +606,8 @@ def test_score_centering_refuses_untruncated_filtered_logprobs(monkeypatch):
     assert rl.grpo_truncated_support_kwargs(trainer) == {}
     assert rl.grpo_score_centering_k(trainer, is_on, rollout_logps_as_old = True) == 0
     assert trainer._unsloth_score_centering_off_warned is True
-    # Unfiltered sampling: untruncated logprobs are the sampler's.
     args.min_p = 0.0
     assert rl.grpo_score_centering_k(trainer, is_on, rollout_logps_as_old = True) == 32
-    # Processed (kept-set) logprobs from the engine: the sampler's again.
     args.min_p = 0.1
     trainer._unsloth_vllm_untruncated_logprobs = False
     assert rl.grpo_score_centering_k(trainer, is_on, rollout_logps_as_old = True) == 32
@@ -632,9 +618,7 @@ def test_score_centering_refuses_untruncated_filtered_logprobs(monkeypatch):
 
 @pytest.mark.parametrize("rule", [TIS, ICEPOP])
 def test_centering_needs_the_filtered_sampler_q(rule):
-    # fp64 oracle, on-policy (p = pre-filter q), min_p = 0.1 sampler q'. With constant A the centered estimator's
-    # expected gradient under y ~ q' is zero with q' as the head q, and the full sum_y q'(y) grad log p(y) with the
-    # pre-filter q (whose correction is zero when q = p): untruncated logprobs bias it.
+    # The centered estimator needs the filtered sampler q; pre-filter (untruncated) logprobs bias it.
     gen = torch.Generator().manual_seed(1)
     V, k = 200, 32
     logits = torch.randn(16, V, generator = gen, dtype = D64) * 3.0

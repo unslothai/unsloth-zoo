@@ -2,7 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""MLA attention __init__ calls the YaRN mscale helpers under meta init, where a compiled float helper fails."""
+"""MLA __init__ calls YaRN mscale helpers under meta init, where a compiled float helper fails."""
 
 import glob
 import importlib

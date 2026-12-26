@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Unsloth's conv dtype wrapper must return what stock conv returns under autocast (autocast's dtype), not a float32
-copy of a 16-bit result: float32 input_features (Whisper, Qwen3-ASR) otherwise doubled the frozen conv stem's memory."""
 
 import pytest
 import torch
@@ -83,7 +67,6 @@ def test_skipped_device_types_are_exactly_the_ones_autocast_rejects():
 
 
 def test_fp16_autocast_with_bf16_weight_returns_fp16():
-    # PR 552: bf16 weight under fp16 autocast
     conv, _, forward = _wrapped(torch.nn.Conv1d, torch.bfloat16)
     with torch.no_grad(), torch.autocast("cpu", dtype = torch.float16):
         assert forward(conv, torch.randn(2, 3, 16, dtype = torch.float16)).dtype == torch.float16

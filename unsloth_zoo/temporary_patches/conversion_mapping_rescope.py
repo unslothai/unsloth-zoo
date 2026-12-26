@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Lesser General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Re-scopes leaked submodule renamings (transformers 5.4.0, PR 44300) that drop bnb quant_state
-sidecars; covers 5.4.0 and 5.5.0-5.5.4 by structure, not version; fixed in 5.6.0 (PR 45567)."""
+"""Re-scopes leaked submodule renamings: transformers 5.4.0 to 5.5.4 (PR 44300), fixed in 5.6.0 (PR 45567)."""
 
 __all__ = [
     "patch_transformers_composite_prefix_renaming",
@@ -33,20 +19,17 @@ from .common import (
 )
 from .utils import raise_error
 
-# unsloth's own wrapper carries this. Either mark means the repair is already live.
+# unsloth's own wrapper carries this mark.
 _UNSLOTH_PATCH_FLAG = "_unsloth_patched_composite_prefix_renaming"
 
-# A prefix renaming matches all of a submodule's names or none, so one sample would do; eight also covers a mapping that rewrites only some leaf names.
+# Several samples also cover a mapping that rewrites only some leaf names.
 _RENAMING_SAMPLE = 8
 
-# Bounded: a chain can end early, and a malformed one must not spin.
 _MAX_WRAPPER_DEPTH = 8
 
 
 def _transformers_rescopes_submodule_prefix_renamings():
-    """Asks the API, not a version: True (leave transformers alone) when any of the model_prefix argument,
-    PrefixChange.with_submodel_prefix or scope_prefix (5.10+) exists, or the build is unrecognised or has no
-    conversion_mapping."""
+    """Probes the API, not a version; True also for unrecognised builds, which are left alone."""
     try:
         import inspect
         from transformers import conversion_mapping
@@ -55,7 +38,6 @@ def _transformers_rescopes_submodule_prefix_renamings():
         return True
     extract = getattr(conversion_mapping, "extract_weight_conversions_for_model", None)
     if extract is None:
-        # No per-submodule extraction means no recursion to correct; also the answer for any future build whose machinery is unrecognised.
         return True
     transform = getattr(core_model_loading, "WeightTransform", None)
     if transform is not None and hasattr(transform, "scope_prefix"):
@@ -70,21 +52,20 @@ def _transformers_rescopes_submodule_prefix_renamings():
 
 
 def _patterns(conversion):
-    """Unprocessed patterns where the release keeps them: 5.5.x has _original_source_patterns and
-    _original_target_patterns because __post_init__ rewrites the live ones; 5.4.0 lacks them, so use live patterns."""
+    """transformers 5.5.x rewrites the live patterns in __post_init__; 5.4.0 has only the live ones."""
     source = getattr(conversion, "_original_source_patterns", None) or conversion.source_patterns
     target = getattr(conversion, "_original_target_patterns", None) or conversion.target_patterns
     return list(source), list(target)
 
 
 def _renaming_signature(conversion):
-    """Compares by value: get_checkpoint_conversion_mapping returns deep copies, so a submodule's renaming is never the same object as the parent's list entry."""
+    """Compare by value: get_checkpoint_conversion_mapping returns deep copies."""
     source, target = _patterns(conversion)
     return (type(conversion).__name__, tuple(source), tuple(target))
 
 
 def _sample_submodule_keys(submodule, prefix):
-    """A few of the submodule's real parameter names, spelled as the PARENT spells them."""
+    """Names are spelled as the parent model spells them."""
     keys = []
     try:
         for name, _ in submodule.named_parameters(recurse = True):
@@ -101,8 +82,7 @@ def _sample_submodule_keys(submodule, prefix):
 
 
 def _renaming_destroys_keys(conversion, sample_keys, model_keys):
-    """Does this renaming move a real model key onto a name the model lacks? The same entry is inert on its own text
-    model but wrong merged into the composite; one rename onto a real name answers False."""
+    """True when a real key is renamed to a name the model lacks; one rename onto a real name gives False."""
     destroys = False
     for key in sample_keys:
         try:
@@ -118,14 +98,13 @@ def _renaming_destroys_keys(conversion, sample_keys, model_keys):
 
 
 def _prefixed_pattern(pattern, prefix):
-    """Push a pattern down into `prefix`, keeping a start anchor anchored."""
     if pattern.startswith("^"):
         return f"^{prefix}.{pattern[1:]}"
     return f"{prefix}.{pattern}"
 
 
 def _rescoped_renaming(conversion, prefix, sample_keys, model_keys):
-    """Renaming re-anchored under its submodule prefix, or None: only ^-anchored patterns can be scoped, and it is returned only if inert on the model's own names."""
+    """None unless all source patterns are ^-anchored and no sampled key moves to a name the model lacks."""
     from transformers.core_model_loading import WeightRenaming
 
     source, target = _patterns(conversion)
@@ -139,7 +118,7 @@ def _rescoped_renaming(conversion, prefix, sample_keys, model_keys):
     try:
         rescoped = type(conversion)(**patterns)
     except Exception:
-        # PrefixChange takes prefixes, not patterns; fall back to the base class WeightRenaming, since a renaming is all this produces, rather than giving up.
+        # PrefixChange takes prefixes, not patterns, so fall back to WeightRenaming.
         try:
             rescoped = WeightRenaming(**patterns)
         except Exception:
@@ -155,13 +134,13 @@ def _rescoped_renaming(conversion, prefix, sample_keys, model_keys):
 
 
 def _leaked_submodule_prefix_renamings(model):
-    """Leaked submodule renamings; first model type wins, parent's own skipped; empty if none."""
+    """The first module of each model type wins; the parent's own renamings are skipped."""
     from transformers.conversion_mapping import extract_weight_conversions_for_model
     from transformers.core_model_loading import WeightRenaming
     from transformers.modeling_utils import PreTrainedModel
 
     def extract(module, prefix):
-        # Some releases also take the submodule's dotted path; try that signature and fall back on TypeError, since the check is on the function, not a version.
+        # Some transformers releases also take the submodule's dotted path.
         try:
             return extract_weight_conversions_for_model(module, prefix)
         except TypeError:
@@ -206,12 +185,10 @@ def _leaked_submodule_prefix_renamings(model):
 
 
 def _rescope_conversions(model, conversions):
-    """Replace every leaked renaming in `conversions` with its scoped form, or drop it."""
     from transformers.core_model_loading import WeightRenaming
 
     leaked, model_keys = _leaked_submodule_prefix_renamings(model)
     if not leaked:
-        # The caller's own list object, so a non-composite model is measurably untouched.
         return conversions
 
     rescoped_conversions = []
@@ -238,7 +215,7 @@ def _rescope_conversions(model, conversions):
         fixed += 1
 
     if not fixed and not dropped:
-        # Caller's own list, so identity shows no change even if the install gate is bypassed.
+        # Return the caller's own list so identity shows no change.
         return conversions
 
     if UNSLOTH_ENABLE_LOGGING:
@@ -252,7 +229,6 @@ def _rescope_conversions(model, conversions):
 
 
 def _wrapper_chain(function):
-    """`function` and everything it wraps, by either link. Bounded, so a cycle terminates."""
     chain = []
     seen = 0
     while function is not None and seen < _MAX_WRAPPER_DEPTH:
@@ -268,8 +244,7 @@ def _wrapper_chain(function):
 
 
 def _repair_already_installed(function):
-    """Is either package's repair on this callable or down its wrapper chain? Follows WRAPPER_INNER_ATTR as well as
-    __wrapped__, since a wrapper that must survive rescope cannot publish __wrapped__ (moe_utils_bnb4bit.py)."""
+    """Wrappers that must survive rescope use WRAPPER_INNER_ATTR, not __wrapped__ (moe_utils_bnb4bit.py)."""
     seen = 0
     while function is not None and seen < _MAX_WRAPPER_DEPTH:
         if getattr(function, RESCOPE_PATCH_FLAG, False):
@@ -292,18 +267,10 @@ def patch_transformers_composite_prefix_renaming():
     original = getattr(conversion_mapping, "get_model_conversion_mapping", None)
     if original is None:
         return
-    # Both marks, whole chain: unsloth may have installed its copy first, under
-    # `moe_utils_bnb4bit.py`'s wrapper. A second repair is inert but is a wrapper nobody needs.
+    # unsloth may have installed its copy first, under moe_utils_bnb4bit.py's wrapper.
     if _repair_already_installed(original):
         return
-    # Wrap WHATEVER IS LIVE, never what it wraps. This used to unwrap `__wrapped__` first, to
-    # avoid re-wrapping a wrapper of ours that had lost its mark -- but the check above already
-    # declines when either mark is anywhere in the chain, so that case cannot reach here, while
-    # unwrapping a THIRD PARTY's `functools.wraps` wrapper and then replacing the module
-    # attribute dropped their behaviour entirely. Measured on transformers 5.5.4: their wrapper
-    # was absent from the resulting chain.
-    # Every callable our wrapper now sits in front of, so the sweep below can tell a binding it
-    # SUPERSEDES from one it would silently destroy.
+    # Wrap the live function: unwrapping __wrapped__ first would drop a third party's wrapper.
     superseded = _wrapper_chain(original)
 
     @functools.wraps(original)
@@ -315,22 +282,17 @@ def patch_transformers_composite_prefix_renaming():
                 return conversions
             return _rescope_conversions(model, conversions)
         except Exception as e:
-            # A mapping we could not reason about is still the mapping transformers built.
             if UNSLOTH_ENABLE_LOGGING:
                 logger.info(f"Unsloth: Could not re-scope the conversion mapping ({e})")
             return conversions
 
-    # Explicit, not just via functools.wraps: a wraps-less edit must not make the patch
-    # un-probeable and un-undoable.
+    # Set explicitly so the patch stays detectable and undoable without functools.wraps.
     get_model_conversion_mapping.__wrapped__ = original
     setattr(get_model_conversion_mapping, RESCOPE_PATCH_FLAG, True)
 
     try:
         conversion_mapping.get_model_conversion_mapping = get_model_conversion_mapping
-        # A module that already did `from .conversion_mapping import ...` holds the OBJECT,
-        # not the attribute (modeling_utils, integrations.peft, peft itself). Restricted to
-        # packages importing this name from transformers, because the test below cannot be an
-        # identity one and an unrestricted sweep would replace ANY callable so named.
+        # Modules that imported the name hold the old object, so rebind it in these packages only.
         owning_packages = ("transformers", "peft", "unsloth_zoo", "unsloth")
         for module_name, module in list(sys.modules.items()):
             if module is None or module is conversion_mapping:
@@ -341,18 +303,12 @@ def patch_transformers_composite_prefix_renaming():
             namespace = getattr(module, "__dict__", None)
             if not isinstance(namespace, dict):
                 continue
-            # `__dict__`, never `getattr`: transformers' lazy modules answer any name through
-            # `__getattr__`, so a getattr sweep walks the whole model zoo printing deprecations.
+            # getattr would trigger __getattr__ of transformers' lazy modules and walk the whole model zoo.
             try:
                 bound = namespace.get("get_model_conversion_mapping", None)
                 if not callable(bound) or bound is get_model_conversion_mapping:
                     continue
-                # Only a binding we supersede. Anything else is SOMEONE ELSE'S wrapper on the
-                # same name, and overwriting it drops their behaviour with no trace: our
-                # wrapper closes over the module attribute, not over whatever an alias held,
-                # so their work would simply not be in the chain. Leave it, even though it
-                # then misses this repair -- a partly-unrepaired load beats silently
-                # disabling unrelated conversion logic.
+                # Any other binding is someone else's wrapper; overwriting it would silently drop their behaviour.
                 if not any(bound is known for known in superseded):
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(

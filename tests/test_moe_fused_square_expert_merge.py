@@ -1,24 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Fused expert merge of a square stack (down_proj with hidden == moe_intermediate).
-
-Shapes cannot tell PEFT's two ParamWrapper orientations apart there: PEFT 0.18 never swaps in / out features
-(delta[e] = (B_e @ A_e).T), PEFT 0.19+ swaps them for a stack that is not `is_transposed` (delta[e] = B_e @ A_e).
-The merged weight must equal the stack plus PEFT's own delta on every PEFT version. CPU only."""
 
 from __future__ import annotations
 
@@ -33,7 +14,7 @@ from unsloth_zoo import saving_utils as S  # noqa: E402
 
 NUM_EXPERTS = 4
 HIDDEN = 8
-INTERMEDIATE = 8  # square down_proj
+INTERMEDIATE = 8
 RANK = 3
 
 
@@ -117,13 +98,11 @@ def _merge(parameter_name, W, stats, is_transposed):
 ])
 @pytest.mark.parametrize("is_transposed", [False, True])
 def test_fused_merge_is_the_stack_plus_pefts_own_delta(target_parameters, is_transposed):
-    """The export's merge must write W + PEFT's delta, for the hint the shard reader derives from gate_up_proj
-    (transposed iff its last dim is the larger one), on whichever PEFT orientation trained the adapter."""
     model, wrappers = _lora_model(target_parameters, is_transposed)
     for parameter_name, wrapper in wrappers.items():
         W = wrapper.get_param().detach().clone().float()
         want = W + _pristine_get_delta_weight(wrapper).float()
-        assert (want - W).abs().max() > 1e-2  # the delta is large enough to see
+        assert (want - W).abs().max() > 1e-2
         stats = _stats(model, parameter_name)
         merged, state = _merge(parameter_name, W, stats, is_transposed)
         assert state["fallback"] == 0 and state["applied"] == 1, state
@@ -132,8 +111,6 @@ def test_fused_merge_is_the_stack_plus_pefts_own_delta(target_parameters, is_tra
 
 @pytest.mark.parametrize("is_transposed", [False, True])
 def test_square_stack_without_a_layout_hint_still_merges(is_transposed):
-    """A shard with a down_proj stack but no gate_up_proj gives the reader no hint; the wrapper that trained the
-    LoRA still knows its orientation, so the square stack must merge rather than be skipped."""
     model, wrappers = _lora_model(["experts.down_proj"], is_transposed)
     wrapper = wrappers["down_proj"]
     W = wrapper.get_param().detach().clone().float()
@@ -144,7 +121,7 @@ def test_square_stack_without_a_layout_hint_still_merges(is_transposed):
 
 
 def test_the_orientation_follows_the_peft_wrapper():
-    """PEFT 0.19+ records the swap on the wrapper; PEFT 0.18 has no such attribute and never swaps."""
+    """PEFT 0.19+ records the swap on the wrapper; 0.18 never swaps."""
     _, wrappers = _lora_model(["experts.down_proj"], False)
     wrapper = wrappers["down_proj"]
     swapped = bool(getattr(wrapper, "_did_swap_in_out_features", False))

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Sparse skip / flex / GLM-5.3-Flash patches install on 5.24 and use the `cache=` they are handed."""
 
 import importlib.util
 import os
@@ -92,12 +77,11 @@ def test_sparse_patches_install_and_decode_with_the_cache(family):
         pytest.skip(f"transformers without {family}, or older than 5.17")
     _patch_all()
     module_name, attn_name, indexer_name = ATTENTION[family]
-    # 5.26+ compression layout: attention stays upstream; only the indexer is patched.
     glm5_modeling = "transformers.models.glm5_next.modeling_glm5_next"
     if family == "glm5_next" and hasattr(importlib.import_module(glm5_modeling), "select_compression_indices"):
         attn_name = indexer_name
     modeling = importlib.import_module(f"transformers.models.{module_name}.modeling_{module_name}")
-    # transformers 5.26+ DSA and MiniMax M3 (count masks): only the indexer is patched, the attention stays upstream.
+    # transformers 5.26+ compression layouts patch only the indexer.
     compressed = (family in ("deepseek_v32", "glm_moe_dsa") and hasattr(modeling, "select_indexer_tokens")) or (
         family == "minimax_m3_vl" and not hasattr(getattr(modeling, indexer_name), "build_block_mask")
     )
@@ -115,7 +99,7 @@ def test_sparse_patches_install_and_decode_with_the_cache(family):
     ids = torch.randint(3, 97, (2, 14), generator = torch.Generator().manual_seed(1))
     patched = _cached_decode(model, ids, prefill = 6)
     if family == "glm_moe_dsa":
-        # Shared-indexer layers: upstream cached decode differs from uncached, so compare cached vs cached.
+        # Shared-indexer layers: upstream cached decode differs from uncached.
         attn, indexer = getattr(modeling, attn_name), getattr(modeling, indexer_name)
         saved = attn.forward, indexer.forward
         attn.forward = getattr(attn, "_unsloth_upstream_forward", attn.forward)
