@@ -3662,7 +3662,7 @@ def test_a_qwen4_trees_offloaded_ple_ids_hash_in_one_launch_bit_for_bit(tmp_path
             inference._TreePLE(ple, wide)._ngram(ngram, inputs, _clone(cache)[1])
             assert inference._submit_tree_ple(lm.model, inputs, make_prompt_cache(lm), wide) is None
             with monkeypatch.context() as patch:
-                patch.setattr(ngram.ngram_embedding._tables[-1], "resident", 1)
+                patch.setattr(ngram.ngram_embedding, "_stageable", False)
                 assert inference._submit_tree_ple(lm.model, inputs, run, wide) is None
             expected = tree()._ngram(ngram, inputs[:, :5], reference := _clone(cache)[1])
             ahead = inference._submit_tree_ple(lm.model, inputs, run, wide)

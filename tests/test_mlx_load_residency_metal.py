@@ -894,19 +894,20 @@ def test_tree_reader_stages_and_recovers(tmp_path, monkeypatch, interrupt, wide_
             fill.abandon()
         else:
             if shift == 4:
-                reader.sock.shutdown(socket.SHUT_RD)
+                reader.socks[-1].shutdown(socket.SHUT_RD)
             fill()
             np.testing.assert_array_equal(_bits(out), _bits(module(x[:, :-1])))
             assert np.isin(x[:, :-1].tolist(), table._cache.ids).all()
             if shift == 2:
                 mixed = mx.where(mx.arange(x.size)[None, :] % 5 == 1, x, x + 1)
                 out, fill = table._staged(mixed[:, :-1], submitted = mixed)
-                assert reader.lock.locked()
+                assert reader.lock.locked() and len(reader.counts) == 2 and all(reader.counts)
                 fill()
                 np.testing.assert_array_equal(_bits(out), _bits(module(mixed[:, :-1])))
             if shift >= 4 and not wide_advice:
                 trials += 1
         assert not reader.lock.locked() and reader.disabled == (shift >= 4)
+        assert [sock.fileno() < 0 for sock in reader.socks] == [reader.disabled] * 2
         assert table._cache.small_advice.step == trials
 
 
@@ -1158,6 +1159,7 @@ def test_ple_ram_budget(tmp_path, monkeypatch):
     from unsloth_zoo.mlx import _memory, ane
 
     table, module = _ram_table(tmp_path, fraction = 0.5)
+    assert table._staged(mx.array([[3]])) is None   # its first rows are in memory
     cache = table._ram
     cache.step = 200
     monkeypatch.setattr(_memory, "_squeezed_bytes", lambda: 0)  # other apps' load on this Mac
