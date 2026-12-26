@@ -388,7 +388,7 @@ def _measured_pick(autotuner, configs, kwargs, capability = None):
         capability = torch.cuda.get_device_capability(device)
     pick = _MEASURED_PICKS.get(tuple(capability), {}).get(name)
     call = {**(getattr(autotuner, "nargs", None) or {}), **kwargs}
-    if pick is None or any(isinstance(call.get(k), int) and call[k] != 128 for k in ("K", "V")):
+    if pick is None or any(isinstance(call.get(k), int) and call[k] != 128 for k in ("K", "V", "D")):
         return None
     for config in configs:
         if (config.kwargs, config.num_warps, config.num_stages) == pick and config.pre_hook is None:

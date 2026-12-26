@@ -162,6 +162,14 @@ def test_every_measured_card_covers_every_kernel(m):
     assert len(names[0]) == 11 and all(n == names[0] for n in names)
 
 
+@pytest.mark.parametrize("name", ["l2norm_fwd_kernel", "l2norm_bwd_kernel"])
+def test_l2norm_pick_needs_the_measured_width(m, name):
+    configs = _grid({"BT": [8, 16, 32]}, [1, 2, 4, 8], [3])
+    for width in (64, 128, 256):
+        pick = m._measured_pick(_at(name), configs, {"D": width, "BD": width}, capability = (12, 0))
+        assert (pick is not None) == (width == 128)
+
+
 @pytest.mark.parametrize("case", ["card", "shape", "not_offered", "kernel", "rocm", "prune_off", "full"])
 def test_the_rest_still_tunes(m, monkeypatch, case):
     name, capability, call = "chunk_bwd_kernel_dqkwg", (8, 9), {"K": 128, "V": 128}
