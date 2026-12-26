@@ -20,7 +20,6 @@ def _folder(tmp_path, outside_name):
     folder.mkdir()
     save_file({"a.weight": torch.zeros(2)}, str(folder / "model.safetensors"))
     save_file({"b.weight": torch.zeros(2)}, str(folder / "extra.safetensors"))
-    # transformers loads model.safetensors and never reads this index.
     (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
         "a.weight": "model.safetensors", "b.weight": "extra.safetensors", "c.weight": outside_name}}))
     return folder
