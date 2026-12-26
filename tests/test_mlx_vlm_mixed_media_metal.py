@@ -405,10 +405,8 @@ def test_muse_glimmer_fp16_vision_after_lora_merge(glimmer_checkpoint, tmp_path)
 
     merged = tmp_path / "merged"
     model.save_pretrained_merged(str(merged), save_method="merged_16bit")
-    assert type(mlp.fc2) is nn.Linear and mlp.fc2 is not adapter
-    after = _glimmer_embeddings(model, pixels)
-    assert mx.all(mx.isfinite(after)).item()
-    assert mx.allclose(after, before, atol=2e-3).item()
+    assert mlp.fc2 is adapter  # the live model keeps its adapter
+    assert mx.array_equal(_glimmer_embeddings(model, pixels).view(mx.uint16), before.view(mx.uint16)).item()
 
     saved_config = json.loads((merged / "config.json").read_text())
     assert saved_config["vision_config"]["use_ij_pos_encoding"] is True
@@ -417,4 +415,6 @@ def test_muse_glimmer_fp16_vision_after_lora_merge(glimmer_checkpoint, tmp_path)
     )
     reloaded_features = _glimmer_embeddings(reloaded, pixels)
     assert reloaded_features.dtype == mx.float16
-    assert mx.array_equal(reloaded_features.view(mx.uint16), after.view(mx.uint16)).item()
+    assert type(reloaded.vision_tower.layers[-1].mlp.fc2) is nn.Linear
+    assert mx.all(mx.isfinite(reloaded_features)).item()
+    assert mx.allclose(reloaded_features, before, atol=2e-3).item()
