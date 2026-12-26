@@ -445,20 +445,53 @@ def _env_triton_38(name):
 
 _PAIR_Q4_K = _env_triton_38("UNSLOTH_GGUF_Q4_K_PAIRS")
 _IQ_GROUPS = _env_triton_38("UNSLOTH_GGUF_IQ_GROUPS")
-_UNPACK_ARCHS = frozenset(((8, 6), (12, 0)))  # measured: RTX 3090 and 5060 Ti
+_PAIR_Q4_K_ARCHS = frozenset(((8, 6), (12, 0)))
+# {card: {type: (x @ W^T, x @ W)}}, each the decoder for tiles of 16, 32, 64 and 128 rows: 0 the general one, 1 reads what values share
+# once per group, 2 (IQ3_XXS) also reads grid rows as words. The fastest of each on RTX 3090 (sm86), 4060 Ti and 4090 (sm89), 5060 Ti
+# (sm120) with the experts of Qwen4-35B-A3B; one that lost on either RTX 40 card is not used on sm89,
+# and neither is one that lost in a whole training step.
+_IQ_DECODERS = {
+    (8, 6): {
+        T.IQ1_S: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ1_M: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ2_XXS: ((1, 1, 1, 1), (1, 1, 1, 1)),
+        T.IQ2_XS: ((1, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ2_S: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ3_XXS: ((1, 2, 2, 0), (1, 1, 1, 1)),
+        T.IQ3_S: ((1, 1, 1, 0), (0, 0, 1, 0)),
+    },
+    (8, 9): {
+        T.IQ1_S: ((1, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ1_M: ((0, 1, 1, 0), (0, 0, 0, 0)),
+        T.IQ2_XXS: ((1, 1, 1, 1), (1, 1, 1, 0)),
+        T.IQ2_XS: ((1, 1, 1, 0), (0, 0, 1, 0)),
+        T.IQ2_S: ((0, 1, 1, 0), (0, 1, 1, 1)),
+        T.IQ3_XXS: ((1, 2, 2, 2), (1, 1, 2, 2)),
+        T.IQ3_S: ((1, 1, 1, 0), (0, 0, 1, 0)),
+    },
+    (12, 0): {
+        T.IQ1_S: ((0, 0, 1, 0), (0, 0, 0, 0)),
+        T.IQ1_M: ((1, 1, 1, 0), (0, 0, 1, 1)),
+        T.IQ2_XXS: ((1, 1, 1, 1), (1, 1, 1, 1)),
+        T.IQ2_XS: ((0, 0, 1, 0), (0, 1, 1, 1)),
+        T.IQ2_S: ((1, 0, 1, 1), (0, 1, 1, 1)),
+        T.IQ3_XXS: ((2, 2, 2, 2), (1, 1, 2, 1)),
+        T.IQ3_S: ((0, 1, 1, 0), (0, 0, 1, 0)),
+    },
+}
+_IQ_TYPES = frozenset(t for types in _IQ_DECODERS.values() for t in types)
 
 
 def _unpack_variant(ggml_type, grouped, trans_b, BLOCK_M, device):
     """(PAIR_Q4_K, IQ_GROUPS) of a grouped tile: same values, fewer reads per block. Only where it measured faster."""
-    if not grouped or not (_PAIR_Q4_K or _IQ_GROUPS) or ggml_type not in (T.Q4_K, T.IQ2_XXS, T.IQ3_XXS):
-        return False, False
+    pair, groups = _PAIR_Q4_K and ggml_type == T.Q4_K, _IQ_GROUPS and ggml_type in _IQ_TYPES
+    if not grouped or not (pair or groups):
+        return False, 0
     arch = tuple(torch.cuda.get_device_capability(device.index or 0))
-    if arch not in _UNPACK_ARCHS:
-        return False, False
-    if ggml_type == T.Q4_K:
-        return _PAIR_Q4_K and BLOCK_M <= 32, False  # larger tiles were equal
-    # RTX 3090: the IQ3_XXS forward lost 11%, its backward gained 17 to 20%.
-    return False, _IQ_GROUPS and ggml_type in _SPLIT_MM and not (ggml_type == T.IQ3_XXS and trans_b and arch == (8, 6))
+    if pair:
+        return arch in _PAIR_Q4_K_ARCHS and BLOCK_M <= 32, 0  # larger tiles were equal
+    decoders = _IQ_DECODERS.get(arch, {}).get(ggml_type)
+    return False, 0 if decoders is None else decoders[0 if trans_b else 1][BLOCK_M.bit_length() - 5]
 
 
 def _mm_launch_tile(x2, packed, ggml_type, out, bias, counts, M, N, K, E, R, trans_b, grouped, BLOCK_M, num_warps = None):
@@ -951,8 +984,11 @@ _GROUPED_CAP_DEVICE = {
     (8, 9): {True: (96, 64, 128, 80), False: (320, 160, 112, 256)},
     (12, 0): {True: (96, 64, 96, 64), False: (224, 96, 96, 224)},
 }
-# x @ W^T of IQ2_XXS: above 32 rows, decoding first is faster on these cards.
-_GROUPED_CAP_DEVICE_IQ2_XXS = {(8, 6): 32, (12, 0): 32}
+# x @ W^T of single types: above these rows, decoding first is faster than for the others.
+_GROUPED_CAP_DEVICE_FORWARD = {
+    (8, 6): {T.IQ2_XXS: 32, T.IQ4_XS: 32},
+    (8, 9): {T.IQ4_XS: 64},
+}
 _I_QUANTS_256 = frozenset((T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS))
 _DEVICE_CHUNK_ROW_CAPS = {}
 
@@ -972,8 +1008,8 @@ def _device_chunk_row_cap(device, ggml_type, trans_b):
             caps = caps[key[2]]
             caps = (caps[1] if ggml_type == T.Q6_K else caps[3] if ggml_type in _I_QUANTS_256 else
                     caps[0] if GGML_BLOCK[ggml_type][0] >= 256 else caps[2])
-            if ggml_type == T.IQ2_XXS and key[2]:
-                caps = _GROUPED_CAP_DEVICE_IQ2_XXS.get(arch, caps)
+            if key[2]:
+                caps = _GROUPED_CAP_DEVICE_FORWARD.get(arch, {}).get(ggml_type, caps)
         _DEVICE_CHUNK_ROW_CAPS[key] = caps
     return _DEVICE_CHUNK_ROW_CAPS[key]
 
