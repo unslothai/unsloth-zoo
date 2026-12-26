@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Opt-in merged-weight GRPO rollouts (UNSLOTH_VLLM_MERGED_ROLLOUT), CPU only: HF base weights alias a fake fused vLLM
-qkv tensor and the stub engine records weights during generate; no vLLM engine is built."""
 
 import copy
 import inspect
@@ -98,7 +82,6 @@ class _Tiny(nn.Module):
 
 
 class _FakeVllmModel(nn.Module):
-    """vLLM's own parameters: fused qkv, o_proj and down_proj per layer."""
     def __init__(self, n_layers):
         super().__init__()
         g = torch.Generator().manual_seed(0)
@@ -117,7 +100,6 @@ class _FakeVllmModel(nn.Module):
 
 
 class _FakeLLM:
-    """Stands in for vllm.LLM: generate / chat record the live weights they would read."""
     def __init__(self, vllm_model, fail = False):
         runner = types.SimpleNamespace(model = vllm_model)
         worker = types.SimpleNamespace(model_runner = runner)
@@ -128,7 +110,6 @@ class _FakeLLM:
         self.resets = []
 
     def reset_prefix_cache(self):
-        # Record whether the weights were folded when the cache was dropped.
         self.resets.append([p.detach().clone() for p in self.vllm_model.parameters()])
         return True
 
@@ -228,7 +209,6 @@ def _perturb_adapter(model, step):
 
 
 def _naive_cycle(model):
-    """PEFT merge/unmerge style: W += sBA, then W -= sBA, both in bf16."""
     with torch.no_grad():
         for m in _lora_modules(model):
             W = m.base_layer.weight
@@ -252,7 +232,6 @@ def _run_cycles(model, vllm_model, cycle, n = 100):
     _assert_bitwise(before, vllm_model)
 
 
-# 1. Restore is bit-exact over many cycles; the naive fold control must fail the same check.
 def test_fold_restore_is_bit_exact_over_100_cycles():
     model, llm, vllm_model = _make_model()
     _run_cycles(model, vllm_model, _safe_cycle)
@@ -264,7 +243,6 @@ def test_naive_inplace_fold_control_drifts():
         _run_cycles(model, vllm_model, _naive_cycle)
 
 
-# 2. The folded value is one rounding of P + s * B @ A, with rsLoRA scaling read off PEFT.
 def test_folded_value_matches_single_rounding_with_rslora():
     model, llm, vllm_model = _make_model(use_rslora = True)
     module = _lora_modules(model)[0]
@@ -349,7 +327,6 @@ def test_cuda_small_updates_reach_the_rollout(monkeypatch, restore):
     check_folds_repeat("cuda")
 
 
-# 3. Folding q only leaves the k / v rows of the fused vLLM tensor untouched.
 def test_q_fold_leaves_fused_kv_rows_untouched():
     model, llm, vllm_model = _make_model(target_modules = ("q_proj",))
     before = [t.clone() for t in vllm_model.qkv]
@@ -364,7 +341,6 @@ def test_q_fold_leaves_fused_kv_rows_untouched():
         assert torch.equal(t, b)
 
 
-# 4. Eligibility matrix: every case returns a reason and load_lora returns a real request.
 def _ineligible_cases():
     def bnb(m): m.base_model.model.is_loaded_in_4bit = True
     def fp8(m): m.base_model.model.config.quantization_config = {"quant_method": "fp8"}
@@ -427,7 +403,7 @@ def test_ineligible_falls_back_to_todays_path(case, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "falling back to vLLM LoRA (punica)" in out and needle in out, out
     assert prepare_merged_rollout(model) is None
-    assert "falling back" not in capsys.readouterr().out   # logged once
+    assert "falling back" not in capsys.readouterr().out
     if request is not None:
         assert request.lora_tensors and all(".lora_" in k for k in request.lora_tensors)
         llm.generate(["hi"], lora_request = request)
@@ -442,7 +418,6 @@ def test_eligible_baseline_has_no_reason():
 
 
 def test_flag_values(monkeypatch):
-    # "1" forces it, "0" (and any other value) is off, unset / "auto" follows the platform gate.
     for platform_reason in (None, "this is ROCm"):
         monkeypatch.setattr(vllm_utils, "_merged_rollout_auto_platform", lambda r = platform_reason: r)
         automatic = platform_reason is None
@@ -454,7 +429,6 @@ def test_flag_values(monkeypatch):
         assert vllm_utils._merged_rollout_enabled() is automatic
 
 
-# 5. An exception inside generate still restores the weights.
 def test_exception_during_generate_restores():
     model, llm, vllm_model = _make_model(fail = True)
     before = _snapshot(vllm_model)
@@ -467,7 +441,6 @@ def test_exception_during_generate_restores():
     assert model._unsloth_merged_rollout_state.depth == 0
 
 
-# 6. The wrapper: sentinel -> lora_request = None inside a fold; real requests pass through.
 def test_wrapper_folds_for_sentinel_and_passes_real_requests_through():
     model, llm, vllm_model = _make_model()
     before = _snapshot(vllm_model)
@@ -483,7 +456,6 @@ def test_wrapper_folds_for_sentinel_and_passes_real_requests_through():
     assert llm.calls[-1][1] is real
     assert all(torch.equal(a, b) for a, b in zip(before, llm.calls[-1][2]))
 
-    # chat: positional sentinel, and the nested generate must not restore early
     llm.calls.clear()
     llm.chat(["hi"], None, True, request)
     (_, chat_req, chat_seen), (_, gen_req, gen_seen) = llm.calls
@@ -494,7 +466,6 @@ def test_wrapper_folds_for_sentinel_and_passes_real_requests_through():
 
 
 def test_prefix_cache_is_reset_before_the_fold_and_after_restore():
-    """Merged generate hashes its KV as base blocks: stale prefixes must not survive."""
     model, llm, vllm_model = _make_model()
     before = _snapshot(vllm_model)
     request = load_lora(model, _ADAPTER_DIR, load_tensors = True)
@@ -567,9 +538,8 @@ def test_state_is_cached_and_rebuilt_when_adapters_change():
     assert prepare_merged_rollout(model) is None
 
 
-# 7. Compatibility refusals (PEFT variants, shared base weights, MLA, multimodal, vLLM 0.11).
 def test_compat_lora_variant_refused():
-    # aLoRA is a PEFT lora_variant (0.18+): the adapter is only live after the invocation tokens.
+    # aLoRA is a PEFT lora_variant (0.18+): live only after the invocation tokens.
     model, llm, _ = _make_model(target_modules = ("q_proj",), alora_invocation_tokens = [1, 2])
     reason = _merged_rollout_targets(model)[1]
     assert reason is not None and "variant" in reason, reason
@@ -578,13 +548,12 @@ def test_compat_lora_variant_refused():
 def test_compat_shared_base_weight_refused():
     model, llm, vm = _make_model(target_modules = ("q_proj", "o_proj"))
     layers = model.base_model.model.model.layers
-    # layer_replication style: layer 1's o_proj base is layer 0's.
     layers[1].self_attn.o_proj.base_layer.weight = layers[0].self_attn.o_proj.base_layer.weight
     reason = _merged_rollout_targets(model)[1]
     assert reason is not None and "shares its base weight" in reason, reason
 
 
-# MLA: vLLM decodes through W_UK_T / W_UV split off kv_b_proj.weight (views when unquantized).
+# vLLM MLA decodes through W_UK_T / W_UV split off kv_b_proj.weight (views when unquantized).
 L_RANK, N_HEADS, NOPE, V_DIM = 32, 2, 8, 8
 
 
@@ -593,7 +562,6 @@ class _FakeMLAImpl:
 
 
 class _FakeMLAAttention(nn.Module):
-    """vLLM's MLAAttention after process_weights_after_loading, one of four layouts."""
     def __init__(self, kv_b_weight, layout):
         super().__init__()
         self.kv_lora_rank = L_RANK
@@ -610,7 +578,7 @@ class _FakeMLAAttention(nn.Module):
             self.impl.kv_lora_rank = L_RANK
             self.impl.kv_b_proj = self.kv_b_proj
             self.impl.W_UV, self.impl.W_UK_T = W_UV, W_UK_T
-        elif layout == "copies":         # dequantized / repacked copies
+        elif layout == "copies":
             self.W_UV = nn.Parameter(W_UV.contiguous().clone(), requires_grad = False)
             self.W_UK_T = nn.Parameter(W_UK_T.contiguous().clone(), requires_grad = False)
         elif layout == "aiter_fp8":      # ROCm AITER: quantized W_K / W_V, no W_UK_T
@@ -697,7 +665,6 @@ def test_mla_kv_b_proj_refused_unless_views(layout, expect):
 
 def test_mla_view_of_another_tensor_is_not_an_alias():
     model, llm, vm = _make_mla_model("views")
-    # Same shapes, but the decode weights read layer 1's kv_b_proj: layer 0's fold would be unseen.
     other = _FakeMLAAttention(vm.kv_b[1], "views")
     vm.mla[0].W_UK_T, vm.mla[0].W_UV = other.W_UK_T, other.W_UV
     reason = _merged_rollout_targets(model)[1]
@@ -744,7 +711,6 @@ def test_mla_fold_off_sends_kv_b_proj_to_vllm_lora_and_refuses(monkeypatch):
 
 def test_compat_storage_limited_to_language_model():
     model, llm, vm = _make_model(target_modules = ("q_proj",))
-    # A multimodal vLLM model whose language model holds none of the HF storages.
     vm.get_language_model = lambda: nn.Linear(2, 2)
     reason = _merged_rollout_targets(model)[1]
     assert reason is not None and "does not share storage" in reason, reason
@@ -777,14 +743,12 @@ def test_compat_reset_none_falls_back_to_scheduler():
 
 
 def test_unconfirmed_reset_counts_as_failure():
-    # None from LLM.reset_prefix_cache and no reachable scheduler: never assume it reset.
     class OldLLMNoScheduler:
         def reset_prefix_cache(self): return None
     assert vllm_utils._reset_merged_rollout_prefix_cache(OldLLMNoScheduler()) is False
 
 
 def test_synchronize_uses_the_weight_device_backend(monkeypatch):
-    # NPU / XPU / CUDA all sync through torch.<device type>.synchronize(device).
     synced = []
     fake_npu = types.SimpleNamespace(synchronize = lambda device: synced.append(device))
     monkeypatch.setattr(torch, "npu", fake_npu, raising = False)
@@ -796,7 +760,6 @@ def test_synchronize_uses_the_weight_device_backend(monkeypatch):
     assert synced == [W.device]
 
 
-# 8. Prefix-cache reset failures: before the fold -> this call takes the LoRA path, no fold.
 def _failing_reset(llm, how, when):
     real, n = llm.reset_prefix_cache, {"n": 0}
     def reset():
@@ -823,13 +786,11 @@ def test_reset_failure_before_fold_uses_a_real_lora_request(how, capsys, _isolat
         assert type(seen_request) is _isolate.LoRARequest
         expected = {k.replace(".default", "") for k in model.state_dict() if ".lora_A." in k or ".lora_B." in k}
         assert set(seen_request.lora_tensors) == expected
-        assert all(torch.equal(a, b) for a, b in zip(before, seen))   # never folded
+        assert all(torch.equal(a, b) for a, b in zip(before, seen))
         _assert_bitwise(before, vllm_model)
-        # Recovered on the next call: reset works again, so it folds.
         llm.generate(["hi"], lora_request = request)
         assert llm.calls[-1][1] is None
         assert any(not torch.equal(a, b) for a, b in zip(before, llm.calls[-1][2]))
-    # Fresh LoRA ids each fallback, like load_lora today.
     ids = [c[1].lora_int_id for c in llm.calls if c[1] is not None]
     assert len(set(ids)) == len(ids) == 2
     assert capsys.readouterr().out.count("did not reset its prefix cache before the fold") == 1
@@ -846,7 +807,7 @@ def test_reset_failure_after_restore_logs_once_and_next_call_resets(how, capsys)
     llm.generate(["hi"], lora_request = request)
     _assert_bitwise(before, vllm_model)
     llm.generate(["hi"], lora_request = request)
-    assert n["n"] == 4   # the second call reset again before folding
+    assert n["n"] == 4
     assert all(c[1] is None for c in llm.calls)
     assert any(not torch.equal(a, b) for a, b in zip(before, llm.calls[-1][2]))
     _assert_bitwise(before, vllm_model)
@@ -861,7 +822,6 @@ def test_missing_reset_takes_the_lora_path(_isolate):
     assert type(llm.calls[-1][1]) is _isolate.LoRARequest
 
 
-# 9. Ineligible verdicts are cached and invalidated by the same checks as the fold state.
 def test_ineligible_verdict_is_cached_until_a_layer_changes(monkeypatch):
     model, llm, vllm_model = _make_model()
     module = _lora_modules(model)[0]
@@ -878,7 +838,7 @@ def test_ineligible_verdict_is_cached_until_a_layer_changes(monkeypatch):
     assert isinstance(prepare_merged_rollout(model), _MergedRolloutState)
     assert calls["n"] == 2
     for _ in range(3): prepare_merged_rollout(model)
-    assert calls["n"] == 2   # eligible state is cached too
+    assert calls["n"] == 2
     module.base_layer.weight.requires_grad_(True)
     assert prepare_merged_rollout(model) is None
     assert calls["n"] == 3
@@ -932,12 +892,11 @@ def test_direct_merged_rollout_is_locked():
             entered.append(state.depth)
     ta = threading.Thread(target = outer); ta.start(); inside.wait(5)
     tb = threading.Thread(target = other); tb.start(); time.sleep(0.3)
-    assert entered == []   # waits for the first thread's restore
+    assert entered == []
     release.set(); ta.join(); tb.join()
     assert entered == [1] and state.depth == 0
 
 
-# 10. Safety: lock, restore retry, unusable state, stale sentinels.
 def _req(model):
     return load_lora(model, _ADAPTER_DIR, load_tensors = True)
 
@@ -968,7 +927,6 @@ def test_concurrent_generate_serialises():
     release_a.set(); ta.join(); release_b.set(); tb.join()
     assert _folded(before, seen["A"]) and _folded(before, seen["B"])
     assert req.state.depth == 0
-    # Each thread ran as its own outermost fold: 2 resets each.
     assert len(llm.resets) == 4
     _assert_bitwise(before, vllm_model)
 
@@ -1045,7 +1003,6 @@ def test_inplace_base_reload_rebuilds_P():
     with torch.no_grad():
         for p in vllm_model.parameters(): p.add_(1.0)
     new_base = _snapshot(vllm_model)
-    # The held sentinel is re-validated at generate time: no fold from the stale P.
     llm.generate(["hi"], lora_request = req)
     assert llm.calls[-1][1] is None
     _assert_bitwise(new_base, vllm_model)
@@ -1070,7 +1027,7 @@ def test_synchronize_runs_after_fold_and_before_restore(monkeypatch):
     state = prepare_merged_rollout(model)
     with merged_rollout(state):
         events.append("generate")
-    # No host sync after the restore: it is ordered by wait_stream (see the CUDA tests).
+    # No host sync after the restore: wait_stream orders it.
     assert events == ["sync", "generate", "sync"]
 
 
@@ -1145,7 +1102,6 @@ def test_sentinel_keeps_the_probe_marker():
     assert getattr(_req(model), "_unsloth_merged", False) is True
 
 
-# 11. Kill switch "0": load_lora and load_vllm behave exactly as before the feature.
 def test_kill_switch_zero_matches_build_lora_request(monkeypatch, _isolate):
     monkeypatch.setattr(vllm_utils, "_merged_rollout_auto_platform", lambda: None)
     monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "0")
@@ -1173,15 +1129,13 @@ def test_load_vllm_only_wraps_when_enabled():
     ]
     assert any(
         isinstance(n.test, ast.BoolOp) and isinstance(n.test.op, ast.And) and
-        # Expert parallel (#3072) and tensor parallel (#3155) never take merged rollout; unparse, since those
-        # conjuncts are not Calls.
+        # Expert (#3072) and tensor parallel (#3155) never take merged rollout; unparse as they are not Calls.
         [ast.unparse(v).split("(")[0] for v in n.test.values]
         == ["not expert_parallel", "tensor_parallel_size == 1", "_merged_rollout_enabled", "_merged_rollout_auto_engine_ok"] and
         getattr(n.body[-1].value.func, "id", None) == "install_merged_rollout_engine_wrapper"
         for n in guards
     )
     assert source.count("install_merged_rollout_engine_wrapper") == 1
-    # The only other touch: attention mode restricts vLLM's LoRA modules, nothing else.
     mode_guards = [
         node for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.If) and "_merged_rollout_mode" in ast.unparse(node.test)
@@ -1191,7 +1145,6 @@ def test_load_vllm_only_wraps_when_enabled():
         "(not expert_parallel) and (int(tensor_parallel_size or 1) == 1) and (_merged_rollout_mode() == 'attention')"
     )
     assert [ast.unparse(t) for t in mode_guards[0].body] == ["engine_args['lora_target_modules'] = list(_MERGED_ROLLOUT_PUNICA_MODULES)"]
-    # Tensor parallel (#3155) adds one more touch: a log-only note that merged rollout is off for that engine.
     tp_notes = [
         node for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.If) and "_merged_rollout_automatic" in ast.unparse(node.test)
@@ -1204,7 +1157,6 @@ def test_load_vllm_only_wraps_when_enabled():
     assert source.count("_merged_rollout") == 7
 
 
-# 12. Round 2: untracked reloads, per-prompt lists, one lock, current modules, engine, dirty cache.
 def _expected_fold(module, base):
     A = module.lora_A["default"].weight.to(DTYPE)
     B = module.lora_B["default"].weight.to(DTYPE)
@@ -1316,7 +1268,6 @@ def test_replaced_lora_layer_invalidates_the_state(monkeypatch):
     state = prepare_merged_rollout(model)
     attn = model.base_model.model.model.layers[0].self_attn
     old = attn.q_proj
-    # A new LoRA layer object on the same base weight, with a new B.
     new = copy.copy(old)
     new._modules = dict(old._modules)
     new.lora_B = nn.ModuleDict({"default": nn.Linear(8, Q, bias = False)})
@@ -1359,7 +1310,6 @@ def test_failed_reset_after_restore_blocks_plain_calls_until_it_resets(how):
     with pytest.raises(RuntimeError, match = "prefix cache still holds"):
         llm.generate(["plain"], lora_request = None)
     assert len(llm.calls) == calls and n["n"] == 3
-    # The retry works: the plain call runs after the reset, with no extra one.
     llm.generate(["plain"], lora_request = None)
     assert n["n"] == 4
     assert llm.calls[-1][1] is None
@@ -1368,7 +1318,7 @@ def test_failed_reset_after_restore_blocks_plain_calls_until_it_resets(how):
 
 
 def test_async_engine_is_not_wrapped_and_keeps_vllm_lora(monkeypatch, _isolate):
-    # AsyncLLMEngine.generate is an async generator: a fold around the call would be restored before inference, so such engines stay on vLLM LoRA.
+    # AsyncLLMEngine.generate is an async generator: a fold around the call would restore before inference.
     model, llm, vllm_model = _make_model(wrap = False)
 
     async def generate(prompts, sampling_params = None, *, lora_request = None):
@@ -1394,7 +1344,6 @@ def test_engine_without_generate_or_chat_is_not_marked_wrapped(_isolate):
     assert type(load_lora(model, _ADAPTER_DIR, load_tensors = True)) is _isolate.LoRARequest
 
 
-# 13. Attention-only mode: fold attention, keep the rest on vLLM LoRA, never send a folded layer twice.
 @pytest.fixture
 def _attention_mode(monkeypatch):
     monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "attention")
@@ -1426,7 +1375,6 @@ def test_attention_mode_folds_only_attention_and_sends_the_rest(_attention_mode,
     keys = list(sent.lora_tensors)
     assert keys and all(".mlp.down_proj." in k for k in keys)
     assert not any("self_attn" in k for k in keys)
-    # Attention was folded while vLLM ran, down_proj was not; everything is restored after.
     assert not all(torch.equal(a, b) for a, b in zip(before, seen))
     assert all(
         torch.equal(layer.mlp.down_proj.base_layer.weight, d)
@@ -1458,8 +1406,7 @@ def test_attention_mode_with_only_attention_lora_sends_no_request(_attention_mod
 @pytest.mark.parametrize("cause", ["refused", "reset_failed", "mixed_list"])
 @pytest.mark.parametrize("name_check", ["on", "off"])
 def test_attention_engine_never_gets_attention_lora_it_cannot_serve(cause, name_check, monkeypatch, _attention_mode):
-    # vLLM has no attention LoRA: a refused model, failed pre-fold cache reset or mixed per-prompt list must raise, not
-    # be dropped, even with name check disabled.
+    # vLLM has no attention LoRA here: these cases must raise, not be dropped, even with name check off.
     if name_check == "off": monkeypatch.setenv("UNSLOTH_DISABLE_LORA_NAME_CHECK", "1")
     model, llm, vllm_model = _make_model(lora_bias = True) if cause == "refused" else _make_model()
     llm._unsloth_lora_without_attention = True
@@ -1497,7 +1444,6 @@ def test_target_parameters_refused_only_when_folding_everything(monkeypatch):
     assert reason is None and {_is_attention(n) for n, _, _ in targets} == {True}
 
 
-# 14. Exact fold / unfold (default on CUDA): no pristine copy, bit-exact restore, streamed fix-up store.
 @_cuda
 def test_cuda_exact_mode_keeps_no_pristine_copy():
     model, llm, vllm_model = _make_model(device = "cuda")
@@ -1546,7 +1492,6 @@ def test_cuda_exact_failed_unfold_poisons(monkeypatch):
 
 @_cuda
 def test_cuda_exact_failed_target_build_keeps_state_usable(monkeypatch):
-    # E.g. an OOM casting the adapter factors: nothing was folded, so the original error surfaces, weights stay untouched and the next rollout works.
     import unsloth_zoo.vllm_utils as vu
     model, llm, vllm_model = _make_model(device = "cuda")
     state = prepare_merged_rollout(model)
@@ -1563,7 +1508,6 @@ def test_cuda_exact_failed_target_build_keeps_state_usable(monkeypatch):
     _assert_bitwise(before, vllm_model)
 
 
-# 15. MoE expert LoRA (PEFT target_parameters) folded by the exact kernel.
 class _Experts(nn.Module):
     def __init__(self, E, H, I, transposed):
         super().__init__()
@@ -1616,7 +1560,7 @@ def _make_moe(transposed = False):
 
 
 def _expert_oracle(module, W0, grouped = False):
-    # PEFT's own per-expert delta formula, fp64, from the W-dtype-cast factors the fold uses.
+    # PEFT's own per-expert delta in fp64, from the W-dtype-cast factors the fold uses.
     E = W0.shape[0]
     A = module.lora_A["default"].weight.to(W0.dtype).double()
     B = module.lora_B["default"].weight.to(W0.dtype).double()
@@ -1653,7 +1597,7 @@ def test_cuda_exact_folds_moe_experts(transposed, layout, monkeypatch):
 
 @_cuda
 def test_moe_experts_refused_when_exact_mode_is_off_for_the_targets(monkeypatch):
-    # e.g. folded weights on two devices: the copy fold is 2-D only, so experts stay on vLLM LoRA.
+    # The copy fold is 2-D only, so without the exact fold experts stay on vLLM LoRA.
     model, llm, vllm_model = _make_moe()
     monkeypatch.setattr(vllm_utils, "_merged_rollout_use_exact", lambda targets: False)
     assert prepare_merged_rollout(model) is None
@@ -1680,7 +1624,6 @@ def test_cuda_failed_self_check_falls_back_to_copy(monkeypatch, capsys):
 
 
 def test_exact_mode_needs_one_device(monkeypatch):
-    # Targets split across devices (a model-parallel training model) take the copy path.
     import unsloth_zoo.merged_rollout_exact as ex
     monkeypatch.setattr(ex, "exact_merge_available", lambda device, dtype = None: True)
     one = [(None, None, torch.empty(2, dtype = DTYPE)), (None, None, torch.empty(2, dtype = DTYPE))]
@@ -1689,7 +1632,7 @@ def test_exact_mode_needs_one_device(monkeypatch):
     assert vllm_utils._merged_rollout_use_exact(two) is False
 
 
-# Automatic default (variable unset): only the exact fold, never the pinned copy; no MoE experts; an engine the load-time gate declined stays silent.
+# Automatic default (variable unset) uses only the exact fold, never the pinned copy or MoE experts.
 @pytest.fixture
 def _automatic(monkeypatch):
     monkeypatch.setattr(vllm_utils, "_merged_rollout_auto_platform", lambda: None)
@@ -1736,8 +1679,6 @@ def test_automatic_refuses_moe_expert_lora(_automatic, _isolate, monkeypatch):
 
 
 def test_automatic_folds_with_the_exact_fold(_automatic, _isolate, monkeypatch):
-    # CPU stand-in: the exact path is only on CUDA, so the eligibility verdict is checked here
-    # and the real fold / restore is in test_merged_rollout_auto_gpu.py.
     calls = []
     monkeypatch.setattr(vllm_utils, "_merged_rollout_use_exact", lambda targets: calls.append(len(targets)) or True)
     model, llm, vllm_model = _make_model()
@@ -1747,7 +1688,6 @@ def test_automatic_folds_with_the_exact_fold(_automatic, _isolate, monkeypatch):
 
 @_cuda
 def test_cuda_automatic_default_engages_exact_fold_and_kill_switch_stops_it(monkeypatch, _isolate):
-    # The real platform gate (Linux, NVIDIA CUDA, Triton); only a missing vLLM is stood in for.
     uname = getattr(vllm_utils.os, "uname", None)  # not on native Windows
     if torch.version.hip is not None or not sys.platform.startswith("linux") \
             or (uname is not None and "microsoft" in uname().release.lower()):
@@ -1768,7 +1708,6 @@ def test_cuda_automatic_default_engages_exact_fold_and_kill_switch_stops_it(monk
     assert vllm_utils._MERGED_ROLLOUT_STATS["folds"] == folds + 5
     assert all(P is None for _, _, P in model._unsloth_merged_rollout_state.entries)
     _assert_bitwise(before, vllm_model)
-    # Kill switch: "0" on the same engine sends a real LoRARequest and folds nothing.
     monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "0")
     request = load_lora(model, _ADAPTER_DIR, load_tensors = True)
     assert type(request) is _isolate.LoRARequest
@@ -1779,7 +1718,6 @@ def test_cuda_automatic_default_engages_exact_fold_and_kill_switch_stops_it(monk
     vllm_utils._merged_rollout_auto_platform.cache_clear()
 
 
-# vllm_rollout_scope: one fold / one LoRA request for every call of a multi-turn rollout.
 def _turns(llm, model, n = 3):
     for _ in range(n):
         llm.generate(["turn"], lora_request = load_lora(model, _ADAPTER_DIR, load_tensors = True))
@@ -1797,13 +1735,11 @@ def test_rollout_scope_folds_once_and_resets_twice_over_three_turns():
     folds = vllm_utils._MERGED_ROLLOUT_STATS["folds"]
     with vllm_utils.vllm_rollout_scope(llm):
         _turns(llm, model)
-        # Held between turns: the training base still carries the fold until the scope closes.
         assert any(not torch.equal(a, b) for a, b in zip(before, vllm_model.parameters()))
     assert vllm_utils._MERGED_ROLLOUT_STATS["folds"] - folds == 1
     assert len(llm.resets) == 2
-    assert all(torch.equal(a, b) for a, b in zip(before, llm.resets[0]))   # before the fold
-    assert all(torch.equal(a, b) for a, b in zip(before, llm.resets[1]))   # after the restore
-    # Every turn sampled the same folded weights as the per-call path, bit for bit.
+    assert all(torch.equal(a, b) for a, b in zip(before, llm.resets[0]))
+    assert all(torch.equal(a, b) for a, b in zip(before, llm.resets[1]))
     for (_, req, seen), ref in zip(llm.calls, per_call):
         assert req is None
         assert all(torch.equal(a, b) for a, b in zip(seen, ref))
@@ -1820,9 +1756,9 @@ def test_rollout_scope_base_call_inside_releases_the_fold():
         real = object()
         llm.generate(["base"], lora_request = real)
         assert llm.calls[-1][1] is real
-        assert all(torch.equal(a, b) for a, b in zip(before, llm.calls[-1][2]))   # base weights
+        assert all(torch.equal(a, b) for a, b in zip(before, llm.calls[-1][2]))
         assert len(llm.resets) == 2
-        _turns(llm, model, 1)   # folds again
+        _turns(llm, model, 1)
         assert any(not torch.equal(a, b) for a, b in zip(before, llm.calls[-1][2]))
     assert len(llm.resets) == 4
     _assert_bitwise(before, vllm_model)
@@ -1852,7 +1788,6 @@ def test_rollout_scope_exception_restores_and_resets():
     assert len(llm.resets) == 2
     _assert_bitwise(before, vllm_model)
     assert getattr(llm, "_unsloth_rollout_scope", None) is None
-    # The next rollout starts clean.
     _turns(llm, model, 1)
     _assert_bitwise(before, vllm_model)
 
@@ -1894,7 +1829,6 @@ def test_rollout_scope_reuses_the_rest_request_in_attention_mode(monkeypatch, _i
     assert not any(".self_attn." in k for k in rest[0].lora_tensors)
 
 
-# A mixed per-prompt list, another engine's request or a base call after a held fold: release it before the call.
 _SECOND_MODELS = []
 
 
@@ -1922,8 +1856,8 @@ def test_rollout_scope_lora_fallback_paths_release_the_fold(shape, _isolate):
         seen_list = seen_request if isinstance(seen_request, (list, tuple)) else [seen_request]
         assert any(type(x) is _isolate.LoRARequest and x.lora_tensors for x in seen_list)
         assert not _folded(before, seen)
-        assert len(llm.resets) == 2   # before the fold, after the release
-        _turns(llm, model, 1)   # folds again
+        assert len(llm.resets) == 2
+        _turns(llm, model, 1)
         assert _folded(before, llm.calls[-1][2])
     assert len(llm.resets) == 4
     _assert_bitwise(before, vllm_model)
@@ -1936,7 +1870,7 @@ def test_rollout_scope_mixed_chat_releases_and_nested_generate_stays_base(_isola
         llm.chat(["hi"], None, True, _req(model))
         n = len(llm.calls)
         llm.chat(["a", "b"], None, True, [_req(model), None])
-        assert len(llm.calls) == n + 2   # chat + its nested generate
+        assert len(llm.calls) == n + 2
         for kind, seen_request, seen in llm.calls[n:]:
             assert type(seen_request[0]) is _isolate.LoRARequest and seen_request[1] is None
             assert not _folded(before, seen)
@@ -1957,11 +1891,9 @@ def test_rollout_scope_release_refuses_when_the_reset_fails_twice(call, how, _is
             if call == "base": llm.generate(["base"])
             elif call == "mixed": llm.generate(["a", "b"], lora_request = [_req(model), None])
             else: llm.generate(["a"], lora_request = other)
-        # Refused: nothing ran on a cache holding the fold's KV under base hashes.
         assert len(llm.calls) == n_calls
         _assert_bitwise(before, vllm_model)
         assert llm._unsloth_merged_rollout_dirty
-        # The next call resets first, then runs on the base weights.
         llm.generate(["base"])
         assert not _folded(before, llm.calls[-1][2])
         assert not llm._unsloth_merged_rollout_dirty
@@ -1974,16 +1906,15 @@ def test_rollout_scope_release_retries_a_failed_reset_before_the_base_call(how):
     before = _snapshot(vllm_model)
     with vllm_utils.vllm_rollout_scope(llm):
         _turns(llm, model, 1)
-        n = _failing_reset(llm, how, when = {1})   # only the release's reset fails
+        n = _failing_reset(llm, how, when = {1})
         llm.generate(["base"])
-        assert n["n"] == 2   # retried before the call
+        assert n["n"] == 2
         assert not _folded(before, llm.calls[-1][2])
         assert not llm._unsloth_merged_rollout_dirty
     _assert_bitwise(before, vllm_model)
 
 
-# load_lora(path) after save_lora(path), as the GRPO notebooks do: the folder holding the live adapter is served
-# from the fold; any difference (or a change after load_lora) keeps vLLM LoRA on the folder.
+# load_lora(path) after save_lora(path) uses the fold only while the folder matches the live adapter.
 def _save_adapter(model, directory, lora_alpha = 16, nudge = 0.0):
     import json, os
     from safetensors.torch import save_file
@@ -2023,7 +1954,6 @@ def test_saved_live_adapter_path_is_served_folded(_saved_dir):
     assert seen_request is None
     assert any(not torch.equal(a, b) for a, b in zip(before, seen))
     _assert_bitwise(before, vllm_model)
-    # Same result as the load_tensors = True request GRPO uses.
     llm.generate(["hi"], lora_request = load_lora(model, _saved_dir, load_tensors = True))
     assert all(torch.equal(a, b) for a, b in zip(seen, llm.calls[-1][2]))
 
@@ -2043,7 +1973,7 @@ def test_adapter_changed_after_load_lora_serves_the_folder(_saved_dir, _isolate)
     _save_adapter(model, _saved_dir)
     request = load_lora(model, _saved_dir)
     assert isinstance(request, vllm_utils._SavedAdapterMergedRequest)
-    with torch.no_grad():   # more training after load_lora: optimizer steps update the parameters in place
+    with torch.no_grad():
         for m in _lora_modules(model):
             m.lora_B["default"].weight.add_(0.02)
     for _ in range(2):
@@ -2051,8 +1981,7 @@ def test_adapter_changed_after_load_lora_serves_the_folder(_saved_dir, _isolate)
         _, seen_request, seen = llm.calls[-1]
         assert type(seen_request) is _isolate.LoRARequest and seen_request.lora_path == _saved_dir
         assert all(torch.equal(a, b) for a, b in zip(before, seen))
-    assert llm.calls[-1][1] is llm.calls[-2][1]   # one request id for the folder
-    # A new load_lora sees the mismatch; saving again brings the fold back.
+    assert llm.calls[-1][1] is llm.calls[-2][1]
     assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest
     _save_adapter(model, _saved_dir)
     assert isinstance(load_lora(model, _saved_dir), vllm_utils._SavedAdapterMergedRequest)
@@ -2098,7 +2027,7 @@ def test_rescaled_adapter_serves_the_folder(_saved_dir, _isolate, held):
 
 @pytest.mark.parametrize("held", [False, True])
 def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held):
-    # The replacement carries the same _version as the one it replaces, so only its identity tells them apart.
+    # The replacement has the same _version as the old one, so only its identity tells them apart.
     model, llm, vllm_model = _make_model()
     before = _snapshot(vllm_model)
     _save_adapter(model, _saved_dir)
@@ -2107,7 +2036,7 @@ def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held
     m = _lora_modules(model)[0]
     old = m.lora_B["default"].weight
     new = nn.Parameter(torch.ones_like(old))
-    # peft 0.19 initialises lora_B in place (_version 2), peft 0.22 does not (0): match whichever it is.
+    # peft 0.19 initialises lora_B in place (_version 2), peft 0.22 does not (0): match either.
     while new._version < old._version:
         torch.autograd.graph.increment_version(new)
     m.lora_B["default"].weight = new
@@ -2123,7 +2052,7 @@ def test_replaced_adapter_parameter_serves_the_folder(_saved_dir, _isolate, held
 
 @pytest.mark.parametrize("call", ["attention_rest", "mixed_list"])
 def test_saved_adapter_folder_is_never_written(monkeypatch, _saved_dir, _isolate, call):
-    # Tensor requests (attention-mode rest, mixed-list fallback) must not write the user's (read-only) folder.
+    # Tensor requests (attention-mode rest, mixed-list fallback) must not write the user's folder.
     import os, stat
     if call == "attention_rest": monkeypatch.setenv("UNSLOTH_VLLM_MERGED_ROLLOUT", "attention")
     model, llm, vllm_model = _make_model()
@@ -2158,7 +2087,6 @@ def test_saved_adapter_folder_is_never_written(monkeypatch, _saved_dir, _isolate
 
 
 def test_saved_adapter_that_differs_prepares_no_fold(_saved_dir, _isolate):
-    # Another adapter's folder is served by vLLM LoRA, with no fold prepared.
     model, llm, vllm_model = _make_model()
     _save_adapter(model, _saved_dir, lora_alpha = 32)
     assert type(load_lora(model, _saved_dir)) is _isolate.LoRARequest

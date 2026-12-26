@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A tower fed only token ids with no get_input_embeddings (Dia's text encoder) must still get gradients under reentrant
-checkpointing: its own Embedding output is made to require grad."""
 
 import torch
 import torch.nn as nn
@@ -34,7 +18,7 @@ class _Layer(nn.Module):
 
 
 class _Encoder(nn.Module):
-    """Like DiaEncoder: token ids in, `self.embedding`, no get_input_embeddings."""
+    """Mimics DiaEncoder: no get_input_embeddings."""
     def __init__(self):
         super().__init__()
         self.embedding = nn.Embedding(16, 8)
@@ -65,5 +49,5 @@ def test_token_id_tower_gets_gradients_under_reentrant_checkpointing():
     model(torch.tensor([[1, 2, 3]])).sum().backward()
     grads = [p.grad for n, p in model.named_parameters() if "q_proj" in n]
     assert all(g is not None and g.abs().sum() > 0 for g in grads)
-    requires_grad_for_gradient_checkpointing(model)  # idempotent: hooks are replaced, not stacked
+    requires_grad_for_gradient_checkpointing(model)
     assert len(model.encoder.embedding._forward_hooks) == 1

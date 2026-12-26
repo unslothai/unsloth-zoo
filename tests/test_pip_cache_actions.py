@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""No setup-python built-in pip cache: PR-scoped caches compete with main's 20 GiB budget."""
 
 import re
 import fnmatch
@@ -25,7 +10,7 @@ import yaml
 
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-# GitHub also runs .yaml workflows; a .yml-only glob would let a writer bypass every check.
+# GitHub also runs .yaml workflows; a .yml-only glob would miss writers.
 WORKFLOWS = sorted(
     p for ext in ("*.yml", "*.yaml") for p in (REPO / ".github" / "workflows").glob(ext)
 )
@@ -44,12 +29,11 @@ def _indices(steps, action):
 
 
 def test_workflows_exist():
-    # A glob that matches nothing would make every test below vacuously pass.
     assert WORKFLOWS, "no workflows found; the layout moved and this file is stale"
 
 
 def test_no_builtin_setup_python_pip_cache():
-    """setup-python post-step in composites writes PR-scoped caches the save guard misses."""
+    """setup-python in composites writes PR-scoped caches that the save guard misses."""
     offenders = [
         f"{where}: {step.get('name') or step.get('uses')}"
         for where, step in _cache_writer_steps()
@@ -80,7 +64,6 @@ def test_restore_and_save_are_paired(path):
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
 def test_save_is_not_gated_behind_a_failing_step(path):
-    # Anything between restore and save that can exit non-zero discards a completed install.
     for job, steps in _jobs(path):
         restores, saves = _indices(steps, RESTORE), _indices(steps, SAVE)
         if not restores or not saves:
@@ -114,7 +97,7 @@ def test_restore_inputs_are_well_formed(path):
 
 
 def test_cache_names_are_unique_across_all_jobs():
-    # Shared names share a prefix: the janitor can't tell live caches from stale, so it prunes live ones.
+    # Shared names share a prefix, so the janitor would prune live caches.
     seen = {}
     for path in WORKFLOWS:
         for job, steps in _jobs(path):
@@ -130,7 +113,7 @@ def test_cache_names_are_unique_across_all_jobs():
 
 
 def test_the_janitor_ranks_the_pip_family():
-    # Pip keys hit *) continue and were never pruned; grep for pip-*) also matches setup-python arms.
+    # A grep for pip-*) would also match setup-python arms.
     janitor = (REPO / ".github/workflows/cache-janitor.yml").read_text()
     block = re.search(r'case "\$key" in(.+?)\n\s*esac', janitor, re.S)
     assert block, "the janitor's key dispatch moved; this assertion is stale"
@@ -163,18 +146,16 @@ def test_save_runs_on_the_default_branch_only():
     assert "always()" in condition, "a later step failing must not discard a completed install"
 
 
-# Bare read-write actions/cache saves on whatever ref ran (a PR wrote 3.4 GB); check every writer.
+# Bare actions/cache saves on whatever ref ran, so check every writer.
 
 _CACHE_WRITERS = ("actions/cache@", "actions/cache/save@")
 
 
 def _uses(step):
-    """Casefolds uses (GitHub owner/repo is case-insensitive); @ref is ignored, paths stay raw."""
     return str(step.get("uses", "")).casefold()
 
 
 def _split_top(expr, op):
-    """``expr`` split on its TOP-LEVEL ``op``, ignoring occurrences in parens or quotes."""
     parts, depth, quote, buf, i = [], 0, "", [], 0
     while i < len(expr):
         ch = expr[i]
@@ -204,7 +185,6 @@ def _split_top(expr, op):
 
 
 def _balanced(expr):
-    """Whether parentheses in ``expr`` are balanced outside quotes."""
     depth, quote = 0, ""
     for ch in expr:
         if quote:
@@ -221,9 +201,8 @@ def _balanced(expr):
     return depth == 0
 
 
-# Positive == only, either quote style: != inverts the rule, and a substring search would accept it.
+# Positive == only: != inverts the rule, a substring search would accept it.
 _MAIN_ONLY = re.compile(r"github\.ref\s*==\s*['\"]refs/heads/main['\"]")
-# A whole leaf that is nothing but the equality, in either operand order.
 _LEAF_MAIN = re.compile(
     r"github\.ref\s*==\s*['\"]refs/heads/main['\"]"
     r"|['\"]refs/heads/main['\"]\s*==\s*github\.ref"
@@ -231,13 +210,10 @@ _LEAF_MAIN = re.compile(
 
 
 def _restricted_to_main(expr):
-    """Whether expr only runs on main: OR needs every branch restricted, AND any one; top-level
-    splitting let always() && (...) pass; negations are refused as they invert main."""
     return _requires(expr, _LEAF_MAIN)
 
 
 def _requires(expr, leaf):
-    """Whether expr implies leaf: OR needs every branch, AND any branch; a bare ! counts as unrestricted."""
     if not expr.strip():
         return False
 
@@ -253,7 +229,7 @@ def _requires(expr, leaf):
             return any(restricted(p) for p in ands)
         if re.search(r"!(?!=)", part):
             return False
-        # The leaf must BE the equality: containing it let (...) == false and startsWith(..., 'false') pass.
+        # The leaf must BE the equality; containing it would accept (...) == false.
         return bool(leaf.fullmatch(part))
 
     return restricted(expr)
@@ -267,23 +243,17 @@ def _requires(expr, leaf):
         ("github.ref != 'refs/heads/main'", False),
         ("github.ref == 'refs/heads/main' || github.event_name == 'pull_request'", False),
         ("", False),
-        # A || inside parens is still a ||; top-level splitting accepted it, but it runs on every PR.
         (
             "always() && (github.ref == 'refs/heads/main' "
             "|| github.event_name == 'pull_request')",
             False,
         ),
-        # Contains a positive main equality and means its exact opposite.
         ("!(github.ref == 'refs/heads/main')", False),
-        # Parenthesised but genuinely restricted, so the fix must not over-reject.
         ("(github.ref == 'refs/heads/main') && always()", True),
-        # Comparing the equality to a boolean inverts it while still containing it.
         ("(github.ref == 'refs/heads/main') == false", False),
         ("github.ref == 'refs/heads/main' != true", False),
-        # String functions cast the inner boolean, so these are true only OFF main.
         ("startsWith(github.ref == 'refs/heads/main', 'false')", False),
         ("contains(github.ref == 'refs/heads/main', 'false')", False),
-        # The reversed operand order is the same guard and stays accepted.
         ("'refs/heads/main' == github.ref", True),
         ("always() && (github.ref == 'refs/heads/main' && !cancelled())", True),
         (
@@ -291,7 +261,6 @@ def _requires(expr, leaf):
             "|| (github.ref == 'refs/heads/main' && failure())",
             True,
         ),
-        # A `||` inside a string is not a split point.
         ("github.ref == 'refs/heads/main' && contains(x, 'a||b')", True),
     ],
 )
@@ -300,12 +269,10 @@ def test_the_main_only_check_reads_the_expression(expr, restricted):
 
 
 def _cache_writer_steps():
-    """(where, step) for every step that can write a cache entry, workflows and actions."""
     for path in WORKFLOWS:
         for name, steps in _jobs(path):
             for step in steps:
                 yield f"{path.name}:{name}", step
-    # Both spellings, as WORKFLOWS does: GitHub accepts `action.yaml` too.
     actions_dir = REPO / ".github" / "actions"
     for action in sorted(
         p for ext in ("action.yml", "action.yaml") for p in actions_dir.rglob(ext)
@@ -319,7 +286,6 @@ def test_no_cache_save_reaches_a_pull_request_ref():
     offenders = []
     for where, step in _cache_writer_steps():
         uses = _uses(step)
-        # `actions/cache/restore@` is read-only and correct on every ref.
         if not any(w in uses for w in _CACHE_WRITERS):
             continue
         if not _restricted_to_main(" ".join(str(step.get("if", "")).split())):
@@ -331,15 +297,13 @@ def test_no_cache_save_reaches_a_pull_request_ref():
     )
 
 
-# Declared not inferred: (workflow, job, path) -> step id that fills the dir; missing entry fails.
 _EXPECTED_PRODUCER = {
-    # Not ~/.cache/huggingface: huggingface_hub writes the token there, so caching it would persist a credential; HF_HOME points at an owned dir.
+    # Not ~/.cache/huggingface: the token is written there, so caching it persists it.
     ("gemma4-audio-probe.yml", "probe", "hf-cache"): "probe",
 }
 
 
 def test_a_downloaded_artifact_is_saved_after_it_is_downloaded():
-    """Saving before the filling step stores an empty dir under the key and poisons it for later jobs."""
     offenders = []
     for path in WORKFLOWS:
         for name, steps in _jobs(path):
@@ -351,9 +315,8 @@ def test_a_downloaded_artifact_is_saved_after_it_is_downloaded():
                 condition = " ".join(str(step.get("if", "")).split())
                 path_saved = str((step.get("with") or {}).get("path", "")).strip()
 
-                # Must sit strictly between the restore and save: looser matches hit the restore's own outputs.
                 key_saved = str((step.get("with") or {}).get("key", "")).strip()
-                # Match key AND path: path alone accepted a restore whose key drifted, so the cache is never reused.
+                # A restore whose key drifted never reuses the cache.
                 restore_at = max(
                     (
                         j for j, s in enumerate(steps[:i])
@@ -363,7 +326,6 @@ def test_a_downloaded_artifact_is_saved_after_it_is_downloaded():
                     ),
                     default=None,
                 )
-                # Restore below its save: entry is written every run and never read; position -1 accepted that.
                 if restore_at is None:
                     offenders.append(
                         f"{label} saves {path_saved!r} under {key_saved!r} with no "
@@ -387,7 +349,7 @@ def test_a_downloaded_artifact_is_saved_after_it_is_downloaded():
                         f"satisfies the interval below while filling nothing"
                     )
                     continue
-                # Naming the producer doesn't require success: != 'success' and || always() save a partial tree.
+                # Without required success, || always() would save a partial tree.
                 success = re.compile(
                     rf"steps\.{re.escape(want)}\.outcome\s*==\s*['\"]success['\"]"
                 )

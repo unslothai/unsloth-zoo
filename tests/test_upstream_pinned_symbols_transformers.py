@@ -1,11 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team.
-#
-# This program is free software: you can redistribute it and/or modify it
-# under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or (at
-# your option) any later version.
-"""Pinned-symbol matrix for transformers / peft / datasets names unsloth_zoo touches; each test cites its zoo PR (569, 549, 491, 488, 618, 572, 571, 560, 472, 635)."""
 
 from __future__ import annotations
 
@@ -17,7 +11,6 @@ import urllib.request
 import pytest
 
 
-# transformers anchors per project spec: 4.57.6 (lower-bound) and 5.5.0.
 TRANSFORMERS_TAGS = [
     "v4.57.6",
     "v5.0.0",
@@ -28,7 +21,6 @@ TRANSFORMERS_TAGS = [
     "main",
 ]
 
-# peft tags covering the API change that motivated zoo PR #618.
 PEFT_TAGS = [
     "v0.17.0",
     "v0.18.0",
@@ -38,7 +30,6 @@ PEFT_TAGS = [
 
 
 def _fetch_text(repo: str, ref: str, path: str) -> str | None:
-    """GET raw.githubusercontent.com/{repo}/{ref}/{path}; returns None on 404 and pytest.skip on transient errors."""
     url = f"https://raw.githubusercontent.com/{repo}/{ref}/{path}"
     req = urllib.request.Request(url)
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -56,7 +47,6 @@ def _fetch_text(repo: str, ref: str, path: str) -> str | None:
 
 
 def _has_def(src: str, name: str, kind: str = "any") -> bool:
-    """Grep-based AST-equivalent; accepts indented matches."""
     if kind in ("any", "class") and re.search(
         rf"^\s*class\s+{re.escape(name)}\b", src, re.MULTILINE
     ):
@@ -82,7 +72,6 @@ def _first_match(repo: str, ref: str, paths: list[str]) -> tuple[str, str] | Non
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_gemma3_modeling_required_classes(tag: str):
-    """Zoo PRs 635 and 488: classes used by unsloth_zoo/temporary_patches/gemma.py must stay at transformers.models.gemma3.modeling_gemma3."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -106,8 +95,6 @@ def test_gemma3_modeling_required_classes(tag: str):
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_gemma3_apply_rotary_pos_emb_and_attention_funcs(tag: str):
-    """Zoo PRs 488, 571, 635: gemma.py imports apply_rotary_pos_emb, ALL_ATTENTION_FUNCTIONS and eager_attention_forward
-    from the gemma3 module; that path must stay reachable."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -123,12 +110,9 @@ def test_gemma3_apply_rotary_pos_emb_and_attention_funcs(tag: str):
         )
 
 
-# ministral / mistral-3 forward signature, zoo PR #571 / #509 / #465.
-
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_ministral_attention_module_present(tag: str):
-    """Zoo PRs 571, 509, 465: MinistralAttention must stay at transformers.models.ministral.modeling_ministral.MinistralAttention."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -148,12 +132,9 @@ def test_ministral_attention_module_present(tag: str):
         )
 
 
-# gpt_oss MoE patch surface, zoo PR #525 / #472 / #471 / #470 / #467.
-
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_gpt_oss_modeling_classes(tag: str):
-    """Zoo PRs 525, 472, 471: temporary_patches/gpt_oss.py touches all five classes by attribute on the module."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -177,12 +158,9 @@ def test_gpt_oss_modeling_classes(tag: str):
     )
 
 
-# PRs 601/605/607/574/618 rebind Qwen3MoeSparseMoeBlock.forward and Qwen3MoeExperts.forward.
-
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_qwen3_moe_required_classes(tag: str):
-    """Zoo PRs 601, 605, 607, 618: Qwen3MoeSparseMoeBlock (all tags) and Qwen3MoeExperts (5.x only) must exist in transformers.models.qwen3_moe.modeling_qwen3_moe."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -190,13 +168,12 @@ def test_qwen3_moe_required_classes(tag: str):
     )
     if src is None:
         pytest.skip(f"{tag}: modeling_qwen3_moe.py not present")
-    # Qwen3MoeSparseMoeBlock is stable across the support window; qwen3_moe.py:215 and L337-L340 read it.
     assert _has_def(src, "Qwen3MoeSparseMoeBlock", "class"), (
         f"{tag}: class Qwen3MoeSparseMoeBlock missing; "
         f"unsloth_zoo/temporary_patches/qwen3_moe.py forward / LoRA "
         f"extractor patch becomes a silent no-op"
     )
-    # Qwen3MoeExperts: 5.x-only. Zoo qwen3_moe.py:222 gates on this.
+    # Qwen3MoeExperts exists only on transformers 5.x.
     if tag.startswith("v4."):
         return
     assert _has_def(src, "Qwen3MoeExperts", "class"), (
@@ -207,13 +184,9 @@ def test_qwen3_moe_required_classes(tag: str):
     )
 
 
-# Zoo PR 549 patches modeling_utils.checkpoint directly (gradient_checkpointing.py:923); unsloth_zoo/saving_utils.py:76
-# imports PushToHubMixin and calls ._upload_modified_files and ._get_files_timestamps.
-
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_modeling_utils_checkpoint_and_pushtohubmixin(tag: str):
-    """Zoo PR 549 and saving_utils.py: transformers.modeling_utils must bind checkpoint and reach PushToHubMixin."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -231,7 +204,7 @@ def test_modeling_utils_checkpoint_and_pushtohubmixin(tag: str):
         f"unsloth_zoo/gradient_checkpointing.py:923 reassignment silently "
         f"no-ops and the PR #549 VRAM regression returns on transformers 5.2+"
     )
-    # PushToHubMixin is either class-defined locally (4.x) or re-imported from transformers.utils.hub (5.x); either satisfies the zoo import.
+    # PushToHubMixin is defined locally on 4.x and re-imported on 5.x; either works.
     has_pushtohub = bool(
         re.search(r"^\s*class\s+PushToHubMixin\b", src, re.MULTILINE)
         or re.search(r"\bPushToHubMixin\b", src)
@@ -244,7 +217,6 @@ def test_modeling_utils_checkpoint_and_pushtohubmixin(tag: str):
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_quantizers_should_convert_module_present_on_v5(tag: str):
-    """PRs 491/488: 5.x should_convert_module in quantizers_utils; 4.x _replace_with_bnb_linear"""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -262,12 +234,9 @@ def test_quantizers_should_convert_module_present_on_v5(tag: str):
     )
 
 
-# transformers.integrations.bitsandbytes._replace_with_bnb_linear is the 4.x companion; unsloth_zoo/patching_utils.py:678 wraps it.
-
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_integrations_bitsandbytes_legacy_replace_fn(tag: str):
-    """patching_utils.py:678 wraps `_replace_with_bnb_linear`: must exist on 4.x, may be absent on 5.x (falls back to should_convert_module, PR 491)."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -293,8 +262,7 @@ def test_integrations_bitsandbytes_legacy_replace_fn(tag: str):
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_caching_allocator_warmup_reachable(tag: str):
-    """Zoo PR 569 wraps modeling_utils.caching_allocator_warmup in a <=24 GiB hasattr() skip-guard;
-    plain removal degrades gracefully, but a rename silently drops the OOM-before-load guard."""
+    """Plain removal of caching_allocator_warmup degrades gracefully, but a rename silently drops the OOM guard."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -316,12 +284,9 @@ def test_caching_allocator_warmup_reachable(tag: str):
     pytest.skip(f"{tag}: caching_allocator_warmup removed (graceful, hasattr-guarded)")
 
 
-# transformers.masking_utils.{create_causal_mask, create_sliding_window_causal_mask} are rebound by misc.py:382 and gpt_oss.py:2182-2183 (zoo PR 488 / 525).
-
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_masking_utils_create_causal_mask_names(tag: str):
-    """temporary_patches/misc.py:414, gpt_oss.py:2182 and ministral.py:144 read masking_utils.create_causal_mask and .create_sliding_window_causal_mask."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -342,9 +307,6 @@ def test_masking_utils_create_causal_mask_names(tag: str):
 
 @pytest.mark.parametrize("tag", TRANSFORMERS_TAGS)
 def test_tokenization_auto_symbols_for_mlx_loader(tag: str):
-    """Zoo PR 1170: _load_mlx_tokenizer and _tokenizer_class_for_model_type in unsloth_zoo/mlx/loader.py import
-    non-public get_tokenizer_config, tokenizer_class_from_name and TOKENIZER_MAPPING_NAMES; a loss breaks MLX
-    tokenizer loads with ImportError at call time, not import time."""
     src = _fetch_text(
         "huggingface/transformers",
         tag,
@@ -369,12 +331,9 @@ def test_tokenization_auto_symbols_for_mlx_loader(tag: str):
     )
 
 
-# peft must keep ParamWrapper (a LoraLayer subclass) for the Qwen MoE LoRA extractor.
-
 
 @pytest.mark.parametrize("tag", PEFT_TAGS)
 def test_peft_lora_layer_paramwrapper_present(tag: str):
-    """Zoo PR 618: qwen3_moe.py needs get_base_layer and parameter_name, or grouped-mm crashes."""
     src = _fetch_text("huggingface/peft", tag, "src/peft/tuners/lora/layer.py")
     if src is None:
         pytest.skip(f"{tag}: peft/tuners/lora/layer.py missing")
@@ -382,7 +341,7 @@ def test_peft_lora_layer_paramwrapper_present(tag: str):
         f"{tag}: class LoraLayer missing in peft.tuners.lora.layer; "
         f"unsloth_zoo qwen LoRA extractor and saving_utils.py break"
     )
-    # ParamWrapper: peft 0.17 lacked it; 0.18+ has it. Either name accepted.
+    # peft 0.17 lacks ParamWrapper.
     has_param_wrapper = bool(
         re.search(r"^\s*class\s+ParamWrapper\b", src, re.MULTILINE)
         or "ParamWrapper" in src

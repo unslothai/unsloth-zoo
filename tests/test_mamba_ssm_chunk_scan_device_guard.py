@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""mamba_ssm `_chunk_scan_fwd` must launch on its inputs' device. Needs 2 GPUs."""
 import pytest
 import torch
 
@@ -107,7 +93,7 @@ def test_patch_is_idempotent():
 
 
 def test_patch_rebinds_stale_copy_after_reload():
-    # fix_mamba_ssm_float32 reloads ssd_chunk_scan, so ssd_combined keeps the pre-reload function.
+    # fix_mamba_ssm_float32 reloads ssd_chunk_scan, leaving ssd_combined a stale function.
     pytest.importorskip("mamba_ssm.ops.triton.ssd_combined")
     import importlib
     from unsloth_zoo.temporary_patches.misc import patch_mamba_ssm_chunk_scan_device_guard

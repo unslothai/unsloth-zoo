@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""UNSLOTH_GRPO_ROLLOUT_RS drops rejected tokens from every loss term (policy and KL, zero gradient, no nan even if the
-vLLM IS ratio overflowed to inf); the normaliser still counts them, as TRL *_mask does."""
 import math
 
 import pytest
@@ -43,7 +28,7 @@ def _run(ref, new, old, sampling, mask, adv, beta, rollout_rs, loss_type = "dapo
 
 
 def _oracle_keep(old, sampling, mask, parsed):
-    # float64 restatement of verl compute_rollout_rejection_mask (log_ratio = old - sampling, clamp 20).
+    # float64 restatement of verl compute_rollout_rejection_mask (clamp 20).
     m = mask.double()
     lr = torch.nan_to_num((old.double() - sampling.double()) * m, nan = 0.0).clamp(-20, 20)
     keep = torch.ones_like(lr)
@@ -67,7 +52,6 @@ def _oracle_keep(old, sampling, mask, parsed):
 
 
 def _oracle_loss(ref, new, old, sampling, mask, adv, beta, parsed, loss_type, clip = (None, None)):
-    """float64 objective: rejected tokens excluded from policy and KL; normaliser unchanged."""
     m = mask.double()
     new, old, sampling = new.double(), old.double(), sampling.double()
     lr = torch.nan_to_num((old - sampling) * m, nan = 0.0)
@@ -108,7 +92,7 @@ def _data(seed, rows = 6, cols = 9, scale = 0.2, dtype = torch.float64):
 
 
 def test_overflowed_is_ratio_on_rejected_token_is_not_nan():
-    # Repro: float32 log ratio 100 gives exp(100) = inf; a rejected token made inf * 0 = nan.
+    # float32 exp(100) = inf, and inf * 0 made a rejected token nan.
     new = torch.zeros(1, 2, dtype = torch.float32, requires_grad = True)
     old = torch.zeros(1, 2, dtype = torch.float32)
     sampling = torch.tensor([[0.0, -100.0]])
@@ -118,14 +102,13 @@ def test_overflowed_is_ratio_on_rejected_token_is_not_nan():
     loss, flat = _run(None, new, old, sampling, mask, adv, 0.0, parsed)
     loss.backward()
     assert torch.isfinite(loss) and torch.isfinite(new.grad).all() and torch.isfinite(flat).all()
-    # Survivor: ratio 1, coef 1, advantage 1 -> -1; dapo divides by the 2 valid tokens.
+    # dapo divides by the 2 valid tokens, so the one survivor's -1 gives -0.5.
     torch.testing.assert_close(loss, torch.tensor(-0.5), rtol = 0, atol = 1e-7)
     assert new.grad[0, 1].item() == 0.0
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_rejected_row_carries_no_kl_gradient(dtype):
-    # Rejected row (seq_mean_k3 0.01, zero advantages, beta 0.1, ref - new = 1) must carry no KL gradient; a leak once gave -0.043 per token.
     new = torch.zeros(2, 2, dtype = dtype, requires_grad = True)
     ref = torch.ones(2, 2, dtype = dtype)
     old = torch.zeros(2, 2, dtype = dtype)
@@ -136,7 +119,7 @@ def test_rejected_row_carries_no_kl_gradient(dtype):
     loss, _ = _run(ref, new, old, sampling, mask, adv, 0.1, parsed)
     loss.backward()
     assert torch.equal(new.grad[0], torch.zeros(2, dtype = dtype))
-    # Kept row: k3(1) = e - 2 per token, its gradient d/dnew beta * (e^(ref-new) - (ref-new) - 1) / 4.
+    # Kept row: k3(1) = e - 2 per token, and d/dnew is beta * (1 - e) / 4.
     kept = 0.1 * (1.0 - math.e) / 4
     torch.testing.assert_close(new.grad[1], torch.full((2,), kept, dtype = dtype), rtol = 1e-6, atol = 0)
     torch.testing.assert_close(loss, torch.tensor(0.1 * 2 * (math.e - 2) / 4, dtype = dtype), rtol = 1e-6, atol = 0)
@@ -180,7 +163,7 @@ def test_rejection_gradcheck_fp64(options, thresholds):
 def test_large_gap_on_rejected_tokens_stays_finite_fp32(gap, mode, clip):
     ref, new, old, sampling, mask, adv = _data(2, dtype = torch.float32)
     sampling = sampling.clone()
-    sampling[0, :] = old[0, :] - gap  # row 0 far off-policy, rejected by seq_max_k3 and token_k3
+    sampling[0, :] = old[0, :] - gap  # Row 0 is far off-policy and gets rejected.
     parsed = rr.grpo_parse_rollout_rs("token_k3,seq_max_k3", "0.05,0.05")
     loss, flat = _run(ref, new, old, sampling, mask, adv, 0.04, parsed, mode = mode, clip = clip)
     loss.backward()
@@ -189,7 +172,7 @@ def test_large_gap_on_rejected_tokens_stays_finite_fp32(gap, mode, clip):
 
 
 def test_default_path_without_rejection_keeps_kl_on_is_masked_tokens():
-    # The TRL *_mask modes zero only the policy term: TRL adds beta * KL after the IS product.
+    # TRL *_mask modes zero only the policy term; TRL adds beta * KL after the IS product.
     ref, new, old, sampling, mask, adv = _data(4, scale = 1.0)
     loss, flat = _run(ref, new, old, sampling, mask, adv, 0.04, None, mode = "token_mask", clip = (0.5, 2.0))
     assert ((flat == 0) & (mask > 0)).any()
@@ -197,9 +180,6 @@ def test_default_path_without_rejection_keeps_kl_on_is_masked_tokens():
     masked = (flat == 0) & (mask > 0)
     assert (new.grad[masked] != 0).all()
 
-
-# With UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD, sampling is dropped and old = rollout; rejection runs on log(pi_theta /
-# pi_rollout) with the current logp as old, as verl bypass mode does; rejected tokens leave the loss.
 
 
 def _run_bypass(ref, new, rollout, mask, adv, beta, rollout_rs, loss_type = "dapo"):
@@ -233,8 +213,7 @@ def _oracle_bypass(ref, new, rollout, mask, adv, beta, parsed, loss_type):
 
 
 def test_bypass_mode_applies_rejection():
-    # Repro unsloth-zoo 1927: token_k1 [0.5, 2] must reject the token whose -log(pi_theta / pi_rollout) = 1 exceeds log
-    # 2; the filter was once ignored, returning -exp(-1).
+    # Repro unsloth-zoo 1927: bypass mode must apply the rejection filter.
     new = torch.full((1, 1), -2.0, dtype = torch.float64, requires_grad = True)
     rollout = torch.full((1, 1), -1.0, dtype = torch.float64)
     mask = torch.ones(1, 1, dtype = torch.long)
@@ -270,7 +249,7 @@ def test_bypass_without_rejection_is_unchanged():
 
 
 def test_bypass_metrics_report_gaps_past_the_loss_clamp():
-    # Review repro: gaps 30 and 20 nats. coef_1 is clamped to e^20 in the loss; |log r| must stay raw.
+    # coef_1 is clamped to e^20 in the loss; |log r| must stay raw.
     mask = torch.ones(1, 2, dtype = torch.long)
     raw = torch.tensor([[30.0, 20.0]], dtype = torch.float64)
     coef_1 = raw.clamp(-20, 20).exp().float()
@@ -281,7 +260,7 @@ def test_bypass_metrics_report_gaps_past_the_loss_clamp():
 
 @pytest.mark.parametrize("as_old", ["0", "1"])
 def test_rollout_rs_warning_follows_bypass_support(monkeypatch, as_old):
-    # Without the vLLM IS correction, rejection only runs with rollout logps as pi_old, so the ignored warning fires only in the other case.
+    # Without vLLM IS correction, rejection only runs with rollout logps as pi_old.
     import types
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_RS", "token_k3")
     monkeypatch.setenv("UNSLOTH_GRPO_ROLLOUT_LOGPROBS_AS_OLD", as_old)
@@ -296,7 +275,7 @@ def test_rollout_rs_warning_follows_bypass_support(monkeypatch, as_old):
 @pytest.mark.parametrize("options,thresholds", RS)
 @pytest.mark.parametrize("bypass", [False, True])
 def test_reported_kl_leaves_out_rejected_tokens(options, thresholds, bypass):
-    # mean_kl: per-row KL over kept tokens / all completion tokens (rejected still counted).
+    # mean_kl sums kept tokens but divides by all completion tokens.
     ref, new, old, sampling, mask, adv = _data(5)
     parsed = rr.grpo_parse_rollout_rs(options, thresholds)
     if bypass:

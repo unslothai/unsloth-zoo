@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fused preference logps and no-grad fused CE scoring compile with fullgraph=True; traced code must avoid boolean-mask
-row compaction (data-dependent size) and GradScaler.get_scale(), which Dynamo skips."""
+"""Traced code must avoid boolean-mask row compaction and GradScaler.get_scale(), which Dynamo skips."""
 
 import os
 
@@ -23,7 +9,7 @@ import pytest
 import torch
 from torch._dynamo.utils import counters
 
-# UNSLOTH_ALLOW_CPU is read once at import, so set it only around the zoo imports and restore the old value; a module-scope write leaks into later tests.
+# UNSLOTH_ALLOW_CPU is read once at import; restore it so it does not leak into later tests.
 _PREVIOUS_ALLOW_CPU = os.environ.get("UNSLOTH_ALLOW_CPU")
 try:
     os.environ.setdefault("UNSLOTH_ALLOW_CPU", "1")
@@ -131,9 +117,8 @@ def _full_logits(states, weight, labels, mask):
 @pytest.mark.parametrize("dtype, rtol", [(torch.float32, 1e-5), (torch.bfloat16, 2e-2), (torch.float16, 3e-3)])
 @pytest.mark.parametrize("head_grad", [True, False])
 def test_preference_logps_match_direct_loops_and_full_logits(dtype, rtol, head_grad, monkeypatch):
-    # Bitwise against the chunk loops, close to plain float64 autograd over the full logits.
     monkeypatch.setattr(preference, "_FUSED_LINEAR", False)
-    # (64, 60) selects more than 2 * vocab rows, so a trainable half head takes the per chunk backward.
+    # (64, 60) selects over 2 * vocab rows, so a trainable half head takes per-chunk backward.
     for seq_len, valid in ((8, 6), (64, 60), (8, 0)):
         inputs = _inputs(seq_len, valid, dtype, head_grad = head_grad)
         sliced = head_grad and dtype != torch.float32 and seq_len == 8
@@ -164,7 +149,6 @@ def test_preference_logps_custom_op_opcheck():
 
 @pytest.mark.parametrize("seq_len, valid", [(8, 5), (64, 60)])
 def test_preference_logps_custom_op_opcheck_half_head_hidden_grad(seq_len, valid):
-    # fp16: (64, 60) (>2*vocab rows) uses per-chunk backward; op must return lse at fake shape.
     if not hasattr(torch.library, "opcheck"):
         pytest.skip("torch.library.opcheck unavailable")
     states, weight, labels, mask = _inputs(seq_len, valid, dtype = torch.float16)
@@ -207,11 +191,11 @@ def test_fused_ce_no_grad_fullgraph_with_real_grad_scaler():
         assert explanation.graph_break_count == 0, explanation.break_reasons
         torch._dynamo.reset()
         got = torch.compile(score, backend = "aot_eager", fullgraph = True)(states)
-    # Eager may run the inner chunk compiled by inductor, so compare both to a float64 oracle.
+    # Eager may run the inner chunk compiled by inductor, so compare both to float64.
     logits = states[:, :-1].double() @ head.weight.double().t()
     oracle = torch.nn.functional.cross_entropy(logits.reshape(-1, 16), labels[:, 1:].reshape(-1))
-    torch.testing.assert_close(eager.double(), oracle, rtol = 1e-3, atol = 2e-3)  # fp16 logits
-    torch.testing.assert_close(got.double(), oracle, rtol = 1e-3, atol = 2e-3)  # fp16 logits
+    torch.testing.assert_close(eager.double(), oracle, rtol = 1e-3, atol = 2e-3)
+    torch.testing.assert_close(got.double(), oracle, rtol = 1e-3, atol = 2e-3)
 
 
 def test_fused_ce_training_still_reads_grad_scaler(monkeypatch):

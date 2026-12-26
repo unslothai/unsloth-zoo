@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Apple GPU neural accelerators (NAX) and the MLX dispatch gaps unsloth routes around."""
 
@@ -134,8 +121,7 @@ MLX_DISPATCH_VERSIONS = ("0.32.5", "0.33.0")
 
 
 def stock_qmm_mirrored():
-    """Whether zoo's copies of stock NAX quantized matmul dispatch hold; mlx 0.33.0's opt-in MLX_ENABLE_INT8_QMM sends
-    it through int8 kernels they do not model."""
+    """MLX_ENABLE_INT8_QMM on mlx 0.33.0 routes qmm through int8 kernels zoo's copies do not model."""
     from .attention import mlx_setting
 
     if mx.__version__ not in MLX_DISPATCH_VERSIONS:
@@ -151,8 +137,7 @@ def stock_few_rows(N, K, group_size, bits):
     return 4 if bits == 4 else 6
 
 
-# A gap stays open only while MLX main has not closed it; releases absent from `open_in`, including the first fixed one
-# and older unmeasured ones, turn the route off.
+# Once MLX main closes a gap, releases absent from `open_in` turn the route off.
 _GAPS = {
     # Without NAX, mlx runs qmv_mma up to 16 rows on large aligned layers (4787), then qmv_wide or qmm_t_splitk.
     "small_m_qmm_simd": Gap(open_in = MLX_DISPATCH_VERSIONS, closed_on_main = False),
@@ -262,9 +247,7 @@ using namespace mpp::tensor_ops;
 """
 
 
-# Prefill x @ W^T with int8 activations (oMLX QxA8 design); activation groups at most 64 wide become int8 codes with
-# fp32 scale sa; codes under 8 bits enter as is, bias unchanged; 8-bit codes centred (q - 128) with bias b + 128 * s,
-# applied as two matmuls so it is never rounded.
+# 8-bit codes are centred (q - 128) with bias b + 128 * s, applied as two matmuls so it is never rounded.
 _INT8_QMM_GROUP_SIZES = (32, 64, 128)
 _INT8_QMM_BITS = (2, 3, 4, 5, 6, 8)
 
@@ -280,9 +263,7 @@ using namespace metal;
 
 # With 32-bit K and 8-bit codes, two factors bounded by 2**32 leave ample FP32 headroom.
 _INT8_BF16_OPERAND_LIMIT = 2.0 ** 32
-# One threadgroup per row, a simdgroup per quant group; each lane reads a quarter of a group (16 codes, or 8 for 32-wide
-# groups); 4-bit even and odd nibbles are separate steps, so activations are stored k, k+2, k+4, k+6; a non-finite group
-# gets a NaN scale so output keeps NaN.
+# 4-bit even and odd nibbles are separate steps, so activations are stored k, k+2, k+4, k+6.
 _INT8_ACTIVATION_QUANTIZE_SOURCE = """
     constexpr int GW = K / GS;
     constexpr int GP = (GW + 15) / 16 * 16;
@@ -340,9 +321,7 @@ _INT8_ACTIVATION_QUANTIZE_SOURCE = """
     if (lane == 0) valid[ulong(row) * 8 + simd] = in_range;
 """
 
-# A simdgroup computes 2 x 16 rows by 32 columns; bias matmul needs bf16 operands (fp32 would change it); GATHER: rows
-# sorted by expert, starts/tiles mark each expert; MAP: row i uses row `rmap[i]` of quantized x; rows past the valid
-# range reload the last valid row and are never stored.
+# Bias matmul needs bf16 operands (fp32 would change it); MAP: row i uses row `rmap[i]` of quantized x.
 _INT8_QMM_SOURCE = """
     static_assert(sizeof(T) == 2, "16-bit activations, scales and biases only");
     constexpr int G = K / AG;
@@ -641,8 +620,7 @@ _W8A8_ACT_SOURCE = """
     }
 """
 
-# Transposed W8A8 NAX GEMM (A = 16x16 centered int8 weights, B = 32x16 int8 activations) with in-loop
-# affine correction across all MLX affine group sizes and M-first grid ordering for L2 activation reuse.
+# Transposed W8A8 GEMM: A = 16x16 centered int8 weights, B = 32x16 int8 activations; M-first grid.
 _W8A8_QMM_SOURCE = """
     static_assert(sizeof(T) == 2, "16-bit activations, scales and biases only");
     constexpr int G = K / GS;
@@ -913,8 +891,7 @@ _QXA8_ACT_SOURCE = """
     }
 """
 
-# Transposed QxA8 NAX sorted gather GEMM (64x64 tiles, 2x2 simdgroups, swizzled grid)
-# with TGEM-staged [G, 64] scales/biases, in-loop affine correction across all MLX affine bits/group sizes, and optional fused SwiGLU.
+# Transposed QxA8 sorted gather GEMM: 64x64 tiles, 2x2 simdgroups, scales/biases staged as [G, 64].
 _QXA8_GATHER_SOURCE = """
     static_assert(sizeof(T) == 2, "16-bit activations, scales and biases only");
     constexpr int G = K / GS;
@@ -1216,8 +1193,7 @@ _QXA8_GATHER_SOURCE = """
 """
 
 INT8_QMM_PROBE_KEY = _source_probe_key("int8_qmm_v5", __file__, os.path.join(os.path.dirname(__file__), "inference.py"))
-# The dense kernel reading `lane_pack`'s layout: 32 rows of a group's codes, then their scales and biases.
-# A threadgroup's columns start a 32-row block, which `PT` T values per group advance.
+# `lane_pack` layout: 32 rows of a group's codes, then their scales and biases; `PT` T values per group.
 _INT8_QMM_PACKED = (
     ("constexpr int GW = K / GS;", "constexpr int GW = K / GS;\n    constexpr ulong CT = 32 * GS * BITS / 8 / sizeof(T), PT = CT + 64;"),
     ("const device uint* wp = w;", "const device uint* wp = w + (WG - GW) * PT * sizeof(T) / 4;"),
@@ -1398,8 +1374,7 @@ def _int8_qmm(x, w, scales, biases, group_size, bits, simdgroups, starts = None,
     return result[0], (valid, *result[1:])
 
 
-# (row, column) simdgroups per threadgroup: 32 x 64 tiles under 8 bits, 64 x 64 for 8-bit; expert kernels use 32-row
-# tiles, which waste fewer rows on short segments.
+# (row, column) simdgroups per threadgroup; 32-row expert tiles waste fewer rows on short segments.
 _INT8_QMM_SIMDGROUPS = {2: (1, 2), 3: (1, 2), 4: (1, 2), 5: (1, 2), 6: (1, 2), 8: (2, 2)}
 _INT8_GATHER_QMM_SIMDGROUPS = {bits: (1, 2) for bits in _INT8_QMM_BITS}
 
@@ -1418,8 +1393,7 @@ def _stock_qmm(x, w, scales, biases, group_size, bits, indices = None, token_row
 
 @functools.cache
 def _differentiable_qmm(group_size, bits, gather, int8 = True, swiglu = False):
-    """The kernel call with the stock op's vjp for x, scales and biases (Metal kernels have none); packed
-    weights and indices, which stock cannot differentiate, get zeros."""
+    """Metal kernels have no vjp, so this uses the stock op's; packed weights and indices get zeros."""
     @mx.custom_function
     def routed(x, w, scales, biases, *indices):
         if not int8:
@@ -1464,15 +1438,12 @@ def _int8_project(x, w, scales, biases, bits, args, fallback, swiglu = False, ro
 
 
 def int8_qmm(x, w, scales, biases, bits, *, fallback = True, rowwise = None, act_cache_key = None):
-    """`quantized_matmul(x, w, scales, biases, transpose=True)` for 2-D bfloat16 x with int8 activations; group size is
-    implied by scales; float16 inputs return stock output when `fallback=True`, else None."""
+    """float16 inputs return stock output when `fallback=True`, else None."""
     return _int8_project(x, w, scales, biases, bits, (), fallback, rowwise = rowwise, act_cache_key = act_cache_key)
 
 
 def int8_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, *, fallback = True, swiglu = False):
-    """`gather_qmm` with sorted expert indices for bfloat16 x [T, K] and int8 activations, returns [T, N] (or [T, N // 2]
-    with fused SwiGLU across supported affine bits/group sizes); float16 returns stock or None; `token_rows` maps row i
-    to `x[token_rows[i]]`, so each row of x is quantized once however many experts route to it."""
+    """Needs sorted expert indices; `token_rows` maps row i to `x[token_rows[i]]`."""
     args = (indices,) if token_rows is None else (indices, token_rows)
     return _int8_project(x, w, scales, biases, bits, args, fallback, swiglu = swiglu)
 
@@ -1496,13 +1467,11 @@ def _int8_gather_qmm(x, w, scales, biases, group_size, bits, indices, token_rows
                      row_tiles, token_rows)
 
 
-# M5 Pro thresholds, used on every NAX GPU since the route is opt-in; heads over 64K wide run at one prefill position.
 # Rows start past stock's few-row qmv_nax, which serves up to 16.
 _INT8_PREFILL_MIN_ROWS = 17
 _INT8_PREFILL_MIN_N = _INT8_PREFILL_MIN_K = 1024
 _INT8_PREFILL_MAX_N = 65536
-# Rows per routed expert by bits, as (calls quantizing each token once for all its experts, other calls); down
-# projections lose at 12 rows per expert except at 2 and 4 bits.
+# Rows per expert by bits: (calls quantizing each token once for all its experts, other calls).
 _INT8_PREFILL_EXPERT_ROWS = {2: (8, 8), 3: (8, 32), 4: (8, 8), 5: (8, 32), 6: (8, 32), 8: (16, 32)}
 
 
@@ -1529,8 +1498,6 @@ def int8_prefill_dense_min_rows(N, K, bits, group_size = 64):
 
 
 def int8_prefill_expert_min_rows(E, bits, per_token = False):
-    """Fewest sorted rows per call where the gathered int8 route measured faster (0 if none); `per_token` selects the
-    variant whose rows read one quantized copy per token."""
     return _INT8_PREFILL_EXPERT_ROWS.get(bits, (0, 0))[not per_token] * E
 
 
@@ -1544,8 +1511,6 @@ def int8_gather_beats_a16(N, K, bits, per_token):
 
 
 def probe_int8_qmm():
-    """Subprocess probe of the int8 kernels: bit widths, full and ragged row tiles (per expert, with empty experts), two
-    column tile counts, every group size, dense, gathered and token-mapped, bf16."""
     dtype = mx.bfloat16
     for bits in _INT8_QMM_BITS:
         for (N, K), group_size in itertools.product(((384, 512), (320, 256)), _INT8_QMM_GROUP_SIZES):
@@ -1755,8 +1720,6 @@ SORTED_GATHER_PROBE_KEY = _source_probe_key("sorted_gather_qmm_v2", __file__)
 
 @functools.cache
 def _mlx_kernel_header(name, stop = None):
-    """An installed MLX kernel header with the MLX headers it includes inlined, or None without them; with `stop`,
-    only what precedes its top-level declaration of `stop`."""
     root, kernels = os.path.join(os.path.dirname(mx.__file__), "include"), "mlx/backend/metal/kernels/"
     seen = {kernels + preamble for preamble in _MLX_KERNEL_PREAMBLE}
 
@@ -1812,8 +1775,6 @@ def sorted_gather_qmm(x, w, scales, biases, indices, bits, token_rows = None, sw
 
 
 def _sorted_gather_tile_rows(K, rows, experts):
-    # A 96-row tile (six simdgroups, four staging the weights) amortizes each dequantized weight tile over more rows;
-    # it pays once K is deep and experts average a full 64-row tile, and loses on short or sparse routing.
     return _SORTED_GATHER_TALL_TILE if K >= 2048 and rows >= _SORTED_GATHER_TILE * experts else _SORTED_GATHER_TILE
 
 

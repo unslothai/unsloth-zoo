@@ -3,108 +3,10 @@
 
 name: Cache janitor
 
-# Keeps Actions cache usage clear of the 20 GiB ceiling. At the ceiling GitHub
-# deletes whole entries by last-access date, regardless of reachability, so the
-# live entry of a family can go between the run that wrote it and the run that
-# needs it. The documented result is cache thrashing: entries created and deleted
-# at a high frequency, the hit rate collapsing with nothing failing.
-#
-# The ceiling is 20 GiB, not the 50 GB this workflow assumed until 2026-08-26.
-# That was not a harmless off-by-a-constant: the warning fired at 40 GiB, so it
-# could never fire at all, and the repo sat at 19.97 of 20 GiB -- evicting
-# continuously -- while every scheduled run reported a clean sweep.
-#
-# Three families are pruned.
-#
-#   1. Caches on refs/pull/N/*, on two grounds. Lookup is scoped by ref and
-#      nothing but that PR's own runs can restore its merge ref, so once the PR
-#      is not open the entry is unreachable for good. GitHub does not collect
-#      these on merge; they sit for the full 7-day idle expiry. Merged PR #1084
-#      alone held 6.6 GiB this way.
-#
-#      The second ground is idleness, and it applies while the PR is still OPEN:
-#      an entry no run has READ in open_pr_idle_days (default 3) is holding
-#      budget for a reader that does not exist, since only that PR's own runs
-#      could ever restore it. PR state alone is not a liveness signal -- open
-#      dependabot PR #929 held 6.18 GiB, 31% of the ceiling, three of its four
-#      entries never read once. This only brings forward a reclaim GitHub
-#      already performs at 7 days idle; the budget is what cannot wait, since a
-#      week of overlap times every ref that ran exceeds it. The rule is by age
-#      and not by author: a stale human PR costs the same, and a bot PR re-run
-#      this morning is live.
-#
-#      Both grounds fail safe. last_accessed_at is re-read immediately before
-#      acting, so a run that restored the entry after the inventory keeps it,
-#      and an errored PR lookup, an unparseable timestamp or a failed re-check
-#      all keep the cache.
-#
-#   2. Superseded generations of the non-Python families that resolve via
-#      restore-keys, where GitHub returns the most recent prefix match so older
-#      generations serve no routine build:
-#        codeql-overlay-base-database-*  keys embed commit SHA + run id
-#        v0-rust-*                       Swatinem/rust-cache
-#
-#   3. Superseded generations of setup-python-*-pip-*, keyed by a hash over the
-#      dependency files, beyond the same keep. This family resolves by
-#      restore-key too: setup-python v7.0.0 returns exactly one, the primary key
-#      minus the trailing hash (cache-distributions/pip-cache.ts computeKeys),
-#      which is the same prefix this workflow groups by. So generation N-1 never
-#      answers a CHANGED hash -- the newest prefix match wins -- and generation
-#      N-2 and older answer nothing at all. These were previously left alone on
-#      the reasoning that one generation is live at a time and a superseded one
-#      expires by itself after 7 days unused. Both halves are true and the
-#      conclusion still does not hold: 7 days of overlap, times four
-#      interpreters, times every ref that ran, is larger than the whole budget.
-#      A dependency bump on 2026-08-23 left 6.6 GiB of the previous generation
-#      resident behind the new one.
-#
-#   4. Superseded generations of pip-*, the caches written by
-#      .github/actions/pip-cache-save. `name` is inside the prefix, so each
-#      installing job is its own family and its generations rank against each
-#      other and nothing else.
-#
-#      This family is why family 3 is on its way out. Once every job uses the
-#      restore/save pair, nothing writes a setup-python-*-pip-* key again and
-#      the last of them expires within 7 days; the arm stays only to sweep what
-#      is already there. Leaving pip-* unmatched in the meantime would have been
-#      the whole bug back: every pyproject.toml edit would strand the previous
-#      multi-GB entry on main with nothing able to rank it.
-#
-#      Bare pip-*, not a versioned prefix, because this repo has never written a
-#      pip-* key by any other scheme -- checked against the live cache list.
-#      unslothai/unsloth needs pip-v2-* for exactly the opposite reason: it has
-#      pre-existing pip-<os>-... keys, `Linux` is a valid name, and nothing else
-#      tells the two shapes apart.
-#
-# "Older" is not the same as unreachable. rust-cache passes its full key to
-# restoreCache, which tries an exact match first, so a build returning to an
-# earlier dependency state (a re-run of an old commit, a lockfile revert) can
-# still hit an older generation exactly. setup-python is the same shape. keep is
-# the dial, and it is set for hit rate, not for headroom: the budget exists to be
-# spent, so a generation that can still answer something stays. What goes is what
-# can answer nothing -- unreachable refs, generations past keep, and entries on an
-# open PR that nothing has read in open_pr_idle_days.
-#
-# pip-* is the one exception to "keep is the dial", and only for a generation
-# nothing reads. Its restore has a prefix fallback that returns the newest
-# generation, so generation 2 answers only an exact-key hit from a ref still on
-# the old dependency hash (an unrebased PR, a re-run). Once no run has read it
-# for PIP_IDLE_HOURS it is answering nothing, and at 1-3 GiB a generation
-# (pip-collect is 3.2 GiB) keeping it anyway held the repo at 14.5 of 20 GiB on
-# 2026-10-14 with two copies of every family. A generation still being read
-# stays (measured that day: pip-mlx-macOS generation 2 was read an hour after
-# generation 1 was written), and the read time is re-checked just before the
-# delete, the same way as the open-PR rule.
-#
-# Everything else is left alone. The hf-* / *-gguf-* model caches use exact keys,
-# so an entry that looks superseded is the only one its key will ever match and
-# deleting it costs a multi-GB re-download.
+# Exact-key hf-* / *-gguf-* model caches are left alone.
 
 on:
   schedule:
-    # Every two hours. The sweep is API-only and finishes in seconds; once a day
-    # left a dependency bump's previous generation resident for up to a day on a
-    # 20 GiB budget.
     - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
@@ -122,7 +24,6 @@ on:
         type: string
         default: '3'
 
-# Two sweeps would race on the same ids and spend their DELETEs on 404s.
 concurrency:
   group: cache-janitor-${{ github.repository }}
   cancel-in-progress: false
@@ -133,10 +34,7 @@ permissions:
 jobs:
   prune:
     name: Prune superseded caches
-    # Not ubuntu-latest: that label's queue is shared with unslothai/unsloth's
-    # merge bursts, and zoo jobs waited a median 161 minutes for it on
-    # 2026-10-13/14 while the arm label started jobs in a median 1.3 minutes.
-    # The sweep is API-only (gh, GNU date/awk/sed/sort), all on the arm image.
+    # The ubuntu-latest queue is shared with unslothai/unsloth's merge bursts.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     permissions:
@@ -144,15 +42,13 @@ jobs:
       pull-requests: read
     steps:
       - name: Prune
-        continue-on-error: true  # housekeeping must never page anyone
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          # Opt-in string, not a boolean: GitHub coerces an absent input and
-          # `false` alike, so `inputs.mode == false` is true when unset.
+          # GitHub coerces an absent input and `false` alike, so this is an opt-in string.
           DELETE: ${{ (github.event_name == 'schedule' || inputs.mode == 'delete') && 'yes' || 'no' }}
           KEEP: ${{ inputs.keep || '2' }}
           OPEN_PR_IDLE_DAYS: ${{ inputs.open_pr_idle_days || '3' }}
-          # A superseded pip-* generation goes once nothing has read it this long.
           PIP_IDLE_HOURS: '6'
         run: |
           set -euo pipefail
@@ -161,14 +57,9 @@ jobs:
           live="$RUNNER_TEMP/live.tsv"
           grouped="$RUNNER_TEMP/grouped.tsv"
 
-          # Whitelist 1..99. Anything `[ n -le KEEP ]` cannot compare exits 2,
-          # and since that test is the left operand of `&&` set -e does not
-          # fire: the `continue` is skipped and every generation gets deleted,
-          # exit 0. All-digit is not enough, since a value past bash's integer
-          # range fails the same way.
+          # An invalid KEEP fails `[ n -le KEEP ]` without tripping set -e, deleting every generation.
           case "$KEEP" in [1-9]|[1-9][0-9]) ;; *) echo "::warning::invalid keep=$KEEP, using 2"; KEEP=2 ;; esac
-          # Same whitelist, same reason: an unusable value must not silently
-          # become a cutoff of 0, which would treat every cache as idle.
+          # An unusable value must not make every cache count as idle.
           case "$OPEN_PR_IDLE_DAYS" in
             [1-9]|[1-9][0-9]) ;;
             *) echo "::warning::invalid open_pr_idle_days=$OPEN_PR_IDLE_DAYS, using 3"; OPEN_PR_IDLE_DAYS=3 ;;
@@ -179,21 +70,7 @@ jobs:
 
           gib() { awk -v b="${1:-0}" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
 
-          # True when the cache has not been read since the cutoff, having
-          # re-read the timestamp immediately before acting on it.
-          #
-          # The inventory is minutes old by the time the loop reaches an entry,
-          # and a run that restored it in between resets the clock. Deciding on
-          # the stale copy would delete a cache that is back in use, and the
-          # whole point of this rule is that a read means a reader. An
-          # unparseable or missing timestamp is always a keep -- same direction
-          # as the PR lookup below, where an error must never free anything.
-          #
-          # The re-check runs in report mode too, even though it deletes
-          # nothing. Report mode exists to predict what delete mode will do, and
-          # the documented way to adopt a change here is to read the report
-          # first; a preview that lists candidates the real sweep would spare
-          # sends someone looking for bytes that were never going to be freed.
+          # Re-read: a run may have restored the cache since the inventory; errors keep it.
           idle_since() {
             local id="$1" accessed="$2" ref="$3" key="$4" cutoff="$5" seen
             seen=$(date -u -d "$accessed" +%s 2>/dev/null || true)
@@ -210,9 +87,7 @@ jobs:
             return 0
           }
 
-          # Report a failed inventory. Deleting nothing is the safe direction,
-          # but silence means a broken janitor looks identical to a clean repo
-          # and nothing notices until the ceiling does.
+          # Report a failed inventory, or it looks like a clean repo.
           if ! gh api --paginate "repos/$repo/actions/caches?per_page=100" \
                  -q '.actions_caches[] | [.id, .created_at, .size_in_bytes, .ref, .version, .key, .last_accessed_at] | @tsv' \
                  > "$all"; then
@@ -226,10 +101,7 @@ jobs:
 
           freed=0; deleted=0; stale_pr=0; idle_open_pr=0; idle_pip=0
 
-          # Pass 1: caches belonging to a PR that is no longer open. Unreachable
-          # regardless of generation, so this runs before ranking and removes
-          # them from it -- otherwise a merged PR's entries occupy the keep slots
-          # of their own (ref, version, prefix) group and shield each other.
+          # Before ranking, or closed PRs' entries fill their group's keep slots.
           declare -A prstate=()
           : > "$live"
           while IFS=$'\t' read -r id created size ref ver key accessed; do
@@ -241,17 +113,12 @@ jobs:
             esac
             if [ -n "$num" ]; then
               case "$num" in
-                ''|*[!0-9]*) num="" ;;  # not a PR number; fall through to ranking
+                ''|*[!0-9]*) num="" ;;
               esac
             fi
             if [ -n "$num" ]; then
               if [ -z "${prstate[$num]:-}" ]; then
-                # An error must not read as "closed". Anything that is not a
-                # state we recognise becomes `unknown`, which neither pass-1 rule
-                # matches, so a rate limit or a transient 5xx keeps the cache
-                # instead of freeing it. Previously this defaulted to `open`,
-                # which was the same outcome when `open` only ever meant keep;
-                # now that an open PR can also be pruned, the two have to differ.
+                # A failed lookup must not read as closed: `unknown` keeps the cache.
                 state=$(gh api "repos/$repo/pulls/$num" -q '.state' < /dev/null 2>/dev/null || true)
                 case "$state" in open|closed) ;; *) state=unknown ;; esac
                 prstate[$num]=$state
@@ -267,18 +134,7 @@ jobs:
                 fi
                 continue
               fi
-              # An OPEN PR whose cache nothing has read. PR state is not a
-              # liveness signal: lookup is scoped by ref, so only this PR's own
-              # runs can restore this entry, and if none of them has in
-              # OPEN_PR_IDLE_DAYS then it is holding budget for a reader that
-              # does not exist. Dependabot is the usual shape, since those PRs
-              # sit open for weeks or months in both repos, but the rule is
-              # deliberately by age and not by author: a stale human PR costs
-              # exactly the same, and a bot PR re-run this morning is live.
-              #
-              # This only brings the reclaim forward. GitHub already evicts an
-              # entry unread for 7 days; the budget is what cannot wait, since a
-              # week of overlap times every ref that ran exceeds it.
+              # Only this PR's runs can restore this entry.
               if [ "${prstate[$num]}" = "open" ] \
                  && idle_since "$id" "$accessed" "$ref" "$key" "$open_pr_cutoff"; then
                 echo "idle open PR #$num ($(gib "$size") GiB, last read $accessed): $key"
@@ -295,7 +151,6 @@ jobs:
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$created" "$size" "$ref" "$ver" "$key" "$accessed" >> "$live"
           done < "$all"
 
-          # Pass 2: rank the survivors by generation within each family.
           : > "$grouped"
           while IFS=$'\t' read -r id created size ref ver key accessed; do
             [ -z "${id:-}" ] && continue
@@ -305,27 +160,12 @@ jobs:
               v0-rust-*)
                 pre=$(printf '%s' "$key" | sed -E 's/-[0-9a-f]{8,}$//') ;;
               setup-python-*-pip-*|pip-*)
-                # Strip only the trailing dependency hash. Everything ahead of it
-                # stays in the prefix on purpose: the interpreter version for
-                # setup-python, the job name for pip-*. Those are separate keys
-                # that never substitute for one another, and folding them into one
-                # group would rank several live caches as generations of one.
-                #
-                # The two arms cannot collide: a setup-python key never begins
-                # `pip-`, and a pip-cache key always does.
+                # Strip only the hash: interpreter version or job name separates live caches.
                 pre=$(printf '%s' "$key" | sed -E 's/-[0-9a-f]{64}$//') ;;
               *) continue ;;
             esac
-            # Unshortened means the suffix did not match, which would make
-            # generation 1 look like generation N. Skip rather than guess.
             [ "$pre" = "$key" ] && continue
-            # Group per (ref, version), not per key. Lookup is scoped by all
-            # three: a branch cannot restore a sibling's cache, and a path or
-            # compression change mints a new version that is restored
-            # independently. Ranking them together lets two entries from one
-            # scope evict every usable entry of another.
-            # Column 5 marks the pip-* family, whose superseded generation goes once
-            # it is idle (see the header); setup-python keeps plain ranking.
+            # Restores are scoped by ref, version and key, so rank each scope separately.
             pipidle=0
             [[ "$key" == pip-* ]] && pipidle=1
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ref|$ver|$pre" "$created" "$id" "$size" \
@@ -338,8 +178,7 @@ jobs:
           while IFS=$'\t' read -r pre created id size pipidle accessed ref key; do
             [ -z "${pre:-}" ] && continue
             if [ "$pre" != "$prev" ]; then prev="$pre"; n=1; else n=$(( n + 1 )); fi
-            # The newest generation always stays. Within keep, a superseded pip-*
-            # generation stays only while something still reads it.
+            # The newest always stays; pip-* within keep goes only once idle.
             [ "$n" -eq 1 ] && continue
             if [ "$n" -le "$KEEP" ]; then
               [ "$pipidle" = "1" ] || continue
@@ -378,8 +217,7 @@ jobs:
             echo "| usage after | $(gib "$after") GiB of 20 GiB |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # 80% of the ceiling. Above this a single dependency bump can push the
-          # repo over between two scheduled sweeps.
+          # 80% of the 20 GiB ceiling.
           if [ "$after" -gt 17179869184 ]; then
             echo "::warning::Cache usage is $(gib "$after") GiB of 20 GiB after pruning. Lower keep to 1, or find the family that grew."
           fi

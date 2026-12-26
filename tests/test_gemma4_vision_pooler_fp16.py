@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fp16 sqrt-scale overflow: transformers <= 5.9.x; fp32 pooler + cast back matches >= 5.10.1."""
 
 import types
 
@@ -33,7 +18,6 @@ HIDDEN = 1152  # 26B-A4B / 31B vision tower width; sqrt = 33.94
 
 
 def make_buggy_classes(standardize=True, model_dtype=torch.float16, return_tuple=False):
-    """Fresh classes per test (the patch mutates class attributes)."""
 
     class TinyPooler(torch.nn.Module):
         def __init__(self):
@@ -53,7 +37,6 @@ def make_buggy_classes(standardize=True, model_dtype=torch.float16, return_tuple
                 self.input_proj.weight.copy_(torch.eye(HIDDEN))
 
         def forward(self, pixel_values):
-            # Cast to weight dtype, run the real autocast-eligible Linear; identity weight keeps amax controlled
             return self.input_proj(pixel_values.to(self.input_proj.weight.dtype))
 
     class TinyVisionModel(torch.nn.Module):
@@ -117,7 +100,6 @@ def test_status_classification():
 
 
 def test_status_unknown_when_source_unavailable():
-    # exec'd class: inspect.getsource fails -> "unknown"/skip.
     namespace = {"torch": torch}
     exec(
         "class NoSourcePooler(torch.nn.Module):\n"
@@ -154,7 +136,7 @@ def test_patched_standardize_false_casts_back():
     x = fp16_overflow_input()
     out = make_model(TinyVisionModel)(x).last_hidden_state
     assert out.dtype == torch.float16
-    # Upstream >= 5.10.1 (standardize=False): fp32 scale, saturating fp16 cast; past 65504 becomes inf
+    # Upstream >= 5.10.1 (standardize=False) scales in fp32, then casts to fp16.
     expected = (x.float() * HIDDEN**0.5).to(torch.float16)
     assert torch.equal(out, expected)
 
@@ -169,7 +151,6 @@ def test_mixed_fp32_pixels_fp16_tower_casts_to_tower_dtype():
 
 
 def test_mixed_fp32_pixels_bf16_tower_untouched():
-    # bf16 tower: pooler gate and fp16-only cast must both stay off.
     TinyPooler, TinyVisionModel = make_buggy_classes(model_dtype=torch.bfloat16)
     x = fp16_overflow_input(torch.float32)
     before = make_model(TinyVisionModel, torch.bfloat16)(x).last_hidden_state
@@ -191,7 +172,6 @@ def test_bf16_and_fp32_bit_identical():
 
 
 def test_tuple_output_cast():
-    # return_dict=False yields a plain tuple; cast-back must not skip it.
     TinyPooler, TinyVisionModel = make_buggy_classes(return_tuple=True)
     assert _patch_gemma4_vision_pooler_fp16(TinyPooler, TinyVisionModel) == "patched"
     out = make_model(TinyVisionModel)(fp16_overflow_input())
@@ -201,7 +181,7 @@ def test_tuple_output_cast():
 
 
 def test_bf16_autocast_over_fp16_weights_untouched():
-    # Under bf16 autocast, fp16-weight input_proj emits bf16; weight-dtype keying would downcast it.
+    # Under bf16 autocast input_proj emits bf16; keying on weight dtype would downcast it.
     TinyPooler, TinyVisionModel = make_buggy_classes(standardize=False)
     x = fp16_overflow_input(torch.float32)
     with torch.autocast("cpu", torch.bfloat16):
@@ -267,11 +247,10 @@ def test_idempotent():
 
 
 def test_repair_reinstalls_missing_vision_wrapper():
-    # A marked pooler missing its vision wrapper is repaired, never "already".
     TinyPooler, TinyVisionModel = make_buggy_classes()
     original_vision = TinyVisionModel.forward
     assert _patch_gemma4_vision_pooler_fp16(TinyPooler, TinyVisionModel) == "patched"
-    TinyVisionModel.forward = original_vision  # simulate external rebind
+    TinyVisionModel.forward = original_vision
     assert _patch_gemma4_vision_pooler_fp16(TinyPooler, TinyVisionModel) == "repaired"
     assert getattr(TinyVisionModel.forward, "_unsloth_vision_pooler_fp16", False)
     out = make_model(TinyVisionModel)(fp16_overflow_input()).last_hidden_state
@@ -294,7 +273,7 @@ def test_cast_dtype_helper_fallbacks():
     TinyPooler, TinyVisionModel = make_buggy_classes()
     model = make_model(TinyVisionModel)
     assert _gemma4_vision_cast_dtype(model, None) == torch.float16
-    bare = types.SimpleNamespace()  # no patch_embedder -> fall back to pixels
+    bare = types.SimpleNamespace()
     assert _gemma4_vision_cast_dtype(bare, torch.zeros(1, dtype=torch.bfloat16)) == torch.bfloat16
     assert _gemma4_vision_cast_dtype(bare, [torch.zeros(1, dtype=torch.float16)]) == torch.float16
     assert _gemma4_vision_cast_dtype(bare, None) is None
@@ -314,7 +293,6 @@ def test_wrapper_registered():
 
 
 def test_real_transformers_source_canary():
-    """Drift guard: installed pooler must match a known-buggy or known-fixed pattern, else fail loudly."""
     modeling = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
     pooler_cls = getattr(modeling, "Gemma4VisionPooler", None)
     if pooler_cls is None:
@@ -327,11 +305,11 @@ def test_real_transformers_source_canary():
 
 
 def test_real_transformers_patch_applies_or_skips():
-    """Mutates process-global classes; order is safe since other tests use per-test synthetic classes."""
+    """Patching global classes is safe because other tests use synthetic classes."""
     try:
         import transformers.models.gemma4.modeling_gemma4 as modeling
     except ImportError:
-        patch_Gemma4VisionPoolerFP16()  # must no-op without raising
+        patch_Gemma4VisionPoolerFP16()
         return
     pooler_cls = getattr(modeling, "Gemma4VisionPooler", None)
     vision_cls = getattr(modeling, "Gemma4VisionModel", None)

@@ -10,7 +10,7 @@ import pytest
 
 _TESTS = Path(__file__).resolve().parent
 
-# A fresh interpreter: real MLX on Apple Silicon, else the torch simulation, which must not leak into other test files.
+# A fresh interpreter keeps the torch simulation of MLX out of other test files.
 _SCRIPT = textwrap.dedent(
     """
     import sys

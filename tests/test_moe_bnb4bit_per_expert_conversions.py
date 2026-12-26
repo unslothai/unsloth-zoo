@@ -1,5 +1,5 @@
-"""Tests per-expert bnb-4bit MoE converters: under transformers v5 MergeModulelist byte-concats packed uint8 and drops
-aux keys, so prepended twins restack them; CPU-only with synthetic converters."""
+# SPDX-License-Identifier: AGPL-3.0-only
+"""transformers v5 MergeModulelist byte-concats packed uint8 and drops aux keys."""
 
 from __future__ import annotations
 
@@ -13,11 +13,9 @@ _core_model_loading = pytest.importorskip(
     reason="requires transformers v5 core_model_loading",
 )
 
-# Skip the whole module without bitsandbytes: six tests import it in their bodies, and without this a transformers v5 runner would fail rather than skip.
 pytest.importorskip("bitsandbytes", reason="requires bitsandbytes")
 
-# On transformers<5 the core_model_loading compat stub (kept so peft LoRA reloads keep working) accepts any args, so
-# importorskip does not skip; skip unless WeightConverter has target_patterns
+# The transformers<5 compat stub passes importorskip, so check for the v5 WeightConverter.
 if not hasattr(_core_model_loading.WeightConverter, "target_patterns"):
     pytest.skip(
         "transformers.core_model_loading is a transformers<5 compat stub, "
@@ -34,7 +32,7 @@ from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import (
     _quantstate_absmax_fp32,
 )
 
-# conftest sets UNSLOTH_ALLOW_CPU=1, so DEVICE_TYPE_TORCH says "cuda" even with no GPU: probe torch.
+# conftest's UNSLOTH_ALLOW_CPU=1 reports "cuda" with no GPU, so probe torch.
 gpu_available = (
     (hasattr(torch, "cuda") and torch.cuda.is_available())
     or (hasattr(torch, "xpu") and torch.xpu.is_available())
@@ -42,7 +40,6 @@ gpu_available = (
 
 
 class _StubMerge(ConversionOps):
-    """Stands in for the model's MergeModulelist op: stacks collected experts."""
 
     def __init__(self):
         self.calls = []
@@ -76,7 +73,7 @@ def test_twin_built_for_per_expert_expert_converter():
     expected_aux = [b + suf for b in conv.source_patterns for suf in _AUX_SUFFIXES]
     assert list(twin.source_patterns[: len(expected_aux)]) == expected_aux
 
-    # Bare weight patterns are $-anchored so pattern_to_converter (last-wins) does not let the twin shadow the model's converter for bf16 checkpoints.
+    # $-anchored so the twin does not shadow the model's converter for bf16 checkpoints.
     anchored = list(twin.source_patterns[len(expected_aux):])
     assert anchored == [s + "$" for s in conv.source_patterns]
     assert twin.target_patterns[0] == conv.target_patterns[0]
@@ -109,7 +106,6 @@ def test_down_proj_converter_also_twinned():
 
 
 def test_unquantized_layer_falls_back_to_original_merge():
-    """Layers whose experts were skipped by dynamic quantization carry no aux keys, so the twin must reproduce the model's own merge for them."""
     conv = _expert_merge_converter()
     twin = _bnb4bit_per_expert_conversions([conv], hf_quantizer=None)[0]
     op = twin.operations[0]
@@ -138,7 +134,6 @@ def test_quantstate_absmax_fp32_plain():
 
 
 class _StubTranspose(ConversionOps):
-    """Stands in for the model's Transpose op on fused expert params."""
 
     def __init__(self):
         self.calls = 0
@@ -157,7 +152,6 @@ def _fused_passthrough_converter(name="model.layers.*.mlp.experts.gate_up_proj")
 
 
 def test_fused_passthrough_converter_twinned():
-    """Model converters over a fused expert param (e.g. qwen3_vl_moe's Transpose) run before appended quantizer conversions, so they need a prepended twin too."""
     conv = _fused_passthrough_converter()
     twins = _bnb4bit_per_expert_conversions([conv], hf_quantizer=None)
     assert len(twins) == 1
@@ -223,7 +217,6 @@ def test_fused_prequantized_builds_params4bit():
 
 @pytest.mark.skipif(not gpu_available, reason="needs CUDA or XPU for bnb 4-bit")
 def test_fused_prequantized_orientation_mismatch_raises():
-    """A blob quantized in the transposed (checkpoint) layout must raise: a transpose op cannot be applied to packed 4-bit data."""
     import bitsandbytes as bnb
     import torch.nn as nn
 
@@ -231,14 +224,13 @@ def test_fused_prequantized_orientation_mismatch_raises():
     twin = _bnb4bit_per_expert_conversions([conv], hf_quantizer=None)[0]
     op = twin.operations[0]
 
-    w = torch.randn(2, 16, 8, device=DEVICE_TYPE_TORCH, dtype=torch.bfloat16)  # transposed layout
+    w = torch.randn(2, 16, 8, device=DEVICE_TYPE_TORCH, dtype=torch.bfloat16)
     packed, qs = bnb.functional.quantize_4bit(w, quant_type="nf4")
     base = op.base_source
     input_dict = {base + "." + k: v for k, v in qs.as_dict(packed=True).items()}
     input_dict[op.anchored_source] = packed
 
     experts = nn.Module()
-    # Real-rank meta param carrying the model layout.
     experts.gate_up_proj = nn.Parameter(torch.empty(2, 8, 16), requires_grad=False)
     mlp = nn.Module(); mlp.experts = experts
     layer = nn.Module(); layer.mlp = mlp
@@ -256,7 +248,7 @@ def test_fused_prequantized_orientation_mismatch_raises():
 
 
 def _stack_input_dict(op, weights_per_src):
-    """Build the per-expert input_dict for _PerExpertStackDeserialize; weights_per_src is [src][expert] float (out, in) tensors on CUDA."""
+    """weights_per_src is [src][expert] float (out, in) tensors on CUDA."""
     import bitsandbytes as bnb
 
     input_dict = {}
@@ -329,15 +321,13 @@ def test_stack_prequantized_block_alignment(out_dim, in_dim, exact):
     deq = deq.reshape(seg_ref.shape)
     err = (deq - seg_ref).abs().max().item()
     if exact:
-        # Same bytes and absmax as the per-expert quantization: dequant is identical.
         assert err == 0.0, err
     else:
-        # Repack path adds one requant of already-quantized values (~0.16 here); raw concat instead mis-scales across the partial block boundary.
+        # Repacking requantizes once; raw concat would mis-scale across a partial block.
         assert err < 0.25, err
 
 
 def _convert_prequantized(op, conv, weights_per_src, n_experts):
-    """Run one twin conversion and hand back the merged Params4bit."""
     import torch.nn as nn
 
     input_dict = _stack_input_dict(op, weights_per_src)
@@ -362,7 +352,6 @@ def _convert_prequantized(op, conv, weights_per_src, n_experts):
 
 @pytest.mark.skipif(not gpu_available, reason="needs CUDA or XPU for bnb 4-bit")
 def test_misaligned_repack_slices_an_oversized_stack(monkeypatch):
-    """Repack quantizes the whole stack in one call; 4x8 segments (32 elements, not a whole 64-block) force it, and slicing that stack must change nothing."""
     from unsloth_zoo.temporary_patches import moe_utils_bnb4bit as _M
 
     torch.manual_seed(0)
@@ -380,10 +369,9 @@ def test_misaligned_repack_slices_an_oversized_stack(monkeypatch):
 
     unsliced = _convert_prequantized(op, conv, weights_per_src, n_experts)
 
-    # Threshold set just above one expert, so every slice holds exactly one expert and there are as many calls as experts.
     monkeypatch.setattr(_M, "_BNB_MAX_QUANTIZE_NUMEL", per_expert + 1)
 
-    # Lowering the threshold is needed or both conversions take the same single-call path and compare equal, passing even against the code under test.
+    # Without a lower threshold both conversions take one call, proving nothing.
     taken = []
     real_slicer = _M._quantize_expert_stack_in_slices
 
@@ -422,7 +410,7 @@ def test_plain_dequant_skips_bnb_embedding4bit():
 
     model = Holder()
     model.emb = bnb.nn.Embedding4bit(16, 64)
-    model.emb = model.emb.to(DEVICE_TYPE_TORCH)  # quantizes weight into Params4bit
+    model.emb = model.emb.to(DEVICE_TYPE_TORCH)
     model.plain = Holder()
     packed, qs = bnb.functional.quantize_4bit(
         torch.randn(4, 64, device=DEVICE_TYPE_TORCH, dtype=torch.bfloat16), quant_type="nf4"

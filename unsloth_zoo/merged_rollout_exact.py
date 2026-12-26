@@ -1,38 +1,12 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Exact in-place LoRA fold/unfold, no pristine base copy: d = s * B @ A in fp32 must be bit-identical (one kernel
-source, explicit fma in a fixed order, no fp fusion); unfold restores the original bits from a compact host store; a weight-bit
-checksum raises on mismatch.
-
-The store needs no positions. Unfold sees the folded value new = round(W + d) and recomputes d, so it knows
-back = round(new - d) and the exponent gap r = exp(new) - exp(back): when r <= 0 the map W -> round(W + d) is one to
-one there and back == W (no bits stored), and when r >= 1 about 2^r originals round to the same new, so the original
-lies within 2^(r - 1) steps of back in the monotone order of the float bit patterns. Each element with 1 <= r <= 7
-stores c = ord(W) - ord(back) in r + 1 bits, packed per tile in a bit stream whose layout both sides compute from
-(new, d) alone. Anything else that does not round-trip (ties, |c| out of range, inf / NaN) is an escape: flat index and
-original bits, applied after the stream decode.
-
-Each weight picks its form from its own count pass: few inexact elements per coded tile (small adapters) keep them all
-as escapes (the indexed form, no stream). All weights of one exact_fold call share one store.
+"""Exact in-place LoRA fold/unfold: d = s * B @ A must be bit-identical in both, so no fp fusion.
 
 round(W + d) drops every update below half a step of W, which is most of a young adapter. With chance rounding W moves by
 floor(d / step + r) whole steps instead, r in [0, 1) from a hash of (key, row, column), so the expected value is W + d.
 Unfold draws the same r, takes the step of new, and once more the step of the weight that gives: the step differs only
-where the update crossed a power of two, and what is still wrong there goes to the store as above."""
+where the update crossed a power of two, and what is still wrong there goes to the store."""
 
 __all__ = [
     "exact_merge_available",
@@ -57,10 +31,9 @@ except Exception:
 
 _COUNT, _FOLD, _UNFOLD = 0, 1, 2
 _BLOCK_N, _BLOCK_K = 32, 128
-# 8 warps: 16 elements of each tile tensor per thread; 4 warps spill registers in the fold / unfold passes on sm75.
+# 4 warps spill registers in the fold / unfold passes on sm75.
 _NUM_WARPS = 8
-# Indexed form up to this many inexact elements per coded tile: the stream costs about 0.3 us per coded tile on a T4,
-# the indexed form about 1 ns per inexact element. -1 forces the stream everywhere.
+# Max inexact elements per coded tile for the indexed form; -1 forces the stream everywhere.
 _INDEXED_PER_TILE = 128
 # Widest code: r + 1 bits for an exponent gap r <= 7, so a code spans at most two 32-bit words.
 _MAX_GAP = 7
@@ -70,7 +43,6 @@ _SELF_CHECK = {}
 
 
 def exact_merge_available(device, dtype = torch.bfloat16):
-    """Triton + CUDA, and a one-time fold / unfold self-check on this device and dtype passed (both roundings)."""
     # All Unsloth Zoo code licensed under LGPLv3
     if triton is None or getattr(device, "type", None) != "cuda" or not torch.cuda.is_available():
         return False
@@ -83,7 +55,7 @@ def exact_merge_available(device, dtype = torch.bfloat16):
         except Exception as error:
             from .utils import _is_out_of_memory
             if _is_out_of_memory(error):
-                return False  # no verdict: the unfused path for now, checked again on the next call
+                return False  # no verdict on out of memory: checked again on the next call
             _SELF_CHECK[key] = repr(error)
     return _SELF_CHECK[key] is True
 pass
@@ -98,8 +70,7 @@ pass
 
 
 def _self_check(device, dtype, draw = None):
-    # Bit-exact restore (incl. -0.0 under a zero delta row) and a fold within 1 ulp of torch (by chance:
-    # within one step of the larger of weight and sum, for updates smaller than the weights).
+    # -0.0 under a zero delta row must also restore bit-exactly. draw: the chance rounding, for updates smaller than W.
     g = torch.Generator(device = device).manual_seed(0)
     W = (torch.randn(80, 300, device = device, generator = g) * 0.02).to(dtype)
     A = torch.randn(1, 4, 300, device = device, generator = g).to(dtype)
@@ -191,8 +162,7 @@ if triton is not None:
         r = en - eb
         return tl.where((r >= 1) & (r <= MAX_GAP), r + 1, 0)
 
-    # mode is constexpr so each pass keeps only its own registers (one variant for all modes spilled on sm75). tile0 is
-    # this target's first tile in the shared store, slot its checksum; indexed (fold only): all inexact are escapes.
+    # mode is constexpr so each pass keeps only its own registers: one variant for all modes spilled on sm75.
     @triton.jit(do_not_specialize = ["tile0", "slot", "indexed", "key"])
     def _exact_merge_kernel(
         W, A, B, counts, woff, wcnt, words, idx_out, val_out, eoff, checksum, tile0, slot, indexed, key,
@@ -211,7 +181,7 @@ if triton is not None:
         g = tile0 + (e * tl.num_programs(0) + pid_n) * tl.num_programs(1) + pid_k
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rk = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-        # Row and column products are 64-bit too: rn * sWn passes 2**31 on one matrix of 2**31+ elements (even e = 0).
+        # Row and column products need 64-bit: rn * sWn passes 2**31 on one matrix of 2**31+ elements (even e = 0).
         rn64 = rn.to(tl.int64)
         rk64 = rk.to(tl.int64)
         mn = rn < N
@@ -229,7 +199,7 @@ if triton is not None:
 
         ptrs = W + e64 * sWe + rn64[:, None] * sWn + rk64[None, :] * sWk
         w = tl.load(ptrs, mask = mask, other = 0.0)
-        # Each mode lives in its own helper: a runtime branch must not leave differently typed names behind.
+        # Each mode has its own helper: a runtime branch must not leave differently typed names behind.
         if mode == 2:
             _unfold_tile(
                 w, d, r, ptrs, mask, g, woff, wcnt, words, checksum + slot, BLOCK_N, BLOCK_K, MANT, EXPM, MAX_GAP, CHANCE,
@@ -271,7 +241,7 @@ if triton is not None:
         tl.store(counts + g * 3 + 0, tl.sum(tl.sum(bad.to(tl.int32), 1), 0))
         tl.store(counts + g * 3 + 1, tl.sum(tl.sum(k, 1), 0))
         tl.store(counts + g * 3 + 2, tl.sum(tl.sum(esc.to(tl.int32), 1), 0))
-        # A tile's bit-pattern sum fits int32 (|sum| <= 32 * 128 * 32768 = 2^27): 64-bit math once per tile.
+        # A tile's bit-pattern sum fits int32: |sum| <= 32 * 128 * 32768 = 2^27.
         tl.atomic_add(checksum, tl.sum(tl.sum(tl.where(mask, wb, 0), 1), 0).to(tl.int64))
 
     @triton.jit
@@ -290,9 +260,9 @@ if triton is not None:
         new, wb, k, c, bad, esc = _classify(w, d, r, mask, MANT, EXPM, MAX_GAP, CHANCE)
         esc = tl.where(indexed != 0, bad, esc)
         tl.store(ptrs, new, mask = mask)
-        # No codes in this tile (common for small adapters): no stream, skip the scan and the atomics.
+        # No codes in this tile: skip the scan and the atomics.
         if tl.load(wcnt + g).to(tl.int32) > 0:
-            # 32-bit math: a tile's stream is at most 32 * 128 * (MAX_GAP + 1) bits, its codes at most 8 bits wide.
+            # 32-bit math: a tile's stream is at most 32 * 128 * (MAX_GAP + 1) bits.
             code = (c & ((1 << tl.maximum(k, 1)) - 1)).to(tl.uint32)
             local = _prefix(k)
             base = words + tl.load(woff + g)
@@ -336,7 +306,7 @@ if triton is not None:
     ):
         nb = w.to(tl.int16, bitcast = True).to(tl.int32)
         k = tl.where(mask, _width(nb, bb, MANT, EXPM, MAX_GAP), 0)
-        # 32-bit math (as the fold): bit offsets inside this tile's stream; reads stay inside its n_words words.
+        # Bit offsets inside this tile's stream; reads stay inside its n_words words.
         base = words + tl.load(woff + g)
         local = _prefix(k)
         word = local >> 5
@@ -386,10 +356,8 @@ _STORE = ("words", "wcnt", "idx", "val")
 
 
 class ExactFoldTarget:
-    """One weight to fold, W viewed as [E, N, K]: w_view is its strided base view (E=1 for dense); a [E, R, K] and b [E,
-    N, R] take any strides; scale is the LoRA scaling. Between fold and unfold its slice of the call's shared store is
-    host_words (int32 bit stream), host_wcnt (int16 words per tile), host_idx / host_val (escapes: flat index, bits).
-    key: None rounds W + d to nearest; an int rounds by chance (see the module docstring), the same way for the same key."""
+    """One weight to fold: w_view is a strided [E, N, K] view (E=1 for dense), a [E, R, K], b [E, N, R].
+    key: None rounds to nearest; an int rounds by chance, the same way for the same key."""
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = ("w", "a", "b", "scale", "key", "store", "slot", "folded", "bad", "restoring")
 
@@ -435,9 +403,7 @@ pass
 
 
 class _Store:
-    """The store of one exact_fold call on one device: every target's stream, tile word counts and escapes in one buffer
-    (one copy each way), one checksum slot per target and one host lease, given back with its last target. Only the
-    kernels run per target; offsets, sizes, copies and the checksum readback run once per call."""
+    """One exact_fold call's store on one device: all targets share one buffer, copy and host lease."""
     __slots__ = ("device", "targets", "tile0", "tiles", "words", "escs", "indexed", "idx_dtype", "shapes", "dev", "host",
                  "lease", "checksum", "counts", "live", "ready")
 
@@ -463,8 +429,7 @@ class _Store:
         counts = torch.empty(n_tiles, 3, dtype = torch.int32, device = self.device)
         for t in self.targets:
             if self.tiles[t.slot]: _launch(t, _COUNT, counts = counts)
-        # [4, tiles]: inexact elements, code words, escapes, tile has words. Rows keep every scan contiguous (a cumsum
-        # over dim 0 of [tiles, 4] runs 4 serial scans: 100 ms for a 1B model on a T4).
+        # [4, tiles]: inexact elements, code words, escapes, tile has words. Rows keep every scan contiguous.
         x = counts.to(torch.int64).t().contiguous()
         x[1] = (x[1] + 31) // 32
         x = torch.cat([x, (x[1:2] > 0).to(torch.int64)])
@@ -544,7 +509,7 @@ pass
 
 
 def _indexed(n_bad, coded_tiles):
-    # Indexed form for this weight (see _INDEXED_PER_TILE); a weight without code words has no stream cost to save.
+    # A weight without code words has no stream cost to save.
     return coded_tiles > 0 and n_bad <= _INDEXED_PER_TILE * coded_tiles
 pass
 
@@ -590,7 +555,7 @@ pass
 
 
 def _device_ctx(device):
-    # CPU tensors only run under TRITON_INTERPRET=1 (the reconstruction tests).
+    # CPU tensors only run under TRITON_INTERPRET=1.
     return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
 pass
 
@@ -604,8 +569,7 @@ pass
 
 
 def exact_fold(targets, stream = None):
-    """Fold targets in place and return {"bad": n, "elements": m, "store_bytes": b}; the store stays in pinned host
-    memory, copied on stream."""
+    """Fold targets in place; the store stays in host memory, copied on stream, until exact_unfold."""
     # All Unsloth Zoo code licensed under LGPLv3
     targets = list(targets)
     if not targets:
@@ -619,7 +583,6 @@ def exact_fold(targets, stream = None):
         for s in stores:
             with _device_ctx(s.device):
                 bounds.append(s.count())
-        # The one host sync of the fold: every target's sizes at once.
         bounds = [b.tolist() for b in bounds] if len(stores) > 1 else [bounds[0].tolist()]
         for s, b in zip(stores, bounds):
             for t, n_bad in zip(s.targets, s.set_sizes(b)):
@@ -687,8 +650,7 @@ pass
 
 
 class _Lease:
-    """One fold's slice of a host arena. `pending` is the event of an async copy into it: a lease dropped before its
-    unfold waits for that copy, so it cannot overwrite the next fold handed the slice."""
+    """Release waits for `pending`, the async copy into this slice, so it cannot overwrite the next fold."""
     __slots__ = ("arena", "buffer", "done", "pending")
 
     def __init__(self, arena, buffer):
@@ -714,21 +676,19 @@ pass
 
 
 class _HostArena:
-    """Host memory for fold stores, reused across calls. Chunks are carved front to back while folds are live; when the
-    last lease returns, the cursor rewinds and the chunks merge into one, so stores that stop growing allocate nothing
-    after warm-up. A fold that does not fit adds a chunk of at least half the capacity; live stores never move."""
+    """Reused host memory for fold stores; it rewinds when the last lease returns, and live stores never move."""
 
     def __init__(self, pinned):
         self.pinned = pinned
         self.chunks, self.used = [], []
         self.live = 0
         self.allocations = 0
-        # Re-entrant: a lease dropped by garbage collection inside take() gives back under the same lock.
+        # Re-entrant: a lease garbage collected inside take() gives back under the same lock.
         self.lock = threading.RLock()
 
     def _new(self, nbytes):
         self.allocations += 1
-        # Reused across calls: an inference tensor (first call under inference_mode) could not be written later.
+        # Reused across calls: an inference tensor could not be written later.
         with torch.inference_mode(False):
             return torch.empty(nbytes, dtype = torch.uint8, pin_memory = self.pinned)
 
@@ -777,7 +737,6 @@ _ARENAS = {True: _HostArena(True), False: _HostArena(False)}
 
 
 def host_arena_stats():
-    """Host arena state: allocations so far, capacity and live leases, for pinned and pageable memory."""
     # All Unsloth Zoo code licensed under LGPLv3
     return {
         ("pinned" if pinned else "pageable"): {
@@ -789,7 +748,7 @@ pass
 
 
 def _offload(targets, stream):
-    # Stores to host (one copy per call) on a side stream, so they hold no GPU memory during generation.
+    # Stores go to host so they hold no GPU memory during generation.
     stores = [s for s in _stores_of(targets) if s.dev is not None]
     if not stores:
         return
@@ -815,9 +774,7 @@ pass
 
 
 def _escape_slices(s, group, idx, val, after):
-    # One target (one op per weight), part of a store or ROCm: each target's escapes on their own. Escapes overwrite
-    # what the kernel restored there; the checksum takes the difference. Everything is allocated here, before the
-    # unfold kernels; the scratch is shared (the targets run one after another on the stream).
+    # Allocate everything before the unfold kernels; targets share the scratch as they run one after another.
     group = [t for t in group if s.escs[t.slot][1]]
     if not group:
         return []
@@ -838,13 +795,13 @@ def _escape_slice(t, start, n, idx, val, after, wrong, wrong_sum, flat):
         # Flat indices: widened into the shared buffer by the write.
         flat = flat[:n]
     else:
-        # Storage offsets, kept per target (a non-contiguous W is the rare case).
+        # Storage offsets for a non-contiguous W.
         E, N, K = w.shape
         flat = idx.to(torch.int64)
         e, rem = flat // (N * K), flat % (N * K)
         flat = e * w.stride(0) + (rem // K) * w.stride(1) + (rem % K) * w.stride(2)
         idx = None
-    # W as one strided run of its storage; detached, so a grad-enabled view takes the out= gather as before.
+    # W as one strided run of its storage; detached because out= rejects a grad-enabled view.
     span = 1 + sum((size - 1) * st for size, st in zip(w.shape, w.stride()))
     run = w.detach().as_strided((span,), (1,))
     return _write_escape_slice, (run, flat, idx, val.view(w.dtype), wrong[:n].view(w.dtype), wrong_sum, after[t.slot])
@@ -862,7 +819,7 @@ pass
 
 
 def _escape_table(s, group, idx, val, after):
-    # All of the store's targets are being unfolded: every escape in one launch, its buffers allocated here.
+    # Only when all of the store's targets are being unfolded: every escape in one launch.
     n_esc = s.shapes[2][0]
     if not n_esc:
         return []
@@ -894,31 +851,29 @@ pass
 def exact_unfold(targets, stream = None):
     """Undo exact_fold bit for bit; raises if any checksum disagrees."""
     # All Unsloth Zoo code licensed under LGPLv3
-    # A fold that failed part way: undo only what was folded, from wherever its store is.
+    # After a fold that failed part way, undo only what was folded.
     targets = [t for t in targets if t.folded]
     if not targets: return
     if any(t.restoring for t in targets):
-        # Its inverse already ran once: a second pass would subtract the adapter twice.
+        # A second pass would subtract the adapter twice.
         raise RuntimeError("Unsloth: exact LoRA unfold was interrupted after it started restoring; cannot retry.")
     if not targets[0].w.is_cuda:
-        stream = None  # TRITON_INTERPRET=1 on CPU tensors: no streams
+        stream = None
     current = torch.cuda.current_stream(targets[0].w.device) if targets[0].w.is_cuda else None
     stores = _stores_of(targets)
     for ready in {id(s.ready): s.ready for s in stores if s.ready is not None}.values():
         (stream or current).wait_event(ready)
-    # One upload per store; a store whose offload failed is still on the device.
+    # A store whose offload failed is still on the device.
     uploads = [s for s in stores if s.dev is None]
     members = {id(s): [] for s in stores}
     for t in targets: members[id(t.store)].append(t)
-    # Every allocation of the restore runs before its first in-place write: an out-of-memory error up to there leaves
-    # every weight folded with restoring False (the caller may free memory and retry), and none can come after it.
+    # Allocate everything before the first in-place write: an out-of-memory error leaves every weight folded.
     plans = []
     try:
         if stream is not None and uploads:
             stream.wait_stream(current)
             with torch.cuda.stream(stream):
                 for s in uploads: s.dev = s.host.to(s.device, non_blocking = s.host.is_pinned())
-            # The unfold pass reads the uploaded stream: it runs on the current stream after the uploads land.
             current.wait_stream(stream)
             for s in uploads: s.dev.record_stream(current)
         else:
@@ -929,7 +884,7 @@ def exact_unfold(targets, stream = None):
                 counts = wcnt.to(torch.int64)
                 woff = torch.cumsum(counts, 0) - counts
                 del counts
-                # [expected, restored] per target, read back once; the kernels and escape writes add into row 1.
+                # Rows: [expected, restored] checksum per target.
                 check = torch.stack([s.checksum, torch.zeros_like(s.checksum)])
                 after = check[1]
                 for dtype in (torch.int32, s.idx_dtype, torch.int16, torch.int64): _dummy(s.device, dtype)
@@ -940,7 +895,7 @@ def exact_unfold(targets, stream = None):
                     esc = _escape_slices(s, group, idx, val, after)
                 plans.append((s, group, woff, wcnt, words, after, check, esc))
     except BaseException:
-        # Nothing was written: drop this attempt's uploads (an allocation on the side stream is freed in its order).
+        # Nothing was written: drop this attempt's uploads.
         plans.clear()
         for s in uploads: s.dev = None
         raise
@@ -952,7 +907,7 @@ def exact_unfold(targets, stream = None):
             for write, args in esc: write(*args)
     checks = [check for _, _, _, _, _, _, check, _ in plans]
     del plans
-    # The one host sync of the unfold. Should it raise, the targets stay restoring: the checksum was not compared.
+    # If this readback raises, the targets stay restoring: the checksum was not compared.
     pairs = [list(zip(*c.tolist())) for c in checks]
     bad = _unfolded(stores, members, pairs)
     if bad:
@@ -979,7 +934,7 @@ pass
 
 
 def _status(rows, device):
-    # Pinned (no host wait) unless pinning is disabled or refused. Runs after the fold, so it must not fail.
+    # Runs after the fold, so it must not fail when pinning is refused.
     out = torch.tensor(rows, dtype = torch.int64)
     if device.type != "cuda":
         return out

@@ -13,12 +13,12 @@ except ImportError:
 try:
     from vllm.adapter_commons.worker_manager import AbstractWorkerManager
 except ImportError:
-    # Fallback dummy base class when vLLM's AbstractWorkerManager import fails; see vllm-project/vllm PR 25045.
+    # Fallback base class when vLLM's import fails; see vllm-project/vllm PR 25045.
     class AbstractWorkerManager:
         def __init__(self, device):
             self.device = device
 
-# Guard vLLM imports so this module imports without vLLM (real LoRA work needs it).
+# Guard vLLM imports so this module imports without vLLM.
 try:
     from vllm.config import LoRAConfig, VllmConfig
 except ImportError:
@@ -65,7 +65,6 @@ import functools
 
 @functools.lru_cache(None)
 def _dummy_lora_has_scaling_factor(create_dummy_lora):
-    # vLLM's create_dummy_lora has two signatures, with or without scaling_factor; this checks which one is installed.
     keys = inspect.signature(create_dummy_lora).parameters.keys()
     return "scaling_factor" in keys
 pass
@@ -76,17 +75,7 @@ def dummy_lora_has_scaling_factor(create_dummy_lora):
 pass
 
 def _drop_stacked_weight_maps(mapper):
-    """Return `mapper` with its stacked weight maps removed, or None.
-
-    vLLM >= 0.25.0 folds q/k/v into qkv_proj and gate/up into gate_up_proj via
-    `orig_to_new_stacked`. LoRA loading maps names without the shard id, so the
-    constituents collide onto one key, the packed module holds a single 2D
-    lora_a instead of a list, and set_lora dies on `lora_a_i.shape[1]` with
-    `IndexError: tuple index out of range`.
-
-    vLLM's own worker_manager strips them first, with `get_unstacked_mapper` on
-    0.25.0 - 0.28.x and `get_rename_mapper` from 0.29.0.
-    """
+    """Stacked weight maps (vLLM >= 0.25.0) break set_lora: LoRA loading maps names without the shard id."""
     if mapper is None: return None
     for name in ("get_rename_mapper", "get_unstacked_mapper"):
         method = getattr(mapper, name, None)
@@ -120,8 +109,7 @@ def _on_accelerator(tensor):
 
 
 def _host_offload_lora_model(lora_model):
-    """Move an activated adapter to host memory: vLLM serves it from its slot buffers and rereads it only on slot
-    reuse, so in-memory lora_tensors would stay a second GPU copy. UNSLOTH_VLLM_LORA_HOST_OFFLOAD=0 keeps it."""
+    """vLLM serves an active adapter from its slot buffers, so GPU lora_tensors would be a second copy."""
     if lora_model is None or os.environ.get("UNSLOTH_VLLM_LORA_HOST_OFFLOAD", "1") == "0": return 0
     moved = 0
     def host(t):
@@ -147,7 +135,7 @@ pass
 
 def _activate_and_offload(adapter_manager, adapter_id):
     result = adapter_manager.activate_adapter(adapter_id)
-    # False = already active: the LRU manager calls this every scheduler step, so skip the walk.
+    # False means already active: the LRU manager calls this every scheduler step.
     if not result: return result
     try:
         registered = getattr(adapter_manager, "_registered_adapters", None)
@@ -166,17 +154,11 @@ def _call_create_lora_manager(model, vllm_config, **kwargs):
 pass
 
 class WorkerLoRAManager(AbstractWorkerManager):
-    """WorkerLoRAManager that manages LoRA models on the worker side.
-
-    Every request, the requested LoRAs will be loaded (unless they are already
-    loaded), and every other LoRA will be unloaded."""
 
     _manager_cls: Type[LoRAModelManager] = LoRAModelManager
 
     @contextmanager
     def dummy_lora_cache(self):
-        """Use this context manager to reuse the dummy lora model
-        to avoid creating it repeatedly."""
         self._cached_dummy_lora = None
         yield
         self._cached_dummy_lora = False
@@ -236,8 +218,7 @@ class WorkerLoRAManager(AbstractWorkerManager):
                 peft_helper = PEFTHelper.from_dict(lora_request.config)
             peft_helper.validate_legal(self.lora_config)
 
-            # For some models like Qwen2VL, we need hf_to_vllm_mapper for correct
-            # lora loading, but only its renames. See _drop_stacked_weight_maps.
+            # Some models like Qwen2VL need hf_to_vllm_mapper for LoRA loading, but only its renames.
             hf_to_vllm_mapper = None
             if (hasattr(model, "hf_to_vllm_mapper")
                     and model.hf_to_vllm_mapper is not None):
@@ -259,9 +240,8 @@ class WorkerLoRAManager(AbstractWorkerManager):
                 load_method = self._lora_model_cls.from_local_checkpoint
                 kwargs["lora_dir"] = lora_path
                 kwargs["expected_lora_modules"] = expected_lora_modules
-                kwargs["device"] = "cpu" # Local checkpoint is CPU
+                kwargs["device"] = "cpu"
 
-            # Check signature for backward compatibility
             sig = inspect.signature(load_method)
             if "model_vocab_size" in sig.parameters:
                 kwargs["model_vocab_size"] = self.vocab_size + lora_extra_vocab_size
@@ -273,16 +253,10 @@ class WorkerLoRAManager(AbstractWorkerManager):
             lora = load_method(**kwargs)
 
         except FileNotFoundError as e:
-            # FileNotFoundError should be raised if both
-            # - No adapter found to download from huggingface (or in
-            #       offline mode)
-            # - No local adapter files found at `lora_request.lora_path`
-            # For NotFoundError
             raise ValueError(
                 f"Loading lora {lora_request.lora_name} failed: No adapter "
                 f"found for {lora_path}") from e
         except Exception as e:
-            # For BadRequestError
             raise e
 
         if getattr(lora, 'extra_vocab_size', 0) > lora_extra_vocab_size:
@@ -311,7 +285,6 @@ class WorkerLoRAManager(AbstractWorkerManager):
                 dummy_lora = f(
                     lora_id = lora_request.lora_int_id,
                     rank = rank,
-                    # scaling_factor = 1,
                     embedding_modules = self.embedding_modules,
                 )
             if self._cached_dummy_lora is None:
@@ -319,8 +292,7 @@ class WorkerLoRAManager(AbstractWorkerManager):
         return self._adapter_manager.add_adapter(dummy_lora)
 
     def get_dummy_lora_warmup_rank(self, default_rank: int) -> int:
-        # vLLM >= 0.23 queries this before LoRA warmup profiling; older vLLM has
-        # no such method on the model manager, so fall back to the given rank.
+        # vLLM >= 0.23 queries this before LoRA warmup profiling; older model managers lack the method.
         manager = getattr(self, "_adapter_manager", None)
         inner = getattr(manager, "get_dummy_lora_warmup_rank", None)
         return inner(default_rank) if inner is not None else default_rank
@@ -396,7 +368,6 @@ class WorkerLoRAManager(AbstractWorkerManager):
             return set(self._adapter_manager.list_adapters())
 
 
-# from vllm try to import WorkerLoRAManager
 try:
     from vllm.lora.worker_manager import WorkerLoRAManager as vllm_WorkerLoRAManager
 except:
@@ -461,11 +432,6 @@ if vllm_WorkerLoRAManager is not None:
 
 
 class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
-    """WorkerLoRAManager that manages LoRA models on the worker side.
-
-    Uses an LRU Cache. Every request, the requested LoRAs will be loaded
-    (unless they are already loaded) and least recently used LoRAs will
-    be unloaded if the cache is above capacity."""
 
     _manager_cls: Type[LRUCacheLoRAModelManager] = LRUCacheLoRAModelManager
 
@@ -504,23 +470,16 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
 
     def add_adapter(self, lora_request: LoRARequest) -> bool:
         if lora_request.lora_int_id not in self.list_adapters():
-            # Load the new adapter first to ensure it is actually valid, before
-            # evicting any existing adapters.
-            # This may cause the # of loaded lora adapters to very temporarily
-            # exceed `--max-cpu-loras`.
+            # Load before evicting to validate the adapter; this may briefly exceed `--max-cpu-loras`.
             lora = self._load_adapter(lora_request)
 
-            # Loading succeeded, now check if we will exceed cache capacity and
-            # evict if the oldest adapter if so
             if len(self._adapter_manager) + 1 > self._adapter_manager.capacity:
                 assert isinstance(self._adapter_manager,
                                   LRUCacheLoRAModelManager)
                 self._adapter_manager.remove_oldest_adapter()
-            # Then add the new adapter to the cache
             loaded = self._adapter_manager.add_adapter(lora)
         else:
-            # If the lora is already loaded, just touch it to
-            # update its position in the caches
+            # Touch the loaded LoRA to update its position in the LRU cache.
             loaded = self._adapter_manager.get_adapter(
                 lora_request.lora_int_id) is not None
         _activate_and_offload(self._adapter_manager, lora_request.lora_int_id)
