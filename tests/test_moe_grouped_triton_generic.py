@@ -812,7 +812,6 @@ def test_gate_table_rocm(monkeypatch, platform, cap, kind):
 
 
 def test_the_rocm_gfx12_row_leaves_nvidia_alone(monkeypatch):
-    # RTX PRO 6000 and RTX 50 report (12, 0) as an RX 9000 does, and (12, 1) has its own row: both keep NVIDIA's table.
     if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None:
         pytest.skip("gate is off without Triton / custom_op")
     monkeypatch.setattr(MU, "is_rocm_torch", lambda *a, **k: False)
