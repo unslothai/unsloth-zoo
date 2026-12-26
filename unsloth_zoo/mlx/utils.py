@@ -26,6 +26,7 @@ import random
 import re
 import sys
 import shutil
+import stat
 import struct
 import tempfile
 import queue as _queue_module
@@ -46,7 +47,7 @@ from packaging.version import Version as _Version
 
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
-from unsloth_zoo.private_staging import precreate_private_temp
+from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
 
@@ -18909,12 +18910,25 @@ def _save_model_files(path, model, blocks=None):
     weights.clear()
     # A table still read from the checkpoint may be read from the very file this writes: that one is replaced at the end.
     unread, replaced = bool(getattr(model, "_unsloth_unread_tables", ())), {}
+    try:
+        current = set(json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"].values())
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        current = set()
+    # Shards of older exports stay in the folder, so the index's files come first.
+    earlier = sorted([*path.glob("model.safetensors"), *path.glob("model-*-of-*.safetensors")],
+                     key=lambda file: (file.name not in current, file.name))
     for index, shard in enumerate(shards):
         file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
         weight_map.update(dict.fromkeys(shard, file))
         target = path / file
         if unread and target.exists():
             replaced[target] = target = target.with_name(f"{target.stem}.tmp{target.suffix}")
+            precreate_private_temp(target, path / file)
+        elif earlier and not target.exists():
+            # Set mode and group before writing, so the weights never land in a default-permission file.
+            precreate_private_temp(target, earlier[0])
+            _inherit_target_permissions(target, earlier[0])
+            keep_mode(target, earlier[0], add=stat.S_IWUSR)
         try:
             _write_safetensors(target, shard, blocks)
         except BaseException:

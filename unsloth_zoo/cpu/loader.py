@@ -3164,6 +3164,9 @@ def _checkpoint_tensor(model_name, key, token = None, revision = None, subfolder
 
         index = resolve("model.safetensors.index.json")
         filename = json.load(open(index))["weight_map"][key] if index else "model.safetensors"
+        from unsloth_zoo.shard_names import _shard_name_stays_inside
+        if not _shard_name_stays_inside(filename):
+            return None
         with safe_open(resolve(filename), framework = "pt") as f:
             return f.get_tensor(key)
     except Exception:

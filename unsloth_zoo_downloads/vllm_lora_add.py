@@ -40,7 +40,7 @@ _ADD_BY_CHANCE = """\
 _VLLM_ADD_STREAMS = """\
         output.add_(lora_result)
 """
-_state = {"kernel": None, "streams": False, "problem": "vLLM's LoRA kernels were not loaded", "launches": 0}
+_state = {"kernel": None, "streams": False, "problem": "vLLM's LoRA kernels were not loaded", "launches": 0, "stream_launches": 0}
 
 
 def wanted():
@@ -70,6 +70,14 @@ def _recompiled(kernel, changes, **names):
     scope = dict(fn.__globals__, **names)
     exec(compile(source, file, "exec"), scope)
     return scope[fn.__name__]
+
+
+def _run(kernel, grid, args, options):
+    short = sys.modules.get("unsloth.kernels.triton_launch")
+    if short is not None:  # Unsloth's launch: the same kernel, without Triton's work on the CPU for each call
+        short.launch(kernel, grid, args, 0, {}, torch.cuda.current_device(), **options)
+    else:
+        kernel[grid](*args, **options)
 
 
 def _tile(rows, slices, rank):
@@ -128,9 +136,8 @@ class _Kernel:
     def _launch(self, grid, args, kwargs):
         try:
             fitted, values, options = self._fit(grid, args, kwargs)
-            result = self.by_chance[fitted](*values, **options)
+            _run(self.by_chance, fitted, values, options)
             _state["launches"] += 1
-            return result
         except Exception as error:
             if "out of memory" in str(error).lower():
                 raise
@@ -180,7 +187,9 @@ def add_streams(output, term):
         try:
             rows, cols = output.shape
             grid = (-(cols // -_BLOCK), rows)
-            _streams_kernel()[grid](output, term, cols, output.stride(0), term.stride(0), _BLOCK, num_warps = 4)
+            args = (output, term, cols, output.stride(0), term.stride(0), _BLOCK)
+            _run(_streams_kernel(), grid, args, {"num_warps": 4})
+            _state["stream_launches"] += 1
             return
         except Exception as error:
             if "out of memory" in str(error).lower():

@@ -47,6 +47,7 @@ def add(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising = False)
     monkeypatch.delenv(module._INHERITED, raising = False)
+    if not torch.cuda.is_available(): monkeypatch.delitem(sys.modules, "unsloth.kernels.triton_launch", raising = False)
     return module
 
 
@@ -284,11 +285,25 @@ def test_the_two_streams_on_a_card(add, monkeypatch, rows, cols, wider):
     assert torch.equal(out[:, :cols], before[:, :cols] + term)
 
 
+def test_unsloths_short_launch_is_used_when_it_is_loaded(add, op, monkeypatch):
+    calls, seen = op(), []
+    add.install()
+    short = types.ModuleType("unsloth.kernels.triton_launch")
+    short.launch = lambda kernel, grid, args, n, names, device, **options: seen.append((kernel.fn.__name__, grid, n, names, device))
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.triton_launch", short)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    sys.modules["fake_vllm_kernels"]._lora_expand()
+    assert seen == [("_lora_expand_kernel", "grid", 0, {}, 0)] and not calls and add._state["launches"] == 1
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+@pytest.mark.parametrize("short", [False, True])
 @pytest.mark.parametrize("widths", [[2560], [1024, 256, 256], [1000, 1000, 1000]])
 @pytest.mark.parametrize("rows", [1, 5, 64, 700, 4096])
 @pytest.mark.parametrize("adapters, rank", [(1, 16), (3, 16), (1, 64)])
-def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapters, rank):
+def test_vllms_kernel_with_several_loras(add, monkeypatch, widths, rows, adapters, rank, short):
+    if short: pytest.importorskip("unsloth.kernels.triton_launch")
+    else: monkeypatch.delitem(sys.modules, "unsloth.kernels.triton_launch", raising = False)
     op = pytest.importorskip("vllm.lora.ops.triton_ops.lora_expand_op")
     original = op._lora_expand_kernel
     monkeypatch.setattr(op, "_lora_expand_kernel", getattr(original, "original", original))
