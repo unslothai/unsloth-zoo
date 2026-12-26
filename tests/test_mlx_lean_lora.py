@@ -201,6 +201,25 @@ def test_every_projection_of_a_model_takes_the_launch_on_every_step(dtype, quant
         assert len(seen) == 4 * projections
 
 
+@metal
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_the_launch_does_not_wait_for_the_layer(dtype, monkeypatch):
+    model, projections = _lora_model(dtype, True)
+    kernel, layers, launched = utils._lora_kernel(), [], []
+    linear = nn.QuantizedLinear.__call__
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", lambda self, x: layers.append(linear(self, x)) or layers[-1])
+
+    def record(**kwargs):
+        launched.append(not any(value is layers[-1] for value in kwargs["inputs"]))
+        return kernel(**kwargs)
+
+    assert utils._lora_launch_works(dtype, 4)
+    monkeypatch.setattr(utils, "_lora_kernel", lambda: record)
+    with utils.lean_lora_calls():
+        mx.eval(model(mx.array([[1], [2]])))
+    assert launched == [True] * projections
+
+
 @pytest.mark.parametrize("drafts_close_first", [True, False])
 def test_a_nested_draft_stops_the_launches_until_it_closes(drafts_close_first, monkeypatch):
     seen, stock = [], lora.LoRALinear.__call__
