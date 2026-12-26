@@ -9,7 +9,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from unsloth_zoo.cpu import loader, modelopt, ops
+from unsloth_zoo.cpu import loader, modelopt
 from unsloth_zoo.empty_model import _resolve_safetensors_index
 from unsloth_zoo.frozen_table_store import resolve_tensor_locations
 from unsloth_zoo.speculative.mtp import load_mtp_state_dict
@@ -79,8 +79,7 @@ def test_cpu_loader_reads_only_shards_inside_the_folder(tmp_path, shard, found):
     model = torch.nn.Module()
     model.table = torch.nn.Embedding(64, 4, _weight = torch.ones(64, 4, dtype = torch.bfloat16)).requires_grad_(False)
     model.table._unsloth_bf16_table = True
-    resolve = lambda name: path if os.path.isfile(path := os.path.join(folder, name)) else None
-    assert ops.map_tables_from_cache(model, resolve) == int(found)
+    assert loader._map_cached_tables(model, folder, None) == int(found)
 
 
 def test_hub_cache_is_not_asked_for_a_name_outside_the_repo(tmp_path, monkeypatch):
