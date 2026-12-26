@@ -1237,7 +1237,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         old_state_dict = _state_dict_tensors(inner_model)
         state_dict     = collections.OrderedDict()
         for name, param in old_state_dict.items():
-            # PEFT's GPTQ / AWQ layers hold the base layer twice, as base_layer and quant_linear_module.
+            # PEFT holds GPTQ / AWQ base layers twice; skip the quant_linear_module copy.
             if ".quant_linear_module." in name: continue
 
             if name.endswith(".base_layer.weight"):
@@ -4302,7 +4302,7 @@ def get_torch_storage_size_new(x, element_size):
         # modules_to_save: use the saved weight shape directly
         saved_w = _get_modules_to_save_weight(mod)
         if saved_w is None and (_is_packed_gguf_linear(mod) or _is_packed_nvfp4_linear(mod) or hasattr(mod, "qweight")):
-            # `qweight`: GPTQ / AWQ, where gptqmodel's `weight` is a stand-in that only knows its shape.
+            # qweight: gptqmodel's `weight` is a stand-in that only knows its shape.
             return int(mod.in_features) * int(mod.out_features) * element_size
         if saved_w is None and hasattr(mod, "weight"):
             saved_w = mod.weight
@@ -6256,7 +6256,7 @@ pass
 
 
 def _plan_gptq_awq_rewrite(save_directory, filenames, layout):
-    """All refusals happen here, before any shard is touched; companions in other shards are read up front."""
+    """All refusals happen here, before any shard is touched."""
     locations, shapes = {}, {}
     for filename in filenames:
         for key, value in _read_shard_header(os.path.join(save_directory, filename))[1].items():
@@ -6299,7 +6299,7 @@ pass
 
 
 def _decode_gptq_awq(state, layout, shape, dtype, step = 1024):
-    """scale * (code - zero point), as gptqmodel decodes it: exact in float32 for a 16-bit scale, then rounded once. `step` inputs at a time: decoding a whole layer takes 8x its 16-bit size, beside the loaded model."""
+    """scale * (code - zero point) in float32, exact for a 16-bit scale and rounded once; `step` inputs at a time limits peak memory."""
     out_features, in_features = shape
     bits, awq = layout["bits"], layout["method"] == "awq"
     qweight, scales = state["qweight"], state["scales"].float()
@@ -6312,7 +6312,7 @@ def _decode_gptq_awq(state, layout, shape, dtype, step = 1024):
     else:
         group = state["g_idx"].long()
     zeros = across(state["qzeros"])
-    # A file whose zero points are all the symmetric midpoint already holds them without the v1 offset of one.
+    # Symmetric files whose zero points are all the midpoint skip the v1 offset.
     if not awq and layout["offset"] and not (layout["sym"] and (zeros == 2 ** (bits - 1)).all()):
         zeros = (zeros + 1) & mask
     per_row = 1 if awq else 32 // bits

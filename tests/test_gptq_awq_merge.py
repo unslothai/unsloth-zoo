@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The words are packed here one code at a time, so a wrong bit, channel or group order cannot cancel out."""
-
 import json
 import os
 
@@ -27,7 +25,7 @@ from safetensors.torch import save_file
 from unsloth_zoo import saving_utils
 
 SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
-AWQ_ORDER = [0, 2, 4, 6, 1, 3, 5, 7]  # AutoAWQ's gemm packing: the channels of one word, lowest bits first
+AWQ_ORDER = [0, 2, 4, 6, 1, 3, 5, 7]  # AutoAWQ's gemm packing order
 
 
 def _words(codes, bits, order = None):
@@ -51,7 +49,7 @@ def _pack(shape, seed, method = "gptq", bits = 4, group = 32, sym = True, act_or
     codes = torch.randint(0, 2 ** bits, (ins, outs), generator = g)
     zeros = torch.full((groups, outs), 2 ** (bits - 1)) if sym else torch.randint(0, 2 ** bits, (groups, outs), generator = g)
     if not sym:
-        zeros[0, :4] = torch.tensor([0, 2 ** bits - 1, 0, 1])  # zero point 0 is stored as all ones in the v1 format
+        zeros[0, :4] = torch.tensor([0, 2 ** bits - 1, 0, 1])
     scales = (torch.rand(groups, outs, generator = g) * 1e-2 + 1e-3).to(torch.float16)
     index = torch.arange(ins) // group
     if act_order:
@@ -124,7 +122,7 @@ def _check(peft_model, decoded, out, dtype):
             a = adapted[key]
             want = base + a.alpha * (a.lora_B.float() @ a.lora_A.float())
         assert merged[key].dtype == dtype, key
-        # bfloat16 rounds the decoded weight and the sum, each by up to 2^-9 of the larger one.
+        # bf16 rounds the weight and the sum, each by up to 2^-9 of the larger.
         rounding = 1e-6 if dtype is torch.float32 else 2 ** -8
         torch.testing.assert_close(merged[key].float(), want, rtol = 0, atol = rounding * max(base.abs().max(), want.abs().max()).item(), msg = key)
     with open(f"{out}/config.json") as f:
@@ -144,7 +142,7 @@ def test_the_merge_adds_the_lora_to_the_decoded_weights(tmp_path, name, shards):
 def test_the_default_16_bit_export_and_an_earlier_one_in_the_folder(tmp_path, name):
     quant, pack = VARIANTS[name]
     peft_model, folder, decoded = _checkpoint(tmp_path, quant, pack, 2)
-    for _ in range(2):  # a second export must not take the first one's merged shards for its source
+    for _ in range(2):
         _merge(peft_model, folder, str(tmp_path / "out"), torch.bfloat16)
         _check(peft_model, decoded, str(tmp_path / "out"), torch.bfloat16)
 
@@ -178,7 +176,6 @@ def test_layers_with_a_bias_that_peft_holds_twice(tmp_path):
 
 
 def test_the_size_of_a_layer_whose_weight_only_knows_its_shape():
-    """gptqmodel's TorchLinear: `weight` is no tensor, so asking it for numel() ended the merge."""
     from types import SimpleNamespace
     layer = SimpleNamespace(in_features = 128, out_features = 64, qweight = torch.zeros(16, 64), weight = SimpleNamespace(shape = (64, 128)))
     assert saving_utils.get_torch_storage_size_new(saving_utils.LoraStats(layer, None, None, 0), 2) == 128 * 64 * 2
@@ -206,7 +203,6 @@ def test_the_cpu_save_takes_the_same_way(tmp_path, monkeypatch, name):
 
 
 def test_the_cpu_save_without_an_adapter_still_writes_the_checkpoint(tmp_path):
-    """The merge writes nothing for a model that is no PeftModel, so the save returned with an empty folder."""
     from unsloth_zoo.cpu import loader
     quant, pack = VARIANTS["awq"]
     peft_model, _, decoded = _checkpoint(tmp_path, quant, pack)
@@ -242,7 +238,6 @@ def test_a_layer_decoded_in_slices(name):
 
 
 def test_experts_stored_one_by_one(tmp_path):
-    """Qwen3 MoE GPTQ files hold each expert's qweight; Transformers 5 loads them as one stack."""
     quant, pack = VARIANTS["gptq_int4_asym"]
     peft_model, folder, decoded = _checkpoint(tmp_path, quant, pack, 2, family = "qwen3_moe")
     assert any(".experts.0.gate_proj.weight" in k for k in decoded)
