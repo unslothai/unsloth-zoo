@@ -335,12 +335,8 @@ def _drop_never_win(autotuner, configs, kwargs, capability = None, repeats = Non
     return kept
 
 
-# Unsloth: the config each gated delta rule kernel keeps on RTX 30, 40 and 50 GPUs (K = V = 128, Triton 3.8). The first
-# call on a machine compiled 60 to 70 configs of 11 kernels and timed them, to end with these: 19.4 and 12.5 s on an
-# RTX 5090, 4.6 and 4.5 s with one config each. Picks of two cold runs on an RTX 3090 and an RTX 4090; on an RTX 5090
-# every config timed at 12 shapes (all 11 kernels together stay within 5% of the best config per shape, tuning on the
-# first shape within 7%). Any other card or shape still tunes, as do UNSLOTH_FLA_AUTOTUNE_PRUNE=0 and
-# UNSLOTH_FLA_FULL_AUTOTUNE=1.
+# Unsloth: autotune winners per gated delta kernel, measured at K = V = 128 on an RTX 3090, 4090 and 5090 (Triton 3.8),
+# so a cold cache compiles one config, not all. Triton skips the benchmark then, so a pick must fit shared memory.
 _SHARED_PICKS = {
     "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64": ({"BV": 32}, 4, 1),
     "chunk_bwd_kernel_dqkwg": ({}, 4, 2),
