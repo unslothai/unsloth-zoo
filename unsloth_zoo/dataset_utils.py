@@ -3072,8 +3072,7 @@ pass
 
 
 def _any_turn(dataset, key, in_arrow, in_turn):
-    """Whether `in_turn` holds for any turn. `in_arrow` answers it from an Arrow array of the turns' `key`, so rows are
-    only decoded when it returns None or when the turn it found may be in a row that `_indices` leaves out."""
+    """Answer from Arrow via `in_arrow` when conclusive; otherwise decode rows, since `_indices` can hide a match."""
     found = _any_turn_in_arrow(dataset, key, in_arrow)
     if found is False or (found and dataset._indices is None):
         return found
@@ -3089,7 +3088,6 @@ def _any_turn_in_arrow(dataset, key, in_arrow):
         return None
     found = False
     for rows in dataset.data.column("conversations").chunks:
-        # A null conversation or turn raises, as it always has.
         if not (pa.types.is_list(rows.type) or pa.types.is_large_list(rows.type)) or rows.null_count:
             return None
         turns = rows.flatten()
