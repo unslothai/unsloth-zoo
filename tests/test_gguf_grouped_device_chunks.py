@@ -231,7 +231,7 @@ def test_small_block_row_caps(cap, monkeypatch):
             assert value == own[t][0 if trans_b else 1] <= before
         else:
             assert value == before
-    assert bool(own) == (cap in ((8, 6), (12, 0)))
+    assert bool(own) == (cap in ((8, 6), (8, 9), (12, 0)))
 
 
 @cuda
