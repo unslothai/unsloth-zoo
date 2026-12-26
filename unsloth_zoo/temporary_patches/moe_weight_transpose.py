@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Tiled Triton transpose, bit identical to ATen's; on by default on ROCm only."""
+"""Tiled transposes for ROCm expert banks and CUDA rank-major expert LoRA B."""
 
 __all__ = [
     "transpose_expert_bank",
+    "transpose_lora_b",
     "MOE_WEIGHT_TRANSPOSE_STATS",
 ]
 
@@ -35,6 +36,7 @@ if triton is not None:
         src, dst, R, C, stride_se, stride_sr,
         BLOCK_R: tl.constexpr,  # tile rows (source dim -2)
         BLOCK_C: tl.constexpr,  # tile columns (source dim -1)
+        INTERLEAVED: tl.constexpr = False,  # batch on the middle axis for rank-major LoRA
     ):
         # int64 offsets: a bank can pass 2**31 elements.
         pid_r = tl.program_id(0)
@@ -44,7 +46,10 @@ if triton is not None:
         offs_c = (pid_c * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
         mask = (offs_r[:, None] < R) & (offs_c[None, :] < C)
         tile = tl.load(src + e * stride_se + offs_r[:, None] * stride_sr + offs_c[None, :], mask = mask)
-        dst_ptrs = dst + e * R * C + offs_c[:, None] * R + offs_r[None, :]
+        if INTERLEAVED:
+            dst_ptrs = dst + (offs_c[:, None] * tl.num_programs(2) + e) * R + offs_r[None, :]
+        else:
+            dst_ptrs = dst + e * R * C + offs_c[:, None] * R + offs_r[None, :]
         tl.store(dst_ptrs, tl.trans(tile), mask = (offs_c[:, None] < C) & (offs_r[None, :] < R))
 
 
@@ -150,3 +155,37 @@ def transpose_expert_bank(w):
         return view.contiguous()
     MOE_WEIGHT_TRANSPOSE_STATS["triton"] += 1
     return out
+
+
+_LORA_B_FAILED = set()
+
+
+def _lora_b_decline(w, rows, rank, cols):
+    return (
+        triton is None or w.device.type != "cuda" or is_rocm_torch(torch)
+        or type(w) not in (torch.Tensor, torch.nn.Parameter) or is_cpp_fake_tensor(w)
+        or w.dtype not in _DTYPES or not w.is_contiguous() or w.is_neg() or w.is_conj()
+        or min(rows, cols) < 32 or not 1 < rank <= _MAX_EXPERTS or w.numel() != rows * rank * cols
+        or w.device in _LORA_B_FAILED or _traced() or _env_choice() is False
+    )
+
+
+def transpose_lora_b(w, rows, rank, cols):
+    """(rows, rank, cols) to (cols, rank, rows) for PEFT expert B. Return None to use index_select."""
+    if _lora_b_decline(w, rows, rank, cols):
+        return None
+    try:
+        out = torch.empty((cols, rank, rows), dtype = w.dtype, device = w.device)
+        grid = (triton.cdiv(rows, _BLOCK), triton.cdiv(cols, _BLOCK), rank)
+        with torch.cuda.device(w.device):
+            _transpose_last2_kernel[grid](
+                w, out, rows, cols, cols, rank * cols, BLOCK_R = _BLOCK, BLOCK_C = _BLOCK,
+                INTERLEAVED = True, num_warps = _NUM_WARPS,
+            )
+        return out
+    except Exception as exc:
+        if _reraise(exc):
+            raise
+        _LORA_B_FAILED.add(w.device)
+        print(f"Unsloth: Triton expert LoRA transpose failed ({type(exc).__name__}: {exc}); using index_select.")
+        return None

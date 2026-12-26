@@ -183,3 +183,27 @@ def test_negative_view_takes_the_torch_copy(monkeypatch):
     assert torch.equal(out, (-src).transpose(-2, -1).contiguous())
     assert mwt.MOE_WEIGHT_TRANSPOSE_STATS == {"triton": 0, "torch": 1}
     _reset()
+
+
+@pytest.mark.skipif(not _GPU or torch.version.hip is not None, reason = "requires CUDA and Triton")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_rank_major_expert_lora_operand(monkeypatch, enabled):
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+
+    monkeypatch.setenv("UNSLOTH_MOE_TRITON_TRANSPOSE", "auto" if enabled else "0")
+    calls = []
+    original = mu._moe_lora_b_column_permutation
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mu, "_moe_lora_b_column_permutation", counted)
+    dim, rank, experts = 129, 16, 96
+    w = torch.nn.Parameter(torch.randn(dim, rank * experts, device = "cuda"))
+    out = mu._ExpertMajorGroupedOperand.apply(w, experts, rank, mu.LORA_B_LAYOUT_RANK_MAJOR)
+    assert out.is_contiguous() and torch.equal(out, w.view(dim, rank, experts).permute(2, 1, 0))
+    g = torch.randn_like(out)
+    out.backward(g)
+    assert torch.equal(w.grad, g.permute(2, 1, 0).reshape_as(w))
+    assert len(calls) == (0 if enabled else 2)

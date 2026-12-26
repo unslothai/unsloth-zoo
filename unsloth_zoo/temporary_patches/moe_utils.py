@@ -3683,6 +3683,11 @@ class _ExpertMajorGroupedOperand(torch.autograd.Function):
         ctx.rank_per_expert = rank_per_expert
         ctx.layout = layout
         ctx.dim_B = weight_B.shape[0]
+        if layout == LORA_B_LAYOUT_RANK_MAJOR and not torch.compiler.is_compiling():
+            from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_lora_b
+            operand = transpose_lora_b(weight_B, ctx.dim_B, rank_per_expert, num_experts)
+            if operand is not None:
+                return operand
         rows = weight_B.t()
         if layout == LORA_B_LAYOUT_RANK_MAJOR:
             columns = _moe_lora_b_column_permutation(
@@ -3695,6 +3700,11 @@ class _ExpertMajorGroupedOperand(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        if ctx.layout == LORA_B_LAYOUT_RANK_MAJOR and not torch.compiler.is_compiling() and not torch.is_grad_enabled():
+            from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_lora_b
+            grad = transpose_lora_b(grad_output, ctx.num_experts, ctx.rank_per_expert, ctx.dim_B)
+            if grad is not None:
+                return grad.view(ctx.dim_B, -1), None, None, None
         rows = grad_output.reshape(ctx.num_experts * ctx.rank_per_expert, ctx.dim_B)
         if ctx.layout == LORA_B_LAYOUT_RANK_MAJOR:
             columns = _moe_lora_b_column_permutation(
