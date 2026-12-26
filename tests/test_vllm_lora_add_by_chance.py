@@ -114,6 +114,31 @@ def test_a_failed_launch_goes_to_vllms_kernel(add, op, capsys):
     assert capsys.readouterr().out.count("no kernel for this card") == 1
 
 
+def _expand(input_ptr, out_ptr, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, EVEN_K, SLICE_NUM): pass
+
+
+@pytest.mark.parametrize("rows, slices, rank, tile", [
+    (1, 1, 16, (16, 16, 4)), (64, 1, 8, (16, 16, 4)), (65, 1, 16, (32, 16, 4)), (16, 3, 16, (16, 16, 4)),
+    (32, 2, 32, (32, 16, 4)), (64, 2, 16, (64, 16, 2)), (4096, 3, 32, (64, 16, 2)),
+    (64, 3, 32, None), (1, 1, 64, None),  # not measured, or vLLM's is as fast
+])
+def test_the_tile_fits_the_rows(add, rows, slices, rank, tile):
+    kernel = add._Kernel(None, types.SimpleNamespace(fn = _expand))
+    def launch(out = torch.empty(0, dtype = BF16), block_m = 64, warps = 4):
+        args = (None, out, rows, 3000, rank, block_m, 64, 32, rank % 32 == 0, slices)
+        grid = (-(rows // -block_m) * 47, slices, 1)
+        got = kernel._fit(grid, args, dict(num_warps = warps, num_stages = 2))
+        return got, got == (grid, args, dict(num_warps = warps, num_stages = 2))
+    (grid, args, options), same = launch()
+    if tile is None: assert same
+    else:
+        assert (args[5], args[7], options["num_warps"]) == tile and options["num_stages"] == 2
+        assert grid == (-(rows // -tile[0]) * 47, slices, 1) and args[8] is (rank % tile[1] == 0)
+        assert args[:5] == [None, args[1], rows, 3000, rank] and args[6] == 64 and args[9] == slices
+    # fp16, and a tile that somebody tuned, stay.
+    assert launch(out = torch.empty(0, dtype = torch.float16))[1] and launch(block_m = 32)[1] and launch(warps = 8)[1]
+
+
 @pytest.mark.parametrize("value, installs", [(None, False), ("0", False), ("1", True)])
 @pytest.mark.parametrize("imported", [False, True])
 def test_a_process_that_vllm_starts(add, op, monkeypatch, value, installs, imported):
@@ -186,11 +211,8 @@ def _reference(out, term):
     word = 0xFFFFFFFF
     bits = lambda t: t.float().view(torch.int32).to(torch.int64) & word
     columns = torch.arange(1, out.shape[1] + 1, device = out.device)[None]
-    x = bits(out) | (bits(term) >> 16)
-    x = ((x ^ (x >> 16)) * 2246822507 + columns * 2654435769) & word
-    x = ((x ^ (x >> 13)) * 3266489909) & word
-    x = x ^ (x >> 16)
-    total = ((bits(out.float() + term.float()) + (x & 0xFFFF)) & word) & 0xFFFF0000
+    x = (((bits(out) | (bits(term) >> 16)) * 2246822519 + columns * 2654435769) & word) >> 16
+    total = (bits(out.float() + term.float()) + x) & word & 0xFFFF0000
     total = torch.where(total >= 1 << 31, total - (1 << 32), total)
     return total.to(torch.int32).view(torch.float32).to(out.dtype)
 

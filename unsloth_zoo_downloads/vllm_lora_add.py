@@ -4,13 +4,15 @@
 """vLLM adds a LoRA onto a layer output that is already rounded to bfloat16, and rounds again: an update under half a
 step of the output is lost. Here vLLM's own kernel sums the two in float32 and rounds up or down by chance, so the update
 arrives on average. The draw depends only on the two values and the column: the same tokens give the same output in every
-batch. Same launch, same memory traffic. No import of unsloth_zoo: vLLM's worker processes load this as a plugin."""
+batch. Same launch, same memory traffic, and tiles that fit the number of rows. No import of unsloth_zoo: vLLM's worker processes load this as a plugin."""
 
 import importlib.util
 import inspect
 import linecache
 import os
 import sys
+
+import torch
 
 _OP = "vllm.lora.ops.triton_ops.lora_expand_op"
 _INHERITED = "UNSLOTH_VLLM_LORA_ADD"  # set by Unsloth: the vLLM processes it starts install the kernel as well
@@ -23,15 +25,13 @@ _ADD_BY_CHANCE = """\
         if out_ptr.dtype.element_ty == tl.bfloat16 and cur_lora_ptr.dtype.element_ty == tl.bfloat16:
             u_out = tiled_out.to(tl.float32)
             u_term = tiled_c.to(tl.float32)
-            # Both hold 16 bits: one word names the pair, mixed with the column.
+            # Both hold 16 bits: one word names the pair. The upper half of its product with an odd number, moved by the
+            # column, is as even as random bits (it was compared with them) and takes two integer operations.
             u_x = u_out.to(tl.uint32, bitcast=True) | (u_term.to(tl.uint32, bitcast=True) >> 16)
-            u_x = (u_x ^ (u_x >> 16)).to(tl.int32) * -2048144789 + (offset_n[None, :] + 1) * -1640531527
-            u_x = (u_x.to(tl.uint32) ^ (u_x.to(tl.uint32) >> 13)).to(tl.int32) * -1028477387
-            u_x = u_x.to(tl.uint32) ^ (u_x.to(tl.uint32) >> 16)
+            u_x = u_x.to(tl.int32) * -2048144777 + (offset_n[None, :] + 1) * -1640531527
             # 16 random bits below the bfloat16 mantissa, then truncated. A sum that bfloat16 holds has zeros there.
-            u_sum = (u_out + u_term).to(tl.uint32, bitcast=True)
-            u_sum = (u_sum + (u_x & 0xFFFF)) & 0xFFFF0000
-            tiled_c = u_sum.to(tl.float32, bitcast=True).to(tl.bfloat16)
+            u_sum = (u_out + u_term).to(tl.uint32, bitcast=True) + (u_x.to(tl.uint32) >> 16)
+            tiled_c = (u_sum & 0xFFFF0000).to(tl.float32, bitcast=True).to(tl.bfloat16)
         else:
             tiled_c += tiled_out
 """
@@ -63,11 +63,47 @@ def _recompiled(kernel, changes, **names):
     return scope[fn.__name__]
 
 
+def _tile(rows, slices, rank):
+    """(rows, ranks, warps) of the tile that was fastest, or None for vLLM's: 64 rows by 32 ranks for any batch, also for
+    one row. The result is the same bit for bit."""
+    if rank > 32:
+        return None
+    if slices == 1:
+        return (16, 16, 4) if rows <= 64 else (32, 16, 4)
+    if rows <= 32:
+        return (16 if rows <= 16 else 32, 16, 4)
+    return None if rows <= 64 and rank > 16 else (64, 16, 2)
+
+
 class _Kernel:
     """vLLM's _lora_expand_kernel with the addition of this file; vLLM's own when switched off or after a failure."""
 
     def __init__(self, original, by_chance):
         self.original, self.by_chance = original, by_chance
+        try:
+            names = list(inspect.signature(by_chance.fn).parameters)
+            self.at = [names.index(n) for n in ("out_ptr", "M", "N", "K", "BLOCK_M", "BLOCK_N", "BLOCK_K", "EVEN_K")]
+        except Exception:
+            self.at = None
+
+    def _fit(self, grid, args, kwargs):
+        """The launch with a tile for this many rows, where vLLM uses its default one."""
+        if self.at is None or len(args) <= max(self.at):
+            return grid, args, kwargs
+        out, m, n, k, block_m, block_n, block_k, even_k = self.at
+        rows, cols, rank = args[m], args[n], args[k]
+        if (args[block_m], args[block_k], kwargs.get("num_warps")) != (64, 32, 4) or len(grid) != 3:
+            return grid, args, kwargs
+        if args[out].dtype is not torch.bfloat16 or getattr(torch.version, "hip", None):
+            return grid, args, kwargs
+        tile = _tile(rows, grid[1], rank)
+        if tile is None or grid[0] != -(rows // -64) * -(cols // -args[block_n]):
+            return grid, args, kwargs
+        args = list(args)
+        args[block_m], args[block_k], warps = tile
+        args[even_k] = rank % args[block_k] == 0
+        grid = (-(rows // -args[block_m]) * -(cols // -args[block_n]), *grid[1:])
+        return grid, args, dict(kwargs, num_warps = warps)
 
     def __getattr__(self, name):
         return getattr(self.original, name)
@@ -79,7 +115,8 @@ class _Kernel:
 
     def _launch(self, grid, args, kwargs):
         try:
-            result = self.by_chance[grid](*args, **kwargs)
+            fitted, values, options = self._fit(grid, args, kwargs)
+            result = self.by_chance[fitted](*values, **options)
             _state["launches"] += 1
             return result
         except Exception as error:
