@@ -240,6 +240,70 @@ def test_qwen4_exp_unshareable_layouts_refused(monkeypatch, case):
         vllm_utils._get_vllm_state_dict(llm, config = config)
 
 
+def _fp8_table_checkpoint(folder, root, scale = 2.0 ** -6, shards = 3):
+    """The FP8 repos' layout: sharded rows and one scale; vLLM holds the same rows, padded."""
+    from safetensors.torch import save_file
+    embedding = root.model.layers[1].ple.ple_embedding.ngram_embedding
+    rows = embedding.weight.data
+    fp8 = (rows.float() / scale).to(torch.float8_e4m3fn)
+    embedding.weight = torch.nn.Parameter(fp8, requires_grad = False)
+    embedding.weight_scale = torch.nn.Parameter(torch.tensor([scale]), requires_grad = False)
+    name = "model.layers.1.ple.ple_embedding.ngram_embedding."
+    parts = torch.tensor_split(fp8[:-64], shards)  # without vLLM's 64 rows of padding
+    tensors = {f"{name}shard_{i}.weight": part.contiguous().clone() for i, part in enumerate(parts)}
+    tensors[name + "weight_scale"] = torch.tensor([scale], dtype = torch.bfloat16)
+    save_file(tensors, os.path.join(folder, "model.safetensors"))
+    return name, tensors, fp8[:-64].float() * scale
+
+
+def _fp8_table_rebuild(monkeypatch, tmp_path):
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny(monkeypatch)
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    llm, root = _vllm_qwen4_exp_from_hf(hf)
+    name, tensors, rows = _fp8_table_checkpoint(tmp_path, root)
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    quant_state_dict._unsloth_checkpoint_source = (str(tmp_path), None, None)
+    return hf, config, root, name, tensors, rows, quant_state_dict
+
+
+def test_qwen4_exp_fp8_table_trains_from_vllms_rows(monkeypatch, tmp_path):
+    from unsloth_zoo import vllm_utils
+    hf, config, root, name, tensors, rows, quant_state_dict = _fp8_table_rebuild(monkeypatch, tmp_path)
+    rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
+    ids = torch.randint(1, config.vocab_size, (1, 24), generator = torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        hf.model.layers[1].ple.ple_embedding.ngram_embedding.weight.copy_(rows)
+        torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-5, atol = 1e-5)
+    # Either decoded rows or FP8 rows with their scale, never unscaled ones.
+    saved = {k: v for k, v in rebuilt.state_dict().items() if ".ngram_embedding." in k}
+    if name + "weight" in saved:
+        torch.testing.assert_close(saved[name + "weight"].float(), rows)
+    elif saved:
+        assert set(saved) == set(tensors) and all(torch.equal(saved[k].float(), tensors[k].float()) for k in saved)
+    table = rebuilt.model.layers[1].ple.ple_embedding.ngram_embedding
+    probe = torch.arange(rows.shape[0])
+    torch.testing.assert_close(table(probe).float(), rows)
+    root.model.layers[1].ple.ple_embedding.ngram_embedding.weight.data.view(torch.uint8).zero_()
+    assert torch.count_nonzero(table(probe.clone().add_(0).flip(0))) == 0
+
+
+def test_qwen4_exp_fp8_table_of_another_checkpoint_is_refused(monkeypatch, tmp_path):
+    from unsloth_zoo import vllm_utils
+    _, config, root, *_, quant_state_dict = _fp8_table_rebuild(monkeypatch, tmp_path)
+    root.model.layers[1].ple.ple_embedding.ngram_embedding.weight.data.view(torch.uint8)[0] ^= 1
+    with pytest.raises(NotImplementedError, match = "not the checkpoint's"):
+        vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
+
+
+def test_qwen4_exp_fp8_table_without_its_files_is_refused(monkeypatch, tmp_path):
+    from unsloth_zoo import vllm_utils
+    _, config, *_, quant_state_dict = _fp8_table_rebuild(monkeypatch, tmp_path)
+    quant_state_dict._unsloth_checkpoint_source = (str(tmp_path / "gone"), None, None)
+    with pytest.raises(NotImplementedError, match = "checkpoint files"):
+        vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
+
+
 def test_qwen4_exp_unshared_parameter_refused(monkeypatch):
     from unsloth_zoo import vllm_utils
     from unsloth_zoo.vllm_qwen4_exp import install_qwen4_exp_shared_tensors

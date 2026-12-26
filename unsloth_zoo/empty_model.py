@@ -1547,6 +1547,7 @@ def align_vision_tower_names(new_model, quant_state_dict, layer_names):
     from collections import OrderedDict
     cache = {}
     renamed = OrderedDict()
+    renamed.__dict__.update(getattr(quant_state_dict, "__dict__", {}))  # _unsloth_checkpoint_source
     for key, value in quant_state_dict.items():
         new_key = vllm_vision_name_to_hf(key, new_model, cache)
         if new_key != key and new_key in quant_state_dict:
