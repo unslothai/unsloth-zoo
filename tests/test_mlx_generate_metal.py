@@ -5124,6 +5124,159 @@ def test_repacked_decode_submits_a_prefix(monkeypatch):
 
 
 @metal_only
+def test_vlm_decode_steps_size_command_buffers_by_expert_banks(monkeypatch, request):
+    import contextvars
+    from mlx_lm.models.switch_layers import SwitchLinear
+    from mlx_vlm.models.switch_layers import QuantizedSwitchLinear
+    from unsloth_zoo.mlx import speculative
+
+    class Adapted(nn.Module):
+        num_experts = 4
+
+    class Block(nn.Module):
+        num_experts = 4
+
+    def projection(kind, **arrays):
+        module = kind.__new__(kind)
+        nn.Module.__init__(module)
+        for name, array in arrays.items():
+            setattr(module, name, array)
+        return module
+
+    def model(*banks):
+        root = nn.Module()
+        root.layers = [nn.Module() for _ in banks]
+        for layer, projections in zip(root.layers, banks):
+            block = layer.mlp = Block() if projections[-1] is Block else nn.Module()
+            block.switch_glu = nn.Module()
+            for name, module in zip(("gate_proj", "up_proj", "down_proj"), projections[:2]):
+                setattr(block.switch_glu, name, module)
+            if isinstance(block, Block):
+                block.router = projection(nn.Module, weight = mx.zeros((4, 1 << 16), mx.uint8))
+                block.shared_experts = projection(nn.Module, weight = mx.zeros((2, 1024, 51200), mx.uint8))
+        return root
+
+    from mlx_vlm.generate.ar import GenerationBatch, PromptProcessingBatch
+
+    caps = lambda: tuple(map(speculative._mlx_buffer_setting, ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")))
+    pin = mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER = 50, MLX_MAX_MB_PER_BUFFER = 40)  # stock below every floor
+    pin.__enter__()
+    request.addfinalizer(lambda: pin.__exit__(None, None, None))
+    stock, log, async_eval, evaluate = caps(), [], mx.async_eval, mx.eval
+    monkeypatch.setattr(mx, "async_eval", lambda *arrays: log.append(("submit", caps())) or async_eval(*arrays))
+    monkeypatch.setattr(mx, "eval", lambda *arrays: log.append(("eval", caps())) or evaluate(*arrays))
+
+    def language_model(inputs, cache = None, **kwargs):
+        log.append(("forward", caps()))
+        hidden = mx.zeros((inputs.shape[0], 1, 8)) + (joined.pop() if joined else 0)
+        inference._decode_submit(hidden)
+        inference._submit(hidden)  # how zoo routes some families' mlx-vlm submits
+        # Python in the forward may copy the context or advance another stream: neither keeps this step's floor.
+        copies.append(contextvars.copy_context())
+        generate._next_vlm_batch(nested)
+        return hidden
+
+    def tag(name, value):
+        log.append((name, caps()))
+        return value
+
+    copies, joined = [], []
+    nested = types.SimpleNamespace(_generation_batch = types.SimpleNamespace(uids = []),
+                                   next = lambda: inference._decode_submit(mx.zeros((1,))))
+
+    # mlx-vlm's real decode step around a stub forward: processors, sampler and stop criteria run after it.
+    batch = GenerationBatch(types.SimpleNamespace(language_model = language_model), list(range(5)), mx.arange(5),
+                            [], lambda lp: tag("sample", mx.argmax(lp, -1)),
+                            lambda token: tag("stop", False), [1000] * 5,
+                            logits_processors = [[lambda tokens, logits: tag("processor", logits)]] * 5)
+    generator = types.SimpleNamespace(_generation_batch = batch, _prompt_batch = None, _unprocessed_sequences = (),
+                                      apc = None)
+    class Prompt:  # mlx-vlm's real prompt path calls the model itself, one column per chunk here
+        language_model = staticmethod(lambda *args, **kwargs: pytest.fail("the prompt path ran the decode forward"))
+
+        def __call__(self, input_ids, cache = None, **kwargs):
+            log.append(("prompt", caps()))
+            inference._decode_submit(mx.zeros((1,)))
+            return mx.zeros((*input_ids.shape, 8))
+
+    def prefill():
+        prompt = PromptProcessingBatch(Prompt(), [9], [[1, 2]], [8], mx.zeros((1, 2, 8)), {}, prefill_step_size = 1,
+                                       warm_cache = [])
+        while prompt.needs_processing():
+            prompt.prompt_step()
+        prompt.generate(lambda lp: mx.argmax(lp, -1), lambda token: False)
+        assert [entry[0] for entry in log].count("prompt") == 2
+
+    generator.next = lambda: ([], batch.next(), prefill())
+
+    def step():
+        del log[:]
+        generate._next_vlm_batch(generator)
+        zoo = {i + 1 for i, entry in enumerate(log[:-1]) if entry[0] == "forward" and log[i + 1][0] == "submit"}
+        assert all(entry[1] == stock for i, entry in enumerate(log) if i not in zoo) and caps() == stock
+        return [log[i][1] for i in sorted(zoo)]
+
+    # Elements, not bytes; every array of 2+ dims led by num_experts counts, so the second bank's bias (98 Mi + 8 is 99)
+    # and the third's router (90.25 Mi), not its shared experts (leading dim 2).
+    wide = (4, 3, 1 << 22)
+    moe = model((projection(SwitchLinear, weight = mx.zeros((4, 1024, 10240), mx.uint32)), None),
+                (projection(QuantizedSwitchLinear, weight = mx.zeros(wide, mx.uint8),
+                            scales = mx.zeros((4, 1, 1 << 19), mx.bfloat16), weight_scale_2 = mx.array(1.0)),
+                 projection(Adapted, weight = mx.zeros(wide, mx.uint8), bias = mx.zeros((4, 2))), None),
+                (projection(QuantizedSwitchLinear, weight = mx.zeros((4, 1024, 23040), mx.uint8)), Block),
+                (projection(QuantizedSwitchLinear, weight = mx.zeros((4, 1024, 7680), mx.uint8)), None))
+    moe.switch_mlp = nn.Module()
+    moe.switch_mlp.weight = mx.zeros((200 << 20,), mx.uint8)
+    raised_caps = (50, 99)
+    generator.model = moe
+    # The first step on a row set keeps mlx's caps; later ones raise only zoo's submit, never mlx-vlm's own work.
+    assert step() == [stock] and step() == [raised_caps]
+    for prompt, queued in ((object(), ()), (None, (1,)), (None, ())):
+        generator._prompt_batch, generator._unprocessed_sequences = prompt, queued
+        assert step() == [raised_caps]
+    copies[-1].run(inference._decode_submit, mx.zeros((1,)))
+    assert log[-1] == ("submit", stock)
+    batch.is_speculative = True
+    assert step() == [stock]
+    batch.is_speculative = False
+    assert step() == [stock] and step() == [raised_caps]
+    plain_next = generator.next
+    generator.next = lambda: (batch._language_model(mx.zeros((1, 1))), 1 / 0)
+    del log[:]
+    with pytest.raises(ZeroDivisionError):
+        generate._next_vlm_batch(generator)
+    assert log[1] == ("submit", raised_caps) and generate._DECODE_BUFFER_FLOOR.get() is None and caps() == stock
+    assert batch._language_model is language_model
+    generator.next = plain_next
+    assert step() == [stock] and step() == [raised_caps]
+    batch.filter([1, 2, 3, 4])
+    assert step() == [stock] and step() == [raised_caps]
+    batch.max_tokens[0] = batch._num_tokens[0] + 1
+    assert step() == [raised_caps] and len(batch) == 3 and step() == [stock] and step() == [raised_caps]
+    # A row joining before the forward of the same step brings lazy state, which that forward encodes at mlx's caps.
+    joiner = GenerationBatch(types.SimpleNamespace(language_model = language_model), [7], mx.arange(1), [],
+                             lambda lp: mx.argmax(lp, -1), lambda token: False, [1000])
+    joiner._next_lps = batch._next_lps[:1]
+    generator.next = lambda: (joined.append(mx.ones((1,)) * 3), batch.extend(joiner), batch.next())
+    assert step() == [stock] and len(batch) == 4 and not joined
+    generator.next = plain_next
+    assert step() == [raised_caps]
+    with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER = 1000):
+        del log[:]
+        generate._next_vlm_batch(generator)
+    assert log[:2] == [("forward", (stock[0], 1000)), ("submit", (stock[0], 1000))]
+    generator.model = model((projection(SwitchLinear, weight = mx.zeros((4, 1024, 17920), mx.uint8)), None))
+    assert step() == [(50, 70)]
+    generator.model = model((projection(QuantizedSwitchLinear, weight = mx.zeros((4, 1024, 25344), mx.uint8)), Block))
+    assert step() == [(50, 100)]  # 99 Mi of experts and the router's 0.25 Mi
+    inference._decode_submit(mx.zeros((1,)))
+    assert log[-1] == ("submit", stock)
+
+    generator.model = model()
+    assert step() == [stock]
+
+
+@metal_only
 def test_repacked_root_casts_and_logical_read():
     root = nn.Module()
     with patch.object(nn.Module, "set_dtype", repack._native_cast):
