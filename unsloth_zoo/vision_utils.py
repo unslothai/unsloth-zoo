@@ -701,6 +701,8 @@ def _decode_image(image) -> Image.Image:
 
     if image_obj is None:
         raise ValueError(f"Unrecognized image input. We support local path, http url, base64 and PIL.Image, bytes and dict formats. Instead we got `{type(image).__name__}`")
+    if image_obj is not image:  # a phone stores portrait photos sideways: turn a file upright, as datasets and load_image do
+        ImageOps.exif_transpose(image_obj, in_place = True)
     if image_obj.mode != "RGB":
         return image_obj.convert("RGB")
     return image_obj
@@ -2696,10 +2698,10 @@ class UnslothVisionDataCollator:
         )
 
     def _load_column_images(self, images):
-        # SSRF-guarded decode since Idefics2-style processors fetch URLs unguarded; unresized and EXIF-transposed like
+        # SSRF-guarded decode since Idefics2-style processors fetch URLs unguarded; unresized like
         # datasets' PIL; None entries (text-only rows) are dropped.
         return [
-            ImageOps.exif_transpose(_decode_image(img)) if isinstance(img, (str, bytes, bytearray, dict)) else img
+            _decode_image(img) if isinstance(img, (str, bytes, bytearray, dict)) else img
             for img in images if img is not None
         ]
 
