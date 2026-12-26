@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma 3n / Gemma 4 E2B, E4B: the gradient of the per-layer inputs is stacked once instead of added up per layer."""
-
 import importlib
 
 import pytest
@@ -67,7 +65,7 @@ def test_same_gradients_without_a_full_size_tensor_per_layer(family, name, check
     P.patch_per_layer_input_gradient()
     patched = cls.__dict__["project_per_layer_inputs"]
     assert patched._unsloth_slices
-    _step(model, checkpointing)  # Gemma 3n: the first step differs from all later ones in the last bit, also without this
+    _step(model, checkpointing)  # warm-up: Gemma 3n's first step differs in the last bit, even unpatched
     out, grads, reads = _step(model, checkpointing)
     monkeypatch.setattr(cls, "project_per_layer_inputs", patched.__wrapped__)
     before, expected, reads_before = _step(model, checkpointing)

@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Gemma 3n and Gemma 4 E2B / E4B read `per_layer_inputs[:, :, i, :]` per layer, and autograd answers each read with a
-full-size zero tensor and adds them all up. As slices of one `unbind` the gradients are stacked once, bit for bit the same."""
+"""Gemma 3n / 4: autograd gives each per-layer input read a full-size zero gradient and sums them; unbind stacks them once."""
 
 import functools
 
@@ -30,8 +29,6 @@ _ALL = slice(None)
 
 
 class _PerLayerInputs:
-    """`tensor`, but `[:, :, i, :]` is slice i of one unbind."""
-
     __slots__ = ("tensor", "slices")
 
     def __init__(self, tensor):
@@ -42,7 +39,7 @@ class _PerLayerInputs:
             if type(key[2]) is int and key[1] == _ALL:
                 return self.slices[key[2]]
             if key[2] == _ALL:
-                # Transformers >= 5.23 slices the tokens in front of the KV-shared layers, in training down to all of them.
+                # transformers >= 5.23 slices the tokens for KV-shared layers, all of them in training.
                 tensor = self.tensor[key]
                 return self if tensor.shape == self.tensor.shape else _PerLayerInputs(tensor)
         return self.tensor[key]

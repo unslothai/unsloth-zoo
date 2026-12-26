@@ -1623,7 +1623,7 @@ def apply_cpu_security_patches():
     root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temporary_patches")
     applied = []
     # Guards: deepseek_v41 (DeepSeek-V4.1 port fixes; no-op without it), fp8_partial_block_dequant
-    # and hybrid_sliding_masks, fp8_unscaled_guard, nvfp4_expert_global_scale, gemma3_text_rows and per_layer_inputs (only once the module
+    # and hybrid_sliding_masks; the module-gated ones (only once the module
     # they patch, or import, is imported).
     names = ["datasets_folder_metadata", "datasets_same_rows", "datasets_batched_tokenize", "datasets_token_columns", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
     if "transformers.modeling_utils" in sys.modules:
