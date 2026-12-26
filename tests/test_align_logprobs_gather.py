@@ -52,7 +52,7 @@ def _cases():
     yield "fp64", torch.randn(2, 3, generator = g).double(), _left_padded_mask([1, 3], 4), 0.0
     yield "int_tool_mask", torch.randint(0, 2, (3, 4), generator = g), _left_padded_mask([4, 2, 1], 6), 0
     yield "bool_mask_values", torch.randint(0, 2, (2, 5), generator = g).bool(), _left_padded_mask([5, 3], 7), 0
-    yield "bool_attention_mask", torch.randn(2, 3, generator = g), _left_padded_mask([3, 2], 5).float(), 0.0
+    yield "float_attention_mask", torch.randn(2, 3, generator = g), _left_padded_mask([3, 2], 5).float(), 0.0
     yield "empty_logprobs", torch.randn(3, 0, generator = g), _left_padded_mask([2, 0, 1], 4), 0.0
     yield "empty_batch", torch.randn(0, 4, generator = g), torch.zeros(0, 6, dtype = torch.long), 0.0
     yield "one_token", torch.randn(1, 1, generator = g), _left_padded_mask([1], 1), 0.0
@@ -84,6 +84,24 @@ def test_align_completion_tool_mask_unchanged():
     out = align_completion_tool_mask(tool, completion)
     expected = completion * _boolean_select_reference(tool, completion, 0).to(completion.dtype)
     assert out.dtype == completion.dtype and torch.equal(out, expected)
+
+
+def test_boolean_completion_mask_aligns_logprobs_and_tools():
+    from unsloth_zoo.rl_replacements import create_completion_attention_mask
+
+    mask = create_completion_attention_mask(
+        torch.tensor([[10, 11, 12, 0], [20, 21, 0, 0]]),
+        left_pad_tokens_per_prompt = torch.tensor([0, 1]),
+        max_left_pad = 1,
+        pad_token_id = 0,
+    )
+    assert mask.dtype == torch.bool
+    logps = torch.tensor([[-1., -2.], [-3., -4.]])
+    assert align_logprobs_with_mask(logps, mask).tolist() == [[0, -1, -2, 0], [-3, -4, 0, 0]]
+    tool = torch.tensor([[1, 0], [0, 1]])
+    aligned = align_completion_tool_mask(tool, mask)
+    assert aligned.dtype == torch.bool
+    assert aligned.tolist() == [[False, True, False, False], [False, True, False, False]]
 
 
 def test_align_compiles_as_one_graph_with_no_data_dependent_sizes():

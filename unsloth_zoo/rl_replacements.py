@@ -1414,7 +1414,10 @@ def align_logprobs_with_mask(
     if logprob_seq_len == 0:
         return torch.full(attention_mask.shape, fill_value=pad_value, dtype=logprob_tensor.dtype, device=device)
 
-    left_pad_counts = torch.argmax(attention_mask, dim=1)
+    # create_completion_attention_mask returns bool, which not all argmax kernels support.
+    if attention_mask.dtype == torch.bool:
+        attention_mask = attention_mask.int()
+    left_pad_counts = torch.argmax(attention_mask, dim = 1)
 
     src = torch.arange(mask_seq_len, device=device).unsqueeze(0) - left_pad_counts.unsqueeze(1)
     valid = (src >= 0) & (src < logprob_seq_len)
