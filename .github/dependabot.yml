@@ -1,14 +1,5 @@
 ---
-# Mirrors the shape of unslothai/unsloth's .github/dependabot.yml,
-# scoped to unsloth-zoo's actual surface:
-#   - github-actions (this very directory once the workflows land)
-#   - pip (root pyproject.toml -- zoo is published to PyPI as `unsloth_zoo`)
-#
-# Dropped entries that exist on the unsloth repo but are N/A here:
-#   - bun / npm  (no package-lock.json / bun.lock anywhere in zoo)
-#   - cargo      (no Cargo.toml / Cargo.lock anywhere in zoo)
-#
-# Add a real entry IF and WHEN one of those manifests lands.
+# No npm or cargo entries: zoo has no such manifests.
 
 version: 2
 updates:

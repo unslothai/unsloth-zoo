@@ -85,7 +85,6 @@ jobs:
         run: python3 scripts/lint_workflow_triggers.py
 
       - name: No leftover debugger / pdb / breakpoint calls
-        # Non-gating: the regex matches a `#breakpoint()` comment in rl_replacements.py.
         continue-on-error: true
         run: |
           set -e

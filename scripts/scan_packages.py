@@ -1041,7 +1041,7 @@ def check_workflow_file(content: str, filename: str, package: str) -> list[Findi
     return findings
 
 
-# Tarbomb caps: keep in sync with scripts/scan_npm_packages.py::safe_extract.
+# Tarbomb caps: keep in sync with safe_extract in unsloth's scripts/scan_npm_packages.py.
 HARD_MAX_FILE_BYTES = 64 * 1024 * 1024
 HARD_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 HARD_MAX_MEMBERS = 50_000

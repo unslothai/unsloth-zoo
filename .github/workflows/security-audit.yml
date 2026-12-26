@@ -189,23 +189,7 @@ jobs:
         run: python3 scripts/lint_workflow_triggers.py
 
       - name: Install unsloth_zoo so tests/security can import what it guards
-        # tests/security was dependency-free until #1083 added
-        # test_model_type_import_guard.py, which imports unsloth_zoo.hf_utils to
-        # exercise get_transformers_model_type, the choke point that keeps a
-        # config-supplied model_type out of an import path. unsloth_zoo/__init__.py
-        # requires unsloth and torch, so on the bare install this job has been
-        # failing collection, and with it every push to main since 2026-08-22.
-        #
-        # CPU torch from download.pytorch.org rather than the CUDA build on PyPI:
-        # the CUDA wheel is multiple GB and nothing here needs a device.
-        #
-        # Deliberately NOT the `unsloth @ git+...@main` install that
-        # consolidated-tests-ci.yml's copy of this lane uses. This is a hard
-        # security gate: a mutable branch ref means any upstream commit changes
-        # what the gate runs without touching the revision under test, and a VCS
-        # operand runs that project's build backend at install time, inside the
-        # one job whose whole purpose is supply-chain hygiene. The env var below
-        # removes the need for it entirely.
+        # Do not install unsloth from @main: a moving ref would change what this gate runs.
         run: |
           pip install --index-url https://download.pytorch.org/whl/cpu \
             "torch>=2.4.0,<2.17.0"
@@ -213,10 +197,7 @@ jobs:
 
       - name: Run security regression tests
         env:
-          # Skips the GPU/device init that ends in `find_spec("unsloth") is None
-          # -> ImportError`, which is the only reason this job would need unsloth
-          # present. tests/security exercises pure-Python guards, so nothing here
-          # touches what that init sets up.
+          # Skips the GPU init that requires unsloth to be installed.
           UNSLOTH_ZOO_DISABLE_GPU_INIT: "1"
         run: python3 -m pytest tests/security -v
 
