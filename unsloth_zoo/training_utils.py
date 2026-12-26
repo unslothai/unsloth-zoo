@@ -205,7 +205,7 @@ def _mark_in_forward(module, path, cast):
 
 
 def _cast_bias_in_forward(model, owner_name, names = ("bias",)):
-    """PEFT layers between owner and parent see the master bias: their bias.data writes (unmerge) must reach it."""
+    """PEFT layers below the nearest non-PEFT ancestor see the master bias: their bias.data writes must reach it."""
     module = model.get_submodule(owner_name)
     cls = type(module)
     base = cls.__dict__.get("_unsloth_bias_base")

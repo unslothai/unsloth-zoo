@@ -66,7 +66,7 @@ from importlib.metadata import version as importlib_version
 import functools
 from .compiler_replacements import compiler_replacements
 from . import DEVICE_TYPE
-from unsloth_zoo.temporary_patches.common import get_torch_compile_options, combo_kernels_supported
+from unsloth_zoo.temporary_patches.common import get_torch_compile_options, combo_kernels_supported, inductor_config_source
 from .hf_utils import get_transformers_model_type
 
 from .utils import _class_source
@@ -2917,6 +2917,19 @@ def constant_topk_counts(source):
 pass
 
 
+def _standalone_compile_options(module):
+    """A norm compiled on its own (the last norm of a model) sums its squares in one fixed block size. Inductor would
+    time two sizes at first use, once for the graph with gradients and once without: chance decides, and a DPO policy
+    and its reference could round apart. Unsloth's _block_compile.py reads this option and fixes the size."""
+    if (
+        module.endswith("Norm")
+        and os.environ.get("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", "1").strip() != "0"
+        and "dynamic_scale_rblock" in inductor_config_source
+    ):
+        return "{**torch_compile_options, 'dynamic_scale_rblock': False}"
+    return "torch_compile_options"
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -3058,7 +3071,7 @@ def create_standalone_class(
 
     if disable is not None:
         compile = (
-            f"@torch_compile_with_fallback(fullgraph = {fullgraph}, dynamic = True, options = torch_compile_options)"
+            f"@torch_compile_with_fallback(fullgraph = {fullgraph}, dynamic = True, options = {_standalone_compile_options(module)})"
             if not disable
             else (
                 "@inkling2_residual_eager_unless_decode"

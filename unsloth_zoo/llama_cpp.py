@@ -2139,7 +2139,7 @@ _latest_converter_release_tag.cache_clear = _CONVERTER_RELEASE_TAGS.clear
 
 
 def _resolve_converter_revision(llama_cpp_dir):
-    """(repo, tag) for the converter: env pin, then prebuilt marker, then latest; (None, None) means use what is on disk."""
+    """Env pin, then prebuilt marker, then latest; (None, None) means use the disk copy, or fail if a pin was set."""
     pinned = os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip()
     if pinned:
         fork_tag = _fork_release_tag_for(pinned)
@@ -2882,7 +2882,7 @@ IMPORTED_PACKAGE_SUBDIRS = ("conversion", "gguf-py/gguf")
 
 # Directories on the converter's sys.path: anything directly under either is importable by name.
 IMPORT_ROOTS = (".", "gguf-py")
-# Only in these is a native file a Python module rather than a prebuilt bundle's runtime library.
+# Only in these packages is a native file a Python module rather than a prebuilt bundle's runtime library.
 NAMED_IMPORT_PACKAGES = frozenset(IMPORTED_PACKAGE_SUBDIRS)
 
 # gguf-py's command line tools: a finding counts only if something the converter runs can load it.
@@ -3196,7 +3196,7 @@ def _unreachable_gguf_tools(plan, entrypoint = None):
 
 
 def _purge_imported_package_bytecode(llama_cpp_dir, is_local_copy = False):
-    """Call before consulting the patcher cache, or a .pyc dropped after a clean export would still be executed."""
+    """Call before the patcher cache lookup, or a .pyc added after a clean export in the same process still runs."""
     if not llama_cpp_dir:
         return ()
     if scan_is_disabled():
@@ -4242,7 +4242,7 @@ def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag
             f"UNSLOTH_LLAMA_CPP_SCRIPTS_DIR at a checkout holding convert_hf_to_gguf.py, "
             f"conversion/ and gguf-py/ together."
         )
-    # Outside the cache on purpose: a checkout replaced after the first conversion still needs the aliases.
+    # Outside the cache on purpose: a checkout replaced after the first conversion still needs the Qwen3.5 aliases.
     _llama_cpp_dir = _get_llama_cpp_dir(local_script_info)
     _patch_tensor_mapping_for_qwen35(_llama_cpp_dir)
     # Purge before building the cache key, so the key describes the tree the converter will run against.
@@ -4305,7 +4305,7 @@ def _download_convert_hf_to_gguf_cached(
                 f"be staged."
             )
         else:
-            # The upstream host can exceed the read timeout on slower networks.
+            # Retry with backoff: the upstream host can exceed the read timeout on slower networks.
             _last_err = None
             original_content = None
             for _attempt in range(3):
@@ -5633,7 +5633,7 @@ def loaded_remote_code(*objects):
 
 @contextlib.contextmanager
 def converter_remote_code_guard(approved):
-    """The converter hardcodes trust_remote_code=True, so unless approved, HF_MODULES_CACHE gets an uncreatable path."""
+    """The converter sets trust_remote_code=True for some models; unless approved, HF_MODULES_CACHE is made invalid."""
     if approved:
         yield
         return
@@ -7318,7 +7318,7 @@ def _gguf_shape_problems(model, readers, sample_size):
     )
     if arch_enum is None:
         return []
-    # The second argument is the block count; a parameter count would build hundreds of MB of names.
+    # TensorNameMap's second argument is the block count; a parameter count would build hundreds of MB of names.
     block_count = _gguf_field_int(reader, f"{architecture}.block_count")
     if block_count is None or block_count <= 0:
         block_count = _model_block_count(shapes)

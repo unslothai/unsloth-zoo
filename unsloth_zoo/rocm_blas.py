@@ -152,7 +152,7 @@ def visible_archs(torch_module):
 
 
 def rocm_arch(torch_module, cards = None):
-    """Arch for the BLAS choice: "" if any card is not RDNA, else an unmeasured arch if any, else a measured one."""
+    """"" if any card is not RDNA (an older Ryzen iGPU beside another card is ignored), else an unmeasured arch first."""
     try:
         if not is_rocm_torch(torch_module):
             return ""

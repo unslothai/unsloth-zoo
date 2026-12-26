@@ -611,7 +611,6 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
     except:
         pass
 elif not _SKIP_GPU_INIT and _IS_CPU_BACKEND:
-    # Device-independent, so the CPU backend keeps these root exports too.
     from .rl_environments import (
         check_python_modules,
         create_locked_down_function,

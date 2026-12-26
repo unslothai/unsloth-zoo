@@ -357,7 +357,7 @@ def _bnb_release(version):
 
 
 def _flat_dequant_4bit(native, element_size):
-    """bitsandbytes <= 0.50.2 indexes absmax per row, wrong when n % blocksize != 0; one flat row is exact."""
+    """bitsandbytes <= 0.50.2 AVX512 / NEON paths misindex absmax when n % blocksize != 0; one flat row is exact."""
     import ctypes as ct
 
     def call(*args):
@@ -512,7 +512,6 @@ def _linux_physical_cores(cpus, root = "/sys/devices/system/cpu"):
 
 
 def _cgroup_cpu_limit(proc_cgroup = "/proc/self/cgroup", root = "/sys/fs/cgroup"):
-    """CPUs the cgroup v2 or v1 quota allows, None when unlimited."""
     from unsloth_zoo_downloads.hf_xet_tuning import cgroup_path_in_mount
 
     limits = []
@@ -700,7 +699,6 @@ def _parse_cpu_list(text):
 
 
 def _fast_tier(values):
-    """CPUs within _FAST_CORE_RATIO of the largest value, or None when every CPU is in that tier."""
     if not values:
         return None
     top = max(values.values())
@@ -791,7 +789,7 @@ def _darwin_sysctl_int(name):
 
 
 def cpu_performance_cores():
-    """None on a one-class CPU, unknown topology, too few fast cores, or x86 Linux / Windows without the opt-in."""
+    """None if one-class, unknown, too few fast cores, UNSLOTH_CPU_HYBRID_THREADS=0, or x86 Linux/Windows unless =1."""
     if not _hybrid_threads_enabled():
         return None
     try:
@@ -941,8 +939,7 @@ _GLIBC_TRIM_THRESHOLD, _GLIBC_MMAP_MAX = 128 * 1024, 65536
 _PRELOADED_ALLOCATORS = ("jemalloc", "tcmalloc", "mimalloc", "hoard", "snmalloc")
 _GLIBC_MALLOC_ENV = ("MALLOC_MMAP_MAX_", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_", "MALLOC_TOP_PAD_")
 _HEAP_REUSE_LOCK = threading.Lock()
-# Two threads that answer at once must not wrap the same layer: the second would put the first one's wrapper back at its
-# end, and the layer would stay wrapped, with its unpacked weight in RAM.
+# Two threads wrapping the same layer at once would leave it wrapped, its unpacked weight in RAM.
 WRAP_LOCK = threading.Lock()
 _ELIGIBLE_LOCK = threading.Lock()
 _HEAP_REUSE_DEPTH = 0
@@ -1072,7 +1069,6 @@ def allow_heap_trim():
 
 
 def _trim_reused_heap():
-    """Whether malloc_trim(0) returned unused heap memory to the system inside a heap reuse scope."""
     libc, _ = _heap_reuse_eligible()
     if libc is None or not _TRIM_ALLOWED[0]:
         return False
@@ -1084,7 +1080,7 @@ def _trim_reused_heap():
 
 
 def _schedule_heap_trim():
-    # May run from gc under _HEAP_REUSE_LOCK: take no lock. Python 3.10 / 3.11 hang on a thread at shutdown.
+    # May run from gc under _HEAP_REUSE_LOCK: take no lock. Python 3.10 / 3.11 hang starting a thread at shutdown.
     global _TRIM_PENDING
     if _TRIM_PENDING or sys.is_finalizing():
         return
@@ -1270,7 +1266,6 @@ def _cgroup_memory_headroom():
 
 
 def available_ram():
-    """Bytes of RAM available to this process, capped by its cgroup limits, or None."""
     available = None
     try:
         with open("/proc/meminfo") as f:
@@ -1344,7 +1339,6 @@ def room_for(wanted, read):
 
 
 def _step_leaves():
-    """Bytes that a training step should leave free at its lowest moment."""
     return copy_ram_reserve() // 2
 
 

@@ -15,6 +15,7 @@ __all__ = [
 import warnings
 from .peft_utils import get_lora_layer_modules
 from .utils import _get_dtype, Version
+from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
@@ -64,7 +65,7 @@ try:
     import bitsandbytes as bnb
     _BNB_LINEAR4BIT = (bnb.nn.Linear4bit,)
 except Exception:
-    # Without bnb no 4bit layers exist, so the isinstance check is always False.
+    # Without bnb no 4bit layers exist, so isinstance checks against the empty tuple are False.
     bnb = None
     _BNB_LINEAR4BIT = ()
 try:
@@ -73,6 +74,7 @@ except:
     try:
         from huggingface_hub.utils import get_token
     except:
+        # For older versions of huggingface_hub
         from huggingface_hub.utils._token import get_token
     pass
 pass
@@ -108,13 +110,13 @@ def find_skipped_quantized_modules(model):
     return skipped_modules, quantized_modules
 pass
 
-# vLLM fuses these before matching skip modules, so the fused name must be listed or the layer is quantized.
+# vLLM fuses these before reading `llm_int8_skip_modules`, so the fused name must be listed verbatim.
 _VLLM_FUSED_SKIP_MODULES = (
     (("q_proj", "k_proj", "v_proj"), "qkv_proj"),
     (("gate_proj", "up_proj"),       "gate_up_proj"),
 )
 
-# Keep in sync with `_get_gemma4_bnb_skip_module_aliases` (vllm_utils.py); vLLM nests text stacks differently.
+# Transformers >= 4.52 uses `model.language_model.*`, vLLM `language_model.model.*`; twin in vllm_utils.py.
 _VLLM_SKIP_MODULE_NAMESPACES = (
     ("model.language_model.", ("language_model.model.", "model.")),
     ("language_model.model.", ("model.language_model.", "model.")),
@@ -145,7 +147,7 @@ def add_vllm_namespace_skip_module_aliases(skipped_modules):
 pass
 
 def add_vllm_fused_skip_module_aliases(skipped_modules):
-    """Adds an alias only when every shard is skipped: vLLM cannot express a partially skipped fused module."""
+    """Alias only when every shard is skipped: vLLM cannot express a partially skipped fused module."""
     if not skipped_modules: return skipped_modules
 
     by_parent = {}
@@ -170,26 +172,26 @@ def add_vllm_fused_skip_module_aliases(skipped_modules):
 pass
 
 def drop_skip_module_aliases_that_widen(skipped_modules, aliased, module_names):
-    """Drop aliases that change what Transformers quantizes: it matches by prefix and suffix, not exact name."""
+    """Drop aliases that make Transformers skip more modules: it matches by prefix and suffix, not exact name."""
     if not module_names: return aliased
     added = [name for name in aliased if name not in set(skipped_modules)]
     if not added: return aliased
 
-    # Not the installed matcher: the transformers that reloads the checkpoint may differ from the saver.
+    # Check every matcher, since the reloading transformers may differ from the saver.
     safe = set(added)
     for build in _SKIP_MATCHERS:
         try:
             matches_any = build(list(skipped_modules))
             convertible = [name for name in module_names if not matches_any(name)]
         except Exception:
-            # A matcher that cannot be evaluated cannot clear any alias.
+            # Cannot evaluate this matcher, so it cannot clear anything either.
             safe = set()
             break
         for alias in sorted(safe):
             try:
                 widens = any(build([alias])(name) for name in convertible)
             except Exception:
-                # An entry can make a matcher's re.match raise; treat that alias as unsafe.
+                # A pathological entry can make re.match raise: treat the alias as unsafe.
                 widens = True
             if widens: safe.discard(alias)
     pass
@@ -198,7 +200,7 @@ def drop_skip_module_aliases_that_widen(skipped_modules, aliased, module_names):
 pass
 
 def _transformers_4x_skip_matcher(entries):
-    """Mirrors transformers 4.x `replace_with_bnb_linear`, whose dotted clause is an unanchored substring match."""
+    """transformers 4.x `integrations/bitsandbytes.py::replace_with_bnb_linear`: an unanchored substring match."""
     entries = [e for e in entries if isinstance(e, str)]
     if not entries:
         return lambda name: False
@@ -213,7 +215,7 @@ def _transformers_4x_skip_matcher(entries):
 pass
 
 def _transformers_5x_skip_matcher(entries):
-    """Mirrors transformers 5.x `should_convert_module`; entries are regexes, so they are not escaped."""
+    """Mirrors transformers 5.x `quantizers/quantizers_utils.py::should_convert_module`; entries are regexes."""
     entries = [e for e in entries if isinstance(e, str)]
     if not entries:
         return lambda name: False
@@ -252,7 +254,7 @@ _SKIP_MATCHERS = (
 )
 
 def vllm_compatible_skip_modules(skipped_modules, module_names = None):
-    """Fused aliases go first so they also get namespace twins; `module_names` drops aliases that widen the skip."""
+    """Fused aliases come first, so that they also get their namespace twins."""
     aliased = add_vllm_namespace_skip_module_aliases(
         add_vllm_fused_skip_module_aliases(skipped_modules)
     )
@@ -278,7 +280,7 @@ def create_huggingface_repo(
         private = private,
         exist_ok = True,
     )
-    # create_repo(private=True, exist_ok=True) keeps an existing public repo public.
+    # create_repo with exist_ok=True keeps an existing public repo public: refuse before the first upload.
     if private:
         try:
             _is_private = getattr(api.repo_info(repo_id = repo_id, repo_type = "model"), "private", None)
@@ -293,7 +295,7 @@ def create_huggingface_repo(
             )
     username = repo_id.split("/")[0]
 
-    # A local path as base_model fails HF validation of the card.
+    # A local path in the card fails Hugging Face validation.
     base_model = model.config._name_or_path
     if os.path.exists(base_model) and os.path.isdir(base_model):
         original_model_id = get_original_model_id(base_model)
@@ -329,13 +331,13 @@ from collections import OrderedDict
 from tqdm import tqdm as ProgressBar
 import os, shutil, re, functools
 
-# Flush the allocator only after a large-tensor merge: flushing on every key stalls the GPU.
+# Flush the allocator only after a large-tensor merge: doing it per key stalls the GPU.
 _EMPTY_CACHE_BYTES_THRESHOLD = 256 * 1024 * 1024
 
 
 @functools.lru_cache(maxsize = 1)
 def _active_merge_device():
-    """Not DEVICE_TYPE_TORCH: it drops MPS, which the MLX backend's on-host merge needs."""
+    """DEVICE_TYPE_TORCH drops MPS, which the MLX backend's on-host merge needs."""
     if torch.cuda.is_available():
         return "cuda"  # PyTorch ROCm aliases the cuda API, so this also covers HIP
     if hasattr(torch, "xpu") and torch.xpu.is_available():
@@ -351,12 +353,12 @@ def _merge_non_blocking():
     return _active_merge_device() != "mps"
 pass
 
-# Dequant base only where quant error swamps the delta; it regresses Qwen2.5 ~20%.
+# Dequant base only where quant error swamps the delta; it regresses Qwen2.5.
 _DEQUANT_MERGE_BASE_MODEL_TYPES = frozenset({"falcon_h1"})
 
 
 def _model_type_needs_dequant_merge_base(model) -> bool:
-    """Whether merged_16bit must merge the LoRA onto dequant(W4); UNSLOTH_QLORA_MERGE_BASE overrides."""
+    """UNSLOTH_QLORA_MERGE_BASE=dequant|original overrides the choice by architecture."""
     choice = os.environ.get("UNSLOTH_QLORA_MERGE_BASE", "auto").strip().lower()
     if choice in ("dequant", "dequantized", "4bit"): return True
     if choice in ("original", "16bit"): return False
@@ -377,7 +379,7 @@ def _is_bnb_4bit_base(module):
 pass
 
 
-# Nearest rounding drops LoRA deltas below half a 16-bit ulp of W; stochastic keeps them on average.
+# Round to nearest drops LoRA deltas below half a 16-bit ulp of W; stochastic rounding keeps them on average.
 _MERGE_ROUNDING_MODES = ("auto", "nearest", "stochastic")
 _MERGE_ROUNDING_DEFAULT = "auto"
 _MERGE_KEEP = 0.98
@@ -401,7 +403,7 @@ pass
 
 
 def _hash32(x):
-    # murmur3's 32-bit finalizer in int64: products wrap alike on every device, the mask keeps the low half.
+    # murmur3's 32-bit finalizer in int64: products wrap alike on every device; the mask keeps the low half.
     x = (x ^ (x >> 16)) * 0x85EBCA6B & 0xFFFFFFFF
     x = (x ^ (x >> 13)) * 0xC2B2AE35 & 0xFFFFFFFF
     return x ^ (x >> 16)
@@ -468,7 +470,7 @@ pass
 
 
 def _with_base_rows(merged, base_rows):
-    # A copy or view of `merged` loses this attribute; in auto mode it then rounds stochastically.
+    # A copy or view of `merged` loses this: auto mode then rounds it stochastically, which never drops a LoRA.
     merged._unsloth_base_rows = base_rows
     return merged
 pass
@@ -477,7 +479,7 @@ pass
 def _nearest_keeps_lora(W, base_rows, dtype):
     want = _sample_rows(W)
     change = want - base_rows
-    # With unchanged rows in the sample, it may miss the rows the LoRA is in.
+    # Unchanged rows (unseen tokens, experts without a LoRA): the sample may miss the rows the LoRA is in.
     if not change.ne(0).any(-1).all(): return False
     return bool(((want.to(dtype).float() - base_rows) * change).sum() >= _MERGE_KEEP * change.square().sum())
 pass
@@ -495,7 +497,7 @@ pass
 
 
 def _store_merged(W, dtype, key):
-    # `dtype` must be the one stored: a second cast rounds the delta away.
+    # `dtype` must be the one stored: a second cast (fp16 model, bf16 checkpoint) rounds the delta away.
     return _round_merged_weight(W, dtype, key).to(dtype)
 pass
 
@@ -511,6 +513,7 @@ def _swapped_resident(module):
 
 def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     if lora_stats.lora_A is None or lora_stats.lora_B is None: return W
+    # A Conv2d can share a target name with a linear (e.g. `proj`); addmm_ would fail with an opaque error.
     if W.ndim != 2:
         raise ValueError(
             f"Unsloth: cannot merge a LoRA adapter into `{name}`, whose weight has shape "
@@ -544,7 +547,7 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
             ) from e
         if tuple(W_dq.shape) == tuple(W.shape):
             W = W_dq
-        # A shape mismatch (e.g. vocab resize) keeps the 16bit W; the resize path below reconciles it.
+        # A shape mismatch is structural (e.g. vocab resize): keep the 16bit W for the resize below.
     W = W.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     lora_B = lora_stats.lora_B.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
     lora_A = lora_stats.lora_A.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking())
@@ -563,7 +566,7 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
         W = W_new
     base_rows = _sample_rows(W.t() if flip else W)
     W = W.addmm_(lora_B, lora_A, alpha=lora_stats.alpha)
-    # DoRA as in PEFT: scale the merged W by m / (L2 norm of each output row).
+    # DoRA as in PEFT: W0 + delta is scaled by m / (L2 norm of each output row).
     magnitude = getattr(lora_stats, "magnitude", None)
     if magnitude is not None:
         magnitude = magnitude.to(device, dtype = torch.float32, non_blocking = _merge_non_blocking()).reshape(-1)
@@ -581,7 +584,7 @@ pass
 
 
 def _with_live_vocab_rows(W, live, chunk = 8192):
-    # Edits W in place, so callers pass a private buffer; float8 and int live weights are scaled codes.
+    # Edits W in place: callers pass a private buffer. float8 and int live weights are skipped as scaled codes.
     if not live.dtype.is_floating_point or live.element_size() < 2: return W
     rows, old = live.shape[0], W.shape[0]
     out = W if rows == old else W[:rows] if rows < old else torch.cat([W, W.new_zeros(rows - old, *W.shape[1:])])
@@ -649,7 +652,7 @@ def _is_packed_nvfp4_linear(module) -> bool:
 
 
 def _is_packed_gguf_linear(module) -> bool:
-    """True for a packed GGUF linear or head; reading its `.weight` decodes the whole matrix."""
+    """Reading `.weight` of a packed GGUF linear or head decodes the whole matrix."""
     if module is None or _is_packed_nvfp4_linear(module):
         return False
     params = getattr(module, "_parameters", None)
@@ -690,16 +693,16 @@ def check_if_quantized(module: torch.nn.Module) -> bool:
         return True
     if not hasattr(module, "weight"): return False
 
-    if hasattr(module, "W_q"):  # HQQ quantized weight
+    if hasattr(module, "W_q"):
         return True
     elif type(module.weight).__module__.startswith("torchao."):
-        # Matches the class's module name, so no torchao import is needed.
+        # The class's module name identifies torchao weights without importing torchao.
         return True
 
     weight = module.weight
     if not isinstance(weight, torch.nn.Parameter):
         if isinstance(weight, torch.Tensor):
-            # FSDP-specific edge case
+            # FSDP-specific edge case.
             return False
         return False
 
@@ -715,7 +718,7 @@ pass
 
 
 def _state_dict_tensors(module):
-    """In inference mode state_dict() raises for torchao Float8Tensor weights; the fallback passes `.data`."""
+    """In inference mode state_dict() raises for torchao's Float8Tensor weights (load_in_fp8) as it detaches them."""
     try:
         return module.state_dict()
     except RuntimeError as error:
@@ -838,7 +841,7 @@ pass
 
 
 def _paramwrapper_delta_transposed(module):
-    # PEFT 0.19+ swaps a non-`is_transposed` stack, PEFT 0.18 never does; square shapes cannot tell them apart.
+    # PEFT 0.19+ swaps a non-`is_transposed` stack, PEFT 0.18 never does; a square stack's shape cannot tell.
     return not bool(getattr(module, "_did_swap_in_out_features", False))
 pass
 
@@ -851,11 +854,11 @@ pass
 
 
 def assert_same_keys(model, new_state_dict):
-    # Must resolve the base model as create_lora_statistics does, so the key comparison stays like-for-like.
+    # Must resolve the base model as create_lora_statistics does, or the keys are not comparable.
     inner_model = find_lora_base_model(model)
 
     def _should_ignore(key: str) -> bool:
-        # The merged state_dict intentionally omits LoRA and DoRA tensors.
+        # The merged state_dict intentionally omits LoRA factors and DoRA magnitudes.
         return (
             "modules_to_save" in key
             or "original_module" in key
@@ -889,7 +892,7 @@ def assert_same_keys(model, new_state_dict):
         if k and not _should_ignore(k)
     }
 
-    # With tied weights, lm_head.weight may be absent depending on wrapping, which is not a mismatch.
+    # Tied lm_head / embed_tokens weights may be absent from either side, so exclude both.
     base_model = inner_model.model if hasattr(inner_model, "model") else inner_model
     tie_word_embeddings = getattr(
         getattr(base_model, "config", None), "tie_word_embeddings", False
@@ -907,7 +910,7 @@ pass
 
 def _get_lora_scaling(module):
     # All Unsloth Zoo code licensed under LGPLv3
-    # 0.0 if unresolved so counts align.
+    # 0.0 if unresolved so counts align. (#2966)
     active_adapter = _get_active_adapter(module)
     try:
         return module.scaling[active_adapter]
@@ -978,7 +981,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             expand_module_keys(name, module, remove_keys)
             if not _has_active_adapter(module): _untargeted_keys.add(name)
 
-        # Require lora_A/lora_B so a non-LoRA module with its own `scaling` is not misclassified.
+        # Wrappers outside Linear_LoRA_Layers; require lora_A/lora_B, as non-LoRA modules may have `scaling`. (#2966)
         elif hasattr(module, "scaling") and \
             (hasattr(module, "lora_A") or hasattr(module, "lora_B")) and \
             (hasattr(module, "active_adapters") or hasattr(module, "active_adapter")):
@@ -998,7 +1001,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             lora_weights[name[:-len(".base_layer")]].module = module if tokens is None else types.SimpleNamespace(
                 weight = tokens, bias = getattr(module, "bias", None),
             )
-            # bnb loads Conv1D as (out, in) and PEFT then drops fan_in_fan_out; the checkpoint stays (in, out).
+            # PEFT drops fan_in_fan_out for bnb-quantized Conv1D, but the checkpoint stays (in, out).
             if _is_conv1d_layout(module): lora_weights[name[:-len(".base_layer")]].fan_in_fan_out = True
             module_count += 1
             remove_keys.add(name)
@@ -1061,7 +1064,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             remove_keys.add(name)
         pass
     pass
-    # Custom MoE LoRA wrappers may have no .base_layer child, so their module is counted here.
+    # Custom MoE LoRA wrappers may have no .base_layer child, so count their module here. (#3405, #3701)
     for _key, _stats in lora_weights.items():
         if (
             _stats.lora_A is not None
@@ -1070,7 +1073,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         ):
             module_count += 1
 
-    # _merge_lora folds the magnitude only for a dense nn.Linear and would silently drop it here.
+    # Fail loudly: _merge_lora would silently drop this magnitude and assert_same_keys ignores it.
     for _key, _stats in lora_weights.items():
         if getattr(_stats, "magnitude", None) is not None and (
             _stats.lora_A is None or _stats.lora_B is None or _key in _embedding_lora_keys
@@ -1083,7 +1086,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 "https://github.com/unslothai/unsloth/issues."
             )
 
-    # Untargeted layers keep the downloaded weight; writers would otherwise save the live, possibly 4-bit, weight.
+    # Untargeted layers must keep the downloaded weight, else writers save the live, possibly 4-bit packed, one.
     _untargeted_keys = {k for k in _untargeted_keys if lora_weights[k].lora_A is None and lora_weights[k].lora_B is None}
     for _key in _untargeted_keys:
         scaling_count -= 1
@@ -1120,7 +1123,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             elif name in _composite_weight_keys:
                 name = _composite_weight_keys[name]
 
-            # Strip only .weight: the lora_weights branch adds both .weight and .bias from the module.
+            # Strip only the .weight variant; the lora_weights branch adds both .weight and .bias.
             elif re.search(r"\.modules_to_save\.[^.]+\.weight$", name):
                 name = name.rsplit(".modules_to_save.", 1)[0]
 
@@ -1240,7 +1243,7 @@ def _get_bias_overrides(biases, safetensor_keys, model_class_name):
 pass
 
 def _active_trainable_tokens_weight(module):
-    # Base table with the active adapters' trained rows; None if none active or already merged.
+    # Base table with the active adapters' trained rows; None if none is active or already merged.
     deltas = getattr(module, "trainable_tokens_delta", None)
     if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None
@@ -1304,7 +1307,7 @@ def _apply_vocab_override(W, vocab_overrides, lora_key, lora_stats):
 pass
 
 def _expert_lora(lora_weights, prefix, down):
-    """(key, stats) of the down_proj or gate_up_proj LoRA; both can sit on `experts`, so parameter_name decides."""
+    """A lone gate_up_proj LoRA also sits on `experts`, so parameter_name tells it from down_proj."""
     inner = prefix + ".base_layer"
     usual, other, leaf = (prefix, inner, ".down_proj") if down else (inner, prefix, ".gate_up_proj")
     for key in (usual, other, prefix + leaf):
@@ -1395,7 +1398,7 @@ def _merge_and_overwrite_lora(
     _assert_shard_is_inside(filename_original, save_directory)
     count = 0
     safetensor_keys_seen = set()
-    processed_moe_gate = set()  # (fused_key, expert_idx) pairs
+    processed_moe_gate = set()  # (fused_key, expert_idx) processed for gate_up_proj
     if counted_lora_modules is None:
         counted_lora_modules = set()   # fused lora keys counted toward n_saved_modules
 
@@ -1403,7 +1406,7 @@ def _merge_and_overwrite_lora(
     mm = None
     header_metadata = None
     length_of_header = 0
-    # Must stay local: a function attribute would leak tensors into an unrelated shard after an exception.
+    # Tensors that outgrew their byte slot; kept local so a failed merge cannot leak them into the next one.
     resized = {}
 
     try:
@@ -1419,7 +1422,7 @@ def _merge_and_overwrite_lora(
             mm = _InPlaceShard(raw_pointer.fileno(), length = 0, access = mmap.ACCESS_WRITE)
             length_of_header, header_metadata = mm.length_of_header, mm.header_metadata
 
-        # Only LoRA / bias / vocab targets are read, one at a time: use pread where mmap -> GPU copies are slow.
+        # Only LoRA / bias / vocab targets are read, one at a time: pread where mmap -> GPU is slow.
         with nullcontext(mm) if decoder is not None else safe_open(
             filename_original if source_path is None else source_path, framework = "pt", device = "cpu",
             **pread_backend_kwargs(),
@@ -1492,7 +1495,7 @@ def _merge_and_overwrite_lora(
                 ):
                     logger.info(f"[merge_debug] First shard key example: {key}")
 
-                # Transformers v5 fuses legacy Mixtral disk keys under mlp.experts: w1 is gate, w3 is up, w2 is down.
+                # transformers v5 fuses legacy Mixtral experts under mlp.experts: w1 is gate, w3 is up, w2 is down.
                 m_legacy = re.match(
                     r"^(.*)\.block_sparse_moe\.experts\.(\d+)\.(w1|w2|w3)\.weight$", key
                 )
@@ -1513,7 +1516,6 @@ def _merge_and_overwrite_lora(
                         merge_role = "gate" if w_name == "w1" else "up"
                         merge_fn = _merge_moe_gate_expert if w_name == "w1" else _merge_moe_up_expert
                     if lora_stats is not None and lora_stats.lora_A is not None and lora_stats.lora_B is not None:
-                        # Quant-aware: FP8/compressed shards dequant->merge->requant; 16-bit pass through.
                         merged = _merge_moe_expert_quant_aware(
                             merge_role, key, file, header_metadata, lora_stats,
                             expert_idx, num_experts, output_dtype, mm, length_of_header,
@@ -1658,7 +1660,7 @@ def _merge_and_overwrite_lora(
 
                 nbytes = W.numel() * W.element_size()
                 del W
-                # Flush only after a large tensor: a per-key flush stalls.
+                # Flushing the cache after every key would stall.
                 if nbytes >= _EMPTY_CACHE_BYTES_THRESHOLD:
                     device_empty_cache()
             pass
@@ -1686,7 +1688,7 @@ def _merge_and_overwrite_lora(
                 free_bytes = None
             margin = 64 * 1024 * 1024
             if free_bytes is not None and free_bytes < est_bytes + margin:
-                # The in-place fallback is non-atomic: a failed write truncates the shard, so it is opt-in.
+                # The in-place fallback is not atomic: a failed write truncates the shard, so it is opt-in.
                 if os.environ.get("UNSLOTH_ALLOW_NON_ATOMIC_RESIZED_REWRITE") != "1":
                     raise RuntimeError(
                         f"Unsloth: not enough free disk to rewrite resized shard "
@@ -1738,7 +1740,7 @@ def _merge_and_overwrite_lora(
     return count, safetensor_keys_seen
 pass
 
-# PEFT 0.18 LoRA layout is swapped, 0.19+ is standard (huggingface/peft 3165); it is matched by shape.
+# PEFT 0.18 is swapped, 0.19+ standard (huggingface/peft 3165); the layout is matched by shape.
 
 _MOE_MERGE_STATE = {
     "attempted":   0,
@@ -1779,6 +1781,7 @@ def _record_moe_merge_fallback(role, expert_idx, reason, lora_stats, W_shape):
 
 
 def _resolve_num_experts_from_lora_stats(lora_stats, fallback):
+    """Walk module.base_layer for num_experts; bounded so cycles cannot hang."""
     try:
         module = getattr(lora_stats, "module", None)
     except Exception:
@@ -1825,20 +1828,20 @@ except ImportError:
     _MOE_QUANT_UNSAFE = object()
 
 
-# Repeats PEFT's expert packing for installs where temporary_patches is unavailable; keep in sync with moe_utils.
+# Repeats PEFT's lora_B packing for when temporary_patches is unavailable; keep in sync with moe_utils.
 _FALLBACK_GROUPED_BY_EXPERT = "grouped_by_expert"
 _FALLBACK_LAYOUTS = ("rank_major", _FALLBACK_GROUPED_BY_EXPERT)
 
 
 class _FallbackMoELoRABLayoutError(ValueError):
-    """Own type, so the per-expert merge can re-raise it before its `except Exception` hides it."""
+    """Own type so the per-expert merge can re-raise it rather than leave the expert unmerged."""
 
 
 def _fallback_layout(layout):
     if layout is None:
         layout = os.environ.get("UNSLOTH_MOE_LORA_B_LAYOUT", "rank_major")
     if layout not in _FALLBACK_LAYOUTS:
-        # A misspelled layout must raise: defaulting to rank_major would scramble a legacy adapter.
+        # A misspelled layout must raise, not quietly mean rank_major and scramble a legacy adapter.
         raise _FallbackMoELoRABLayoutError(
             f"Unsloth: UNSLOTH_MOE_LORA_B_LAYOUT must be one of {_FALLBACK_LAYOUTS}, "
             f"got {layout!r}."
@@ -1886,7 +1889,7 @@ def _merge_moe_expert_quant_aware(
     merge_fn,
     weight_block_size = None,
 ) -> bool:
-    """Merge one expert weight and write it with its companion scales to `mm`; True if written, False if skipped."""
+    """Merge one expert weight, requantising if needed; True on merge and write, False on skip."""
     if key not in header_metadata:
         return False
 
@@ -1937,7 +1940,7 @@ def _peft_paramwrapper_swaps_in_out():
         pass
     try:
         from peft.tuners.lora.layer import ParamWrapper
-        # `_did_swap_in_out_features` is set on instances, so hasattr on the class would miss it.
+        # PEFT sets `_did_swap_in_out_features` on instances, so hasattr on the class does not suffice.
         import inspect
         return "_did_swap_in_out_features" in inspect.getsource(ParamWrapper.update_layer)
     except Exception:
@@ -1948,7 +1951,7 @@ _PEFT_AMBIGUOUS_LAYOUT_DEFAULT = "standard" if _peft_paramwrapper_swaps_in_out()
 
 
 def _detect_moe_lora_layout(lora_A, lora_B, num_experts, out_dim, in_dim, lora_module=None):
-    """Shape-classify as 'swapped' / 'standard' / 'unknown'; returns (layout, rank per expert)."""
+    """Shape-classify as 'swapped' / 'standard' / 'unknown'; returns (layout, r)."""
     total_rank_A, dim_A = lora_A.shape
     dim_B, total_rank_B = lora_B.shape
     if total_rank_A != total_rank_B or num_experts is None or num_experts <= 0:
@@ -1959,7 +1962,7 @@ def _detect_moe_lora_layout(lora_A, lora_B, num_experts, out_dim, in_dim, lora_m
     standard_match = (dim_A == in_dim and dim_B == out_dim)
     swapped_match  = (dim_A == out_dim and dim_B == in_dim)
     if standard_match and swapped_match:
-        # Both layouts match when 2*I == H: prefer the wrapper's flag, else the PEFT version default.
+        # Both layouts can match (typically 2*I == H): prefer the wrapper's flag, else the PEFT version default.
         if lora_module is not None and hasattr(lora_module, "_did_swap_in_out_features"):
             return ("standard" if lora_module._did_swap_in_out_features else "swapped"), r
         return _PEFT_AMBIGUOUS_LAYOUT_DEFAULT, r
@@ -1971,7 +1974,7 @@ def _detect_moe_lora_layout(lora_A, lora_B, num_experts, out_dim, in_dim, lora_m
 
 
 def _refuse_dora_on_moe(lora_stats):
-    """Expert merges fold only the LoRA delta, so DoRA would silently lose its magnitude."""
+    """The expert merge helpers fold only the LoRA delta, so the DoRA magnitude would be silently dropped."""
     if getattr(lora_stats, "magnitude", None) is not None:
         raise RuntimeError(
             "Unsloth: DoRA (use_dora=True) merging is not yet supported for MoE expert layers. "
@@ -2002,7 +2005,7 @@ pass
 
 
 def _trained_merged_weight(lora_stats, merged, role, expert_idx = None):
-    """Merged QAT-LoRA trains Q(W + delta): the hook returns that weight in merged's layout, or None to keep merged."""
+    """Merged QAT-LoRA trains Q(W + delta): its hook returns that weight, or None to keep the merge."""
     hook = _experts_module_hook(lora_stats, MERGED_WEIGHT_HOOK)
     if hook is None:
         return merged
@@ -2023,7 +2026,7 @@ pass
 
 
 def _trained_merge_base(lora_stats, W, role, expert_idx = None):
-    """QAT may train the adapter on Q(W): the hook returns that base in W's layout, or None to keep W."""
+    """QAT may train the adapter on Q(W): the module's hook returns that base in W's layout, or None to keep W."""
     hook = _experts_module_hook(lora_stats, MERGE_BASE_HOOK)
     if hook is None:
         return W
@@ -2036,7 +2039,7 @@ def _trained_merge_base(lora_stats, W, role, expert_idx = None):
             f"checkpoint tensor it replaces has shape {tuple(W.shape)}. The merge was stopped rather than "
             "export weights the adapter was not trained on."
         )
-    # Private copy: the hook may return the live stack, and the fused helpers add the delta in place.
+    # Copy: the hook may return the live stack, and the fused helpers add the delta in place.
     return base.detach().to(torch.float32, copy = True)
 pass
 
@@ -2053,7 +2056,7 @@ def _merge_moe_gate_or_up_expert(W, lora_stats, expert_idx, num_experts, output_
         if num_experts is None or num_experts <= 0:
             rank = getattr(lora_stats, "rank", 0) or 0
             if rank <= 0:
-                # Without num_experts and rank, r would be degenerate, pass the shape check and give a wrong delta.
+                # Without num_experts and rank, a degenerate r=1 slicing would silently give a wrong delta.
                 _record_moe_merge_fallback(
                     role, expert_idx,
                     "num_experts and lora_stats.rank both missing — cannot derive per-expert slicing",
@@ -2091,7 +2094,7 @@ def _merge_moe_gate_or_up_expert(W, lora_stats, expert_idx, num_experts, output_
             _record_moe_merge_fallback(role, expert_idx, "expert_idx out of range", lora_stats, (I, H))
             return W
 
-        # lora_A is grouped by expert; lora_B columns must follow the packing of the forward that trained it.
+        # lora_A is grouped by expert; lora_B packing must match the separated forward that trained it.
         a_slice = lora_stats.lora_A[start:end, :]
         b_slice = lora_stats.lora_B[:, _moe_lora_b_expert_columns(expert_idx, num_experts, r)]
         device  = _active_merge_device()
@@ -2253,7 +2256,7 @@ def _resolve_moe_num_experts(prefix, lora_stats, moe_num_experts):
 
 
 
-# (gate, up, down) disk names per expert; LFM2 and some ERNIE variants use w1/w3/w2.
+# (gate, up, down) disk names; LFM2 and some ERNIE variants use w1/w3/w2.
 _MOE_PEREXPERT_SCHEMES = (
     ("gate_proj", "up_proj", "down_proj"),
     ("w1", "w3", "w2"),
@@ -2272,7 +2275,7 @@ def _detect_moe_perexpert_scheme(prefix, header_metadata):
 
 
 def _count_moe_experts_in_header(prefix, header_metadata, scheme):
-    """Max per-expert index + 1 in this shard's header, or None; a shard subset may under-count."""
+    """Expert count (max per-expert index + 1) for ``prefix`` in the shard header, or None."""
     names = "|".join(re.escape(n) for n in scheme)
     pat = re.compile(rf"^{re.escape(prefix)}\.(\d+)\.(?:{names})\.weight$")
     max_idx = -1
@@ -2284,7 +2287,7 @@ def _count_moe_experts_in_header(prefix, header_metadata, scheme):
 
 
 def _resolve_moe_num_experts_with_header(prefix, resolution_stats, moe_num_experts, header_metadata, scheme):
-    """The header may only raise the count: a shard subset under-counts and would corrupt the slicing stride."""
+    """The header may only raise the count: a partial shard under-counts and would corrupt the slicing stride."""
     num_experts = _resolve_moe_num_experts(prefix, resolution_stats, moe_num_experts)
     hdr_ne = _count_moe_experts_in_header(prefix, header_metadata, scheme)
     if hdr_ne and hdr_ne > (num_experts or 0):
@@ -2311,7 +2314,7 @@ def _fused_stack_key(prefix, name, keys):
 def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, converted_lora_weights, moe_num_experts, output_dtype, counted_lora_modules, processed_mxfp4_keys, weight_block_size = None, use_dequant_base = False):
     count = 0
     debug_logged = 0
-    # File order, so a shard streamed from its source is written once.
+    # File order, so a shard streamed from its source is written once; merges of one tensor keep their order.
     def _file_offset(key):
         return header_metadata[key]["data_offsets"][0] if key in header_metadata else -1
     file_path = getattr(file, "path", None)
@@ -2334,7 +2337,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 is_gpt_oss_format = True
                 break
 
-    # gate_up_proj is (E, H, 2*I) when transposed (GPT-OSS), (E, 2*I, H) when standard (Gemma4).
+    # gate_up_proj shape: (E, H, 2*I) is transposed (GPT-OSS), (E, 2*I, H) is standard (Gemma4).
     _is_transposed_format = None
     if is_gpt_oss_format:
         for key, meta in header_metadata.items():
@@ -2355,7 +2358,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
         except Exception:
             pass
 
-    # PEFT stores one 2D LoRA per expert Linear (gpt-oss bnb-4bit), but the checkpoint tensor is fused 3D.
+    # gpt-oss bnb-4bit: PEFT stores one 2D LoRA per expert Linear, but the checkpoint is fused 3D: fold each in.
     if is_gpt_oss_format:
         _perexpert = {}
         for _lk, _ls in converted_lora_weights.items():
@@ -2416,7 +2419,6 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
             ):
                 _moe_lora_to_shard_prefix[lora_key] = base
             else:
-                # Try remapping moe -> experts (Gemma4)
                 remapped = base.replace(".moe", ".experts")
                 if (
                     f"{remapped}.gate_up_proj" in header_metadata
@@ -2430,7 +2432,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
         shard_prefix = _moe_lora_to_shard_prefix.get(lora_key)
         if shard_prefix is None:
             continue
-        # The wrapped parameter decides: by key alone an up_proj-only LoRA would be merged into down_proj.
+        # A lone expert LoRA sits on `experts` whatever it targets, so the wrapped parameter decides, not the key.
         _param_name = getattr(lora_stats, "parameter_name", None)
         if _param_name in ("gate_up_proj", "gate_proj", "up_proj"):
             is_gate = True
@@ -2525,7 +2527,6 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 counted_lora_modules.add(lora_key)
             continue
 
-        # The scheme can also be w1/w3/w2 (LFM2, some ERNIE) for gate/up/down.
         _scheme = _detect_moe_perexpert_scheme(prefix, header_metadata)
         gate_name, up_name, down_name = _scheme or ("gate_proj", "up_proj", "down_proj")
         resolution_stats = lora_stats
@@ -2587,7 +2588,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
 
 def _apply_fused_expert_lora_delta(merged, lora_A_dev, lora_B_dev, num_experts, rank,
                                    dim_A, dim_B, alpha, use_transpose):
-    """In-place merged[e] += alpha * B_e @ A_e; bmm + add_ (not baddbmm) matches the loop bitwise."""
+    """In-place merged[e] += alpha * B_e @ A_e, transposed if use_transpose; batched bmm falls back to a loop on OOM."""
     def _loop():
         for expert_idx in range(num_experts):
             start, end = expert_idx * rank, (expert_idx + 1) * rank
@@ -2609,7 +2610,7 @@ def _apply_fused_expert_lora_delta(merged, lora_A_dev, lora_B_dev, num_experts, 
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
             raise
-    # On OOM, free the partial allocations before retrying with the per-expert loop.
+    # Drop the partial allocations before the memory-light per-expert loop.
     B_exp = A_exp = delta = None
     if merged.device.type == "cuda":
         torch.cuda.empty_cache()
@@ -2618,7 +2619,7 @@ pass
 
 
 def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_transposed=None):
-    """W is (E, 2*I, H), or (E, H, 2*I) when transposed (GPT-OSS); lora_A (E*R, H), lora_B (2*I, E*R)."""
+    """gate_up_W is (E, H, 2*I) transposed (GPT-OSS) or (E, 2*I, H); lora_A (E*R, H), lora_B (2*I, E*R)."""
     _refuse_dora_on_moe(lora_stats)
     if lora_stats.lora_A is not None and lora_stats.lora_B is not None:
         gate_up_W = _trained_merge_base(lora_stats, gate_up_W, "gate_up")
@@ -2652,7 +2653,7 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
             )
             return gate_up_W
 
-        # Standard (E, out, in) has dim_A == dim2, dim_B == dim1; the hints break the square in == out tie.
+        # LoRA dims fix the layout; the hints only break the square (in == out) tie.
         std = (dim_A == dim2 and dim_B == dim1)
         trn = (dim_A == dim1 and dim_B == dim2)
         if std and not trn:
@@ -2686,7 +2687,7 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
         _MOE_MERGE_STATE["applied"] += 1
         return _with_base_rows(gate_up_merged.to(output_dtype), base_rows)
     except (_MoELoRABLayoutError, _MoEMergeRefused):
-        # A wrong layout must raise: the caller writes whatever this returns.
+        # Must raise: _merge_moe_experts_file writes whatever this returns.
         raise
     except Exception as exc:
         _record_moe_merge_fallback(
@@ -2697,6 +2698,7 @@ def _merge_moe_fused_gate_up_expert(gate_up_W, lora_stats, output_dtype, is_tran
 
 
 def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_transposed=None):
+    """down_W is (E, I, H) transposed (GPT-OSS) or (E, H, I); lora_A (E*R, I), lora_B (H, E*R)."""
     _refuse_dora_on_moe(lora_stats)
     if lora_stats.lora_A is not None and lora_stats.lora_B is not None:
         down_W = _trained_merge_base(lora_stats, down_W, "down")
@@ -2730,7 +2732,7 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
             )
             return down_W
 
-        # Standard (E, out, in) has dim_A == dim2, dim_B == dim1; the hints break the square in == out tie.
+        # LoRA dims fix the layout; the hints only break the square (in == out) tie.
         std = (dim_A == dim2 and dim_B == dim1)
         trn = (dim_A == dim1 and dim_B == dim2)
         if std and not trn:
@@ -2764,7 +2766,7 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
         _MOE_MERGE_STATE["applied"] += 1
         return _with_base_rows(down_merged.to(output_dtype), base_rows)
     except (_MoELoRABLayoutError, _MoEMergeRefused):
-        # A wrong layout must raise: the caller writes whatever this returns.
+        # Must raise: _merge_moe_experts_file writes whatever this returns.
         raise
     except Exception as exc:
         _record_moe_merge_fallback(
@@ -2776,7 +2778,7 @@ def _merge_moe_fused_down_proj_expert(down_W, lora_stats, output_dtype, is_trans
 
 def _mxfp4_base_returns_transposed(convert_cpu_variant, transformers_version):
     # All Unsloth Zoo code licensed under LGPLv3
-    """Unsloth's patch injects the _cpu variant and never self-transposes; stock does from transformers 4.56.0."""
+    """Stock transformers self-transposes from 4.56.0; Unsloth's patch, which injects the _cpu variant, never does."""
     if convert_cpu_variant is not None:
         return False
     try:
@@ -2787,7 +2789,7 @@ def _mxfp4_base_returns_transposed(convert_cpu_variant, transformers_version):
 
 
 def _fold_perexpert_lora_into_fused(W, fused_base_name, converted_lora_weights):
-    """W is (E, in, out), the transpose of each expert Linear; returns the number of experts merged."""
+    """Fold per-expert Linear LoRA into the fused W (E, in, out) in place; returns the number of experts merged."""
     if W is None or W.dim() != 3:
         return 0
     _m_base = re.match(r"^(.*\.experts)\.(gate_up_proj|down_proj)$", fused_base_name)
@@ -2817,7 +2819,7 @@ pass
 
 
 def _paramwrapper_expert_lora(converted_lora_weights, fused_base_name):
-    """PEFT nests the LoRA one `.base_layer` deeper per extra target_parameters entry."""
+    """PEFT ParamWrapper LoRA of a fused expert tensor, keyed on experts plus `.base_layer` per extra target, or None."""
     _m = re.match(r"^(.*\.experts)\.(gate_up_proj|down_proj)$", fused_base_name)
     if _m is None:
         return None
@@ -2832,7 +2834,7 @@ pass
 
 
 class _ShardOnDisk:
-    """Writes each tensor at its place in `path`, so one tensor is in RAM; `save` must finish the file."""
+    """Writes each tensor straight to its place in `path`, so no more than that tensor is in RAM."""
     _CHUNK = 64 * 1024 * 1024
 
     def __init__(self, path, expected, metadata, stack = None, in_order = False):
@@ -2849,7 +2851,7 @@ class _ShardOnDisk:
 
     def _layout(self, entries, stack = None):
         """(header bytes, {name: offset in the file}, end of the file), as `save_file` lays `entries` out."""
-        # The dtype order depends on the safetensors version, so a tiny in-memory probe is serialized to read it.
+        # The dtype order of `save_file` depends on the safetensors version, so it is probed.
         dtypes = list(dict.fromkeys(dtype for dtype, _ in entries.values()))
         blob = safetensors.torch.save({str(i): torch.zeros(1, dtype = dtype) for i, dtype in enumerate(dtypes)})
         probe = json.loads(blob[8 : 8 + int.from_bytes(blob[:8], "little")])
@@ -2875,9 +2877,9 @@ class _ShardOnDisk:
         tensor = tensor.detach()
         kind = (tensor.dtype, tuple(tensor.shape))
         offset = self._slots[name] if self._expected.get(name) == kind else self._end
-        data = tensor.cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        data = Parts(tensor.contiguous())
         self._file.seek(offset)
-        self._file.write(memoryview(data))
+        for _, part in data: self._file.write(memoryview(part))
         if offset == self._end: self._end += data.nbytes
         self._where[name] = (*kind, offset)
 
@@ -2978,7 +2980,7 @@ pass
 
 
 def _merged_shape(shape, live, lora_stats):
-    """`shape` after a modules_to_save copy or a resized vocabulary (`live`) replaces the stored tensor."""
+    """`shape` after a trained copy (modules_to_save) or a resized vocabulary (`live`) took the tensor's place."""
     module = getattr(lora_stats, "module", None)
     if module is not None and getattr(lora_stats, "lora_A", None) is None:
         live = _get_modules_to_save_weight(module)
@@ -3021,12 +3023,11 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
         def _lora_of(output_key):
             lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
             lora_stats = converted_lora_weights.get(lora_key, None)
-            # Gemma4 ClippableLinear: .linear.weight maps to .weight.
+            # Gemma4 ClippableLinear (.linear.weight -> .weight), mirror the standard merge loop
             if lora_stats is None and lora_key.endswith(".linear"):
                 lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
             return lora_key, lora_stats
 
-        # What the loop below is going to write, for the header of the new file.
         header_metadata = _read_shard_header(filename_original)[1]
         expected = {}
         for key in safetensor_keys:
@@ -3077,7 +3078,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                     blocks_tensor, scales_tensor
                 )
 
-                # Re-import here so a patch applied after this module was imported is picked up.
+                # Re-import so a patch applied after this module was imported is still picked up.
                 try:
                     from transformers.integrations.mxfp4 import convert_moe_packed_tensors as _cmpt_base
                 except (ImportError, ModuleNotFoundError):
@@ -3110,7 +3111,6 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
 
                 lora_stats = converted_lora_weights.get(base_name, None)
                 if lora_stats and hasattr(lora_stats, 'lora_A') and lora_stats.lora_A is not None:
-                    # Backstop: the check before the dequant already refuses DoRA.
                     _refuse_dora_on_moe(lora_stats)
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] DEQUANTIZING MXFP4 & MERGING LoRA into Key Group: {base_name}")
@@ -3126,7 +3126,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] DEQUANTIZING MXFP4 & MERGING expert LoRA into Key Group: {base_name}")
                 else:
-                    # Per-expert Linear LoRA (gpt-oss bnb-4bit) is missed by the fused-name lookup above.
+                    # The fused-name lookup misses per-expert Linear LoRA, so fold each delta into its slice of W.
                     if output_dtype is torch.float32: W = W.to(output_dtype)  # each merged slice is stored in the dtype of W
                     _folded = _fold_perexpert_lora_into_fused(W, base_name, converted_lora_weights)
                     count += _folded
@@ -3156,7 +3156,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
             elif (W is not None and lora_stats is not None and not action_logged
                   and getattr(lora_stats, "lora_A", None) is None
                   and getattr(lora_stats, "module", None) is not None):
-                # modules_to_save with no LoRA delta must be written and counted, else Step-7 sees an extra module and aborts.
+                # modules_to_save without a LoRA delta must be written and counted, else Step-7 sees an extra module and aborts.
                 saved_weight = _get_modules_to_save_weight(lora_stats.module)
                 if saved_weight is None and hasattr(lora_stats.module, "weight"):
                     saved_weight = lora_stats.module.weight
@@ -3190,7 +3190,6 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
         print(f"Error renaming temporary file: {e}. Attempting copy and replace.")
         import shutil
 
-        # On Windows the copy can hit the file lock too.
         if os.name == 'nt':
             for attempt in range(3):
                 try:
@@ -3212,7 +3211,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
     return count, safetensor_keys_seen
 pass
 
-# FP8 scale suffixes are dropped on merge; underscore variants cover fused params.
+# FP8 dtypes and scale suffixes are dropped on merge; underscore variants cover fused params.
 _FP8_WEIGHT_DTYPES = tuple(
     getattr(torch, _n) for _n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, _n)
 )
@@ -3221,7 +3220,7 @@ _FP8_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", ".input_scale", ".a
                        "_input_scale", "_activation_scale", "_scale_inv", "_scale", ".scale")
 _FP8_HEADER_DTYPES = ("F8_E4M3", "F8_E5M2")
 _FP8_CANONICAL_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale")
-# DeepSeek-V4.1 fp4 experts: a byte holds two e2m1 codes (low nibble first), one e8m0 scale per 32 values.
+# DeepSeek-V4.1 fp4 experts: int8 bytes hold two e2m1 codes (low nibble first), one e8m0 scale per 32 values.
 _FP4_PACKED_HEADER_DTYPES = ("I8", "U8")
 _FP4_SCALE_HEADER_DTYPE = "F8_E8M0"
 # bitsandbytes LLM.int8: int8 codes in <base>.weight, row absmax in <base>.SCB.
@@ -3369,7 +3368,7 @@ def _nvfp4_bases(keys):
 pass
 
 _FP8_TABLE_SHARD = re.compile(r"^(.*)\.shard_\d+$")
-# kv_cache_scheme buffers are unused without the quantization config and unknown to the GGUF converter.
+# kv_cache_scheme buffers: unused without the quantization config, and unknown to the GGUF converter.
 _KV_CACHE_SCALE = re.compile(r"\.[qkv]_(?:scale|zero_point)$")
 
 def _declares_kv_cache_scales(quant):
@@ -3380,7 +3379,7 @@ def _declares_kv_cache_scales(quant):
 pass
 
 def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = None):
-    """Single-value `<table>.weight_scale` shared by `<table>.shard_<i>.weight` (Qwen3.8-Flash-Next-FP8)."""
+    """`<table>.weight_scale` shared by `<table>.shard_<i>.weight` (Qwen3.8-Flash-Next-FP8 n-gram table)."""
     m = _FP8_TABLE_SHARD.match(base)
     if m is None:
         return None
@@ -3391,7 +3390,7 @@ def _fp8_shared_shard_scale(file, header_metadata, base, extra_scale_lookup = No
 pass
 
 def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size = None, extra_scale_lookup = None, output_dtype = None):
-    """Return (W, [scale keys to drop]); raises if an FP8 weight has no usable scale."""
+    """Return (dequantized weight, scale keys to drop); raises if an FP8 weight has no usable scale."""
     from unsloth_zoo.temporary_patches.moe_utils_fp8 import _fp8_dequant_blockwise
     W = file.get_tensor(weight_key)
     base = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
@@ -3406,7 +3405,6 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
             )
     if W.dtype not in _FP8_WEIGHT_DTYPES:
         return W, []
-    # Fused params (no `.weight`) take `<key>_scale(_inv)`.
     scale_inv = None
     # Suffix priority before shard: a same-shard `.scale` must not shadow a sibling-shard weight_scale_inv.
     for suffix in (".weight_scale_inv", ".weight_scale", "_scale_inv", "_scale", ".scale"):
@@ -3460,7 +3458,7 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
         scale_inv.numel() == 1
         or (scale_inv.ndim == 1 and scale_inv.shape[0] in (rows, cols))
         or (scale_inv.ndim == 2 and rows % scale_inv.shape[0] == 0 and cols % scale_inv.shape[1] == 0)
-        # The ceil grid must match the stored scale grid, else a wrong block size would silently misdequantize.
+        # The ceil grid must match the stored scale grid, else a wrong block size would silently dequantize.
         or (scale_inv.ndim == 2 and weight_block_size is not None and len(weight_block_size) == 2
             and scale_inv.shape[0] == -(-rows // weight_block_size[0])
             and scale_inv.shape[1] == -(-cols // weight_block_size[1]))
@@ -3474,7 +3472,7 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     return W_real, scale_keys
 
 def _build_cross_shard_fp8_index(save_directory, current_filename, header_cache = None, shard_files = None, sources = None):
-    """{key: (filename, dtype)} of the other shards; without `shard_files` a stale shard could supply a scale."""
+    """{key: (filename, dtype)} of the other shards; pass `shard_files`, else a stale shard could supply a scale."""
     index = {}
     if shard_files is not None:
         siblings = [f for f in shard_files if f != current_filename]
@@ -3513,7 +3511,7 @@ def _build_cross_shard_fp8_index(save_directory, current_filename, header_cache 
 pass
 
 def _fp8_scale_key_weight_bases(scale_key):
-    """Candidate FP8 weight keys a companion scale belongs to (most specific suffix wins)."""
+    """Candidate weight keys that a companion scale belongs to."""
     for suffix in (".weight_global_scale", ".weight_scale_2", ".input_global_scale", ".weight_zero_point") + _LLM_INT8_COMPANION_SUFFIXES:
         if scale_key.endswith(suffix):
             return (scale_key[: -len(suffix)] + ".weight",)
@@ -3529,7 +3527,7 @@ class _Fp8KeySet(set):
 
 
 def _collect_fp8_weight_keys(save_directory, filenames, sources = None):
-    """Keys stored as FP8, NVFP4, fp4 or LLM.int8; call before the 16bit rewrite, for the scale cleanup."""
+    """Call before the FP8 -> 16bit rewrite: the later scale cleanup anchors on these keys."""
     fp8_keys = set()
     dtypes = {}
     for filename in filenames:
@@ -3583,7 +3581,7 @@ pass
 
 @_removes_unfinished_shards
 def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrite_fp8_keys):
-    """Run after all shards are rewritten; a `*_scale` name match alone would also delete router / logit scales."""
+    """Run after every shard is rewritten; matching `*_scale` names alone would delete unrelated buffers."""
     if not prerewrite_fp8_keys:
         return set()
     headers = {}
@@ -3633,7 +3631,7 @@ pass
 @contextmanager
 def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, model_class_name, tie_word_embeddings = False, weight_block_size = None, biases = None, vocab_modules = None, header_cache = None, shard_files = None, fp4_experts = False, drop_kv_scales = False, model = None, sources = None, result = None):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Dequantize FP8 to 16bit, merge LoRA, drop scales and atomically rewrite the shard.
+    # Dequantize FP8 to 16bit, merge LoRA, drop scales, atomically rewrite the shard.
     sources = {} if sources is None else sources
     result = [] if result is None else result
     if header_cache is not None:
@@ -3684,7 +3682,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             with safe_open(sources.get(entry[0]) or os.path.join(save_directory, entry[0]), framework = "pt", device = "cpu") as f2:
                 return f2.get_tensor(scale_key)
 
-        # Derived from the FP8 weights, not by suffix, so unrelated `*_scale` tensors (logit_scale) are kept.
+        # Derived from the FP8 weights, not by suffix, so unrelated `*_scale` tensors (logit_scale) are not lost.
         scale_keys_to_drop = set()
         # A companion whose NVFP4 weight is in another shard stays until the post-rewrite cleanup.
         nvfp4_companions = {b + s for b in nvfp4_bases for s in _NVFP4_COMPANION_SUFFIXES if b + s in header_metadata}
@@ -3750,14 +3748,14 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                 base + s for s in _FP8_SCALE_SUFFIXES if base + s in header_metadata
                 and (s != ".scale" or _dot_scale_is_companion(base, _has_key_anywhere))
             )
-        # A scale whose FP8 weight is in another shard stays until _drop_resolved_fp8_scales_after_rewrite.
+        # A scale whose FP8 weight is in another shard stays until the post-rewrite cleanup.
 
         def _lora_of(output_key):
             lora_key = output_key[:-len(".weight")] if output_key.endswith(".weight") else output_key
             lora_stats = converted_lora_weights.get(lora_key, None)
             if lora_stats is None and lora_key.endswith(".linear"):
                 lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
-            # Tied embeddings: fold an lm_head LoRA onto embed_tokens (shared base tensor).
+            # Tied embeddings: fold an lm_head LoRA onto embed_tokens.
             if lora_stats is None and tie_word_embeddings and lora_key.endswith("embed_tokens"):
                 lm_head_key = lora_key[: -len("embed_tokens")] + "lm_head"
                 lora_stats = converted_lora_weights.get(lm_head_key, None)
@@ -3786,7 +3784,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             expected[name], stored[name] = (dtype, shape), key
         with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
             temp_filename_safetensors = tmpfile.name
-        # Per-expert tensors are written directly as the stacks the model loads (Gemma 4), not by a second pass.
+        # The model loads stacked experts (Gemma 4), so per-expert tensors are written as stacks.
         tensors = _ShardOnDisk(
             temp_filename_safetensors, expected, {"format": "pt"},
             stack = None if model is None else lambda header: stacked_layout(header, model, cross_shard),
@@ -3795,7 +3793,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
         def _decode(name):
             key = stored[name]
             if key in other_nvfp4_companions or (key.endswith(".scale") and _is_dot_scale_buffer(key[: -len(".scale")])):
-                # A module's own `.scale` buffer beside a canonical weight scale: kept as is, even when FP8-typed.
+                # A module's own `.scale` buffer is kept as is, even when FP8-typed.
                 return file.get_tensor(key), False
             if key.endswith(_NVFP4_PACKED_SUFFIX):
                 base = key[: -len(_NVFP4_PACKED_SUFFIX)]
@@ -3838,7 +3836,6 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             W = _apply_vocab_override(W, vocab_overrides, lora_key, lora_stats)
             if lora_stats is not None:
                 if getattr(lora_stats, "lora_A", None) is None and getattr(lora_stats, "module", None) is not None:
-                    # modules_to_save (e.g. resized embed/lm_head): take the saved weight.
                     saved_weight = _get_modules_to_save_weight(lora_stats.module)
                     if saved_weight is None:
                         saved_weight = getattr(lora_stats.module, "weight", None)
@@ -3854,7 +3851,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             # Untouched non-FP8 buffers (int64/bool/fp32, e.g. inv_freq) keep their dtype.
             write_dtype = output_dtype if (was_fp8 or merged) else W.dtype
             W = bias_overrides.get(output_key, W)
-            W = W.to(device = "cpu", dtype = write_dtype)
+            W = to_ram(W) if W.dtype == write_dtype else W.to(device = "cpu", dtype = write_dtype)
             tensors[output_key] = W
             large = W.numel() * W.element_size() >= _EMPTY_CACHE_BYTES_THRESHOLD
             del W
@@ -3864,7 +3861,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
         for k in list(safetensor_keys):
             if k in scale_keys_to_drop:
                 safetensor_keys_seen.discard(k)
-        # The Step-7 LoRA count keys on <base>.weight, not <base>.weight_packed.
+        # The LoRA count keys on <base>.weight, which replaced <base>.weight_packed.
         for base in nvfp4_bases:
             safetensor_keys_seen.discard(base + _NVFP4_PACKED_SUFFIX)
             safetensor_keys_seen.add(base + ".weight")
@@ -3909,11 +3906,11 @@ def get_torch_storage_size_new(x, element_size):
         if saved_w is None and hasattr(mod, "weight"):
             saved_w = mod.weight
         if saved_w is not None and hasattr(saved_w, "shape"):
-            # Block Swap evicts a host-held layer's weights to empty tensors, so size those from the module.
+            # Block Swap evicts a host-held layer's weights to empty tensors.
             if saved_w.numel() == 0 and hasattr(mod, "in_features") and hasattr(mod, "out_features"):
                 return mod.in_features * mod.out_features * element_size
             return int(np.prod(saved_w.shape)) * element_size
-        # MoE LoRA wrappers with no .base_layer: infer merged shape from lora matrices
+        # MoE LoRA wrappers may have no .base_layer.
         if mod is None and x.lora_A is not None and x.lora_B is not None:
             shape = (x.lora_B.shape[0], x.lora_A.shape[1])
             return int(np.prod(shape)) * element_size
@@ -4002,7 +3999,7 @@ def prepare_saving(
     pass
 
     if output_dtype is None: output_dtype = _get_dtype(dtype_from_config(model.config))
-    # output_dtype is interpolated into generated source; raise, not assert (stripped by -O).
+    # output_dtype is interpolated into generated source; raise, since -O strips asserts.
     if output_dtype not in (torch.float32, torch.float16, torch.float64, torch.bfloat16):
         raise ValueError(f"Unsloth: Unsupported output dtype `{output_dtype}`.")
     assert(type(torch.bfloat16) is torch.dtype)
@@ -4082,11 +4079,11 @@ def _remove_quantization_config(config_path: Path):
     assert config_path.exists(), "Given config does not exist"
     with open(config_path, "r", encoding = "utf-8") as f:
         config = json.load(f)
-    # Strip quantization_config recursively: VLMs nest it; leftover load_in_4bit breaks reload.
+    # VLMs nest quantization_config; a leftover load_in_4bit breaks reload.
     def _strip_quantization_config(obj):
         removed = False
         if isinstance(obj, dict):
-            # BitNet online mode ternarizes bf16 weights at runtime, so it must keep its config (unsloth#2390).
+            # BitNet online mode ternarizes bf16 weights at runtime, so its config must stay (unsloth#2390).
             qc = obj.get("quantization_config")
             bitnet_online = isinstance(qc, dict) and qc.get("quant_method") == "bitnet" \
                 and qc.get("linear_class") == "autobitlinear" and qc.get("quantization_mode") == "online"
@@ -4124,7 +4121,7 @@ def _transformers_4_rope_keys(model_type, rope):
         return {"global_rope_theta": full.get("rope_theta") if isinstance(full, dict) else None,
                 "local_rope_theta": local_theta}
     if model_type.startswith(("gemma3", "olmo3")):
-        # One set per attention type; transformers 4 never scales the sliding one.
+        # transformers 4 never scales the sliding attention RoPE.
         if model_type.startswith("gemma3"): new["rope_local_base_freq"] = local_theta
         rope = rope.get("full_attention", rope)
     if not isinstance(rope, dict) or "rope_theta" not in rope: return new
@@ -4182,7 +4179,7 @@ def _remove_transformers_version(config_path: Path):
         return
     if "transformers_version" not in config:
         return
-    # Drop transformers_version only if <= 4.57.2 (4.57.2 crashes on it); if missing, >= 4.57.3 warns (issue 4996).
+    # transformers 4.57.2 crashes on this field; without it >= 4.57.3 asks for fix_mistral_regex (issue 4996).
     from packaging.version import Version as PackagingVersion
     try:
         if PackagingVersion(str(config["transformers_version"])) > PackagingVersion("4.57.2"):
@@ -4195,10 +4192,10 @@ def _remove_transformers_version(config_path: Path):
     pass
 pass
 
-# transformers drops mtp.* on load, so exports keep a stale MTP head; llama.cpp, vLLM break.
+# transformers drops mtp.* on load; a stale MTP declaration breaks llama.cpp and vLLM.
 MTP_CONFIG_KEY = "mtp_num_hidden_layers"
 
-# Qwen3.5 writes `model.language_model.mtp.*`, older Qwen2-VL naming is `language_model.model.mtp.*`.
+# Qwen3.5 writes `model.language_model.mtp.*`, older Qwen2-VL naming `language_model.model.mtp.*`.
 _MTP_TENSOR_RE = re.compile(r"^(?:(?:model|language_model)\.)*mtp\.")
 
 
@@ -4207,7 +4204,7 @@ def is_mtp_tensor_name(name):
 
 
 def _checkpoint_tensor_names(folder):
-    """Returns None for "unknown", not "no tensors": callers must then leave the config alone."""
+    """None means unknown, not "no tensors": callers must then leave the config alone."""
     folder = Path(folder)
     if not folder.is_dir():
         return None
@@ -4232,7 +4229,6 @@ def _checkpoint_tensor_names(folder):
             except Exception:
                 return None
         if pattern.endswith(".bin"):
-            # Not worth unpickling just to list names; exports are safetensors.
             return None
         names = []
         for part in parts:
@@ -4245,7 +4241,7 @@ def _checkpoint_tensor_names(folder):
     return None
 
 
-# DeepSeek-V3/GLM store the MTP head as layers.N past num_hidden_layers; repair skips those.
+# DeepSeek-V3 and GLM store the MTP head as layers.N past num_hidden_layers.
 _LAYER_INDEX_RE = re.compile(r"^(?:(?:model|language_model)\.)*layers\.(\d+)\.")
 
 
@@ -4293,7 +4289,7 @@ def mtp_head_is_present(tensor_names, config = None, container = None):
 
 
 def _mtp_config_containers(config):
-    """Keep the nested shapes in sync with `_sync_gguf_nextn_layer_config` in `mlx/utils.py`."""
+    """Keep the nested shapes in sync with `_sync_gguf_nextn_layer_config` in mlx/utils.py."""
     if not isinstance(config, dict):
         return []
     thinker = config.get("thinker_config")
@@ -4315,7 +4311,7 @@ def _mtp_config_containers(config):
 
 
 def _config_is_writable(config_path) -> bool:
-    """os.access(W_OK) returns True as root even for 0444, so the mode is checked too."""
+    """os.access(W_OK) is True for root even on 0444, so the mode is checked too."""
     if not os.access(config_path, os.W_OK):
         return False
     try:
@@ -4351,7 +4347,7 @@ def reconcile_mtp_config(save_directory, tensor_names = None):
 
         for container in containers:
             container.pop(MTP_CONFIG_KEY, None)
-        # Staged then os.replace: a failed dump (full disk) must not leave a half-written config.
+        # Staged, then os.replace: a failed dump must not leave a truncated config.
         directory = os.path.dirname(config_path) or "."
         if not _config_is_writable(config_path):
             # os.replace only needs a writable directory, so it would replace a read-only config.json.
@@ -4362,7 +4358,7 @@ def reconcile_mtp_config(save_directory, tensor_names = None):
             dir = directory,
         )
         try:
-            # mkstemp creates the file at 0600, which would make the export unreadable to other users.
+            # mkstemp creates the file at 0600, so restore the original config mode.
             try:
                 os.chmod(staged_path, stat.S_IMODE(os.stat(config_path).st_mode))
             except OSError:
@@ -4447,7 +4443,7 @@ def is_hf_sharded_safetensors(filenames: list[str]) -> bool:
 
     parsed = [(m.group(1), m.group(2), m.group(3)) for m in matches]
 
-    # Shard and total padding may differ (DeepSeek-OCR), so padding is not checked.
+    # Shard and total padding is not compared: DeepSeek-OCR's differs.
 
     prefixes, _, totals = zip(*parsed)
     return len(set(prefixes)) == 1 and len(set(totals)) == 1
@@ -4490,7 +4486,7 @@ pass
 
 
 def _read_export_base_config(model_name, token, model, source_is_loaded_repo = False, commit = None):
-    # Repo code re-runs only for the exact repo (and Hub commit) that the load trusted.
+    # Repo code re-runs only for the exact repo (and Hub commit) the load trusted.
     from transformers import AutoConfig
     try:
         pinned = {"revision": commit} if commit else {}
@@ -4499,7 +4495,7 @@ def _read_export_base_config(model_name, token, model, source_is_loaded_repo = F
         if not (source_is_loaded_repo and _loaded_with_trust_remote_code(model)): raise
         commit = None if os.path.isdir(model_name) else _trusted_code_commit(model)
         if commit is None and not os.path.isdir(model_name): raise
-    # No code_revision: transformers pins only code in this repo to `revision`, not cross-repo auto_map code.
+    # No code_revision: transformers must not pin cross-repo auto_map code to this repo's `revision`.
     return AutoConfig.from_pretrained(model_name, token = token, trust_remote_code = True, revision = commit)
 pass
 
@@ -4606,7 +4602,7 @@ pass
 
 
 def _restore_checkpoint_config_keys(config_path, source, config_class, carried = ()):
-    """Weights keep the checkpoint's layout and llama.cpp reads its keys, so restore its config.json (#14916)."""
+    """Restore a repo-code checkpoint's config keys, which llama.cpp and its own code read (#14916)."""
     config_path = Path(config_path)
     if not isinstance(source, dict) or "auto_map" not in source or not config_path.exists(): return False
     try:
@@ -4629,7 +4625,7 @@ pass
 
 
 def _restore_source_model_type(config_path, model_type):
-    # Repo-code configs write their class `model_type`; vLLM needs the checkpoint's (#3911).
+    # Repo-code configs write their class `model_type` (`DeepseekOCR`); vLLM needs the checkpoint's (#3911).
     if model_type is None or not config_path.exists(): return
     try:
         with open(config_path, "r", encoding = "utf-8") as f:
@@ -4703,7 +4699,7 @@ def _carry_over_vocab_size(base_config, trained_config):
     if trained_vocab_size is None: return
     holders = [h for h in _text_configs(base_config) if h is not base_config]
     base_vocab_size = getattr(base_config, "vocab_size", None)
-    # A top level that differs from the text vocab is a different vocabulary (Ovis2) and must not be changed.
+    # A top level that differs from the text vocab is a different vocabulary (Ovis2 lm_head): leave it alone.
     if base_vocab_size is not None and all(
         getattr(holder, "vocab_size", base_vocab_size) == base_vocab_size for holder in holders
     ):
@@ -4718,7 +4714,7 @@ def _carry_over_vocab_size(base_config, trained_config):
         if per_layer_rows is not None and getattr(holder, "vocab_size_per_layer_input", None) is not None:
             holder.vocab_size_per_layer_input = per_layer_rows
     pass
-    # vLLM only biases recorded alignment rows, so the records go with the resized vocab.
+    # vLLM only biases recorded pad rows, so the records go with the resized vocab.
     _carry_over_vocab_pad_records(base_config, trained_config)
     if _config_vocab_size(base_config) != trained_vocab_size:
         warnings.warn(
@@ -4731,7 +4727,7 @@ pass
 
 
 def _rotary_ignored_rope_scaling(model, rope):
-    """Whether the rotary trained without the config's RoPE scaling, so exporting it would change the model."""
+    """Whether the model's rotary trained without the config's RoPE scaling, so exporting it would change the model."""
     rope = rope if isinstance(rope, dict) else {}
     rope_type = rope.get("rope_type") or rope.get("type")
     for module in model.modules():
@@ -4762,7 +4758,7 @@ pass
 
 
 def _carry_over_rope_scaling(base_config, trained_config, model):
-    # The loader sets RoPE scaling and the widened window in memory only; the base config lacks them.
+    # The loader sets RoPE scaling and the widened window on the in-memory config only, not the base checkpoint's.
     from copy import deepcopy
     source, target = _rope_config_holder(trained_config), _rope_config_holder(base_config)
     # transformers 5 keeps RoPE in rope_parameters (rope_scaling aliases it); 4.x in rope_scaling.
@@ -4783,16 +4779,16 @@ pass
 
 
 def _shard_name_stays_inside(name):
-    """Judged under POSIX and Windows rules both, since the index may be opened on another machine."""
+    """Whether `name` stays under its directory by both POSIX and Windows rules, as exports move between them."""
     if not isinstance(name, str) or not name:
         return False
     if "\x00" in name:
         # `os.path.exists` raises ValueError on NUL.
         return False
     if ntpath.splitdrive(name)[0]:
-        # `ntpath.isabs("C:..\\x")` is False and normpath keeps `C:` ahead of the `..`.
+        # `ntpath.isabs("C:..\\x")` is False and normpath keeps `C:` ahead of the `..`, so reject any drive.
         return False
-    # Windows trims trailing spaces and periods, so `.. .` opens as `..`; a bare rstrip would accept it.
+    # Windows trims trailing spaces and periods, so `.. .` opens as `..`; a plain rstrip would miss that.
     def _as_windows_opens_it(component):
         if component and not (set(component) - {".", " "}):
             _dots = component.count(".")
@@ -4808,9 +4804,9 @@ def _shard_name_stays_inside(name):
             if _module.isabs(_candidate):
                 return False
             if _candidate[:1] in ("\\", "/"):
-                # Rooted but drive-relative: `ntpath.isabs` may say False, yet it lands at the drive's root.
+                # Rooted but drive-relative: `ntpath.isabs` can say False, yet it lands at the current drive's root.
                 return False
-            # Normalise the candidate on its own: a prefix test against a stand-in root is collidable.
+            # Normalise the candidate alone: a prefix test on a stand-in root can be fooled by a sibling of its name.
             _normalized = _module.normpath(_candidate)
             if _normalized in (_module.curdir, _module.pardir):
                 return False
@@ -4820,16 +4816,21 @@ def _shard_name_stays_inside(name):
 
 
 def _has_directory_component(name):
-    """Checks both separator rules: POSIX `os.path.dirname` sees no directory in a backslash path."""
+    """Whether `name` puts its shard in a subdirectory, under EITHER separator rule.
+
+    Judged the same way the predicate that admitted the name judges: native
+    `os.path.dirname` sees no directory in `weights\\model.safetensors` on POSIX, which
+    would leave the export with neither a root shard nor an index naming the one it has.
+    """
     return bool(posixpath.dirname(name)) or bool(ntpath.dirname(name))
 
 
 def _reject_unsafe_shard_index(index_path):
-    """Returns the bytes it checked; export those, as the file can be swapped before a re-read."""
+    """Raise if weight_map escapes the directory; export the returned bytes, as the file can be swapped later."""
     try:
         with open(index_path, "rb") as file:
             raw = file.read()
-        # Not strict UTF-8: transformers reads the index in the locale encoding and would still follow it.
+        # surrogateescape, not strict: transformers reads in the locale encoding and could follow an index skipped here.
         index_data = json.loads(raw.decode("utf-8", errors = "surrogateescape"))
     except Exception:
         return None
@@ -4857,26 +4858,26 @@ def _resolves_inside(path, directory):
     resolved = os.path.realpath(path)
     root = os.path.realpath(directory)
     try:
-        # A `root + os.sep` prefix test is wrong at a filesystem root, where it becomes "//".
+        # Not a `root + os.sep` prefix test, which is wrong at a filesystem root ("//").
         return os.path.commonpath([resolved, root]) == root
     except ValueError:
         return False
 
 
 def _materialize_shard_that_resolves_outside(file_path, save_directory):
-    """Replace a shard linking out of `save_directory` with a copy: writing through corrupts shared HF cache blobs."""
+    """Replace a shard linking out of `save_directory` with a copy, else the in-place merge corrupts HF cache blobs."""
     if not _resolves_inside(os.path.dirname(file_path) or os.curdir, save_directory):
         # Materialising is a write, so it must not land in a directory that is not ours.
         return
     if not os.path.islink(file_path):
-        # Replacing the file cannot fix a symlinked parent; _assert_shard_is_inside refuses it later.
+        # An escape through a symlinked parent is refused later by _assert_shard_is_inside.
         return
     if _resolves_inside(file_path, save_directory):
         return
     target = os.path.realpath(file_path)
     if not os.path.isfile(target):
         return
-    # Never unlink first, as a failed copy would lose the link; mkstemp because the directory is untrusted.
+    # Copy beside, then os.replace: unlinking first loses the link on failure; mkstemp adds 8 name chars.
     _staging_directory = os.path.dirname(file_path) or os.curdir
     try:
         _name_max = os.pathconf(_staging_directory, "PC_NAME_MAX")
@@ -4929,7 +4930,7 @@ pass
 _REFRESH_DISK_MARGIN = 64 * 1024 * 1024
 
 def _check_disk_for_previous_export_refresh(save_directory, new_sizes):
-    """Shards are staged one at a time, so this needs the growth of the whole set plus the largest shard."""
+    """Refuse a re-export the disk cannot finish: it needs the set's growth plus the largest shard."""
     if not new_sizes:
         return
     try:
@@ -4956,8 +4957,8 @@ _PREVIOUS_EXPORT_METADATA_MAX = 64 * 1024 * 1024
 
 
 def _snapshot_previous_export_metadata(save_directory):
-    """{"files": {path: (bytes, mode) or link target}, "shards": entries}, or None (no rollback) if unreadable."""
-    # Absolute, as the rollback lists the folder holding the backup by absolute path.
+    """Returns {"files": {path: (bytes, mode) or link target}, "shards": set}, or None if unreadable (no rollback)."""
+    # Absolute, as the rollback derives its paths from the absolute backup dir.
     save_directory = os.path.abspath(save_directory)
     files = {}
     try:
@@ -4973,7 +4974,7 @@ def _snapshot_previous_export_metadata(save_directory):
             if os.path.getsize(path) > _PREVIOUS_EXPORT_METADATA_MAX:
                 return None
             with open(path, "rb") as f:
-                # Permission bits only: a planted setuid/setgid bit would become ours on restore.
+                # Permission bits only: a restored file is ours, so a planted setuid/setgid bit would become ours.
                 files[path] = (f.read(), os.stat(path).st_mode & 0o777)
         shards = set(_export_shard_entries(save_directory))
     except OSError:
@@ -4983,7 +4984,7 @@ pass
 
 
 def _export_shard_entries(save_directory):
-    # Never yields shards inside linked or .unsloth-* dirs.
+    # Shard files and links anywhere under the export; never inside linked or .unsloth-* dirs.
     for root, dirs, names in os.walk(save_directory):
         dirs[:] = [d for d in dirs if not d.startswith(".unsloth-")]
         for name in names:
@@ -4994,7 +4995,7 @@ pass
 
 
 def _keep_previous_export_shards(filenames, save_directory, new_sizes, metadata = {"files" : {}, "shards" : None}, scratch = 0):
-    """Hard-link all previous shards or none, since a partial rollback is still mixed."""
+    """Hard-link all previous shards or none, so a failed refresh can restore them; a partial rollback is mixed."""
     if metadata is None:
         return {}
     try:
@@ -5030,11 +5031,13 @@ def _restore_previous_export_shards(kept):
     metadata = kept["metadata"]["files"]
     previous_shards = kept["metadata"].get("shards")
     if previous_shards is not None:
+        # Remove shards the refresh added beside the previous export.
         for path in list(_export_shard_entries(save_directory)):
             if path not in previous_shards:
                 os.remove(path)
     for name in os.listdir(save_directory):
         path = os.path.join(save_directory, name)
+        # Remove metadata the refresh added beside the previous export.
         if path not in metadata and not name.endswith(".safetensors") and \
                 not name.startswith(_PREVIOUS_EXPORT_PREFIX) and \
                 (os.path.islink(path) or os.path.isfile(path)):
@@ -5075,7 +5078,7 @@ pass
 
 
 def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False, int_pack_bits = None, dtype_of = None, has_key = None):
-    """Scales stay counted, so it never undercounts; `dtype_of` / `has_key` must see every shard."""
+    """Header-only dequantized shard size, never undercounted; `dtype_of` / `has_key` must see every shard."""
     length_of_header, header_metadata = _read_shard_header(file_path)
     if dtype_of is None:
         dtype_of = lambda k: (header_metadata.get(k) or {}).get("dtype") if k != "__metadata__" else None  # noqa: E731
@@ -5111,7 +5114,7 @@ pass
 
 
 def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, fp4_experts = False, int_pack_bits = None, fp8_cleanup = False, sources = None):
-    """Peak is earlier shards' growth plus the shard being written; FP8 cleanup needs all growth plus the largest."""
+    """Refuse a dequantizing merge the disk cannot finish, before any shard is rewritten."""
     element_size = torch.tensor([], dtype = output_dtype or torch.bfloat16).element_size()
     try:
         sources = sources or {}
@@ -5195,7 +5198,7 @@ _REMOTE_STALE_FILES = ("adapter_config.json", "adapter_model.safetensors", "adap
 
 
 def _remove_previous_remote_weights(hf_api, repo_id, filenames):
-    """Uploads only add files: a stale adapter or hf_quant_config.json would change how the merged weights load."""
+    """Uploads only add files, and a leftover adapter or hf_quant_config.json changes how transformers loads the repo."""
     keep = set(filenames)
     if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
         keep.add("model.safetensors.index.json")
@@ -5230,7 +5233,7 @@ pass
 
 
 def _resolve_hub_commit(repo_id, token):
-    # Pin one commit so a mid-export push cannot mix shards; None (unpinned) when offline or unreachable.
+    # One commit for every file, so a mid-export push cannot mix shards; None means unpinned.
     try:
         from huggingface_hub import HfApi
         return HfApi(token = token).model_info(repo_id).sha
@@ -5261,7 +5264,7 @@ pass
 
 
 def _ensure_shard_writable(file_path):
-    """A hard-linked shard gets a private copy first so the in-place merge never mutates the cache blob."""
+    """A hard-linked shard gets a private copy first so the in-place write never mutates the cache blob."""
     st = os.stat(file_path)
     # Permission bits only: never carry a setuid/setgid bit onto the private copy.
     mode = (st.st_mode & 0o777) | stat.S_IWUSR
@@ -5287,7 +5290,7 @@ pass
 
 
 def _assert_shard_is_inside(file_path, save_directory):
-    """Every write sink calls this. Check the parent too: os.replace never follows the last path component."""
+    """Every write sink calls this; the parent is checked too because os.replace does not follow a leaf link."""
     if _resolves_inside(os.path.dirname(file_path) or os.curdir, save_directory) and \
             _resolves_inside(file_path, save_directory):
         return
@@ -5301,7 +5304,7 @@ def _assert_shard_is_inside(file_path, save_directory):
 
 
 def _export_index_atomically(source_path, destination, payload, mode_from = None):
-    """os.replace swaps the directory entry; open or copy2 would follow a symlink and truncate its target."""
+    """os.replace swaps the entry; open(destination, "wb") would follow a symlink and truncate its target."""
     _fd, _staging = tempfile.mkstemp(
         dir = os.path.dirname(destination) or os.curdir, prefix = ".unsloth-index-",
     )
@@ -5372,7 +5375,6 @@ pass
 
 
 def _compressed_packed_format(model_name, token = None, commit = None):
-    """MXFP4 format name if every group is MXFP4, else the formats found; None if unpacked."""
     quant = _compressed_tensors_quantization_config(model_name, token, commit)
     if quant is None:
         return None
@@ -5420,7 +5422,7 @@ pass
 
 
 def _compressed_nvfp4_disk_view(save_directory, filenames, int_plan = None, sources = None):
-    """Keys and shapes after the NVFP4 rewrite; undecodable weights refuse here, before any shard changes."""
+    """A weight the NVFP4 rewrite cannot decode refuses here, before any shard changes."""
     int_plan = int_plan or dict(bases = {}, logical = {})
     sources = sources or {}
     keys, shapes = _compressed_int_disk_view(save_directory, filenames, int_plan, sources = sources)
@@ -5499,7 +5501,6 @@ pass
 
 
 def _pick_int_scheme(base, schemes, packed_shape, scale_shape, logical_shape, has_zero_point):
-    """The one config group whose args this tensor's layout agrees with; a tie or none refuses."""
     out_features, in_features = logical_shape
     found = {}
     for weights in schemes:
@@ -5701,7 +5702,7 @@ pass
 
 
 def _one_expert_lora_delta(holder, adapter, index):
-    """`get_delta_weight(adapter)[index]` in fp32 from one expert's factor slice; the full delta is too big."""
+    """Uses one expert's factor slice because the full delta is too big."""
     num = int(getattr(holder, "num_experts", 1) or 1)
     if num <= 1:
         return holder.get_delta_weight(adapter).detach().float()[index]
@@ -5904,7 +5905,7 @@ pass
 
 
 def _save_remote_code_files(model, save_directory):
-    """The config only writes its own file; ``trust_remote_code`` reload needs the modeling files too."""
+    """The config only writes its own file; `trust_remote_code` reload needs the modeling files too."""
     base = find_lora_base_model(model)
     if getattr(base, "_auto_class", None) is None:
         return
@@ -6025,7 +6026,7 @@ _FP8_SOURCE_FILE = "unsloth_fp8_source.json"
 
 
 def _fp8_artifact_source(model_name):
-    """A torchao FP8 copy must merge from its recorded source: reading it as 16-bit weights writes garbage."""
+    """A torchao FP8 copy must merge from its recorded source: its tensors read as 16-bit weights write garbage."""
     name = str(model_name)
     if not os.path.isdir(name):
         return model_name
@@ -6090,6 +6091,7 @@ pass
 
 
 @torch.inference_mode
+@fast_copies_to_ram()
 def merge_and_overwrite_lora(
     get_model_name,
     model,
@@ -6107,7 +6109,7 @@ def merge_and_overwrite_lora(
 ):
     # All Unsloth Zoo code licensed under LGPLv3
 
-    # "lora" falls through to a plain 16bit merge; warn, not raise, because the upstream caller defaults to it.
+    # "lora" falls through to a 16bit merge; warn, not raise, since the upstream caller defaults to this value.
     if isinstance(save_method, str) and save_method.strip().lower() == "lora":
         warnings.warn(
             "Unsloth: `save_method = \"lora\"` asks for the adapter, but this is the merge "
@@ -6141,7 +6143,7 @@ def merge_and_overwrite_lora(
             warnings.warn("Model is not a PeftModel (no Lora adapters detected). Skipping Merge. Please use save_pretrained() or push_to_hub() instead!")
             return None
         if loop_iteration == 0:
-            # Only on the first iteration, since MXFP4 gpt-oss might already have executed this.
+            # Only do on the first iteration since MXFP4 gpt-oss might already have executed this
             try:
                 model_name = model.config._name_or_path if without_adapter else get_model_name(model.config._name_or_path, load_in_4bit = False)
             except:
@@ -6150,7 +6152,7 @@ def merge_and_overwrite_lora(
             model_name = _merge_source_name(model_name, save_method)
         pass
 
-        # Pass `save_method` so an unreachable Hub cannot veto a 4bit merge, which uses the loaded weights.
+        # `save_method` goes in so an unreachable Hub cannot veto a 4bit merge, which never needs it.
         final_model_name, is_local_path, source_info, base_model_is_quantized, quant_type = determine_base_model_source(model_name, token, save_method)
         # For a 16bit merge of an FP8 base, prefer an existing 16bit sibling (e.g.
         # unsloth/GLM-5.2-FP8 -> unsloth/GLM-5.2) and merge LoRA onto full-precision
@@ -6198,7 +6200,7 @@ def merge_and_overwrite_lora(
             is_local_path = True
             print(f"Detected local model directory: {model_name}")
 
-            # consolidated.safetensors duplicates the proper shards and can OOM a T4, so keep it only as the sole file.
+            # Drop consolidated.safetensors when proper shards coexist (it duplicates them); keep it if it is the only file.
             _local_st = [f for f in os.listdir(model_name) if f.endswith(".safetensors")]
             _has_proper_shards = any(f != "consolidated.safetensors" for f in _local_st)
             for file in _local_st:
@@ -6216,7 +6218,7 @@ def merge_and_overwrite_lora(
                     with open(index_path, 'r', encoding = "utf-8") as f:
                         index_data = json.load(f)
                         if "weight_map" in index_data:
-                            # Filter escaping names, do not flatten: the basename of a nested shard is a path that does not exist.
+                            # Drop names that escape; do not flatten: a contained nested name is a real file, its basename is not.
                             indexed_files = {
                                 _name for _name in index_data["weight_map"].values()
                                 if _shard_name_stays_inside(_name)
@@ -6230,7 +6232,7 @@ def merge_and_overwrite_lora(
                                         max_size_in_bytes = max(max_size_in_bytes, file_size)
                                         total_size_in_bytes += file_size
                             else:
-                                # Stale shards the index does not list can have different shapes and fail with "Bad in-place call".
+                                # Drop shards the index does not reference: stale ones with other shapes raise "Bad in-place call".
                                 _indexed = {os.path.split(v)[-1] for v in index_data["weight_map"].values()}
                                 if _indexed and not set(safetensors_list).issubset(_indexed):
                                     _kept = [s for s in safetensors_list if s in _indexed]
@@ -6251,7 +6253,7 @@ def merge_and_overwrite_lora(
                 # Copied after the previous export snapshot below, so a rollback restores it too.
                 _local_tokenizer_model = tokenizer_model_path
         else:
-            # The listing is pinned to the commit of every fetch below, so shard names and sizes match the files.
+            # Pin the listing to the commit of the fetches below, so shard names and sizes match the files.
             try:
                 _hub_revision = _resolve_hub_commit(model_name, token)
                 file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
@@ -6270,10 +6272,11 @@ def merge_and_overwrite_lora(
                     action = f"listing the shards of `{model_name}`",
                 ) from e
 
-            # Stays None when the listing could be of another commit than the files.
+            # Files in the pinned commit; None when the listing could be of another commit than the files.
             if _hub_revision is not None:
                 _hub_files = {os.path.split(x["name"])[-1] for x in file_list}
 
+            # Drop consolidated.safetensors only when proper shards coexist.
             _hf_entries = [x for x in file_list if x["name"].endswith(".safetensors")]
             _hf_has_proper = any(
                 os.path.split(x["name"])[-1] != "consolidated.safetensors"
@@ -6300,7 +6303,7 @@ def merge_and_overwrite_lora(
                     max_size_in_bytes = max(_hub_shard_sizes.values())
                     total_size_in_bytes = sum(_hub_shard_sizes.values())
 
-            # Some repos ship a stale second shard set whose shapes differ: merging it raises "Bad in-place call".
+            # Drop shards the index does not reference: stale ones with other shapes raise "Bad in-place call".
             try:
                 _weight_map = {}
                 if _hub_files is None or "model.safetensors.index.json" in _hub_files:
@@ -6327,7 +6330,7 @@ def merge_and_overwrite_lora(
                             max_size_in_bytes   = max(max_size_in_bytes, _sz)
                             total_size_in_bytes += _sz
             except Exception:
-                # Best-effort: if the index cannot be fetched or parsed, keep the full shard list.
+                # Best-effort: without a readable index, keep the full shard list.
                 pass
 
         if not safetensors_list:
@@ -6379,7 +6382,7 @@ def merge_and_overwrite_lora(
         break
     pass
 
-    # Each shard sits beside its float32 copy while it is rewritten, which prepare_saving does not count.
+    # prepare_saving sizes untouched tensors at in-memory width, but every 16-bit tensor is widened to float32.
     if upcast_to_float32:
         _peak = _float32_merge_peak_bytes(
             total_size_in_bytes, max_size_in_bytes,
@@ -6393,9 +6396,9 @@ def merge_and_overwrite_lora(
                 f"volume, or use `output_dtype = None` for a 16-bit merge."
             )
 
-    # Config reads use the shard commit so they match the weights.
+    # Read configs at the shard commit, so they match the weights.
     _config_commit = None if is_local_path else _hub_revision
-    # Refuse before anything is written: an in-place export overwrites the source config.json.
+    # Check before any write: a refusal must leave the folder as it was.
     _ct_packed_format = _compressed_packed_format(model_name, token, _config_commit) if save_method == "merged_16bit" else None
     _ct_nvfp4_dequant, _ct_int_schemes = False, None
     if _ct_packed_format is not None and _ct_packed_format not in ("mxfp4-pack-quantized", "pack-quantized"):
@@ -6407,13 +6410,13 @@ def merge_and_overwrite_lora(
                 "and the packed tensors would be written unmerged. Nothing was written. Save the adapter "
                 "with `model.save_pretrained(...)` instead."
             )
-        # The FP8 rewrite also decodes NVFP4 and the FP8 layers beside it.
+        # The FP8 rewrite decodes NVFP4 and the FP8 layers beside it.
         _ct_nvfp4_dequant = True
         base_model_is_quantized, quant_type = True, "fp8"
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
-    # Read before config.json is rewritten: an in-place export would strip the block size.
+    # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
     _fp8_disk_quant = _compressed_tensors_quantization_config(model_name, token, _config_commit) if _ct_nvfp4_dequant else (
         _fp8_quant_config_on_disk(model_name, token)
         if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" else {}
@@ -6438,7 +6441,7 @@ def merge_and_overwrite_lora(
     _new_sizes = {}
     _previous_metadata = None
     if save_method not in ("merged_4bit", "forced_merged_4bit"):
-        # An earlier export's shard is already merged: keeping it would merge the LoRA twice.
+        # An earlier export's shard is already merged; reusing it would merge the LoRA twice.
         _stale_shards = set(_previous_export_shards(
             safetensors_list, save_directory, model_name if is_local_path else None,
         ))
@@ -6496,7 +6499,7 @@ def merge_and_overwrite_lora(
             print(f"Unsloth: Found skipped modules: {skipped_modules}. Updating config.")
             if not hasattr(merged_model.config, "quantization_config"):
                 merged_model.config.quantization_config = {}
-            # vLLM only sees the fused modules: without their aliases its weight shape assert fails.
+            # vLLM only sees the fused modules, so without their aliases it fails with a shape mismatch on load.
             merged_model.config.quantization_config["llm_int8_skip_modules"] = \
                 vllm_compatible_skip_modules(
                     skipped_modules,
@@ -6531,7 +6534,7 @@ def merge_and_overwrite_lora(
 
     _per_layer_rows = None
     if save_method == "merged_16bit":
-        # Not model.config: under text_only it is the nested text config, but the weights keep VLM prefixes (#969).
+        # Use the checkpoint's config: a text-only config beside VLM weights re-initializes tensors on reload (#969).
         try:
             base_config = _read_export_base_config(
                 model_name, token, model,
@@ -6571,7 +6574,7 @@ def merge_and_overwrite_lora(
         if upcast_to_float32:
             _mark_config_float32(Path(save_directory) / "config.json")
         _save_remote_code_files(model, save_directory)
-        # #5410: keep trained eos / sampling defaults on reload.
+        # Keep trained eos / sampling defaults on reload (#5410).
         try:
             gen_cfg = getattr(model, "generation_config", None)
             if gen_cfg is None:
@@ -6584,7 +6587,7 @@ def merge_and_overwrite_lora(
         from transformers import AutoConfig
         model_config = AutoConfig.from_pretrained(
             model_name,
-            token = token,  # None cannot read a gated or private base
+            token = token,  # needed to read a gated or private base
             trust_remote_code = False,
         )
         model_config.save_pretrained(save_directory)
@@ -6607,18 +6610,18 @@ def merge_and_overwrite_lora(
     copied_tokenizer_model_from_cache = False
     _base_has_tokenizer_model = _hub_files is None or "tokenizer.model" in _hub_files
     is_hf_sharded = is_hf_sharded_safetensors(safetensors_list)
-    # A loader cannot find a lone nested shard without its index.
+    # A lone nested shard needs its index too, or loaders cannot find it.
     _has_nested_shard = any(_has_directory_component(_f) for _f in safetensors_list)
     safe_tensor_index_files = ["model.safetensors.index.json"] if (len(safetensors_list) > 1 or is_hf_sharded or _has_nested_shard) else []
 
     _ct_mxfp4_dequant = _ct_packed_format == "mxfp4-pack-quantized"
     _ct_dequant = _ct_mxfp4_dequant or _ct_int_schemes is not None
 
-    # The original index lists scale keys, so it is stale after MXFP4/FP8 dequantization and is regenerated.
+    # The original index lists scale keys, so it goes stale on dequant; FP8 dequantizes only on merged_16bit.
     _is_quant_dequant = (
         base_model_is_quantized and quant_type == "mxfp4" and save_method != "mxfp4"
     ) or (base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit") or _ct_dequant
-    # Filtering the in-memory list is not enough: a later from_pretrained joins the raw weight_map values.
+    # Validate the raw index itself: a later from_pretrained joins its weight_map values to paths.
     _validated_index_bytes = None
     if is_local_path:
         _local_index_path = os.path.join(model_name, "model.safetensors.index.json")
@@ -6634,7 +6637,7 @@ def merge_and_overwrite_lora(
                 if os.path.exists(local_index_path):
                     _index_destination = os.path.join(save_directory, "model.safetensors.index.json")
                     try:
-                        # Covers both payloads; `samefile` follows links as `copy2` did.
+                        # Covers both payloads; `samefile` follows links.
                         if os.path.exists(_index_destination) and \
                                 os.path.samefile(local_index_path, _index_destination):
                             raise shutil.SameFileError
@@ -6672,7 +6675,7 @@ def merge_and_overwrite_lora(
         pass
     pass
 
-    # Merge each shard straight from its source, without copying it first, unless UNSLOTH_MERGE_SINGLE_PASS=0.
+    # Write each shard once from its source; nested names, output links or UNSLOTH_MERGE_SINGLE_PASS=0 keep a copy.
     _fp8_only = base_model_is_quantized and quant_type == "fp8" and not _ct_int_schemes and not _ct_mxfp4_dequant
     _single_pass_merge = (
         save_method == "merged_16bit"
@@ -6689,7 +6692,7 @@ def merge_and_overwrite_lora(
         return not os.path.islink(output_path) and not os.path.isdir(output_path)
 
     _replaced_shards = []
-    # Outside low disk mode a failed refresh restores the previous export, when the disk can hold both.
+    # Outside low disk mode a failed refresh restores the previous export when the disk can hold both.
     _previous_export = _keep_previous_export_shards(
         sorted(_stale_shards), save_directory, _new_sizes, _previous_metadata,
         # Splitting writes a shard's pieces beside it before removing it.
@@ -6753,28 +6756,28 @@ def merge_and_overwrite_lora(
 
         final_safetensors_list = []
 
-        _reset_moe_merge_state()  # #5410
+        _reset_moe_merge_state()
 
         for filename in ProgressBar(safetensors_list, desc = "Unsloth: Preparing safetensor model files"):
             file_path = os.path.join(save_directory, filename)
-            # Overwrite unless it is the source; decide before materialising, which would break a link to the source.
+            # Decided before materialising: a link to the base shard is the source and must not be copied twice.
             local_file_path = os.path.join(model_name, filename) if is_local_path else None
             _replace_from_local = is_local_path and os.path.exists(local_file_path) and not (
                 os.path.exists(file_path) and os.path.samefile(file_path, local_file_path)
             )
             _replace_from_hub = not copied_all_from_cache and not is_local_path and filename in _stale_shards
-            # Both replacements `os.replace` the directory entry and never follow a linked leaf.
+            # Both replacements `os.replace` the entry, never following a linked leaf: a link in a contained parent is safe.
             _replaces_link_entry = (_replace_from_local or _replace_from_hub) and \
                 os.path.islink(file_path) and \
                 _resolves_inside(os.path.dirname(file_path) or os.curdir, save_directory)
             if not _replaces_link_entry:
                 _materialize_shard_that_resolves_outside(file_path, save_directory)
-                # Check before the copy: `makedirs` and `copy2` would follow a linked output component outside.
+                # Must run before the copy: `makedirs` and `copy2` would follow a linked output component outside.
                 _assert_shard_is_inside(file_path, save_directory)
             if _replace_from_local and _defers_copy(filename):
                 _deferred_sources[filename] = local_file_path
             elif _replace_from_local:
-                # A nested name may have no parent directory here yet.
+                # A nested name has no parent here yet, so the copy would raise FileNotFoundError.
                 os.makedirs(os.path.dirname(file_path), exist_ok = True)
                 _copy_file_from_source(local_file_path, os.path.dirname(file_path), os.path.basename(file_path))
                 print(f"Copied {filename} from local model directory")
@@ -6852,11 +6855,11 @@ def merge_and_overwrite_lora(
         final_safetensors_list = renumber_safetensor_files(final_safetensors_list, save_directory)
 
     is_final_safetensors_list_sharded = is_hf_sharded_safetensors(final_safetensors_list)
-    # FP8 dequant drops companion scale keys, so a sharded index must be rebuilt. Mirrors the dequant conditions.
+    # FP8 dequant drops companion scale keys, so a sharded index must be rebuilt too.
     _quant_dequant_index = (
         base_model_is_quantized and quant_type == "mxfp4" and save_method != "mxfp4"
     ) or (base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit") or _ct_dequant
-    # from_pretrained looks only at the root, so even a single nested shard needs an index.
+    # from_pretrained does not find a nested single shard without a root index; read off the FINAL list.
     _final_has_nested_shard = any(_has_directory_component(_f) for _f in final_safetensors_list)
     regenerate_index = (_quant_dequant_index or needs_splitting) and (len(final_safetensors_list) > 1 or is_final_safetensors_list_sharded or _final_has_nested_shard) and save_method != "mxfp4"
     weight_map = {}
@@ -6870,7 +6873,7 @@ def merge_and_overwrite_lora(
     _merge_tie_word_embeddings = bool(
         getattr(_merge_base_model.config, "tie_word_embeddings", False)
     )
-    # FP8 block dequant needs the block size for partial final blocks; capture it before merge16bit strips it.
+    # Block size for partial final FP8 blocks; captured before merge16bit strips the config.
     _merge_weight_block_size = None
     # DeepSeek-V4.1: expert_dtype "fp4" means int8-packed e2m1 experts.
     _merge_fp4_experts = str(_fp8_disk_quant.get("expert_dtype", None) or "").lower() == "fp4"
@@ -6909,7 +6912,7 @@ def merge_and_overwrite_lora(
             f"for model_type={getattr(getattr(_merge_base_model, 'config', None), 'model_type', '?')}."
         )
 
-    # Native mxfp4 save does not write LoRAs on packed tensors. Read before the FP8 pre-rewrite clears quant_type.
+    # Native mxfp4 save does not write a LoRA on a packed tensor. Read before the FP8 pre-rewrite clears quant_type.
     _count_packed_mxfp4 = not (base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4")
 
     # Decoded per shard in the merge loop, so low-disk upload still streams.
@@ -6928,7 +6931,7 @@ def merge_and_overwrite_lora(
     if _ct_nvfp4_dequant:
         _disk_view = _compressed_nvfp4_disk_view(save_directory, final_safetensors_list, _int_rewrite, sources = _deferred_sources)
 
-    # Refuse a partial merge before any shard is mutated: the FP8 pre-rewrite below can dequantize every shard.
+    # Must run before the FP8 pre-rewrite below, which mutates every shard, to refuse a partial merge.
     _check_lora_merge_is_complete(
         save_directory, final_safetensors_list, lora_weights, _merge_model_class_name,
         tie_word_embeddings = _merge_tie_word_embeddings,
@@ -6955,7 +6958,7 @@ def merge_and_overwrite_lora(
         _int_rewrite = None
 
     _decoded_by_merge, _decode_block_size = set(), None
-    # The dense FP8 rewrite cannot fuse per-expert adapters: dequantize to 16bit first, then merge them.
+    # The dense FP8 rewrite cannot fuse per-expert adapters, so dequantize to 16bit before merging them.
     if (base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit"
             and any(isinstance(k, str) and (".experts" in k or ".moe" in k) for k in lora_weights)):
         if UNSLOTH_ENABLE_LOGGING:
@@ -6986,20 +6989,21 @@ def merge_and_overwrite_lora(
                 sources = _deferred_sources,
             )
         _drop_resolved_fp8_scales_after_rewrite(save_directory, _decoded_first, _prerewrite_fp8_keys)
-        # The disk has one tensor per expert, but the model loads stacks (Gemma 4).
+        # One tensor per expert on disk, but the model loads stacks (Gemma 4).
         stack_per_expert_weights(save_directory, _decoded_first, _merge_base_model)
+        # Model is now 16bit on disk; merge expert LoRA via the standard (non-quantized) path.
         base_model_is_quantized = False
         quant_type = None
         _merge_weight_block_size = None
     pass
 
-    # An FP8 scale can sit in a sibling shard: index and low-disk upload must wait for the scale cleanup.
+    # An FP8 scale may sit in a sibling shard: index and low-disk upload wait for the cross-shard cleanup.
     _fp8_post_cleanup = base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit"
-    # Capture before the loop rewrites to 16bit, so scale cleanup anchors on weights that were actually FP8.
+    # Captured before the loop rewrites them to 16bit: scale cleanup anchors on weights that were FP8.
     _fp8_prerewrite_keys = _collect_fp8_weight_keys(save_directory, final_safetensors_list, _deferred_sources) if _fp8_post_cleanup else set()
     _defer_low_disk = low_disk_space_usage and push_to_hub and _fp8_post_cleanup
 
-    # The in-place rewrite misses trained tensors absent from the base. merged_16bit only: mxfp4 stays packed.
+    # merged_16bit only: a seeded 16bit head beside packed mxfp4 or native-quant tensors would not reload.
     _seeded_head_keys = _seed_unbacked_trained_tensors(
         save_directory, final_safetensors_list, lora_weights, _merge_model_class_name,
         output_dtype = output_dtype, tie_word_embeddings = _merge_tie_word_embeddings,
@@ -7011,11 +7015,11 @@ def merge_and_overwrite_lora(
         _carry_over_trained_head_config(save_directory, model, _merge_model_class_name)
         # config.json was uploaded before the head existed, and low-disk mode skips the final folder upload.
         if push_to_hub: upload_items("config.json")
-        # The index was copied, and may have been uploaded, before the seeding.
+        # The index may already be uploaded without the seeded keys.
         if _add_keys_to_index(save_directory, _seeded_head_keys) and push_to_hub:
             upload_items("model.safetensors.index.json")
     elif save_method == "merged_16bit" and _has_trained_classifier(model):
-        # A head the base already holds is rewritten in place, but its labels and size still come from training.
+        # A head the base already holds is rewritten in place, but its labels and size come from training.
         _carry_over_trained_head_config(save_directory, model)
         if push_to_hub: upload_items("config.json")
 
@@ -7091,7 +7095,6 @@ def merge_and_overwrite_lora(
         if upcast_to_float32 and not regenerate_index:
             _widened_total_size += _shard_tensor_bytes(file_path)
 
-        # Build the weight_map before low disk mode deletes the file.
         if regenerate_index and not _fp8_post_cleanup:
             with safe_open(file_path, framework = "pt", device = "cpu") as f:
                 for key in f.keys():
@@ -7103,7 +7106,7 @@ def merge_and_overwrite_lora(
         pass
     pass
 
-    # Runs after every shard is rewritten, because FP8 scales can cross shards.
+    # Runs after every shard is rewritten: an FP8 scale can sit in a sibling shard.
     if _fp8_post_cleanup:
         for _removed_key in _drop_resolved_fp8_scales_after_rewrite(save_directory, final_safetensors_list, _fp8_prerewrite_keys):
             safetensor_keys_seen.discard(_removed_key)
@@ -7144,7 +7147,7 @@ def merge_and_overwrite_lora(
     pass
 
     if save_method == "merged_16bit":
-        # ModelOpt's marker would make 16-bit weights load as FP8 / NVFP4. Removed only now: a refused merge needs it.
+        # ModelOpt's marker makes 16-bit weights load as FP8 / NVFP4. Drop it last: a refused in-place merge needs it.
         (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok = True)
 
     # A copied index still carries the 16-bit base's total_size.
@@ -7180,7 +7183,7 @@ def merge_and_overwrite_lora(
         upload_items()
 
 
-    # Count only LoRA modules backed by a saved tensor; len(lora_weights) over-counts unbacked targets.
+    # Count only LoRA modules backed by a saved tensor: len(lora_weights) over-counts unbacked targets.
     _base = find_lora_base_model(model)
     effective_loras = _count_backed_lora_modules(
         lora_weights,
@@ -7291,7 +7294,7 @@ def _try_copy_all_from_cache(
     defer = None,
     deferred: Optional[dict] = None,
 ) -> bool:
-    """Names copied so far go to `copied`; names `defer` accepts go to `deferred` as source paths, uncopied."""
+    """Names copied so far are appended to `copied`; names `defer` accepts go into `deferred` as source paths."""
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     if not hf_cache_dir or not filenames_to_check:
@@ -7536,7 +7539,7 @@ pass
 
 
 def normalize_safe_serialization(safe_serialization):
-    """None means safetensors; peft and transformers would treat it as falsy and write a pickle (unsloth#1792)."""
+    """`None` is falsy to PEFT and transformers and would write a pickle, so map it to True (unslothai/unsloth#1792)."""
     return True if safe_serialization is None else safe_serialization
 pass
 
@@ -7752,7 +7755,7 @@ def get_original_model_id(local_path: str):
 pass
 
 def _renamings_to_conversion_mapping(transforms):
-    """Plain one-to-one renamings only: a converter that splits, concatenates or permutes is no key substitution."""
+    """A converter that splits, concatenates or permutes has no meaning as a key substitution, so it is skipped."""
     mapping = {}
     for transform in transforms or ():
         sources = getattr(transform, "source_patterns", None)
@@ -7775,7 +7778,6 @@ _MERGE_MODEL_CLASSES = {}
 
 
 def _model_classes_named(model_class_name):
-    """The class being merged, else the `transformers` class of this name, then any in `transformers_modules`."""
     import sys
     exact = _MERGE_MODEL_CLASSES.get(model_class_name)
     if isinstance(exact, type):
@@ -7801,7 +7803,7 @@ pass
 
 
 def _registry_checkpoint_conversion_mapping(model_class_name):
-    """Transformers 5 registry renames by class name, then `model_type`; {} if the registry or entry is missing."""
+    """Not version-gated: a missing registry or entry yields `{}`."""
     try:
         from transformers.conversion_mapping import get_checkpoint_conversion_mapping
     except Exception:
@@ -7823,7 +7825,7 @@ def _registry_checkpoint_conversion_mapping(model_class_name):
 pass
 
 
-# Must match _QWEN3_ASR_PACKAGE_KEY_MAPPING, a key_mapping Transformers does not register.
+# Renames must match _QWEN3_ASR_PACKAGE_KEY_MAPPING, a key_mapping Transformers does not register.
 _LOADER_CHECKPOINT_CONVERSION_MAPPINGS = {
     "Qwen3ASRForConditionalGeneration": {
         r"^thinker\.audio_tower\.proj1\.": "model.multi_modal_projector.linear_1.",
@@ -7836,7 +7838,7 @@ _LOADER_CHECKPOINT_CONVERSION_MAPPINGS = {
 
 
 def _get_checkpoint_conversion_mapping(model_class_name):
-    """Without the registry fallback, pre-5 flat checkpoints of composite models fail to merge silently (#5290)."""
+    """Without the Transformers 5 registry fallback, pre-5 flat composite checkpoints fail to merge silently (#5290)."""
     for model_class in _model_classes_named(model_class_name):
         # DeepSeek-V4.1 loads a foreign layout; its renames are stated here for the merge.
         mapping = getattr(model_class, '_unsloth_checkpoint_conversion_mapping', None) or \
@@ -7863,7 +7865,7 @@ def detect_keys_format(keys_to_check, forward_mapping):
     for key in keys_to_check:
         if not isinstance(key, str): continue
 
-        # A key matching both patterns counts as new only, so overlaps are not double counted.
+        # A key matching both patterns counts as new, so overlaps are not double counted.
         matched_new = any(r.match(key) for r in new_regex_compiled)
         matched_old = any(r.match(key) for r in old_regex_compiled)
 
@@ -7882,7 +7884,7 @@ def detect_keys_format(keys_to_check, forward_mapping):
 pass
 
 def _safetensor_module_key(sf):
-    """Strips .weight, then a trailing .linear (Gemma4 ClippableLinear); None for non-.weight keys."""
+    """LoRA module path a .weight key backs; a trailing .linear (Gemma4 ClippableLinear) is stripped."""
     if not isinstance(sf, str) or not sf.endswith(".weight"):
         return None
     module_key = sf[: -len(".weight")]
@@ -7892,7 +7894,7 @@ def _safetensor_module_key(sf):
 pass
 
 def _build_valid_prefixes(keys_set, count_packed_mxfp4 = True):
-    """Parent prefixes of merge-backing tensors, so _lora_key_has_backing avoids an O(N) scan per key."""
+    """Parent prefixes of merge-backing tensors, so MoE descendant checks are O(1) and not a scan per key."""
     valid_prefixes = set()
     for s in keys_set:
         if not isinstance(s, str):
@@ -7919,7 +7921,7 @@ def _lora_key_has_backing(key, keys_set, count_packed_mxfp4 = True, valid_prefix
         return True
     if count_packed_mxfp4 and (key + "_blocks") in keys_set and (key + "_scales") in keys_set:
         return True                                          # mxfp4 packed (dequantized on save)
-    if ".experts" in key or ".moe" in key:
+    if ".experts" in key or ".moe" in key:                   # fused / per-expert MoE
         base = key.replace(".base_layer", "")
         # Per-expert Linear MoE (gpt-oss bnb-4bit) is backed by the fused gate_up_proj / down_proj.
         _pe = re.match(r"^(.*\.experts)\.(gate_up_projs|down_projs)\.\d+$", base)
@@ -7937,7 +7939,7 @@ def _lora_key_has_backing(key, keys_set, count_packed_mxfp4 = True, valid_prefix
             base.replace(".mlp.experts", ".block_sparse_moe.experts"),
         ):
             cands.add(b)
-            # The merge maps <experts>.<e>.<proj>.weight onto a fused-named key, so per-expert descendants back it.
+            # A fused-named key is also backed by its per-expert descendants, which the merge maps onto it.
             for suf in (".gate_up_proj", ".down_proj"):
                 if b.endswith(suf):
                     cands.add(b[: -len(suf)])
@@ -7959,7 +7961,7 @@ def _lora_key_has_backing(key, keys_set, count_packed_mxfp4 = True, valid_prefix
 pass
 
 def _build_reversed_key_index(safetensor_keys):
-    """Sorted (reversed key, position) pairs and keys; None means the caller keeps the linear scan."""
+    """Returns None unless keys are plain str in a list/tuple/set/frozenset; the caller then scans linearly."""
     if type(safetensor_keys) not in (list, tuple, set, frozenset):
         return None
     keys = safetensor_keys if type(safetensor_keys) in (list, tuple) else list(safetensor_keys)
@@ -7973,7 +7975,7 @@ def _build_reversed_key_index(safetensor_keys):
 pass
 
 def _is_key_prefix(prefix, k):
-    """Prefix must end a path component, except that "model.*" may land on "*language_model.*"."""
+    """Prefix must end a path component, so not "pre_" + "classifier"; "model.*" may land on "*language_model.*"."""
     return prefix.endswith(".") or k.startswith("model.")
 pass
 
@@ -7994,12 +7996,12 @@ def _indexed_prefix_candidates(index, keys, k):
 pass
 
 def _component_signature(parts):
-    """Votes need equal component multisets, so pairs with different signatures never vote."""
+    """Paths with different component multisets can never vote, so this buckets them apart."""
     return tuple(sorted(p for p in parts if p))
 pass
 
 def _infer_prefix_and_remap(lora_weights, safetensor_keys):
-    """Remap LoRA keys onto safetensor keys; returns None if nothing was remapped."""
+    """Remap LoRA keys onto safetensor keys by inferred prefix; None if nothing was remapped."""
     if not safetensor_keys:
         return None
 
@@ -8015,10 +8017,11 @@ def _infer_prefix_and_remap(lora_weights, safetensor_keys):
         if not isinstance(k, str):
             remapped[k] = v
             continue
-        # Gemma4 ClippableLinear stores its weight as .linear.weight.
+        # Gemma4 ClippableLinear stores .linear.weight.
         if (k + ".weight") in sf_key_set or (k + ".linear.weight") in sf_key_set:
             remapped[k] = v
             continue
+        # Also accept a .linear.weight shard (Gemma4), so a prefix-add onto it is not dropped.
         if not suffix_index_built:
             suffix_index, suffix_index_built = _build_reversed_key_index(safetensor_keys), True
         if suffix_index is not None and type(k) is str:
@@ -8041,7 +8044,7 @@ def _infer_prefix_and_remap(lora_weights, safetensor_keys):
     if unmatched_keys:
         from collections import Counter as _Counter2
         substitution_votes = _Counter2()
-        # Only reorderings of the same path components vote, so short suffixes cannot cross namespaces.
+        # Short suffixes are safe to seed: only a reordering of the same path components votes.
         sf_parts_by_suffix = defaultdict(list)
         for sf in safetensor_keys:
             module_key = _safetensor_module_key(sf)   # strips .weight and a trailing .linear
@@ -8071,13 +8074,13 @@ def _infer_prefix_and_remap(lora_weights, safetensor_keys):
                             break
                     lora_prefix = ".".join(k_parts[: -common_suffix_len]) + "." if common_suffix_len < len(k_parts) else ""
                     sf_prefix = ".".join(sf_parts[: -common_suffix_len]) + "." if common_suffix_len < len(sf_parts) else ""
-                    # sorted() equality is the multiset guard: only a true reordering seeds a vote.
+                    # Multiset guard: only the same components in a different order seed a vote.
                     if (lora_prefix and sf_prefix and lora_prefix != sf_prefix
                             and sorted(p for p in lora_prefix.split(".") if p)
                                 == sorted(p for p in sf_prefix.split(".") if p)):
                         substitution_votes[(lora_prefix, sf_prefix)] += 1
 
-        # Claim only an untaken on-disk target, so a vision key can't overwrite a language tensor.
+        # Claim only a free on-disk target, so an unmatched vision key can't overwrite a language tensor.
         if substitution_votes:
             remaining_unmatched = list(unmatched_keys)
             applied_prefixes = set()
@@ -8103,7 +8106,7 @@ def _infer_prefix_and_remap(lora_weights, safetensor_keys):
     from collections import Counter as _Counter
     common_prefix = _Counter(inferred_prefixes).most_common(1)[0][0] if inferred_prefixes else None
 
-    # Strip only generic wrappers: stripping a semantic namespace could merge vision onto a language tensor.
+    # Strip only generic wrappers: stripping vision_tower could merge an adapter onto a language tensor.
     if unmatched_keys:
         _WRAPPER_COMPONENTS = {"model", "base_model", "module"}
         still_unmatched = []
@@ -8128,7 +8131,7 @@ def _infer_prefix_and_remap(lora_weights, safetensor_keys):
     if not changed:
         return None
 
-    # Prefix only onto a real backing tensor; otherwise keep the key so the merge skips it.
+    # Prefix only onto a real backing tensor, so the merge skips unbacked targets.
     for k, v in unmatched_keys:
         if (
             common_prefix is not None and isinstance(k, str)
@@ -8144,7 +8147,7 @@ def _infer_prefix_and_remap(lora_weights, safetensor_keys):
 
 def _convert_lora_keys_to_safetensor_format(
     lora_weights,
-    safetensor_keys,     # keys from the current shard only
+    safetensor_keys,     # keys from the CURRENT shard only
     model_class_name="PreTrainedModel"
 ):
     import re
@@ -8157,7 +8160,7 @@ def _convert_lora_keys_to_safetensor_format(
             return remapped
         return defaultdict(lora_weights.default_factory, lora_weights)
 
-    # Keep every source per target: hunyuan_vl renames both `^model\.vit` and `^vit` onto model.vision_tower.
+    # Keep every source per target: `hunyuan_vl` maps `^model\.vit` and `^vit` onto `model.vision_tower`.
     reverse_mapping = collections.OrderedDict()
     for pattern, replacement in forward_mapping.items():
         literal = _pattern_literal_prefix(pattern)
@@ -8181,7 +8184,7 @@ def _convert_lora_keys_to_safetensor_format(
         applied_conversion_for_this_key = False
 
         if lora_key_format_assumed == "new" and shard_key_format == "old":
-            # Prefer a source the shard backs: the first match may give a prefix the checkpoint does not use.
+            # With several sources, prefer one the shard backs; the first match may be a prefix it does not use.
             backed_key = _reverse_renamed_backed_key(
                 converted_key_for_lookup, reverse_mapping, shard_key_set, shard_valid_prefixes,
             )
@@ -8203,7 +8206,7 @@ def _convert_lora_keys_to_safetensor_format(
             and not _lora_key_has_backing(converted_key_for_lookup, shard_key_set,
                                           valid_prefixes = shard_valid_prefixes)
         ):
-            # detect_keys_format misses unanchored renamings (bailing_hybrid), so "new" shards may hold old names.
+            # detect_keys_format misses unanchored renamings (bailing_hybrid), so "new" may still hold old names.
             backed_key = _reverse_renamed_backed_key(
                 converted_key_for_lookup, reverse_mapping, shard_key_set, shard_valid_prefixes,
             )
@@ -8263,7 +8266,12 @@ pass
 
 
 def _pattern_literal_prefix(pattern):
-    """Literal text a regex matches at its start, or ''; leading lookarounds are dropped, escapes unescaped."""
+    """The literal text a regex matches at its start, or `''` if it has none.
+
+    Zero-width groups are dropped (Qwen2.5-VL renames via a literal behind a lookbehind on
+    Transformers 5.4/5.5), and an escape contributes its character: `^backbone\\.` must yield
+    `backbone.`, or `model.encoder...` becomes `backboneencoder...` and the adapter is lost.
+    """
     if not isinstance(pattern, str): return ""
     text = pattern.lstrip("^")
     while True:
@@ -8298,7 +8306,7 @@ pass
 
 def _splice_unbacked_with_inference(converted, mapped_from_original, lora_weights,
                                     safetensor_keys, key_set = None, valid_prefixes = None):
-    """Prefix inference places only keys the mapping left unbacked: Qwen2.5-VL needs both to keep both towers."""
+    """Qwen2.5-VL needs both: the mapping or the inference alone can lose a tower."""
     if key_set is None:
         key_set = {key for key in safetensor_keys if isinstance(key, str)}
     if valid_prefixes is None:
@@ -8345,16 +8353,17 @@ pass
 
 def _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
                       count_packed_mxfp4 = True):
-    """Converted keys the merge can write; shared with the seeding pass so both agree."""
+    """Converted keys the merge can write; the seeding pass shares this so both agree."""
     valid_prefixes = _build_valid_prefixes(safetensor_keys_seen, count_packed_mxfp4 = count_packed_mxfp4)
 
     def _backed(key):
         if not isinstance(key, str):
             return False
+        # all backing cases mirror the merge loop via the shared helper.
         if _lora_key_has_backing(key, safetensor_keys_seen, count_packed_mxfp4 = count_packed_mxfp4, valid_prefixes = valid_prefixes):
             return True
-        if tie_word_embeddings and key.endswith("lm_head"):    # tied: merged onto embed_tokens
-            # Mirrors the merge: match from the on-disk embed prefix, bridging only a leading model.
+        if tie_word_embeddings and key.endswith("lm_head"):
+            # Mirror the merge: lm_head folds onto an on-disk embed_tokens only if that embed is not a target.
             for sf in safetensor_keys_seen:
                 if not (isinstance(sf, str) and sf.endswith("embed_tokens.weight")):
                     continue
@@ -8391,7 +8400,7 @@ pass
 
 
 def _lora_target_logical_shape(lora_stats):
-    """Uses feature counts first: a quantized layer's packed weight.shape would disable the check."""
+    """(out, in) from feature counts: a quantized layer's packed weight.shape would be wrong."""
     module = getattr(lora_stats, "module", None)
     if module is None: return None
     out_features = getattr(module, "out_features", None)
@@ -8406,7 +8415,7 @@ pass
 
 
 def _prefix_deletion_candidates(key):
-    """Never deletes the last two components: they identify the layer, so without them anything could match."""
+    """Never deletes the last two components: they identify the layer, or anything would match."""
     parts = key.split(".")
     limit = max(len(parts) - 2, 0)
     for i in range(limit):
@@ -8419,7 +8428,7 @@ pass
 
 
 def _disk_module_shapes(save_directory, safetensors_list, sources = None):
-    """Reads every shard and returns raw keys too: module paths drop biases and mxfp4 pairs."""
+    """Returns raw keys too (module paths drop biases and mxfp4 pairs); must read every shard."""
     keys, shapes = set(), {}
     for filename in safetensors_list or ():
         path = (sources or {}).get(filename) or os.path.join(save_directory, filename)
@@ -8431,7 +8440,7 @@ def _disk_module_shapes(save_directory, safetensors_list, sources = None):
                     keys.add(key)
                     module_key = _safetensor_module_key(key)
                     if module_key is None:
-                        # Mxfp4 _blocks (rank 3): width is G * B * 2, two 4-bit values per byte.
+                        # Mxfp4 _blocks (rank 3 only): width is G * B * 2, two 4-bit values per byte.
                         if key.endswith("_blocks") and (key[: -len("_blocks")] + "_scales") in file_keys:
                             packed_key = key[: -len("_blocks")]
                             try:
@@ -8462,7 +8471,7 @@ pass
 
 def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                              tie_word_embeddings = False, count_packed_mxfp4 = True):
-    """Targets whose weight is on disk under another prefix; the count check misses them (#5290)."""
+    """LoRA targets whose weight is on disk under another prefix; the count check misses them (#5290)."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, disk_keys, model_class_name = model_class_name,
     )
@@ -8499,7 +8508,7 @@ _TOWER_WORDS = frozenset((
 
 
 def _tower_words(prefix_parts):
-    # Match whole name components: a substring test misses `vit` / `clip` towers.
+    # Whole name components (`model.vit`, `vision_tower`): a substring test misses `vit` / `clip` towers.
     tokens = re.split(r"[._]", ".".join(prefix_parts).lower())
     return frozenset(token for token in tokens if token in _TOWER_WORDS)
 pass
@@ -8507,7 +8516,7 @@ pass
 
 def _renamed_lora_counterparts(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                                tie_word_embeddings = False, count_packed_mxfp4 = True):
-    """If no LoRA target is placed, finds those whose weight is on disk under another prefix, not omitted towers."""
+    """Finds LoRA weights stored under another prefix, only when no target is placed; omitted towers stay exempt."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, disk_keys, model_class_name = model_class_name,
     )
@@ -8573,7 +8582,7 @@ pass
 def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights,
                                   model_class_name, tie_word_embeddings = False,
                                   count_packed_mxfp4 = True, disk = None, sources = None):
-    """Run before any staged shard is touched; on a push, config.json and the tokenizer are already uploaded."""
+    """Must run before any staged shard is touched; on a push, config.json and the tokenizer are already uploaded."""
     disk_keys, disk_module_shapes = disk or _disk_module_shapes(save_directory, safetensors_list, sources = sources)
     unresolved = _unresolved_lora_targets(
         lora_weights,
@@ -8591,7 +8600,7 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
     ]
     total_lora_modules = len(lora_keys)
     if unresolved:
-        # Refuses at any size unless the env var overrides it: a threshold would hide a small under-merge.
+        # Refuses at any size, since a threshold would hide a small under-merge; an env var overrides the refusal.
         message = _format_partial_merge_error(unresolved, model_class_name, total_lora_modules)
     elif total_lora_modules and disk_keys and _renamed_lora_counterparts(
         lora_weights, disk_keys, disk_module_shapes, model_class_name,
@@ -8629,7 +8638,7 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
 pass
 
 
-# Backbone tensors: gemma3 ties its embeddings, so a seeded `lm_head.weight` would have no slot.
+# Backbone tensors: seeding a tied `lm_head.weight` would put a key in the export with no slot for it.
 _NEVER_SEEDED = ("lm_head", "embed_tokens")
 
 
@@ -8691,15 +8700,15 @@ def _seed_unbacked_trained_tensors(save_directory, safetensors_list, lora_weight
     tensors = _unbacked_trained_tensors(lora_weights, shard_keys, model_class_name,
                                         tie_word_embeddings = tie_word_embeddings)
     if not tensors: return {}
-    # The merge can't change a seeded key's dtype, so cast here.
+    # Merge can't change a seeded key's dtype, so cast here or it stays the lone fp32 tensor.
     if output_dtype is not None:
         tensors = {key : tensor.to(output_dtype) for key, tensor in tensors.items()}
 
-    # Smallest shard, because the rewrite byte-copies everything it does not replace.
+    # Smallest shard, since the rewrite byte-copies everything it does not replace.
     target = min(sizes, key = sizes.get)
     path = os.path.join(save_directory, target)
 
-    # Adding a key rewrites the shard through a temp copy that must fit on disk; refuse rather than drop the head.
+    # Adding a key rewrites the shard through a temp copy that must fit; refuse rather than drop the head.
     needed = sizes[target] + sum(t.numel() * t.element_size() for t in tensors.values())
     margin = 64 * 1024 * 1024
     try: free_bytes = shutil.disk_usage(save_directory).free
@@ -8768,7 +8777,7 @@ pass
 
 
 def _carry_over_trained_head_config(save_directory, model, model_class_name = None):
-    """The exported config comes from the base checkpoint, but a seeded head comes from the trained model."""
+    """The config comes from the base checkpoint, but a seeded head's architecture and labels do not."""
     config_path = Path(save_directory) / "config.json"
     if not config_path.exists(): return
     trained_config = getattr(model, "config", None)
@@ -8825,7 +8834,7 @@ except ImportError:
     _HUB_DISABLED_REPO_ERRORS = ()
 
 try:
-    # LocalEntryNotFoundError subclasses EntryNotFoundError, so catch it ahead of the absent set.
+    # LocalEntryNotFoundError subclasses EntryNotFoundError, so it must be caught ahead of the absent set.
     from huggingface_hub.errors import LocalEntryNotFoundError
     _HUB_DOWNLOAD_UNREACHABLE_ERRORS = (LocalEntryNotFoundError,)
 except ImportError:
@@ -8848,14 +8857,14 @@ except ImportError:
 _SINGLE_SEGMENT_REJECTION = re.compile(r"single[\s\-_]?segment|namespace/name", re.IGNORECASE)
 
 def _hub_addresses_typed_model_uris():
-    """Whether resolve_path maps `models/`: it uses parse_hf_uri only from huggingface_hub 1.16, not 1.15."""
+    """Probes what `resolve_path` uses: huggingface_hub 1.15 has `parse_hf_uri` but does not delegate to it."""
     try:
         from huggingface_hub import constants
         if "models/" in tuple(constants.REPO_TYPES_URL_PREFIXES.values()):
             return True
     except Exception:
         pass
-    # Only where resolve_path delegates to the URI parser.
+    # Only where resolve_path delegates to the URI parser; check the code object, not source.
     try:
         code = HfFileSystem.resolve_path.__code__
         referenced = set(code.co_names)
@@ -8871,16 +8880,16 @@ pass
 
 
 def _as_hub_addressed(model_name):
-    """The repo id as `HfFileSystem` addresses it, without the `hf://` scheme or `@rev` suffix."""
+    """Shared so `_is_hub_repo_id` and `_is_single_segment_id_rejection` cannot disagree on the repo id."""
     name = str(model_name)
     explicit_uri = name.startswith("hf://")
     if explicit_uri: name = name[len("hf://"):]
-    # Only an explicit hf:// strips the slash: a bare outputs/model/ is a local directory.
+    # Only an explicit hf:// strips the trailing slash: a bare outputs/model/ is a local directory.
     if explicit_uri: name = name.rstrip("/")
-    # Bare models/ is usually a local directory; without the parser's mapping, stripping would probe another repo.
+    # Bare models/ is usually a local dir; without the parser mapping, stripping would probe another repo.
     if explicit_uri and name.startswith("models/") and _hub_addresses_typed_model_uris():
         name = name[len("models/"):]
-    # Split @ only if the part before has at most one slash; 0.36.2 answers gpt2 for gpt2@main.
+    # Split @ only if the part before has at most one slash; otherwise it is part of a path.
     if "@" in name:
         repo_id = name.split("@", 1)[0]
         if repo_id.count("/") <= 1: name = repo_id
@@ -8889,6 +8898,7 @@ pass
 
 
 def _hub_repo_and_revision(model_name):
+    """An `@` still in the repo id is part of the name, so there is no revision to report."""
     repo_id = _as_hub_addressed(model_name)
     if "@" in repo_id:
         return repo_id, None
@@ -8899,7 +8909,7 @@ def _hub_repo_and_revision(model_name):
 pass
 
 def _is_single_segment_id_rejection(model_name, e):
-    """True only for "this version cannot address a single segment id"."""
+    """True only when this huggingface_hub version cannot address a single segment id."""
     if type(e) is not ValueError: return False        # a subclass is a transport failure
     # Count slashes after normalisation: hf://gpt2 is a single-segment id too.
     if _as_hub_addressed(model_name).count("/") != 0: return False
@@ -8917,7 +8927,7 @@ _HUB_ABSENT_ERRORS = (
 ) + _HUB_INVALID_ID_ERRORS + _HUB_DISABLED_REPO_ERRORS
 
 def _is_hub_repo_id(model_name):
-    """False for a plain filesystem path; single segment names pass, since `gpt2` is a canonical repo."""
+    """False for a plain filesystem path; single segment names like `gpt2` are canonical repos and must pass."""
     name = _as_hub_addressed(model_name)
     # ls addresses only namespace/name, so deeper paths or ./ ~/ prefixes are filesystem paths.
     if name.count("/") > 1: return False
@@ -8931,7 +8941,7 @@ def _is_hub_repo_id(model_name):
 pass
 
 def _gated_repo_cause(e):
-    """`HfFileSystem.ls` wraps GatedRepoError in a FileNotFoundError, so the type alone does not reveal it."""
+    """`HfFileSystem.ls` raises FileNotFoundError for a gated repo, with the GatedRepoError in `__cause__`."""
     seen = set()
     while e is not None and id(e) not in seen:
         if isinstance(e, GatedRepoError): return e
@@ -8959,7 +8969,7 @@ def _hub_unreachable_error(model_name, e, action = None, mistaken_for = "a missi
 pass
 
 def _index_subfolder_shards(weight_map):
-    """Shards a root index maps into subfolders (as Cosmos3 does), or None unless all are nested and stay inside."""
+    """Shard names a root index maps into subfolders (e.g. Cosmos3), or None unless all are nested and stay inside."""
     if not isinstance(weight_map, dict) or not weight_map: return None
     shards = {v.replace("\\", "/") for v in weight_map.values() if isinstance(v, str)}
     if len(shards) != len(set(weight_map.values())): return None
@@ -8968,7 +8978,7 @@ def _index_subfolder_shards(weight_map):
 
 
 def _hub_index_subfolder_shards(model_name, root_listing, token = None, revision = None):
-    """Transport errors propagate for the caller to classify."""
+    """{shard: size} if no root safetensors and the root index maps into subfolders, else {}; transport errors raise"""
     names = {os.path.basename(x["name"]) for x in root_listing}
     if any(n.endswith(".safetensors") for n in names) or "model.safetensors.index.json" not in names:
         return {}
@@ -8995,6 +9005,7 @@ def _hub_index_subfolder_shards(model_name, root_listing, token = None, revision
 
 
 def _local_index_subfolder_shards(directory):
+    """Shards a local root index maps into subfolders, if the root has no safetensors and all exist, else []."""
     try:
         if any(f.endswith(".safetensors") for f in os.listdir(directory)): return []
         with open(os.path.join(directory, "model.safetensors.index.json"), "r", encoding = "utf-8") as f:
@@ -9006,14 +9017,14 @@ def _local_index_subfolder_shards(directory):
 
 
 def check_hf_model_exists(model_name, token=None):
-    """Only an absent or inaccessible repo may answer False; transport failures must raise."""
+    """False only for an absent, inaccessible or safetensors-free repo; transport failures must raise."""
     if not _is_hub_repo_id(model_name): return False
     try:
         file_list = HfFileSystem(token=token).ls(model_name, detail=True)
         if any(x["name"].endswith(".safetensors") for x in file_list): return True
         return bool(_hub_index_subfolder_shards(model_name, file_list, token))
     except _HUB_ABSENT_ERRORS as e:
-        # Return False so a local copy wins; warn on a gated cause, since the repo may not be absent.
+        # Returns False so a local copy wins; a gated cause is warned about, since the repo is not absent.
         gated = _gated_repo_cause(e)
         if gated is not None: _warn_gated_repo(model_name, gated)
         return False
@@ -9029,7 +9040,7 @@ def check_hf_model_exists(model_name, token=None):
 pass
 
 def _hub_repo_weights_without_safetensors(model_name, token = None):
-    """Diagnosis only: None whenever unanswerable, so the caller's original message stands."""
+    """Weight files of a repo without safetensors; diagnosis only, so None whenever unanswerable."""
     if not _is_hub_repo_id(model_name): return None
     try:
         file_list = HfFileSystem(token = token).ls(model_name, detail = True)
@@ -9140,7 +9151,6 @@ def check_local_model_exists(model_path):
 pass
 
 def _offline_cached_snapshot(model_name):
-    """The cached `main` snapshot directory of `model_name` under HF_HUB_OFFLINE, else None."""
     try:
         from huggingface_hub import constants, try_to_load_from_cache
         if not constants.HF_HUB_OFFLINE or not _is_hub_repo_id(model_name): return None
@@ -9151,14 +9161,13 @@ def _offline_cached_snapshot(model_name):
 pass
 
 def _is_fp8_quant_config(quant_config):
-    """True for dense 8-bit FP8 to dequantize on a 16bit merge; not mxfp8/mxfp4 or sub-8-bit floats."""
+    """True for dense 8-bit FP8 to dequantize on a 16bit merge; excludes microscaling and sub-8-bit floats."""
     if not isinstance(quant_config, dict):
         return False
     method = str(quant_config.get("quant_method", "")).lower()
-    # Dense FP8 method, but not microscaling (mx* keep their own block scales).
     if "fp8" in method and not method.startswith("mx"):
         return True
-    # mxfp8 and NVFP4 can also declare float with num_bits 8, so their format markers are excluded first.
+    # mxfp8 and NVFP4 reuse type float with num_bits 8, so their format markers are excluded first.
     if method == "compressed-tensors":
         fmt = str(quant_config.get("format", "")).lower()
         if "mx" in fmt or "nvfp4" in fmt:
@@ -9175,14 +9184,14 @@ def _is_fp8_quant_config(quant_config):
             try:
                 num_bits = int(weights.get("num_bits", 8))
             except (TypeError, ValueError):
-                num_bits = 0  # malformed (null / non-int) -> do not classify as FP8
+                num_bits = 0  # malformed: do not classify as FP8
             if str(weights.get("type", "")).lower() == "float" and num_bits == 8:
                 return True
     return False
 pass
 
 def _load_quant_config_or_raise(config_path, model_name_or_path):
-    """An unreadable config must raise: treating it as unquantized would merge 16bit over quantized weights."""
+    """Raises on an unreadable config: assuming unquantized would merge 16bit over quantized weights."""
     try:
         with open(config_path, 'r', encoding = "utf-8") as f:
             return json.load(f)
@@ -9199,14 +9208,14 @@ def _load_quant_config_or_raise(config_path, model_name_or_path):
 pass
 
 def _fp8_block_size_on_disk(model_name_or_path, token = None):
-    """(rows, cols) fp8 block from the base config, else None; the scale-grid guess fails for ragged dims."""
+    """(rows, cols) from the base config, else None; guessing from the scale grid is wrong for ragged dims."""
     return _fp8_block_size_of(_fp8_quant_config_on_disk(model_name_or_path, token))
 pass
 
 def _fp8_block_size_of(quant):
     block = quant.get("weight_block_size")
     if block is None:
-        # compressed-tensors names the block per group.
+        # compressed-tensors names it per group; the loaded config object does not expose the groups.
         for group in (quant.get("config_groups") or {}).values():
             weights = group.get("weights") if isinstance(group, dict) else None
             block = weights.get("block_structure") if isinstance(weights, dict) else None
@@ -9221,7 +9230,7 @@ def _fp8_block_size_of(quant):
 pass
 
 def _fp8_quant_config_on_disk(model_name_or_path, token = None):
-    """The base config.json's fp8 quantization_config dict, else ModelOpt's hf_quant_config.json, else {}."""
+    """The base config.json's fp8 quantization_config, else ModelOpt's hf_quant_config.json, else {}."""
     try:
         is_quantized, quant_type = check_model_quantization_status(model_name_or_path, token)
     except Exception:
@@ -9244,16 +9253,16 @@ def _fp8_quant_config_on_disk(model_name_or_path, token = None):
 pass
 
 def check_model_quantization_status(model_name_or_path, token=None, local_ok=True):
-    """local_ok=False asks the Hub even if a local directory has this name; an unreadable config raises."""
+    """`local_ok = False` asks the Hub even when a local directory has that name; an unreadable config raises."""
     config = None
     if local_ok and os.path.exists(model_name_or_path) and os.path.isdir(model_name_or_path):
         config_path = os.path.join(model_name_or_path, "config.json")
         if os.path.exists(config_path):
             config = _load_quant_config_or_raise(config_path, model_name_or_path)
     else:
-        # Fetch and parse stay separate: JSONDecodeErrors are ValueErrors, so one handler would mix up their causes.
+        # Fetch and parse stay separate: JSONDecodeError is a ValueError, so one handler would confuse the two.
         from huggingface_hub import hf_hub_download
-        # hf_hub_download rejects `hf://org/name` and `org/name@dev`, so split off the repo id and revision.
+        # hf_hub_download rejects `hf://org/name` and `org/name@dev`, which would then read as unquantized.
         repo_id, revision = _hub_repo_and_revision(model_name_or_path)
         config_path = None
         try:
@@ -9272,7 +9281,7 @@ def check_model_quantization_status(model_name_or_path, token=None, local_ok=Tru
                 mistaken_for = "an unquantized model",
             ) from e
         except _HUB_ABSENT_ERRORS as e:
-            # No config means unquantized, unless access was refused: GatedRepoError subclasses RepositoryNotFoundError.
+            # An absent config means unquantized, but a gated repo also lands here and its config is unread, so raise.
             gated = _gated_repo_cause(e)
             if gated is not None:
                 _warn_gated_repo(model_name_or_path, gated)
@@ -9291,7 +9300,7 @@ def check_model_quantization_status(model_name_or_path, token=None, local_ok=Tru
         if config_path is not None:
             config = _load_quant_config_or_raise(config_path, model_name_or_path)
 
-    # ModelOpt FP8 checkpoints with only hf_quant_config.json are not detected here, so are not dequantized.
+    # ModelOpt FP8 with only hf_quant_config.json is not detected here, so a 16bit merge won't dequantize it.
     if config and "quantization_config" in config:
         quant_config = config["quantization_config"]
 
@@ -9301,15 +9310,15 @@ def check_model_quantization_status(model_name_or_path, token=None, local_ok=Tru
         elif isinstance(quant_config, dict) and _is_fp8_quant_config(quant_config):
             return (True, "fp8")
 
-        # The FP8 rewrite also unpacks NVFP4 weight_packed.
+        # NVFP4 takes the same dequantize-on-merge rewrite, which unpacks weight_packed.
         elif _is_nvfp4_compressed_tensors_config(quant_config):
             return (True, "fp8")
 
-        # MXFP8: fp8 weights with e8m0 1x32 scales, decoded by the FP8 rewrite.
+        # MXFP8: fp8 weights with e8m0 1x32 scales, decoded by the same FP8 rewrite.
         elif _is_mxfp8_compressed_tensors_config(quant_config):
             return (True, "fp8")
 
-        # LLM.int8: the FP8 rewrite decodes its codes too.
+        # LLM.int8: the FP8 rewrite decodes its codes too; reading them as 16bit weights breaks the merge.
         elif isinstance(quant_config, dict) and quant_config.get("load_in_8bit", False):
             return (True, "fp8")
 
@@ -9323,7 +9332,7 @@ def check_model_quantization_status(model_name_or_path, token=None, local_ok=Tru
 pass
 
 def _strip_fp8_suffix(model_name):
-    """Base name before the last FP8 marker (-FP8, -FP8-Dynamic, ...), else None."""
+    """Uses the last FP8 marker, so an `fp8` inside a path or base name is not mistaken for it."""
     low = str(model_name).lower()
     idx = max(low.rfind("-fp8"), low.rfind("_fp8"))
     if idx <= 0:
@@ -9332,7 +9341,7 @@ def _strip_fp8_suffix(model_name):
 pass
 
 def _sibling_content_reads_anonymously(model_name):
-    """Uses a HEAD: gated repos list publicly, and hf_hub_download may answer from a credentialed cache."""
+    """Gated repos list publicly and hf_hub_download may answer from the cache, so HEAD a file anonymously."""
     from huggingface_hub import get_hf_file_metadata, hf_hub_url
     repo_id, revision = _hub_repo_and_revision(model_name)
     try:
@@ -9341,7 +9350,7 @@ def _sibling_content_reads_anonymously(model_name):
         )
         return "public"
     except EntryNotFoundError:
-        # A missing-file answer proves anonymous access to the repo.
+        # A missing-file answer to an anonymous reader itself proves anonymous access.
         return "public"
     except (GatedRepoError, RepositoryNotFoundError, RevisionNotFoundError):
         return "restricted"
@@ -9350,12 +9359,12 @@ def _sibling_content_reads_anonymously(model_name):
 pass
 
 def _allow_restricted_fp8_sibling():
-    """Off by default so a broad token cannot be aimed at a repo the user did not request."""
+    """Off by default so a broad token cannot be aimed at an unrequested repo."""
     return os.environ.get("UNSLOTH_ALLOW_RESTRICTED_FP8_SIBLING") == "1"
 pass
 
 def _resolve_fp8_16bit_sibling(model_name, token=None):
-    """The existing, non-quantized 16bit sibling of an FP8 repo, else None."""
+    """The existing non-quantized 16bit sibling of an FP8 repo, else None."""
     base = _strip_fp8_suffix(model_name)
     if not base:
         return None
@@ -9365,11 +9374,11 @@ def _resolve_fp8_16bit_sibling(model_name, token=None):
         if local and not check_model_quantization_status(local)[0]:
             return local
     except RuntimeError:
-        # An unreadable local candidate says nothing about the Hub, so keep looking.
+        # An unusable local candidate says nothing about the Hub, so keep looking.
         local_rejected = True
     except Exception:
         return None
-    # Resolved without credentials by default, so a broader token cannot fold in weights nobody asked for.
+    # No credentials unless opted in: a broader token could fold in weights the requester cannot reach.
     opted_in = _allow_restricted_fp8_sibling()
     sibling_token = token if opted_in else False
     try:
@@ -9398,7 +9407,7 @@ def _resolve_fp8_16bit_sibling(model_name, token=None):
             )[0]:
                 return base
     except RuntimeError as e:
-        # An unreachable Hub does not mean there is no sibling, so warn before falling back to the FP8 weights.
+        # Unreachable is not the same as no sibling, so warn; None still works since the merge can dequantize FP8.
         warnings.warn(
             f"Unsloth: could not check the Hugging Face Hub for a 16bit sibling of "
             f"`{model_name}` ({e}). Merging onto the FP8 weights instead."
@@ -9409,17 +9418,16 @@ def _resolve_fp8_16bit_sibling(model_name, token=None):
     return None
 pass
 
-# These methods merge into the live PeftModel and never read base weights from disk.
+# These merge the live PeftModel and read the base directory only to size shards.
 _MERGES_FROM_LOADED_WEIGHTS = ("merged_4bit", "forced_merged_4bit")
 
-# The prefix identifies the set: two shards can declare the same total and belong to different sets.
+# The prefix is captured because two shard sets can declare the same total.
 _SHARD_NAME = re.compile(r"^(.+)-(\d+)-of-(\d+)\.safetensors$")
 
-# The one duplicate the merge drops by name rather than by index.
 _CONSOLIDATED = "consolidated.safetensors"
 
 def _local_snapshot_is_complete(local_path):
-    """True if the merge can read the whole base from here; an interrupted download leaves only some shards."""
+    """An interrupted download can miss shards, and merging it would export a model with missing layers."""
     # Every subfolder shard the root index names is on disk (Cosmos3).
     if _local_index_subfolder_shards(local_path): return True
     indexed = None
@@ -9443,14 +9451,14 @@ def _local_snapshot_is_complete(local_path):
     selected = _safetensors_the_merge_would_read(entries, indexed)
     if not _one_snapshot_on_disk(selected):
         return False
-    # The merge may not read what the index names, as it can drop consolidated.safetensors.
+    # The merge's own filters can disagree with the index, so check that it would read exactly the indexed files.
     if indexed is not None and set(selected) != indexed:
         return False
     return True
 pass
 
 def _safetensors_the_merge_would_read(entries, indexed = None):
-    """Must mirror the file selection in the local branch of `merge_and_overwrite_lora`, rules and order."""
+    """Must mirror the file selection in the local branch of `merge_and_overwrite_lora`, in the same order."""
     files = [entry for entry in entries if entry.endswith(".safetensors")]
     if any(name != _CONSOLIDATED for name in files):
         files = [name for name in files if name != _CONSOLIDATED]
@@ -9461,11 +9469,10 @@ def _safetensors_the_merge_would_read(entries, indexed = None):
     return files
 
 def _one_snapshot_on_disk(files):
-    """Two snapshots in one directory share tensor keys, so the merge could silently export the wrong copy."""
+    """The merge reads every file here, so a stale second snapshot could silently replace tensors."""
     if not files: return False
     if not _one_whole_shard_set(files): return False
     total = _shard_set_total(files)
-    # No numbered set: exactly one file. A numbered set: nothing beside it.
     return len(files) == (total if total is not None else 1)
 
 def _shard_set_total(names):
@@ -9476,7 +9483,7 @@ def _shard_set_total(names):
 pass
 
 def _one_whole_shard_set(names):
-    """Grouped by prefix and total, as shards of different sets can declare equal totals; unnumbered names pass."""
+    """Grouped by prefix and total: `model-00001-of-00002` and `backup-00002-of-00002` are different sets."""
     seen_by_set = {}
     for name in names:
         match = _SHARD_NAME.match(name)
@@ -9490,7 +9497,7 @@ def _one_whole_shard_set(names):
 pass
 
 def _local_base_completes_without_the_hub(quant_type, save_method, local_path):
-    """4bit merges never read base weights; FP8 under merged_16bit dequantizes the stored shards, so needs all."""
+    """4bit merges never read base weights; FP8 under merged_16bit needs every shard; all else needs the Hub."""
     if save_method in _MERGES_FROM_LOADED_WEIGHTS: return True
     if quant_type == "fp8" and save_method == "merged_16bit":
         return _local_snapshot_is_complete(local_path)
@@ -9498,7 +9505,7 @@ def _local_base_completes_without_the_hub(quant_type, save_method, local_path):
 pass
 
 def determine_base_model_source(model_name, token=None, save_method=None):
-    """Returns (name, is_local, source, is_quantized, quant_type); save_method is used only if Hub is unreachable."""
+    """`save_method` only decides whether a local quantized copy suffices when the Hub is unreachable."""
 
     # Local is checked first and needs no network, so an unreachable Hub must not fail it.
     local_path = check_local_model_exists(model_name)
@@ -9509,7 +9516,7 @@ def determine_base_model_source(model_name, token=None, save_method=None):
         try:
             local_is_quantized, local_quant_type = check_model_quantization_status(local_path)
         except RuntimeError as e:
-            # Try the Hub first; this error is raised below if nothing is found there.
+            # Drop the unreadable local candidate but keep its error, to raise if nothing else answers.
             local_config_error = e
             local_path = None
 
@@ -9519,13 +9526,13 @@ def determine_base_model_source(model_name, token=None, save_method=None):
     if local_path and local_is_quantized and local_quant_type == "mxfp4":
         return (local_path, True, "local_mxfp4", True, "mxfp4")
 
-    # An unreachable Hub raises unless the local weights are enough to finish the save.
+    # An unreachable Hub propagates unless the local weights can finish the save.
     hf_exists = False
     hf_is_quantized, hf_quant_type = None, None
     try:
         hf_exists = check_hf_model_exists(model_name, token)
         if hf_exists:
-            # A same-named local directory must not answer for the Hub repo; stubs of this function take two arguments.
+            # A same-named local directory must not answer for the Hub; pass local_ok only then, as stubs take two arguments.
             _ask_the_hub = {"local_ok": False} if os.path.isdir(str(model_name)) else {}
             hf_is_quantized, hf_quant_type = check_model_quantization_status(
                 model_name, token, **_ask_the_hub,
@@ -9546,7 +9553,7 @@ def determine_base_model_source(model_name, token=None, save_method=None):
         return (local_path, True, f"local_{local_quant_type}", True, local_quant_type)
 
     if local_config_error is not None:
-        # An unreadable local copy must raise, since callers would report it as not found.
+        # Returning nothing here would make callers report that the model was not found.
         raise local_config_error
     return (None, False, "", False, None)
 pass
@@ -9561,7 +9568,7 @@ def get_memory_stats():
         'available': cpu_mem.available,
         'used': cpu_mem.used,
         'percent': cpu_mem.percent,
-        'free': cpu_mem.available,  # Available is more accurate than free
+        'free': cpu_mem.available,
     }
 
     stats['gpus'] = []
@@ -9645,7 +9652,7 @@ def _choose_mxfp4_processing_strategy(blocks_tensor, scales_tensor):
             combined_score = calculate_combined_score(3.0, chunk_size)
 
             suitable_strategies.append({
-                'device_type': DEVICE_TYPE_TORCH,  # 'cuda' on ROCm (PyTorch alias)
+                'device_type': DEVICE_TYPE_TORCH,
                 'device_id': gpu['device_id'],
                 'rows_per_chunk': chunk_size,
                 'available_memory': gpu['free'] * GPU_SAFETY_FACTOR,
@@ -9714,7 +9721,7 @@ def _choose_mxfp4_processing_strategy(blocks_tensor, scales_tensor):
 
     for gpu in stats['gpus']:
         fallback_options.append({
-            'device_type': DEVICE_TYPE_TORCH,  # 'cuda' on ROCm (PyTorch alias)
+            'device_type': DEVICE_TYPE_TORCH,
             'device_id': gpu['device_id'],
             'available': gpu['free'] * GPU_SAFETY_FACTOR,
             'total_available': gpu['free']
@@ -9749,7 +9756,7 @@ def should_split_shards(is_t4, model_config, safetensors_list, max_size_in_bytes
         if model_config.model_type.lower() == 'gpt_oss':
             return True
 
-    # Split single-file models larger than 5GB to avoid OOM during the merge on T4.
+    # Avoids OOM during the merge on T4.
     MAX_SINGLE_SHARD_BYTES = 5 * 1024 * 1024 * 1024
     if len(safetensors_list) == 1 and max_size_in_bytes > MAX_SINGLE_SHARD_BYTES:
         return True
@@ -9783,7 +9790,7 @@ def split_safetensor_file(filename, save_directory, max_shard_size_gb=2):
             temp_file_path = os.path.join(save_directory, temp_filename)
             precreate_private_temp(temp_file_path, file_path)  # restricted weights stay private while written
             save_file(shard, temp_file_path, metadata={"format": "pt"})
-            keep_mode(temp_file_path, file_path)  # the split pieces keep the mode of the shard they replace
+            keep_mode(temp_file_path, file_path)
             temp_filenames.append(temp_filename)
 
             shard_size = sum(tensor.numel() * tensor.element_size() for tensor in shard.values())
@@ -9821,7 +9828,7 @@ def renumber_safetensor_files(file_list, save_directory):
 
     rename_pairs = list(zip(file_list, clean_names))
 
-    # Two passes: a single pass could overwrite a shard whose name is another shard's target.
+    # Two passes: one pass could overwrite a shard whose name is another's target before it moves.
     staged = []
     for old_name, new_name in rename_pairs:
         old_path = os.path.join(save_directory, old_name)
@@ -9897,7 +9904,6 @@ def _stream_rewrite_resized_shard(src_path, dst_path, header_metadata, length_of
             t = res_t[k]
             shape = list(t.shape)
             nbytes = src_nbytes = t.numel() * t.element_size()
-            # dtype is unchanged by a vocab resize; an appended key labels its own.
             dtype = _out_dtype(entry["dtype"]) if entry is not None else _SAFETENSORS_DTYPE_NAMES[t.dtype]
         else:
             shape = list(entry["shape"])
@@ -9966,7 +9972,7 @@ def _estimate_resized_shard_bytes(header_metadata, resized, length_of_header):
 
 
 def _inplace_rewrite_resized_shard(filename_original, header_metadata, resized):
-    # Low-disk fallback: needs no second copy on disk, but uses more RAM and is not atomic.
+    # Low-disk fallback: needs no transient second shard on disk, but uses more RAM and is not atomic.
     meta = header_metadata.get("__metadata__", None)
     tensors = {}
     with safe_open(filename_original, framework = "pt", device = "cpu") as f:
@@ -9977,7 +9983,7 @@ def _inplace_rewrite_resized_shard(filename_original, header_metadata, resized):
 
 
 def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, header_metadata, length_of_header, resized, cast_to = None):
-    # Replaces the shard atomically; needs disk room for a temporary copy.
+    # Needs disk room for a transient copy of the shard; the replace is atomic.
     max_retries = 5
     base_delay  = 0.2  # seconds
     try:
@@ -10056,15 +10062,48 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
                 pass
 
 
+def _on_an_ssd(fd):
+    """True only where Linux says so: a container's own file system or a network disk stays unknown."""
+    try:
+        device = os.fstat(fd).st_dev
+        disk = os.path.realpath(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")
+        if not os.path.isdir(disk + "/queue"): disk = os.path.dirname(disk)  # a partition
+        with open(disk + "/queue/rotational") as f: return f.read().strip() == "0"
+    except Exception:
+        return False
+
+
+def _in_page_cache(fd, start, size):
+    """Whether nearly all of the range can be read without the disk; False when it cannot be told."""
+    try:
+        file = os.fstat(fd)
+        if os.geteuid() not in (0, file.st_uid): return False  # mincore tells strangers that every page is there
+        start -= start % mmap.ALLOCATIONGRANULARITY
+        size = min(size, file.st_size - start)
+        if size <= 0: return True
+        with mmap.mmap(fd, size, flags = mmap.MAP_PRIVATE, prot = mmap.PROT_READ | mmap.PROT_WRITE, offset = start) as view:
+            pages = np.zeros(-(-size // mmap.PAGESIZE), dtype = np.uint8)
+            first = ctypes.c_char.from_buffer(view)
+            failed = ctypes.CDLL(None).mincore(
+                ctypes.c_void_p(ctypes.addressof(first)), ctypes.c_size_t(size), ctypes.c_void_p(pages.ctypes.data))
+            del first
+        return not failed and float((pages & 1).mean()) > 0.9
+    except Exception:
+        return False
+
+
 class _SinglePassShardWriter:
-    """Output equals copy-then-overwrite but is written once; a write behind the cursor is still correct."""
+    """Streams the source around `mm[a:b] = bytes` writes; a write behind the cursor is still correct."""
     _CHUNK = 64 * 1024 * 1024
+    _EARLY = 256 * 1024 * 1024
 
     def __init__(self, source_path, destination):
         self.source_path = str(source_path)
         self.destination = destination
         self._out = None
         self._staging = None
+        self._disk = self._syncing = self._ssd = None
+        self._synced = 0
         self._src = open(self.source_path, "rb")
         try:
             self.size = os.fstat(self._src.fileno()).st_size
@@ -10106,25 +10145,41 @@ class _SinglePassShardWriter:
                 remaining -= len(chunk)
         self._cursor = end
 
+    def _sync_early(self):
+        if self._cursor - self._synced < self._EARLY or not hasattr(os, "fdatasync"): return
+        if self._syncing is not None:
+            if not self._syncing.done(): return
+            self._syncing.result()  # the kernel reports a failed write once: here, not to the sync in `commit`
+        self._synced = self._cursor
+        if self._ssd is None: self._ssd = _on_an_ssd(self._out.fileno())
+        if not self._ssd and not _in_page_cache(self._src.fileno(), self._cursor, self._EARLY): return
+        if self._disk is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._disk = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "unsloth-shard-sync")
+        try:
+            self._syncing = self._disk.submit(os.fdatasync, self._out.fileno())
+        except RuntimeError:
+            self._syncing = None  # no thread to be had: `commit` syncs all of it
+
     def __setitem__(self, index, data):
         if not isinstance(index, slice) or index.step not in (None, 1):
             raise TypeError("Unsloth: a shard write takes a contiguous slice")
         start, stop = index.start, index.stop
-        data = memoryview(data).cast("B")
+        if not isinstance(data, Parts): data = memoryview(data).cast("B")
         if start is None or stop is None or start < 0 or stop > self.size or stop - start != data.nbytes:
             raise IndexError("Unsloth: shard write does not match the tensor's byte slot")
         try:
             self._copy_to(start)
             self._out.seek(start)
-            self._out.write(data)
+            for _, part in data if isinstance(data, Parts) else ((0, data),): self._out.write(part)
+            self._cursor = max(self._cursor, stop)
+            self._sync_early()
         except Exception as e:
             self._failed = e
             raise
-        self._cursor = max(self._cursor, stop)
         self._written.add((start, stop))
 
     def read_back(self, start, stop):
-        """The bytes an earlier write put in this slot, or None when the source still holds them."""
         if (start, stop) not in self._written: return None
         self._out.seek(start)
         data = bytearray(stop - start)
@@ -10133,24 +10188,25 @@ class _SinglePassShardWriter:
         return data
 
     def commit(self):
-        # A failed write must not be published: the shard would still hold a base tensor.
+        # Published after a failed write, the shard would hold a base tensor.
         if self._failed is not None: raise self._failed
         self._copy_to(self.size)
         self._out.flush()
+        if self._syncing is not None: self._syncing.result()
         os.fsync(self._out.fileno())
         self._out.close()
         self._src.close()
-        # Same metadata as copy2 + overwrite.
         shutil.copystat(self.source_path, self._staging)
         st = os.stat(self._staging)
         if self._written:
             os.utime(self._staging, ns = (st.st_atime_ns, time.time_ns()))
-        # Keep an existing output's mode, else a 0600 shard would take the base checkpoint's mode.
+        # Re-export keeps the earlier output's mode, else a shard the user restricted to 0600 may become 0644.
         keep_mode(self._staging, self.destination, source_mode = stat.S_IMODE(st.st_mode), add = stat.S_IWUSR)
         os.replace(self._staging, self.destination)
         self._staging = None
 
     def close(self):
+        if self._disk is not None: self._disk.shutdown()  # its sync must not meet a closed file
         for handle in (self._out, self._src):
             if handle is not None:
                 try: handle.close()
@@ -10178,7 +10234,7 @@ pass
 
 
 class _MergedShardReader:
-    """A merged tensor reads back merged, so a second LoRA adds to it; macOS safetensors misses mmap writes."""
+    """Merged tensors read back merged, so a second LoRA on one adds to the first instead of replacing it."""
     def __init__(self, file, writer):
         self._file = file
         self._writer = writer
@@ -10199,7 +10255,7 @@ pass
 
 
 def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key, tensor, output_dtype, required = False):
-    """`required` raises on a lost write, which would export an expert without its LoRA."""
+    """False when it could not write; `required` raises, as a lost expert write exports it without its LoRA."""
     try:
         if output_key not in header_metadata:
             if required: raise RuntimeError(f"Unsloth: {output_key} has no slot in the exported shard")
@@ -10213,9 +10269,11 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         expected_size = index_R - index_L
 
-        tensor_formatted = tensor.to(output_dtype).contiguous().cpu()
+        tensor_formatted = tensor.to(output_dtype).contiguous()
+        in_parts = tensor_formatted.is_cuda and isinstance(mm, _SinglePassShardWriter)
+        if not in_parts: tensor_formatted = to_ram(tensor_formatted)
 
-        tensor_bytes = tensor_formatted.untyped_storage().nbytes()
+        tensor_bytes = tensor_formatted.nbytes if in_parts else tensor_formatted.untyped_storage().nbytes()
 
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:
@@ -10223,11 +10281,10 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
             if required: raise RuntimeError(f"Unsloth: {output_key} needs {expected_size} bytes, but its merge has {tensor_bytes}")
             return False
 
-        # Zero-copy avoids doubling peak RAM; reshape(-1) because multi-dim assignment errors on some Pythons.
-        tensor_view = tensor_formatted.detach().reshape(-1).view(torch.uint8)
-        mm[index_L:index_R] = memoryview(tensor_view.numpy())
+        # Zero-copy: a bytes() copy doubles peak RAM; reshape(-1) as multi-dim assignment errors on some Pythons.
+        mm[index_L:index_R] = Parts(tensor_formatted) if in_parts else memoryview(
+            tensor_formatted.detach().reshape(-1).view(torch.uint8).numpy())
 
-        del tensor_view
         del tensor_formatted
         del tensor
 
