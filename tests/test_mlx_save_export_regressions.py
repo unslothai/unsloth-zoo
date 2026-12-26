@@ -123,16 +123,15 @@ def test_merged_16bit_save_fully_dequantizes_model(monkeypatch, tmp_path):
         calls["dequantize"] += 1
         return model
 
-    def fake_save_model(path, model, donate_model=False):
-        Path(path).mkdir(parents=True, exist_ok=True)
-        calls["donate_model"] = donate_model
+    def fake_save_model(path, model):
+        calls["saved"] = Path(path)
 
     def fake_save_config(config, path):
         calls["saved_config"] = config
         Path(path).write_text(json.dumps(config), encoding="utf-8")
 
     fake_mlx_lm_utils.dequantize_model = fake_dequantize_model
-    fake_mlx_lm_utils.save_model = fake_save_model
+    monkeypatch.setattr(mutils, "_save_model_files", fake_save_model)
     fake_mlx_lm_utils.save_config = fake_save_config
     fake_mlx_lm_utils.create_model_card = lambda path, hf_repo: None
     monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake_mlx_lm_utils)
@@ -146,7 +145,7 @@ def test_merged_16bit_save_fully_dequantizes_model(monkeypatch, tmp_path):
     assert calls["eval"] is True
     assert calls["fuse"] == [True]
     assert calls["dequantize"] == 1
-    assert calls["donate_model"] is False
+    assert calls["saved"] == tmp_path
     assert "quantization" not in calls["saved_config"]
     assert "quantization_config" not in calls["saved_config"]["nested"]
 
@@ -2135,9 +2134,7 @@ def test_save_merged_model_detects_nested_vlm_config(monkeypatch, tmp_path):
 
     fake_mlx_lm_utils = types.ModuleType("mlx_lm.utils")
     fake_mlx_lm_utils.dequantize_model = lambda model: model
-    fake_mlx_lm_utils.save_model = lambda path, model, donate_model=False: Path(
-        path
-    ).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(mutils, "_save_model_files", lambda path, model: None)
     fake_mlx_lm_utils.create_model_card = lambda path, hf_repo: None
     fake_mlx_lm_utils.save_config = lambda config, path: pytest.fail(
         "text save_config should not run"
