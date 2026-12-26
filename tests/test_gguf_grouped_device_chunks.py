@@ -228,7 +228,7 @@ def test_small_block_row_caps(cap, monkeypatch):
     for (t, trans_b), value in caps["1"].items():
         before = caps["0"][t, trans_b]
         if t in own:
-            assert value == own[t][0 if trans_b else 1] <= before  # only fewer rows go to the fused product
+            assert value == own[t][0 if trans_b else 1] <= before
         else:
             assert value == before
     assert bool(own) == (cap in ((8, 6), (12, 0)))
