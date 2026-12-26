@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Launched with fp fusion off, the decoders are bitwise equal to reference.py: keep both in sync."""
+"""With fp fusion off, the decoders match reference.py bitwise: keep both in sync."""
 
 import triton
 import triton.language as tl
@@ -93,7 +93,7 @@ def _lut(tab, idx, m):
 
 @triton.jit
 def _neg(v):
-    # Sign-bit flip gives -0.0 for +0.0: Triton 3.2 lowers -v to 0 - v, which keeps +0.0.
+    # Sign-bit flip: +0.0 gives -0.0; Triton 3.2 lowers -v to 0 - v, which keeps +0.0.
     return (v.to(tl.uint32, bitcast = True) ^ 0x80000000).to(tl.float32, bitcast = True)
 
 
@@ -108,7 +108,7 @@ def _decode(
     TYPE: tl.constexpr,  # ggml type id (GGMLType), selects the block decoder
     PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read each packed byte once for its two values (one group per block)
 ):
-    """jh is j rounded down to a multiple of 8, so fields indexed by it load once per 8 values."""
+    """jh is j rounded down to a multiple of 8: fields it indexes load once per 8 values."""
     if TYPE == _Q8_0:
         v = _i8(b + 2 + j, m).to(tl.float32) * _f16(b, m)
     elif TYPE == _Q4_0:
@@ -149,7 +149,7 @@ def _decode(
         sc = tl.where(low, a & 0x3F, (md & 0xF) | ((a >> 2) & 0x30))
         mn = tl.where(low, mm & 0x3F, (md >> 4) | ((mm >> 2) & 0x30))
         if PAIR_Q4_K:
-            # Four groups of 32 bytes. The low nibbles precede the high ones in each group.
+            # Four groups of 32 bytes, each with low nibbles before high ones.
             off = tl.arange(0, 4)[:, None] * 32 + tl.arange(0, 32)[None, :]
             packed = _u8(b + 16 + off[None, None, :, :], m)
             both = tl.permute(tl.join(packed & 15, packed >> 4), (0, 1, 2, 4, 3))
@@ -314,7 +314,7 @@ def _iq_groups(
     b, m, tab,
     TYPE: tl.constexpr,  # IQ2_XXS, else IQ3_XXS
 ):
-    """IQ2_XXS / IQ3_XXS: the scale and sign word of 32 values is read once, not once per 8 values."""
+    """IQ2_XXS / IQ3_XXS: read the scale and sign word once per 32 values, not once per 8."""
     ib = tl.arange(0, 8)[None, None, :, None]
     k = tl.arange(0, 8)[None, None, None, :]
     if TYPE == _IQ2_XXS:
@@ -327,7 +327,7 @@ def _iq_groups(
     x1 = _iq_eight(b, ib, k, m, tab, aux, db, 1, TYPE)
     x2 = _iq_eight(b, ib, k, m, tab, aux, db, 2, TYPE)
     x3 = _iq_eight(b, ib, k, m, tab, aux, db, 3, TYPE)
-    # join appends an axis: put the two part bits before k to get parts 0, 1, 2, 3.
+    # join appends an axis: put both part bits before k to get parts 0, 1, 2, 3.
     pairs = tl.join(tl.join(x0, x2), tl.join(x1, x3))
     return tl.reshape(tl.permute(pairs, (0, 1, 2, 4, 5, 3)), (b.shape[0], b.shape[1], 32, 8))
 
@@ -343,7 +343,7 @@ def _tile3(
     PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read each packed byte once for its two values (one group per block)
     IQ_GROUPS: tl.constexpr = False,  # IQ2_XXS / IQ3_XXS: decode through _iq_groups
 ):
-    """Decoded float32 tile (rows, NB blocks, G groups, QK // G values) starting at block blk0."""
+    """Decoded float32 tile (rows, NB blocks, G groups, QK // G values) from block blk0."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1  # groups per block
     W: tl.constexpr = QK // G  # values per group, on the last (contiguous) axis
     blk = blk0 + tl.arange(0, NB)
@@ -367,7 +367,7 @@ def _cols(
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
 ):
-    """Column index of every _tile3 value, shape (1, NB, G, QK // G)."""
+    """Column of each _tile3 value, shape (1, NB, G, QK // G)."""
     G: tl.constexpr = QK // 8 if (QK >= 8 and SPLIT) else 1
     W: tl.constexpr = QK // G
     jh = (tl.arange(0, G) * W)[None, None, :, None]
@@ -440,7 +440,7 @@ def gemv_kernel(
         x = tl.load(X + cols, mask = cols < K, other = 0.0).to(tl.float32)
         w = _tile3(P, rows, blk0, rmask, row_bytes, nblk, tab, TYPE, QK, BS, NB, SPLIT)
         acc += w * x
-    # Reduce over a 2-D view: Triton 3.2 maps nested 4-D reductions back to the wrong rows.
+    # Reduce a 2-D view: Triton 3.2 maps nested 4-D reductions to the wrong rows.
     out = tl.sum(tl.reshape(acc, (BLOCK_N, NB * QK)), axis = 1)
     if HAS_BIAS:
         out += tl.load(BIAS + rows, mask = rmask, other = 0.0).to(tl.float32)
@@ -460,7 +460,7 @@ def gemv_grouped_kernel(
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
     HAS_ADD: tl.constexpr,  # ADD (OUT's shape) joins the product before it is rounded
 ):
-    """out[m, n] = sum_k x[m, k] * W[e(m)][n, k]; rows of x sorted by expert, COUNTS[e] rows each."""
+    """out[m, n] = sum_k x[m, k] * W[e(m)][n, k]; x rows sorted by expert, COUNTS[e] each."""
     m = tl.program_id(0)
     e_offs = tl.arange(0, E_POW2)
     if HOST_SCHED:
