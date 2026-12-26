@@ -275,3 +275,32 @@ def test_wrapper_made_in_host_ram_moves_to_its_card(quantize):
 def test_plain_tensors_are_their_own_storage():
     p = nn.Parameter(torch.zeros(4, 4))
     assert not bs._wraps(p) and bs._tensors(p) == [p] and bs._own_bytes(p) == p.nbytes
+
+
+@kinds
+def test_one_linear_without_a_bias_is_fetched(quantize):
+    layers = _layers(quantize)
+    for layer in layers:
+        layer.q_proj.bias = None
+    linear = layers[2].q_proj
+    want = _bytes(linear.weight)
+    swap = _swap(layers)
+    assert all(t.numel() == 0 for t in bs._tensors(linear.weight))
+    with bs.swapped_weights_resident(linear):   # how a merged save reads one LoRA base weight
+        assert _same(_bytes(linear.weight), want)
+    assert all(t.numel() == 0 for t in bs._tensors(linear.weight))
+    assert bs.remove_block_swaps(linear) == 1 and not swap.blocks
+
+
+@kinds
+def test_weight_shared_by_two_layers_is_not_spilled(quantize, monkeypatch):
+    layers = _layers(quantize)
+    layers[3].q_proj.weight = layers[2].q_proj.weight
+    state = bs._HostLoad([2, 3], "tail")
+    state.layers, state.indices, state.ckpt_index = layers, [2, 3], False
+    seen = []
+    monkeypatch.setattr(bs, "_spill_layer_weights", lambda layer, others, *args, **kwargs: seen.extend(
+        id(t) for _, t in bs._swappable(layer) if id(t) not in others) or 0)
+    state._spill_layer(2, layers[2])
+    assert seen and not {id(t) for t in bs._tensors(layers[2].q_proj.weight)} & set(seen)
+    assert {id(t) for t in bs._tensors(layers[2].o_proj.weight)} <= set(seen)

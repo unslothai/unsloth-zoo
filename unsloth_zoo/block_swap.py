@@ -1680,7 +1680,7 @@ def offload_active():
 
 
 def _swapped_blocks_of(params):
-    ids = {id(_held(p)) for p in params}
+    ids = {id(t) for p in params for t in _tensors(_held(p))}
     if not ids:
         return []
     return [(sw, b) for sw in list(_LIVE_SWAPS) for b in list(sw.blocks) if any(id(p) in ids for p in b.params)]
@@ -5469,7 +5469,8 @@ class _HostLoad:
             for p in layer.parameters():
                 if p.is_floating_point():
                     p.requires_grad_(False)
-        others = {id(p) for j, other in enumerate(self.layers) if j != i for p in other.parameters()}
+        others = {id(t) for j, other in enumerate(self.layers) if j != i for p in other.parameters()
+                  for t in _tensors(_held(p))}
         left = len([j for j in self.indices if j not in self.done])
         if self.ckpt_index is None:
             index_of = getattr(mod, "checkpoint_index", None)
