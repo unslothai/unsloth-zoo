@@ -299,7 +299,6 @@ class VisualServer:
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
         except (BrokenPipeError, OSError):
-            # Died between the poll above and the write: respawn once and retry the send.
             self.restart()
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()

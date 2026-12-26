@@ -41,7 +41,6 @@ def _case(device, dtype, steps, rows = 256, cols = 2048, seed = 0):
 
 
 def _fold(W, A, B, scale, key):
-    """(folded copy, stats); W is back to its original bits afterwards."""
     before = W.clone()
     t = ex.ExactFoldTarget(W.unsqueeze(0), A.unsqueeze(0), B.unsqueeze(0), scale, key = key)
     stats = ex.exact_fold([t])
@@ -61,7 +60,6 @@ def check_small_updates_survive(device):
             W, A, B, scale, d = _case(device, dtype, steps)
             chance, stats = _fold(W, A, B, scale, key = 5)
             assert abs(_kept(W, chance, d) - 1) < 0.08, (dtype, steps, _kept(W, chance, d))
-            # Rounding errors must not lean to one side.
             error = chance.float() - W.float() - d
             assert abs(error.mean().item()) < 4 * error.std().item() / error.numel() ** 0.5
             if steps < 1 and (dtype == torch.float16 or device != "cpu"):

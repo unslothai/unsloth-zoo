@@ -177,7 +177,6 @@ def test_unquantized_linear4bit_with_one_input_feature_is_not_accused():
     bnb = _real_bitsandbytes()
     bnb_patch.patch_bitsandbytes_linear4bit_forward()
     module = bnb.nn.Linear4bit(1, 16)
-    # Fails loudly if bnb quantizes on CPU.
     assert getattr(module.weight, "quant_state", None) is None
     out = module(torch.randn(4, 1))
     assert tuple(out.shape) == (4, 16)

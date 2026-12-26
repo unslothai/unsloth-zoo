@@ -55,7 +55,7 @@ def options(tmp_path, monkeypatch):
 
 def test_a_norm_is_compiled_with_one_block_size(options, monkeypatch):
     monkeypatch.delenv("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", raising = False)
-    assert hasattr(torch._inductor.config, "dynamic_scale_rblock")   # a torch that renames it must fail here
+    assert hasattr(torch._inductor.config, "dynamic_scale_rblock")
     assert options("FakeRMSNorm") == {"shape_padding": True, "dynamic_scale_rblock": False}
 
 

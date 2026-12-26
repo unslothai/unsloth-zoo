@@ -159,5 +159,4 @@ def test_fp32_wide_key_backward_runs(K, f32, monkeypatch):
         assert torch.isfinite(a).all(), name
         err = (a.double() - b).abs().max().item() / max(b.abs().max().item(), 1e-6)
         print(f"K={K} {f32} {name} rel_max_err={err:.3e}")
-        # TF32 eps is 2**-10.
         assert err < 1e-2, (name, err)

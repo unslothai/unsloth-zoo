@@ -99,7 +99,6 @@ def every_n_checkpoint_function(every_n_blocks = 1, use_reentrant = False, check
 
 
 def find_repeated_blocks(model):
-    """Blocks whose class is in _repeated_blocks or _no_split_modules, else the ModuleList with the most parameters."""
     for attr in ("_repeated_blocks", "_no_split_modules"):
         names = set(getattr(model, attr, None) or ())
         if names:

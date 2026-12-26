@@ -83,7 +83,6 @@ if triton is not None:
             n_t = tl.maximum(m_t, b_t)
             z_x = tl.where(n_x == float("-inf"), 0.0, n_x)
             z_t = tl.where(n_t == float("-inf"), 0.0, n_t)
-            # An empty running sum (-inf maximum) rescales by 0.
             c_x = tl.where(m_x == float("-inf"), 0.0, tl.exp(m_x - n_x))
             c_t = tl.where(m_t == float("-inf"), 0.0, tl.exp(m_t - n_t))
             dm_x = tl.where(m_x == float("-inf"), 0.0, m_x - n_x)

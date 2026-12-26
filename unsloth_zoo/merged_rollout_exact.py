@@ -300,7 +300,6 @@ if triton is not None:
     ):
         nb = w.to(tl.int16, bitcast = True).to(tl.int32)
         k = tl.where(mask, _width(nb, bb, MANT, EXPM, MAX_GAP), 0)
-        # Bit offsets inside this tile's stream; reads stay inside its n_words words.
         base = words + tl.load(woff + g)
         local = _prefix(k)
         word = local >> 5
@@ -502,7 +501,6 @@ pass
 
 
 def _indexed(n_bad, coded_tiles):
-    # A weight without code words has no stream cost to save.
     return coded_tiles > 0 and n_bad <= _INDEXED_PER_TILE * coded_tiles
 pass
 
@@ -786,7 +784,6 @@ def _escape_slice(t, start, n, idx, val, after, wrong, wrong_sum, flat):
     if w.is_contiguous():
         flat = flat[:n]
     else:
-        # Storage offsets for a non-contiguous W.
         E, N, K = w.shape
         flat = idx.to(torch.int64)
         e, rem = flat // (N * K), flat % (N * K)
@@ -842,7 +839,6 @@ pass
 def exact_unfold(targets, stream = None):
     """Undo exact_fold bit for bit; raises if any checksum disagrees."""
     # All Unsloth Zoo code licensed under LGPLv3
-    # After a fold that failed part way, undo only what was folded.
     targets = [t for t in targets if t.folded]
     if not targets: return
     if any(t.restoring for t in targets):

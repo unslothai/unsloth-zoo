@@ -21,7 +21,6 @@ class _Status(enum.Enum):
 
 
 def _partition(param):
-    """Mimics deepspeed.zero.Init: full tensor kept aside, data emptied."""
     param.ds_shape = param.shape
     param._full = param.data.clone()
     param.data = torch.empty(0, dtype = param.dtype)

@@ -44,7 +44,7 @@ _ENABLED = (
 FAST_LAUNCH_STATS = {"fast": 0, "full": 0}
 _PLANS = {}  # id(kernel) is safe: kernels are module globals, never freed
 _PLANS_MAX = 4096
-_KERNEL_OK = {}  # id(kernel) -> whether its bitwise self-check passed
+_KERNEL_OK = {}
 _runtime_hooks = None
 
 
