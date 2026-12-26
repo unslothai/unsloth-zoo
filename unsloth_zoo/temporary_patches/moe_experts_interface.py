@@ -89,8 +89,8 @@ def runs_packed_ungated_experts(module) -> bool:
 
 
 def _packed_ungated_experts(module) -> bool:
-    moe_utils = _moe_utils_module()
-    return moe_utils.is_ungated_experts(module) and moe_utils._moe_uses_new_packed_expert_weights(module)
+    params = module._parameters
+    return "gate_proj" not in params and is_new_packed_expert_param(params.get("up_proj"))
 
 
 _LAZY = {}
