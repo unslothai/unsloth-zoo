@@ -108,19 +108,20 @@ try:
     # Fixed in 2.13 / 2.14; 2.11 / 2.12 untested, so they keep the workaround.
     _ONE_BLOCK_MISCOMPILE = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 13)
 
-    def _compile_block_mask(bsz, head, M, N):
-        # torch 2.10 dynamic create_block_mask miscompiles 1-block lengths (reads past buffer).
-        blk = FLEX_ATTENTION_BLOCK_SIZE
-        if not _ONE_BLOCK_MISCOMPILE or (M > blk and N > blk):
+    def _compile_block_mask(bsz, head, M, N, block_size = None):
+        # torch 2.10 dynamic create_block_mask miscompiles 1-block lengths (reads past buffer), per BLOCK_SIZE in use.
+        blk = FLEX_ATTENTION_BLOCK_SIZE if block_size is None else block_size
+        q_blk, kv_blk = blk if isinstance(blk, tuple) else (blk, blk)
+        if not _ONE_BLOCK_MISCOMPILE or (M > q_blk and N > kv_blk):
             return True
         # The eager builder pads both lengths to whole blocks.
-        padded = -(-M // blk) * blk * (-(-N // blk) * blk)
+        padded = -(-M // q_blk) * q_blk * (-(-N // kv_blk) * kv_blk)
         return (bsz or 1) * (head or 1) * padded > _EAGER_BLOCK_MASK_MAX_ELEMENTS
 
     # Keeps the eager build out of an enclosing torch.compile graph, which would miscompile.
     @torch.compiler.disable
-    def _eager_create_block_mask(mask_mod, bsz, head, M, N, device):
-        return _create_block_mask(mask_mod, bsz, head, M, N, device = device, _compile = False)
+    def _eager_create_block_mask(mask_mod, bsz, head, M, N, device, **kwargs):
+        return _create_block_mask(mask_mod, bsz, head, M, N, device = device, _compile = False, **kwargs)
 
     def _build_block_mask(mask_mod, bsz, head, M, N, device):
         if _compile_block_mask(bsz, head, M, N):
