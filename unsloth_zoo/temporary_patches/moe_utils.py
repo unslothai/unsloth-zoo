@@ -663,8 +663,10 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
 }
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # ROCm limits by gfx version; auto base GEMMs also need a K-major weight, as Triton loses on N-major stacks.
+# (12,) is every gfx12 card (RX 9000, R9700): LoRA only.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
     (11, 5): {"lora": -1, "many": 64, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (12,): {"lora": -1, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
 }
 _TRITON_GROUPED_MM_CAPABILITY = {}
 _TRITON_GROUPED_MM_POLICY = {}
@@ -722,7 +724,7 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
             table = {} if sys.platform == "win32" else _TRITON_GROUPED_MM_AUTO_ROWS_ROCM
         else:
             table = _TRITON_GROUPED_MM_AUTO_ROWS
-        limit = table.get(cap, {}).get(kind, 0)
+        limit = (table.get(cap) or table.get(cap[:1]) or {}).get(kind, 0)
     if limit != 0 and override:
         try:
             limit = int(override)
