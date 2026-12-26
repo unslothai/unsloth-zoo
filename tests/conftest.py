@@ -267,6 +267,32 @@ def _isolate_xet_health_state(tmp_path_factory, monkeypatch):
         yield
 
 
+# pytest >= 9.2 records an attribute's old value from the target's __dict__, where torch's config keys never live, so
+# undo() deletes the key. torch then hides it for good, and every later torch.compile in this process fails with
+# "torch._dynamo.config.suppress_errors does not exist". Record the value that was read instead, as older pytest does.
+def _record_torch_config_values(patch):
+    import functools
+
+    @functools.wraps(patch)
+    def setattr_(self, target, *args, **kwargs):
+        config, name = target, args[0] if args else kwargs.get("name")
+        if isinstance(target, str):
+            module, _, name = target.rpartition(".")
+            config = sys.modules.get(module)
+        if type(config).__module__ != "torch.utils._config_module":
+            return patch(self, target, *args, **kwargs)
+        missing = object()
+        before = getattr(config, name, missing)
+        patch(self, target, *args, **kwargs)
+        if before is not missing:
+            self._setattr[-1] = (config, name, before)
+
+    return setattr_
+
+
+_pytest.MonkeyPatch.setattr = _record_torch_config_values(_pytest.MonkeyPatch.setattr)
+
+
 def _remote_code_modules():
     return {n: m for n, m in sys.modules.items() if n.partition(".")[0] == "transformers_modules"}
 
