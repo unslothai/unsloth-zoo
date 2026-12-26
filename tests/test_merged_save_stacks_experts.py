@@ -371,41 +371,6 @@ def test_a_save_that_would_load_random_experts_stops(tmp_path, monkeypatch):
         _case("gemma4", "nvfp4", 1, "experts", tmp_path)
 
 
-@needs_v5
-@pytest.mark.parametrize("per_expert", [True, False])
-def test_an_in_place_merge_that_stacks_experts_checks_the_full_size(tmp_path, monkeypatch, per_expert):
-    from peft import LoraConfig, get_peft_model
-    from unsloth_zoo import saving_utils
-
-    model, folder = _build("gemma4"), str(tmp_path / "base")
-    model.save_pretrained(folder)
-    tensors = H.read_safetensors_dir(folder)
-    single = {}
-    for key, value in tensors.items():
-        stack = re.fullmatch(r"(.+\.experts)\.(gate_up_proj|down_proj)", key)
-        if stack is None:
-            continue
-        projs = ("gate_proj", "up_proj") if stack[2] == "gate_up_proj" else ("down_proj",)
-        for e, expert in enumerate(value):
-            single.update({f"{stack[1]}.{e}.{proj}.weight": w.clone() for proj, w in zip(projs, expert.chunk(len(projs)))})
-    if per_expert:
-        kept = {k: v for k, v in tensors.items() if not k.endswith((".experts.gate_up_proj", ".experts.down_proj"))}
-        save_file({**kept, **single}, f"{folder}/model.safetensors", metadata = {"format": "pt"})
-        assert single
-    model.config._name_or_path = folder
-    model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj"], init_lora_weights = False))
-    seen = []
-
-    def prepare(*args, merges_in_place, **kwargs):
-        seen.append(merges_in_place)
-        raise InterruptedError
-
-    monkeypatch.setattr(saving_utils, "prepare_saving", prepare)
-    with pytest.raises(InterruptedError):
-        H.run_merge(model, folder, folder, save_dtype = None)
-    assert seen == [not per_expert]
-
-
 def test_a_part_the_checkpoint_never_had_is_no_reason_to_stop():
     from unsloth_zoo.saved_names import names_transformers_cannot_read
 

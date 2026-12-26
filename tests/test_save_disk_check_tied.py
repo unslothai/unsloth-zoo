@@ -23,7 +23,7 @@ def test_disk_check_does_not_refuse_a_tied_save_that_fits(tmp_path, monkeypatch)
     assert out[8] < free
 
 
-def test_a_merge_into_its_own_source_folder_needs_room_for_one_shard(tmp_path, monkeypatch):
+def test_a_merge_into_its_own_temporary_base_needs_room_for_one_shard(tmp_path, monkeypatch):
     import glob
     import os
     import shutil
@@ -34,6 +34,7 @@ def test_a_merge_into_its_own_source_folder_needs_room_for_one_shard(tmp_path, m
     from safetensors.torch import load_file
 
     import _merge_e2e_helpers as H
+    from unsloth_zoo.saving_utils import merge_and_overwrite_lora
 
     H.set_offline_cpu_env()
     cfg = transformers.LlamaConfig(
@@ -59,9 +60,17 @@ def test_a_merge_into_its_own_source_folder_needs_room_for_one_shard(tmp_path, m
     free = int(max(shards) / 0.95) + 4096
     assert free < sum(shards) / 2
     monkeypatch.setattr(shutil, "disk_usage", lambda path: (2 * free, free, free))
+    for folder in (out, base):  # a user's own base keeps the full check
+        with pytest.raises(RuntimeError, match = "no disk space left"):
+            H.run_merge(model, base, folder, save_dtype = None)
+
+    def resolver(*args, **kwargs):
+        return base
+
+    resolver.is_temporary_copy = True
     with pytest.raises(RuntimeError, match = "no disk space left"):
-        H.run_merge(model, base, out, save_dtype = None)
-    H.run_merge(model, base, base, save_dtype = None)
+        merge_and_overwrite_lora(resolver, model, None, out, save_method = "merged_16bit")
+    merge_and_overwrite_lora(resolver, model, None, base, save_method = "merged_16bit")
     got = read(base)
     assert got.keys() == expected.keys()
     assert all(torch.equal(got[k], expected[k]) for k in got)
