@@ -19530,11 +19530,14 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
             f"Unsloth: this model's {what} were released for text-only use; "
             f"{action} needs the model loaded without drop_vision_weights."
         )
-    if whole_model and getattr(model, "_unsloth_unread_modules", ()):
-        from .loader import read_unread_weights
-        read_unread_weights(model)
     if whole_model and getattr(model, "_unsloth_batch_rows", None) is not None:
         model._unsloth_batch_rows.put_back()
+    if whole_model and (getattr(model, "_unsloth_unread_modules", ()) or getattr(model, "_unsloth_unread_tables", ())):
+        from .loader import read_unread_weights
+        tables = getattr(model, "_unsloth_unread_tables", ())
+        read_unread_weights(model)
+        if tables:
+            model._unsloth_tables_read_to_save = tables
 
 
 _SAVED_AT_ONCE = 128 << 20  # bytes
@@ -19642,6 +19645,9 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
             _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
     finally:
+        if getattr(model, "_unsloth_tables_read_to_save", ()):
+            from .batch_rows import forget_ngram_tables
+            forget_ngram_tables(model, path)
         mx.clear_cache()
 
 
