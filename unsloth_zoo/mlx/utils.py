@@ -17520,8 +17520,8 @@ def _mlx_stacked_expert_tensor_names(model, tensor_names):
 
 @contextlib.contextmanager
 def _mlx_module_state_restored(modules):
-    """Restores each mlx module's dict entries (parameters, children, the lists and dicts that hold them) and plain attributes
-    on exit; state inside plain objects it merely references is not reached."""
+    """Restores each mlx module's dict entries (also inside plain lists and dicts) and plain attributes on exit; state
+    inside plain objects it merely references is not reached."""
     state = [(module, dict(module) if isinstance(module, dict) else None,
               dict(vars(module))) for module in modules]
     pending, held = [value for _, items, _ in state for value in (items or {}).values()], []
@@ -19525,12 +19525,11 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         model._unsloth_batch_rows.put_back()
 
 
-_SAVED_AT_ONCE = 128 << 20  # bytes of a merged save that are computed, written and let go together
+_SAVED_AT_ONCE = 128 << 20  # bytes
 
 
 def _save_model_files(path, model):
-    """mlx-lm's save_model for a model that is only written: it computes a whole file of 5 GB at a time, with the float32
-    merges of all its layers, and here a few layers are in memory. Takes the arrays out of `model`."""
+    """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
 
     names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
@@ -19570,8 +19569,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False):
     """Fuse LoRA and save an HF-style merged dir (sharded safetensors, config, tokenizer, card); dequantize=True writes
     fp16/bf16 for GGUF; quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False
-    (push_to_hub_merged's default, which must keep precision). The caller's model comes back as it was, with its adapters
-    and its quantization, so a later save or more training starts from the same weights."""
+    (push_to_hub_merged's default, which must keep precision). The caller's model keeps its adapters and quantization."""
     refuse_released_vision(model, "saving")
     if (repack := sys.modules.get(f"{__package__}.repack")) is not None:
         repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
