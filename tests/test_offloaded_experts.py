@@ -391,7 +391,6 @@ def test_cache_copy_skips_intermediate_rows(monkeypatch):
     pytest.importorskip("triton", minversion = "3.3")
     from triton.runtime.interpreter import InterpretedFunction
 
-    # Run the shipped kernel on CPU, including its tail, in a single call across a chunk boundary.
     kernel = getattr(oe, "_expert_cache_copy_kernel", None)
     if kernel is not None and not isinstance(kernel, InterpretedFunction):
         monkeypatch.setattr(oe, "_expert_cache_copy_kernel", InterpretedFunction(kernel.fn))

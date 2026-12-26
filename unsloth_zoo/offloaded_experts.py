@@ -35,7 +35,7 @@ try:
     import triton.language as tl
     if not callable(getattr(triton, "jit", None)) or tuple(map(int, triton.__version__.split(".")[:2])) < (3, 3):
         triton = None
-except Exception:  # Triton is optional.
+except Exception:
     triton = None
 
 
@@ -60,7 +60,6 @@ def _launch_expert_copy(dst, src, pair):
 
 @functools.lru_cache(None)
 def _expert_copy_ready(device):
-    """Check this launch once per card, outside capture. A failed check keeps the chunked torch copy."""
     with torch.inference_mode(False), torch.no_grad():
         src = torch.arange(3 * 1025, device = device).view(3, 1025)
         dst = torch.zeros_like(src)
@@ -75,7 +74,6 @@ def _expert_copy_ready(device):
 
 
 def _expert_copy_enabled(pair):
-    """UNSLOTH_DECODE_EXPERT_COPY=0 keeps the chunked copy even on Linux with NVIDIA."""
     if not pair.is_cuda or triton is None or not sys.platform.startswith("linux") or not torch.version.cuda:
         return False
     from .fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
