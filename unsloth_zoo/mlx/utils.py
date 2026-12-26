@@ -17067,7 +17067,7 @@ def _rewrite_mlx_vlm_tensor_for_gguf(name, tensor, sanitize_steps, norm_offset=1
         return name, tensor, False
 
     if len(getattr(tensor, "shape", ())) == 2 and tensor.nbytes > _SAVED_AT_ONCE:
-        # Only its name can change. A few rows tell: whole, a table can be over Metal's largest buffer.
+        # Probe with a few rows: a whole table can exceed Metal's largest buffer.
         rows = mx.random.normal((8, tensor.shape[1]), key=mx.random.key(0)).astype(tensor.dtype)
         new_name, _, changed = _rewrite_mlx_vlm_tensor_for_gguf(name, rows, sanitize_steps, norm_offset)
         if changed:
@@ -19541,7 +19541,6 @@ _SAVED_AT_ONCE = 128 << 20  # bytes
 
 
 def _write_safetensors(path, tensors, blocks=None):
-    """Empties `tensors`, evaluating a few at a time. `blocks`: name to a function that yields its rows or bytes in pieces."""
     names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
              mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64", mx.complex64: "C64"}
     header, end, batch, blocks = {"__metadata__": {"format": "mlx"}}, 0, [], blocks or {}
