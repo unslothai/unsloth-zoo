@@ -36,6 +36,13 @@ class _Ops(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
+@pytest.fixture(autouse = True)
+def _keep_the_reduction_setting():
+    stock = torch._C._get_cublas_allow_bf16_reduced_precision_reduction()
+    yield
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = stock
+
+
 def test_vllm_finds_the_plugin():
     text = (ROOT / "pyproject.toml").read_text(encoding = "utf-8")
     group = text.partition('[project.entry-points."vllm.general_plugins"]')[2].partition("\n[")[0]
@@ -115,7 +122,7 @@ def test_the_reduction_is_off_only_where_plain_products_are_wrong_too(
 ):
     matmul, name = torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction"
     read = torch._C._get_cublas_allow_bf16_reduced_precision_reduction
-    stock, module, started = read(), _load(), []
+    module, started = _load(), []
     monkeypatch.setitem(sys.modules, module._VLLM_LINEAR, types.SimpleNamespace(
         UnquantizedLinearMethod = type("UnquantizedLinearMethod", (), {"apply": lambda *args: None})
     ))
@@ -127,19 +134,16 @@ def test_the_reduction_is_off_only_where_plain_products_are_wrong_too(
     monkeypatch.delenv("UNSLOTH_BIASED_LINEAR_FIX", raising = False)
     if env is not None:
         monkeypatch.setenv("UNSLOTH_BIASED_LINEAR_FIX", env)
-    if isinstance(before, tuple) and not isinstance(stock, tuple):
+    if isinstance(before, tuple) and not isinstance(read(), tuple):
         pytest.skip("this torch has no split K setting")
-    try:
-        setattr(matmul, name, before)
-        want = read() if before == after else None
-        getattr(module, entry)()
-        assert getattr(matmul, name) is (before if before is True else before[0]), "CUDA has not started yet"
-        for call in started:
-            call()
-        assert getattr(matmul, name) is (after if isinstance(after, bool) else after[0])
-        assert want is None or read() == want
-    finally:
-        setattr(matmul, name, stock)
+    setattr(matmul, name, before)
+    want = read() if before == after else None
+    getattr(module, entry)()
+    assert getattr(matmul, name) is (before if before is True else before[0]), "CUDA has not started yet"
+    for call in started:
+        call()
+    assert getattr(matmul, name) is (after if isinstance(after, bool) else after[0])
+    assert want is None or read() == want
 
 
 def test_importing_unsloth_zoo_registers_it():
