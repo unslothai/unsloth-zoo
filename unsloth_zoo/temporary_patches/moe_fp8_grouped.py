@@ -149,6 +149,8 @@ _CONFIGS = {
     "sm90": ((32, (32, 128, 128, 4, 4, 0)), (None, (128, 128, 64, 8, 4, 8))),
     "sm80": ((None, (64, 128, 128, 4, 3, 8)),),
 }
+# Reorders tiles, never the bits. Slower at 31 to 75 MB per stack or with fewer rows than experts; faster from 128 MB.
+_SM120_GROUP_BYTES = 100_000_000
 _CAPABILITY = {}
 
 
@@ -178,6 +180,8 @@ def _config(M, E, N, K, BSK, device):
             cfg = c
             break
     BM, BN, BK, warps, stages, group_m = cfg
+    if not group_m and table is _CONFIGS["sm120"] and E * N * K >= _SM120_GROUP_BYTES and not (type(M) is int and M < E):
+        group_m = 8
     BN = max(16, min(BN, _pow2(N)))
     BK = max(16, min(BK, _pow2(K), BSK))
     while BSK % BK:
