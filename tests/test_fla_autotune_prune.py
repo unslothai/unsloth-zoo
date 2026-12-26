@@ -146,3 +146,56 @@ def test_stage_twin_is_timed_once_per_twin(m, monkeypatch):
     at = object.__new__(m.CachedAutotuner)
     at._unsloth_bench_repeats = {id(kept[0]): 3}
     assert m.CachedAutotuner._bench(at, config = kept[0]) == [1.0, 1.5, 2.0]
+
+
+@pytest.mark.parametrize("capability", [(8, 6), (8, 9), (12, 0)])
+def test_measured_card_compiles_one_config_per_kernel(m, capability):
+    for name, (kwargs, warps, stages) in m._MEASURED_PICKS[capability].items():
+        lists = {k: [16, 32, 64] for k in kwargs}
+        configs = _grid(lists, [1, 2, 4, 8], [1, 2, 3, 4])
+        pick = m._measured_pick(_at(name), configs, {"K": 128, "V": 128}, capability = capability)
+        assert _names([pick]) == [(tuple(sorted(kwargs.items())), warps, stages)] and pick in configs
+
+
+def test_every_measured_card_covers_every_kernel(m):
+    names = [set(table) for table in m._MEASURED_PICKS.values()]
+    assert len(names[0]) == 11 and all(n == names[0] for n in names)
+
+
+@pytest.mark.parametrize("name", ["l2norm_fwd_kernel", "l2norm_bwd_kernel"])
+def test_l2norm_pick_needs_the_measured_width(m, name):
+    configs = _grid({"BT": [8, 16, 32]}, [1, 2, 4, 8], [3])
+    for width in (64, 128, 256):
+        pick = m._measured_pick(_at(name), configs, {"D": width, "BD": width}, capability = (12, 0))
+        assert (pick is not None) == (width == 128)
+
+
+@pytest.mark.parametrize("case", ["card", "shape", "not_offered", "kernel", "rocm", "prune_off", "full"])
+def test_the_rest_still_tunes(m, monkeypatch, case):
+    name, capability, call = "chunk_bwd_kernel_dqkwg", (8, 9), {"K": 128, "V": 128}
+    configs = _grid({}, [4, 8], [2, 3, 4])
+    if case == "card":
+        capability = (8, 0)
+    elif case == "shape":
+        call = {"K": 64, "V": 128}
+    elif case == "not_offered":
+        configs = _grid({}, [8], [2, 3, 4])
+    elif case == "kernel":
+        name = "chunk_kda_bwd_kernel_intra"
+    elif case == "rocm":
+        monkeypatch.setattr(torch.version, "hip", "7.2.0", raising = False)
+    elif case == "prune_off":
+        monkeypatch.setenv("UNSLOTH_FLA_AUTOTUNE_PRUNE", "0")
+    elif case == "full":
+        monkeypatch.setenv("UNSLOTH_FLA_FULL_AUTOTUNE", "1")
+    assert m._measured_pick(_at(name), configs, call, capability = capability) is None
+
+
+def test_prune_configs_keeps_only_the_measured_pick(m, monkeypatch):
+    monkeypatch.setattr(m.Autotuner, "prune_configs", lambda self, kwargs, *a, **k: self.configs)
+    monkeypatch.setattr(m, "_operand_device", lambda autotuner, kwargs: torch.device("cuda", 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (12, 0))
+    at = object.__new__(m.CachedAutotuner)
+    at.configs, at.nargs, at.kernel_name = _grid({}, [2, 4, 8], [2, 3, 4]), {}, "chunk_bwd_kernel_dqkwg"
+    out = m.CachedAutotuner.prune_configs(at, {"K": 128, "V": 128})
+    assert _names(out) == [((), 4, 2)] and at._unsloth_to_compile == out

@@ -79,7 +79,7 @@ from importlib.metadata import version as importlib_version
 import functools
 from .compiler_replacements import compiler_replacements
 from . import DEVICE_TYPE
-from unsloth_zoo.temporary_patches.common import get_torch_compile_options, combo_kernels_supported
+from unsloth_zoo.temporary_patches.common import get_torch_compile_options, combo_kernels_supported, inductor_config_source
 from .hf_utils import get_transformers_model_type
 
 from .utils import _class_source
@@ -3314,6 +3314,19 @@ def constant_topk_counts(source):
 pass
 
 
+def _standalone_compile_options(module):
+    """A norm compiled on its own (the last norm of a model) sums its squares in one fixed block size. Inductor would
+    time two sizes at first use, once for the graph with gradients and once without: chance decides, and a DPO policy
+    and its reference could round apart. Unsloth's _block_compile.py reads this option and fixes the size."""
+    if (
+        module.endswith("Norm")
+        and os.environ.get("UNSLOTH_BLOCK_FIXED_SUM_BLOCKS", "1").strip() != "0"
+        and "dynamic_scale_rblock" in inductor_config_source
+    ):
+        return "{**torch_compile_options, 'dynamic_scale_rblock': False}"
+    return "torch_compile_options"
+
+
 def create_standalone_class(
     module,
     model_location,
@@ -3478,7 +3491,7 @@ def create_standalone_class(
 
     if disable is not None:
         compile = (
-            f"@torch_compile_with_fallback(fullgraph = {fullgraph}, dynamic = True, options = torch_compile_options)"
+            f"@torch_compile_with_fallback(fullgraph = {fullgraph}, dynamic = True, options = {_standalone_compile_options(module)})"
             if not disable
             else (
                 "@inkling2_residual_eager_unless_decode"
@@ -5398,6 +5411,96 @@ def lora_forward(result, lora_A, lora_B, dropout, x, scaling):
     return output
 pass
 
+import sys
+import os as torch_os
+torch_bfloat16 = torch.bfloat16
+torch_nn_Linear = torch.nn.Linear
+torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
+
+def lora_first_wanted():
+    # GRPO with vLLM turns this off for its steps: vLLM rounds the base product before it adds the LoRA term.
+    utils = sys.modules.get("unsloth.kernels.utils")
+    return torch_lora_first and (utils is None or getattr(utils, "LORA_FUSED_PASSES", True))
+
+def lora_plain_module(module):
+    # Nothing replaced the module's forward or hooked it. An int8 base sets both forward and _unsloth_lora_add.
+    state = module.__dict__
+    return not (
+        ("forward" in state and "_unsloth_lora_add" not in state)
+        or "_hf_hook" in state
+        or state["_forward_hooks"]
+        or state["_forward_pre_hooks"]
+        or state["_backward_hooks"]
+        or state["_backward_pre_hooks"]
+    )
+
+def lora_first_forward(self, x, args, kwargs):
+    # base_layer(x) + LoRA with one rounding: the LoRA term is written first and the base GEMM adds itself onto it.
+    # The other order rounds the base output to bfloat16 first, so a LoRA term under half a step of it is lost.
+    # Same GEMMs and one output buffer less. None: base_layer(x), then lora_forward.
+    adapters = self.active_adapters
+    if args or kwargs or len(adapters) != 1 or adapters[0] not in self.lora_A.keys():
+        return None
+    adapter = adapters[0]
+    base, lora_A, lora_B = self.base_layer, self.lora_A[adapter], self.lora_B[adapter]
+    if (
+        adapter in getattr(self, "lora_variant", {})
+        or x.dim() < 2
+        or not (self.training or x.shape[-2] > 1)
+        or torch_lora_ktail_devices
+        or torch_lora_ktail_force
+        or not lora_first_wanted()
+        or type(lora_A) is not torch_nn_Linear
+        or type(lora_B) is not torch_nn_Linear
+        or not lora_plain_module(base)
+    ):
+        return None
+    if torch.is_autocast_enabled(x.device.type):
+        dtype = torch.get_autocast_dtype(x.device.type)
+    else:
+        dtype = x.dtype
+    compiling = torch_is_compiling()
+    if dtype is not torch_bfloat16 or (compiling and torch_lora_no_compiled_addmm):
+        return None
+    # 4-bit and int8 bases carry this method, set by Unsloth. Asked first: on a packed layer `weight` unpacks it all.
+    add = getattr(base, "_unsloth_lora_add", None)
+    if (add is None and type(base) is not torch_nn_Linear) or lora_A.weight.device != x.device:
+        return None
+    x2 = x.reshape(-1, x.shape[-1]).to(dtype)
+    if add is not None:
+        add = add(x2)
+        if add is None:
+            return None
+    else:
+        W = base.weight
+        if (
+            W.requires_grad
+            or W.device != x.device
+            or W.dtype is not torch_bfloat16
+            or W.dim() != 2
+            or type(W) is not torch.nn.Parameter
+            or type(W.data) is not torch.Tensor
+        ):
+            return None
+    xA = self.lora_dropout[adapter](x).to(dtype) @ lora_A.weight.to(dtype).t()
+    xA = xA.reshape(-1, xA.shape[-1])
+    Bt = lora_B.weight.to(dtype).t()
+    scaling = self.scaling[adapter]
+    bias = base.bias
+    if lora_B.bias is not None:
+        lora_bias = scaling * lora_B.bias.to(dtype)
+        bias = lora_bias if bias is None else bias.to(dtype) + lora_bias
+    if bias is None:
+        delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
+    else:
+        delta = torch_addmm(bias.to(dtype), xA, Bt, alpha = scaling)
+    if add is not None:
+        output = add(delta)
+    else:
+        output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
+    return output.view(*x.shape[:-1], output.shape[-1])
+pass
+
 """
 
 COMPILED_LORA_FORWARD_forced_float32 = """
@@ -5570,6 +5673,25 @@ _LORA_FROZEN_BASE_FUSED = (
 )
 
 
+def _patch_lora_first(source):
+    # All Unsloth Zoo code licensed under LGPLv3
+    """Let lora_first_forward run the base layer of the active adapter branch, the last base_layer call."""
+    call = "result = self.base_layer(x, *args, **kwargs)"
+    at = source.rfind(call)
+    if at < 0 or "lora_forward(" not in source[at:] or source.count(call) < 2:
+        return source
+    start = source.rfind("\n", 0, at) + 1
+    indent = source[start:at]
+    if indent.strip():
+        return source
+    hook = (
+        f"{indent}_unsloth_first = lora_first_forward(self, x, args, kwargs)\n"
+        f"{indent}if _unsloth_first is not None:\n"
+        f"{indent}    return _unsloth_first\n"
+    )
+    return source[:start] + hook + source[start:]
+
+
 def _patch_lora_frozen_base_fused(source):
     # All Unsloth Zoo code licensed under LGPLv3
     """Insert the frozen-base fused LoRA call as the first statement of the forward body."""
@@ -5649,6 +5771,9 @@ def patch_lora_forwards(torch_compile_options):
         )
         if child == "Linear":
             source = _patch_lora_frozen_base_fused(source)
+
+        if child in ("Linear", "Linear4bit") and force_float32 == "0":
+            source = _patch_lora_first(source)
 
         if hash(source) != old_hash:
             success += 1

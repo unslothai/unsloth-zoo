@@ -28,6 +28,7 @@ __all__ = [
 import warnings
 from .peft_utils import get_lora_layer_modules
 from .utils import _get_dtype, Version
+from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
@@ -966,6 +967,7 @@ def assert_same_keys(model, new_state_dict):
         return (
             "modules_to_save" in key
             or "original_module" in key
+            or ".quant_linear_module." in key
             or ".lora_A" in key
             or ".lora_B" in key
             or ".lora_embedding" in key
@@ -976,6 +978,8 @@ def assert_same_keys(model, new_state_dict):
         # The export writes a packed GGUF linear's `weight_packed` as `weight`.
         if key.endswith(".weight_packed"):
             key = key[:-len("_packed")]
+        elif key.endswith(".qweight"):
+            key = key[:-len("qweight")] + "weight"
         if not (key.endswith(".weight") or key.endswith(".bias")):
             return ""
         # strip helper wrappers
@@ -1234,9 +1238,14 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         old_state_dict = _state_dict_tensors(inner_model)
         state_dict     = collections.OrderedDict()
         for name, param in old_state_dict.items():
+            # PEFT holds GPTQ / AWQ base layers twice; skip the quant_linear_module copy.
+            if ".quant_linear_module." in name: continue
 
             if name.endswith(".base_layer.weight"):
                 name = name[:-len(".base_layer.weight")]
+
+            elif name.endswith(".base_layer.qweight"):
+                name = name[:-len(".base_layer.qweight")]
 
             elif name.endswith(".base_layer.weight_packed"):
                 # A LoRA-wrapped packed GGUF linear: without this its bias is dropped and the key check fails.
@@ -3179,9 +3188,9 @@ class _ShardOnDisk:
         tensor = tensor.detach()
         kind = (tensor.dtype, tuple(tensor.shape))
         offset = self._slots[name] if self._expected.get(name) == kind else self._end
-        data = tensor.cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        data = Parts(tensor.contiguous())
         self._file.seek(offset)
-        self._file.write(memoryview(data))
+        for _, part in data: self._file.write(memoryview(part))
         if offset == self._end: self._end += data.nbytes
         self._where[name] = (*kind, offset)
 
@@ -4242,7 +4251,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             # buffers (int64/bool/fp32, e.g. inv_freq) keep their dtype, as the in-place path does.
             write_dtype = output_dtype if (was_fp8 or merged) else W.dtype
             W = bias_overrides.get(output_key, W)
-            W = W.to(device = "cpu", dtype = write_dtype)
+            W = to_ram(W) if W.dtype == write_dtype else W.to(device = "cpu", dtype = write_dtype)
             tensors[output_key] = W
             large = W.numel() * W.element_size() >= _EMPTY_CACHE_BYTES_THRESHOLD
             del W
@@ -4295,6 +4304,10 @@ def get_torch_storage_size_new(x, element_size):
         saved_w = _get_modules_to_save_weight(mod)
         if saved_w is None and (_is_packed_gguf_linear(mod) or _is_packed_nvfp4_linear(mod)):
             return int(mod.in_features) * int(mod.out_features) * element_size
+        if saved_w is None and hasattr(mod, "qweight"):
+            # gptqmodel's `weight` is a stand-in that only knows its shape; AutoGPTQ says infeatures / outfeatures.
+            sides = [getattr(mod, f"{side}_features", None) or getattr(mod, f"{side}features") for side in ("in", "out")]
+            return int(sides[0]) * int(sides[1]) * element_size
         if saved_w is None and hasattr(mod, "weight"):
             saved_w = mod.weight
         if saved_w is not None and hasattr(saved_w, "shape"):
@@ -5620,7 +5633,7 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
             or _modelopt_nvfp4_scale_keys(key, dtype_of, has_key) is not None
         ):
             values = 2 * numel
-        elif int_pack_bits and dtype == "I32" and key.endswith("weight_packed"):
+        elif int_pack_bits and dtype == "I32" and key.endswith(("weight_packed", ".qweight")):
             values = (32 // int_pack_bits) * numel
         elif output_element_size > 2 and dtype in ("BF16", "F16"):
             values = numel  # a float32 export widens these too
@@ -6141,7 +6154,7 @@ pass
 def _compressed_int_disk_view(save_directory, filenames, plan, sources = None):
     keys, shapes = _disk_module_shapes(save_directory, filenames, sources = sources)
     for base, shape in plan["logical"].items():
-        for suffix in _INT_PACKED_SUFFIXES:
+        for suffix in plan.get("suffixes", _INT_PACKED_SUFFIXES):
             keys.discard(base + "." + suffix)
         keys.add(base + ".weight")
         shapes[base] = shape
@@ -6172,10 +6185,11 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
     dtype = output_dtype or torch.bfloat16
     device = _active_merge_device()
     bases, elsewhere = plan["bases"], plan["elsewhere"]
+    suffixes, decode = plan.get("suffixes", _INT_PACKED_SUFFIXES), plan.get("decode")
 
     def split(key):
         base, _, suffix = key.rpartition(".")
-        return (base, suffix) if base in bases and suffix in _INT_PACKED_SUFFIXES else (None, None)
+        return (base, suffix) if base in bases and suffix in suffixes else (None, None)
 
     path = os.path.join(save_directory, filename)
     with safe_open(path, framework = "pt", device = "cpu") as f:
@@ -6187,7 +6201,7 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
     for key in keys:
         base, suffix = split(key)
         if base is None: expected[key] = _stored_as(header[key])
-        elif suffix == "weight_packed": expected[base + ".weight"] = (dtype, tuple(plan["logical"][base]))
+        elif suffix == suffixes[0]: expected[base + ".weight"] = (dtype, tuple(plan["logical"][base]))
     with safe_open(path, framework = "pt", device = "cpu") as f:
         metadata = f.metadata() or {"format": "pt"}
         precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
@@ -6197,15 +6211,19 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
             if base is None:
                 tensors[key] = f.get_tensor(key)
                 continue
-            if suffix != "weight_packed":
+            if suffix != suffixes[0]:
                 continue
             state = {}
-            for companion in _INT_PACKED_SUFFIXES:
+            for companion in suffixes:
                 name = base + "." + companion
                 if name in elsewhere:
                     state[companion] = elsewhere[name]
                 elif name in keys:
                     state[companion] = f.get_tensor(name)
+            if decode is not None:
+                state = {k: v.to(device) for k, v in state.items()}
+                tensors[base + ".weight"] = decode(state, bases[base], plan["logical"][base], dtype)
+                continue
             state["weight_shape"] = torch.tensor(plan["logical"][base])
             if dtype is torch.float32:
                 state["weight_scale"] = state["weight_scale"].to(dtype)  # the decode is rounded to the dtype of the scale
@@ -6215,6 +6233,99 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
     tensors.save()
     keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)  # the rewritten shard keeps the mode of the one it replaces
     os.replace(path + ".unsloth_tmp", path)
+pass
+
+
+_GPTQ_AWQ_SUFFIXES = ("qweight", "qzeros", "scales", "g_idx")
+_AWQ_GEMM_ORDER = (0, 4, 1, 5, 2, 6, 3, 7)
+
+
+def _gptq_awq_layout(quant):
+    text = lambda *names: next((str(getattr(quant.get(n), "value", quant.get(n))).lower() for n in names if quant.get(n) is not None), "")  # noqa: E731
+    method, form = text("quant_method"), text("checkpoint_format", "format")
+    if method == "awq":
+        form = form or text("version")
+        if form not in ("", "gemm") or text("backend") in ("llm-awq", "llmawq"):
+            return None, f"its layout `{form or text('backend')}` is not the `gemm` one"
+        if int(quant.get("bits", quant.get("w_bit")) or 4) != 4:
+            return None, "only 4-bit AWQ is decoded"
+        group_size = quant.get("group_size", quant.get("q_group_size"))
+        return dict(method = "awq", group_size = int(128 if group_size is None else group_size)), None
+    if form not in ("", "gptq", "gptq_v2") or quant.get("is_marlin_format"):
+        return None, f"its layout `{form or 'marlin'}` is not the standard GPTQ one"
+    if quant.get("rotation"):
+        return None, f"its weights are rotated ({quant.get('rotation')})"
+    return dict(method = "gptq", offset = 0 if form == "gptq_v2" else 1, sym = quant.get("sym") is not False), None
+pass
+
+
+def _plan_gptq_awq_rewrite(save_directory, filenames, layout):
+    """All refusals happen here, before any shard is touched."""
+    locations, shapes = {}, {}
+    for filename in filenames:
+        for key, value in _read_shard_header(os.path.join(save_directory, filename))[1].items():
+            if key == "__metadata__":
+                continue
+            locations[key] = filename
+            if key.endswith(tuple("." + s for s in _GPTQ_AWQ_SUFFIXES)):
+                shapes[key] = tuple(value["shape"])
+                if not key.endswith(".scales") and value["dtype"] != "I32":
+                    raise RuntimeError(f"Unsloth: `{key}` is {value['dtype']}, not int32, so the merged export cannot decode it. Nothing was merged.")
+    bases, logical, elsewhere = {}, {}, []
+    for key in sorted(k for k in shapes if k.endswith(".qweight")):
+        base = key[: -len(".qweight")]
+        rows, columns = shapes[key] if len(shapes[key]) == 2 else (0, 0)
+        zeros, scales = shapes.get(base + ".qzeros", ()), shapes.get(base + ".scales", ())
+        found = None
+        if len(zeros) == 2 and len(scales) == 2 and zeros[0] == scales[0]:
+            if layout["method"] == "awq":
+                group = layout["group_size"] if layout["group_size"] > 0 else rows
+                if scales == (-(-rows // group), columns * 8) and zeros[1] == columns:
+                    found = dict(layout, bits = 4, group_size = group), (scales[1], rows)
+            else:
+                width = shapes.get(base + ".g_idx", (0,))[0]
+                # The shapes, not the config: `dynamic` gives single layers another width.
+                bits = [b for b in (2, 4, 8) if (rows, zeros[1]) == (-(-width * b // 32), -(-columns * b // 32))]
+                if len(bits) == 1 and scales[1] == columns:
+                    found = dict(layout, bits = bits[0]), (columns, width)
+        if found is None:
+            raise RuntimeError(
+                f"Unsloth: `{key}` {shapes[key]} with qzeros {zeros} and scales {scales} is no {layout['method'].upper()} "
+                "layout the merged export can decode. Nothing was merged. Save the adapter with `model.save_pretrained(...)` instead."
+            )
+        bases[base], logical[base] = found
+        elsewhere += [name for name in (base + "." + s for s in _GPTQ_AWQ_SUFFIXES[1:]) if name in locations and locations[name] != locations[key]]
+    if not bases:
+        raise RuntimeError("Unsloth: the checkpoint names GPTQ or AWQ but holds no `qweight` tensor. Nothing was merged.")
+    elsewhere = _read_tensors_by_shard(save_directory, locations, elsewhere)
+    return dict(bases = bases, logical = logical, elsewhere = elsewhere, suffixes = _GPTQ_AWQ_SUFFIXES, decode = _decode_gptq_awq)
+pass
+
+
+def _decode_gptq_awq(state, layout, shape, dtype, step = 1024):
+    """scale * (code - zero point) in float32, exact for a 16-bit scale and rounded once; `step` inputs at a time limits peak memory."""
+    out_features, in_features = shape
+    bits, awq = layout["bits"], layout["method"] == "awq"
+    qweight, scales = state["qweight"], state["scales"].float()
+    shifts, mask = torch.arange(0, 32, bits, device = qweight.device, dtype = torch.int32), 2 ** bits - 1
+    across = lambda x: ((x.unsqueeze(-1) >> shifts) & mask).flatten(1)[:, order]  # noqa: E731
+    order = torch.arange(out_features, device = qweight.device)
+    if awq:
+        order = order // 8 * 8 + torch.tensor(_AWQ_GEMM_ORDER, device = qweight.device).repeat(out_features // 8)
+        group = torch.arange(in_features, device = qweight.device) // layout["group_size"]
+    else:
+        group = state["g_idx"].long()
+    zeros = across(state["qzeros"])
+    # Symmetric files whose zero points are all the midpoint skip the v1 offset.
+    if not awq and layout["offset"] and not (layout["sym"] and (zeros == 2 ** (bits - 1)).all()):
+        zeros = (zeros + 1) & mask
+    per_row = 1 if awq else 32 // bits
+    weight = torch.empty(shape, dtype = dtype, device = qweight.device)
+    for start in range(0, in_features, step):
+        rows, index = qweight[start // per_row : (start + step) // per_row], group[start : start + step]
+        codes = across(rows) if awq else ((rows.unsqueeze(1) >> shifts[None, :, None]) & mask).flatten(0, 1)[: len(index)]
+        weight[:, start : start + step] = ((codes - zeros[index]).float() * scales[index]).t()
+    return weight
 pass
 
 
@@ -6647,15 +6758,25 @@ def _refuse_packed_quant_base(quant, model_name, save_method):
         return
     if method == "bitnet" and quant.get("quantization_mode") == "online":
         return  # 16-bit weights, ternarized at run time
+    why = ""
+    if method in ("gptq", "awq"):
+        if save_method != "merged_16bit":
+            why = " save_method = \"merged_16bit\" decodes them first."
+        else:
+            layout, why = _gptq_awq_layout(quant)
+            if layout is not None:
+                return
+            why = f" It can decode GPTQ and AWQ in general, but not this one: {why}."
     raise RuntimeError(
         f"Unsloth: `{model_name}` is a checkpoint packed with {method.upper()}, and a LoRA cannot be merged into its packed weights "
-        f"(save_method = \"{save_method}\"). Nothing was written. Save the adapter with `model.save_pretrained(...)`: it "
+        f"(save_method = \"{save_method}\").{why} Nothing was written. Save the adapter with `model.save_pretrained(...)`: it "
         "loads again on top of the same model. For a merged or GGUF export, train from the 16-bit model."
     )
 pass
 
 
 @torch.inference_mode
+@fast_copies_to_ram()
 def merge_and_overwrite_lora(
     get_model_name,
     model,
@@ -7022,6 +7143,11 @@ def merge_and_overwrite_lora(
         # The FP8 rewrite decodes NVFP4 and the FP8 layers beside it, also when only text_config names the format.
         _ct_nvfp4_dequant = True
         base_model_is_quantized, quant_type = True, "fp8"
+    _gptq_awq = None
+    if save_method == "merged_16bit":
+        _packed_quant = _find_quantization_config(_source_config) or {}
+        if str(_packed_quant.get("quant_method", "")).lower() in ("gptq", "awq"):
+            _gptq_awq = _gptq_awq_layout(_packed_quant)[0]
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
@@ -7250,7 +7376,7 @@ def merge_and_overwrite_lora(
     safe_tensor_index_files = ["model.safetensors.index.json"] if (len(safetensors_list) > 1 or is_hf_sharded or _has_nested_shard) else []
 
     _ct_mxfp4_dequant = _ct_packed_format == "mxfp4-pack-quantized"
-    _ct_dequant = _ct_mxfp4_dequant or _ct_int_schemes is not None
+    _ct_dequant = _ct_mxfp4_dequant or _ct_int_schemes is not None or _gptq_awq is not None
 
     # The original index lists scale keys, so it goes stale on MXFP4/FP8 dequant; skip
     # copying it (regenerated below). FP8 only dequantizes on a merged_16bit save, so an
@@ -7595,6 +7721,9 @@ def merge_and_overwrite_lora(
             save_directory, final_safetensors_list, _ct_int_schemes, nvfp4_beside = _ct_nvfp4_dequant,
         )
         _disk_view = _compressed_int_disk_view(save_directory, final_safetensors_list, _int_rewrite)
+    if _gptq_awq is not None:
+        _int_rewrite = _plan_gptq_awq_rewrite(save_directory, final_safetensors_list, _gptq_awq)
+        _disk_view = _compressed_int_disk_view(save_directory, final_safetensors_list, _int_rewrite)
     if _ct_mxfp4_dequant:
         _mxfp4_rewrite = _plan_compressed_mxfp4_rewrite(save_directory, final_safetensors_list, model)
         _disk_view = _compressed_mxfp4_disk_view(save_directory, final_safetensors_list, _mxfp4_rewrite)
@@ -7622,7 +7751,8 @@ def merge_and_overwrite_lora(
             save_directory, final_safetensors_list, output_dtype,
             fp4_experts = _merge_fp4_experts,
             # Smallest width packs the most values per int32: mixed 4 / 8-bit groups never undercount.
-            int_pack_bits = min(int(w.get("num_bits") or 4) for w in _ct_int_schemes) if _ct_int_schemes else None,
+            int_pack_bits = min(int(w.get("num_bits") or 4) for w in _ct_int_schemes) if _ct_int_schemes
+            else min(b["bits"] for b in _int_rewrite["bases"].values()) if _gptq_awq is not None else None,
             fp8_cleanup = base_model_is_quantized and quant_type == "fp8",
             sources = _deferred_sources,
         )
@@ -11197,16 +11327,52 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
                 pass
 
 
+def _on_an_ssd(fd):
+    """True only where Linux says so: a container's own file system or a network disk stays unknown."""
+    try:
+        device = os.fstat(fd).st_dev
+        disk = os.path.realpath(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")
+        if not os.path.isdir(disk + "/queue"): disk = os.path.dirname(disk)  # a partition
+        with open(disk + "/queue/rotational") as f: return f.read().strip() == "0"
+    except Exception:
+        return False
+
+
+def _in_page_cache(fd, start, size):
+    """Whether nearly all of `size` bytes from `start` can be read without the disk. False when it cannot be told."""
+    try:
+        file = os.fstat(fd)
+        if os.geteuid() not in (0, file.st_uid): return False  # mincore tells strangers that every page is there
+        start -= start % mmap.ALLOCATIONGRANULARITY
+        size = min(size, file.st_size - start)
+        if size <= 0: return True
+        with mmap.mmap(fd, size, flags = mmap.MAP_PRIVATE, prot = mmap.PROT_READ | mmap.PROT_WRITE, offset = start) as view:
+            pages = np.zeros(-(-size // mmap.PAGESIZE), dtype = np.uint8)
+            first = ctypes.c_char.from_buffer(view)
+            failed = ctypes.CDLL(None).mincore(
+                ctypes.c_void_p(ctypes.addressof(first)), ctypes.c_size_t(size), ctypes.c_void_p(pages.ctypes.data))
+            del first
+        return not failed and float((pages & 1).mean()) > 0.9
+    except Exception:
+        return False
+
+
 class _SinglePassShardWriter:
     """Takes the merge loop's `mm[a:b] = bytes` writes and streams the source shard around them, so the
-    output equals copy-then-overwrite but is written once. A write behind the cursor is still correct."""
+    output equals copy-then-overwrite but is written once. A write behind the cursor is still correct.
+
+    Early syncs keep the one in `commit` short. Not on Windows (some saves took 2 to 3 times as long), nor where a hard
+    disk must also read the next weights (10% slower)."""
     _CHUNK = 64 * 1024 * 1024
+    _EARLY = 256 * 1024 * 1024
 
     def __init__(self, source_path, destination):
         self.source_path = str(source_path)
         self.destination = destination
         self._out = None
         self._staging = None
+        self._disk = self._syncing = self._ssd = None
+        self._synced = 0
         self._src = open(self.source_path, "rb")
         try:
             self.size = os.fstat(self._src.fileno()).st_size
@@ -11248,21 +11414,38 @@ class _SinglePassShardWriter:
                 remaining -= len(chunk)
         self._cursor = end
 
+    def _sync_early(self):
+        if self._cursor - self._synced < self._EARLY or not hasattr(os, "fdatasync"): return
+        if self._syncing is not None:
+            if not self._syncing.done(): return
+            self._syncing.result()  # the kernel reports a failed write once: here, not to the sync in `commit`
+        self._synced = self._cursor
+        if self._ssd is None: self._ssd = _on_an_ssd(self._out.fileno())
+        if not self._ssd and not _in_page_cache(self._src.fileno(), self._cursor, self._EARLY): return
+        if self._disk is None:
+            from concurrent.futures import ThreadPoolExecutor
+            self._disk = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "unsloth-shard-sync")
+        try:
+            self._syncing = self._disk.submit(os.fdatasync, self._out.fileno())
+        except RuntimeError:
+            self._syncing = None  # no thread to be had: `commit` syncs all of it
+
     def __setitem__(self, index, data):
         if not isinstance(index, slice) or index.step not in (None, 1):
             raise TypeError("Unsloth: a shard write takes a contiguous slice")
         start, stop = index.start, index.stop
-        data = memoryview(data).cast("B")
+        if not isinstance(data, Parts): data = memoryview(data).cast("B")
         if start is None or stop is None or start < 0 or stop > self.size or stop - start != data.nbytes:
             raise IndexError("Unsloth: shard write does not match the tensor's byte slot")
         try:
             self._copy_to(start)
             self._out.seek(start)
-            self._out.write(data)
+            for _, part in data if isinstance(data, Parts) else ((0, data),): self._out.write(part)
+            self._cursor = max(self._cursor, stop)
+            self._sync_early()
         except Exception as e:
             self._failed = e
             raise
-        self._cursor = max(self._cursor, stop)
         self._written.add((start, stop))
 
     def read_back(self, start, stop):
@@ -11279,6 +11462,7 @@ class _SinglePassShardWriter:
         if self._failed is not None: raise self._failed
         self._copy_to(self.size)
         self._out.flush()
+        if self._syncing is not None: self._syncing.result()
         os.fsync(self._out.fileno())
         self._out.close()
         self._src.close()
@@ -11294,6 +11478,7 @@ class _SinglePassShardWriter:
         self._staging = None
 
     def close(self):
+        if self._disk is not None: self._disk.shutdown()  # its sync must not meet a closed file
         for handle in (self._out, self._src):
             if handle is not None:
                 try: handle.close()
@@ -11361,9 +11546,11 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         expected_size = index_R - index_L
 
-        tensor_formatted = tensor.to(output_dtype).contiguous().cpu()
+        tensor_formatted = tensor.to(output_dtype).contiguous()
+        in_parts = tensor_formatted.is_cuda and isinstance(mm, _SinglePassShardWriter)
+        if not in_parts: tensor_formatted = to_ram(tensor_formatted)
 
-        tensor_bytes = tensor_formatted.untyped_storage().nbytes()
+        tensor_bytes = tensor_formatted.nbytes if in_parts else tensor_formatted.untyped_storage().nbytes()
 
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:
@@ -11373,10 +11560,9 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
 
         # Zero-copy write into the mmap avoids a bytes() copy that doubled peak RAM; reshape(-1) gives the 1D buffer the
         # slice needs, as multi-dim assignment errors on some Pythons.
-        tensor_view = tensor_formatted.detach().reshape(-1).view(torch.uint8)
-        mm[index_L:index_R] = memoryview(tensor_view.numpy())
+        mm[index_L:index_R] = Parts(tensor_formatted) if in_parts else memoryview(
+            tensor_formatted.detach().reshape(-1).view(torch.uint8).numpy())
 
-        del tensor_view
         del tensor_formatted
         del tensor
 
