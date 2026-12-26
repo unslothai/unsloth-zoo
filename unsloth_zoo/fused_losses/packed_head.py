@@ -403,6 +403,8 @@ def _logprob_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap
 
 
 class _PackedHeadLogprobs(torch.autograd.Function):
+    """The gradient of each row needs only that row, so the pass that scores a row also builds it."""
+
     @staticmethod
     def forward(ctx, hidden, head, targets, dtype, args, need_entropy):
         n, H = hidden.shape
@@ -440,6 +442,7 @@ class _PackedHeadLogprobs(torch.autograd.Function):
 @torch.compiler.disable
 def packed_head_logprobs(weight, hidden, targets, dtype, temperature = 1.0, logit_scale_multiply = 0.0,
                          logit_scale_divide = 0.0, logit_softcapping = 0.0, return_entropy = False):
+    """Per-row float32 log probabilities of `targets` and their entropies (no gradient) over a PackedHeadWeight."""
     PACKED_HEAD_LOGPROB_STATS["packed"] += 1
     head = weight.head
     args = (float(logit_scale_multiply or 0.0), float(logit_scale_divide or 0.0), float(logit_softcapping or 0.0),
