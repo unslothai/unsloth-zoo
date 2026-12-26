@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import sys
 import threading
 
 import pytest
@@ -242,6 +243,8 @@ def test_two_answers_that_start_at_once_leave_no_wrapper(monkeypatch, which, fir
     assert not any("forward" in m.__dict__ for m in model.modules())
 
 
+@pytest.mark.skipif(sys.platform == "darwin", reason = "unsloth on a Mac wraps torch.Tensor.to for MLX dtypes, which "
+                    "torch.compile(fullgraph = True) cannot trace; Macs train through MLX and never take this path")
 @pytest.mark.parametrize("kind", ["bnb", "gguf"])
 def test_a_compiled_router_answers_as_before(kind):
     """Transformers 4: Qwen3-MoE and Qwen3-VL-MoE compile their router, a 4-bit layer, as one whole graph."""
