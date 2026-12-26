@@ -16961,6 +16961,8 @@ def _vlm_gguf_name_candidates(name):
     # from an already-converted MLX checkpoint where measurement is bare.
     if name.startswith("language_model.model."):
         suffix = name[len("language_model.model."):]
+        # Qwen4's n-gram table: the converter reads its parts as shard_0, shard_1, ...
+        add(f"model.language_model.{suffix.replace('.ngram_embedding.shards.', '.ngram_embedding.shard_')}")
         add(f"model.language_model.{suffix}")
     if name.startswith("language_model.lm_head"):
         add(name[len("language_model."):])
@@ -17407,11 +17409,17 @@ def _prepare_mlx_gguf_export_directory(
 
     rewritten = 0
     name_map = {}
-    for file in sorted(path.glob("*.safetensors")):
+    files = sorted(path.glob("*.safetensors"))
+    # The MoE pass splits these and finds them by the model's own names.
+    held = (_mlx_experts_to_split(model, files) if sanitize_steps else None) or ()
+    for file in files:
         tensors = mx.load(str(file))
         updated = {}
         file_rewritten = 0
         for name, tensor in tensors.items():
+            if name in held:
+                updated[name] = tensor
+                continue
             original_tensor = tensor
             # An empty measurement is ambiguous: an already-converted MLX source shifts nothing at load yet still holds shifted norms.
             offset = 1.0 if not norm_offsets else norm_offsets.get(name, 0.0)
@@ -17448,6 +17456,12 @@ def _prepare_mlx_gguf_export_directory(
             mx.save_safetensors(str(tmp_file), updated, metadata={"format": "mlx"})
             os.replace(tmp_file, file)
             rewritten += file_rewritten
+
+    # A repo saved with one table per hash head holds fewer parts than its config says, and the converter counts them.
+    parts = sum(".ngram_embedding.shard_" in name for name in name_map.values())
+    text = config.get("text_config") or config
+    if parts and text.get("split_ngram_parts") not in (None, parts):
+        text["split_ngram_parts"], config_changed = parts, True
 
     index_path = path / "model.safetensors.index.json"
     if rewritten and index_path.exists():
@@ -17607,6 +17621,7 @@ def _mlx_moe_expert_names(name, num_experts, group, leaf_alias, parent=("", ""))
 
 
 _GGUF_TEXT_TOWER_NAMESPACE = "language_model.model"
+_GGUF_TEXT_TOWER_ON_THE_HUB = (f"{_GGUF_TEXT_TOWER_NAMESPACE}.", "model.language_model.")
 
 
 def _mlx_moe_dropped_the_gguf_namespace_in_the_tower(name, renamed):
@@ -18800,6 +18815,14 @@ def _mlx_staged_tensor_stubs(files):
     return staged
 
 
+def _mlx_experts_to_split(model, files):
+    """Stacked experts of a text tower whose Hub names are one per expert (Qwen4), as the sanitizer proves."""
+    staged = _mlx_staged_tensor_stubs(files)
+    stacked = _mlx_stacked_expert_tensor_names(model, staged)
+    return _build_mlx_moe_expert_unstack_plan(
+        model, stacked, staged, [_GGUF_TEXT_TOWER_ON_THE_HUB]) if stacked else None
+
+
 def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
                                source_layouts=()):
     staged = _mlx_staged_tensor_stubs(files)
@@ -18808,6 +18831,8 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     parents = _mlx_moe_parent_substitutions(
         _build_mlx_moe_rename_plan(model, staged, None, exclude=stacked)[0]
     )
+    # The pass before has already named everything else the Hub's way, so no rename shows where the experts belong.
+    parents = [*parents, *({_GGUF_TEXT_TOWER_ON_THE_HUB} - set(parents))]
     # Architectures llama.cpp already maps stacked (Llama 4) have no names to recover.
     split = (
         _build_mlx_moe_expert_unstack_plan(model, stacked, staged, parents)

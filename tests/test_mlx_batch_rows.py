@@ -344,6 +344,7 @@ def hashed(request, tmp_path, monkeypatch):
     monkeypatch.setattr(batch_rows, "_MIN_TABLE_BYTES", 1)
     monkeypatch.setattr(batch_rows, "_HELD_NGRAMS", 256)
     monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "1")
+    monkeypatch.setattr(mx, "set_wired_limit", lambda limit: 0)  # Metal refuses the limits of the Macs these tests pretend
 
     def build():
         model = nn.Module()
