@@ -99,8 +99,6 @@ def test_half_decode_only_where_it_measured_faster(monkeypatch, card, forward, t
     import torch
 
     from unsloth_zoo import mxfp4_gemm as mg
-    if not hasattr(mg, "_half_decode_pays"):
-        pytest.skip("Triton kernels are not available here")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: card)
     monkeypatch.setattr(mg, "_HALF_DECODE", True)
     assert mg._half_decode_pays(torch.device("cuda", 0), forward, tile, rows, cols) is want
