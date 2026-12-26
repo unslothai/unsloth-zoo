@@ -27,7 +27,7 @@ _KILL_SWITCH = "UNSLOTH_DISABLE_TRITON_CAUSAL_CONV1D"
 _MARK = "_unsloth_triton_causal_conv1d"
 _HUB_MARK = "_unsloth_triton_causal_conv1d_hub"
 
-_GDN_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp", "qwen4_moe")
+_GDN_MODELING = ("qwen3_5", "qwen3_5_moe", "qwen3_next", "qwen4_exp", "qwen4_moe", "qwen4")
 # Mamba2 shares the dispatch only on transformers >= 5.15; older releases have nothing to rebind.
 _MAMBA2_MODELING = ("nemotron_h", "falcon_h1", "granitemoehybrid", "bamba", "zamba2", "mamba2")
 _GDN_LEAVES = frozenset(
