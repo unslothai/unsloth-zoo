@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Adds the bias as a second op for bf16/fp16 linears on compute capability 12.0 when cuBLASLt 13 is before 13.11 (cublasLtGetVersion() 131100), since a GEMM with the bias inside loses precision there."""
+"""Before cuBLASLt 13.11 (cublasLtGetVersion() 131100) a bf16/fp16 GEMM with the bias inside loses precision on RTX 50 class GPUs. Compute capability 12.0: vLLM adds the bias as a second op. 12.1 (RTX Spark, DGX Spark), where some products without a bias are wrong too: PyTorch's bf16 reduced precision reduction is off, which costs nothing there."""
 
 import ctypes
 import importlib.util
@@ -31,16 +31,24 @@ _module = None
 
 def _cublaslt_version():
     try:
-        library = ctypes.CDLL("libcublasLt.so.13", mode = os.RTLD_NOLOAD | os.RTLD_NOW)
+        if sys.platform == "win32":
+            find = ctypes.windll.kernel32.GetModuleHandleW
+            find.restype, find.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p]
+            handle = find("cublasLt64_13.dll")
+            if not handle:
+                return None
+            library = ctypes.CDLL("cublasLt64_13.dll", handle = handle)
+        else:
+            library = ctypes.CDLL("libcublasLt.so.13", mode = os.RTLD_NOLOAD | os.RTLD_NOW)
         return int(library.cublasLtGetVersion())
     except Exception:
         return None
 
 
-def _is_affected():
-    return (_cublaslt_version() or 0) < _FIXED_IN and any(
-        tuple(torch.cuda.get_device_capability(i)) == (12, 0) for i in range(torch.cuda.device_count())
-    )
+def _is_affected(capability = (12, 0)):
+    return any(
+        tuple(torch.cuda.get_device_capability(i)) == capability for i in range(torch.cuda.device_count())
+    ) and (_cublaslt_version() or 0) < _FIXED_IN
 
 
 def _add_bias(out, bias):
@@ -87,6 +95,17 @@ def _imported(module):
     _guarded(_patch)
 
 
+def _reduction_off():
+    if not _is_affected((12, 1)):
+        return
+    matmul = torch.backends.cuda.matmul
+    # Anything but PyTorch's default is the user's choice.
+    if matmul.allow_bf16_reduced_precision_reduction and getattr(
+        matmul, "allow_bf16_reduced_precision_reduction_split_k", True
+    ):
+        matmul.allow_bf16_reduced_precision_reduction = False
+
+
 class _AfterImport:
     def find_spec(self, name, path = None, target = None):
         if name != _VLLM_LINEAR:
@@ -104,12 +123,23 @@ class _AfterImport:
         return spec
 
 
+def _is_wanted():
+    if os.environ.get("UNSLOTH_BIASED_LINEAR_FIX", "1").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    return int((torch.version.cuda or "0").split(".")[0]) >= 13
+
+
+def register_reduction():
+    """Any process that imports unsloth_zoo, and vLLM's workers; the GPU is checked only once CUDA starts."""
+    if _is_wanted():
+        torch.cuda._lazy_call(lambda: _guarded(_reduction_off))
+
+
 def register():
     """Checks the GPU only once CUDA starts, and patches only once vLLM's linear module has finished importing: earlier, forked workers and circular imports break."""
-    if os.environ.get("UNSLOTH_BIASED_LINEAR_FIX", "1").strip().lower() in ("0", "false", "off", "no"):
+    if not _is_wanted():
         return
-    if int((torch.version.cuda or "0").split(".")[0]) < 13:
-        return
+    register_reduction()
     if _VLLM_LINEAR in sys.modules:
         _imported(sys.modules[_VLLM_LINEAR])
     else:
