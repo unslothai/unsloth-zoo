@@ -19537,7 +19537,7 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
         tables = getattr(model, "_unsloth_unread_tables", ())
         read_unread_weights(model)
         if tables:
-            model._unsloth_tables_read_to_save = tables
+            model._unsloth_tables_read_to_save = tables - getattr(model, "_unsloth_unread_tables", frozenset())
 
 
 _SAVED_AT_ONCE = 128 << 20  # bytes
@@ -19669,10 +19669,13 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         model.update_modules(tree_unflatten(fused_linears))
 
     blocks = {}
+    if getattr(model, "_unsloth_unread_tables", ()):
+        from .batch_rows import rows_to_save
+        blocks = rows_to_save(model)
     if dequantize:
         unpacked = _unpack_hadamard_modules(model)
         _dense_quantized_modules_mlx_lm_skips(model)
-        blocks = {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
+        blocks |= {f"{name}.weight": _quantized_rows(module) for name, module in model.named_modules()
                   if type(module) is nn.QuantizedEmbedding and 2 * module.num_embeddings * module.dims > _SAVED_AT_ONCE
                   and module.scales.dtype in (mx.float16, mx.bfloat16)}
         model = dequantize_model(model)

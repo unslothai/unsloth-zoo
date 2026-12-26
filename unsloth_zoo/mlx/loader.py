@@ -10010,7 +10010,11 @@ def _evaluate_quantized_modules(model, sources):
     """Read each module's source weights first: a pending read keeps the GPU command buffer waiting on disk."""
     import mlx.core as mx
 
+    from .batch_rows import tables_over_the_buffer_limit
+
     quantized = dict(model.named_modules())
+    for path in tables_over_the_buffer_limit(model):  # stay in the checkpoint
+        sources.pop(path, None)
     for path in list(sources):
         _materialize_weights(sources.pop(path))
         target = quantized.get(path)

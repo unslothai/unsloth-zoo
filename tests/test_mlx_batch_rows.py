@@ -522,3 +522,46 @@ def test_an_unread_table_that_no_longer_matches_its_checkpoint_is_read(hashed):
             shard.weight = mx.concatenate([shard.weight, shard.weight[:1]])
     assert mx.array_equal(model.language_model.model(TOKENS, None), kept.language_model.model(TOKENS, None)).item()
     assert not model._unsloth_unread_tables
+
+
+@pytest.fixture
+def too_large(model, monkeypatch, tmp_path):
+    """The table is in one tensor that Metal could not hold: any mx.eval of it fails, as there."""
+    limit = model.table.weight.nbytes - 1
+    monkeypatch.setenv("UNSLOTH_MLX_TRAIN_PLE_FROM_DISK", "0")  # not a matter of choice then
+    monkeypatch.setattr(batch_rows, "_has_metal", lambda: True)
+    monkeypatch.setattr(batch_rows, "_MIN_TABLE_BYTES", 1)
+    monkeypatch.setattr(batch_rows, "_COPIED_BYTES", limit // 4)
+    monkeypatch.setattr(batch_rows, "_HELD_ROWS", 16)
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"max_recommended_working_set_size": 10 ** 12, "max_buffer_length": limit})
+    kept = {name: mx.array(value) for name, value in model.table.items()}
+    mx.eval(kept)
+    for name, value in mx.load(str(tmp_path / "model.safetensors")).items():
+        model.table[name.rpartition(".")[2]] = value
+    real = mx.eval
+
+    def limited(*args):
+        assert all(value.nbytes <= limit for _, value in tree_flatten(args) if isinstance(value, mx.array)), "over the largest buffer"
+        return real(*args)
+
+    monkeypatch.setattr(mx, "eval", limited)
+    model._unsloth_unread_tables = batch_rows.leave_ngram_tables(model, tmp_path)
+    return model, kept
+
+
+def test_a_table_over_the_largest_buffer_is_only_read_by_rows(too_large):
+    model, kept = too_large
+    ids = mx.array([[1, 5, 4095], [0, 7, 1]])
+    table = nn.QuantizedEmbedding(ROWS, DIMS) if "scales" in kept else nn.Embedding(ROWS, DIMS)
+    table.update(kept)
+    want = table(ids)
+    assert model._unsloth_unread_tables == {NAME} == set(batch_rows.tables_over_the_buffer_limit(model))
+    assert mx.array_equal(model(ids), want).item()
+    loader.read_unread_weights(model)  # what a save asks for
+    assert model._unsloth_unread_tables == {NAME}
+    said = []
+    with batch_rows.tables_on_disk(model, said.append, generates = True):
+        assert "single buffer" in said[0] and mx.array_equal(model(ids), want).item()
+    for name, rows in batch_rows.rows_to_save(model).items():
+        parts = list(rows())
+        assert (len(parts) > 1 or not name.endswith("weight")) and mx.array_equal(mx.concatenate(parts), kept[name.rpartition(".")[2]]).item()
