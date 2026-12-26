@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Less Python time per torch.compile graph, with the same graphs and kernels. UNSLOTH_FASTER_TRACING=0 turns it off."""
+"""Less Python time per torch.compile graph, same graphs and kernels. UNSLOTH_FASTER_TRACING=0 turns it off."""
 
 __all__ = ["patch_faster_tracing", "raise_sympy_cache"]
 
@@ -35,8 +22,7 @@ def _enabled():
 
 
 def raise_sympy_cache():
-    """1000 results per function are too few for one decoder layer. sympy reads SYMPY_CACHE_SIZE only at import, which
-    torch._dynamo has done by now, so swap the caches in place. Returns how many were changed."""
+    """sympy reads SYMPY_CACHE_SIZE only at import, which torch._dynamo has done, so swap the caches in place."""
     if "SYMPY_CACHE_SIZE" in os.environ or "SYMPY_USE_CACHE" in os.environ:
         return 0
     import functools
@@ -91,7 +77,7 @@ def _compile_ended(*args):
 
 
 def fewer_collections_while_compiling():
-    """The collector walks the growing graph again and again. Not gc.disable(): other threads still get collected."""
+    """Raises the GC threshold during compiles; not gc.disable(), so other threads still get collected."""
     from torch._dynamo import callback, config
 
     if hasattr(config, "gc_gen2_threshold_during_compile"):
@@ -105,8 +91,7 @@ def fewer_collections_while_compiling():
 
 
 def plain_stack_texts():
-    """Python 3.13 parses the statement of every traced line for the ^^^^ marks of Dynamo's stack texts. Without column
-    numbers it does not; the text then has the first line of a statement, as on Python 3.12."""
+    """Python 3.13 parses every traced statement for ^^^^ marks; leaving out column numbers avoids it."""
     if not (3, 13) <= sys.version_info[:2] <= _LAST_TESTED_PYTHON:
         return False
     import inspect
@@ -144,11 +129,90 @@ def plain_stack_texts():
     return True
 
 
+def _nonlocals_only(func):
+    import inspect
+    import types
+
+    if inspect.ismethod(func):
+        func = func.__func__
+    if not inspect.isfunction(func):
+        raise TypeError(f"{func!r} is not a Python function")
+    names = func.__code__.co_freevars
+    return types.SimpleNamespace(
+        nonlocals = {name: cell.cell_contents for name, cell in zip(names, func.__closure__ or ())})
+
+
+def _generated_block(lines, func):
+    """inspect.getblock without tokenizing; None where the block might not end at the first unindented line."""
+    import dis
+
+    start = 0
+    while start < len(lines) and lines[start][0] in "@) ":
+        start += 1
+    if start == len(lines) or not lines[start].startswith("def ") or not lines[start].rstrip().endswith(":"):
+        return None
+    last = start
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        if not line.strip():
+            continue
+        if line[0] not in " \t":
+            if not (line[0].isalpha() or line[0] in "_@"):
+                return None
+            break
+        if '"""' in line or "'''" in line or line.rstrip().endswith("\\"):
+            return None
+        last = index
+    if last == start or lines[last].lstrip().startswith("#"):
+        return None
+    # Code past the block: the unindented line was inside a bracket.
+    if max(line for _, line in dis.findlinestarts(func.__code__) if line) > func.__code__.co_firstlineno + last:
+        return None
+    return lines[: last + 1]
+
+
+def _source_lines(func):
+    import inspect
+
+    if inspect.isfunction(func) and func.__name__.startswith("triton_") and not hasattr(func, "__wrapped__"):
+        lines, start = inspect.findsource(func)
+        block = _generated_block(lines[start:], func)
+        if block is not None:
+            return block, start + 1
+    return inspect.getsourcelines(func)
+
+
+def plain_kernel_inspection():
+    """Skips Triton's per-kernel tokenizing and disassembling; same answers, so the same cache keys."""
+    import inspect
+    import re
+    import types
+
+    if "triton" not in sys.modules:
+        return False
+    import triton.runtime.jit as jit
+
+    if getattr(jit.inspect, _FLAG, False):
+        return True
+    if jit.inspect is not inspect or not getattr(jit, "__file__", "").endswith("jit.py"):
+        return False
+    source = inspect.getsource(jit)
+    module = types.ModuleType("inspect", inspect.__doc__)
+    module.__dict__.update(inspect.__dict__)
+    module.getsourcelines = _source_lines
+    module.getsource = lambda func: "".join(_source_lines(func)[0])   # Triton 3.2 and 3.3
+    uses = source.count("getclosurevars")
+    if uses and uses == len(re.findall(r"inspect\.getclosurevars\([\w.]+\)\.nonlocals\b", source)):
+        module.getclosurevars = _nonlocals_only
+    setattr(module, _FLAG, True)
+    jit.inspect = module
+    return True
+
+
 def patch_faster_tracing():
-    """Idempotent; a step that this torch does not offer is left out."""
     if not _enabled():
         return False
-    for step in (raise_sympy_cache, fewer_collections_while_compiling, plain_stack_texts):
+    for step in (raise_sympy_cache, fewer_collections_while_compiling, plain_stack_texts, plain_kernel_inspection):
         try:
             step()
         except Exception as error:

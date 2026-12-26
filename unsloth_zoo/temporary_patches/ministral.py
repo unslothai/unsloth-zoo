@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import torch
 import inspect
@@ -29,12 +16,6 @@ from .utils import (
 )
 
 def patch_MinistralAttention():
-    """Fix dtype mismatch in MinistralAttention: RoPE applies to Q/K but not V.
-
-    In 4-bit (BNB) mode cos/sin can promote Q/K to a different dtype than V,
-    causing scaled_dot_product_attention to fail with "Expected query, key,
-    and value to have the same dtype".
-    """
     try:
         import transformers.models.ministral.modeling_ministral
         from transformers.models.ministral.modeling_ministral import (
@@ -64,8 +45,7 @@ def patch_MinistralAttention():
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-        # RoPE may promote Q/K dtype via cos/sin while V keeps the projection
-        # dtype (4-bit BNB: Q/K float32, V float16/bfloat16). Realign V.
+        # RoPE can promote Q/K past V's dtype (4-bit BNB), and SDPA needs one dtype: realign V.
         if value_states.dtype != query_states.dtype:
             value_states = value_states.to(query_states.dtype)
 
@@ -93,9 +73,7 @@ def patch_MinistralAttention():
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 
-    # Wrap so check_args_kwargs accepts removed params (e.g. cache_position in
-    # v5), but keep the original signature so inspect.signature (used by
-    # transformers._validate_model_kwargs) still sees the real parameters.
+    # Keep the stock signature: transformers' _validate_model_kwargs inspects it for the real parameters.
     target_cls = transformers.models.ministral.modeling_ministral.MinistralAttention
     _original_forward_signature = inspect.signature(target_cls.forward)
     _full_forward = forward
@@ -117,12 +95,6 @@ TEMPORARY_PATCHES.append(patch_MinistralAttention)
 
 
 def patch_MinistralModel_forward():
-    """Handle sliding_window=None in MinistralModel.forward.
-
-    With no sliding_window set, skip the sliding-window causal mask, since
-    create_sliding_window_causal_mask raises ValueError. Also covers the case
-    where all layer_types are 'full_attention'.
-    """
     try:
         from transformers.models.ministral.modeling_ministral import MinistralModel
     except Exception as e:
@@ -162,10 +134,7 @@ def patch_MinistralModel_forward():
             for lt in (getattr(self.config, "layer_types", None) or [])
         )
         if sw is None and not has_sliding_layers:
-            # All full_attention, no sliding_window: set it to
-            # max_position_embeddings so create_sliding_window_causal_mask does
-            # not raise. The mask is unused, but must be large enough to avoid
-            # unintended attention truncation.
+            # create_sliding_window_causal_mask raises on None; the mask is unused when all layers are full_attention.
             self.config.sliding_window = getattr(
                 self.config, "max_position_embeddings", 32768
             )

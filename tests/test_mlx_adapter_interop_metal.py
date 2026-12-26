@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """PEFT <-> MLX adapter interop contracts, on genuine peft-generated files."""
 
@@ -32,6 +19,7 @@ nn = pytest.importorskip("mlx.nn")
 load_model = pytest.importorskip("mlx_lm.utils").load_model
 st_load_file = pytest.importorskip("safetensors.torch").load_file
 
+from mlx_simulation import mlx_is_simulated
 from unsloth_zoo.mlx.utils import (
     attach_and_bind_peft_adapter,
     detect_adapter_format,
@@ -44,6 +32,8 @@ from unsloth_zoo.mlx.peft_interop import (
     convert_peft_dir_to_mlx,
     _resolve_pattern,
 )
+
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "needs real mlx, not the simulation shim")
 
 VOCAB, HIDDEN, LAYERS = 256, 64, 2
 IDS = [1, 5, 9, 13]

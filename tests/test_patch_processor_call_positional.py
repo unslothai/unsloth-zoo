@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""patch_processor_call keeps each processor's positional order (Qwen2.5/3-Omni take text first)."""
+"""Qwen2.5/3-Omni processors take text first."""
 
 import pytest
 

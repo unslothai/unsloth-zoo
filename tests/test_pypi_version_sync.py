@@ -1,12 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-
-"""Main's __version__ must be >= latest PyPI release; skipped if pypi.org:443 is unreachable."""
 
 from __future__ import annotations
 
@@ -24,7 +17,6 @@ PYPI_JSON_URL = f"https://pypi.org/pypi/{PACKAGE_NAME}/json"
 
 
 def _parse_version(value: str):
-    """Best-effort PEP 440 parse via packaging.version, else a numeric-aware split safe for the simple X.Y.Z[.devN|rcN|postN] shape zoo uses."""
     try:
         from packaging.version import Version
         return Version(value)
@@ -41,7 +33,6 @@ def _parse_version(value: str):
 
 
 def _get_pypi_latest_version(timeout: float = 10.0):
-    """Fetches unsloth_zoo's latest PyPI version from the JSON API; returns None on network failure so the test skips rather than fails."""
     request = urllib.request.Request(
         PYPI_JSON_URL,
         headers = {"User-Agent": "unsloth-zoo-ci/test_pypi_version_sync"},
@@ -59,11 +50,10 @@ def _get_pypi_latest_version(timeout: float = 10.0):
 
 
 def _get_main_version():
-    """Reads __version__ from unsloth_zoo/__init__.py without importing the package, since import triggers device detection on runners without CUDA/XPU/HIP."""
+    """Read without importing, since import triggers device detection on runners without a GPU."""
     import pathlib
     import re
 
-    # repo root is parents[1] (parents[0] = tests/).
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     init_py = repo_root / "unsloth_zoo" / "__init__.py"
     text = init_py.read_text(encoding = "utf-8")
@@ -82,7 +72,7 @@ def _get_main_version():
 
 
 def test_pypi_version_is_not_ahead_of_main():
-    """Fails when a version bump shipped on a release branch never made it back to main; cherry-pick it to main before the next release."""
+    """A release-branch version bump must be cherry-picked back to main."""
     if os.environ.get("UNSLOTH_SKIP_PYPI_VERSION_SYNC"):
         pytest.skip(
             "UNSLOTH_SKIP_PYPI_VERSION_SYNC env var set -- bypassed "
@@ -119,7 +109,6 @@ def test_pypi_version_is_not_ahead_of_main():
 
 
 def test_main_version_string_is_parseable():
-    """Checks the __version__ string in unsloth_zoo/__init__.py parses as PEP 440, catching typos and accidental versions like 1.0 without a patch part."""
     main_version_str = _get_main_version()
     try:
         from packaging.version import Version

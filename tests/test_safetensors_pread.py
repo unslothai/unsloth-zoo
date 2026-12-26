@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""pread_backend_kwargs: CUDA unified-memory GPUs get pread, discrete GPUs (Linux and Windows) keep mmap, the env
-switch wins, safetensors < 0.8.0 keeps mmap, and the unified-memory check never creates a CUDA context."""
 
 import sys
 import types
@@ -65,7 +49,7 @@ def test_pread_backend_kwargs(monkeypatch, platform, env, uma, supported, device
 def test_safetensors_without_backend_keeps_mmap(monkeypatch):
     import safetensors._safetensors_rust as rust
 
-    # safetensors < 0.8.0's extension class, as far as detection can see
+    # Mimics safetensors < 0.8.0 as detection sees it.
     monkeypatch.setattr(rust, "safe_open", types.SimpleNamespace(__text_signature__ = "(filename, framework, device=...)"))
     sp.safetensors_supports_backend.cache_clear()
     assert sp.safetensors_supports_backend() is False
@@ -87,7 +71,6 @@ def test_installed_safetensors_detection_matches_the_keyword(tmp_path):
 
 
 def test_detection_sees_through_a_wrapped_safe_open(monkeypatch, tmp_path):
-    """Another library wrapping safetensors.safe_open as (*args, **kwargs) must not hide the keyword."""
     from safetensors.torch import save_file
 
     real = safetensors.safe_open

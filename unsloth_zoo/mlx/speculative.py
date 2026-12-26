@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Speculative decoding for MLX generation: draft sources and the policy choosing between them."""
 
@@ -172,8 +159,7 @@ class _Ema:
         self.value = sample if self.value is None else self.value + rate * (sample - self.value)
 
     def update_time(self, sample: float, alpha: float) -> None:
-        """``update`` for a duration: one-off work (a first-use compile, a stall) inflates a sample, never shrinks it,
-        so the first two samples keep the faster, and later ones count at most twice the estimate."""
+        """One-off work inflates a sample, never shrinks it: keep the faster of two, then cap at twice the estimate."""
         if self.count == 1:
             self.count, self.value = 2, min(self.value, sample)
             return
@@ -408,9 +394,6 @@ def _bucket(batch: int) -> int:
 
 
 class DraftController:
-    """Each round picked by measured tokens/sec vs plain decoding; drafter forward or catch-up paid
-    only if it beats a free copy; fixed_depth never trades drafting for plain decoding; with
-    trims, width picked by calibrated tokens/sec and every full_every-th round verifies all"""
 
     def __init__(
         self,
@@ -710,8 +693,7 @@ class DraftController:
                 for size in range(1, len(options) + 1) for chosen in combinations(options, size)
             ]
         else:
-            # Equal costs make the best set of each size its top gains, a prefix of the ratio order;
-            # a round needs a drafter when no row copies, and the least harmful lone one may trail.
+            # With equal costs the best set of each size is a prefix; a required lone drafter may trail it.
             scored, gain = [], 0.0
             for size, option in enumerate(options, 1):
                 gain += option[0]
@@ -1009,8 +991,6 @@ class DraftController:
         return self._split_due(chosen)
 
     def trim(self, plan: RoundPlan, rows: Sequence[RowState], confidences: Sequence[Sequence[float] | None]) -> RoundPlan:
-        """The width to verify of a ``trim`` round, from each row's drafted-position probabilities (None for a row
-        without them: its reply's acceptance stands in)."""
         cycle = self.cycle_cost.get(_bucket(len(rows)))
         deepest = max(row.length for row in plan.rows)
 
@@ -1308,8 +1288,7 @@ class DraftController:
 
     def observe_cycle(self, plan: RoundPlan, rows: Sequence[RowState], cycle_seconds: float, first_use: bool = False,
                       cold: bool = False) -> None:
-        """Account the seconds a finished full-draft ``trim`` round took until the next block it drafted was ready. A ``cold``
-        round drafted its own block too, as a reply's first does, or read the one that flushed a drafter backlog, as a long prompt's first does: that is no width's cost."""
+        """A cold round also drafted its own block or read a backlog flush, so it prices no width."""
         if self._calibration_wait is not None:
             covered, limit = self._calibration_wait
             self._calibration_wait = None
@@ -1518,9 +1497,6 @@ class DraftController:
 
 
 class TreeBudget:
-    """Tree or chain by measured tokens/sec; widest tree runs until enough rounds score the rest,
-    then runs unless under PROBE_SETTLED_RATE of the best; if under, best runs and widest one
-    round in PROBE_SETTLED_EVERY."""
 
     MIN_SAMPLES = 24
     PROBE_SETTLED_EVERY, PROBE_SETTLED_RATE = 64, 0.95
@@ -1598,8 +1574,7 @@ class TreeBudget:
 
 
 class TreeCalibration:
-    """Node acceptance given its parent, sigmoid(alpha + beta * logit q) per depth, refit from
-    verified children by bounded ridge Newton steps toward PRIOR; a free fit diverges."""
+    """P(accept | parent) = sigmoid(alpha + beta * logit q) per depth, ridge-fit to PRIOR: a free fit diverges."""
 
     RECORDS, MIN_RECORDS, REFIT_EVERY, STEPS, HALVINGS = 512, 32, 32, 4, 12
     ALPHA_BOUND, BETA_BOUNDS = 8.0, (0.4, 4.0)
@@ -1669,9 +1644,6 @@ _WIDE_ROUND_PRICE = 1.125
 
 
 class SizedTreeBudget:
-    """Each round's rows on a sparse target, where each row brings its own experts: as many of the round's lattice's best
-    nodes as add more tokens than their seconds yield at the rate rounds run at, from each node's calibrated path
-    probability and each width's served duration."""
 
     COST_ALPHA = 1 / 8
     PRICE_SAMPLES, PRICE_CHANGE = 32, 0.05
@@ -1932,8 +1904,7 @@ def _position_seed(seed: int, position: int) -> int:
 
 
 class _RowSampler:
-    """Draws the token at absolute position ``p`` from key (seed, p): a draw depends only on logits
-    and p; rejected positions consume nothing, and rounds and batching leave it unchanged."""
+    """A draw depends only on logits and (seed, position), so rounds, batching and rejections leave it unchanged."""
 
     def __init__(self, params: SamplingParams):
         self.temperature = params.temperature
@@ -2043,16 +2014,14 @@ class _Row:
         return self.speculates and not self.processors and self.sample.temperature == 0 and self.scores is None
 
     def logprobs(self, logits: mx.array, unseen: mx.array | None = None, ahead: int = 0) -> mx.array:
-        """``logits [n, vocab]`` for the next n positions, through this row's processors: position j
-        is shown the history and then ``unseen[: ahead + j]``, the tokens proposed before it."""
+        """Position j is shown the history and then unseen[: ahead + j], the tokens proposed before it."""
         if self.processors:
             unseen = self.history[:0] if unseen is None else unseen
             logits = self._shown(logits, (unseen[:j] for j in range(ahead, ahead + logits.shape[0])))
         return self.normalize(logits)
 
     def tree_logprobs(self, logits: mx.array, tokens: Sequence[int], parents: Sequence[int]) -> mx.array:
-        """``logits [n, vocab]`` for a draft tree's nodes, each parent before its children, through this row's processors:
-        node j is shown the history and then the tokens on its path below the root, its own last."""
+        """Node j is shown the history and then the tokens on its path below the root, its own last."""
         if self.processors:
             paths = [[]]
             for j in range(1, logits.shape[0]):
@@ -2137,9 +2106,7 @@ def _language_call(family: str):
 
 
 def _rows_trimmed(transaction):
-    """Wraps transaction so ragged blocks commit row by row in qwen4_exp QSA caches
-    (prepare/finalize roll each rejected tail out); BatchQSAKVCache lacks keys, so mlx-vlm's
-    commit would trim every row to the longest acceptance."""
+    """BatchQSAKVCache lacks keys, so mlx-vlm's commit would trim every row to the longest acceptance."""
     qsa = getattr(sys.modules.get("mlx_vlm.models.qwen4_exp.language"), "BatchQSAKVCache", None)
     if qsa is None or hasattr(qsa, "keys"):
         return transaction
@@ -2312,12 +2279,9 @@ class SpeculativeEngine:
         self.logprobs = logprobs
         self._verify_forward = verify_forward
         self._stream = generation_stream
-        # qwen3_5's exact verifier matches one-token decoding bitwise, alone and batched, and passing
-        # a capture list keeps the forward off the per-row paths that replace cache objects.
+        # qwen3_5's exact verifier matches one-token decoding bitwise, alone and batched.
         call = type(self.lm).__call__
         self._exact = call is _language_call("qwen3_5")
-        # qwen4_exp decodes on its batch-invariant forward wherever its head allows, and its verify method
-        # runs blocks on that same forward; it returns the last hidden state alone, all an MTP head reads.
         from .inference import layer_taps_served
 
         supports = getattr(self.lm, "_supports_batch_invariant_decode", None)
@@ -2793,14 +2757,12 @@ class SpeculativeEngine:
         return mx.array([[row.rope_delta] for row in self._rows])
 
     def _position_kwargs(self) -> dict:
-        # One row: delta on the model, as mlx-vlm's decode step; an explicit rope_deltas makes qwen3_5 build
-        # three-plane text positions whose Metal logits differ in the last bits, so greedy MTP left greedy decoding.
+        # An explicit rope_deltas makes qwen3_5 build three-plane positions whose logits differ in the last bits.
         if not self._mrope:
             return {}
         if len(self._rows) == 1:
             self.lm._rope_deltas = self._row_deltas()
-            # Another row's prefill may have left its layout on the model: a 3D one makes qwen3_5 position a
-            # text row in three planes too.
+            # Another row's prefill may have left its 3D position layout on the model.
             positions = getattr(self._rows[0], "rope_positions", None)
             if positions is not None:
                 self.lm._position_ids = positions
@@ -3188,8 +3150,7 @@ class SpeculativeEngine:
                     width = plan.width
                     lengths = [spec.length if spec.source == "draft" else len(proposal) for spec, proposal in zip(plan.rows, proposals)]
                     inputs = inputs[:, :width]
-                # A lone greedy row whose drafter drafts ahead: the GPU finds the accepted prefix and the next anchor, so
-                # the host never reads the drafts. Decided after the trim, which can leave the row no drafts to accept.
+                # Decided after the trim, which can leave the row no drafts to accept.
                 device_chain = (
                     len(rows) == 1 and 0 < lengths[0] == width - 1 <= draft_depth and self._invariant
                     and type(self.drafter) is ContextDrafter and self.drafter.confidences and self.drafter.predraft_rows
@@ -3418,10 +3379,7 @@ class _PromptContexts:
 
 
 class SpeculativeDraft:
-    """Call prepare before each generation and pass prompt, sampling and processors to generate_step
-    (mlx-vlm does not); admit prefills one row for a shared engine. Prompt features are reused only between
-    prompts of one ``context_scope``, which a caller whose prompts can hold different media under the same
-    token ids sets per request; ``context_bytes`` caps what is kept."""
+    """Call prepare before each generation; set context_scope per request if equal ids can hold different media."""
 
     def __init__(self, controller: DraftController, drafter = None, context_bytes: int = _PROMPT_CONTEXT_BYTES):
         self.controller = controller
@@ -3466,9 +3424,7 @@ class SpeculativeDraft:
         self.draft_n = self.draft_n_accepted = 0
 
     def admit(self, model, row: EngineRow, input_ids: mx.array, pixel_values = None, mask = None, **kwargs) -> tuple[EngineRow, float]:
-        """Prefill ``row``'s prompt alone through ``generate_step`` (vision inputs, chunking, the drafter's
-        capture) and return it ready for ``SpeculativeEngine.add``, with its first token drawn by the
-        engine's sampler and that token's logprob. Needs ``install_speculative_seam``."""
+        """Prefills the row's prompt alone for SpeculativeEngine.add; needs install_speculative_seam."""
         import importlib
 
         from .inference import layer_tap_requests
@@ -3700,8 +3656,7 @@ _SHORTLIST_BITS, _SHORTLIST_KEEP, _SHORTLIST_GROUP, _SHORTLIST_CHUNK, _SHORTLIST
 
 
 class _ShortlistHead:
-    """Greedy drafting tokens without a full pass over the output table: a 2-bit copy of leading
-    columns shortlists, the table picks among them; a miss costs acceptance, never output."""
+    """A 2-bit copy of the output table's leading columns shortlists draft tokens; a miss costs only acceptance."""
 
     def __init__(self, table: nn.Module, columns: int, nbytes: int):
         self.table, self.columns, self.nbytes, self._source, self._scan = table, columns, nbytes, None, None
@@ -3803,8 +3758,7 @@ class _ShortlistHead:
 
 
 class MTPDrafter:
-    """Greedy Qwen-style MTP drafter; cache slot ``j`` holds (token ``j + 1``, target hidden ``j``);
-    pairs replay just before a row drafts, so an unused head costs nothing."""
+    """Cache slot j holds (token j + 1, target hidden j); pairs replay just before a row drafts."""
 
     # A longer prompt tail lifts acceptance but grows priming time and prefill hidden states.
     prompt_tail = 4096
@@ -3910,8 +3864,7 @@ class MTPDrafter:
         return cache
 
     def draft(self, cache: list, rows: Sequence[DraftRow | None], depth: int, target: list) -> mx.array:
-        """``[B, depth]`` greedy drafts; rows the head has not caught up get placeholders.
-        Appends ``depth - 1`` entries to every row's cache, which ``settle`` trims."""
+        """Appends depth - 1 entries to every row's cache, which settle trims; rows not caught up get placeholders."""
         if self._shortlist is not None:
             self._shortlist.prepare()
         like = next(row.last for row in rows if row is not None and row.last is not None)
@@ -4396,8 +4349,7 @@ class ContextRow:
 
 
 class ContextDrafter:
-    """DFlash-family drafter (DFlash, DFlash2, DSpark): blocks cache only committed target features,
-    so a rejected draft needs no undo; rows draft alone (scalar offsets can't batch)."""
+    """Caches only committed features, so rejection needs no undo; scalar offsets can't batch, so rows draft alone."""
 
     kind = "dflash"
     context_rows = tree_budget = None
@@ -4458,8 +4410,7 @@ class ContextDrafter:
 
     def start(self, prompt: Sequence[int], hidden: mx.array | None, pending: int, *, tree_rows: int = 0,
               scan = None, rows: int = 0) -> tuple[ContextRow | None, list]:
-        """``hidden`` holds the features of every prefilled position or, of ``rows``, at least the last window's;
-        without them the row does not draft."""
+        """hidden covers all prefilled positions or at least the last window; None means the row does not draft."""
         if hidden is None:
             return None, []
         row = ContextRow(self.model.make_cache())
@@ -4586,8 +4537,6 @@ class ContextDrafter:
         return min(self.extended_depth, max(self.trained_depth, row.requested_depth))
 
     def prefetch(self, rows: Sequence[ContextRow | None]) -> None:
-        """Draft each ready row's next block now, at its last requested depth between the trained and extended depths;
-        ``draft`` reads it unless a ``push`` comes first."""
         for row in rows:
             if row is not None and row.features and row.tree_rows:
                 row.prefetched_tree = self._tree(row.pending, self._context(row), row.cache, row.tree_rows, row.scan, row = row)
@@ -4598,8 +4547,7 @@ class ContextDrafter:
                 mx.async_eval(row.prefetched)
 
     def predraft(self, row: ContextRow, hidden: mx.array, accepted: mx.array, anchor: mx.array, *, short = False) -> bool:
-        """Prepares the next block before acceptance reaches the host, from the first ``accepted +
-        1`` (device scalar) rows; ``push`` appends their context, ``discard`` drops it."""
+        """accepted is a device scalar; push appends the context, discard drops it."""
         return self._predraft_retained(row, hidden, accepted + 1, anchor, short = short)
 
     def _predraft_retained(self, row: ContextRow, hidden: mx.array, retained: mx.array, anchor: mx.array, *, short = False) -> bool:
@@ -4700,8 +4648,7 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
 def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
     quantized = any(key.endswith(".scales") for key, _ in tree_flatten(model.parameters()))
     if quantize and wrapper in (MTPDrafter, _Qwen4HeadDrafter, ContextDrafter) and not quantized and (bits := int(os.environ.get("UNSLOTH_MLX_DRAFTER_BITS", "4"))):
-        # At 4 bits these drafters accept within ~2% of bf16 at under a third of the memory, and verification keeps
-        # the output exact either way. A checkpoint that quantized its drafter chose what to leave in full precision.
+        # A checkpoint that quantized its drafter chose what to leave in full precision.
         nn.quantize(model, group_size = 64, bits = bits, class_predicate = lambda name, layer: (
             hasattr(layer, "to_quantized") and not isinstance(layer, nn.Embedding)
             and not name.endswith(("mlp.gate", "shared_expert_gate")) and layer.weight.shape[-1] % 64 == 0
@@ -4712,8 +4659,7 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
         # An array at a time, so a lazily loaded drafter quantized above never holds its full-precision weights whole.
         for _, value in tree_flatten(model.parameters()):
             mx.eval(value)
-    # Counted before the wrapper binds the target (a bound DFlash drafter holds its embedding and head); ``lazy``
-    # factories evaluate nothing mlx-vlm's loader leaves lazy (it converts ModelOpt/compressed-tensors exports eagerly).
+    # Counted before the wrapper binds the target: a bound DFlash drafter holds its embedding and head.
     weight_bytes = sum(value.nbytes for _, value in tree_flatten(model.parameters()))
     from .inference import (fused_drafter_layers, fused_drafter_ops, lane_drafter_head, lane_drafter_projections,
                             markov_tree_drafter, share_drafter_vocabulary, sparse_drafter, submitted_drafter_layers)
@@ -5059,8 +5005,7 @@ def _dense_table(model: nn.Module) -> nn.Module:
 
 
 _DFLASH2_EXPORTS = Lock()
-# A looped target (Inkling 2) captures each layer visit and, at the visit count, its final normalized state; mlx-vlm's
-# DFlash2 bounds taps by the physical depth when it parses a config, validates a target and binds its embedding.
+# mlx-vlm's DFlash2 bounds taps by physical depth, but a looped target (Inkling 2) captures each layer visit.
 _DFLASH2_LOOP_PARSE = {"mlx_vlm.speculative.drafters.dflash2.config": {
     "DFlash2Config.validate": "f9221cdc370c3626", "DFlash2Config.__post_init__": "472f759e6b8df01f",
     "DFlash2Config.from_dict": "6a5410b760257246", "DFlash2Config.from_hf_dict": "6a5410b760257246"}}
@@ -5092,8 +5037,6 @@ def _looped_text_model(target, bindings):
 
 
 def _bind_loop_visits(model, bindings):
-    """Validates and binds ``model``, whose taps count a looped target's visits, against each target as mlx-vlm would
-    with taps up to the visit count, on the target's normalized ``embed()`` and its own draft head; others stay stock."""
     from mlx_vlm.speculative.drafters import compatibility
 
     def validate_target_compatibility(self, target_model):
@@ -5133,9 +5076,7 @@ def _bind_loop_visits(model, bindings):
 
 @contextmanager
 def _dflash2_exports(target: nn.Module):
-    """SpecForge DFlash2 exports set ``num_target_layers`` to null (the target's depth) and declare causal draft blocks,
-    which mlx-vlm's DFlash2 config refuses though its attention masks them; yields the causal flags it took out, and
-    ``(config, bindings)`` of each config parsed for a looped target, all bound by ``_bind_loop_visits``."""
+    """SpecForge exports set num_target_layers null and causal blocks, which mlx-vlm's DFlash2 config refuses."""
     try:
         from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
     except ImportError:
@@ -5189,8 +5130,7 @@ def _dflash2_exports(target: nn.Module):
 
 
 def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool = False, fast_verify: bool | None = None, **kwargs) -> ContextDrafter | Eagle3Drafter | AssistantDrafter | MTPDrafter | HeadDrafter:
-    """A drafter from a separate DFlash, DFlash2, DSpark, EAGLE-3, Gemma 4 assistant or MTP head checkpoint, checked against ``target``,
-    which keeps ``fast_verify`` (``UNSLOTH_MLX_FAST_VERIFY`` when None) while a drafter is alive."""
+    """The target keeps fast_verify while a drafter is alive; None reads UNSLOTH_MLX_FAST_VERIFY."""
     from mlx_vlm.speculative.drafters import load_drafter, validate_drafter_compatibility
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
     from mlx_vlm.utils import get_model_path
@@ -5199,8 +5139,7 @@ def companion_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool =
     source_config = json.loads((get_model_path(str(model_path)) / "config.json").read_text())
     for model_type in (source_config.get("model_type"), getattr(getattr(target, "config", None), "model_type", None)):
         _ensure_mlx_vlm_family_alias(model_type)
-    # Loaded lazily whatever ``lazy`` is, so quantizing reads the full-precision weights only as it goes; mlx-vlm
-    # reads a head out of a whole model's checkpoint eagerly, so only a drafter's own checkpoint is quantized.
+    # Always lazy, so quantizing reads the full-precision weights only as it goes.
     with _dflash2_exports(target) as (causal, looped):
         model, kind = load_drafter(str(model_path), lazy = True)
     for config, bindings in looped:
@@ -5235,9 +5174,6 @@ def _checkpoint_keys(path: Path) -> dict[str, Path]:
 
 
 def _omlx_nextn_key(key: str, text_config: dict) -> str | None:
-    """The source name of a nextn MTP tensor omlx stores as ``mtp.<i>.block.*`` (the decoder layer) or ``mtp.<i>.<fusion>``
-    (``eh_proj``/``enorm``/``hnorm``, and ``norm`` for ``shared_head.norm``), for checkpoints whose MTP layers follow the
-    last decoder layer."""
     match = re.fullmatch(r"mtp\.(\d+)\.(.+)", key)
     if match is None or not isinstance(text_config.get("num_hidden_layers"), int):
         return None
@@ -5266,9 +5202,7 @@ def _omlx_mistral5_splitter():
 
 
 def _native_mtp_head(path: Path) -> tuple | None:
-    """Returns (splitter, source_config, text_config, rename, [(file, keys)]) or None; head sits at
-    top level or under a model. or language_model. wrapper (VLM MLX keeps language_model.mtp.*),
-    or in omlx nextn layout (_omlx_nextn_key, already sanitized); rename maps stored keys."""
+    """Returns (splitter, source_config, text_config, rename, [(file, keys)]) or None; rename maps stored keys."""
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
 
     from .loader import _ensure_mlx_vlm_family_alias, _mistral5_params_config, _omlx_mistral5_config
@@ -5322,8 +5256,6 @@ _MERGED_ASSISTANT_MODULES = {
 
 
 def _merged_assistant(path: Path) -> tuple | None:
-    """``(config, [(file, keys)])`` of a Gemma 4 assistant omlx merges into its target's checkpoint: the assistant's own
-    config at ``text_config.mtp_assistant_config``, its weights under ``language_model.mtp.``; or None."""
     try:
         config = (json.loads((path / "config.json").read_text()).get("text_config") or {}).get("mtp_assistant_config")
     except (OSError, ValueError):
@@ -5359,8 +5291,7 @@ def _merged_assistant_drafter(path: Path, target: nn.Module, *, lazy: bool, fast
 
 
 def native_mtp_drafter(model_path: str | Path, target: nn.Module, *, lazy: bool = False, fast_verify: bool | None = None, **kwargs) -> MTPDrafter | HeadDrafter | ContextDrafter | AssistantDrafter | None:
-    """Drafter for the target's own MTP head, or a Gemma 4 assistant merged into it; None when the
-    checkpoint has neither."""
+    """None when the checkpoint has neither an MTP head nor a merged Gemma 4 assistant."""
     from mlx_vlm.fp8 import transform_fp8_weights
     from mlx_vlm.speculative.drafters.mtp_split import _is_mlx_safetensors
 

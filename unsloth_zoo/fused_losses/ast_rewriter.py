@@ -1,33 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
 
-"""AST-level rewriter for the canonical HF lm_head / loss_function triplet.
-
-Matches ``<LOGITS> = self.<HEAD>(<HIDDEN>)`` (optional .float()/.contiguous()/
-.to() wrappers, and a ``* scale`` / ``/ scale`` the fused kernel reapplies as
-``logit_scale_multiply`` / ``logit_scale_divide``) followed by an ``if labels is
-not None:`` branch computing ``self.loss_function(<LOGITS>, labels,
-vocab_size=..., **kwargs)``. Any other wrapper bails out of the rewrite.
-
-Rewrites the labels branch to two paths:
-  - standard causal loss (``UNSLOTH_RETURN_LOGITS`` unset): ``unsloth_fused_lm_head_loss``
-    (no lm_head matmul on the hot path); ``logits = EMPTY_LOGITS``.
-  - custom loss or ``UNSLOTH_RETURN_LOGITS=1``: materialise logits once via the
-    original head expr, then route loss through ``self.loss_function`` on
-    them. One lm_head matmul total.
-
-The else (generation) branch keeps the original RHS. Forwards missing the
-triplet fall through; the LOSS_MAPPING sweep is the backstop.
-
-``UNSLOTH_RETURN_HIDDEN_STATES`` is handled instead in the compiler-rewritten
-forward (``unsloth_zoo/compiler.py``), which overrides the AST forward for
-the supported ``*ForCausalLM`` classes used with that env var.
-"""
+"""Rewrites the HF lm_head / loss_function triplet to the fused loss; the LOSS_MAPPING sweep is the backstop."""
 
 from __future__ import annotations
 
@@ -48,17 +22,17 @@ from dataclasses import dataclass, field
 @dataclass
 class TripletCapture:
     head_attr: str            # e.g. "lm_head"
-    hidden_expr: ast.AST      # the expression passed into self.<head_attr>(...)
+    hidden_expr: ast.AST
     logits_rhs_src: str       # ast.unparse of the original `logits = ...` RHS
-    logits_name: str          # the name the lm_head output was bound to
-    loss_name: str            # the name the loss was bound to
+    logits_name: str
+    loss_name: str
     vocab_expr: ast.AST | None
-    kwargs_name: str | None   # name of the **kwargs param passed to loss_function
+    kwargs_name: str | None
     extra_loss_kws: list      # [(name, ast.AST), ...] explicit kwargs beyond vocab_size
-    lm_head_assign_idx: int   # index in the function body of the `logits = self.lm_head(...)` stmt
-    if_block_idx: int         # index of the `if labels is not None:` stmt
-    loss_init_idx: int | None # index of the `loss = None` stmt that we delete (may be None)
-    # [(name, ast.AST)] post-head scaling; fused call only. Defaulted + last for existing callers.
+    lm_head_assign_idx: int
+    if_block_idx: int
+    loss_init_idx: int | None
+    # [(name, ast.AST)] post-head scaling, for the fused call only.
     scale_kws: list = field(default_factory = list)
     pre_stmts: list = field(default_factory = list)
     post_stmts: list = field(default_factory = list)
@@ -104,7 +78,7 @@ _TRANSPARENT_METHODS = frozenset(("float", "contiguous", "to"))
 
 
 def _unwrap_logits_rhs(value: ast.AST):
-    """Returns (self.<HEAD>(...) call, scale_kws), or None for wrappers other than * s and / s; blind peeling dropped the scale and trained on wrongly scaled logits."""
+    """Returns (head call, scale_kws), or None for unknown wrappers: peeling them blindly would drop a scale."""
     scale_kws: list = []
     node = value
     while True:
@@ -139,7 +113,7 @@ def _unwrap_logits_rhs(value: ast.AST):
 
 
 def _find_loss_function_call(if_block: ast.If) -> ast.Call | None:
-    # Only direct body statements are scanned: nested ifs inside the labels branch would be dropped by the wholesale rewrite.
+    # Direct body statements only: the rewrite would drop ifs nested in the labels branch.
     for stmt in if_block.body:
         if isinstance(stmt, ast.Assign):
             v = stmt.value
@@ -324,7 +298,6 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
                 and isinstance(t.comparators[0], ast.Constant)
                 and t.comparators[0].value is None):
             continue
-        # Must contain a self.loss_function call
         if _find_loss_function_call(stmt) is None and not (
             extended and (_legacy_ce_logits(stmt) or _aligned_ce(stmt))
         ):
@@ -335,9 +308,7 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
     if if_node is None:
         return None
 
-    # Reject non-trivial label branches: anything beyond a single
-    # `loss = self.loss_function(...)` is lost by the wholesale rewrite (e.g.
-    # CSM auxiliary depth-decoder loss).
+    # Reject extra label-branch statements (CSM's auxiliary loss): the rewrite would drop them.
     if if_node.orelse:
         return None
     legacy_logits = aligned = None
@@ -371,7 +342,6 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
         loss_call = loss_assign.value
         loss_name = loss_assign.targets[0].id
 
-        # Locate logits-bearing arg: first positional or `logits=` kw.
         logits_name = None
         if loss_call.args:
             a0 = loss_call.args[0]
@@ -426,7 +396,6 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
         labels_kw = len(loss_call.args) < 2
         loss_pos_tail = [ast.unparse(a) for a in loss_call.args[2:]]
 
-        # vocab_size: keyword preferred, else 3rd positional.
         vocab_expr = None
         for kw in loss_call.keywords:
             if kw.arg == "vocab_size":
@@ -435,7 +404,6 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
         if vocab_expr is None and len(loss_call.args) >= 3:
             vocab_expr = loss_call.args[2]
 
-        # **kwargs unpack + any explicit kwargs beyond {logits, labels, vocab_size}.
         kwargs_name = None
         extra_loss_kws: list = []
         for kw in loss_call.keywords:
@@ -455,7 +423,6 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
             ))
             count_injected = True
 
-    # Find the lm_head assignment for logits_name (walking upward from if_idx).
     head_attr = None
     hidden_expr = None
     logits_rhs_src = None
@@ -498,7 +465,6 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
     if head_attr is None or hidden_expr is None or lm_head_assign_idx is None:
         return None
 
-    # Optional `loss = None` between the lm_head assign and the if block.
     loss_init_idx = None
     for j in range(lm_head_assign_idx + 1, if_idx):
         stmt = body[j]
@@ -511,10 +477,7 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
             loss_init_idx = j
             break
 
-    # Bail if any statement between lm_head and the labels-if touches logits
-    # (e.g. Gemma3 final_logit_softcapping): it would run on EMPTY_LOGITS in
-    # the labels branch, so fused loss would see un-softcapped logits.
-    # Except one `logits = tanh(logits / cap) * cap` (RecurrentGemma): the kernel reapplies it.
+    # Bail if a stmt before the labels-if touches logits (it would see EMPTY_LOGITS), except one tanh softcap.
     softcap_idx = None
     softcap_expr = None
     guarded_idx = None
@@ -590,8 +553,7 @@ _FUNCTIONAL_CE = frozenset((
 
 
 def _count_expr(kwargs_name: str) -> str:
-    """`num_items_in_batch`, else the `n_items` alias, also when the first is present but None.
-    `is not None` keeps a tensor count off the host (no truthiness sync)."""
+    """`num_items_in_batch`, else `n_items`; `is not None` keeps a tensor count off the host."""
     return (
         f"({kwargs_name}.get('num_items_in_batch', None) "
         f"if {kwargs_name}.get('num_items_in_batch', None) is not None "
@@ -607,8 +569,7 @@ def _count_call(loss: str, args: list, kwargs_name: str) -> str:
 
 
 def _count_aware_legacy_ce(body: list, kwargs_name: str, loss: str) -> list[str]:
-    """The legacy CE block with its `CrossEntropyLoss()` mean routed through
-    `unsloth_count_aware_cross_entropy`: sum / num_items_in_batch when passed, the mean without."""
+    """Legacy CE block as sum / num_items_in_batch when a count is passed, else the mean."""
     fct = None
     out = []
     for stmt in body:
@@ -625,12 +586,11 @@ def _count_aware_legacy_ce(body: list, kwargs_name: str, loss: str) -> list[str]
 
 
 def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
-    """Build the AST nodes for the rewritten labels-branch / else-branch."""
     head_attr = cap.head_attr
     logits = cap.logits_name
     loss = cap.loss_name
     vocab = ast.unparse(cap.vocab_expr) if cap.vocab_expr is not None else "None"
-    # The fused call never binds the logits (Inkling's `vocab_size=logits.shape[-1]`); the kernel ignores vocab_size.
+    # The fused call never binds the logits, so a vocab_size read from them becomes None; the kernel ignores it.
     fused_vocab = "None" if any(
         isinstance(n, ast.Name) and n.id == logits for n in ast.walk(cap.vocab_expr or ast.Constant(None))
     ) else vocab
@@ -662,9 +622,7 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
     hidden_src = ast.unparse(cap.hidden_expr)
     logits_rhs = cap.logits_rhs_src or f"self.{head_attr}({hidden_src})"
 
-    # A live PEFT adapter on the head is not checked here: unsloth_fused_lm_head_loss sends such a head through its
-    # own forward (lm_head_needs_module_forward), as the compiler path does, so both return EMPTY_LOGITS.
-    # Re-checked per call: the loss can be swapped after install.
+    # A live PEFT adapter on the head is handled inside unsloth_fused_lm_head_loss, not here.
     if cap.guarded_scale_expr is not None and "logit_scale_multiply" not in already:
         scale_extra += f", logit_scale_multiply={ast.unparse(cap.guarded_scale_expr)}"
     if cap.softcap_expr is not None and "logit_softcapping" not in already:
@@ -732,9 +690,7 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
     # The kernel computes no gradient for the extra bias: a trainable one takes the exact path.
     if cap.logits_bias_src is not None:
         zero_scale += f" or {cap.logits_bias_src}.requires_grad"
-    # The kernel takes the cap as a Python float: a tensor cap (a trainable nn.Parameter) would lose its gradient, and
-    # comparing it would branch on data under fullgraph, so only a nonzero Python number fuses (isinstance is a trace
-    # time constant). Zero reads as "no softcap" there, where the model's tanh(x / 0) * 0 zeroes the logits.
+    # Only a nonzero number cap fuses: a tensor cap would lose its gradient, and the kernel reads 0 as no cap.
     if cap.softcap_expr is not None:
         cap_src = ast.unparse(cap.softcap_expr)
         zero_scale += f" or not (isinstance({cap_src}, (int, float)) and {cap_src} != 0)"
@@ -774,7 +730,7 @@ def _plan(source: str, extended: bool):
 
 
 def rewrite_forward_source(source: str) -> tuple[str | None, TripletCapture | None]:
-    """Returns (new_source, capture), or (None, None) if the canonical triplet is missing, so the caller leaves the class alone."""
+    """Returns (new_source, capture), or (None, None) if the canonical triplet is missing."""
     plan = _plan(source, extended = False)
     if plan is None:
         return (None, None)
@@ -788,7 +744,7 @@ def rewrite_forward_source(source: str) -> tuple[str | None, TripletCapture | No
             continue
         new_body.append(stmt)
     fn.body = new_body
-    # @can_return_tuple carries return_dict=False semantics and must survive; strip only the docstring-only decorators listed below.
+    # @can_return_tuple carries return_dict=False semantics and must survive; strip only docstring decorators.
     _DROP_DECORATORS = {
         "auto_docstring",
         "add_start_docstrings",
@@ -837,7 +793,6 @@ def rewrite_forward_source_spliced(source: str) -> tuple[str | None, TripletCapt
 
 
 def _splice_kwargs(lines: list, fn, prefix_len: int, name: str) -> list | None:
-    """Insert `, **name` after the last parameter of `fn`'s signature (lines precede the body)."""
     args = fn.args
     nodes = [*args.posonlyargs, *args.args, *args.kwonlyargs, *args.defaults,
              *(d for d in args.kw_defaults if d is not None)]
@@ -888,8 +843,7 @@ def _is_one(node) -> bool:
 
 
 def rewrite_count_aware_ce_spliced(source: str):
-    """Make an unfusable head's own mean token CE count-aware, returning (new_source, shifted) or (None, None); bails on
-    weighted, smoothed or non-mean CE, a second CE, or CE outside labels."""
+    """Returns (new_source, shifted), or (None, None) for weighted, smoothed, non-mean or second CE."""
     try:
         tree = ast.parse(textwrap.dedent(source))
     except SyntaxError:
@@ -1013,7 +967,7 @@ def _softcap_module_cap_attr(module_cls) -> str | None:
 
 
 def _init_assigned_class(cls, attr):
-    """The class `__init__` builds `self.<attr>` from (first match along the MRO), resolved in its module."""
+    """The class that the first matching `__init__` along the MRO builds `self.<attr>` from."""
     import inspect
     import sys
 
@@ -1050,10 +1004,7 @@ def _init_assigned_class(cls, attr):
 
 
 def inline_softcap_modules(source: str, cls) -> str:
-    """Rewrites self.m(logits) to tanh softcap only when cls.__init__ builds a softcap-only module;
-    other calls untouched; skipped while fused CE is behind torch.compiler.disable
-    (UNSLOTH_FUSED_LINEAR=0 etc.) so the stock forward stays compilable; restore_softcap_modules
-    undoes it where kept."""
+    """Undo with restore_softcap_modules; skipped unless fused CE traces, so the stock forward stays compilable."""
     if cls is None or "self." not in source or not _fused_ce_traceable():
         return source
 
@@ -1070,10 +1021,7 @@ def inline_softcap_modules(source: str, cls) -> str:
 
 
 def restore_softcap_modules(source: str, cls) -> str:
-    """Undo `inline_softcap_modules` on a rewritten forward: each remaining `logits = torch.tanh(logits /
-    self.<m>.<C>) * self.<m>.<C>` for a softcap module `self.<m>` is the module call again, so the generation, no-label
-    and UNSLOTH_RETURN_LOGITS=1 branches run its forward and hooks as upstream does. The fused branch keeps only the
-    scalar `logit_softcapping=self.<m>.<C>`."""
+    """Restores the module calls, so the unfused branches run the softcap module's forward and hooks."""
     if cls is None or source is None or "torch.tanh(" not in source:
         return source
 
@@ -1090,7 +1038,7 @@ def restore_softcap_modules(source: str, cls) -> str:
 
 
 def _fused_ce_traceable() -> bool:
-    """Fused CE traces into an enclosing compile (no torch.compiler.disable boundary) under the default switches."""
+    """True when fused CE has no torch.compiler.disable boundary, so it traces into an enclosing compile."""
     try:
         from . import chunked_logprob, cross_entropy_loss as ce
     except Exception:
@@ -1102,7 +1050,6 @@ def _fused_ce_traceable() -> bool:
 
 
 def _edit_single_line_assigns(source: str, edit) -> str:
-    """Replace the value of each single-line `name = value` for which `edit(value_node, name)` gives new text."""
     try:
         tree = ast.parse(textwrap.dedent(source))
     except SyntaxError:

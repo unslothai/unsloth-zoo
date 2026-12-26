@@ -1,25 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""train_on_responses_only keeps the batch-width rounding of the text collator it replaces (unslothai/unsloth#19567).
-
-Padded SFT batches run through TRL's DataCollatorForLanguageModeling, which applies SFTConfig.pad_to_multiple_of.
-The swap to DataCollatorForSeq2Seq used to start from defaults, so batches were padded to their longest row only.
-CPU-pure, offline: a real fast tokenizer built from a word-level vocabulary.
-"""
+"""Regression test for unslothai/unsloth#19567."""
 
 import pytest
 from datasets import Dataset
@@ -83,7 +65,6 @@ def _trl_text_collator(**kwargs):
 
 
 def test_trl_text_collator_pad_to_multiple_of_survives_the_swap():
-    """The reported case: SFTConfig(pad_to_multiple_of = 64) with padded (not padding-free) batches."""
     tokenizer = _tokenizer()
     trainer = _Trainer(_trl_text_collator(pad_token_id = tokenizer.pad_token_id, pad_to_multiple_of = 64), tokenizer)
     assert _width(trainer) == 64
@@ -106,7 +87,6 @@ def test_trl_text_collator_without_rounding_still_pads_to_the_longest_row():
 
 
 def test_only_the_rounding_is_taken_from_a_trl_collator():
-    """TRL's fields other than pad_to_multiple_of are not DataCollatorForSeq2Seq settings."""
     tokenizer = _tokenizer()
     collator = _trl_text_collator(pad_token_id = tokenizer.pad_token_id, pad_to_multiple_of = 8)
 
@@ -120,7 +100,6 @@ def test_only_the_rounding_is_taken_from_a_trl_collator():
 
 
 def test_padding_collator_on_a_real_tokenizer_keeps_its_settings():
-    """A pad-delegating collator built on a tokenizer that can pad is replaced too, not only one holding a processor."""
     tokenizer = _tokenizer()
     collator = DataCollatorWithPadding(tokenizer, padding = "max_length", max_length = 24, pad_to_multiple_of = 8)
 
@@ -133,7 +112,6 @@ def test_padding_collator_on_a_real_tokenizer_keeps_its_settings():
 
 
 def test_a_custom_collator_attribute_is_not_read_as_a_setting():
-    """Same-named fields on a user's own collator need not mean the same thing, so they are still left behind."""
     class MyCollator:
         pad_to_multiple_of = 64
         def __call__(self, features):
@@ -148,10 +126,7 @@ def test_a_custom_collator_attribute_is_not_read_as_a_setting():
 
 @pytest.mark.parametrize("model_max_length, expected", [(32, 32), (int(1e30), None)])
 def test_max_length_padding_without_a_max_length(model_max_length, expected):
-    """padding = "max_length" with no max_length: inputs and labels end at the same width.
-
-    A real model_max_length is the target. The no-limit sentinel pads to the longest row instead.
-    """
+    """The no-limit model_max_length sentinel pads to the longest row."""
     tokenizer = _tokenizer()
     tokenizer.model_max_length = model_max_length
     collator = DataCollatorWithPadding(tokenizer, padding = "max_length")

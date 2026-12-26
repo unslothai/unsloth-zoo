@@ -1,17 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-
-"""Drift detectors for unsloth/import_fixes.py workarounds, one test per fix_* / patch_*; an active pathology fails with DRIFT DETECTED, optional libs importorskip."""
 
 from __future__ import annotations
 
@@ -26,7 +14,7 @@ from importlib.metadata import version as importlib_version
 import pytest
 
 
-# Mirrors Version() in import_fixes.py: strips dev/post/local suffixes so packaging.Version parses e.g. 0.0.33.post2 and 0.15.1+cu130.
+# Mirrors Version() in import_fixes.py: strips local suffixes such as +cu130 before parsing.
 from packaging.version import Version as _PkgVersion
 
 
@@ -45,7 +33,6 @@ def _safe_version(raw):
 
 
 def test_protobuf_message_factory_get_prototype_or_get_message_class_present():
-    """fix_message_factory_issue (import_fixes.py): healthy install has MessageFactory.GetPrototype OR module-level GetMessageClass."""
     mf = pytest.importorskip("google.protobuf.message_factory")
     has_mf_class = hasattr(mf, "MessageFactory")
     has_get_prototype = has_mf_class and hasattr(
@@ -69,7 +56,6 @@ def test_protobuf_message_factory_get_prototype_or_get_message_class_present():
 
 
 def test_datasets_version_not_in_broken_recursion_range():
-    """patch_datasets: datasets 4.4.0-4.5.0 triggers _thread.RLock_recursion_count errors in the Arrow loader, so the installed version must be outside that range."""
     pytest.importorskip("datasets")
     ds_v = _safe_version(importlib_version("datasets"))
     lo = _PkgVersion("4.4.0")
@@ -84,8 +70,6 @@ def test_datasets_version_not_in_broken_recursion_range():
 
 
 def test_trl_is_x_available_returns_bool_not_tuple():
-    """fix_trl_vllm_ascend: transformers >=4.48 _is_package_available returns (bool, version); TRL caches that tuple as
-    truthy and fires unconditional import vllm, so every is_*_available() must return a real bool."""
     pytest.importorskip("trl")
     try:
         import trl.import_utils as tiu
@@ -132,7 +116,6 @@ def test_trl_is_x_available_returns_bool_not_tuple():
 
 
 def test_trl_cached_available_flags_are_not_tuples():
-    """Same tuple pathology as fix_trl_vllm_ascend, checked on the module-level cached _*_available attrs where the drift actually lives."""
     pytest.importorskip("trl")
     try:
         import trl.import_utils as tiu
@@ -156,7 +139,6 @@ def test_trl_cached_available_flags_are_not_tuples():
 
 
 def test_pretrained_model_enable_input_require_grads_uses_old_pattern():
-    """OK if pre-41993 or wrapped; HF PR 41993 get_input_embeddings() raises on vision modules."""
     pytest.importorskip("transformers")
     from transformers import PreTrainedModel
 
@@ -180,7 +162,6 @@ def test_pretrained_model_enable_input_require_grads_uses_old_pattern():
 
 
 def test_transformers_torchcodec_available_flag_is_present():
-    """Needs _torchcodec_available (<5.x) or is_torchcodec_available (5.x): FFmpeg patch site."""
     tf_iu = pytest.importorskip("transformers.utils.import_utils")
     has_flag = hasattr(tf_iu, "_torchcodec_available")
     has_func = callable(getattr(tf_iu, "is_torchcodec_available", None))
@@ -194,7 +175,6 @@ def test_transformers_torchcodec_available_flag_is_present():
 
 
 def test_transformers_is_causal_conv1d_available_symbol_present():
-    """_disable_transformers_causal_conv1d needs one of is_causal_conv1d_available, _causal_conv1d_available or _is_causal_conv1d_available to mask a broken binary."""
     tf_iu = pytest.importorskip("transformers.utils.import_utils")
     candidates = [
         "is_causal_conv1d_available",
@@ -213,7 +193,6 @@ def test_transformers_is_causal_conv1d_available_symbol_present():
 
 
 def test_transformers_and_accelerate_is_wandb_available_callable():
-    """disable_broken_wandb patches is_wandb_available in three modules; all must exist."""
     pytest.importorskip("transformers")
     pytest.importorskip("accelerate")
     from transformers.integrations import integration_utils as tf_integration
@@ -239,8 +218,6 @@ def test_transformers_and_accelerate_is_wandb_available_callable():
 
 
 def test_peft_transformers_weight_conversion_importable_and_signature():
-    """patch_peft_weight_converter_compatibility wraps build_peft_weight_mapping(weight_conversions,
-    adapter_name, peft_config=None); unimportable is drift; bare except silently no-ops."""
     pytest.importorskip("peft")
     try:
         from peft.utils import transformers_weight_conversion as twc
@@ -267,14 +244,13 @@ def test_peft_transformers_weight_conversion_importable_and_signature():
 
 
 def test_triton_compiled_kernel_has_num_ctas_and_cluster_dims():
-    """triton 3.6.0+ dropped num_ctas and cluster_dims from CompiledKernel, but torch 2.9.x Inductor still evaluates
-    them eagerly, so torch.compile fails without the fix."""
+    """triton 3.6.0+ dropped num_ctas and cluster_dims, which torch 2.9.x Inductor still reads eagerly."""
     pytest.importorskip("torch")
     triton_mod = pytest.importorskip("triton")  # noqa: F841
     tc = pytest.importorskip("triton.compiler.compiler")
 
     ck_cls = tc.CompiledKernel
-    # torch 2.10+ Inductor guards the unpack itself (hasattr on metadata.cluster_dims), so nothing to patch.
+    # torch 2.10+ Inductor guards the unpack itself, so there is nothing to patch.
     try:
         import inspect
         import torch._inductor.runtime.triton_heuristics as heuristics
@@ -282,7 +258,7 @@ def test_triton_compiled_kernel_has_num_ctas_and_cluster_dims():
             return
     except Exception:
         pass
-    # Healthy if the pre-3.6 class attr exists, or unsloth wrapped __init__ to install num_ctas and cluster_dims per instance.
+    # Healthy if the pre-3.6 class attr exists or unsloth wrapped __init__ to set both per instance.
     if hasattr(ck_cls, "num_ctas"):
         return
     init = getattr(ck_cls, "__init__", None)
@@ -319,7 +295,7 @@ _TORCH_TORCHVISION_COMPAT = {
 
 
 def _is_custom_torch_build(raw_version_str):
-    """Same logic as import_fixes._is_custom_torch_build (673-689)."""
+    """Same logic as import_fixes._is_custom_torch_build."""
     if "+" not in raw_version_str:
         return False
     local = raw_version_str.split("+", 1)[1]
@@ -331,7 +307,6 @@ def _is_custom_torch_build(raw_version_str):
 
 
 def test_installed_torch_torchvision_pair_is_compatible():
-    """Mirrors the upstream torch/torchvision compat table; custom and prerelease builds are skipped, only warned about in torchvision_compatibility_check."""
     pytest.importorskip("torch")
     pytest.importorskip("torchvision")
 
@@ -375,7 +350,6 @@ def test_installed_torch_torchvision_pair_is_compatible():
 
 
 def test_vllm_guided_decoding_params_or_structured_outputs_present():
-    """vLLM PR 22772 renamed GuidedDecodingParams to StructuredOutputsParams; trl still imports the old name, so the fix re-aliases it and at least one must exist."""
     pytest.importorskip("vllm")
     try:
         sp = importlib.import_module("vllm.sampling_params")
@@ -399,7 +373,6 @@ def test_vllm_guided_decoding_params_or_structured_outputs_present():
 
 
 def test_vllm_aimv2_ovis_config_is_past_fix_version():
-    """vLLM < 0.10.1's Ovis config unconditionally calls AutoConfig.register('aimv2', ...), raising ValueError when Transformers already uses 'aimv2'."""
     pytest.importorskip("vllm")
     vllm_v = _safe_version(importlib_version("vllm"))
     cutoff = _PkgVersion("0.10.1")
@@ -414,7 +387,6 @@ def test_vllm_aimv2_ovis_config_is_past_fix_version():
 
 
 def test_huggingface_hub_is_offline_mode_or_hf_hub_offline_present():
-    """huggingface_hub removed top-level is_offline_mode(); unsloth re-injects it from huggingface_hub.constants.HF_HUB_OFFLINE, so at least one must exist."""
     hub = pytest.importorskip("huggingface_hub")
     has_top_level = False
     try:
@@ -440,7 +412,6 @@ def test_huggingface_hub_is_offline_mode_or_hf_hub_offline_present():
 
 
 def test_torch_nn_init_trunc_normal_exists():
-    """patch_trunc_normal_precision_issue: the fp16/bf16 wrapper monkey-patches torch.nn.init.trunc_normal_, and a rename silently fails the install."""
     pytest.importorskip("torch")
     import torch.nn.init as init_mod
 
@@ -453,7 +424,6 @@ def test_torch_nn_init_trunc_normal_exists():
 
 
 def test_xformers_is_post_num_splits_key_fix_or_not_installed():
-    """xformers < 0.0.29 has the num_splits_key=-1 perf bug that unsloth rewrites at install time."""
     if importlib.util.find_spec("xformers") is None:
         pytest.skip("xformers not installed -- nothing to drift-check.")
     x_v = _safe_version(importlib_version("xformers"))
@@ -469,7 +439,6 @@ def test_xformers_is_post_num_splits_key_fix_or_not_installed():
 
 
 def test_transformers_pretrained_model_has_get_input_embeddings():
-    """The enable_input_require_grads replacement calls get_input_embeddings() on every submodule, so renaming that method breaks the patch."""
     pytest.importorskip("transformers")
     from transformers import PreTrainedModel
 
@@ -482,7 +451,6 @@ def test_transformers_pretrained_model_has_get_input_embeddings():
 
 
 def test_accelerate_utils_imports_module_present():
-    """disable_broken_wandb and fix_trl_vllm_ascend both reach into accelerate.utils.imports; a restructuring there silently no-ops their monkey-patches."""
     pytest.importorskip("accelerate")
     mod = pytest.importorskip("accelerate.utils.imports")
     assert hasattr(mod, "is_wandb_available"), (

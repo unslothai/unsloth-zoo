@@ -1,18 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+import threading
 
 import pytest
 import torch
@@ -87,6 +76,7 @@ def _generate(model, **kwargs):
 @pytest.fixture(autouse = True)
 def _ram(monkeypatch):
     monkeypatch.delenv("UNSLOTH_CPU_DENSE_DECODE", raising = False)
+    monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_ROLLOUT_PACKS", "0")  # tests/test_cpu_kept_rollout_packs.py
     monkeypatch.setattr(runtime, "available_ram", lambda: 64 << 30)
 
 
@@ -119,19 +109,21 @@ def test_weights_that_do_not_fit_decode_per_token(monkeypatch, dtype):
     packed = [m for m in model.modules() if isinstance(m, PackedLinear)]
     room = dtype.itemsize * sum(m.in_features * m.out_features for m in packed[:3])
     monkeypatch.setattr(runtime, "available_ram", lambda: int(room / dd._RAM_SHARE) + 8)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     with dd.dense_decode(model, 8), torch.no_grad():
         for m in packed:
             x = torch.randn(1, m.in_features, dtype = dtype)
             for _ in range(3):
                 m(x)
     assert [m.decodes for m in packed] == [1] * 3 + [3] * (len(packed) - 3)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 1 << 40)
-    with dd.dense_decode(model, 8) as ctx:
-        assert ctx.active == 0
-    monkeypatch.setattr(runtime, "available_ram", lambda: None)
-    with dd.dense_decode(model, 8) as ctx:
-        assert ctx.active == 0
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 1 << 30)
+    for free in (1 << 30, None):
+        monkeypatch.setattr(runtime, "available_ram", lambda: free)
+        packed[0].decodes = 0
+        with dd.dense_decode(model, 8), torch.no_grad():
+            for _ in range(3):
+                packed[0](torch.randn(1, packed[0].in_features, dtype = dtype))
+        assert packed[0].decodes == 3
 
 
 def test_a_second_dtype_replaces_the_kept_weight_and_its_ram(monkeypatch):
@@ -139,7 +131,7 @@ def test_a_second_dtype_replaces_the_kept_weight_and_its_ram(monkeypatch):
     layer = next(m for m in model.modules() if isinstance(m, PackedLinear))
     room = 4 * layer.in_features * layer.out_features
     monkeypatch.setattr(runtime, "available_ram", lambda: int(room / dd._RAM_SHARE) + 8)
-    monkeypatch.setattr(dd, "_RAM_RESERVE", 0)
+    monkeypatch.setattr(runtime, "copy_ram_reserve", lambda: 0)
     before = dd.ENGAGED[0]
     with dd.dense_decode(model, 8), torch.no_grad():
         for dtype in (torch.float32, torch.bfloat16, torch.float32):
@@ -185,4 +177,53 @@ def test_an_error_inside_generate_restores_the_modules():
     with pytest.raises(RuntimeError, match = "stop"):
         with dd.dense_decode(model, 8):
             raise RuntimeError("stop")
+    assert not any("forward" in m.__dict__ for m in model.modules())
+
+
+def test_switching_the_stored_dtype_unpacks_no_packed_layer():
+    """get_peft_model, for_inference and for_training run it over every module."""
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu.ops import Bf16StoredLinear, set_bf16_stored_dtype
+    model = _model("gguf")
+    model.lm_head = torch.nn.Linear(64, 64, bias = False).bfloat16().requires_grad_(False)
+    model.lm_head.__class__ = Bf16StoredLinear
+    model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
+    packed = [m for m in model.modules() if isinstance(m, PackedLinear)]
+    for m in packed:
+        m.decodes = 0
+    assert [set_bf16_stored_dtype(model, dtype) for dtype in (torch.float32, torch.bfloat16)] == [1, 1]
+    assert len(packed) == 14 and {m.decodes for m in packed} == {0}
+
+
+@pytest.mark.parametrize("first_out", [0, 1])
+@pytest.mark.parametrize("which", ["dense", "fp16"])
+def test_two_answers_that_start_at_once_leave_no_wrapper(monkeypatch, which, first_out):
+    """Both have looked for layers before one of them wraps. A wrapper that stays holds the unpacked weights."""
+    from unsloth_zoo.cpu import fp16_decode as f16
+    barrier = threading.Barrier(2, timeout = 60)
+    if which == "dense":
+        model = _model("gguf").eval()
+        look = dd.dense_decode._eligible
+        monkeypatch.setattr(dd.dense_decode, "_eligible", lambda self: (look(self), barrier.wait())[0])
+        answers = [dd.dense_decode(model, 8, 2) for _ in range(2)]
+    else:
+        if not f16.fp16_decode_available():
+            pytest.skip("this torch build has no FBGEMM fp16 kernel for this CPU")
+        monkeypatch.setattr(runtime, "cpu_bf16_supported", lambda: False)
+        model = _model("gguf").train()
+        model.lm_head.to(torch.bfloat16)
+        look = f16._prepare
+        monkeypatch.setattr(f16, "_prepare", lambda *args: (look(*args), barrier.wait())[0])
+        monkeypatch.setattr(f16, "fp16_decode_wanted", lambda *args: True)
+        answers = [f16.fp16_decode(model) for _ in range(2)]
+    threads = [threading.Thread(target = answer.__enter__) for answer in answers]
+    [t.start() for t in threads]
+    [t.join(120) for t in threads]
+    wrapped = sum("forward" in m.__dict__ for m in model.modules())
+    assert wrapped == (14 if which == "dense" else 1)
+    assert sorted(len(answer._patched) for answer in answers) == [0, wrapped]
+    if which == "fp16":
+        assert all(answer.active for answer in answers)  # else generate converts the weights the other one reads
+    answers[first_out].__exit__(None, None, None)
+    answers[1 - first_out].__exit__(None, None, None)
     assert not any("forward" in m.__dict__ for m in model.modules())

@@ -2,9 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""patch_torch_compile keeps a user's cache opt-outs, does not force the Redis-only remote autotune cache,
-skips deprecated Inductor keys like it skips deprecated Dynamo ones, and leaves cuda.use_fast_math off."""
-
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -76,8 +73,7 @@ def test_compile_options_drop_deprecated_group_fusion():
 
 
 def test_import_time_triton_env_defaults_use_setdefault():
-    # R: compile env vars use setdefault so a user's value wins. Only the explicit logging / debug branches of
-    # unsloth_zoo/__init__.py may assign Triton variables outright.
+    # Env vars use setdefault so a user's value wins, except in logging / debug branches.
     import ast
     import pathlib
 

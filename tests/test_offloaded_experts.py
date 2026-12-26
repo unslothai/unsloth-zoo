@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""lift_experts: offloaded MoE layers read only the routed experts, from a cache on the card or the host copy, with the
-results of whole layers. CPU: the card is emulated by host tensors."""
+"""CPU tests of lift_experts; host tensors emulate the card."""
 
 from unittest.mock import patch
 
@@ -126,6 +112,13 @@ def _room(sw, slots):
     return rest + 2 * whole + slots * sum(nbytes(b, k) for b, t in zip(sw.blocks, taken) for k in t) // _EXPERTS
 
 
+def _room_one(sw, slots):
+    """_room with one scratch stack; `slots` / _EXPERTS of a second one more."""
+    stack = max(sum(-(-oe._spec(b, k)[2] // 256) * 256 for ks in oe.expert_stacks(b).values() for k in ks)
+                for b in sw.blocks)
+    return _room(sw, 0) - stack + slots * stack // _EXPERTS
+
+
 @pytest.mark.parametrize("pinned", [False, True])
 @pytest.mark.parametrize("slots", [0, 1, 3, _EXPERTS])
 @pytest.mark.parametrize("prompt", [4, 40])
@@ -169,11 +162,33 @@ def test_routed_experts_give_the_results_of_whole_layers(card, prompt, slots, pi
         assert all(p.numel() == 0 for b in sw.blocks for p in b.params)
 
 
+@pytest.mark.parametrize("slots", [-_EXPERTS, -1])
+def test_one_scratch_stack_where_two_do_not_fit(card, slots):
+    layers = [Layer(s) for s in range(3)]
+    xs = [torch.randn(n, _HIDDEN, generator = torch.Generator().manual_seed(n)) for n in (40, 4, 3, 41, 2)]
+    with torch.no_grad():
+        want = []
+        for x in xs:
+            for layer in layers:
+                x = layer(x)
+            want.append(x)
+        sw = _swap(layers)
+        assert sw.lift_experts({_CARD: _room_one(sw, slots + _EXPERTS)}) == 3
+        ex = sw._experts
+        assert ex.scratch_stacks == {_CARD: 1} and not ex.following
+        for x, y in zip(xs, want):
+            assert torch.equal(_run(sw, layers, x), y)
+        report = ex.report()
+        assert report["whole"] == 5 and report["slots"] <= slots + _EXPERTS and sw.unlift() == 3
+
+
 def test_no_room_or_no_stacks_keeps_whole_layers(card):
     layers = [Layer(0), Layer(1)]
     sw = _swap(layers)
-    assert sw.lift_experts({_CARD: _room(sw, 0) - 1}) == 0
+    kept = sw.free = {"key": []}
+    assert sw.lift_experts({_CARD: _room_one(sw, 0) - 1}) == 0
     assert sw._experts is None and not any(b.resident for b in sw.blocks)
+    assert sw.free is kept   # the slots the layers stream through were not given up
     with patch.object(oe, "_ID_ARGS", ("other",)):
         assert sw.lift_experts({_CARD: 1 << 30}) == 0
 
@@ -321,3 +336,50 @@ def test_layers_without_experts_move_whole(card, dense):
 
 def test_only_dense_layers_keep_streaming(card):
     assert _swap([Dense(0), Dense(1)]).lift_experts({_CARD: 1 << 30}) == 0
+
+
+def test_a_captured_step_hands_its_copies_to_the_caller(card, monkeypatch):
+    layers = [Layer(s) for s in range(3)]
+    x = torch.randn(4, _HIDDEN, generator = torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        want = x
+        for layer in layers:
+            want = layer(want)
+        ups = [layer.experts.up.clone().view(_EXPERTS, -1).view(torch.uint8) for layer in layers]
+        sw = _swap(layers)
+        assert sw.lift_experts({_CARD: _room(sw, 3)}) == 3
+        ex, fills, capturing = sw._experts, [], [False]
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+
+        def cut(fill):
+            capturing[0] = False
+            fill()
+            fills.append(fill)
+            capturing[0] = True
+
+        ex.cut = cut
+        assert torch.equal(_run(sw, layers, x), want) and not fills   # not captured: copied in place
+        capturing[0] = True
+        assert torch.equal(_run(sw, layers, x), want) and len(fills) == 3
+        ex.cut, capturing[0] = None, False
+        # A replay copies the captured step's experts again.
+        for (e,), fill, up in zip(ex.layers, fills, ups):
+            scratch = e.scratch[0].view(torch.uint8)
+            scratch.zero_()
+            fill()
+            used = (scratch != 0).any(1)
+            assert used.any() and torch.equal(scratch[used], up[used])
+
+
+def test_a_closed_reader_frees_its_buffers_and_the_next_has_another_serial(card):
+    sw = _swap([Layer(0), Layer(1)])
+    sw.lift_experts({_CARD: _room(sw, 3)})
+    first = sw._experts
+    kept = [e for (e,) in first.layers]
+    first.make_cache()
+    assert all(e.cache and e.scratch and e.source for e in kept)
+    sw.unlift()
+    assert not any(e.cache or e.scratch or e.source for e in kept)
+    sw.lift_experts({_CARD: _room(sw, 3)})
+    assert sw._experts.serial != first.serial
+    sw.unlift()

@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Vendored fla backports: KDA decode kernel (fla #1415 / #1416 / #1329 / #1135 / #1571 / #1414),
-KDA output kernel score mask (fla #1582) and cached backend package probe (fla #996)."""
-
 import os
 import pathlib
 import subprocess
@@ -28,7 +25,7 @@ def _gpu_ok():
     if not fla_vendor._vendored_injection_supported() or fla_vendor._gpu_lacks_dot_instructions():
         return False
     import torch
-    return getattr(torch.version, "hip", None) is None  # fla.ops.kda is withheld on ROCm
+    return getattr(torch.version, "hip", None) is None
 
 
 _GPU = pytest.mark.skipif(not _gpu_ok(), reason = "needs the vendored fla KDA kernels on CUDA")
@@ -45,7 +42,7 @@ def test_kda_decode_backports_present():
     assert "b_g = tl.load(p_g, mask=mask_k, other=0, eviction_policy='evict_last')" in code
     assert "if T == 0 and IS_CONTINUOUS_BATCHING:" in code
     assert code.count("i_t * stride_indices_tok") == 2
-    # The public API is unchanged (no #1107 optional-A_log path, no fla.backends import).
+    # The public API is unchanged: no #1107 optional-A_log path, no fla.backends import.
     assert "HAS_A" not in code and "fla.backends" not in code
     assert "@torch.compiler.disable\ndef fused_recurrent_kda_fwd(" in code
 
@@ -158,16 +155,16 @@ def test_kda_decode_matches_fp64_recurrence_subprocess():
 
 
 @pytest.mark.parametrize("capability, hip, expected", [
-    ((7, 5), None, (8, 1, 3)),     # T4: 2-14% faster with the new tiles
-    ((8, 0), None, (32, 4, 2)),    # A100: 5-10% slower at batch 8-128 with them
+    ((7, 5), None, (8, 1, 3)),
+    ((8, 0), None, (32, 4, 2)),
     ((8, 9), None, (32, 4, 2)),
-    ((9, 0), None, (8, 1, 3)),     # upstream measured H200
-    ((10, 0), None, (32, 4, 2)),   # unmeasured: old config
+    ((9, 0), None, (8, 1, 3)),
+    ((10, 0), None, (32, 4, 2)),
     ((12, 0), None, (32, 4, 2)),
-    ((9, 4), "7.0", (32, 4, 2)),   # ROCm keeps the old config
+    ((9, 4), "7.0", (32, 4, 2)),
 ])
 def test_kda_decode_config_by_arch(monkeypatch, capability, hip, expected):
-    # The vendored module needs fla injected (a CUDA host); the helper only needs torch.
+    # The vendored module needs CUDA; the helper only needs torch.
     import functools
     import torch
     source = (VENDORED / "ops" / "kda" / "fused_recurrent.py").read_text(encoding = "utf-8")

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""UNSLOTH_ROCM_PREFER_ROCBLAS is honoured both ways; hipBLASLt is the training default on gfx1151 Linux 16-bit LoRA
-with HIP >= 7.13 only."""
 
 import ast
 import importlib.util
@@ -57,7 +41,6 @@ def test_gfx1151_both_ways(env, imp, train):
 ])
 def test_gfx1151_default_needs_measured_rocm(hip, want):
     assert rb.training_backend("gfx1151", {}, hip_version = hip, platform = "linux") == want
-    # An explicit =0 is honoured on any ROCm.
     assert rb.training_backend("gfx1151", {"UNSLOTH_ROCM_PREFER_ROCBLAS": "0"}, hip_version = hip, platform = "linux") == "hipblaslt"
 
 
@@ -69,7 +52,7 @@ def test_gfx1151_default_scope(kw):
 
 
 def test_import_setdefaults_are_not_a_user_pin():
-    # The import block writes TORCH_BLAS_PREFER_HIPBLASLT=0 itself; training reads the pin state recorded before that.
+    # The import block writes TORCH_BLAS_PREFER_HIPBLASLT=0 itself, so that is not a user pin.
     env = {"TORCH_BLAS_PREFER_HIPBLASLT": "0", "TORCH_BLAS_PREFER_CUBLASLT": "0", "DISABLE_ADDMM_HIP_LT": "1"}
     kw = dict(hip_version = "7.13.99004", platform = "linux")
     assert rb.training_backend("gfx1151", env, user_pinned = False, **kw) == "hipblaslt"
@@ -92,7 +75,7 @@ def test_cdna_and_non_rocm_untouched(arch):
 
 
 class _Pref:
-    """preferred_blas_library stand-in: records sets, reads back the last one (or ignores sets, like Windows)."""
+    """Ignores sets when not sticky, like Windows."""
 
     def __init__(self, sticky = True):
         self.calls, self.sticky, self.value = [], sticky, "cublas"
@@ -143,7 +126,6 @@ def test_apply_training_calls_setter(monkeypatch, env, arch, want):
 
 def test_apply_training_after_import_setdefaults(monkeypatch):
     monkeypatch.setattr(rb.sys, "platform", "linux")
-    # What the import block leaves behind on gfx1151 with no user setting: env pins it wrote, user_pinned False.
     for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS",):
         monkeypatch.delenv(k, raising = False)
     monkeypatch.setenv("TORCH_BLAS_PREFER_HIPBLASLT", "0")
@@ -167,9 +149,7 @@ def test_init_and_training_utils_are_wired():
     init = (ROOT / "unsloth_zoo" / "__init__.py").read_text(encoding = "utf-8")
     ast.parse(init)
     assert "_rocm_blas.import_backend(" in init
-    # The pin state is recorded before the block's own setdefaults.
     assert init.index('ROCM_BLAS_STATE["user_pinned"]') < init.index('os.environ.setdefault("TORCH_BLAS_PREFER_HIPBLASLT", "0")')
-    # The old kill switch skipped the whole block, so =0 could not select hipBLASLt.
     assert '"UNSLOTH_ROCM_PREFER_ROCBLAS", "1"' not in init
     tu = (ROOT / "unsloth_zoo" / "training_utils.py").read_text(encoding = "utf-8")
     fn = next(n for n in ast.walk(ast.parse(tu)) if isinstance(n, ast.FunctionDef) and n.name == "prepare_model_for_training")
@@ -192,7 +172,7 @@ def test_apply_training_skips_full_finetune_and_quantized(monkeypatch):
 
 
 def test_setter_ignored_is_not_applied_and_warns(monkeypatch):
-    # Windows ROCm torch: the setter returns without changing preferred_blas_library().
+    # Windows ROCm torch ignores the setter.
     monkeypatch.setattr(rb.sys, "platform", "linux")
     monkeypatch.setenv("UNSLOTH_ROCM_PREFER_ROCBLAS", "0")
     monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {"arch": "gfx1151", "user_pinned": False})
@@ -212,7 +192,6 @@ def test_out_of_scope_training_restores_rocblas_after_default_switch(monkeypatch
     assert rb.apply_training_blas_backend(torch) == "hipblaslt"
     assert rb.apply_training_blas_backend(torch, full_finetuning = True) is None
     assert calls == ["cublaslt", "cublas"] and pref().endswith("Cublas")
-    # Nothing left to undo: a second out-of-scope call does not touch the backend.
     assert rb.apply_training_blas_backend(torch, full_finetuning = True) is None and len(calls) == 2
 
 
@@ -227,7 +206,7 @@ def test_explicit_hipblaslt_is_not_undone_by_out_of_scope_training(monkeypatch):
 
 
 def test_sdk_wheel_without_version_hip_is_rocm(monkeypatch):
-    # A ROCm build that leaves torch.version.hip unset still carries the +rocm tag: a bare hip read missed it.
+    # A ROCm build may leave torch.version.hip unset and carry only the +rocm version tag.
     monkeypatch.setattr(rb.sys, "platform", "linux")
     for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
         monkeypatch.delenv(k, raising = False)
@@ -239,12 +218,15 @@ def test_sdk_wheel_without_version_hip_is_rocm(monkeypatch):
 
 @pytest.mark.parametrize("archs, arch, imp, train", [
     (("gfx1151", "gfx1151"), "gfx1151", "rocblas", "hipblaslt"),
-    # iGPU first, unmeasured dGPU second (or the reverse): rocBLAS for both, no hipBLASLt training default.
+    # A measured iGPU beside an unmeasured dGPU gets rocBLAS and no hipBLASLt training default.
     (("gfx1151", "gfx1100"), "gfx1100", "rocblas", None),
     (("gfx1100", "gfx1151"), "gfx1100", "rocblas", None),
-    # Any non-RDNA device: leave torch's choice alone.
     (("gfx1151", "gfx942"), "", None, None),
     (("gfx942", "gfx1151"), "", None, None),
+    # The graphics of an older Ryzen does not count beside a Radeon card.
+    (("gfx1201", "gfx90c"), "gfx1201", "rocblas", None),
+    (("gfx90c", "gfx1151"), "gfx1151", "rocblas", "hipblaslt"),
+    (("gfx90c",), "gfx90c", None, None),
 ])
 def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp, train):
     monkeypatch.setattr(rb.sys, "platform", "linux")
@@ -255,6 +237,41 @@ def test_mixed_arch_host_decides_for_every_device(monkeypatch, archs, arch, imp,
     assert rb.import_backend(arch) == imp
     monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
     assert rb.apply_training_blas_backend(torch) == train
+
+
+@pytest.mark.parametrize("second, cards, train", [
+    ("gfx1036", (0,), "hipblaslt"),
+    ("gfx1036", (0,) * 32, "hipblaslt"),
+    ("gfx1036", (1,), None),
+    ("gfx1036", (0, 1), None),
+    ("gfx1036", (), None),            # nothing on a card yet: every visible card counts
+    ("gfx90c", (0,), "hipblaslt"),
+    ("gfx90c", (0, 1), None),         # layers on the Ryzen graphics: it counts
+])
+def test_the_cards_of_the_model_decide_for_training(monkeypatch, second, cards, train):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    torch, calls = _fake_torch(("gfx1151", second))
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {"arch": rb.rocm_arch(torch), "user_pinned": False})
+    weights = [types.SimpleNamespace(device = types.SimpleNamespace(type = kind, index = index))
+               for kind, index in [("cpu", None), *(("cuda", i) for i in cards)]]
+    model = types.SimpleNamespace(parameters = lambda: iter(weights))
+    assert rb.apply_training_blas_backend(torch, model = model) == train
+    assert calls == (["cublaslt"] if train else [])
+
+
+def test_a_later_model_does_not_reuse_the_cards_of_the_first(monkeypatch):
+    monkeypatch.setattr(rb.sys, "platform", "linux")
+    for k in ("UNSLOTH_ROCM_PREFER_ROCBLAS", "TORCH_BLAS_PREFER_HIPBLASLT", "TORCH_BLAS_PREFER_CUBLASLT"):
+        monkeypatch.delenv(k, raising = False)
+    monkeypatch.setattr(rb, "ROCM_BLAS_STATE", {})
+    torch, calls = _fake_torch(("gfx1151", "gfx1036"))
+    weight = types.SimpleNamespace(device = types.SimpleNamespace(type = "cuda", index = 0))
+    first = types.SimpleNamespace(parameters = lambda: iter([weight]))
+    assert rb.apply_training_blas_backend(torch, model = first) == "hipblaslt"
+    assert rb.apply_training_blas_backend(torch) is None
+    assert calls == ["cublaslt", "cublas"]
 
 
 def _gfx1151(monkeypatch, wired = True):
@@ -280,16 +297,16 @@ def test_generation_runs_on_rocblas_and_training_gets_hipblaslt_back(monkeypatch
     torch, calls = _gfx1151(monkeypatch)
     pref = torch.backends.cuda.preferred_blas_library
     with rb.generation_blas():
-        assert calls == []  # nothing was switched for training: nothing to do
+        assert calls == []  # aten::mm.dtype is used on CUDA only.
     rb.apply_training_blas_backend(torch)
     with rb.generation_blas():
-        assert calls == ["cublaslt"]  # a 16-bit model generates on the library it trains on
+        assert calls == ["cublaslt"]  # aten::mm.dtype is used on CUDA only.
     q = types.SimpleNamespace(is_loaded_in_4bit = True, config = types.SimpleNamespace())
     rb.apply_training_blas_backend(torch, model = q)
     with rb.generation_blas():
         with rb.generation_blas():
             assert pref().endswith("Cublas")
-        assert pref().endswith("Cublas")  # the inner scope does not end the outer one
+        assert pref().endswith("Cublas")  # aten::mm.dtype is used on CUDA only.
     assert pref().endswith("Cublaslt")
     with pytest.raises(ValueError), rb.generation_blas():
         raise ValueError

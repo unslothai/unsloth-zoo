@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""LoRA on block-diagonal grouped Linears (o_a_proj of DeepSeek V4 and V4.1), for the CPU loader and plain PEFT."""
+"""LoRA for block-diagonal grouped Linears (DeepSeek V4 / V4.1 o_a_proj)."""
 
 import torch
 
@@ -35,7 +22,6 @@ def is_grouped_linear(module):
 
 
 _LORA_CLS = None
-# Linear classes that get the grouped LoRA; a class nobody registered keeps PEFT's own.
 _GROUPED_CLASSES = set()
 
 
@@ -55,8 +41,7 @@ def _grouped_lora_linear_cls():
     from peft.tuners.lora.layer import Linear as LoraLinear
 
     class DeepseekV41GroupedLoraLinear(LoraLinear):
-        """A [r, in] is shared and group g uses its own rows of B [G * out, r]. B @ A keeps the weight's shape, so PEFT's
-        merge and saved adapters are unchanged; PEFT's own forward gives every group all G * out rows, a shape error."""
+        """A is shared; group g uses its own rows of B. B @ A keeps the weight's shape, so PEFT's merge still works."""
         # Same layout as unsloth's own grouped LoRA; tensor parallel reads the flag.
         _unsloth_grouped_lora = True
 
@@ -97,7 +82,6 @@ def grouped_linear_classes(model):
 
 
 def install_grouped_linear_lora(classes):
-    """Make PEFT wrap these grouped Linear classes with a LoRA that knows their groups. Idempotent."""
     if not classes:
         return
     try:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Tests the read-only HF cache redirect in unsloth_zoo/hf_cache.py; loads that module via importlib so the unsloth_zoo package (torch and GPU init) is not imported."""
+"""Loads hf_cache.py via importlib to avoid the unsloth_zoo package's torch and GPU init."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ def _load_module():
 
 @pytest.fixture
 def hf_cache(monkeypatch):
-    # Clear the cache env so each test fully controls it.
     for v in (
         "HF_HOME",
         "HF_HUB_CACHE",
@@ -50,7 +49,7 @@ def test_is_writable(hf_cache, tmp_path):
     assert hf_cache._is_writable(tmp_path) is True
     blocker = tmp_path / "blocker"
     blocker.write_text("")
-    # Parent is a file, so mkdir can never succeed (reliable across uids).
+    # Parent is a file, so mkdir fails reliably across uids.
     assert hf_cache._is_writable(blocker / "hub") is False
 
 
@@ -83,7 +82,7 @@ def test_readonly_hub_redirects(hf_cache, tmp_path, monkeypatch):
 
 
 def test_home_resolution_failure_redirects(hf_cache, tmp_path, monkeypatch):
-    # Unresolvable home (arbitrary-uid containers) must not crash the import and must fall through to a writable fallback.
+    # An unresolvable home (arbitrary-uid containers) must not crash the import.
     def _no_home():
         raise RuntimeError("could not determine home directory")
     monkeypatch.setattr(hf_cache.Path, "home", staticmethod(_no_home))
@@ -99,7 +98,6 @@ def test_no_writable_fallback_warns_and_leaves_env(hf_cache, tmp_path, monkeypat
     _readonly_hub(tmp_path, monkeypatch)
     blocked = tmp_path / "blocker2"
     blocked.write_text("")
-    # The only candidate sits under a file, so it can never be created.
     monkeypatch.setattr(hf_cache, "_fallback_bases", lambda: [blocked / "base"])
     with pytest.warns(UserWarning, match = "no writable fallback"):
         assert hf_cache.redirect_hf_cache_if_readonly() is None
@@ -107,7 +105,7 @@ def test_no_writable_fallback_warns_and_leaves_env(hf_cache, tmp_path, monkeypat
 
 
 def test_empty_env_value_matches_hub_semantics(hf_cache, tmp_path, monkeypatch):
-    # Hub's os.getenv keeps a present-but-empty HF_HOME, yielding relative cache paths; the probe must target those same locations.
+    # Hub keeps a present-but-empty HF_HOME, yielding relative cache paths.
     monkeypatch.setenv("HF_HOME", "")
     monkeypatch.chdir(tmp_path)
     assert hf_cache.redirect_hf_cache_if_readonly() is None
@@ -146,7 +144,7 @@ def test_blocked_xet_rejects_candidate(hf_cache, tmp_path, monkeypatch):
     _readonly_hub(tmp_path, monkeypatch)
     bad = tmp_path / "bad"
     (bad / "hub").mkdir(parents = True)
-    (bad / "xet").write_text("")  # file blocks the xet dir
+    (bad / "xet").write_text("")
     good = tmp_path / "good"
     monkeypatch.setattr(hf_cache, "_fallback_bases", lambda: [bad, good])
     with pytest.warns(UserWarning):
@@ -159,7 +157,7 @@ def test_token_path_preserved_on_redirect(hf_cache, tmp_path, monkeypatch):
     old_home = tmp_path / "oldhome"
     old_home.mkdir()
     (old_home / "token").write_text("hf_dummy")
-    (old_home / "hub").write_text("")  # file, so the hub cache is unwritable
+    (old_home / "hub").write_text("")
     monkeypatch.setenv("HF_HOME", str(old_home))
     fallback = tmp_path / "fallback"
     monkeypatch.setattr(hf_cache, "_fallback_bases", lambda: [fallback])
@@ -173,13 +171,12 @@ def test_xdg_cache_home_writable_no_redirect(hf_cache, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
     assert hf_cache.redirect_hf_cache_if_readonly() is None
     assert "HF_HUB_CACHE" not in os.environ
-    # The probe must target where Hub will actually write.
     assert (xdg / "huggingface" / "hub").is_dir()
 
 
 def test_xdg_cache_home_blocked_redirects(hf_cache, tmp_path, monkeypatch):
     xdg_blocker = tmp_path / "xdg_blocker"
-    xdg_blocker.write_text("")  # file, so nothing can be created beneath it
+    xdg_blocker.write_text("")
     monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_blocker))
     fallback = tmp_path / "fallback"
     monkeypatch.setattr(hf_cache, "_fallback_bases", lambda: [fallback])
@@ -214,13 +211,12 @@ def test_env_vars_in_hub_path_expanded(hf_cache, tmp_path, monkeypatch):
     monkeypatch.setenv("HF_XET_CACHE", str(root / "xet"))
     monkeypatch.chdir(tmp_path)
     assert hf_cache.redirect_hf_cache_if_readonly() is None
-    # Probed the expanded path, not a literal "$MY_CACHE_ROOT" directory.
     assert (root / "hub").is_dir()
     assert not (tmp_path / "$MY_CACHE_ROOT").exists()
 
 
 def test_xet_env_value_probed_literally(hf_cache, tmp_path, monkeypatch):
-    # Hub does NOT expandvars/expanduser HF_XET_CACHE, so the probe must target the same literal path Hub will use.
+    # Hub does not expandvars or expanduser HF_XET_CACHE, so the probe uses the literal path.
     root = tmp_path / "root"
     monkeypatch.setenv("MY_CACHE_ROOT", str(root))
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hfhome"))
@@ -233,7 +229,7 @@ def test_xet_env_value_probed_literally(hf_cache, tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name != "posix", reason = "symlinks need privileges on Windows")
 def test_explicit_symlinked_hub_cache_honored(hf_cache, tmp_path, monkeypatch):
-    # Users symlink caches to large volumes; Hub writes through the link, so a writable symlinked cache must not be redirected away.
+    # Hub writes through symlinks, so a writable symlinked cache must not be redirected.
     target = tmp_path / "real_hub"
     target.mkdir()
     link = tmp_path / "hub_link"
@@ -252,7 +248,6 @@ def test_explicit_hub_cache_survives_home_failure(hf_cache, tmp_path, monkeypatc
     monkeypatch.setenv("HF_HUB_CACHE", str(hub))
     fallback = tmp_path / "fallback"
     monkeypatch.setattr(hf_cache, "_fallback_bases", lambda: [fallback])
-    # The hub cache stays put; only the unresolvable xet default moves.
     with pytest.warns(UserWarning, match = "xet cache location could not be resolved"):
         assert hf_cache.redirect_hf_cache_if_readonly() is None
     assert os.environ["HF_HUB_CACHE"] == str(hub)
@@ -288,7 +283,7 @@ def test_explicit_writable_xet_kept_on_redirect(hf_cache, tmp_path, monkeypatch)
 def test_xet_only_breakage_moves_only_xet(hf_cache, tmp_path, monkeypatch):
     home = tmp_path / "hfhome"
     (home / "hub").mkdir(parents = True)
-    (home / "xet").write_text("")  # file blocks the xet dir
+    (home / "xet").write_text("")
     monkeypatch.setenv("HF_HOME", str(home))
     fallback = tmp_path / "fallback"
     monkeypatch.setattr(hf_cache, "_fallback_bases", lambda: [fallback])
