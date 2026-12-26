@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 CANVAS = 256
+MIN_MAXTOK = 4 * CANVAS
 
 
 class ContextOverflow(RuntimeError):
@@ -27,6 +28,10 @@ class ContextOverflow(RuntimeError):
 
 class VisualServerCrashed(RuntimeError):
     """The visual server died mid-request; the caller respawns it and retries once if nothing was streamed."""
+
+
+class DecodeFailed(RuntimeError):
+    """The visual server could not run the model (`ERR gen`), in practice GPU out of memory."""
 
 
 def _set_pdeathsig():
@@ -184,6 +189,7 @@ class VisualServer:
             self.env = _build_subprocess_env(self.server_bin, gpu=gpu, maxtok=_canvas_maxtok(maxtok), ngl=ngl)
             self.ngl = int(self.env["NGL"])
             self.p = None
+            self.decoded = False
             self._spawn()
         except BaseException:
             # close() never runs when __init__ fails, so remove the request dir here or it leaks on every retry.
@@ -193,6 +199,7 @@ class VisualServer:
             raise
 
     def _spawn(self):
+        self.mid_reply = False
         self.p = subprocess.Popen([self.server_bin, self.gguf], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   env=self.env, bufsize=1, text=True,
                                   preexec_fn=_set_pdeathsig if os.name == "posix" else None)
@@ -215,8 +222,23 @@ class VisualServer:
             pass
         self._spawn()
 
+    def recover(self):
+        """Respawns after a failed decode (Metal fails every later one), at a smaller context
+        unless this one already worked; False once there is nothing smaller to try."""
+        if self.decoded:
+            self.decoded = False
+        else:
+            smaller = min((self.maxtok or 8192) // 2, 8192) // CANVAS * CANVAS
+            if smaller < MIN_MAXTOK:
+                return False
+            print(f"DiffusionGemma failed to decode with a {self.maxtok}-token context; "
+                  f"retrying with {smaller}", flush=True)
+            self.env["MAXTOK"] = str(smaller)
+        self.restart()
+        return True
+
     def _send(self, messages, n_blocks, seed, tools=None):
-        if self.p is None or self.p.poll() is not None:
+        if self.p is None or self.p.poll() is not None or self.mid_reply:
             self.restart()
         req = {"seed": int(seed), "n_blocks": int(n_blocks), "messages": messages}
         if tools:
@@ -248,6 +270,7 @@ class VisualServer:
             self.restart()
             self.p.stdin.write(self.req + "\n")
             self.p.stdin.flush()
+        self.mid_reply = True
 
     def close(self):
         try:
@@ -276,7 +299,8 @@ def _parse_stats(line):
 
 
 def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on_commit=None, on_stats=None, tools=None):
-    """Returns the reply; crash before any frame is retried once; ContextOverflow past budget."""
+    """Returns the reply; crash before any frame is retried once; ContextOverflow past budget.
+    A failed decode is retried at smaller contexts: it commits no text, so nothing repeats."""
     progressed = {"emitted": False}
 
     def _frame(b, s, t, x):
@@ -289,13 +313,30 @@ def generate_visual(server, messages, seed=3407, max_blocks=8, on_frame=None, on
         if on_commit is not None:
             on_commit(txt)
 
-    for attempt in (0, 1):
+    crashed = False
+    while True:
         try:
-            return _generate_visual_once(server, messages, seed, max_blocks, _frame, _commit, on_stats, tools)
+            reply = _generate_visual_once(server, messages, seed, max_blocks, _frame, _commit, on_stats, tools)
+            server.decoded = True
+            return reply
+        except DecodeFailed:
+            if not server.recover():
+                raise
+            progressed["emitted"] = False
         except VisualServerCrashed:
             server.restart()  # Restart even when re-raising, so the next turn works.
-            if attempt == 1 or progressed["emitted"]:
+            if crashed or progressed["emitted"]:
                 raise
+            crashed = True
+
+
+def _finish_reply(server):
+    """`ERR toolong` is still followed by DONE: left unread, it ends the next request and every later
+    reply answers the message before it."""
+    for line in iter(server.p.stdout.readline, ""):
+        if line.rstrip("\n") == "DONE":
+            server.mid_reply = False
+            return
 
 
 def _generate_visual_once(server, messages, seed, max_blocks, on_frame, on_commit, on_stats, tools=None):
@@ -308,13 +349,23 @@ def _generate_visual_once(server, messages, seed, max_blocks, on_frame, on_commi
             raise VisualServerCrashed("visual server closed the stream")
         line = line.rstrip("\n")
         if line == "DONE":
+            server.mid_reply = False
             break
         if line.startswith("ERR"):
             parts = line.split()
-            if len(parts) >= 2 and parts[1] == "toolong":
+            kind = parts[1] if len(parts) >= 2 else ""
+            if kind == "gen":
+                # mid_reply stays set: the failed backend must be respawned before the next request.
+                raise DecodeFailed(
+                    f"DiffusionGemma failed to run with a {server.maxtok}-token context, most likely because the "
+                    "GPU is out of memory. Close other GPU apps, or reload with a smaller quant or fewer GPU layers"
+                )
+            if kind == "toolong":
+                _finish_reply(server)
                 needed = int(parts[2]) if len(parts) > 2 else 0
                 budget = int(parts[3]) if len(parts) > 3 else 0
                 raise ContextOverflow(needed, budget)
+            server.mid_reply = False
             raise RuntimeError(f"visual server error: {line}")
         if line.startswith("STATS"):
             if on_stats is not None:
