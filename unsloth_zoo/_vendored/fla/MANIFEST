@@ -379,3 +379,4 @@ closure_measured = 43 python modules for gated_delta_rule (includes naive.py);
     ShortConvolution (10 under modules/conv, modules/backends/__init__.py).
 
 vendored_by = Unsloth (unsloth_zoo/_vendored/fla)
+- Backported fla-org/flash-linear-attention#2056: scale `b_A` and `b_ds` in FP32 before FP16 downcast in `ops/common/chunk_o.py`.
