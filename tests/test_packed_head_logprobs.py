@@ -33,7 +33,7 @@ class PackedHead(torch.nn.Module):
         return torch.empty((0,), dtype = self.table.dtype, device = self.table.device)
 
 
-def _inputs(device, dtype = torch.float32, rows = (3, 9), spread = 2.0):
+def _inputs(device, dtype = torch.float32, rows = (3, 9), spread = 2.0, V = V, H = H):
     g = torch.Generator().manual_seed(0)
     table = (torch.randn(V, H, generator = g) * 0.3).to(device, dtype)
     hidden = (torch.randn(*rows, H, generator = g) * spread).to(device, dtype)
@@ -108,12 +108,14 @@ def test_a_token_near_probability_one_keeps_its_small_log_probability(device):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "16-bit products on a card")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("tiled", [False, True])
-def test_16_bit_gradients_are_as_close_as_with_the_decoded_matrix(monkeypatch, dtype, tiled):
+@pytest.mark.parametrize("size", [(V, H), (60000, 2048)])
+def test_16_bit_gradients_are_as_close_as_with_the_decoded_matrix(monkeypatch, dtype, tiled, size):
     if dtype == torch.bfloat16 and torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("no bfloat16 on this card")
     if tiled:
-        monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 4096)
-    head, hidden, targets = _inputs("cuda", dtype, rows = (4, 64))
+        monkeypatch.setattr(packed_head, "_ROW_TILE_BYTES", 128 * size[1])
+    # The large head is as spread out as a trained one: logits of about 10, not of 100.
+    head, hidden, targets = _inputs("cuda", dtype, rows = (4, 64), spread = 2.0 if size[1] == H else 0.7, V = size[0], H = size[1])
     push = torch.randn(targets.shape, generator = torch.Generator().manual_seed(1)).cuda()
     exact = hidden.double().requires_grad_()
     want, _ = _reference(exact, head.table, targets)
@@ -124,6 +126,7 @@ def test_16_bit_gradients_are_as_close_as_with_the_decoded_matrix(monkeypatch, d
         logps = fused_linear_logprobs(x, weight, targets)
         (logps * push).sum().backward()
         errors.append((float((logps.double() - want).abs().max()), float((x.grad.double() - exact.grad).norm() / exact.grad.norm())))
+    print("ERRORS", dtype, tiled, size, "packed", errors[0], "decoded", errors[1])
     assert errors[0][0] <= 1.5 * errors[1][0] + 1e-6 and errors[0][1] <= 1.5 * errors[1][1] + 1e-6, errors
 
 
